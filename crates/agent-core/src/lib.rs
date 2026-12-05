@@ -3,6 +3,8 @@
 //! model proposals and text. Never expose this as an authorization boundary.
 pub mod tools;
 pub mod skills;
+pub mod delegation;
+pub mod memory;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};

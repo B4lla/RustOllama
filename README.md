@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.15 · F14 laboratorio de Claude Agent SDK, sobre F00–F13 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.16 · F15 laboratorio de delegación y memoria, sobre F00–F14 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -187,3 +187,15 @@ cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
 ```
 
 Ver `docs/claude-sdk-lab.md`, ADR-015 y D107–D114. 14 tests Rust escritos, no ejecutados. F14/F14a abiertas; F12 bloquea integración real.
+
+
+## Nuevo: delegación y memoria (F15, laboratorio)
+
+`ai-agent-core::delegation` registra roles y modelos autorizados por host, admite tareas de un supervisor con DAG de profundidad de agentes 1, reserva tokens por tarea sin reembolso, limita paralelismo, valida scope y permisos y exige revisión explícita de resultados. La cancelación o pérdida de worker no demuestra liberación física. `ai-agent-core::memory` separa registros episódicos por sesión y semánticos por proyecto con opt-in, límites, evidencia, TTL y edición/borrado explícitos. Sin ejecución de agentes, scheduler físico, persistencia, transferencia cloud ni aplicación de parches.
+
+```sh
+cargo test --locked -p ai-agent-core --test delegation --test memory
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```
+
+Ver `docs/delegation-memory-lab.md`, ADR-016 y D115–D123. 15 tests Rust escritos, no ejecutados. F15 abierta; F06/F10/F12 bloquean integración de producto. F15a–F15d y F19b permanecen pendientes.

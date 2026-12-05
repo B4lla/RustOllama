@@ -220,3 +220,19 @@ ADR-014 documenta el subconjunto aislado. No se ha decidido versión, tipo de di
 | D114 | Aceptación y compacción | F14/F14a: API autorizada, dos cuentas aisladas, cambios reales, autorización, cancelación, resume, modelo/uso; compact manual/auto y telemetría según soporte, F07b/F10b y pruebas con proveedor. |
 
 ADR-015 recoge únicamente el contrato provisional; no se elige SDK release, límites definitivos, protocolo sidecar, método de login, política efectiva ni distribución. F14 sigue abierta.
+
+## F15 — Subagentes, delegación y memoria (0.0.16)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D115 | Contrato de tarea | Definir schema wire versionado, identidad de supervisor/child, claves idempotentes, validación de goal/acceptance y snapshots, custom roles y reglas; lab sin parser ni transporte. |
+| D116 | Presupuestos | Fijar fan-out, profundidad autorizada, tiempo, tokens, tamaño de resultados y herramientas; integrar enforcement F06 durante ejecución, consumo del padre y desconocido, cancelación y rework. Caps defensivos del lab no son defaults de producto. |
+| D117 | Permisos | Revocación concurrente, scopes y revisiones por ejecución, broker por tool/argumento, perfil de tests y worktree aislado. Lab sólo subconjunto de tools, distingue read-only de efectos explícitos. |
+| D118 | Placement | F15a/b/F19b: inventario y telemetría, leases/fencing por nodo/device/domain, backend/modelo/quality, reservas supervisor, hot weights y KV aislado; prioridad remote-first, fallbacks explícitos. No hay scheduler físico ni medición. |
+| D119 | Resultados | Correlación durable, verificador/critic, evidencia autenticada, límite de artefactos, diff/base_revision/locks, revisión y aceptación real. No aplicar parches a partir de hashes. |
+| D120 | Lifecycle | Journal y recuperación, release de procesos, reintentos, cancelación efectiva en cascada, deduplicación y reconciliación de errores/unknown. El host debe confirmar fin físico antes de informar resultado. |
+| D121 | Memoria | TTL/retención por ámbito, consentimiento/revocación, procedencia, reglas explícitas, redacción y qué se puede extraer; almacenamiento, retrieval, edición, borrado durable/backups y aislamiento. Lab no inyecta contenido automáticamente. |
+| D122 | Proveedores/UI | Eventos nativos observados vs delegaciones propias, unknown, transferencia autorizada por sesión, gateway MCP F15c, F15d orquestación, preguntas y contexto, panel, diffs y telemetría. No se conectan cuentas ni se envía información. |
+| D123 | Aceptación | F06/F10/F12 y gates asociados; runner local/mock integrado y modelo pequeño real, fan-out/fan-in, permisos, conflictos, límites y memoria; F15a/F19b pruebas físicas Intel/Optiplex. Sin Cargo ni hardware. |
+
+ADR-016 documenta el contrato provisional, sin elegir modelos, valores de producción, retención, protocolo, scheduler, persistencia o runner. F15 sigue abierta.
