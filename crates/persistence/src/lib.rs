@@ -1,6 +1,7 @@
 //! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
 mod events;
+mod history;
 mod local_owner;
 mod maintenance;
 mod cursors;
@@ -10,6 +11,7 @@ mod settings;
 mod storage;
 
 pub use events::{EventRecord, RecoveryReport};
+pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{CheckJob, CheckJobState};
 pub use product::ProductPreferences;
@@ -31,6 +33,9 @@ pub enum StoreError {
     OwnerBinding,
     ReplayGrant,
     JobTransition,
+    HistoryUnavailable,
+    InvalidHistory,
+    HistorySnapshotBlocked,
     JobCheckFailed,
     InvalidEvent,
     IntegerRange,
@@ -49,6 +54,9 @@ impl fmt::Display for StoreError {
             Self::UnsupportedSchema(v) => write!(f, "unsupported schema version: {v}"),
             Self::OwnerBinding => f.write_str("local owner already bound to another principal or owner"),
             Self::JobCheckFailed => f.write_str("maintenance integrity check did not succeed"),
+            Self::HistoryUnavailable => f.write_str("conversation unavailable or duplicate identity"),
+            Self::InvalidHistory => f.write_str("invalid history input or page limit"),
+            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history or tombstones present"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),

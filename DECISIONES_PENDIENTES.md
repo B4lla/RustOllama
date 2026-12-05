@@ -464,3 +464,13 @@ ADR-033. Decisión conservadora de implementación de laboratorio, no nuevos per
 | D228 | EVIDENCIA | Ejecutar migración v1–v4→v5 y rutina real por CLI en Rust/SQLx; medir check y recursos, probar SIGKILL en cada ventana, errores de I/O y de commit, restauración, durabilidad y rollback. SQLite independiente sólo valida SQL; `unknown` no certifica efectos físicos. Restaurar jobs queued→cancelled y running→unknown es decisión conservadora de laboratorio, no resuelve tombstones A4. |
 
 ADR-034. Sin cambios A1–A5 ni autorizaciones nuevas.
+
+
+## F01-R7 — Historial de conversaciones (0.0.34)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D229 | IMPLEMENTACIÓN/EVIDENCIA | Historial offline v6, binding UID y roles de fixture; definir IDs UUIDv7, vínculo a workspace/proyecto/sesión/run/job, estados activos y referencias que bloquean borrado, permisos por aplicación, Windows SID/ACL, streaming y CAS, búsqueda, cuotas y paginación de producto. Límites 64 KiB/16 filas son defensivos de laboratorio, no SLA ni presupuesto del modelo. D15/D17/D21/D51/D56/D223/D225 siguen abiertos. |
+| D230 | IMPLEMENTACIÓN/EVIDENCIA | Borrado lógico de chat y tombstone dentro de la misma DB, sin garantía de borrado físico ni autoridad externa; diseñar reconciliación de tombstones entre copias y referencias activas, backup automático cifrado, exclusión de secretos, rotación y restore A4. No usar datos sensibles ni snapshots sin cifrar con historial. Probar SQLx/CLI, crash/power loss, integridad, Unicode, concurrencia, rendimiento y límites. |
+
+ADR-035. Ninguna decisión de producto aprobada cambia ni se concede autorización externa.

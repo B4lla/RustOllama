@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.33 · F01-R6 trabajos internos de mantenimiento persistentes, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.34 · F01-R7 historial local de conversaciones de laboratorio, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -78,7 +78,7 @@ Los dos primeros deben responder si se negocia correctamente y el UID coincide; 
 
 ### Migración y replay offline (F01-R2/R4)
 
-Para una DB v1/v2/v3/v4 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1, v2, v3 y v4 se rechazan al abrir, v5 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
+Para una DB v1/v2/v3/v4/v5 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1–v5 se rechazan al abrir, v6 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
 
 ### Replay local de metadatos (F01-R5)
 
@@ -395,3 +395,27 @@ cargo run --locked -p ai-daemon -- check .local-data
 ```
 
 Los comandos Cargo requieren resolver F00 primero. No se ha ejecutado la aplicación. La comprobación no autentica datos ni verifica cada transición F06. Las rutas privadas, locks OS, integridad frente a escritores no cooperativos y recovery real siguen pendientes. Ver ADR-027 y D212–D215.
+
+
+## F01-R7 — Conversaciones locales (0.0.34)
+
+La migración explícita v1–v5→v6 incorpora conversaciones y mensajes persistentes, paginación, aislamiento por binding UID local y borrado lógico confirmado. No existe aún chat conectado a un LLM, IPC de contenido, sesiones de producto, búsqueda ni backup cifrado. Usar sólo fixtures no sensibles en Linux. Una DB con historial o tombstones no admite `lab-backup` ni `lab-restore`; las DB sin historial conservan las operaciones de laboratorio. No se promete borrado físico ni protección ante otros procesos del mismo UID.
+
+```sh
+python -B scripts/validation/f01_history.py
+cargo test --locked -p ai-persistence --test history
+cargo test --locked -p ai-daemon --test smoke
+# Linux: tras resolver F00 y generar lockfile, en directorio temporal descartable
+D=$(mktemp -d)
+chmod 700 "$D"
+cargo run --locked -p ai-daemon -- init "$D"
+cargo run --locked -p ai-daemon -- bind-local-owner "$D" owner-lab
+cargo run --locked -p ai-daemon -- lab-create-chat "$D" chat-1
+printf 'Hola, fixture' | cargo run --locked -p ai-daemon -- lab-append-message "$D" chat-1 m1 user
+cargo run --locked -p ai-daemon -- lab-list-chats "$D"
+cargo run --locked -p ai-daemon -- lab-read-messages "$D" chat-1 0
+cargo run --locked -p ai-daemon -- lab-delete-chat "$D" chat-1 --confirm
+cargo run --locked -p ai-daemon -- check "$D"
+```
+
+La entrada de mensajes es UTF-8 hasta 64 KiB, por stdin hasta EOF; salida escapada, 16 filas por llamada. Para la siguiente página indicar último ID de chat a `lab-list-chats` o última secuencia a `lab-read-messages`. Los duplicados y la reutilización de ID borrado se rechazan. En DB anteriores, ejecutar `upgrade` explícitamente sobre copia de laboratorio confiable antes de abrir. ADR-035, D229–D230.

@@ -64,6 +64,7 @@ macro_rules! id_kind {
 id_kind!(Workspace, WorkspaceId);
 id_kind!(Project, ProjectId);
 id_kind!(Conversation, ConversationId);
+id_kind!(Message, MessageId);
 id_kind!(Run, RunId);
 id_kind!(Owner, OwnerId);
 id_kind!(Correlation, CorrelationId);

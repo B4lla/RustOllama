@@ -15,7 +15,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=5 wal=true runs=0 interrupted=0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=6 wal=true runs=0 interrupted=0"));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
     let backup = b.path().join("snapshot.sqlite3");
@@ -70,5 +70,35 @@ fn fixed_check_job_runs_across_cli_invocations() -> io::Result<()> {
     assert!(job("queue-check-job", "second")?.status.success());
     assert!(job("cancel-check-job", "second")?.status.success());
     assert!(!job("run-check-job", "second")?.status.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_history_roundtrip_and_confirmation() -> io::Result<()> {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    let call = |cmd: &str, args: &[&str]| Command::new(exe).arg(cmd).arg(dir.path()).args(args).output();
+    assert!(call("init", &[])?.status.success());
+    assert!(!call("lab-create-chat", &["chat"])?.status.success());
+    assert!(call("bind-local-owner", &["alice"])?.status.success());
+    assert!(call("lab-create-chat", &["chat"])?.status.success());
+    let mut child = Command::new(exe).arg("lab-append-message").arg(dir.path())
+        .args(["chat", "m1", "user"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing stdin"))?;
+    stdin.write_all(b"fixture\x1b[31m")?;
+    drop(stdin);
+    assert!(child.wait_with_output()?.status.success());
+    let read = call("lab-read-messages", &["chat", "0"])?;
+    assert!(read.status.success());
+    let text = String::from_utf8_lossy(&read.stdout);
+    assert!(text.contains("body=fixture\\u{1b}[31m"));
+    assert!(!text.contains('\x1b'));
+    assert!(!call("lab-delete-chat", &["chat"])?.status.success());
+    assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
+    assert!(call("lab-read-messages", &["chat", "0"])?.stdout.is_empty());
+    assert!(!call("lab-create-chat", &["chat"])?.status.success());
     Ok(())
 }
