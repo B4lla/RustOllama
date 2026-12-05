@@ -12,6 +12,8 @@ fn live_daemon_status_uses_socket_not_offline_lock() -> io::Result<()> {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let exe = env!("CARGO_BIN_EXE_ai-daemon");
     assert!(Command::new(exe).arg("init").arg(dir.path()).status()?.success());
+    assert!(Command::new(exe).arg("bind-local-owner").arg(dir.path()).arg("local-owner").status()?.success());
+    assert!(!Command::new(exe).arg("bind-local-owner").arg(dir.path()).arg("other").status()?.success());
     let mut daemon = ChildGuard(Command::new(exe).arg("serve-ipc").arg(dir.path())
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
     let until = Instant::now() + Duration::from_secs(10);
@@ -25,7 +27,11 @@ fn live_daemon_status_uses_socket_not_offline_lock() -> io::Result<()> {
     assert!(Command::new(exe).arg("ipc-ping").arg(dir.path()).status()?.success());
     let status = Command::new(exe).arg("ipc-status").arg(dir.path()).output()?;
     assert!(status.status.success());
-    assert!(String::from_utf8_lossy(&status.stdout).contains("schema=2 wal=true diagnostic_only=true"));
+    assert!(String::from_utf8_lossy(&status.stdout).contains("schema=3 wal=true diagnostic_only=true"));
+    let summary = Command::new(exe).arg("ipc-owner-summary").arg(dir.path()).output()?;
+    assert!(summary.status.success());
+    assert!(String::from_utf8_lossy(&summary.stdout).contains("owner_runs=0 owner_interrupted=0 read_only=true"));
+    assert!(!Command::new(exe).arg("bind-local-owner").arg(dir.path()).arg("local-owner").status()?.success());
     assert!(!Command::new(exe).arg("status").arg(dir.path()).output()?.status.success());
     // Hard crash leaves the socket. Never automatically unlink it on restart.
     daemon.0.kill()?;

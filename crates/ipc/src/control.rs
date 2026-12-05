@@ -1,5 +1,5 @@
 //! F00-R3 protobuf diagnostic subset. The checked-in .proto is the wire contract.
-//! No owner IDs, credentials, mutation or arbitrary text accepted by this surface.
+//! No owner claims, credentials, mutation or arbitrary text accepted by this surface.
 use crate::negotiate;
 use ai_domain::Version;
 use prost::Message;
@@ -12,7 +12,7 @@ const MAX_CAPABILITIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation { Unspecified = 0, Ping = 1, Status = 2 }
+pub enum Operation { Unspecified = 0, Ping = 1, Status = 2, OwnerSummary = 3 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum ResultCode { Unknown = 0, Ok = 1, Unavailable = 2 }
@@ -38,6 +38,8 @@ pub struct Reply {
     #[prost(enumeration = "ResultCode", tag = "2")] pub code: i32,
     #[prost(uint32, tag = "3")] pub schema_version: u32,
     #[prost(bool, tag = "4")] pub wal_enabled: bool,
+    #[prost(uint64, tag = "5")] pub owner_runs: u64,
+    #[prost(uint64, tag = "6")] pub owner_interrupted: u64,
 }
 
 #[derive(Debug)]
@@ -64,13 +66,13 @@ fn version(major: u32, minor: u32) -> Result<Version, ControlError> {
         u16::try_from(minor).map_err(|_| ControlError::Incompatible)?)
         .map_err(|_| ControlError::Incompatible)
 }
-fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 }
+fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 || op == Operation::OwnerSummary as i32 }
 
 pub fn negotiate_hello(hello: &ClientHello) -> Result<ServerHello, ControlError> {
     let v = negotiate(Version::V1, version(hello.major, hello.minor)?)
         .map_err(|_| ControlError::Incompatible)?;
     if hello.capabilities.len() > MAX_CAPABILITIES { return Err(ControlError::Invalid); }
-    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32]
+    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32, Operation::OwnerSummary as i32]
         .into_iter().filter(|op| hello.capabilities.contains(op)).collect();
     if capabilities.is_empty() { return Err(ControlError::Unsupported); }
     Ok(ServerHello { major: u32::from(v.major()), minor: u32::from(v.minor()), capabilities })
@@ -85,10 +87,14 @@ pub fn validate_request(hello: &ServerHello, request: &Request) -> Result<Operat
 
 pub fn validate_reply(op: Operation, reply: &Reply) -> Result<(), ControlError> {
     if !known(op as i32) || reply.operation != op as i32 { return Err(ControlError::Invalid); }
+    let no_counts = reply.owner_runs == 0 && reply.owner_interrupted == 0;
+    let no_schema = reply.schema_version == 0 && !reply.wal_enabled;
     match (op, ResultCode::try_from(reply.code)) {
-        (Operation::Ping, Ok(ResultCode::Ok)) if reply.schema_version == 0 && !reply.wal_enabled => Ok(()),
-        (Operation::Status, Ok(ResultCode::Ok)) if reply.schema_version > 0 => Ok(()),
-        (Operation::Status, Ok(ResultCode::Unavailable)) if reply.schema_version == 0 && !reply.wal_enabled => Ok(()),
+        (Operation::Ping, Ok(ResultCode::Ok)) if no_schema && no_counts => Ok(()),
+        (Operation::Status, Ok(ResultCode::Ok)) if reply.schema_version > 0 && no_counts => Ok(()),
+        (Operation::Status, Ok(ResultCode::Unavailable)) if no_schema && no_counts => Ok(()),
+        (Operation::OwnerSummary, Ok(ResultCode::Ok)) if no_schema && reply.owner_interrupted <= reply.owner_runs => Ok(()),
+        (Operation::OwnerSummary, Ok(ResultCode::Unavailable)) if no_schema && no_counts => Ok(()),
         _ => Err(ControlError::Invalid),
     }
 }

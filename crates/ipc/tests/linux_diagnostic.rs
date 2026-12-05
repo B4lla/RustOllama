@@ -9,7 +9,7 @@ fn private_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 fn pong(op: Operation) -> Reply {
-    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false }
+    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0 }
 }
 
 #[tokio::test]
@@ -86,5 +86,22 @@ async fn truncated_frame_never_dispatches() -> Result<(), ControlError> {
     sent?;
     assert!(result.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_intermediate_symlink_and_parent_component() -> Result<(), ControlError> {
+    let dir = private_dir()?;
+    let real = dir.path().join("real");
+    fs::create_dir(&real)?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+    let child = real.join("child");
+    fs::create_dir(&child)?;
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link)?;
+    assert!(linux::checked_directory(&link.join("child")).is_err());
+    assert!(linux::checked_directory(&child.join("..")).is_err());
+    assert!(linux::checked_directory(&child).is_ok());
     Ok(())
 }

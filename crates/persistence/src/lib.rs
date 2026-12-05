@@ -1,12 +1,14 @@
-//! F01 storage foundation. No listener or cross-user authentication is provided.
+//! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
 mod events;
+mod local_owner;
 mod cursors;
 mod product;
 mod settings;
 mod storage;
 
 pub use events::{EventRecord, RecoveryReport};
+pub use local_owner::OwnerSummary;
 pub use product::ProductPreferences;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -22,6 +24,7 @@ pub enum StoreError {
     MissingDatabase,
     UnsupportedSchema(i64),
     InvalidScope,
+    OwnerBinding,
     InvalidEvent,
     IntegerRange,
     Integrity,
@@ -37,6 +40,7 @@ impl fmt::Display for StoreError {
             Self::UnsafePath => f.write_str("unsafe or unsupported storage path"),
             Self::MissingDatabase => f.write_str("database does not exist; initialize explicitly"),
             Self::UnsupportedSchema(v) => write!(f, "unsupported schema version: {v}"),
+            Self::OwnerBinding => f.write_str("local owner already bound to another principal or owner"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),
             Self::IntegerRange => f.write_str("integer outside SQLite range"),

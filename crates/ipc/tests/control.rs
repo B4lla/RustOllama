@@ -30,7 +30,7 @@ fn unnegotiated_unknown_operations_and_invalid_reply_rejected() -> Result<(), Co
     for op in [0, 2, 99] {
         assert!(control::validate_request(&agreed, &Request { operation: op }).is_err());
     }
-    let mut reply = Reply { operation: 2, code: ResultCode::Ok as i32, schema_version: 2, wal_enabled: true };
+    let mut reply = Reply { operation: 2, code: ResultCode::Ok as i32, schema_version: 2, wal_enabled: true, owner_runs: 0, owner_interrupted: 0 };
     assert!(control::validate_reply(Operation::Ping, &reply).is_err());
     assert!(control::validate_reply(Operation::Status, &reply).is_ok());
     reply.code = ResultCode::Unavailable as i32;
@@ -69,5 +69,28 @@ async fn partial_async_reads() -> Result<(), ControlError> {
     let (sent, received) = tokio::join!(transmit, control::receive::<ServerHello>(&mut reader));
     sent?;
     assert_eq!(received?.capabilities, vec![1]);
+    Ok(())
+}
+
+#[test]
+fn owner_summary_is_optional_and_rejects_mixed_payloads() -> Result<(), ControlError> {
+    let agreed = control::negotiate_hello(&hello(1, 0, vec![1, 3]))?;
+    assert_eq!(agreed.capabilities, vec![1, 3]);
+    let old = control::negotiate_hello(&hello(1, 0, vec![1, 2]))?;
+    assert!(control::validate_request(&old, &Request { operation: 3 }).is_err());
+    let mut reply = Reply { operation: 3, code: ResultCode::Ok as i32, schema_version: 0,
+        wal_enabled: false, owner_runs: 2, owner_interrupted: 1 };
+    assert_eq!(reply.encode_to_vec(), [8, 3, 16, 1, 40, 2, 48, 1]);
+    assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_ok());
+    reply.owner_interrupted = 3;
+    assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_err());
+    reply.owner_interrupted = 1;
+    reply.code = ResultCode::Unavailable as i32;
+    assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_err());
+    reply.owner_runs = 0;
+    reply.owner_interrupted = 0;
+    assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_ok());
+    reply.schema_version = 3;
+    assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_err());
     Ok(())
 }

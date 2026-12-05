@@ -3,7 +3,8 @@ use fs2::FileExt;
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
+const MIGRATION_3: &str = include_str!("../migrations/0003_local_owner.sql");
 const MIGRATION_2: &str = include_str!("../migrations/0002_product_policy.sql");
 const MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const DATABASE: &str = "state.sqlite3";
@@ -89,7 +90,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
     let version = schema_version(pool).await?;
-    if !matches!(version, 1 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    if !matches!(version, 1 | 2 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -99,10 +100,18 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
     ] {
         sqlx::query(query).execute(pool).await?;
     }
-    if version == SCHEMA {
+    if version >= 2 {
         let values: Vec<(i64, i64)> = sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2").fetch_all(pool).await?;
         if !matches!(values.as_slice(), [(1, 0)] | [(1, 1)]) { return Err(StoreError::Integrity); }
         sqlx::query("SELECT owner_id,run_id,client_id,last_seq FROM event_cursor LIMIT 0").execute(pool).await?;
+    }
+    if version >= 3 {
+        let rows: Vec<(i64, i64, String)> = sqlx::query_as("SELECT singleton,linux_uid,owner_id FROM local_owner LIMIT 2").fetch_all(pool).await?;
+        match rows.as_slice() {
+            [] => {},
+            [(1, uid, owner)] if u32::try_from(*uid).is_ok() && ai_domain::OwnerId::parse(owner).is_ok() => {},
+            _ => return Err(StoreError::Integrity),
+        }
     }
     Ok(())
 }
@@ -125,7 +134,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     if version != 0 { return Err(StoreError::UnsupportedSchema(version)); }
     sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=2").execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=3").execute(&mut *tx).await?;
     tx.commit().await?;
     verify_schema(pool).await
 }
@@ -177,7 +187,7 @@ impl Instance {
         let pool = connect(&path, false).await?;
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
     }
-    /// Explicit additive upgrade of a trusted v1 lab database. Never migrates
+    /// Explicit additive upgrade of a trusted v1/v2 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
@@ -191,14 +201,17 @@ impl Instance {
         }.await;
         readonly.close().await;
         let version = checked?;
-        if version != 1 { return Err(StoreError::UnsupportedSchema(version)); }
+        if !matches!(version, 1 | 2) { return Err(StoreError::UnsupportedSchema(version)); }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
             let actual: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
-            if actual != 1 { return Err(StoreError::UnsupportedSchema(actual)); }
-            sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=2").execute(&mut *tx).await?;
+            if actual != version { return Err(StoreError::UnsupportedSchema(actual)); }
+            if actual == 1 {
+                sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
+            }
+            sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=3").execute(&mut *tx).await?;
             tx.commit().await?;
             integrity(&pool).await
         }.await;

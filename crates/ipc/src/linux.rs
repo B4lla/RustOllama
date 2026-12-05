@@ -1,14 +1,14 @@
 //! Linux same-UID local diagnostic transport, not a product authorization broker.
 //! Explicit trusted private directory; no Windows or remote fallback.
 use crate::control::{self, ClientHello, ControlError, Operation, Reply, Request, ServerHello};
-use std::{fs, future::Future, os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::{Path, PathBuf}, time::Duration};
+use std::{fs, future::Future, os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::{Component, Path, PathBuf}, time::Duration};
 use tokio::{net::{UnixListener, UnixStream}, time::timeout};
 
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
-fn local_uid() -> Result<u32, ControlError> {
+pub fn local_uid() -> Result<u32, ControlError> {
     let (a, _b) = UnixStream::pair()?;
     Ok(a.peer_cred()?.uid())
 }
@@ -22,7 +22,18 @@ pub fn checked_directory(dir: &Path) -> Result<PathBuf, ControlError> {
     if !input.is_dir() || input.uid() != uid || input.mode() & 0o077 != 0 {
         return Err(ControlError::Path);
     }
-    let canonical = fs::canonicalize(dir)?;
+    // Check the lexical path before canonicalizing: canonicalization alone
+    // silently follows intermediate symlinks and hides their existence.
+    let absolute = std::path::absolute(dir)?;
+    if absolute.components().any(|part| matches!(part, Component::ParentDir)) {
+        return Err(ControlError::Path);
+    }
+    for ancestor in absolute.ancestors() {
+        if !fs::symlink_metadata(ancestor)?.is_dir() {
+            return Err(ControlError::Path);
+        }
+    }
+    let canonical = fs::canonicalize(&absolute)?;
     let final_meta = fs::symlink_metadata(&canonical)?;
     if !final_meta.is_dir() || final_meta.uid() != uid || final_meta.mode() & 0o077 != 0 {
         return Err(ControlError::Path);
@@ -49,7 +60,11 @@ fn verify_peer(stream: &UnixStream, uid: u32) -> Result<(), ControlError> {
     Ok(())
 }
 
-pub struct AuthenticatedPeer(UnixStream);
+pub struct AuthenticatedPeer(UnixStream, u32);
+impl AuthenticatedPeer {
+    /// UID was obtained from SO_PEERCRED and matched to the local UID.
+    pub fn uid(&self) -> u32 { self.1 }
+}
 
 pub struct Listener {
     socket: UnixListener,
@@ -76,7 +91,7 @@ impl Listener {
     pub async fn accept(&self) -> Result<AuthenticatedPeer, ControlError> {
         let (stream, _) = self.socket.accept().await?;
         verify_peer(&stream, self.uid)?;
-        Ok(AuthenticatedPeer(stream))
+        Ok(AuthenticatedPeer(stream, self.uid))
     }
 }
 impl Drop for Listener {
