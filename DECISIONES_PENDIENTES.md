@@ -175,3 +175,18 @@ ADR-011 documenta la decisión provisional. No se ha elegido SDK MCP, formato de
 | D90 | Aceptación y pruebas | SSRF/rebinding/redirects reales en red controlada, conexiones IPv4/IPv6, off efectivo, contenido hostil, fuga de IPC, localhost, cierre y consumo Windows, cancelación, pruebas end-to-end con F05/F09/F06 y UI. Sin evidencia de seguridad en runtime. |
 
 ADR-012 documenta las restricciones deliberadas del laboratorio. No se ha decidido proveedor de búsqueda ni transporte ni política de dominios definitiva; F05/F09 bloquean F11 de producto.
+
+## F12 — Gateway multiproveedor y cuentas (0.0.13)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D91 | Interfaces y lifecycle | Contratos async de `InferenceProvider`/`AgentProvider`, selección y descubrimiento de adapters, versiones oficiales, lazy start/TTL, streaming, backpressure, shutdown, errores, dependencias sidecar, no doble harness. No se decide SDK ni se crea transporte. |
+| D92 | Identidad, scopes y cuentas | Registro durable de IDs internos, mapping a identidades nativas, perfiles personal/profesional, consentimiento, múltiples cuentas, scopes por workspace/chat, revocación concurrente, expiración/refresh, reloj fiable y aislamiento de directorios soportado por proveedor. El lab usa snapshots exactos no autenticados. |
+| D93 | Vault y autenticación | OS vault y flujo oficial por proveedor/distribución, logout/revoke, almacenamiento de referencias y credenciales, auditoría redacted, F12a grants por operación/node/job, prevención de replay, no cookies/tokens de terceros ni reparto de cuotas. No se asume soporte de suscripción. |
+| D94 | Negociación | Versión real del adapter/proveedor, revisión confiable, mapping IDs y esfuerzos nativos, capacidades parciales, TTL, actualización, UI unknown/unsupported, pruebas por modalidad. Caps de 32 esfuerzos y 65.536 eventos sólo defensivos provisionales. |
+| D95 | Sesiones y handoff | Registro thread/run único y durable, binding/revisión, renovación segura, restart/resume/fork, autorización de contexto resumido y transferencia cloud, aislamiento F12b y control de efectos en curso al revocar. Las referencias no verifican identidad ni autorización. |
+| D96 | Eventos y privacidad | Versiones de eventos nativos, normalización, correlación, payloads acotados, redacción/secret canaries, almacenamiento de evidencia, orden/replay/recovery, diffs/approvals y cancelación real. No capturar razonamiento privado. No se conservan payloads nativos. |
+| D97 | Uso, cuotas y coste | Semántica delta/cumulative/final, ventanas/reset/units, cuentas y scopes, moneda y precisión, pricing y datos reales/estimados/N/D, budgets y enforcement por workspace/cuenta, API vs suscripción, sin deducir saldo ni esquivar cuotas. No se calculan costes ni se agregan buckets. |
+| D98 | Aceptación y pruebas | Resolver toolchain, tests del contrato, adapters simulados completos, al menos un proveedor real permitido, dos perfiles, concurrencia, revocación, cambio de cuenta, rate limits/401/429, cancelación, no fuga en logs, medición de procesos idle y recursos. F01/F06/F07 abiertas; F12a/F12b gates adicionales. |
+
+ADR-013 describe decisiones de laboratorio. No se ha elegido modalidad de login, versión upstream, representación monetaria, mecanismo de aislamiento o límites de producto. F12 no está cerrada.

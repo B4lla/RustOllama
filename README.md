@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.12 · F11 laboratorio de política web, sobre F00–F10 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.13 · F12 laboratorio de gateway multiproveedor, sobre F00–F11 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -151,3 +151,14 @@ cargo test --locked -p ai-tool-broker --test web_policy
 ```
 
 Ver `docs/web-policy-lab.md`, ADR-012 y D83–D90. F11/F11a/F11b/F11c siguen abiertas; F05/F09 impiden integración. Sin validación Rust ni evidencia de protección SSRF efectiva.
+
+## Nuevo: gateway multiproveedor (F12, laboratorio)
+
+`ai-provider-gateway` fija cuenta, owner/workspace/proyecto/chat, modelo y modo durante el run, distingue harness host/nativo, comprueba capabilities de tres estados y esfuerzos negociados, revalida snapshots y separa los threads al cambiar selección. Eventos de sólo referencia con correlación y secuencia; cancelación solicitada no equivale a efectiva. Observaciones de uso y ventanas de cuota preservan atribución y valores desconocidos. No hay credenciales, adapters, tráfico, costes calculados ni reanudación real.
+
+```sh
+cargo test --locked -p ai-provider-gateway --test gateway
+cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
+```
+
+Ver `docs/provider-gateway-lab.md`, ADR-013 y D91–D98. 16 tests Rust escritos, no ejecutados. F12/F12a/F12b abiertas; F01/F06/F07 bloquean F12 de producto.
