@@ -1,4 +1,6 @@
-//! Pure F00 protocol primitives. No listener, authentication or wire format yet.
+//! F00 protocol primitives and bounded byte framing; no listener or authentication.
+pub mod frame;
+
 use ai_domain::{OwnerId, RunEvent, RunId, Version};
 use std::{error::Error, fmt};
 

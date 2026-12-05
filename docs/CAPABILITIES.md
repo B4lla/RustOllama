@@ -1,11 +1,11 @@
-# Matriz de capacidades · F01-R2/0.0.28
+# Matriz de capacidades · F00-R2/F01-R2/0.0.29
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
-| Contratos / cursor IPC | Escrito, in-memory | Tests escritos, sin ejecutar; sin transporte ni auth |
+| Contratos / framing IPC | Codec u32 BE, I/O acotado y cursor en memoria | 5 tests nuevos escritos; sin Rust, protobuf, listener ni auth |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |
 | CI Windows / Linux | Configurado | No ejecutado |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |

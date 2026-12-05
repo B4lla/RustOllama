@@ -1,0 +1,3 @@
+# ADR-029 — F00-R2: byte framing (D04)
+
+Implemented reusable `ai-ipc::frame` functions over `Read`/`Write`. Exact u32 BE length, maximum control payload 4 MiB, blob chunk 256 KiB. Header validated before allocating, allocation error typed, clean EOF distinct from partial header/body, read/write short I/O supported. Empty frames rejected as invalid control/blob payload; a failed/invalid frame poisons the stream, no resync. The negotiated protocol must determine frame kind and authenticate the peer, not the untrusted payload. Transport owns timeouts, batching/flush and connection closure. No protobuf schema/decoder or listener, no authentication, no external dependencies. Tests written (including Unix stream pair), not executed; F00 and F01 remain open.

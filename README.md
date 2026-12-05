@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.28 · F01-R2: decisiones aprobadas, migración y replay durable, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.29 · F00-R2 framing IPC y F01-R2 decisiones aprobadas, migración y replay durable, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- `ai-ipc::frame`: lectura/escritura de frames u32 BE acotados, sin protobuf, autenticación ni listener. Pruebas Rust escritas, no ejecutadas.
 
 - R2 aprobado íntegro en `RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md`; licencia Apache-2.0 para código propio; distribución privada y Git local. D212+ conservadas. Sin API facturable ni activación externa autorizada.
 - Esquema 2: preferencia persistente de autoarranque (por defecto off), inspección `policy`, migración explícita `upgrade`, replay/ACK durable por owner/run/client. No son credenciales. Rust sin compilar.
@@ -45,7 +47,7 @@ cargo run --locked -p ai-daemon -- status .local-restore
 cargo run --locked -p ai-daemon -- serve .local-data
 ```
 
-`serve` conserva el lock hasta Ctrl+C. Desde otra terminal, `status .local-data` debe fallar mientras `serve` tenga la lease. No abrir el DB desde otro proceso ni copiar WAL manualmente. Para Windows, crear tres carpetas nuevas privadas dentro del perfil de usuario (ACL revisada manualmente), sustituir rutas y ejecutar los mismos `cargo run` con PowerShell. No usar red, NAS, carpeta compartida, ancestros no confiables ni restaurar copias no confiables. El estado de Windows sigue sin probar. Se exige un directorio ya existente y privado; no hay ruta de producto decidida. `init` y `restore` no reemplazan datos, ni backup sobrescribe un fichero. Si la inicialización falla, examinar el directorio; no se borra automáticamente.
+`serve` conserva el lock hasta Ctrl+C. Desde otra terminal, `status .local-data` debe fallar mientras `serve` tenga la lease. No abrir el DB desde otro proceso ni copiar WAL manualmente. Para Windows, crear tres carpetas nuevas privadas dentro del perfil de usuario (ACL revisada manualmente), sustituir rutas y ejecutar los mismos `cargo run` con PowerShell. No usar red, NAS, carpeta compartida, ancestros no confiables ni restaurar copias no confiables. El estado de Windows sigue sin probar. Se exige un directorio ya existente y privado; R2 ha fijado rutas de producto por plataforma; el CLI sigue usando una ruta explícita de laboratorio. `init` y `restore` no reemplazan datos, ni backup sobrescribe un fichero. Si la inicialización falla, examinar el directorio; no se borra automáticamente.
 
 ### Migración y replay offline (F01-R2)
 
@@ -61,7 +63,7 @@ Ruta de fixtures nueva. Datos sintéticos, no benchmark. Consulte `docs/performa
 
 ## Qué falta y por qué
 
-Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. No se ha elegido el framework ni protocolo. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. Desde 0.0.9 se incluye Git local (`develop`), sin remoto ni push. El historial comienza con una importación del ZIP F07; no representa commits históricos anteriores.
+Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. GPUI preferente/Floem alternativa y protobuf con framing u32 BE adoptados por R2; todavía sin spike de UI ni transporte autenticado. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. Desde 0.0.9 se incluye Git local (`develop`), sin remoto ni push. El historial comienza con una importación del ZIP F07; no representa commits históricos anteriores.
 
 
 ## Nuevo: probe de inferencia local (F00c/F02, laboratorio)

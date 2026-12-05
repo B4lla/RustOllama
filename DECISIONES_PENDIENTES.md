@@ -417,3 +417,11 @@ ADR-027: no se cambian schema ni dependencias. F00 y F01 abiertas.
 | D218 | IMPLEMENTACIÓN/EVIDENCIA | Autoarranque solicitado es sólo preferencia; registrar/activar servicio de forma autorizada, reconciliar estado real y cierre de UI con leases. Backups A4 siguen sin cifrado ni scheduler. |
 
 ADR-028. No son aprobaciones generales nuevas. D01–D211 mantienen su estado de implementación/evidencia en R2, D212–D215 siguen abiertos.
+
+## F00-R2 — Framing de bytes (0.0.29)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D219 | IMPLEMENTACIÓN/EVIDENCIA | Protobuf schema/decoder y versión fijada; mensajes hello/request/reply/event, capabilities, tipo de frame negociado, deadlines de transporte, límites globales/por peer, auth Named Pipe/UDS, fuzz y pruebas físicas. El codec escrito sólo encuadra bytes. |
+
+ADR-029. La decisión D04 está adoptada, su gate sigue abierto.
