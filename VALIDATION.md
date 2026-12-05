@@ -1,23 +1,22 @@
-# Validación — 0.0.25 / F24 laboratorio de estrategias experimentales
+# Validación — 0.0.26 / F25 auditoría preliminar
 
-F00–F24 abiertas. F24 requiere F21/F23/F23a y gates previos; no conectar a runtime, daemon, scheduler ni data plane. PLAN.md V6 permanece idéntico. ADR-025 y D195–D203 documentan alcance provisional. F23/F24 opcionales para release.
+F00–F25 abiertas. PLAN.md V6 idéntico. ADR-026 y D204–D211 registran el alcance provisional. No existe release estable ni autorización para publicar.
 
 | Comprobación | Resultado real |
 |---|---|
-| Entrega F23 | PASS: SHA256SUMS original, Git fsck, plan idéntico |
-| Manifests y estructura | PASS: 19 Cargo.toml, Bash syntax, diff whitespace |
-| F24 Rust | 15 tests escritos; no compilados ni ejecutados |
-| Regresiones independientes anteriores | PASS: 12 scripts anteriores, no ejecutan Rust |
-| F24 oráculo sintético | PASS: razones, comparación KV, TTFT y umbrales de tiempo; no Rust ni inferencia |
+| Entrega F24 de entrada | PASS: SHA256SUMS original, Git fsck |
+| Regresiones independientes anteriores | PASS: 13 scripts anteriores; no ejecutan Rust |
+| Herramienta F25 | PASS: 13 pruebas Python, incluidas alteración de bytes, cobertura, alias, rutas, links, modos Git, JSON, gates y Git real temporal |
+| Gate inventory | 84 registros: 77 revisión requerida, 3 revisión condicional por proveedor, 4 opcionales |
 | `bash scripts/validate.sh` | BLOQUEADO (127): Cargo no disponible |
-| fmt, clippy, build, tests Rust, lockfile, CI | NO EJECUTADOS |
-| Estrategias reales, calidad, energía, estabilidad, runtime/modelo, enlace, KV y MoE | NO IMPLEMENTADOS / NO VALIDADOS |
+| Lockfile vigente, fmt/clippy/tests/build Rust, CI, Windows | NO EJECUTADOS; lockfile ausente |
+| Auditoría de dependencias, secrets, SBOM, firma, seguridad real, hardware, UI, soak, evals e instaladores | NO EJECUTADOS / NO IMPLEMENTADOS según superficie |
 
 ## Reproducción
 
-1. `for f in scripts/validation/*.py; do python "$f" || exit 1; done`.
-2. `cargo generate-lockfile` y revisar resolución/MSRV; `cargo fmt --all`; `cargo test --workspace --locked`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo build --workspace --release --locked`.
-3. `cargo test --locked -p ai-performance --test experiments`. Ver `docs/experiments-lab.md` para evidencia física pendiente. No activa ninguna estrategia.
-4. `git log --oneline`; `git status --short`; `git remote -v`; `git fsck --full`; `sha256sum -c SHA256SUMS` (excluye `.git` y a sí mismo).
+1. `for f in scripts/validation/*.py; do python -B "$f" || exit 1; done`.
+2. Desde el checkout limpio: `python -B scripts/release_preflight.py`. Código 1 significa diagnóstico válido pero release bloqueada; 2, diagnóstico inválido. Nunca éxito de publicación en esta versión.
+3. `git log --oneline`; `git status --short`; `git remote -v`; `git fsck --full`; `sha256sum -c SHA256SUMS`.
+4. Resolver F00 y revisar lockfile antes de ejecutar `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo build --workspace --release --locked` en Windows/Linux.
 
-El contrato no autentica recibos ni acredita soporte; el host debe asegurar identidad, igualdad de trabajo, mediciones y gates. Política explícita de caller, sin defaults de producto; la regla de MoE en 1GbE es conservadora y provisional. Ninguna estrategia está activada. Evidencias: `docs/evidence/f24/`; anterior en `docs/evidence/f23/VALIDATION.md`. Identidad Git técnica provisional heredada, sin remoto/push.
+Evidencia independiente: `docs/evidence/f25/`; validación anterior archivada en `docs/evidence/f24/VALIDATION.md`. Hallazgos y acciones: `docs/security/RELEASE_AUDIT.md`. Identidad Git técnica provisional heredada, sin remoto/push. No se ha modificado el runtime. El preflight de fuentes no autentica al autor, no verifica seguridad de producto y no acepta recibos como aprobación.

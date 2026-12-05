@@ -1,0 +1,678 @@
+{
+  "schema": 1,
+  "version": "0.0.26",
+  "gates": [
+    {
+      "id": "F00",
+      "title": "Investigación, repositorio y contratos",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F00a",
+      "title": "Comparativa UI nativa y ADR, baseline RAM/VRAM/CPU/latencia",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F00b",
+      "title": "Estudio repos, licencias, issues y versionado de runtimes",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F00c",
+      "title": "Spike llama.cpp local y RPC básico; identificar bloqueo CUDA+Arc temprano",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F01",
+      "title": "Desktop, daemon y persistencia",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F01a",
+      "title": "Lazy startup, idle shutdown, IPC incremental, medición árbol completo",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F01b",
+      "title": "Multiproyecto y multichat local, scheduling, aislamiento de sesiones y memoria, stress de pestañas",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F01c",
+      "title": "Journal, timeline y búsqueda; redacción, persistencia, replay, cuotas y rendimiento",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F02",
+      "title": "Inferencia local y API básica",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F02a",
+      "title": "Carga fría/caliente, lifecycle, cache, KV, eviction y GPU budget",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F03",
+      "title": "Catálogo y almacenamiento de modelos",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F04",
+      "title": "Workspaces, proyectos y archivos",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F04a",
+      "title": "Editor/diff/terminal nativos virtualizados y pruebas de archivos grandes",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F04b",
+      "title": "Revisiones locales sin Git, CAS, watcher, snapshots y overlays, integración de parches y conflictos",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F04c",
+      "title": "Editor nativo con tabs/splits/explorer/búsqueda, buffers, cambios externos y referencias chat→archivo; sin WebView al abrir código",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F04d",
+      "title": "diagramas y visualizaciones",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F05",
+      "title": "Terminal, ejecución y permisos base",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F06",
+      "title": "Harness de agente local",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F06a",
+      "title": "Harness con políticas, anti-loop, grounding, tool validation, checkpoints y evals base",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F06b",
+      "title": "contrato y renderer",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F06c",
+      "title": "Question Broker",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F07",
+      "title": "Motor y visualizador de contexto",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F07a",
+      "title": "Context ledger, compactación selectiva, pinning, preview, recuperación y evaluación de retención",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F07b",
+      "title": "Política y UI de compactación manual/automática por chat/modelo, validación 400k vs ventana, métricas y anti-thrashing; local + mocks",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F08",
+      "title": "Git, ramas, worktrees y PR",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F08a",
+      "title": "Diff sin Git y con Git/PR, hunks, revisión por run/autor, rollback seguro, conflicto de patch remoto, test sobre snapshot",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F09",
+      "title": "Adjuntos, indexación y selección de contexto",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F10",
+      "title": "Skills, instrucciones, MCP y comandos",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F10a",
+      "title": "Skill Studio: crear/editar/importar/exportar, scope, validación, progressive disclosure y pruebas de no ejecución automática",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F10b",
+      "title": "Toolset por conversación, búsqueda diferida, políticas, schemas/versiones, bloqueo Off y ahorro de tokens medido; adapter para locales y externos autorizados",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F11",
+      "title": "Navegador integrado y acceso a Internet",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F11a",
+      "title": "Browser-host aislado, cierre/liberación y pruebas de seguridad/consumo",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F11b",
+      "title": "Browser tabs/preview local y aislamiento, reapertura/cierre de host; integración editor/browser sin privilegios web",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F11c",
+      "title": "artefactos avanzados",
+      "scope": "optional",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F12",
+      "title": "Gateway multiproveedor y cuentas",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F12a",
+      "title": "Credential Broker local, GCM/credenciales oficiales, grants, revocación y pruebas de no fuga",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F12b",
+      "title": "Sesiones híbridas y cuentas aisladas, límites, switching y contexto autorizado",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F13",
+      "title": "Integración Codex nativa",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F13a",
+      "title": "Codex real: compacción manual, umbral nativo o fallback documentado, eventos, restart/resume y toolset según soporte",
+      "scope": "provider_conditional",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F14",
+      "title": "Integración Claude nativa",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F14a",
+      "title": "Claude real: compact manual/auto, precedencia, límites y toolset según superficie oficial; no asumir soporte SDK",
+      "scope": "provider_conditional",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F15",
+      "title": "Subagentes, delegación y memoria",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F15a",
+      "title": "Contratos de delegación, planner remote-first, agregador y pruebas con mock/local",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F15b",
+      "title": "Model Router, elección manual/auto, perfiles y evaluación de selección",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F15c",
+      "title": "Bridge MCP y ahorro medido, pruebas de retorno/cancelación/fallback, adapter por proveedor",
+      "scope": "provider_conditional",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F15d",
+      "title": "orquestación y adapters",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F16",
+      "title": "Programación y automatizaciones",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F17",
+      "title": "Marketplace y ajustes avanzados",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F17a",
+      "title": "Catálogo de conectores, instalar/importar, conectar OAuth/key, varias cuentas, scope, revocación y catálogo offline; verificar los cinco proveedores iniciales individualmente",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F17b",
+      "title": "Proxy MCP para workers/proveedores, grants, audit, fallos OAuth, update/rollback, seguridad producción y no fuga; test de desconexión y cambio de permisos",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F18",
+      "title": "Node Agent y descubrimiento de hardware",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F18a",
+      "title": "Windows native + LXC no privilegiado, resource caps, detección real",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F19",
+      "title": "Plano de control, emparejamiento y telemetría",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F19a",
+      "title": "Interfaces múltiples, route selection y perfiles 1GbE/directo futuro",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F19b",
+      "title": "Ejecución de subagentes reales en Intel/Optiplex, leases, artefactos, resiliencia y benchmark end-to-end",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F19c",
+      "title": "Sync remoto incremental 1GbE, mirrors, snapshots y reconexión; gate sin Git",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F19d",
+      "title": "Remote Test Runner con revisión fijada y resultados stale; Windows y Linux",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F19e",
+      "title": "Grants por nodo, broker remoto restringido, pruebas de revocación y egress",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F20",
+      "title": "Inferencia distribuida por capas",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F20a",
+      "title": "Layer split, cache de tensores, instrumentación bytes/token y pruebas de fallos",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F21",
+      "title": "Benchmark Engine, planificación y memoria",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F21a",
+      "title": "Scheduler basado en mediciones, exclusión nodo lento, calidad y capacidad",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F22",
+      "title": "Intel Arc y NPU OpenVINO",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F23",
+      "title": "Optimizaciones y transportes avanzados",
+      "scope": "optional",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F23a",
+      "title": "Evaluación stage pipeline solo si RPC no alcanza gates; transporte 10G cuando hardware exista",
+      "scope": "optional",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F24",
+      "title": "Estrategias experimentales avanzadas",
+      "scope": "optional",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F25",
+      "title": "Seguridad integral, resiliencia, evaluaciones y entrega",
+      "scope": "required_review",
+      "state": "partial",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F25a",
+      "title": "Gates de consumo y regresión de todas las funciones, soak, memoria de procesos hijos, UI y GPU",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F25b",
+      "title": "Auditoría de robustez, seguridad, ataques de tools y concurrencia; evals A/B",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F25c",
+      "title": "Soak multiproyecto, historial grande, uso concurrente y cumplimiento presupuestos V2",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F25d",
+      "title": "Auditoría integrada: seguridad, rendimiento, historia, context evals, concurrency y compatibilidad declarada",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "F25e",
+      "title": "auditoría V6",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "PENDIENTE.md"
+    },
+    {
+      "id": "BUILD",
+      "title": "Toolchain, lockfile versionado y revisado, fmt/clippy/tests/build Windows y Linux",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "DEPENDENCIES",
+      "title": "Auditoría de dependencias, licencias, SBOM y revisión de secretos",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "IDENTITY",
+      "title": "IPC, identidad OS, ACL, aislamiento, vault y grants revocables",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "EXECUTION",
+      "title": "Sandbox, árbol de procesos, egress, SSRF, autorización y no replay de efectos",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "RECOVERY",
+      "title": "Fallos runtime/nodo/driver, circuit breakers, budgets, deadlines, cancelación, backups y migraciones",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "PERFORMANCE",
+      "title": "Presupuestos §13, idle 30 min, soak 8h, 20 ciclos, 100 turnos y 10k mensajes; hijos/GPU y latencia",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "EVALS",
+      "title": "Edición, tests, Git, búsqueda, permisos, inyección, anti-loop, compacción, jobs, adjuntos, churn y OOM",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "HARDWARE",
+      "title": "Tres equipos, capacidades efectivas, pruebas físicas Windows/Linux, delegación independiente",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "INTERACTION",
+      "title": "UI responsive/teclado/accesibilidad, diagramas, preguntas, recuperación y pruebas por modelo/proveedor",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "RELEASE",
+      "title": "Instalador, CLI, node agent, LXC/OCI, code signing, actualización verificada y rollback",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "PRIVACY",
+      "title": "Offline local, cloud opt-in, telemetría no enviada por defecto, logs redactados y export opcional",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    },
+    {
+      "id": "REVIEW",
+      "title": "Aceptación documentada, limitaciones publicadas y ningún pendiente crítico sin evidencia",
+      "scope": "required_review",
+      "state": "open",
+      "source": "PLAN.md",
+      "review": "docs/security/RELEASE_AUDIT.md"
+    }
+  ]
+}

@@ -379,3 +379,18 @@ ADR-024 documenta el alcance provisional, no una política de producción.
 | D203 | Gates | F21/F23/F23a y previos; compilar Rust y validar estrategias por separado en hardware. F24 opcional para release, no cerrar F25 por tener laboratorio. |
 
 ADR-025 registra el alcance provisional, no una política de producto.
+
+## F25 — Auditoría de release (0.0.26)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D204 | Release | Alcance por plataforma/proveedor, excepciones aprobadas y autoridad de aceptación; no redefinir P0/P1 ni excluir sin revisión. |
+| D205 | Evidencia | Formato, procedencia, identidad de revisión/build/hardware, firma, retención, redacción y verificación independiente; no aceptar recibos arbitrarios. |
+| D206 | Build | Lockfile vigente, MSRV, resolución, CI real Windows/Linux, herramientas upstream, licencias y redistribución. |
+| D207 | Suministro | Herramientas/versiones para SBOM, vulnerabilidades, secretos, firmas, claves, trust root, actualización y rollback. |
+| D208 | Seguridad | Entornos de prueba, aislamiento OS, credenciales autorizadas, threat model por superficie, adversarial, egress y no replay de efectos. |
+| D209 | Evals | Corpus, modelos, proveedores, scoring, tolerancias y calidad A/B, anti-loop, interacciones V6 y recuperación; sin resultados inventados. |
+| D210 | Rendimiento | Protocolo de medición física §13, baseline, repetición, soak y aprobación de regresiones; no modificar presupuestos. |
+| D211 | Distribución | Instaladores, CLI/node agent/LXC/OCI, canal, compatibilidad de protocolo, migraciones y backup/restore, soporte y documentación. |
+
+ADR-026: diagnóstico local sin autoridad de publicación. F25 no cerrada.

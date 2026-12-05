@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.25 · F24 laboratorio de estrategias experimentales, sobre F00–F23 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.26 · F25 auditoría preliminar de release, sobre F00–F24 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -294,3 +294,14 @@ cargo test --locked -p ai-performance --test experiments
 ```
 
 15 tests Rust escritos, no ejecutados. Ver `docs/experiments-lab.md`, ADR-025 y D195–D203. F24 abierta; F21/F23/F23a bloquean integración. F23/F24 son opcionales para release.
+
+## Nuevo: auditoría de release (F25, preliminar)
+
+Inventario de 84 gates (26 fases, 46 microfases y 12 controles transversales), nueve hallazgos de revisión y comprobador offline de integridad/aceptación. No hay publicación estable ni aprobación automatizada. Python es sólo herramienta de desarrollo.
+
+```sh
+python -B scripts/validation/f25_preflight_contract.py
+python -B scripts/release_preflight.py
+```
+
+El segundo comando devuelve 1 si el diagnóstico es válido pero release bloqueada, 2 si el diagnóstico no es válido. No ejecutar como pipeline de publicación. Ver `docs/security/RELEASE_AUDIT.md`, ADR-026 y D204–D211. Prioridad siguiente: volver a F00/F00a/F00b y lockfile/build; después gates de seguridad e integración.

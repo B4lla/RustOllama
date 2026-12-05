@@ -51,3 +51,7 @@ Una ficha de catálogo nunca es autorización ni prueba de procedencia. No ejecu
 ## F19 — Plano de control (laboratorio)
 
 Huellas, confirmaciones, sesiones, endpoints, métricas y grants son recibos del host confiable; no son prueba criptográfica ni se aceptan desde wire. Riesgos pendientes: MITM/pairing, replay entre reinicios, rotación y revocación, spoofing de métricas, binding/rutas asimétricas, IPv6 scope, flood, exposición RPC y egress de artefactos. No abrir listeners ni túneles ni usar el registro como autorización efectiva. TTL/epoch/lease se comprueban en memoria con reloj del host; incertidumbre preservada hasta confirmación exacta. Revocar control no acredita parada de datos. Gates: mTLS y autorización por mensaje, trust store, fencing durable, firewall, túnel independiente, caps y pruebas adversariales y físicas F18/F19a. D151–D159.
+
+## F25 — Preflight de entrega (no autoridad de publicación)
+
+El manifiesto SHA256 sólo demuestra coincidencia de bytes, no firma ni confianza. El diagnóstico de fuente requiere un checkout privado sin escritores concurrentes, rechaza links/reparse points y entradas Git no regulares, y no imprime contenido ante fallos. No es una frontera frente a repos hostiles, ni verifica secretos, binarios, dependencias o recibos. No existe intake de evidencia firmada ni aprobación estable en esta versión; los estados sintéticos no habilitan nada. Ver `RELEASE_AUDIT.md` y ADR-026.
