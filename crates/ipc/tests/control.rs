@@ -12,7 +12,7 @@ fn exact_wire_fixture_and_negotiation() -> Result<(), ControlError> {
     assert_eq!(input.encode_to_vec(), [8, 1, 16, 3, 26, 3, 1, 2, 99]);
     let agreed = control::negotiate_hello(&input)?;
     assert_eq!(agreed.encode_to_vec(), [8, 1, 26, 2, 1, 2]);
-    assert_eq!(control::validate_request(&agreed, &Request { operation: 2 })?, Operation::Status);
+    assert_eq!(control::validate_request(&agreed, &Request { operation: 2, ..Default::default() })?, Operation::Status);
     Ok(())
 }
 
@@ -28,9 +28,9 @@ fn incompatible_or_no_common_capability_rejected() {
 fn unnegotiated_unknown_operations_and_invalid_reply_rejected() -> Result<(), ControlError> {
     let agreed = control::negotiate_hello(&hello(1, 0, vec![1]))?;
     for op in [0, 2, 99] {
-        assert!(control::validate_request(&agreed, &Request { operation: op }).is_err());
+        assert!(control::validate_request(&agreed, &Request { operation: op, ..Default::default() }).is_err());
     }
-    let mut reply = Reply { operation: 2, code: ResultCode::Ok as i32, schema_version: 2, wal_enabled: true, owner_runs: 0, owner_interrupted: 0 };
+    let mut reply = Reply { operation: 2, code: ResultCode::Ok as i32, schema_version: 2, wal_enabled: true, owner_runs: 0, owner_interrupted: 0, replay: None };
     assert!(control::validate_reply(Operation::Ping, &reply).is_err());
     assert!(control::validate_reply(Operation::Status, &reply).is_ok());
     reply.code = ResultCode::Unavailable as i32;
@@ -77,9 +77,9 @@ fn owner_summary_is_optional_and_rejects_mixed_payloads() -> Result<(), ControlE
     let agreed = control::negotiate_hello(&hello(1, 0, vec![1, 3]))?;
     assert_eq!(agreed.capabilities, vec![1, 3]);
     let old = control::negotiate_hello(&hello(1, 0, vec![1, 2]))?;
-    assert!(control::validate_request(&old, &Request { operation: 3 }).is_err());
+    assert!(control::validate_request(&old, &Request { operation: 3, ..Default::default() }).is_err());
     let mut reply = Reply { operation: 3, code: ResultCode::Ok as i32, schema_version: 0,
-        wal_enabled: false, owner_runs: 2, owner_interrupted: 1 };
+        wal_enabled: false, owner_runs: 2, owner_interrupted: 1, replay: None };
     assert_eq!(reply.encode_to_vec(), [8, 3, 16, 1, 40, 2, 48, 1]);
     assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_ok());
     reply.owner_interrupted = 3;
@@ -92,5 +92,27 @@ fn owner_summary_is_optional_and_rejects_mixed_payloads() -> Result<(), ControlE
     assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_ok());
     reply.schema_version = 3;
     assert!(control::validate_reply(Operation::OwnerSummary, &reply).is_err());
+    Ok(())
+}
+
+#[test]
+fn replay_requires_negotiated_valid_labels_and_rejects_mixed_reply() -> Result<(), ControlError> {
+    use ai_ipc::control::{ReplayEvent, ReplayMetadata};
+    let agreed = control::negotiate_hello(&hello(1, 0, vec![1, 4]))?;
+    let mut request = Request { operation: 4, run_id: "run".into(), client_id: "ui".into() };
+    assert_eq!(control::validate_request(&agreed, &request)?, Operation::ReplayNext);
+    request.client_id.clear();
+    assert!(control::validate_request(&agreed, &request).is_err());
+    request.operation = 1;
+    assert!(control::validate_request(&agreed, &request).is_err());
+    let mut reply = Reply { operation: 4, code: 1, replay: Some(ReplayMetadata { acknowledged: 1,
+        next: Some(ReplayEvent { sequence: 2, timestamp_ms: 102, state: "preparing".into() }) }), ..Default::default() };
+    assert!(control::validate_reply(Operation::ReplayNext, &reply).is_ok());
+    reply.replay.as_mut().ok_or(ControlError::Invalid)?.acknowledged = 2;
+    assert!(control::validate_reply(Operation::ReplayNext, &reply).is_err());
+    reply.code = 2;
+    assert!(control::validate_reply(Operation::ReplayNext, &reply).is_err());
+    reply.replay = None;
+    assert!(control::validate_reply(Operation::ReplayNext, &reply).is_ok());
     Ok(())
 }

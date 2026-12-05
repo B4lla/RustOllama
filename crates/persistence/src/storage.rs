@@ -3,7 +3,8 @@ use fs2::FileExt;
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
+const MIGRATION_4: &str = include_str!("../migrations/0004_replay_grants.sql");
 const MIGRATION_3: &str = include_str!("../migrations/0003_local_owner.sql");
 const MIGRATION_2: &str = include_str!("../migrations/0002_product_policy.sql");
 const MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
@@ -90,7 +91,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
     let version = schema_version(pool).await?;
-    if !matches!(version, 1 | 2 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    if !matches!(version, 1 | 2 | 3 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -112,6 +113,9 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
             [(1, uid, owner)] if u32::try_from(*uid).is_ok() && ai_domain::OwnerId::parse(owner).is_ok() => {},
             _ => return Err(StoreError::Integrity),
         }
+    }
+    if version >= 4 {
+        sqlx::query("SELECT owner_id,run_id,client_id,revoked FROM replay_grant LIMIT 0").execute(pool).await?;
     }
     Ok(())
 }
@@ -135,7 +139,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=3").execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=4").execute(&mut *tx).await?;
     tx.commit().await?;
     verify_schema(pool).await
 }
@@ -187,7 +192,7 @@ impl Instance {
         let pool = connect(&path, false).await?;
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
     }
-    /// Explicit additive upgrade of a trusted v1/v2 lab database. Never migrates
+    /// Explicit additive upgrade of a trusted v1/v2/v3 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
@@ -201,7 +206,7 @@ impl Instance {
         }.await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2) { return Err(StoreError::UnsupportedSchema(version)); }
+        if !matches!(version, 1 | 2 | 3) { return Err(StoreError::UnsupportedSchema(version)); }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
@@ -210,8 +215,9 @@ impl Instance {
             if actual == 1 {
                 sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
             }
-            sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=3").execute(&mut *tx).await?;
+            if actual < 3 { sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?; }
+            sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=4").execute(&mut *tx).await?;
             tx.commit().await?;
             integrity(&pool).await
         }.await;
@@ -244,12 +250,12 @@ impl Instance {
         if fs::canonicalize(parent)? == fs::canonicalize(&self.directory)? {
             return Err(StoreError::UnsafePath);
         }
-        snapshot(&self.pool, destination).await
+        snapshot(&self.pool, destination, false).await
     }
     pub async fn close(self) { self.pool.close().await; }
 }
 
-async fn snapshot(pool: &SqlitePool, destination: &Path) -> Result<()> {
+async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) -> Result<()> {
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(parent)?;
     if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
@@ -259,6 +265,21 @@ async fn snapshot(pool: &SqlitePool, destination: &Path) -> Result<()> {
     // The target is an empty temporary file. VACUUM INTO produces a transactionally
     // consistent snapshot including committed WAL data. Do not copy DB/WAL separately.
     sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
+    // Restoring an old snapshot must not silently reactivate replay grants.
+    // Modify only the unpublished temporary copy, with rollback journal mode.
+    if revoke_grants {
+        let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
+            .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
+        let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+        let result = async {
+            if schema_version(&restored).await? >= 4 {
+                sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&restored).await?;
+            }
+            Ok::<(), StoreError>(())
+        }.await;
+        restored.close().await;
+        result?;
+    }
     let check = connect(path, true).await?;
     let result = integrity(&check).await;
     check.close().await;
@@ -277,7 +298,7 @@ pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
     let source_pool = connect(source, true).await?;
     let result = async {
         integrity(&source_pool).await?;
-        snapshot(&source_pool, &dir.join(DATABASE)).await
+        snapshot(&source_pool, &dir.join(DATABASE), true).await
     }.await;
     source_pool.close().await;
     result

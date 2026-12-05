@@ -1,7 +1,7 @@
 //! F00-R3 protobuf diagnostic subset. The checked-in .proto is the wire contract.
 //! No owner claims, credentials, mutation or arbitrary text accepted by this surface.
 use crate::negotiate;
-use ai_domain::Version;
+use ai_domain::{ClientId, RunId, Version};
 use prost::Message;
 use std::{fmt, io};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,7 +12,7 @@ const MAX_CAPABILITIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
-pub enum Operation { Unspecified = 0, Ping = 1, Status = 2, OwnerSummary = 3 }
+pub enum Operation { Unspecified = 0, Ping = 1, Status = 2, OwnerSummary = 3, ReplayNext = 4 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum ResultCode { Unknown = 0, Ok = 1, Unavailable = 2 }
@@ -31,6 +31,19 @@ pub struct ServerHello {
 #[derive(Clone, PartialEq, Message)]
 pub struct Request {
     #[prost(enumeration = "Operation", tag = "1")] pub operation: i32,
+    #[prost(string, tag = "2")] pub run_id: String,
+    #[prost(string, tag = "3")] pub client_id: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ReplayEvent {
+    #[prost(uint64, tag = "1")] pub sequence: u64,
+    #[prost(uint64, tag = "2")] pub timestamp_ms: u64,
+    #[prost(string, tag = "3")] pub state: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ReplayMetadata {
+    #[prost(uint64, tag = "1")] pub acknowledged: u64,
+    #[prost(message, optional, tag = "2")] pub next: Option<ReplayEvent>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Reply {
@@ -40,6 +53,7 @@ pub struct Reply {
     #[prost(bool, tag = "4")] pub wal_enabled: bool,
     #[prost(uint64, tag = "5")] pub owner_runs: u64,
     #[prost(uint64, tag = "6")] pub owner_interrupted: u64,
+    #[prost(message, optional, tag = "7")] pub replay: Option<ReplayMetadata>,
 }
 
 #[derive(Debug)]
@@ -66,13 +80,13 @@ fn version(major: u32, minor: u32) -> Result<Version, ControlError> {
         u16::try_from(minor).map_err(|_| ControlError::Incompatible)?)
         .map_err(|_| ControlError::Incompatible)
 }
-fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 || op == Operation::OwnerSummary as i32 }
+fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 || op == Operation::OwnerSummary as i32 || op == Operation::ReplayNext as i32 }
 
 pub fn negotiate_hello(hello: &ClientHello) -> Result<ServerHello, ControlError> {
     let v = negotiate(Version::V1, version(hello.major, hello.minor)?)
         .map_err(|_| ControlError::Incompatible)?;
     if hello.capabilities.len() > MAX_CAPABILITIES { return Err(ControlError::Invalid); }
-    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32, Operation::OwnerSummary as i32]
+    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32, Operation::OwnerSummary as i32, Operation::ReplayNext as i32]
         .into_iter().filter(|op| hello.capabilities.contains(op)).collect();
     if capabilities.is_empty() { return Err(ControlError::Unsupported); }
     Ok(ServerHello { major: u32::from(v.major()), minor: u32::from(v.minor()), capabilities })
@@ -82,14 +96,35 @@ pub fn validate_request(hello: &ServerHello, request: &Request) -> Result<Operat
     if !known(request.operation) || !hello.capabilities.contains(&request.operation) {
         return Err(ControlError::Unsupported);
     }
-    Operation::try_from(request.operation).map_err(|_| ControlError::Unsupported)
+    let op = Operation::try_from(request.operation).map_err(|_| ControlError::Unsupported)?;
+    if op == Operation::ReplayNext {
+        RunId::parse(&request.run_id).map_err(|_| ControlError::Invalid)?;
+        ClientId::parse(&request.client_id).map_err(|_| ControlError::Invalid)?;
+    } else if !request.run_id.is_empty() || !request.client_id.is_empty() {
+        return Err(ControlError::Invalid);
+    }
+    Ok(op)
 }
 
 pub fn validate_reply(op: Operation, reply: &Reply) -> Result<(), ControlError> {
     if !known(op as i32) || reply.operation != op as i32 { return Err(ControlError::Invalid); }
     let no_counts = reply.owner_runs == 0 && reply.owner_interrupted == 0;
     let no_schema = reply.schema_version == 0 && !reply.wal_enabled;
+    if op != Operation::ReplayNext && reply.replay.is_some() { return Err(ControlError::Invalid); }
     match (op, ResultCode::try_from(reply.code)) {
+        (Operation::ReplayNext, Ok(ResultCode::Ok)) if no_schema && no_counts => {
+            let replay = reply.replay.as_ref().ok_or(ControlError::Invalid)?;
+            if replay.acknowledged > i64::MAX as u64 { return Err(ControlError::Invalid); }
+            if let Some(next) = &replay.next {
+                if replay.acknowledged.checked_add(1) != Some(next.sequence) || next.sequence > i64::MAX as u64
+                    || next.timestamp_ms > i64::MAX as u64
+                    || !matches!(next.state.as_str(), "queued" | "preparing" | "model" | "tool_request" | "approval" | "running_tool" | "completed" | "failed" | "cancelled" | "interrupted") {
+                    return Err(ControlError::Invalid);
+                }
+            }
+            Ok(())
+        }
+        (Operation::ReplayNext, Ok(ResultCode::Unavailable)) if no_schema && no_counts && reply.replay.is_none() => Ok(()),
         (Operation::Ping, Ok(ResultCode::Ok)) if no_schema && no_counts => Ok(()),
         (Operation::Status, Ok(ResultCode::Ok)) if reply.schema_version > 0 && no_counts => Ok(()),
         (Operation::Status, Ok(ResultCode::Unavailable)) if no_schema && no_counts => Ok(()),

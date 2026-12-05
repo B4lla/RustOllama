@@ -9,14 +9,14 @@ fn private_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 fn pong(op: Operation) -> Reply {
-    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0 }
+    Reply { operation: op as i32, code: ResultCode::Ok as i32, schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None }
 }
 
 #[tokio::test]
 async fn authenticated_ping_and_cleanup() -> Result<(), ControlError> {
     let dir = private_dir()?;
     let listener = linux::Listener::bind(dir.path())?;
-    let server = async { linux::session(listener.accept().await?, |op| async move { pong(op) }).await };
+    let server = async { linux::session(listener.accept().await?, |op, _| async move { pong(op) }).await };
     let (server_result, client_result) = tokio::join!(server, linux::request(dir.path(), Operation::Ping));
     server_result?;
     assert_eq!(client_result?.code, ResultCode::Ok as i32);
@@ -42,7 +42,7 @@ async fn rejected_request(dir: &Path) -> Result<(), ControlError> {
     let mut socket = UnixStream::connect(dir.join(linux::SOCKET_NAME)).await?;
     control::send(&mut socket, &ClientHello { major: 1, minor: 0, capabilities: vec![1] }).await?;
     let _: ServerHello = control::receive(&mut socket).await?;
-    control::send(&mut socket, &Request { operation: 2 }).await?;
+    control::send(&mut socket, &Request { operation: 2, ..Default::default() }).await?;
     Ok(())
 }
 
@@ -53,7 +53,7 @@ async fn unnegotiated_operation_never_dispatches() -> Result<(), ControlError> {
     let calls = AtomicUsize::new(0);
     let server = async {
         let calls = &calls;
-        linux::session(listener.accept().await?, |op| async move {
+        linux::session(listener.accept().await?, |op, _| async move {
             calls.fetch_add(1, Ordering::SeqCst);
             pong(op)
         }).await
@@ -72,7 +72,7 @@ async fn truncated_frame_never_dispatches() -> Result<(), ControlError> {
     let calls = AtomicUsize::new(0);
     let server = async {
         let calls = &calls;
-        linux::session(listener.accept().await?, |op| async move {
+        linux::session(listener.accept().await?, |op, _| async move {
             calls.fetch_add(1, Ordering::SeqCst);
             pong(op)
         }).await

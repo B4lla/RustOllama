@@ -1,10 +1,12 @@
 syntax = "proto3";
 package rustai.diagnostic.v1;
 
-// Diagnostic-only handshake. One request per connection. Optional OWNER_SUMMARY uses the server-side local owner binding; no owner claim.
-enum Operation { UNSPECIFIED = 0; PING = 1; STATUS = 2; OWNER_SUMMARY = 3; }
+// Diagnostic-only handshake. One request per connection. Optional OWNER_SUMMARY and REPLAY_NEXT use the server-side local owner binding; no owner claim. REPLAY_NEXT is read-only metadata, client_id is a label, not a credential.
+enum Operation { UNSPECIFIED = 0; PING = 1; STATUS = 2; OWNER_SUMMARY = 3; REPLAY_NEXT = 4; }
 message ClientHello { uint32 major = 1; uint32 minor = 2; repeated Operation capabilities = 3; }
 message ServerHello { uint32 major = 1; uint32 minor = 2; repeated Operation capabilities = 3; }
-message Request { Operation operation = 1; }
+message Request { Operation operation = 1; string run_id = 2; string client_id = 3; }
+message ReplayEvent { uint64 sequence = 1; uint64 timestamp_ms = 2; string state = 3; }
+message ReplayMetadata { uint64 acknowledged = 1; ReplayEvent next = 2; }
 enum ResultCode { UNKNOWN = 0; OK = 1; UNAVAILABLE = 2; }
-message Reply { Operation operation = 1; ResultCode code = 2; uint32 schema_version = 3; bool wal_enabled = 4; uint64 owner_runs = 5; uint64 owner_interrupted = 6; }
+message Reply { Operation operation = 1; ResultCode code = 2; uint32 schema_version = 3; bool wal_enabled = 4; uint64 owner_runs = 5; uint64 owner_interrupted = 6; ReplayMetadata replay = 7; }

@@ -6,7 +6,7 @@ use ai_domain::{product, ClientId, OwnerId, RunId};
 use ai_persistence::{Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
+const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
@@ -31,7 +31,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "upgrade" => {
             Instance::upgrade(Path::new(dir)).await?;
-            println!("schema upgraded to 3");
+            println!("schema upgraded to 4");
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;
@@ -102,6 +102,36 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             result?;
             println!("local owner bound; no external permissions granted");
         }
+        #[cfg(target_os = "linux")]
+        [cmd, dir, run, client] if cmd == "grant-replay" || cmd == "revoke-replay" => {
+            let run: RunId = parse_id(run)?;
+            let client: ClientId = parse_id(client)?;
+            let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
+            let uid = ai_ipc::linux::local_uid()?;
+            let db = Instance::open(&dir).await?;
+            let result = if cmd == "grant-replay" { db.grant_replay(uid, &run, &client).await }
+                else { db.revoke_replay(uid, &run, &client).await };
+            db.close().await;
+            result?;
+            println!("local replay policy updated; client label is not a credential");
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, dir, run, client] if cmd == "ipc-replay-next" => {
+            diagnostic::replay(Path::new(dir), &parse_id::<ai_domain::Run>(run)?, &parse_id::<ai_domain::Client>(client)?).await?;
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, dir, run, client, sequence] if cmd == "ack-local-replay" => {
+            let run: RunId = parse_id(run)?;
+            let client: ClientId = parse_id(client)?;
+            let sequence = parse_number(sequence)?;
+            let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
+            let uid = ai_ipc::linux::local_uid()?;
+            let db = Instance::open(&dir).await?;
+            let result = db.acknowledge_local_replay(uid, &run, &client, sequence).await;
+            db.close().await;
+            result?;
+            println!("local replay acknowledged");
+        }
         #[cfg(not(target_os = "linux"))]
         [cmd, _] if cmd == "serve-ipc" || cmd == "ipc-ping" || cmd == "ipc-status" || cmd == "ipc-owner-summary" => {
             eprintln!("Diagnostic IPC unavailable on this platform; no fallback.");
@@ -128,7 +158,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, file, dir] if cmd == "lab-restore" => {
             restore_new(Path::new(file), Path::new(dir)).await?;
-            println!("LAB snapshot restored to new database");
+            println!("LAB snapshot restored to new database; replay grants revoked if present");
         }
         _ => return Ok(false),
     }

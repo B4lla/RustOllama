@@ -109,7 +109,7 @@ impl Drop for Listener {
 /// Serve one negotiated request with a single deadline covering all I/O and
 /// handler time. The only possible operation is one of the diagnostic enum.
 pub async fn session<F, Fut>(peer: AuthenticatedPeer, dispatch: F) -> Result<(), ControlError>
-where F: FnOnce(Operation) -> Fut, Fut: Future<Output = Reply> {
+where F: FnOnce(Operation, Request) -> Fut, Fut: Future<Output = Reply> {
     let mut stream = peer.0;
     timeout(SESSION_DEADLINE, async {
         let hello: ClientHello = control::receive(&mut stream).await?;
@@ -117,7 +117,7 @@ where F: FnOnce(Operation) -> Fut, Fut: Future<Output = Reply> {
         control::send(&mut stream, &negotiated).await?;
         let request: Request = control::receive(&mut stream).await?;
         let op = control::validate_request(&negotiated, &request)?;
-        let reply = dispatch(op).await;
+        let reply = dispatch(op, request).await;
         control::validate_reply(op, &reply)?;
         control::send(&mut stream, &reply).await
     }).await.map_err(|_| ControlError::Timeout)?
@@ -125,6 +125,11 @@ where F: FnOnce(Operation) -> Fut, Fut: Future<Output = Reply> {
 
 /// Connect to a private socket and verify the server UID before sending hello.
 pub async fn request(dir: &Path, op: Operation) -> Result<Reply, ControlError> {
+    request_message(dir, Request { operation: op as i32, ..Default::default() }).await
+}
+
+pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, ControlError> {
+    let op = Operation::try_from(request.operation).map_err(|_| ControlError::Unsupported)?;
     timeout(SESSION_DEADLINE, async {
         if op == Operation::Unspecified { return Err(ControlError::Unsupported); }
         let uid = local_uid()?;
@@ -138,7 +143,8 @@ pub async fn request(dir: &Path, op: Operation) -> Result<Reply, ControlError> {
         if agreed.major != 1 || agreed.minor != 0 || agreed.capabilities.as_slice() != [op as i32] {
             return Err(ControlError::Incompatible);
         }
-        control::send(&mut stream, &Request { operation: op as i32 }).await?;
+        control::validate_request(&agreed, &request)?;
+        control::send(&mut stream, &request).await?;
         let reply = control::receive(&mut stream).await?;
         control::validate_reply(op, &reply)?;
         Ok(reply)

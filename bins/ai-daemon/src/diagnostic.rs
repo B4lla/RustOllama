@@ -1,5 +1,5 @@
-//! Explicit Linux diagnostic process. No job execution or event payloads.
-use ai_ipc::{control::{ControlError, Operation, Reply, ResultCode}, linux};
+//! Explicit Linux diagnostic process. No job execution or event contents; explicitly granted replay metadata only.
+use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode}, linux};
 use ai_persistence::Instance;
 use std::{error::Error, path::Path, time::Duration};
 
@@ -7,9 +7,9 @@ use std::{error::Error, path::Path, time::Duration};
 // leases/scheduled jobs are not exposed and must not use this idle policy yet.
 const IDLE: Duration = Duration::from_secs(60);
 
-async fn dispatch(db: &Instance, uid: u32, op: Operation) -> Reply {
+async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> Reply {
     let mut reply = Reply { operation: op as i32, code: ResultCode::Unavailable as i32,
-        schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0 };
+        schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None };
     match op {
         Operation::Ping => reply.code = ResultCode::Ok as i32,
         Operation::Status => {
@@ -30,6 +30,15 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation) -> Reply {
                 reply.owner_interrupted = summary.interrupted;
             }
         }
+        Operation::ReplayNext => {
+            if let (Ok(run), Ok(client)) = (ai_domain::RunId::parse(&request.run_id), ai_domain::ClientId::parse(&request.client_id)) {
+                if let Ok(Some(metadata)) = db.replay_next_local(uid, &run, &client).await {
+                    reply.code = ResultCode::Ok as i32;
+                    reply.replay = Some(ReplayMetadata { acknowledged: metadata.acknowledged,
+                        next: metadata.next.map(|event| ReplayEvent { sequence: event.sequence, timestamp_ms: event.timestamp_ms, state: event.state }) });
+                }
+            }
+        }
         Operation::Unspecified => {}
     }
     reply
@@ -45,7 +54,7 @@ async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration) -> Re
                 // No unbounded tasks or queues. Malformed/slow clients have no
                 // effects; after the deadline the connection is dropped.
                 let uid = peer.uid();
-                let _ = linux::session(peer, |op| dispatch(db, uid, op)).await;
+                let _ = linux::session(peer, |op, request| dispatch(db, uid, op, request)).await;
             }
         }
     }
@@ -77,7 +86,20 @@ pub async fn client(dir: &Path, op: Operation) -> Result<(), Box<dyn Error>> {
         Operation::Ping => println!("pong (same-UID diagnostic IPC)"),
         Operation::Status => println!("schema={} wal={} diagnostic_only=true", reply.schema_version, reply.wal_enabled),
         Operation::OwnerSummary => println!("owner_runs={} owner_interrupted={} read_only=true", reply.owner_runs, reply.owner_interrupted),
-        Operation::Unspecified => return Err(ControlError::Unsupported.into()),
+        Operation::ReplayNext | Operation::Unspecified => return Err(ControlError::Unsupported.into()),
+    }
+    Ok(())
+}
+
+pub async fn replay(dir: &Path, run: &ai_domain::RunId, client: &ai_domain::ClientId) -> Result<(), Box<dyn Error>> {
+    let reply = linux::request_message(dir, Request { operation: Operation::ReplayNext as i32,
+        run_id: run.as_str().to_owned(), client_id: client.as_str().to_owned() }).await?;
+    if reply.code != ResultCode::Ok as i32 { return Err(ControlError::Unavailable.into()); }
+    let metadata = reply.replay.ok_or(ControlError::Invalid)?;
+    println!("acknowledged={}", metadata.acknowledged);
+    match metadata.next {
+        Some(event) => println!("sequence={} timestamp_ms={} state={}", event.sequence, event.timestamp_ms, event.state),
+        None => println!("no pending event"),
     }
     Ok(())
 }
@@ -107,12 +129,50 @@ mod tests {
         let db = Instance::initialize(dir.path()).await?;
         let uid = linux::local_uid()?;
         let other_uid = uid ^ 1;
-        assert_eq!(dispatch(&db, uid, Operation::OwnerSummary).await.code, ResultCode::Unavailable as i32);
+        assert_eq!(dispatch(&db, uid, Operation::OwnerSummary, Request::default()).await.code, ResultCode::Unavailable as i32);
         db.bind_local_owner(uid, &ai_domain::OwnerId::parse("local-owner")?).await?;
-        assert_eq!(dispatch(&db, other_uid, Operation::OwnerSummary).await.code, ResultCode::Unavailable as i32);
-        let reply = dispatch(&db, uid, Operation::OwnerSummary).await;
+        assert_eq!(dispatch(&db, other_uid, Operation::OwnerSummary, Request::default()).await.code, ResultCode::Unavailable as i32);
+        let reply = dispatch(&db, uid, Operation::OwnerSummary, Request::default()).await;
         assert_eq!(reply.code, ResultCode::Ok as i32);
         assert_eq!(reply.owner_runs, 0);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_through_authenticated_listener_requires_explicit_grant() -> Result<(), Box<dyn Error>> {
+        use ai_domain::{ClientId, CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+        let dir = tempfile::tempdir_in("/tmp")?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let db = Instance::initialize(dir.path()).await?;
+        let uid = linux::local_uid()?;
+        let owner = OwnerId::parse("local-owner")?;
+        let run = RunId::parse("run")?;
+        let client = ClientId::parse("ui")?;
+        db.bind_local_owner(uid, &owner).await?;
+        db.append_event(&RunEvent::new(RunEventInput { run: run.clone(), owner, correlation: CorrelationId::parse("corr")?,
+            version: Version::V1, sequence: 1, created_ms: 100, timestamp_ms: 101, origin: Origin::Local, state: RunState::Queued })?).await?;
+        let listener = linux::Listener::bind(dir.path())?;
+        let request = Request { operation: Operation::ReplayNext as i32, run_id: "run".into(), client_id: "ui".into() };
+        for granted in [false, true] {
+            if granted { db.grant_replay(uid, &run, &client).await?; }
+            let server = async {
+                let peer = listener.accept().await?;
+                let peer_uid = peer.uid();
+                linux::session(peer, |op, request| dispatch(&db, peer_uid, op, request)).await
+            };
+            let (served, result) = tokio::join!(server, linux::request_message(dir.path(), request.clone()));
+            served?;
+            let reply = result?;
+            if granted {
+                assert_eq!(reply.code, ResultCode::Ok as i32);
+                assert_eq!(reply.replay.and_then(|m| m.next).map(|e| e.sequence), Some(1));
+            } else {
+                assert_eq!(reply.code, ResultCode::Unavailable as i32);
+                assert!(reply.replay.is_none());
+            }
+        }
+        drop(listener);
         db.close().await;
         Ok(())
     }
