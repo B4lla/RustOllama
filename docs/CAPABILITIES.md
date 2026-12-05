@@ -1,4 +1,4 @@
-# Matriz de capacidades · F18 laboratorio/0.0.19
+# Matriz de capacidades · F19 laboratorio/0.0.20
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -44,6 +44,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Programación / automatizaciones | Contrato puro de ocurrencias, leases y recuperación; experimento SQL aislado | 13 tests Rust escritos; SQLite independiente PASS; sin TZDB, daemon, ejecución, persistencia integrada ni notificaciones |
 | Marketplace / preferencias | Contrato offline de conectores, ajuste por evidencia y formato tipado tema/idioma | 17 tests escritos; no Rust, UI, OAuth, MCP, instalación real ni importación persistente |
 | Node Agent | Diagnóstico local one-shot, CPU y cgroup v2 visible, contrato de lease puro | 12 tests Rust escritos; observación Python independiente; sin Windows real, aceleradores, supervisor OS ni instalación |
+| Plano de control / rutas | Registro y contratos en memoria; sin transporte ni auth | 14 tests escritos, no ejecutados; sin pairing físico, mTLS ni telemetría real |
 | Sync distribuido / RPC / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 

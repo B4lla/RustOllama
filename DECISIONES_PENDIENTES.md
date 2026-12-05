@@ -284,3 +284,19 @@ ADR-018 define contratos provisionales, sin fijar endpoints, protocolos, método
 | D150 | Gates | Compilar/probar Rust, cerrar F02, verificar los tres nodos físicos y F18a antes de F19; sin mTLS, RPC, pairing ni telemetría remota en F18 lab. |
 
 ADR-019 registra decisiones provisionales. No se inventan rutas de instalación, perfiles físicos ni soporte de GPU/NPU.
+
+## F19 — Plano de control (0.0.20)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D151 | Identidad | Algoritmo y representación de huella, CA/trust store, almacenamiento seguro, rotación, revocación durable, pairing con código aleatorio, expiración e intentos, confirmación UI. No es un protocolo criptográfico el desafío local. |
+| D152 | Transporte | Versiones gRPC/protobuf y mTLS, negociación, límites de frames, autenticación mutua, errores, reconexión, autorización por mensaje, epochs durables y pruebas de replay/crash. |
+| D153 | Descubrimiento | mDNS opcional, manual IP y allowlist, binding IPv4/IPv6 e interfaces, scope IPv6 link-local, rutas asimétricas, firewall explícito. No escaneo automático. |
+| D154 | Heartbeat | Frecuencias configurables en idle y visualización, timeout y reloj monotónico, jitter, health degradado y redacción, persistencia/reconciliación tras reinicio. TTL y caps son suministrados por host. |
+| D155 | Medición | iperf/RTT real bidireccional, jitter/pérdida/MTU/retransmisión, evidencia por interfaz, tráfico simultáneo, egress, throttling y RDMA. No estimar 10 Gbps por bus. |
+| D156 | Rutas | Política de scoring definitiva por objetivo, control separado durante generación, fallback LAN tras cierre confirmado, perfiles 1GbE/directo, estabilidad y métricas reales. Lab usa orden lexicográfico provisional. |
+| D157 | Plano datos | Túnel autenticado y firewall separado de mTLS control, aprobación específica, scopes de recursos/job, fencing durable, revocación en transporte y reconciliación, límites y reservas, cancelación física. |
+| D158 | Telemetría | Esquemas y procedencia por dispositivo, memoria instalada/disponible/reservable, NPU/disco/temperatura/potencia/red/proceso, inventario de modelos/jobs, retención/downsampling, privacidad y UI. |
+| D159 | Gates | Compilar/probar Rust, F18/F18a, tres nodos físicos Windows/Linux, rechazo identidad, retirada durante ejecución, rutas reales. F19a antes de F20; F19b–e según dependencias V3/V4; no ejecutados. |
+
+ADR-020 registra decisiones provisionales. No hay protocolo, servidor, mTLS, credenciales, mediciones de red ni ejecución remota.

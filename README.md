@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.19 · F18 laboratorio de Node Agent, sobre F00–F17 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.20 · F19 laboratorio de plano de control, sobre F00–F18 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -227,3 +227,14 @@ cargo test --locked -p ai-persistence --test portable_preferences
 ## Nuevo: Node Agent (F18, laboratorio)
 
 `cargo run --locked -p ai-node-agent -- inventory` emite diagnóstico local JSON sin red ni runtime. CPU/AVX2/FMA, memoria Linux y límites cgroup v2 visibles; GPU/NPU y memoria reservable N/D. Contrato puro de supervisión por lease, sin lanzamiento real. 12 tests escritos no ejecutados. Ver `docs/node-agent-lab.md`, ADR-019, D142–D150. F02/F18/F18a abiertas.
+
+## Nuevo: plano de control (F19, laboratorio)
+
+`ai-node-agent::control` registra huellas emparejadas por recibos confiables del host, sesiones con epochs, heartbeats monotónicos, métricas opcionales y rutas IPv4/IPv6 con medición bidireccional. Selección manual o por objetivo y lease de datos separado, sin migración en caliente. La revocación y la pérdida de frescura invalidan permisos; la ausencia física requiere reconciliación. No hay listener, TLS, criptografía, descubrimiento ni comunicación remota.
+
+```sh
+cargo test --locked -p ai-node-agent --test control
+cargo clippy --locked -p ai-node-agent --all-targets -- -D warnings
+```
+
+Ver `docs/control-plane-lab.md`, ADR-020 y D151–D159. 14 tests nuevos escritos, no ejecutados. F19/F19a y F19b–e permanecen abiertas; F18/F18a bloquean producto.

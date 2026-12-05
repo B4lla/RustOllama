@@ -1,0 +1,43 @@
+=== scripts/validation/f10_fixture_contract.py ===
+PASS fixture bytes and SHA-256: SKILL.md (72 bytes), schema (63 bytes); Python 3.13.5
+PASS known synthetic frontmatter text, folder name, JSON object and changed-byte digest
+No Rust executed; no validation of Agent Skills YAML, JSON Schema, permissions, tokens or MCP.
+=== scripts/validation/f11_fixture_contract.py ===
+PASS independent DNS/GET SHA-256 fingerprints and four changed-field variants; Python 3.13.5
+No Rust executed; no network, SSRF, DNS rebinding, TLS, broker authorization or WebView validation.
+=== scripts/validation/f13_fixture_contract.py ===
+PASS six synthetic NDJSON fixture frames, expected structural fields and canaries; Python 3.13.5
+No Rust executed. No live Codex, wire-schema, auth, redaction or security verification.
+=== scripts/validation/f16_sql_contract.py ===
+PASS unique occurrence, scoped conditional claim, competing writers, job/worker exclusion, attempt fencing
+PASS durable reopen, unknown quarantine, exact release, no replay of terminal occurrence
+SQLite 3.46.1. Isolated schema and Python SQL only; no Rust, host fencing, crash kill, provider or DST validation.
+=== scripts/validation/f18_host_observation.py ===
+PASS kernel-visible memory units and bounds; not installed or reservable RAM
+PASS finite visible cgroup limit and headroom arithmetic
+No Rust, physical target hardware, hidden ancestors, allocation or runtime validated.
+=== scripts/validation/git_fixture_contract.py ===
+git version 2.47.3
+PASS branch.changes: 29 bytes (actual Git, not Rust parser)
+PASS conflict.status: 413 bytes (actual Git, not Rust parser)
+PASS detached.status: 79 bytes (actual Git, not Rust parser)
+PASS dirty.status: 651 bytes (actual Git, not Rust parser)
+PASS staged.changes: 42 bytes (actual Git, not Rust parser)
+PASS staged.numstat: 44 bytes (actual Git, not Rust parser)
+PASS unborn.status: 42 bytes (actual Git, not Rust parser)
+PASS working.changes: 35 bytes (actual Git, not Rust parser)
+PASS working.numstat: 41 bytes (actual Git, not Rust parser)
+PASS: divergent local branches, dirty tree, rename, binary, conflict, detached/unborn; no remote
+=== scripts/validation/retrieval_fixture_contract.py ===
+PASS lines 1-2: bytes [0,14), UTF-8 exact
+PASS lines 3-4: bytes [14,26), UTF-8 exact
+PASS lines 5-5: bytes [26,36), UTF-8 exact
+PASS fixture size, hash, mixed LF/CRLF, Unicode, blank line and final unterminated line (Python 3.13.5)
+No Rust code executed; no validation of indexing, permissions, budgets or invalidation.
+=== scripts/validation/sqlite_contract.py ===
+SQLite 3.46.1 / Python adapter (independent of Rust)
+PASS migration, STRICT tables, WAL and schema version
+PASS scope hierarchy, isolation, precedence, typed settings constraints
+PASS event uniqueness, owner-scoped replay and bound queries
+PASS transactional rollback, recovery and idempotence
+PASS VACUUM INTO from WAL, read-only snapshot, restore SQL and integrity

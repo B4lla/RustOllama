@@ -47,3 +47,7 @@ Riesgos: duplicación al reiniciar, lease obsoleta, reloj retrocede, DST ambiguo
 ## F17 — Marketplace (laboratorio)
 
 Una ficha de catálogo nunca es autorización ni prueba de procedencia. No ejecutar código, abrir endpoints ni guardar credenciales desde manifests. Las observaciones de cuenta son referencias exactas y expirables, no tokens. Cambios de catálogo/grants y desconexión deben invalidar snapshots; el preflight no sustituye F05/F10 ni aprobación específica. Pendientes: verificación de publisher/SDK, SSRF, DNS rebinding, audience, OAuth, aislamiento concurrente, redacción y proxy central. El formato portable sólo admite tema/idioma; no exporta referencias de cuenta, rutas ni secretos. La aplicación persistente y el borrado de datos requieren controles independientes.
+
+## F19 — Plano de control (laboratorio)
+
+Huellas, confirmaciones, sesiones, endpoints, métricas y grants son recibos del host confiable; no son prueba criptográfica ni se aceptan desde wire. Riesgos pendientes: MITM/pairing, replay entre reinicios, rotación y revocación, spoofing de métricas, binding/rutas asimétricas, IPv6 scope, flood, exposición RPC y egress de artefactos. No abrir listeners ni túneles ni usar el registro como autorización efectiva. TTL/epoch/lease se comprueban en memoria con reloj del host; incertidumbre preservada hasta confirmación exacta. Revocar control no acredita parada de datos. Gates: mTLS y autorización por mensaje, trust store, fencing durable, firewall, túnel independiente, caps y pruebas adversariales y físicas F18/F19a. D151–D159.
