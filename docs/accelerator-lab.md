@@ -1,0 +1,37 @@
+# F22 — Intel Arc y OpenVINO: contratos offline
+
+**Estado:** laboratorio independiente, F22 abierta. F18, F21/F21a y sus dependencias bloquean producto. No se ha consultado ni fijado una versión upstream, instalado software, detectado hardware Intel, compilado modelos o iniciado runtimes.
+
+## Contrato de laboratorio
+
+`ai-runtime::accelerator` no tiene efectos externos ni nuevas dependencias. Separa:
+
+- `Key`: nodo, identidad de dispositivo, backend, formato, hash de modelo, revisión de runtime, driver, configuración de tarea y tipo de tarea. No es una identidad autenticada. El host debe construir digests con un procedimiento canónico aún pendiente. CPU GGUF y Arc Vulkan/SYCL GGUF son candidatos distintos de OpenVINO GenAI IR y OpenVINO GGUF; la enumeración no certifica soporte. Un candidato necesita observación positiva, fresca, exacta, con evidencia. Desconocido no equivale a incompatible.
+- `Receipt`: dispositivo/backend efectivo, carga de trabajo, resultado, duración, estado cold/warm, evidencia de calidad con política y aceptación, y confirmación de liberación. Un resultado CPU no valida NPU ni Arc. La función `completed` sólo comprueba consistencia declarada, no autenticidad. No representa múltiples dispositivos ni comprueba el contenido de los artefactos referenciados.
+- `fallback`: alternativa CPU/iGPU explícitamente suministrada y con evidencia positiva, sólo tras timeout o fallo y limpieza confirmada, misma tarea, modelo, formato, configuración y nodo. No cambia silenciosamente modelo, cuantización o dominio de confianza. Es una función pura sin contador de reintentos, deadline acumulado, autorización ni despacho; no se puede usar como supervisor.
+- `comparable`: devuelve duraciones crudas para dos claves distintas con modelo/formato/tarea/configuración, carga, estado de cache y política de calidad iguales. No elige ganador. Comparar IR convertido con GGUF requiere evidencia de equivalencia adicional no definida.
+- `CompileCacheKey`: identidad exacta de destino, compilador y opciones. Un match no demuestra integridad del archivo, ni autoriza abrirlo o ejecutarlo.
+- `serial_memory_check`: presupuesto único RAM del host, reserva y margen explícitos, pico observado conocido. Si hay trabajo activo, rechaza concurrencia. No suma CPU/Arc/NPU, ni estima potencia. No es una reserva; no sustituye F21 y el control compartido de F15a/F19b/F20. El host debe medir y vincular cada pico al dispositivo y configuración, y serializar de verdad.
+
+Los hashes, tiempos y observaciones de los tests son sintéticos. No hay claims sobre versiones, compatibilidad NPU o aceleración, ni valores de consumo o memoria física inferidos.
+
+## Matriz física pendiente (PLAN.md F22 y §15.2)
+
+1. Fijar revisiones/licencias y procedimiento reproducible de build/import, detectar Windows nativo, CPU, iGPU y NPU mediante interfaces verificadas (Level Zero/OpenVINO según versión). Documentar driver/runtime efectivo y límites de memoria. No instalar drivers ni binarios sin autorización.
+2. Para generación/prefill comparar CPU, Arc Vulkan primero y SYCL como alternativa, con GGUF idéntico, misma configuración y carga; registrar tiempos por fase, throughput, calidad, picos RAM compartida y consumo/temperatura si disponible. Si falta soporte marcar N/D o rechazo con evidencia.
+3. Para tarea auxiliar, escoger un modelo y formato efectivamente soportados (pendiente D180), ejecutar CPU/iGPU/NPU y confirmar dispositivo efectivo con evidencia de runtime. Medir carga fría/compilación frente a caliente, duración end-to-end, calidad y memoria, con repeticiones y ruido documentados. No contar fallback CPU como éxito NPU. Si falla driver, conservar alternativa autorizada.
+4. OpenVINO GGUF es una prueba separada sólo si la versión fijada lo soporta; IR y GGUF no son intercambiables por extensión. Probar invalidación de caché al cambiar driver/modelo/compilador/config, corrupción y cancelación.
+5. Antes de permitir concurrencia, comparar serial/paralelo y cuantificar interferencia RAM/energía y rendimiento de sesión principal. Mantener exclusión cuando no haya evidencia; no expulsar modelos activos. Integrar reservas atómicas, leases, recuperación, timeouts, cancelación y liberación física únicamente tras gates.
+6. Evaluar draft model sólo con un verificador compatible y calidad demostrada; no hay reparto CUDA/NPU de una generación. DirectML/ONNX/Windows ML quedan como alternativas de investigación, no dependencias.
+
+No se eligen modelos, formatos de conversión, versiones, comandos upstream, TTL, tolerancias, presupuesto o umbrales no confirmados. Ver D178–D186.
+
+## Reproducción del contrato (no ejecución física)
+
+Tras resolver Cargo.lock y toolchain fijados:
+
+```sh
+cargo test --locked -p ai-runtime --test accelerator
+cargo clippy --locked -p ai-runtime --all-targets -- -D warnings
+python scripts/validation/f22_accelerator_contract.py
+```

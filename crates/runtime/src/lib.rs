@@ -1,4 +1,5 @@
 //! Independent laboratory contracts. No hardware claims, network or process I/O.
+pub mod accelerator;
 use serde::Serialize;
 use std::{fmt, time::Duration};
 

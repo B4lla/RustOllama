@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.21 · F20 laboratorio de evidencia distribuida, sobre F00–F19 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.23 · F22 laboratorio de evidencia Arc/NPU, sobre F00–F21 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -260,3 +260,14 @@ cargo test --locked -p ai-performance --test planning
 ```
 
 16 tests Rust escritos, no ejecutados. Ver `docs/benchmark-planning-lab.md`, ADR-022 y D169–D177. F21/F21a abiertas; F20/F20a y gates previos bloquean producto.
+
+## Nuevo: Intel Arc / OpenVINO NPU (F22, laboratorio)
+
+`ai-runtime::accelerator` separa claves de backend, formato y dispositivo, exige observaciones positivas exactas y frescas, detecta fallback silencioso en recibos y restringe las alternativas a CPU/iGPU explícitamente aprobadas tras limpieza. Comparación homogénea de duración, identidad de caché de compilación y aritmética de RAM compartida con exclusión conservadora. Sin adapter, descubrimiento, ejecución, caché real, reserva OS ni integración. No certifica compatibilidad Intel.
+
+```sh
+python scripts/validation/f22_accelerator_contract.py
+cargo test --locked -p ai-runtime --test accelerator
+```
+
+16 tests Rust escritos, no ejecutados. Ver `docs/accelerator-lab.md`, ADR-023 y D178–D186. F22 sigue abierta; F18, F21/F21a y gates previos bloquean producto.

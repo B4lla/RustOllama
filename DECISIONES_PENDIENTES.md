@@ -332,3 +332,19 @@ ADR-021 registra las decisiones provisionales. Ninguna revisión upstream, trans
 | D177 | Gates | F20/F20a y dependencias previas, compilar Rust, baseline local y distribuido físicos, recomendar distinto por contexto/enlace, OOM/caídas, explicación UI, F21a antes de F22/F25. |
 
 ADR-022 documenta elecciones de laboratorio. No se fijan valores de memoria, capacidad, TTL, tolerancias de calidad ni políticas de hardware reales; F21/F21a abiertas.
+
+## F22 — Intel Arc / NPU OpenVINO (0.0.23)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D178 | Versiones y distribución | Revisiones concretas de llama.cpp Vulkan/SYCL, Level Zero, OpenVINO GenAI y GGUF si soportado; SDK/FFI/sidecar, licencias, hashes, MSRV y builds Windows nativos. Sin selección de runtime ni instalación. |
+| D179 | Detección | APIs y evidencia de identidad estable, driver, dispositivo efectivo y fallback; memoria real y potencia/temperatura, distinguir N/D. No detección Intel real. |
+| D180 | Modelos y calidad | Elegir modelos/tareas auxiliares, conversión IR/INT4, tokenizers, cuantizaciones, operaciones, equivalencia entre formatos y evaluación de calidad; no asumir soporte NPU. |
+| D181 | Caché | Codificación canónica y procedencia de claves, política cold/warm, paths, integridad, cuotas, borrado, aislamiento y recuperación; sólo identidad offline. |
+| D182 | Ejecución | Adapter, supervisión OS, timeouts, cancelación, intentos y deadline acumulado, limpieza física, autorización de fallback, doctor y UI. Sin efectos externos. |
+| D183 | Presupuestos | Vincular picos medidos a configuración/pool, admisión atómica común F21/F15a/F19b/F20, interferencia CPU/iGPU/NPU, energía y rendimiento, perfiles; excluir concurrencia sin evidencia. |
+| D184 | Benchmarks | CPU/Arc Vulkan/SYCL y OpenVINO CPU/iGPU/NPU, tarea auxiliar real, cold/warm, prefill/decode, repeticiones, ruido, calidad, métricas y tolerancias; ningún resultado físico. |
+| D185 | Alternativas | OpenVINO GGUF sólo tras confirmación upstream; draft con verificador, DirectML/ONNX/Windows ML sólo si utilidad demostrada. Sin reparto CUDA/NPU ni nuevos runtimes activos. |
+| D186 | Gates | F18, F21/F21a y dependencias previas, compilar Rust, tarea auxiliar NPU real con identidad confirmada, comparación CPU/iGPU/NPU, fallback explícito cuando driver falla. F22 no aceptada. |
+
+ADR-023 registra alcance provisional del laboratorio. No se fijan especificaciones faltantes de hardware, modelos o tolerancias.
