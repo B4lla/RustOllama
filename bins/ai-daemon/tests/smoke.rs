@@ -25,3 +25,27 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(!Command::new(exe).arg("invalid").output()?.status.success());
     Ok(())
 }
+
+#[test]
+fn policy_preferences_survive_separate_cli_invocations() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)] {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    assert!(Command::new(exe).arg("init").arg(dir.path()).status()?.success());
+    let before = Command::new(exe).arg("policy").arg(dir.path()).output()?;
+    assert!(before.status.success());
+    let before = String::from_utf8_lossy(&before.stdout);
+    assert!(before.contains("api_budget_eur=0 billable_api=false paid_fallback=false auto_push=false"));
+    assert!(before.contains("autostart_requested=false autostart_activation=unavailable"));
+    assert!(Command::new(exe).arg("set-autostart").arg(dir.path()).arg("on").status()?.success());
+    assert!(!Command::new(exe).arg("set-autostart").arg(dir.path()).arg("invalid").status()?.success());
+    let after = Command::new(exe).arg("policy").arg(dir.path()).output()?;
+    assert!(after.status.success());
+    assert!(String::from_utf8_lossy(&after.stdout).contains("autostart_requested=true autostart_activation=unavailable"));
+    assert!(!Command::new(exe).arg("backup").arg(dir.path()).arg(dir.path().join("snapshot.sqlite3")).status()?.success());
+    assert!(!dir.path().join("snapshot.sqlite3").exists());
+    Ok(())
+}

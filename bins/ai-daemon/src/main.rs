@@ -37,10 +37,11 @@ async fn run(args: &[OsString]) -> Result<bool, StoreError> {
             db.close().await;
             let prefs = result?;
             println!("name={} distribution={} license={}", product::NAME, product::DISTRIBUTION, product::LICENSE);
+            println!("codex={} claude={} local_git_default={}", product::CODEX_MODE, product::CLAUDE_MODE, product::LOCAL_GIT_DEFAULT);
             println!("api_budget_eur={} billable_api={} paid_fallback={} auto_push={}", product::ADDITIONAL_API_BUDGET_EUR, product::BILLABLE_API_ENABLED, product::AUTO_PAID_FALLBACK, product::AUTO_PUSH);
             println!("connectors={} external_write_confirmation={} history={}", product::CONNECTOR_POLICY, product::EXTERNAL_WRITE_CONFIRMATION, product::HISTORY_RETENTION);
             println!("backups_required={} target={} encryption_required={} exclude_secrets={} implementation=unavailable", product::BACKUPS_ENABLED_REQUIRED, product::BACKUP_TARGET, product::BACKUP_ENCRYPTION_REQUIRED, product::BACKUP_EXCLUDE_SECRETS);
-            println!("autostart_requested={} autostart_activation=unavailable continue_tasks_required={}", prefs.autostart_requested, product::CONTINUE_ACTIVE_TASKS_ON_UI_CLOSE);
+            println!("autostart_configurable={} autostart_requested={} autostart_activation=unavailable continue_tasks_required={}", product::AUTOSTART_CONFIGURABLE, prefs.autostart_requested, product::CONTINUE_ACTIVE_TASKS_ON_UI_CLOSE);
         }
         [cmd, dir, value] if cmd == "set-autostart" => {
             let requested = match value.to_str() { Some("on") => true, Some("off") => false, _ => return Ok(false) };

@@ -3,6 +3,10 @@
 pub const NAME: &str = "Rust AI";
 pub const DISTRIBUTION: &str = "private";
 pub const LICENSE: &str = "Apache-2.0";
+pub const CODEX_MODE: &str = "subscription";
+pub const CLAUDE_MODE: &str = "subscription";
+pub const LOCAL_GIT_DEFAULT: bool = true;
+pub const AUTOSTART_CONFIGURABLE: bool = true;
 pub const ADDITIONAL_API_BUDGET_EUR: u32 = 0;
 pub const BILLABLE_API_ENABLED: bool = false;
 pub const AUTO_PAID_FALLBACK: bool = false;
