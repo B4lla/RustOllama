@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/domain", "crates/ipc", "crates/performance", "bins/ai-cli", "crates/persistence", "bins/ai-daemon", "crates/runtime", "crates/runtime-llamacpp", "crates/gguf-format", "crates/model-store", "crates/workspace", "crates/tool-broker", "crates/terminal", "crates/agent-core", "crates/context-engine"]
+members = ["crates/domain", "crates/ipc", "crates/performance", "bins/ai-cli", "crates/persistence", "bins/ai-daemon", "crates/runtime", "crates/runtime-llamacpp", "crates/gguf-format", "crates/model-store", "crates/workspace", "crates/tool-broker", "crates/terminal", "crates/agent-core", "crates/context-engine", "crates/git-inspect"]
 
 [workspace.package]
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
 rust-version = "1.85"
 publish = false

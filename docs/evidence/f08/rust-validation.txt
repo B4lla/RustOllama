@@ -1,0 +1,3 @@
+git version 2.47.3
+Cargo is required; install the pinned toolchain via rustup.
+validate.sh exit: 127

@@ -116,3 +116,18 @@ ADR-007 documenta el diseño provisional. F06a, F06b y F06c aún no están imple
 | D60 | Vista y rendimiento | Panel nativo de contexto, top items, pin/unpin, exclusión y recuperación, actividad y motivo, snapshots visuales, separación de coste/cuota/razonamiento reportado, caché y benchmarks. Medir overhead y retención con fixtures y tareas reales. |
 
 ADR-008 describe límites conservadores del incremento. F07a/F07b no están cerradas.
+
+
+## F08 — Inspección Git (0.0.9)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D61 | Git confiable | Versiones y rutas soportadas, selección/huella del ejecutable, política de configuración, hooks, filtros, fsmonitor, submódulos, LFS, helpers, entorno y aislamiento OS. No se ejecuta Git desde Rust. |
+| D62 | Identidad de repo y revisión | Root común, worktree, repos bare/nested, linked gitdir, ownership, refs/HEAD/index, precondiciones y snapshots coherentes frente a modificaciones concurrentes. No inferir revisión de capturas independientes. |
+| D63 | Diffs y revisión | Selección de base y merge-base ambiguo, unified/side-by-side, límites de hunks/binarios, encoding/CRLF, rename/copy detection, política de diff sin Git y reconciliación de snapshots/dirty buffers. |
+| D64 | Worktrees y concurrencia | Creación/limpieza, locks por repo/rama, checkpoints de trabajo previo, crashes, conflictos de merge/rebase y rollback que preserve trabajo humano. |
+| D65 | Mutaciones y autorización | Precedence de permisos, aprobaciones ligadas a repo/revisión/args, políticas de branch protegida, identidad de commit y firma, stage/unstage/commit/push/PR. No hay mutaciones de producto. |
+| D66 | PR y credenciales | GitHub/GitLab oficiales, estado remoto vs local, sincronización offline y caducidad, scopes, OS credential store y errores. No seleccionar cuentas ni protocolos sin evidencia. |
+| D67 | Límites y compatibilidad | Validar parser en Rust, Git Windows/Linux, SHA-256 real, submódulos y paths especiales, capturas y costes grandes, estrategia incremental y formato de UI. Caps de laboratorio no son defaults. |
+
+ADR-009 registra el alcance provisional; F08/F08a no están cerradas. La identidad Git de la entrega (`Local development`, `local-development@localhost`) es sólo metadato local sustituible, no una identidad de usuario ni decisión del producto.

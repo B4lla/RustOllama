@@ -1,0 +1,7 @@
+PASS 16 workspace members, manifests, paths and declared binary targets
+PASS TOML and JSON parsing
+PASS Bash syntax
+PASS PLAN.md byte-identical to imported F07
+12 new Rust test declarations (not executed)
+PASS no remote configured
+No Rust compilation or lint validation performed

@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.8 · F07 laboratorio de contexto, sobre F00–F06 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.9 · F08 laboratorio de inspección Git, sobre F00–F07 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -50,7 +50,7 @@ Ruta de fixtures nueva. Datos sintéticos, no benchmark. Consulte `docs/performa
 
 ## Qué falta y por qué
 
-Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. No se ha elegido el framework ni protocolo. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. No existe Git/commit asociado; entrega ZIP con hashes.
+Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. No se ha elegido el framework ni protocolo. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. Desde 0.0.9 se incluye Git local (`develop`), sin remoto ni push. El historial comienza con una importación del ZIP F07; no representa commits históricos anteriores.
 
 
 ## Nuevo: probe de inferencia local (F00c/F02, laboratorio)
@@ -103,3 +103,17 @@ Comandos y límites: `docs/model-store-lab.md`. Ver ADR-004 y decisiones D27–D
 `ai-context-engine` contiene ledger de metadatos por conversación, recuento final separado de atribución por categoría, presupuesto y reserva, snapshots por hash y revisión, preview de sustitución de historial original, protección de elementos críticos, confidencialidad, rollback de una revisión y política local manual/automática con cooldown y deduplicación. No almacena textos, no llama a modelos ni tokeniza. El host futuro debe proporcionar clasificación, evidencia de revisión, contenido original y recuento exacto. No se ha compilado.
 
 `cargo test --locked -p ai-context-engine` y `cargo clippy --locked -p ai-context-engine --all-targets -- -D warnings`. Ver `docs/context-engine-lab.md`, ADR-008 y D54–D60. Sin UI, persistencia de contexto, compactación nativa de proveedores ni integración con F06. F07, F07a y F07b siguen abiertas.
+
+## Nuevo: inspección Git (F08, laboratorio)
+
+`ai-git-inspect` decodifica capturas NUL de status, name-status y numstat, sin invocar Git ni modificar un repo. Conserva rutas como bytes, diferencia staged/unstaged, conflictos, renames, binarios, tracking y estados de HEAD. Nueve capturas reales se han generado y verificado de forma independiente con Git 2.47.3 Linux; el parser Rust permanece sin compilar. F08/F08a no están cerradas. Ver `docs/git-inspect-lab.md` y ADR-009.
+
+```sh
+python scripts/validation/git_fixture_contract.py
+cargo test --locked -p ai-git-inspect
+git log --oneline
+git status --short
+git remote -v
+```
+
+El ZIP incluye `.git`; conservar la carpeta oculta al extraer. El autor local de los commits es una identidad técnica provisional, no la identidad del usuario. No hay `main`, remoto ni push.

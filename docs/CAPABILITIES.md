@@ -1,4 +1,4 @@
-# Matriz de capacidades · F07 laboratorio/0.0.8
+# Matriz de capacidades · F08 laboratorio/0.0.9
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -28,6 +28,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
+| Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
+| Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
 | Skills, MCP, marketplace y subagentes | No iniciado | N/D |
 | Sync distribuido / nodos / RPC / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
