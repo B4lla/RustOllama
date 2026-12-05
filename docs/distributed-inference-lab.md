@@ -1,0 +1,33 @@
+# F20/F20a — Contrato de evidencia de inferencia distribuida
+
+## Alcance
+
+`ai-runtime-llamacpp::distributed` es un módulo puro para recibir observaciones de un futuro colector autorizado. No crea procesos, túneles, sockets, flags ni transferencias; no fija release de llama.cpp ni prueba RPC. F02/F19/F19a y el spike F00c permanecen abiertos; no conectar al daemon ni a `llama-probe`. F19b (jobs independientes) sigue pendiente y no se confunde con capas distribuidas.
+
+El contrato comprueba rangos de capas efectivos `[start,end)`, cobertura sin huecos ni solapamiento, dispositivos y revisiones coherentes, y declara si la colocación observada fragmenta un dispositivo. No transforma porcentajes `--tensor-split` en capas ni infiere placement por RAM. El subconjunto requiere capas en el coordinador, hasta dos workers y una ruta por worker; no representa todos los grafos posibles. KV, embeddings, head, buffers, aliases físicos y memoria se deben acreditar fuera de estos rangos. Se admiten CPU/CUDA/Vulkan/SYCL como etiquetas de recibo, no como compatibilidad detectada. NPU fuera de este laboratorio.
+
+## Recepción y métricas
+
+- `Workload`: hash del modelo, referencias a revisión de runtime/protocolo y configuración de carga exacta. Cada variante aporta evidencia de build. Digests opacos no autentican ni verifican contenidos, la serialización canónica queda pendiente.
+- `Placement`: rangos efectivos, IDs de nodos y dispositivos suministrados por el host, evidencia de rutas y mapa crudo. Los IDs no prueban que sean nodos físicos distintos.
+- `RunReceipt`: evidencia cruda, condición fría/caliente observada, hit bytes opcionales (None = desconocido), resultado y confirmación de limpieza independientes. Prefijo de fases terminadas permitido en fallo/interrupción; no se supone que una fase incompleta terminó ni se liberaron recursos.
+- Límites de dispositivos/rangos/rutas suministrados por host. Fases secuenciales load/prefill/decode, un snapshot inicial y otro por fase completada. Cada snapshot incluye contador monotónico por dirección y ruta, epoch de contador y reloj monotónico del colector. Rechaza resets, cambio de epoch, cambios de conjunto de rutas, tiempos no crecientes, tokens cero en prefill/decode. No representa fases superpuestas, streaming prefill intercalado ni tráfico incompleto.
+- Bytes/token de decode como fracción exacta `(sent + received, tokens)`, sumando las direcciones vistas en coordinador una vez por ruta. N/D sin rutas. No son bytes de activaciones puras: pueden incluir protocolo, overhead y tráfico concurrente. La atribución exige contador aislado o captura filtrada validada, sin sumar de nuevo el extremo remoto. No deduce caché ni transferencia de pesos por un contador total.
+- `compare_cache`: exige misma configuración, topología, revisiones y rutas, evidencias de ejecución/caché distintas y cierre confirmado por host. Compara fases de carga, no afirma velocidad, hit ratio ni identidad numérica. `compare_baseline`: exige mismo workload y condición de caché, local de un nodo frente a distribución de >=2, mismo coordinador, prefill de mismo tamaño y evidencia de calidad. No evalúa la evidencia ni convierte una comparación en gate de compatibilidad. Comparaciones de rendimiento requieren repeticiones y control de ruido, driver, temperatura y procesos concurrentes.
+
+## Protocolo físico pendiente (PLAN §§9 F20, 16, 17 y 18)
+
+1. Resolver F00c/F02, F18/F19/F19a; fijar y auditar commit upstream, flags reales y variantes por backend. F19b en paralelo según plan. No usar parámetros o binarios inferidos de documentación antigua.
+2. Aislar una LAN de laboratorio autorizada, túnel autenticado/cifrado y firewall con prueba negativa de acceso directo; RPC no debe exponerse a Internet. Control mTLS no autoriza datos. Verificar supervisión, reservas, leases y liberación real antes de arrancar.
+3. CPU RPC en LAN con modelo pequeño; CUDA local + CPU remota; CUDA local + Arc Vulkan; SYCL sólo si compatible; tres nodos sólo si mejora capacidad. Capturar revisiones, hash del GGUF, configuración, placement efectivo/KV, picos RAM/VRAM, logs, route binding, tráfico y latencias de carga/prefill/decode. Comparar baseline local en misma configuración y validar calidad (tolerancias por decidir).
+4. Cold/warm con evidencia de caché RPC independiente de GGUF. Probar corrupción, cuota, caída de red/nodo, desconexión a mitad de decode, cancelación, falta de memoria y limpieza. No migrar KV ni repetir automáticamente; conservar parcial, invalidar reservas hasta confirmación física. No borrar caché real con scripts automáticos.
+5. Registrar mediciones crudas, no estimaciones como mediciones. Gates del plan: >=2 dispositivos físicos con capas de un mismo modelo, coherencia numérica y calidad, bytes por fase/token, comparación local, recuperación sin corrupción. Si no viable, mantener experimental y ofrecer sólo jobs independientes una vez implementados.
+
+## Pruebas
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --test distributed
+python scripts/validation/f20_traffic_contract.py
+```
+
+Primero generar/revisar lockfile según README. El script Python calcula sólo aritmética de fixture sintética; no ejecuta Rust. Sin verificación de versiones upstream ni hardware. Véase ADR-021, D160–D168 y VALIDATION.md.

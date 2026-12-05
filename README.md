@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.20 · F19 laboratorio de plano de control, sobre F00–F18 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.21 · F20 laboratorio de evidencia distribuida, sobre F00–F19 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -238,3 +238,14 @@ cargo clippy --locked -p ai-node-agent --all-targets -- -D warnings
 ```
 
 Ver `docs/control-plane-lab.md`, ADR-020 y D151–D159. 14 tests nuevos escritos, no ejecutados. F19/F19a y F19b–e permanecen abiertas; F18/F18a bloquean producto.
+
+## Nuevo: evidencia de inferencia distribuida (F20/F20a, laboratorio)
+
+`ai-runtime-llamacpp::distributed` comprueba rangos de capas efectivos, coherencia de revisiones, snapshots de contadores por ruta y fase, bytes/token exactos, estados interrumpidos y comparación fría/caliente y baseline local. No inicia RPC ni acredita colocación física; sin túnel, caché real, medición o tolerancia de calidad aprobada. 15 tests Rust escritos, no ejecutados.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --test distributed
+python scripts/validation/f20_traffic_contract.py
+```
+
+Ver `docs/distributed-inference-lab.md`, ADR-021 y D160–D168. F20/F20a siguen abiertas; F00c/F02/F19/F19a bloquean integración. F19b sigue pendiente.

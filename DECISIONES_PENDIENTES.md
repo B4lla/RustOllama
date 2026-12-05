@@ -300,3 +300,19 @@ ADR-019 registra decisiones provisionales. No se inventan rutas de instalación,
 | D159 | Gates | Compilar/probar Rust, F18/F18a, tres nodos físicos Windows/Linux, rechazo identidad, retirada durante ejecución, rutas reales. F19a antes de F20; F19b–e según dependencias V3/V4; no ejecutados. |
 
 ADR-020 registra decisiones provisionales. No hay protocolo, servidor, mTLS, credenciales, mediciones de red ni ejecución remota.
+
+## F20 — Inferencia distribuida (0.0.21)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D160 | Upstream | Fijar commit y protocolo de llama.cpp, dependencias, licencias, variantes exactas CPU/CUDA/Vulkan/SYCL, compatibilidad heterogénea y flags tras inspección. No hay binarios verificados. |
+| D161 | Seguridad | Túnel autenticado/cifrado, identidad y rutas, firewall/allowlist, prueba de acceso RPC directo bloqueado, revocación, threat model y aislamiento; no exponer RPC. |
+| D162 | Colocación | Parser de trazas de placement real, rangos por dispositivo, tensors fuera de capas, MoE, KV, buffers y memoria por pool, proporciones/flags y fallback; verificar no sumar alias físicos. Subconjunto lab no universal. |
+| D163 | Caché | Flags reales, hash/procedencia, integridad, cuotas, TTL, cold/warm, corrupción y concurrencia; separar RPC tensor cache de GGUF. No hay cache implementada. |
+| D164 | Instrumentación | Colector y aislamiento de contadores, overhead, clocks/epochs, resets, atribución por sesión/ruta/fase, prefill/decode superpuestos, tokens reales y raw capture. Definir formato durable de recibo y hashes canónicos. |
+| D165 | Lifecycle | Integrar F02/F19/F19a y reservas compartidas con F15a/F19b, control de árbol y buffers, leases/fencing, fallos, recuperación y cierre físico; sin migración KV ni reintento implícito. |
+| D166 | Calidad | Baseline equivalente, tokenizer/configuración, logits y tolerancias numéricas por backend/modelo, tareas y evaluación, repeticiones y ruido; artefactos referenciados no constituyen calidad verificada. |
+| D167 | Matriz | CPU RPC → CUDA+CPU → CUDA+Arc Vulkan → SYCL si viable → tres nodos sólo si capacidad; hardware real, 1GbE, carga fría/caliente, presión, caída y no transferencia de pesos por token. |
+| D168 | Gates | F00c/F02/F19/F19a, compilar Rust, F19b en paralelo, demostrar capas de mismo modelo en >=2 dispositivos físicos, telemetría y comparación real; UI y alternativa de jobs independientes. F20a pendiente antes de F21. |
+
+ADR-021 registra las decisiones provisionales. Ninguna revisión upstream, transporte, método de colección, límites definitivos ni tolerancias se han elegido; F20 y F20a no están cerradas.
