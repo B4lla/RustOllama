@@ -484,3 +484,13 @@ ADR-035. Ninguna decisión de producto aprobada cambia ni se concede autorizaci�
 | D232 | IMPLEMENTACIÓN/EVIDENCIA | IDs provisionales, paginación defensiva 16 filas, sesiones cerradas retenidas con tombstone de chat; definir cuotas y retención coordinadas, reconciliación de backup cifrado, pruebas SQLx/CLI, SIGKILL, disco, concurrencia, migraciones y Windows. D230 sigue abierto. |
 
 ADR-036. Sin cambios A1–A5 ni permisos externos.
+
+
+## F01-R9 — Catálogo lógico por propietario (0.0.36)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D233 | IMPLEMENTACIÓN/EVIDENCIA | Catálogo v8 sin roots ni ACL; resolver modelo de proyecto/multi-root, importación y migración de scopes de settings no autoritativos, nombres, timestamps, UUID, reparenting, cuotas y autorización individual. Referencias de sesiones históricas no se reasignan automáticamente. Definir vinculación run/job y lifecycle coordinado. D229/D231 y F04/F05 permanecen abiertos. |
+| D234 | IMPLEMENTACIÓN/EVIDENCIA | Retirada lógica terminal y bloqueo de snapshots de catálogo, no erasure ni backup de producto. Resolver retención, restauración cifrada con reconciliación de tombstones y autoridad A4, pruebas SQLx/CLI y migración, Windows SID/ACL, crash/power loss, disco, concurrencia y rendimiento. D230/D232 siguen abiertos. |
+
+ADR-037. Restricciones conservadoras de laboratorio; no se cambian A1–A5 ni se conceden permisos.

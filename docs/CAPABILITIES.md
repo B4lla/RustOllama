@@ -1,4 +1,4 @@
-# Matriz de capacidades · F01-R8/0.0.35
+# Matriz de capacidades · F01-R9/0.0.36
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -13,7 +13,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
-| SQLite WAL / migración / settings | Esquema 7, migración explícita v1–v6→v7, preferencia global persistente y CLI policy | 7 nuevos tests SQL PASS; regresiones SQL previas PASS; SQLx pendiente |
+| SQLite WAL / migración / settings | Esquema 8, migración explícita v1–v7→v8, preferencia global persistente y CLI policy | 9 tests SQL de catálogo PASS; regresiones SQL previas PASS; SQLx pendiente |
 | Binding local y resumen IPC | Registro offline inmutable Linux UID→owner; consulta acotada sin claim wire; grants de replay por run/label explícitos; sin identidad individual por app | 6 tests SQL PASS; Rust y seguridad OS de producto pendientes |
 | Replay durable / ACK | Cursores por owner/run/client, grants revocables, replay de metadatos IPC y ACK offline | 7 tests SQL nuevos PASS; 5 tests Rust nuevos en total escritos, sin ejecutar; ACK IPC y auth individual pendientes |
 | Journal mínimo / recuperación | Escrito; verificación de versión/página y preflight de proyección activa | SQL independiente: PASS; crash de proceso y Rust pendientes |
@@ -21,10 +21,11 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Trabajos internos de mantenimiento | Check real de integridad con claim durable, estado, cancelación previa y recuperación offline; sin procesos externos ni scheduler | 9 tests SQL independientes PASS; 5 tests Rust escritos, no ejecutados |
 | Conversaciones y mensajes | SQLite offline Linux, owner derivado del binding, paginación, tombstones, sin IPC de contenido | 10 tests SQL PASS; 5 tests Rust de incremento escritos; sesiones, ACL y backup cifrado pendientes |
 | Sesiones lógicas locales | Referencia por owner/chat, cierre terminal, paginación, bloqueo de borrado mientras abierta | 9 tests SQL PASS; 4 tests Rust escritos; sin leases, runtime, jobs ni identidad por aplicación |
-| Snapshot / restore a DB nueva | Sólo laboratorio sin cifrar, bloqueado con historial/tombstones; restore revoca grants y desactiva trabajos pendientes/activos en copia antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
+| Snapshot / restore a DB nueva | Sólo laboratorio sin cifrar, bloqueado con catálogo/historial/tombstones; restore revoca grants y desactiva trabajos pendientes/activos en copia antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
 | CAS de modelos | Laboratorio offline escrito, SHA-256 y manifiestos create-only | Rust no ejecutado; sin modelos reales, leases ni GC |
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
-| Workspaces persistentes / snapshots / editor | No integrado | N/D |
+| Workspaces y proyectos lógicos | Catálogo por owner, referencia de chat/sesión, retirada terminal, sin rutas ni permisos | 9 tests SQL PASS; 4 tests Rust escritos, sin ejecutar; sin integración de settings o filesystem |
+| Workspaces reales / snapshots / editor | No integrado | N/D |
 | Catálogo / descargas / Ollama import / rollback | No iniciado | N/D |
 | Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, binding lógico local sólo para resumen; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
 | GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |

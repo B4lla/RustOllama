@@ -1,0 +1,22 @@
+# Validación — 0.0.35 / F01-R8
+
+F00–F25 siguen abiertas; PLAN.md V6 y la resolución aprobada R2 D01–D211 se conservan íntegros. D212–D232 siguen abiertos. No es un release utilizable.
+
+| Comprobación | Resultado real |
+|---|---|
+| Baseline 0.0.34 | SHA256SUMS correcto, develop limpio |
+| Regresiones independientes | 22 scripts Python ejecutados con exit 0 |
+| Sesiones SQLite | 9 tests PASS: migración, rollback, reapertura, cierre terminal, UID, owner, guard de borrado, paginación, integridad |
+| Rust | 4 tests nuevos escritos (3 storage, 1 CLI); tests previos adaptados a v7. NO EJECUTADOS |
+| Toolchain y Cargo.lock | BLOQUEADO: Cargo/rustc y lockfile ausentes; no se descargaron dependencias |
+| Seguridad, IPC Windows, backups cifrados A4, lifecycle A5 | PENDIENTES |
+
+## Reproducción
+
+1. `python -B scripts/validation/f01_sessions.py`
+2. `for f in scripts/validation/*.py; do python -B "$f" || exit 1; done`
+3. `git fsck --full`; `sha256sum -c SHA256SUMS`; `python -B scripts/release_preflight.py` (exit 1 indica release bloqueada).
+4. Resolver Rust y revisar Cargo.lock, licencias y MSRV: `cargo generate-lockfile`, `cargo metadata --locked --format-version 1`, `cargo fmt --all -- --check`, `cargo test --locked -p ai-persistence -p ai-ipc -p ai-daemon`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo build --workspace --release --locked`.
+5. En una DB temporal nueva sin datos sensibles, seguir README, sección F01-R8. Verificar upgrade v1–v6, reapertura, cierre terminal y bloqueo de borrado. No se afirma ejecución real.
+
+Evidencia independiente: `docs/evidence/f01-r8/independent-validation.txt`. Historial anterior: `docs/evidence/f01-r8/validation-0.0.34.md`. SQL de producción ejecutado mediante Python, no SQLx ni daemon. No se validaron crash/power loss, ACL, concurrencia real de producto ni backup cifrado.

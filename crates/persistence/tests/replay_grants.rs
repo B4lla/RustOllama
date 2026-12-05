@@ -98,7 +98,7 @@ async fn v3_upgrade_preserves_binding_without_grants() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(3))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 7);
+    assert_eq!(db.status().await?.schema_version, 8);
     assert!(db.replay_next_local(42, &RunId::parse("run")?, &ClientId::parse("ui")?).await?.is_none());
     assert!(db.local_owner_summary(42).await?.is_some());
     db.close().await;

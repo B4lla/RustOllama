@@ -1,5 +1,6 @@
 //! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
+mod catalog;
 mod events;
 mod history;
 mod local_owner;
@@ -11,6 +12,7 @@ mod settings;
 mod sessions;
 mod storage;
 
+pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
@@ -32,6 +34,8 @@ pub enum StoreError {
     MissingDatabase,
     UnsupportedSchema(i64),
     InvalidScope,
+    CatalogUnavailable,
+    InvalidCatalogPage,
     OwnerBinding,
     ReplayGrant,
     JobTransition,
@@ -62,9 +66,11 @@ impl fmt::Display for StoreError {
             Self::SessionUnavailable => f.write_str("session transition unavailable"),
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
-            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history or tombstones present"),
+            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog or tombstones present"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
+            Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),
+            Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),
             Self::IntegerRange => f.write_str("integer outside SQLite range"),

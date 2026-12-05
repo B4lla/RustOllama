@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.35 · F01-R8 sesiones lógicas persistentes de laboratorio, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.36 · F01-R9 catálogo lógico de workspaces y proyectos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -445,3 +445,37 @@ cargo run --locked -p ai-daemon -- check "$D"
 ```
 
 Para DB anteriores, ejecutar `upgrade` explícitamente sobre una DB de laboratorio tras preservar una copia offline confiable. ADR-036, D231–D232. No se implementa todavía la conexión a runtime, UI, jobs, proyectos ni backup cifrado.
+
+
+## F01-R9 — Workspaces y proyectos lógicos (0.0.36)
+
+Esquema 8, migración explícita desde v1–v7. Catálogo por owner derivado del UID local, sin rutas ni permisos. Vínculo de chat a proyecto explícito e inmutable, antes de crear cualquier sesión; sesiones resuelven el vínculo de chat. Los registros anteriores no se asignan automáticamente. Retirada terminal por orden de dependencia (cerrar sesiones, borrar chat, retirar proyecto, retirar workspace). Referencias e IDs no reutilizables; listas por ID, hasta 16 filas, incluyen retirados. Snapshots de laboratorio bloqueados con catálogo o historial. Los ámbitos de configuración antiguos no se convierten en catálogo ni autorización. Sólo laboratorio Linux offline; no usar datos sensibles.
+
+```sh
+python -B scripts/validation/f01_catalog.py
+cargo test --locked -p ai-persistence --test catalog
+cargo test --locked -p ai-daemon --test smoke
+# Linux, después de resolver F00 y generar el lockfile
+D=$(mktemp -d)
+chmod 700 "$D"
+cargo run --locked -p ai-daemon -- init "$D"
+cargo run --locked -p ai-daemon -- bind-local-owner "$D" owner-lab
+cargo run --locked -p ai-daemon -- lab-create-workspace "$D" w1
+cargo run --locked -p ai-daemon -- lab-create-project "$D" p1 w1
+cargo run --locked -p ai-daemon -- lab-create-chat "$D" chat1
+cargo run --locked -p ai-daemon -- lab-bind-project "$D" chat1 p1
+cargo run --locked -p ai-daemon -- lab-create-session "$D" s1 chat1
+cargo run --locked -p ai-daemon -- lab-session-project "$D" s1
+cargo run --locked -p ai-daemon -- lab-chat-project "$D" chat1
+cargo run --locked -p ai-daemon -- lab-list-workspaces "$D"
+cargo run --locked -p ai-daemon -- lab-list-projects "$D" w1
+# Debe fallar mientras exista el chat vivo:
+cargo run --locked -p ai-daemon -- lab-retire-project "$D" p1 --confirm
+cargo run --locked -p ai-daemon -- lab-close-session "$D" s1
+cargo run --locked -p ai-daemon -- lab-delete-chat "$D" chat1 --confirm
+cargo run --locked -p ai-daemon -- lab-retire-project "$D" p1 --confirm
+cargo run --locked -p ai-daemon -- lab-retire-workspace "$D" w1 --confirm
+cargo run --locked -p ai-daemon -- check "$D"
+```
+
+Para bases anteriores, preservar copia offline confiable de laboratorio y ejecutar `upgrade` explícitamente antes de abrir. ADR-037, D233–D234. No se integra filesystem, editor, configuración por propietario, jobs ni runtime.

@@ -72,7 +72,7 @@ async fn explicit_v6_upgrade_preserves_conversation() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(6))));
     Instance::upgrade(dir.path()).await?;
     let mut db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 7);
+    assert_eq!(db.status().await?.schema_version, 8);
     db.create_session(42, &SessionId::parse("session")?, &ConversationId::parse("chat")?, 100).await?;
     db.close().await;
     Ok(())

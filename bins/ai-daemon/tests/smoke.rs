@@ -15,7 +15,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=7 wal=true runs=0 interrupted=0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=8 wal=true runs=0 interrupted=0"));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
     let backup = b.path().join("snapshot.sqlite3");
@@ -123,6 +123,37 @@ fn offline_session_reference_lifecycle() -> io::Result<()> {
     assert!(call("lab-close-session", &["s1"])?.status.success());
     assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
     assert!(!call("lab-create-session", &["s2", "chat"])?.status.success());
+    assert!(call("check", &[])?.status.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_project_catalog_lifecycle() -> io::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    let call = |cmd: &str, args: &[&str]| Command::new(exe).arg(cmd).arg(dir.path()).args(args).output();
+    assert!(call("init", &[])?.status.success());
+    assert!(call("bind-local-owner", &["alice"])?.status.success());
+    assert!(call("lab-create-workspace", &["w"])?.status.success());
+    assert!(call("lab-create-project", &["p", "w"])?.status.success());
+    assert!(call("lab-create-chat", &["chat"])?.status.success());
+    assert!(call("lab-bind-project", &["chat", "p"])?.status.success());
+    assert!(call("lab-create-session", &["s", "chat"])?.status.success());
+    let result = call("lab-session-project", &["s"])?;
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("workspace=w project=p"));
+    assert!(!call("lab-retire-project", &["p", "--confirm"])?.status.success());
+    assert!(call("lab-close-session", &["s"])?.status.success());
+    assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
+    assert!(!call("lab-retire-project", &["p"])?.status.success());
+    assert!(call("lab-retire-project", &["p", "--confirm"])?.status.success());
+    assert!(call("lab-retire-workspace", &["w", "--confirm"])?.status.success());
+    let listed = call("lab-list-projects", &["w"])?;
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("project=p workspace=w retired=true"));
     assert!(call("check", &[])?.status.success());
     Ok(())
 }
