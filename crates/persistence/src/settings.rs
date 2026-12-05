@@ -107,3 +107,27 @@ impl Instance {
         row.map(|(value, source)| Ok((Setting::parse(key, &value)?, source))).transpose()
     }
 }
+
+/// F17 lab: only the two existing non-secret preferences are portable.
+/// No scope, credential reference, paths, policy or arbitrary key/value fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortablePreferences { pub theme: Theme, pub language: Language }
+impl PortablePreferences {
+    pub fn export(self) -> String {
+        let (_, theme) = Setting::Theme(self.theme).parts();
+        let (_, language) = Setting::Language(self.language).parts();
+        format!("preferences-v1\ntheme={theme}\nlanguage={language}\n")
+    }
+    /// Strict canonical preview only. Does not modify any scope or database.
+    pub fn parse_preview(input: &str) -> Result<Self> {
+        if input.len() > 128 { return Err(StoreError::Integrity); }
+        let mut lines = input.split('\n');
+        if lines.next() != Some("preferences-v1") { return Err(StoreError::Integrity); }
+        let theme = lines.next().and_then(|s| s.strip_prefix("theme=")).ok_or(StoreError::Integrity)?;
+        let language = lines.next().and_then(|s| s.strip_prefix("language=")).ok_or(StoreError::Integrity)?;
+        if lines.next() != Some("") || lines.next().is_some() { return Err(StoreError::Integrity); }
+        let Setting::Theme(theme) = Setting::parse(SettingKey::Theme, theme)? else { return Err(StoreError::Integrity); };
+        let Setting::Language(language) = Setting::parse(SettingKey::Language, language)? else { return Err(StoreError::Integrity); };
+        Ok(Self { theme, language })
+    }
+}

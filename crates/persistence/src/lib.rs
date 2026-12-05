@@ -5,7 +5,7 @@ mod settings;
 mod storage;
 
 pub use events::{EventRecord, RecoveryReport};
-pub use settings::{Language, Scope, Setting, SettingKey, Theme};
+pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
 
 use std::{error::Error, fmt, io};

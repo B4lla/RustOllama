@@ -1,0 +1,22 @@
+# F17 — Marketplace y ajustes avanzados (laboratorio)
+
+## Contratos disponibles
+
+- `connectors`: catálogo inicial de etiquetas, instalación/actualización/rollback por manifiesto revisado, observación de conexión por cuenta, entorno y recurso, TTL, Off por defecto, exposición lazy, revisión de cambios y preflight. Una instancia representa una conversación; la instalación es metadata local al lab, no una descarga. `Health::Enabled` no implica autorización efectiva. El host suministra el conjunto de herramientas tras intersectar grants superiores; no se implementa todavía la resolución jerárquica ni la autenticación.
+- `compatibility`: contexto de manifiesto, benchmark de perfil exacto, evidencia y límites de memoria independientes. `MeasuredFit` no es garantía de ejecución ni recomendación del clúster. No hay datos de hardware reales ni estimación a partir del tamaño del fichero.
+- `PortablePreferences`: formato `preferences-v1` canónico con `theme` y `language` exclusivamente. La importación es un preview tipado, sin I/O ni aplicación a otra cuenta/scope.
+
+## Integración futura
+
+Resolver F03/F10/F12 primero. El host autentica el scope, revisa el manifiesto y observa la conexión real; después construye el snapshot F10 a partir de los descriptores seleccionados. Revalidar la exposición F17 con binding actual y reloj monotónico inmediatamente antes de invocar; verificar además handle F10, schema y argumentos canónicos, política F05, approval y límites. El manager no autoriza acciones ni inicia transporte. Debe invalidarse al perder conexión o cambiar grants. El host deberá coordinar estas comprobaciones atómicamente con despacho; el lab no garantiza carreras ni revocación de llamadas ya enviadas. No trasladar credenciales a workers. Revisar D133–D141 y las dependencias de F17a/F17b (PLAN §21.6).
+
+## Pruebas
+
+```sh
+cargo test --locked -p ai-tool-broker --test connectors
+cargo test --locked -p ai-model-store --test compatibility
+cargo test --locked -p ai-persistence --test portable_preferences
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+17 tests escritos (12 + 3 + 2), no ejecutados por ausencia de Cargo. No se conectan cuentas, no se realizan llamadas de red, no se inicia MCP ni se modifica SQLite. El catálogo no está persistido, la UI, instalación real, rollback de paquetes, skills/extensiones y ajustes restantes están pendientes.

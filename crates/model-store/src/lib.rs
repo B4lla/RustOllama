@@ -1,5 +1,7 @@
 //! Standalone, offline CAS laboratory. Private trusted directory, one cooperating
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
+pub mod compatibility;
+
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};

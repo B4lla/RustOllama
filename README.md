@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.17 · F16 laboratorio de programación, sobre F00–F15 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.18 · F17 laboratorio de marketplace, sobre F00–F16 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -211,3 +211,15 @@ cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ```
 
 Ver `docs/scheduler-lab.md`, ADR-017 y D124–D132. 13 tests Rust escritos, no ejecutados. F16 abierta; F01/F06/F12/F15 bloquean integración de producto.
+
+## Nuevo: marketplace y preferencias (F17, laboratorio)
+
+`ai-tool-broker::connectors` registra manifiestos revisados por el host, cuentas y recursos explícitos, observaciones caducables y exposición Off/OnDemand/AlwaysExposed. Revocación, actualización y rollback invalidan las referencias anteriores. Las fichas de Vercel, Stripe, Neon, Clerk y Supabase son etiquetas offline, no integraciones. `ai-model-store::compatibility` distingue evidencia insuficiente, límites de contexto y memoria, y ajuste medido para el perfil exacto. `ai-persistence::PortablePreferences` exporta y previsualiza únicamente tema e idioma; no escribe la DB.
+
+```sh
+cargo test --locked -p ai-tool-broker --test connectors
+cargo test --locked -p ai-model-store --test compatibility
+cargo test --locked -p ai-persistence --test portable_preferences
+```
+
+17 tests Rust escritos, no ejecutados. Ver `docs/marketplace-lab.md`, ADR-018 y D133–D141. F17/F17a/F17b siguen abiertas; F03/F10/F12 y demás gates bloquean integración.

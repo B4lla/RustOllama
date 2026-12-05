@@ -43,3 +43,7 @@ SHA-256 comprueba integridad, no autenticidad, permisos ni licencia. Metadata GG
 ## F16 — Automatizaciones (laboratorio)
 
 Riesgos: duplicación al reiniciar, lease obsoleta, reloj retrocede, DST ambiguo, cuenta vencida, escalada por tarea programada, fuga de contexto/secretos, efectos sin revisión. El contrato de ocurrencias limita intentos y conserva Unknown hasta reconciliación; no concede permisos ni acredita liberación física. SQL aislado verifica claves e índices, no exactly-once externo. Revalidar identidad, política y cuenta al reclamar/despachar/renovar y en cada tool; operaciones destructivas requieren revisión F05/F06. El host debe imponer límites monotónicos, fencing durable, idempotencia por efecto y no transferir secretos al Optiplex. No integrar hasta superar F01/F06/F12/F15 y D124–D132.
+
+## F17 — Marketplace (laboratorio)
+
+Una ficha de catálogo nunca es autorización ni prueba de procedencia. No ejecutar código, abrir endpoints ni guardar credenciales desde manifests. Las observaciones de cuenta son referencias exactas y expirables, no tokens. Cambios de catálogo/grants y desconexión deben invalidar snapshots; el preflight no sustituye F05/F10 ni aprobación específica. Pendientes: verificación de publisher/SDK, SSRF, DNS rebinding, audience, OAuth, aislamiento concurrente, redacción y proxy central. El formato portable sólo admite tema/idioma; no exporta referencias de cuenta, rutas ni secretos. La aplicación persistente y el borrado de datos requieren controles independientes.

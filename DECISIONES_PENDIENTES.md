@@ -252,3 +252,19 @@ ADR-016 documenta el contrato provisional, sin elegir modelos, valores de produc
 | D132 | Aceptación | F01/F06/F12/F15 abiertas; cerrar gates, ejecutar una vez con ventana cerrada, reiniciar, DST, expiración de cuenta, crash/lease y no replay real. Tests Rust pendientes. |
 
 ADR-017: semántica provisional y caps del lab; no se elige TZDB, formato recurrente, configuración de producción, mecanismo de autostart, migración ni política de reintento de efectos externos. F16 permanece abierta.
+
+## F17 — Marketplace y ajustes (0.0.18)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D133 | Catálogo | Fuente/registro, publisher y firmas, versión de manifiesto, licencia, endpoints oficiales, revisión de paquetes, TTL/cache, filtros y paginación, política offline. Las cinco etiquetas no prueban soporte. |
+| D134 | Cuentas | Verificar individualmente Vercel, Stripe, Neon, Clerk y Supabase, cliente OAuth permitido, redirects/PKCE/state, scopes, API keys si admitidas, audience, refresh y revocación real, vault y aislamiento. |
+| D135 | Transporte | Elegir SDK Rust MCP/release, negociación, Streamable HTTP/stdio, TLS/SSRF, DNS/redirect, cancellation, backpressure, schemas, recursos/callbacks y no ejecución automática de código. |
+| D136 | Grants | Reutilizar F05/F10/F12, jerarquía, identidad y epochs durables, bindings canónicos y hash de target/schema/args, aprobación específica, cambios en vivo y límites. El preflight de lab no autoriza. |
+| D137 | Proxy | F17b/F19e, broker central, grants breves por worker, auditoría y no fuga, no token a nodos, resultado incierto, reintentos/idempotencia y revocación concurrente. |
+| D138 | Modelos | Catálogo y filtros, procedencia, licencias, actualización, descarga y borrado real, favoritos, versiones, medición de memoria, perfiles exactos y capacidad/reservas compartidas. Sin benchmark real. |
+| D139 | Skills/extensiones | Manifiestos, compatibilidad, hashes y firmas, dependencias, review, sandbox, desactivación, rollback y Skill Studio; no ejecución por descubrimiento. |
+| D140 | Ajustes | Formato portable definitivo y migración, import preview y aplicación transaccional autorizada por scope, accesibilidad, layout y resto de categorías, eliminación confirmada y backups sin secretos. Lab sólo tema/idioma. |
+| D141 | Aceptación | F03/F10/F12 y F17a/F17b gates; pruebas offline, instalación/borrado, aislamiento de cuentas, refresh/revocation, proveedor real por conector, export sin secretos, compatibilidad real y medición de consumo. |
+
+ADR-018 define contratos provisionales, sin fijar endpoints, protocolos, métodos de login, límites definitivos ni formato final de configuración. F17 no está cerrada.

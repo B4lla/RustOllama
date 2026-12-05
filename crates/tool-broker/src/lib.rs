@@ -1,5 +1,6 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
 pub mod toolset;
+pub mod connectors;
 pub mod web_policy;
 
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
