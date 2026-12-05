@@ -1,0 +1,224 @@
+use crate::{Result, StoreError};
+use fs2::FileExt;
+use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
+use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
+
+const SCHEMA: i64 = 1;
+const MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+const DATABASE: &str = "state.sqlite3";
+
+/// The local directory must be private and trusted by the operator. File locking
+/// prevents cooperating processes from racing; it is NOT user authentication.
+struct Lease { _file: File }
+
+fn reject_link(meta: &fs::Metadata) -> Result<()> {
+    if meta.file_type().is_symlink() { return Err(StoreError::UnsafePath); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return Err(StoreError::UnsafePath); }
+    }
+    Ok(())
+}
+fn private_directory(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    reject_link(&meta)?;
+    if !meta.is_dir() { return Err(StoreError::UnsafePath); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 { return Err(StoreError::UnsafePath); }
+    }
+    // Windows ACL/owner verification is not implemented. See ADR-002.
+    Ok(())
+}
+fn regular_if_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            reject_link(&meta)?;
+            if !meta.is_file() { return Err(StoreError::UnsafePath); }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 { return Err(StoreError::UnsafePath); }
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+fn lease(dir: &Path) -> Result<Lease> {
+    private_directory(dir)?;
+    let path = dir.join("instance.lock");
+    regular_if_exists(&path)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Lease { _file: file }),
+        Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Err(StoreError::Busy),
+        Err(err) => Err(err.into()),
+    }
+}
+fn validate_db_files(dir: &Path) -> Result<bool> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        regular_if_exists(&dir.join(format!("{DATABASE}{suffix}")))?;
+    }
+    regular_if_exists(&dir.join(DATABASE))
+}
+fn ensure_new_db(dir: &Path) -> Result<()> {
+    if validate_db_files(dir)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if regular_if_exists(&dir.join(format!("{DATABASE}{suffix}")))? {
+            return Err(StoreError::Integrity);
+        }
+    }
+    Ok(())
+}
+async fn connect(path: &Path, read_only: bool) -> Result<SqlitePool> {
+    let mut options = SqliteConnectOptions::new().filename(path).read_only(read_only)
+        .create_if_missing(false).foreign_keys(true).busy_timeout(Duration::from_secs(5));
+    if !read_only {
+        options = options.journal_mode(SqliteJournalMode::Wal).synchronous(SqliteSynchronous::Full);
+    }
+    Ok(SqlitePoolOptions::new().max_connections(1).min_connections(0)
+        .connect_with(options).await?)
+}
+async fn schema_version(pool: &SqlitePool) -> Result<i64> {
+    Ok(sqlx::query_scalar("PRAGMA user_version").fetch_one(pool).await?)
+}
+async fn verify_schema(pool: &SqlitePool) -> Result<()> {
+    let version = schema_version(pool).await?;
+    if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+    // Verify the required tables/columns exist; this is not authentication of a backup.
+    for query in [
+        "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
+        "SELECT scope_kind,scope_id,key,value FROM setting LIMIT 0",
+        "SELECT owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state FROM run LIMIT 0",
+        "SELECT owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state FROM run_event LIMIT 0",
+    ] {
+        sqlx::query(query).execute(pool).await?;
+    }
+    Ok(())
+}
+async fn integrity(pool: &SqlitePool) -> Result<()> {
+    verify_schema(pool).await?;
+    let messages: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check").fetch_all(pool).await?;
+    if messages.len() != 1 || messages[0] != "ok" { return Err(StoreError::Integrity); }
+    if sqlx::query("PRAGMA foreign_key_check").fetch_optional(pool).await?.is_some() {
+        return Err(StoreError::Integrity);
+    }
+    // A snapshot must retain the full sequence and its last projection.
+    let bad: i64 = sqlx::query_scalar("SELECT count(*) FROM run r WHERE \
+        (SELECT count(*) FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id) != r.last_seq \
+        OR (SELECT min(e.seq) FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id) != 1 \
+        OR (SELECT max(e.seq) FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id) != r.last_seq \
+        OR NOT EXISTS (SELECT 1 FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id \
+          AND e.seq=r.last_seq AND e.state=r.state AND e.timestamp_ms=r.last_ms)")
+        .fetch_one(pool).await?;
+    if bad != 0 { return Err(StoreError::Integrity); }
+    Ok(())
+}
+async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+    if version != 0 { return Err(StoreError::UnsupportedSchema(version)); }
+    sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=1").execute(&mut *tx).await?;
+    tx.commit().await?;
+    verify_schema(pool).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub schema_version: i64,
+    pub wal_enabled: bool,
+    pub run_count: i64,
+    pub interrupted_count: i64,
+}
+
+pub struct Instance {
+    // Drop the pool before releasing the process lease. Prefer explicit close().
+    pub(crate) pool: SqlitePool,
+    _lease: Lease,
+    directory: PathBuf,
+}
+impl Instance {
+    /// Explicitly initialize a NEW database in a pre-existing private directory.
+    pub async fn initialize(dir: &Path) -> Result<Self> {
+        let lease = lease(dir)?;
+        ensure_new_db(dir)?;
+        let path = dir.join(DATABASE);
+        OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let pool = connect(&path, false).await?;
+        if let Err(err) = initialize_schema(&pool).await {
+            pool.close().await;
+            return Err(err);
+        }
+        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+    }
+    /// Open an existing database; refuse unknown schema instead of migrating blindly.
+    pub async fn open(dir: &Path) -> Result<Self> {
+        let lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        // Inspect schema in read-only mode first, so an unsupported version is not
+        // converted to WAL before it is rejected.
+        let path = dir.join(DATABASE);
+        let readonly = connect(&path, true).await?;
+        let checked = verify_schema(&readonly).await;
+        readonly.close().await;
+        checked?;
+        let pool = connect(&path, false).await?;
+        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+    }
+    pub async fn status(&self) -> Result<Status> {
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&self.pool).await?;
+        let counts: (i64, i64) = sqlx::query_as("SELECT count(*), count(CASE WHEN state='interrupted' THEN 1 END) FROM run")
+            .fetch_one(&self.pool).await?;
+        Ok(Status { schema_version: schema_version(&self.pool).await?, wal_enabled: mode.eq_ignore_ascii_case("wal"), run_count: counts.0, interrupted_count: counts.1 })
+    }
+    /// Standalone consistent SQLite snapshot, not a copy of the live main file.
+    pub async fn backup(&self, destination: &Path) -> Result<()> {
+        // Even if the DB is temporarily missing, do not allow reserved names
+        // in the instance directory as backup destinations.
+        let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
+        if fs::canonicalize(parent)? == fs::canonicalize(&self.directory)? {
+            return Err(StoreError::UnsafePath);
+        }
+        snapshot(&self.pool, destination).await
+    }
+    pub async fn close(self) { self.pool.close().await; }
+}
+
+async fn snapshot(pool: &SqlitePool, destination: &Path) -> Result<()> {
+    let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
+    private_directory(parent)?;
+    if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    let path: &Path = temporary.as_ref();
+    let name = path.to_str().ok_or(StoreError::UnsafePath)?;
+    // The target is an empty temporary file. VACUUM INTO produces a transactionally
+    // consistent snapshot including committed WAL data. Do not copy DB/WAL separately.
+    sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
+    let check = connect(path, true).await?;
+    let result = integrity(&check).await;
+    check.close().await;
+    result?;
+    OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
+    temporary.persist_noclobber(destination).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Restore only into an empty, private, leased directory; never replace a DB.
+/// Source must be a trusted standalone snapshot; no untrusted import API.
+pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
+    let _lease = lease(dir)?;
+    ensure_new_db(dir)?;
+    if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
+    let source_pool = connect(source, true).await?;
+    let result = async {
+        integrity(&source_pool).await?;
+        snapshot(&source_pool, &dir.join(DATABASE)).await
+    }.await;
+    source_pool.close().await;
+    result
+}

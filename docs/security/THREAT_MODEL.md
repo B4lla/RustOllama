@@ -1,0 +1,41 @@
+# Threat model inicial (F00, revisión transversal)
+
+Alcance actual: CLI local sin red, sin credenciales, sin persistencia de usuarios, sin ejecución de comandos de modelos; biblioteca de contratos y generador sintético. No hay un sandbox OS implementado. El usuario elige un directorio de confianza para fixtures; se requiere destino inexistente. No ejecutar el generador en directorios manipulables por terceros. Un identificador sintácticamente válido no es prueba de autorización; `Cursor` no autentica peer ni comprueba transiciones de estado.
+
+| Superficie futura | Amenaza | Gate / control exigido por plan |
+|---|---|---|
+| IPC y event log | Otro usuario local, replay, corrupción, fugas | F01/F01c: ACL/peer identity, limits, atomicidad, redacción y recuperación |
+| Workspace y ejecución | Traversal, symlink/junction, procesos hijos, race, Git hooks | F04/F05/F08: containment y sandbox OS, hashes, permisos y cancelación |
+| Agent/MCP/web | Inyección de instrucciones, ampliación de permisos, SSRF | F06/F10/F11: broker deny-by-default, schemas, egress, aprobación y aislamiento |
+| Proveedores/credenciales | Robo de tokens, mezcla de cuentas, cuotas | F12/F12a: vault OS, scopes, grants, revocación, auth oficial |
+| Nodos y RPC | Peer impostor, datos manipulados, RPC inseguro, agotamiento | F19/F20: mTLS control, túnel data-plane, firewall, leases, laboratorio aislado |
+| Sync y tests remotos | Sobrescritura, exfiltración, secretos, revisión stale | F19c/d/e: snapshots, CAS, overlays, grants, límites de OS |
+| Respuestas interactivas | Payloads maliciosos, acciones repetidas, falso consentimiento | F06b/c/F25e: schema acotado, typed actions, idempotencia, autorización separada |
+
+Pruebas escritas actuales: IDs inválidos, secuencia cero, timestamp invertido, major incompatible, gaps, replay, identidad de stream distinta, versión distinta, overflow y error CLI. No se han ejecutado. Añadir adversariales reales al implementar cada superficie. No habilitar un servicio de red o auth por mera existencia de contrato.
+
+## F03 laboratorio CAS (0.0.4)
+
+SHA-256 comprueba integridad, no autenticidad, permisos ni licencia. Metadata GGUF es entrada no confiable; se acota su lectura y no se ejecuta código de modelo. Root privado y lock cooperativo limitan escritores honestos, no impiden TOCTOU ni acceso de otro usuario con permisos. Se rechazan links directos y reparse points, hardlinks Unix en archivos de entrada/almacén; Windows ACL, hardlinks, ancestros y propietario pendientes. Staging y metadata no incluidos en cuota de blobs; disco lleno y crash pueden dejar huérfanos, no hay GC automático. Los manifiestos no son autoridad de ejecución. Sin red, token, downloads, leases o permisos de proyecto. Ver ADR-004; impedir integración hasta verificar estos gates.
+
+
+## F04 laboratorio (no frontera de seguridad)
+
+- Riesgos: resolución path seguida de I/O y rename no atómicos respecto a un adversario; hardlinks Windows, mount points, alias, ACL, archivos de control manipulados, plaintext de checkpoints, conflictos externos, error posterior al rename, almacenamiento sin cuota global.
+- Mitigación provisional: sólo copia privada y descartable, sin secretos ni otros escritores; paths lógicos estrictos, symlink/reparse check, hardlinks Unix, canonical containment, límites, lock cooperativo, hash previo y segunda verificación, checkpoint previo create-only, rollback post-hash. No hay autorización OS ni sandbox; no usar con agente, IPC o red.
+- Gate: validar APIs por handle, ownership, acceso a metadatos/ACL, race tests, integridad de checkpoints y durabilidad por plataforma antes de exposición. D33–D39.
+
+
+## F05 laboratorio (no sandbox)
+
+- `Policy` es lógica pura dentro de un proceso de confianza. Cualquier código Rust con acceso al constructor puede definir reglas; no autentica al usuario ni separa privilegios. No exponer constructores, approve ni exec-probe a agentes, MCP o IPC. `Approval` y `Authorized` no son serializables ni clonables; su consumo por valor evita reutilización accidental en el proceso, no replay distribuido.
+- `execute_trusted` ejecuta bajo la identidad del operador. El hash esperado sólo vincula bytes, no certifica origen; la ventana TOCTOU antes de spawn, DLL/dependencias, rutas de ancestros y scripts siguen siendo riesgos. CWD, limpieza de entorno y argv separado no impiden lectura de disco, red, ejecución de otros procesos ni interpretación de argumentos por el programa. No usar con modelos, repos no confiables o secretos.
+- Límites de salida y tiempo del hijo directo, no de memoria/CPU/disco ni descendientes. Puede quedar proceso huérfano. La salida se considera datos no confiables; el CLI sólo la imprime en JSON si se solicita; no persistirla automáticamente. No se implementa detector universal de secretos.
+- Gates de producto: identidad y ACL de F01/F04; aislamiento OS validado, cancelación de árbol y límites, grants revocables, auditoría redacted, pruebas adversariales y política de egress antes de conectar F06. D40–D46.
+
+## F06 laboratorio (sin efectos)
+
+- La única entrada de modelo es propuesta JSON o texto final. Los campos de autorización, tiempo, usage, revisión y evidencia pertenecen al host confiable, no al modelo. El contrato rechaza tools no habilitadas y perfiles de test desconocidos; no ejecuta texto libre. Paths validados sintácticamente no sustituyen contención por handle, ni el ticket sustituye el sandbox/IPC autenticado.
+- El broker se reevalúa en autorización, con fingerprint ligado a run/call/revisión/args. La unicidad del run es precondición del host; no existe almacenamiento durable, revocación después de dispatch ni protección distribuida contra replay. No exponer constructores ni observaciones a datos no confiables.
+- Presupuesto de tokens condicionado al tokenizer y límite real del adapter (no existe aún); uso incompleto se etiqueta. El deadline necesita `tick` o llamada de host; cancelación sólo cambia estado. Efectos ambiguos no se reintentan; se marca reconciliación pendiente. Un resultado referenciado no prueba integridad del artefacto sin verificador real. Texto final sigue no verificado y no debe presentarse como prueba de éxito de tarea.
+- Gate: no integrar F06 sin F02/F04/F05, identidad y journal de F01c, tests de efectos reales, redacción de argumentos/salidas, verificación de revisión, cancelación de árbol y pruebas adversariales. D47–D53.

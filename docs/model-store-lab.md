@@ -1,0 +1,34 @@
+# F03 — protocolo de laboratorio offline
+
+Prerrequisitos: Rust/lockfile revisados, directorio local privado ya existente, origen y GGUF confiables y licenciados, checksum del distribuidor por canal confiable (si disponible). ACL Windows manualmente revisada; no datos sensibles, rutas compartidas ni filesystem concurrentemente manipulado. El formato de almacenamiento es provisional. No ejecutar el runtime sobre los blobs importados en este incremento; validación GGUF es parcial. Los números siguientes son ejemplos de límites elegidos explícitamente por el operador, no recomendaciones de capacidad.
+
+```sh
+cargo generate-lockfile
+cargo fmt --all
+cargo test --locked -p ai-gguf-format -p ai-model-store
+cargo run --locked -p ai-model-store --bin model-store-probe -- --help
+mkdir -m 700 .model-lab
+cargo run --locked -p ai-model-store --bin model-store-probe -- import .model-lab /path/to/first.gguf 8000000000 16000000000 67108864 - local-fixture
+```
+
+Sustituir `/path/to/first.gguf` por un modelo real licenciado. El guion `-` significa que no se aportó checksum; para verificar un hash esperado sustituirlo por sus 64 caracteres hex minúsculos. No incluir tokens ni URL con credenciales en `SOURCE_LABEL`. Copiar `manifest_sha256` y `manifest.blob_sha256` de la salida JSON, **son identidades distintas**. Los valores siguientes son placeholders, no hashes reales:
+
+```sh
+cargo run --locked -p ai-model-store --bin model-store-probe -- list .model-lab 100
+cargo run --locked -p ai-model-store --bin model-store-probe -- inspect .model-lab MANIFEST_SHA256
+cargo run --locked -p ai-model-store --bin model-store-probe -- verify .model-lab MANIFEST_SHA256
+cargo run --locked -p ai-model-store --bin model-store-probe -- tag .model-lab first MANIFEST_SHA256
+cargo run --locked -p ai-model-store --bin model-store-probe -- resolve .model-lab first
+cargo run --locked -p ai-model-store --bin model-store-probe -- usage .model-lab
+```
+
+Windows: crear directorio privado en el perfil con `New-Item -ItemType Directory .model-lab`, revisar ACL y ejecutar los mismos comandos Cargo con rutas Windows. No se ha validado en Windows. Todos los comandos pueden inicializar subdirectorios en la raíz explícita si no existen. `inspect` no valida el blob; `verify` valida hash y tamaño, **no** tensores, licencia o compatibilidad. `tag` vuelve a verificar el blob antes de crear referencia; `resolve` verifica sólo el manifiesto. El parser admite subset GGUF v2/v3 little-endian, no arrays anidados; puede rechazar modelos válidos con metadatos grandes. No se detecta modelo GGUF fragmentado, no se carga un mmproj, no se usa el código `file_type` como perfil efectivo.
+
+## Matriz manual pendiente
+
+1. Importar dos GGUF diferentes con checksum conocido; comprobar que `verify` coincide con `sha256sum` o `Get-FileHash`, que el origen no cambia y que `usage` suma bytes sin duplicados. Reimportar los mismos bytes, misma etiqueta, mismo checksum: reutilización y mismo manifest; cambiar etiqueta: otro manifest con mismo blob. Aportar un checksum incorrecto y verificar que no se publican nuevos blobs ni manifiestos.
+2. Medir RSS/pico, elapsed, bytes de disco, I/O para archivo grande en carga fría y caliente, sin registrar valores ficticios. El primer hash se obtiene al copiar; deduplicar requiere staging temporal y vuelve a hashear blob existente. Probar presupuesto de metadata bajo y cuota reducida; no se promete reserva de espacio físico.
+3. Ejecutar pruebas de corrupción, truncamiento, lock de dos procesos, fallo de escritura/disco lleno y kill entre publicaciones. No limpiar manualmente un store con procesos activos; el prototipo no hace GC, ni reconcilia staging ni blobs huérfanos. Aislar directorios de prueba desechables.
+4. F02: validar carga real de modelos CPU/CUDA con archivos de origen en un entorno autorizado y contrastar metadata con runtime. No enlazar CAS al runtime sin contrato de leases/owner, ACL y F02/F01 aceptadas. No marcar aceptación F03 sin descarga/cancelación/reanudación/borrado seguro de dos modelos como requiere PLAN.md.
+
+Las pruebas escritas generan bytes sintéticos sin tensores reales. No descargar automáticamente fixtures ni modelos de terceros. La cancelación de la biblioteca es cooperativa en copia, el CLI no enlaza todavía Ctrl+C ni rollback de publicación. La salida JSON sólo declara el resultado confirmado al terminar una operación; errores de crash podrían dejar staging/huérfanos. No se exponen rutas del blob para ejecución.

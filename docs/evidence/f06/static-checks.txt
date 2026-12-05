@@ -1,0 +1,5 @@
+Changed prior files (excluding SHA256SUMS): Cargo.toml, DECISIONES_PENDIENTES.md, PENDIENTE.md, README.md, docs/CAPABILITIES.md, docs/security/THREAT_MODEL.md
+PASS plan byte for byte; prior paths and all prior Rust source bytes preserved
+PASS TOML, 14 members, local dependencies, explicit binaries, JSON and shell syntax
+Rust test declarations: 91, new: 16; not executed
+No Rust parser/compiler available; static checks do not prove build correctness.

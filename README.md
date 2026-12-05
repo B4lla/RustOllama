@@ -1,0 +1,105 @@
+# Plataforma de IA local y agentes en Rust
+
+**Entrega 0.0.8 · F07 laboratorio de contexto, sobre F00–F06 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+
+## Qué se ha hecho
+
+- `ai-domain`, `ai-ipc`, `ai-performance`, `ai-cli` de F00; estado `Interrupted` para recuperación. CLI doctor identifica la fundación del daemon sin afirmar que está ejecutándose.
+- `ai-persistence`: SQLx/SQLite WAL, migración versionada, configuración tipada global/workspace/proyecto/sesión con herencia, transacciones de journal/proyección, replay paginado por run/owner, recuperación de trabajos interrumpidos sin repetir efectos. Copia consistente `VACUUM INTO` y restore no destructivo a una DB nueva.
+- `ai-daemon`: init/status/serve/backup/restore en modo foreground y offline (sin IPC ni runtime). Lock exclusivo cooperativo por directorio, sin puertos abiertos. Ctrl+C detiene el daemon. **No es una garantía de instancia única por usuario ni de ACL Windows.**
+- Nuevas pruebas Rust escritas, comprobaciones SQL ejecutadas independientemente, ADR y registro de decisiones. No se ha compilado Rust.
+
+## Cómo probar
+
+Requiere Rust/rustup, linker C (MSVC Build Tools y Windows SDK en Windows) y dependencias de compilación de SQLite incluidas por SQLx según resolución. El pin es candidato. No hay Cargo.lock vigente: generar con Cargo y revisar versiones, features, licencias y MSRV antes de versionarlo. El anterior se conserva como referencia en `docs/evidence/f00/Cargo.lock.reference`.
+
+```sh
+rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
+cargo generate-lockfile
+cargo fmt --all
+cargo metadata --locked --format-version 1
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+cargo run --locked -p ai-cli -- doctor --json
+```
+
+No se garantiza que esta primera resolución compile: registrar cualquier error y revisar antes de modificar pins. Después, `bash scripts/validate.sh` (Linux) o `./scripts/validate.ps1` (PowerShell). CI hace bootstrap provisional si no hay lockfile, no demuestra aún reproducibilidad. Ejecutar `python scripts/validation/sqlite_contract.py` opcionalmente: Python solo valida SQL, no es una dependencia de ejecución.
+
+### Daemon local (Linux, desde raíz)
+
+```sh
+mkdir -m 700 .local-data .local-backups .local-restore
+cargo run --locked -p ai-daemon -- init .local-data
+cargo run --locked -p ai-daemon -- status .local-data
+cargo run --locked -p ai-daemon -- backup .local-data .local-backups/snapshot.sqlite3
+cargo run --locked -p ai-daemon -- restore .local-backups/snapshot.sqlite3 .local-restore
+cargo run --locked -p ai-daemon -- status .local-restore
+cargo run --locked -p ai-daemon -- serve .local-data
+```
+
+`serve` conserva el lock hasta Ctrl+C. Desde otra terminal, `status .local-data` debe fallar mientras `serve` tenga la lease. No abrir el DB desde otro proceso ni copiar WAL manualmente. Para Windows, crear tres carpetas nuevas privadas dentro del perfil de usuario (ACL revisada manualmente), sustituir rutas y ejecutar los mismos `cargo run` con PowerShell. No usar red, NAS, carpeta compartida, ancestros no confiables ni restaurar copias no confiables. El estado de Windows sigue sin probar. Se exige un directorio ya existente y privado; no hay ruta de producto decidida. `init` y `restore` no reemplazan datos, ni backup sobrescribe un fichero. Si la inicialización falla, examinar el directorio; no se borra automáticamente.
+
+### F00 todavía disponible
+
+```sh
+cargo run --locked -p ai-cli -- perf fixtures benchmarks/generated
+```
+
+Ruta de fixtures nueva. Datos sintéticos, no benchmark. Consulte `docs/performance/UI_SPIKE.md`.
+
+## Qué falta y por qué
+
+Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. No se ha elegido el framework ni protocolo. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. No existe Git/commit asociado; entrega ZIP con hashes.
+
+
+## Nuevo: probe de inferencia local (F00c/F02, laboratorio)
+
+`ai-runtime` define perfil explícito, validación de presupuesto de salida y eventos tipados. `ai-runtime-llamacpp` añade lectura de cabecera GGUF, decodificación SSE incremental y binario `llama-probe`. El ejecutable crea un proceso local por prueba, comprueba que el endpoint de generación rechaza solicitudes sin clave y consulta modelos con clave, transmite eventos JSONL y termina el hijo al acabar/cancelar. No descarga modelos ni ejecutables, no habilita herramientas, no integra IPC y no ofrece API de producto. El código está **sin compilar**.
+
+Para el primer experimento, seguir `benchmarks/LOCAL_RUNTIME.md`: identificar versión, hash, licencia y modelo confiable; ejecutar `llama-bench` antes del probe; verificar opciones con la versión concreta. No usar secretos ni datos reales. Ejemplo CPU (rutas, valores y puerto son ejemplos explícitos, no perfil recomendado):
+
+```sh
+mkdir -m 700 .runtime-lab
+printf '%s\n' 'Explain why the sky appears blue.' > .runtime-lab/prompt.txt
+cargo run --locked -p ai-runtime-llamacpp --bin llama-probe -- chat /absolute/path/llama-server /absolute/path/model.gguf .runtime-lab cpu 19081 2048 64 2 0 120 120 < .runtime-lab/prompt.txt
+```
+
+En PowerShell, usar un directorio con ACL privada revisada, rutas del ejecutable `.exe` y GGUF y `Get-Content -Raw -Encoding utf8 <ruta-prompt> | cargo run --locked -p ai-runtime-llamacpp --bin llama-probe -- chat ...` con todos los argumentos del ejemplo anterior. El prompt entra por stdin. Ver comandos completos en el protocolo de benchmark.
+
+`cargo test --locked -p ai-runtime -p ai-runtime-llamacpp` ejecuta pruebas unitarias y de parser, no prueba inferencia. `llama-probe --help` enumera sus argumentos. Los eventos `done` se refieren al fin del stream, no a limpieza; verificar también código de salida 0. `first_text_ms` mide primer contenido textual recibido por el cliente, no TTFT del motor. El backend efectivo se informa como null hasta medición. Los logs upstream se descartan en esta herramienta; capturar evidencia de hardware por separado en una ejecución controlada, sin prompts sensibles.
+
+
+## Nuevo: almacenamiento offline de modelos (F03, laboratorio)
+
+`ai-gguf-format` comparte el lector de cabecera con F02 y añade extracción acotada de metadatos declarados. `ai-model-store` añade CAS SHA-256, importación desde archivo local, deduplicación, cuota explícita de blobs confirmados, manifiestos inmutables y tags create-only; `model-store-probe` ofrece importación, inspección, verificación, listado limitado y referencias. El CLI no carga modelos, no descarga nada ni modifica el origen. Los caps son provisionales y la cuota no incluye staging. No se ha compilado.
+
+Comandos y límites: `docs/model-store-lab.md`. Ver ADR-004 y decisiones D27–D32. F03 no está cerrada, no se integra con F02 hasta resolver gates, no existe catálogo online, GC, pin, traslado ni rollback.
+
+
+## Nuevo: laboratorio de archivos locales (F04)
+
+`ai-workspace` / `workspace-probe`: una raíz privada y un directorio de control externo, listado, lectura UTF-8 por rango y hash, búsqueda literal, reemplazo completo con SHA-256 esperado y checkpoint previo, rollback condicionado al hash actual. No es un editor, sandbox ni sincronización. Checkpoints en texto claro y sin GC; sólo copia descartable sin secretos ni escritores externos. No hay integración de producto debido a F01 abierta.
+
+`cargo test --locked -p ai-workspace` y `cargo run --locked -p ai-workspace --bin workspace-probe -- --help`. Ejecución pendiente. Guía: `docs/workspace-lab.md`; ADR-005 y D33–D39.
+
+
+## Nuevo: permisos y ejecución estructurada (F05, laboratorio)
+
+`ai-tool-broker` ofrece decisiones puras deny/ask/allow por ámbito y acción; denegación por defecto, aprobaciones exactas, caducidad y consumo por valor. `ai-terminal` / `exec-probe` ejecuta únicamente un binario confiable elegido manualmente, con ruta absoluta, SHA-256 esperado, argv separado, entorno limpio, stdin cerrado, límite agregado de stdout/stderr, timeout y cancelación del hijo directo. Código sin compilar. No hay agente, PTY interactiva, aislamiento de red/filesystem ni garantía de cancelación de descendientes. No utilizar con código desconocido ni datos reales.
+
+`cargo test --locked -p ai-tool-broker -p ai-terminal` y `cargo run --locked -p ai-terminal --bin exec-probe -- --help`. Guía reproducible: `docs/terminal-lab.md`; ADR-006 y D40–D46. No integrar hasta superar F04/F05.
+
+
+## Nuevo: harness de agente local (F06, laboratorio)
+
+`ai-agent-core` implementa un control plane determinista en memoria con estados del dominio y broker F05. Incluye presupuestos independientes, tool proposals JSON estrictas (`read`, `search`, `replace`, `test`), habilitación explícita, autorización por llamada/revisión, anti-loop conservador, evidencia referencial y comprobación de test sobre revisión final. Cancelación y deadline cambian el estado; no detienen procesos porque no hay executor. La salida del modelo no es verificación de hechos. No hay runtime, filesystem, terminal o persistencia conectados.
+
+`cargo test --locked -p ai-agent-core` y `cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings`. Sin ejecución de Rust disponible; ver `docs/agent-core-lab.md`, ADR-007 y D47–D53. F06 y sus microfases permanecen abiertas.
+
+
+## Nuevo: motor de contexto (F07, laboratorio)
+
+`ai-context-engine` contiene ledger de metadatos por conversación, recuento final separado de atribución por categoría, presupuesto y reserva, snapshots por hash y revisión, preview de sustitución de historial original, protección de elementos críticos, confidencialidad, rollback de una revisión y política local manual/automática con cooldown y deduplicación. No almacena textos, no llama a modelos ni tokeniza. El host futuro debe proporcionar clasificación, evidencia de revisión, contenido original y recuento exacto. No se ha compilado.
+
+`cargo test --locked -p ai-context-engine` y `cargo clippy --locked -p ai-context-engine --all-targets -- -D warnings`. Ver `docs/context-engine-lab.md`, ADR-008 y D54–D60. Sin UI, persistencia de contexto, compactación nativa de proveedores ni integración con F06. F07, F07a y F07b siguen abiertas.

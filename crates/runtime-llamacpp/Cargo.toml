@@ -1,0 +1,22 @@
+[package]
+name = "ai-runtime-llamacpp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ai-gguf-format = { path = "../gguf-format" }
+ai-runtime = { path = "../runtime" }
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+getrandom.workspace = true
+
+[[bin]]
+name = "llama-probe"
+path = "src/main.rs"
+
+[lints]
+workspace = true

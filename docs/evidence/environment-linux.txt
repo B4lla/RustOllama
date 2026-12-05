@@ -1,0 +1,22 @@
+kernel: Linux 6.18.64
+architecture: x86_64
+MemTotal:        6090644 kB
+cgroup memory.max: 4294967296
+cgroup cpu.max: 400000 100000
+Architecture:                            x86_64
+CPU(s):                                  5
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Thread(s) per core:                      1
+Core(s) per socket:                      5
+rustup: not on PATH
+rustc: not on PATH
+cargo: not on PATH
+git: on PATH
+cmake: on PATH
+llama-bench: not on PATH
+llama-server: not on PATH
+rpc-server: not on PATH
+codex: not on PATH
+claude: not on PATH
+iperf3: not on PATH
+Inventory only. No runtime launched. GPU/NPU/VRAM not probed.

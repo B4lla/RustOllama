@@ -1,0 +1,118 @@
+# Decisiones y especificaciones abiertas
+
+No se han resuelto por suposición. Las referencias de sección remiten al plan original; los detalles del incremento provisional constan en ADR-000.
+
+| ID | Tema | Qué falta resolver o comprobar | Gate |
+|---|---|---|---|
+| D01 | Identidad del producto | Nombre definitivo, licencia/SPDX, distribución personal/open-source/comercial, firma y canal de release | Antes de redistribución y auth de producto |
+| D02 | UI nativa | GPUI vs Floem; versiones, licencias y resultados Windows; alternativas si no cumplen | F00a/ADR-001 |
+| D03 | Herramientas Rust | Toolchain final compatible con UI y dependencias; MSRV; pin de acciones CI; versión de componentes | F00 |
+| D04 | Contratos | Algoritmo de generación de IDs persistentes, encoding/framing IPC, límites por mensaje, negociación real, almacenamiento de cursor y política de rotación/versiones | F00/F01 |
+| D05 | Runtime | Commit llama.cpp, compatibilidad GGUF/CPU/CUDA/Vulkan/SYCL, modelo pequeño licenciado de prueba, distribución y checksum, ABI si aplica | F00b/c/F02 |
+| D06 | Hardware/red | Inventario real, drivers, cgroups, memoria reservable, interfaz IP y medición de latencia/throughput; USB-C futuro no confirmado | F00c/F18–F23 |
+| D07 | Seguridad | Mecanismo Windows ACL/identidad/sandbox y Linux LXC; secret store; túnel data-plane RPC, egress y pairing | F00/F01/F05/F19 |
+| D08 | Baseline | Objetivos §13 son propuestos; calibrar con Windows real, aprobar excepciones solo con evidencia | F00a/F25 |
+| D09 | Codex/Claude | Modalidad de cuenta y distribución permitidas; versiones SDK/CLI, capabilities exactas, uso/límites, preguntas, compactación, reanudación, subagentes; test autorizado | F00/F12–F14/F15d |
+| D10 | Marketplace | Autorización cliente propio, scopes, registration/callbacks y entornos de prueba de Vercel/Stripe/Neon/Clerk/Supabase; revisar condiciones vigentes | F17a/b |
+| D11 | Model router | Modelos y perfiles óptimos por tarea y dispositivo, criterios de calidad, ahorro y tolerancias medidos | F15b/c/F21 |
+| D12 | Compactación | Soporte por proveedor y modelo, umbrales efectivos (400k no universal), eventos, hot reload y evaluación de retención | F07b/F13a/F14a |
+| D13 | Respuestas interactivas | Algoritmo de layout, límites y calidad de modelos pequeños, compatibilidad de preguntas/resume nativo según versión, autorización y evidencia | F06b/c/F04d/F15d |
+| D14 | Infra de desarrollo | Repositorio y organización de Git concretos para este producto, acceso a CI, no facilitados en el encargo actual | F00 |
+
+La topología inicial, prioridades P0/P1/P2 y local-first sí están descritas en PLAN.md; no son preguntas nuevas. Los demás parámetros se concretarán cuando su fase tenga evidencia; no se incorporan valores ficticios al código.
+
+## F01 — especificaciones adicionales abiertas
+
+| ID | Tema | Qué falta resolver o comprobar | Gate |
+|---|---|---|---|
+| D15 | Datos locales e instancia | Ruta definitiva por usuario, ACL/propietario en Windows, validación de ancestros/links y bloqueo global por SID/UID; protección de backups y política de multi-instancia. La ruta explícita actual es solo modo de desarrollo. | F01 |
+| D16 | IPC | Autenticación OS y binding identidad/owner lógico, framing binario, límites, deadlines, negociación, reconexión y verificación cruzada de usuario. No hay listener aún. | F00/F01 |
+| D17 | Persistencia | Política de rotación y retención, backup programado, cuota/compresión, cifrado en reposo si aplica, durabilidad ante pérdida eléctrica, upgrades y rollback, CAS/GC. Solo esquema inicial y snapshot manual. | F01/F01c/F03 |
+| D18 | Ciclo del daemon | Política de shutdown idle/leases, bandeja, autoarranque, señales de servicio, procesos huérfanos y log rotado/redactado. Modo foreground y Ctrl+C es provisional. | F01/F01a |
+| D19 | Settings | Catálogo definitivo, rutas y defaults por plataforma, hot reload y configuración de seguridad diferenciada. Tema/idioma solamente, sin defaults inventados. | F01 |
+| D20 | Dependencias | Resolver y verificar Cargo.lock nuevo, MSRV, auditoría de versiones/licencias de SQLx/Tokio/fs2/tempfile y transitivas. Sin resolución real en contenedor. | F00b/F01 |
+| D21 | Events | IDs persistentes, definición completa de transiciones, timestamps UTC/monotónicos y políticas de replay/retención; límite 1024 candidato técnico, calibrar en F01c. | F01c/F06 |
+
+ADR-002 registra las elecciones técnicas provisionales necesarias para escribir el incremento. No se presentan como decisiones de producto aprobadas ni se amplían permisos.
+
+
+## Incógnitas añadidas en 0.0.3 — F00c/F02
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D22 | Runtime verificado | Commit/tag y SHA-256 de cada binario y modelo, licencia, opciones reales de `--help`, versión de drivers, backend efectivo. El probe sigue una interfaz documentada en master, no pin definitivo. |
+| D23 | Recursos | Modelo licenciado de prueba, límites RAM/VRAM, estimación por arquitectura, margen, KV, sampler, batch/ubatch, contexto y deadline calibrados; no se seleccionan automáticamente. |
+| D24 | Seguridad del supervisor | ACL Windows, identidad y pertenencia del puerto al hijo, archivo de clave temporal, Job Object/process group, limpieza tras kill abrupto, control de egress, entorno/DLL confiables. No ejecutar con datos sensibles ni en host multiusuario no confiable. |
+| D25 | Transporte y generación | Contrato exacto SSE/usage por commit, cancelación upstream, tokenización y rechazo de truncamiento, roles/plantillas y errores OOM, API administrativa/ACL y concurrencia. |
+| D26 | Dependencias | Pins candidatos reqwest/serde/serde_json/getrandom y features Tokio; resolver lockfile, MSRV, licencias y dependencias transitivas antes de integrar. |
+
+Los caps de laboratorio son decisiones técnicas provisionales, no requisitos ni mediciones de hardware. Ver ADR-003.
+
+## F03 — almacenamiento y catálogo (0.0.4)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D27 | CAS definitivo | Esquema SQLite/manifest interoperable, owner/scope y autorización, IDs/timestamps, atomicidad DB-blob, reconciliación crash, permisos Windows, formato de directorios y ubicación de biblioteca. Formato JSON de laboratorio provisional. |
+| D28 | Cuotas y GC | Política de bytes físicos/lógicos, staging/reserva de disco, concurrencia, TTL, leases, referencias de runtime y snapshots, pin y borrado verificable, historial de tags/rollback. No se ejecuta GC. |
+| D29 | Catálogos | Fuentes Hugging Face/Ollama, API y versiones oficiales, autenticación, permisos/licencias, caché/offline, restricciones de egress, verificación de autor y checksum confiable, tamaños y formatos permitidos. Sin acceso ni descarga automática. |
+| D30 | Descarga/reanudación | Contratos HTTP Range/ETag, reintentos, cancelación, validación de origen y hash, parciales tras crash, cuota y seguridad de redirects. Traslado multi-volumen y réplica a nodos requieren leases y protocolo. |
+| D31 | Metadata GGUF | Commit spec/runtime, modelos licenciados de referencia, cuantizaciones y capacidades reales, metadatos adicionales, MM projector, modelos divididos, endianness y casos raros; presupuesto medido en archivos reales. No inferir licencia/capacidad por nombre. |
+| D32 | Dependencias | Resolver y auditar sha2 y transitivas con Cargo.lock, validar MSRV y soporte en Windows/Linux; caps de laboratorio calibrados, no SLA. |
+
+
+## F04 — Workspaces y archivos (0.0.5)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D33 | Identidad y registro de proyecto | IDs, propietario, scopes, roots lógicas, alias/multi-root, rutas por OS, importación de repos y precedencia de configuración. No se crea un formato persistente paralelo. |
+| D34 | Contención real | APIs seguras Windows/Linux contra TOCTOU, junctions, hardlinks Windows, mounts y case collisions, paths UNC, ACL, permisos, sandbox y política de root confiable. |
+| D35 | Política de exclusión | Semántica de ignore y excepciones autorizadas, secretos, symlinks, dotfiles útiles, tipos, límites de lectura y exportación. Los filtros actuales son conservadores de laboratorio. |
+| D36 | Edición y concurrencia | Coordinación de buffer humano, watcher, conflictos, apply_patch, formato diff, three-way merge, precondiciones atómicas, preservación ACL/ADS/metadata, crash recovery. |
+| D37 | Checkpoints/revisiones | IDs, CAS autorizado, retención/cuota, cifrado/protección, migración, journal, transacciones multiarchivo, recuperación y leases. JSON v1 provisional sin garantía de autenticidad. |
+| D38 | Editor e indexación | Framework nativo tras F00, Rope/Tree-sitter/LSP, paginación, debounce, encoding/CRLF, binarios, búsqueda regex, presupuestos medidos. |
+| D39 | Límites de laboratorio | Caps 1 MiB archivo, 4096 entradas/matches, 1024 bytes path/needle, 8 MiB checkpoint, una raíz privada y un control dir; no son política definitiva ni benchmarks. |
+
+ADR-005 documenta las elecciones técnicas del incremento.
+
+
+## F05 — Permisos y procesos
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D40 | Ámbitos y política efectiva | Precedencia global/workspace/proyecto/chat, herencia, reglas obligatorias, allowlists y revocación concurrente. El lab usa scope exacto sin herencia y deny/ask/allow conservador. |
+| D41 | Aprobación y auditoría | Identidad OS/IPC, almacenamiento, reloj y caducidad, revocación, transacción/idempotencia, redacción y evidencia de confirmación humana. Lab en memoria, IDs sintéticos; no token de red. |
+| D42 | Aislamiento Windows/Linux | Job Objects, restricted token/AppContainer/VM; process groups, namespaces/seccomp/bwrap/VM; red, mounts, límites CPU/RAM/disco/pids y pruebas adversariales. No se elige backend sin spike. |
+| D43 | Ejecutables y entorno | Allowlist confiable, firma/hash por handle, permisos, dependencias/DLL/PATH, env mínimo por SO, scripts y shell, cambios TOCTOU, hooks y herramientas de build. Actualmente sólo binario confiable seleccionado manualmente; hash no es autenticidad. |
+| D44 | PTY y UI | Selección portable-pty/ConPTY y emulador, renderer nativo, tabs/splits, Unicode/IME, resize, señales, scrollback y accesibilidad tras F00. |
+| D45 | Presupuestos provisionales | 120 s máximo por proceso, 1 MiB captura conjunta, 32 KiB argv / 128 argumentos, 256 MiB binario, 2 s intento de reap, 30 s aprobación del CLI. No son defaults de producto ni mediciones. |
+| D46 | Cancelación, salida y jobs | Árbol completo y recuperación de huérfanos, deadline de preflight, cancelación antes de spawn, streaming y backpressure por IPC, persistencia segura/retención, semántica de salida parcial y concurrencia. Lab solo captura acotada y devuelve al final. |
+
+ADR-006 describe decisiones técnicas provisionales y condiciones de no integración.
+
+## F06 — Harness local (0.0.7)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D47 | Contrato del modelo | Seleccionar modelo/plantilla con tool calling real, tokenizer, streaming estructurado y adaptación de errores; sin inferir soporte desde el nombre. Contrato JSON reducido de lab no es formato upstream. |
+| D48 | Herramientas y verificación | Catálogo definitivo y JSON schemas por versión, apply_patch, Git lectura, perfiles de tests y suites por proyecto, evidencia de rutas/líneas/hash, salida por referencia, integridad de revisión y comprobación de hechos. No se elige comando de test sin especificación. |
+| D49 | Presupuestos | Límites por paso/run/tool, tiempo monotónico, uso confirmado/estimado, política ante usage ausente, overhead y tokenizer real, almacenamiento y métricas. Caps en `Limits` son técnicos y provisionales. |
+| D50 | Anti-loop y reintentos | Calibrar repetición, resultado+revision, progreso medible, alternativas/blocked, retry y circuit breakers. Lab cuenta llamadas iguales por revisión, sin retry ni detección semántica. |
+| D51 | Persistencia y control | Integración con journal F01c, unicidad durable de run/call/turn, idempotencia, persistir antes de efecto, replay, cancelación y reconciliación real, redacción y límites de artefactos. |
+| D52 | Aislamiento y autoridad | Identidad autenticada, permisos efectivos/revocación durante ejecución, grants por target/handle, sandbox F05 y precondición de revisión atómica F04. No exportar API de host a datos del modelo. |
+| D53 | Verificación de tarea | Cuándo y qué tests son suficientes, cambios no ejecutables, tratamiento de tests fallidos, aprobaciones y evaluación de alucinación; test post-escritura obligatorio es política conservadora de laboratorio, no requisito universal. |
+
+ADR-007 documenta el diseño provisional. F06a, F06b y F06c aún no están implementadas.
+
+## F07 — Motor de contexto (0.0.8)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D54 | Tokenizer y contabilidad | Versiones/modelos/templates reales, prompt serializado reproducible, overhead/margen, caché por hash y tokenizer, contrastar runtime y error de atribución. No decidir equivalencia imagen/texto ni tokens facturados/KV. |
+| D55 | Selección y retención | Relevancia, antigüedad, relaciones y prioridad, identificación de restricciones en texto libre, extracción/resumen verificable, citas, autorización del modelo de resumen, no promover contenido hostil. El lab solo admite bloques contiguos de historial no crítico explícitamente clasificado. |
+| D56 | Persistencia y rollback | Esquemas SQLite/CAS, historial original y hash del contenido, snapshots por revisión, recuperación, leases e idempotencia durable, retención y borrado. Lab en memoria, cap provisional de 4096 items incluyendo archivados, rollback de una revisión si cabe. |
+| D57 | Política de compactación | Valores por proveedor/modelo/cuenta/proyecto/chat, precedence, reserva de tools y output, cooldown, reducción mínima, intentos y reset autorizado; el lab no fija defaults de producto. Porcentaje sobre ventana efectiva y rechazo si supera presupuesto de entrada; confirmar semántica UI. |
+| D58 | Confidencialidad y permisos | Validación de procedencia, ámbito de referencias y decisiones, redacción, no transferir secretos, cifrado/ACL, validez de approvals y revisión de proyecto. ExportAuthorized es etiqueta de fixture, nunca permiso real. |
+| D59 | Proveedores | Descubrir capabilities, uso y compacción oficial, umbrales efectivos, eventos, native owner, fallback explícito, errores ambiguos. No control de Codex/Claude ni asumir undo en su historial. |
+| D60 | Vista y rendimiento | Panel nativo de contexto, top items, pin/unpin, exclusión y recuperación, actividad y motivo, snapshots visuales, separación de coste/cuota/razonamiento reportado, caché y benchmarks. Medir overhead y retención con fixtures y tareas reales. |
+
+ADR-008 describe límites conservadores del incremento. F07a/F07b no están cerradas.

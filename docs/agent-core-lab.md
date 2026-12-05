@@ -1,0 +1,47 @@
+# F06 — Harness determinista de laboratorio
+
+## Alcance y límites
+
+`ai-agent-core` es una biblioteca pura, sin runtime, I/O, terminal, red, base de datos ni CLI de agente. No hay integración automática con `ai-workspace`, `ai-terminal` o `llama-probe`: F02/F04/F05 no han superado los gates de producto. Las observaciones de los tests son fixtures, no acciones reales ni resultados del modelo. El objetivo es aislar y verificar la lógica determinista antes de habilitar efectos.
+
+## Contrato de prueba
+
+1. El host confiable construye `Harness` con un `RunId` único, `Scope`, hash de revisión, límites explícitos, herramientas habilitadas, perfiles de test permitidos y si se exige verificación. `prepare` transita Queued → Preparing → Model.
+2. `begin_model(elapsed_ms, prompt_tokens, max_output)` reserva presupuesto del próximo paso y devuelve un `Turn`. Un adapter futuro deberá tokenizar de verdad e imponer el límite antes de inferencia. `submit_model` acepta únicamente el turno correspondiente, usage confirmado y una propuesta tipada (no interpreta texto libre como llamada).
+3. Una propuesta Tool acepta JSON estricto (64 KiB máximo) con discriminante y argumentos. Ejemplos exclusivamente de contrato, no ejecutables:
+
+```json
+{"tool":"read","arguments":{"path":"src/main.rs","start_line":1,"lines":40}}
+```
+
+```json
+{"tool":"search","arguments":{"path":"src/main.rs","needle":"fn main"}}
+```
+
+```json
+{"tool":"test","arguments":{"profile":"unit"}}
+```
+
+`replace` requiere `path`, `expected_sha256` (64 hex minúsculas) y `content` (máximo 32 KiB). No se acepta shell, argv, permisos, URLs, resultados ni hashes de autorización desde el modelo. Los paths son un subconjunto portable provisional (sin dotfiles, rutas absolutas, traversal ni nombres reservados); no son contención OS. La validación efectiva de F04 deberá realizarse en el adaptador y por handle.
+
+4. `evaluate` consulta el broker de F05: Deny termina, Ask espera aprobación real y Allow permite solicitar autorización. `authorize` vuelve a evaluar política, consume aprobación de un solo uso, vincula scope, run, secuencia de llamada, revisión y hash de argumentos. No crea una aprobación ni ejecuta nada. El ticket es una correlación de laboratorio, no credencial de IPC ni grant de ejecución.
+5. `observe` recibe ticket y resultado desde un host confiable, con evidencia y revisión. Una observación no exitosa termina sin reintento; se marca reconciliación al fallar, expirar o cancelar una llamada en curso. Una lectura/test no puede certificar revisión distinta a la esperada. Una escritura invalida pruebas anteriores; requiere un test exitoso sobre la nueva revisión antes de aceptar Final. Esta exigencia de laboratorio es conservadora y no define qué suites son suficientes.
+6. `Final` completa el protocolo; el texto permanece no verificado. No convierte afirmaciones de modelo en evidencia. El host deberá verificar hechos, hashes, pruebas reales y revisión final antes de anunciar éxito de tarea. Se conserva evidencia referencial de observaciones exitosas y metadatos de transiciones, no argumentos/resultados completos ni texto en los eventos.
+
+## Presupuestos y anti-loop
+
+- Máximos explícitos: pasos de modelo y herramientas separados, suma de prompt+output en cada paso, deadline monotónico suministrado por host y repeticiones por `(revision, hash de argumentos normalizados)`. Se comprueba presupuesto antes de iniciar el paso; usage desconocido o discrepante termina sin inventar tokens. `confirmed_tokens` sólo suma datos confirmados; `usage_known=false` significa total incompleto. No se contabilizan tokens de otros sistemas ni dinero.
+- `tick` permite observar el deadline incluso al esperar aprobación. Cancelación local termina la máquina de estados, no garantiza detener un proceso. No existe watchdog activo ni cancelación en cascada.
+- Contador de llamadas idénticas incluye repeticiones no consecutivas, aunque haya resultados distintos; un cambio de revisión verificado por host modifica la clave. Los límites de pasos frenan ciclos con argumentos distintos. El progreso basado en resultado, retry transitorio, circuit breakers, adaptación y evaluación de falsos bloqueos pertenecen a F06a. No hay auto-retry.
+- Las colecciones son acotadas por los límites y los tamaños de entrada. Caps técnicos provisionales: hasta 1024 pasos y llamadas, 1e9 tokens, 24 h, 32 repeticiones, 128 perfiles de tests; no son presets ni mediciones. No se arranca ningún proceso.
+
+## Reproducción (pendiente de toolchain)
+
+Desde raíz, una vez resuelto el lockfile y revisadas dependencias:
+
+```sh
+cargo test --locked -p ai-agent-core
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```
+
+Las pruebas cubren orden, rechazo de schema/rutas, canonicalización, permisos, aprobación cruzada/caducidad, repeticiones, stale revision, presupuesto, cancelación y resultados ambiguos. No hay benchmark ni prueba de modelo real. Para aceptar F06 se necesita un agente real con modelo local que lea, modifique, pruebe y registre evidencia en un proyecto descartable, después de resolver F02/F04/F05, integración persistente y sandbox.

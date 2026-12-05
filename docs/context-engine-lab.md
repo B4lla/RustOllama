@@ -1,0 +1,30 @@
+# F07 — Protocolo del laboratorio de contexto
+
+No se ofrece CLI de contexto ni UI todavía. El consumidor inicial son las pruebas de contrato Rust del crate `ai-context-engine`. No inicia procesos ni modelos, no lee archivos, no contiene red ni necesita credenciales. Las cantidades de las fixtures son entradas sintéticas, no mediciones.
+
+## Ejecutar
+
+Desde el root, tras instalar toolchain provisional y revisar la resolución:
+
+```sh
+cargo generate-lockfile
+cargo fmt --all
+cargo test --locked -p ai-context-engine
+cargo clippy --locked -p ai-context-engine --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+## Flujo del futuro host
+
+1. Crear `Ledger` con scope, hashes de versión de modelo/tokenizer/template+tools, presupuesto efectivo y metadata original. El host clasifica contenido y mantiene originales fuera del ledger. `Item::sources` se reserva para resúmenes; IDs válidos, únicos y máximo total de 4096 metadatos (cap técnico provisional). Los `tokens` de cada item no constituyen una suma autoritativa.
+2. Renderizar el prompt para `current()` con el tokenizer exacto. Registrar un `Receipt` para ese fingerprint, hash del prompt y `Observation` de recuento, con evidencia. `view()` ofrece atribución por categoría, número de items desconocidos, total con procedencia y headroom exacto únicamente si el recuento local es medido. El presupuesto usa `window - output_reserve - margin`; overhead debe estar dentro del prompt serializado (no restar dos veces).
+3. Antes del siguiente turno, el futuro coordinador mantiene lease exclusiva, verifica que no haya herramientas/aprobaciones/reconciliación pendientes y llama `Gate::begin` si procede. La política porcentual usa ventana efectiva y rechaza umbrales superiores a entrada disponible; no interpreta 400k como cuota. Native y External devuelven estado sin ejecutar acciones. La reserva de intento es in-memory y no debe confundirse con idempotencia durable.
+4. Seleccionar explícitamente un bloque contiguo de historial original no crítico. Generar el resumen fuera del módulo con el método autorizado, comprobar restricciones/decisiones/hechos/revisiones y proveer `EvidenceId` de revisión. `preview` devuelve snapshot candidato y el item nuevo, sin efectos. No se ofrece elección automática ni verificación semántica; no clasificar todo mensaje antiguo como descartable. El host debe preservar los originales y no enviar datos local-only a otro proveedor.
+5. Tokenizar el candidato y llamar `commit` con receipt de ese candidato y reducción mínima configurada. Si cambia el snapshot, hay actividad, el recuento es desconocido/estimado, no disminuye suficientemente o no cabe, se rechaza sin modificar el ledger. El evento incluye hashes de snapshots y prompts, recuentos y referencia de revisión. No incluye texto ni concede permisos.
+6. `preview_undo` y `commit` restauran la última selección si cabe y con recuento nuevo. Los originales siguen referenciados; append/rebind invalidan undo para no borrar mensajes posteriores. El host vuelve a validar permisos caducados. `rebind` invalida toda atribución y receipt para evitar reutilización de otro tokenizer.
+
+## Límites / evaluación pendiente
+
+Sin tokenización, caches, generación de resúmenes, recuperación de contenido, persistencia, auditoría durable, selección automática, pin/unpin interactivo, visualización nativa o conectores. Un receipt y EvidenceId de host son declaraciones de autoridad externa al crate, no comprobación criptográfica de recuento o veracidad. No permite compactar tool call/result, decisiones ni evidencias. No asegura que un item History no contenga reglas importantes: clasificación y evaluación semántica son gates de producto. No se admite compactación durante actividad ni un resumen recursivo. No se controla facturación, cuotas, KV, razonamiento ni contexto interno de terceros. No se ha ejecutado Rust ni inferencia.
+
+Evaluación real posterior: contrastar prompt exacto con llama.cpp/tokenizer de versión fijada; repetir tarea larga original vs compactada con mismos constraints, archivos y tests; registrar error de atribución, retención de requisitos/decisiones, calidad, coste total y latencia. Probar concurrencia, stale, reinicio, permisos y recuperación de originales con journal real. Ver `PLAN.md` §§4 F07, 20.6, 21.5, 22.4 y D54–D60.

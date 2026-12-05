@@ -1,0 +1,12 @@
+[package]
+name = "ai-tool-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ai-domain = { path = "../domain" }
+
+[lints]
+workspace = true

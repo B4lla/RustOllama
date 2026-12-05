@@ -1,0 +1,35 @@
+# Matriz de capacidades · F07 laboratorio/0.0.8
+
+Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
+
+| Componente | Código | Evidencia actual |
+|---|---|---|
+| Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
+| Contratos / cursor IPC | Escrito, in-memory | Tests escritos, sin ejecutar; sin transporte ni auth |
+| Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |
+| CI Windows / Linux | Configurado | No ejecutado |
+| Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
+| Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
+| Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
+| Daemon foreground / mantenimiento offline | Escrito; no IPC | Rust y proceso real pendientes |
+| SQLite WAL / migración / settings | Escrito | SQL real vía Python: PASS; SQLx pendiente |
+| Journal mínimo / recuperación | Escrito | SQL real: PASS; crash de proceso y Rust pendientes |
+| Snapshot / restore a DB nueva | Escrito | SQL VACUUM INTO: PASS; publicación, lock y Windows pendientes |
+| CAS de modelos | Laboratorio offline escrito, SHA-256 y manifiestos create-only | Rust no ejecutado; sin modelos reales, leases ni GC |
+| Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
+| Workspaces persistentes / snapshots / editor | No integrado | N/D |
+| Catálogo / descargas / Ollama import / rollback | No iniciado | N/D |
+| Autenticación OS / IPC / tray | No iniciado | N/D |
+| GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |
+| Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |
+| Arc / NPU / RPC | No iniciado | N/D |
+| Codex / Claude / otros proveedores | No iniciado | N/D |
+| Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
+| Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
+| Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
+| Skills, MCP, marketplace y subagentes | No iniciado | N/D |
+| Sync distribuido / nodos / RPC / tests remotos | No iniciado | N/D |
+| Respuestas visuales y preguntas V6 | No iniciado | N/D |
+
+No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.

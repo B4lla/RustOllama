@@ -1,0 +1,35 @@
+# F00a — protocolo de comparación de UI nativa
+
+## Preparación
+
+- Usar hardware objetivo Windows 11; registrar CPU/GPU/driver, RAM, plan de energía, resolución, DPI, versiones de SO y commit de cada candidato. Ejecutar `scripts/environment.ps1`; no contiene números simulados.
+- Fijar upstream y licencias de GPUI/Floem. Implementar prototipos con mismas funcionalidades y mismas entradas, sin WebView para shell. No iniciar runtime, proveedor, LSP ni browser en idle.
+- `cargo run --locked -p ai-cli -- perf fixtures benchmarks/generated`: genera directorio nuevo. Usar exactamente los mismos datos para ambos. Los 10k mensajes deben persistirse en el spike y consultar viewport de 100; no precargar historial para falsear comparación.
+
+## Escenarios normativos (§13.2)
+
+| Escenario | Procedimiento |
+|---|---|
+| Arranque frío/caliente | 5 ejecuciones mínimas por condición; primer frame utilizable; medir sin GPU de IA inicializada |
+| Idle | 60 s de estabilización, 30 min de observación; CPU del árbol, private working set/commit, VRAM, handles, threads |
+| Chat | 10k persistidos, 100 visibles, scroll/selección/copiar, Markdown, texto multilingüe/IME |
+| Editor/explorer | 10k archivos reales, 2 MiB fuente, 5k líneas diff, resize y scroll; lazy tree y viewport |
+| Terminal | 10k líneas ANSI, scrollback acotado, output streaming, resize y cancelación real PTY |
+| Accesibilidad | Teclado, lectores/UI Automation, DPI 100/150 %, múltiples ventanas y focos |
+| Carga simultánea | Mismo backend/prompt cuando esté validado; medir input-to-frame p95 y decode headless vs UI |
+
+Capturar con ETW/WPR/WPA o herramienta equivalente, según instalación; distinguir proceso propio/hijos y memoria privada/compartida, no sumar páginas compartidas como únicas. No inventar p95 si tamaño muestral insuficiente. Registrar muestras crudas con fecha, comandos, hash de fixtures, errores y condiciones. En Linux usar PSS/RSS/cgroup cuando corresponda, no extrapolar al Windows objetivo.
+
+## Resultado (sin mediciones)
+
+| Métrica | GPUI | Floem | Objetivo propuesto §13 |
+|---|---|---|---|
+| UI + daemon idle | N/D | N/D | ≤100 MiB private working set |
+| CPU idle | N/D | N/D | ≤0.5 % capacidad total |
+| Inicio caliente/frío | N/D | N/D | ≤500 ms / 1.5 s |
+| Input a frame p95 | N/D | N/D | ≤33 ms |
+| VRAM incremental | N/D | N/D | ≤100 MiB |
+| Accesibilidad/IME | N/D | N/D | Prueba real obligatoria |
+| Degradación decode | N/D | N/D | ≤3 % |
+
+No cerrar ADR-001 sin evidencia. Los objetivos de §13 son hipótesis de ingeniería; no resultados. No se ha construido prototipo en esta entrega.

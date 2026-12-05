@@ -1,0 +1,11 @@
+PASS original plan SHA256 fc68176770302766d334803be4034fb21c0cb365842c76a89cff6e69bdf687f0
+workspace version 0.0.2
+PASS manifest crates/domain/Cargo.toml ai-domain
+PASS manifest crates/ipc/Cargo.toml ai-ipc
+PASS manifest crates/performance/Cargo.toml ai-performance
+PASS manifest bins/ai-cli/Cargo.toml ai-cli
+PASS manifest crates/persistence/Cargo.toml ai-persistence
+PASS manifest bins/ai-daemon/Cargo.toml ai-daemon
+PASS shell syntax; local Cargo dependency paths and workspace dependency references
+Cargo.lock deliberately not fabricated; previous archived
+Rust test declarations: 21

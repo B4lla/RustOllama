@@ -1,0 +1,74 @@
+use ai_domain::Version;
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
+
+fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
+    let protocol = ai_ipc::negotiate(Version::V1, Version::V1).map_err(io::Error::other)?;
+    if json {
+        // Only compiler-provided constants and integer fields are interpolated.
+        // No machine names, paths, environment values or arbitrary user input.
+        writeln!(
+            out,
+            concat!(
+                "{{\"schema_version\":1,\"app_version\":\"{}\",",
+                "\"target_os\":\"{}\",\"target_arch\":\"{}\",",
+                "\"protocol\":{{\"major\":{},\"minor\":{}}},",
+                "\"daemon\":\"foundation_only\",\"hardware\":\"not_probed\",",
+                "\"inference\":\"lab_probe_only_unvalidated\"}}"
+            ),
+            env!("CARGO_PKG_VERSION"),
+            env::consts::OS,
+            env::consts::ARCH,
+            protocol.major(),
+            protocol.minor()
+        )
+    } else {
+        writeln!(out, "ai-cli {} — F02 laboratory preparation", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "Target: {} / {}", env::consts::OS, env::consts::ARCH)?;
+        writeln!(out, "Local contract: {}.{}", protocol.major(), protocol.minor())?;
+        writeln!(out, "Daemon: foundation only (not probed); inference: standalone lab probe only (unvalidated); hardware: not probed")
+    }
+}
+
+fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
+    match args {
+        [] => out.write_all(HELP.as_bytes())?,
+        [command] if command == "--help" => out.write_all(HELP.as_bytes())?,
+        [command] if command == "--version" => {
+            writeln!(out, "ai-cli {}", env!("CARGO_PKG_VERSION"))?
+        }
+        [command] if command == "doctor" => doctor(&mut out, false)?,
+        [command, flag] if command == "doctor" && flag == "--json" => doctor(&mut out, true)?,
+        [command, subcommand, destination]
+            if command == "perf" && subcommand == "fixtures" =>
+        {
+            ai_performance::generate(Path::new(destination))?;
+            writeln!(out, "Synthetic fixtures generated. No measurements taken.")?;
+        }
+        _ => return Ok(false),
+    }
+    out.flush()?;
+    Ok(true)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    match run(&args, io::stdout().lock()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("Invalid arguments. See ai-cli --help.");
+            ExitCode::from(2)
+        }
+        Err(error) => {
+            eprintln!("ai-cli: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

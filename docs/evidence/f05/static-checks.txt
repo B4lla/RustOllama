@@ -1,0 +1,4 @@
+Changed prior files: Cargo.toml, DECISIONES_PENDIENTES.md, PENDIENTE.md, README.md, VALIDATION.md, docs/CAPABILITIES.md, docs/security/THREAT_MODEL.md
+PASS plan byte for byte; prior paths preserved
+PASS TOML, 13 members, local dependencies, explicit binaries, JSON and shell syntax
+Rust test declarations: 75, new: 14; not executed; one new ignored fixture

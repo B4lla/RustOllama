@@ -1,0 +1,7 @@
+SQLite 3.46.1 / Python adapter (independent of Rust)
+PASS migration, STRICT tables, WAL and schema version
+PASS scope hierarchy, isolation, precedence, typed settings constraints
+PASS event uniqueness, owner-scoped replay and bound queries
+PASS transactional rollback, recovery and idempotence
+PASS VACUUM INTO from WAL, read-only snapshot, restore SQL and integrity
+exit=0

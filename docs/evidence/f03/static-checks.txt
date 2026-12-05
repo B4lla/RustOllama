@@ -1,0 +1,18 @@
+PASS original plan SHA256 fc68176770302766d334803be4034fb21c0cb365842c76a89cff6e69bdf687f0
+PASS all previous archive file paths retained: 69
+workspace version 0.0.4
+PASS manifest crates/domain/Cargo.toml ai-domain
+PASS manifest crates/ipc/Cargo.toml ai-ipc
+PASS manifest crates/performance/Cargo.toml ai-performance
+PASS manifest bins/ai-cli/Cargo.toml ai-cli
+PASS manifest crates/persistence/Cargo.toml ai-persistence
+PASS manifest bins/ai-daemon/Cargo.toml ai-daemon
+PASS manifest crates/runtime/Cargo.toml ai-runtime
+PASS manifest crates/runtime-llamacpp/Cargo.toml ai-runtime-llamacpp
+PASS manifest crates/gguf-format/Cargo.toml ai-gguf-format
+PASS manifest crates/model-store/Cargo.toml ai-model-store
+PASS shell syntax and JSON fixtures
+PASS unique decision IDs: 32
+Rust test declarations: 48 (40 #[test] + 8 #[tokio::test]; includes conditional tests; NOT executed)
+PASS Cargo.lock absent; not fabricated
+No Rust parser, compiler, runtime, or hardware validation performed.

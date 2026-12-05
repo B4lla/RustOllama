@@ -1,0 +1,131 @@
+//! Deterministic, synthetic inputs shared by native UI candidates. Not benchmarks.
+use std::{
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    path::Path,
+};
+
+pub const MESSAGE_COUNT: usize = 10_000;
+pub const FILE_COUNT: usize = 10_000;
+pub const DIFF_LINES: usize = 5_000;
+pub const TERMINAL_LINES: usize = 10_000;
+pub const SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+fn messages(mut out: impl Write, count: usize) -> io::Result<()> {
+    for i in 0..count {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        writeln!(
+            out,
+            r#"{{"id":{i},"role":"{role}","text":"Synthetic message {i}: **Markdown** — código 日本語.\nSecond line."}}"#
+        )?;
+    }
+    out.flush()
+}
+
+fn diff(mut out: impl Write, pairs: usize) -> io::Result<()> {
+    writeln!(out, "--- a/sample.rs\n+++ b/sample.rs")?;
+    writeln!(out, "@@ -1,{pairs} +1,{pairs} @@")?;
+    for i in 0..pairs {
+        writeln!(out, "-let value_{i} = 0;")?;
+    }
+    for i in 0..pairs {
+        writeln!(out, "+let value_{i} = 1;")?;
+    }
+    out.flush()
+}
+
+fn terminal(mut out: impl Write, count: usize) -> io::Result<()> {
+    for i in 0..count {
+        writeln!(out, "\x1b[32mINFO\x1b[0m fixture line {i:05}")?;
+    }
+    out.flush()
+}
+
+fn source(mut out: impl Write, bytes: usize) -> io::Result<()> {
+    let line = b"const _: &str = \"synthetic source file\"; // fixture\n";
+    let full = bytes / line.len();
+    for _ in 0..full {
+        out.write_all(line)?;
+    }
+    let remainder = bytes % line.len();
+    if remainder > 0 {
+        // Preserve the exact size without leaving invalid partial syntax.
+        out.write_all(&[b' '; 128][..remainder])?;
+    }
+    out.flush()
+}
+
+fn output(path: &Path) -> io::Result<BufWriter<File>> {
+    Ok(BufWriter::new(
+        File::options().write(true).create_new(true).open(path)?,
+    ))
+}
+
+/// The destination must not exist, and its parent must exist. Never overwrite
+/// user files. An I/O error leaves the partial fixture directory for inspection;
+/// the completion marker is written only after all inputs have been flushed.
+/// Run only in a trusted, user-selected local directory.
+pub fn generate(destination: &Path) -> io::Result<()> {
+    fs::create_dir(destination)?;
+    messages(output(&destination.join("messages.jsonl"))?, MESSAGE_COUNT)?;
+    diff(output(&destination.join("changes.diff"))?, DIFF_LINES / 2)?;
+    terminal(output(&destination.join("terminal.ansi"))?, TERMINAL_LINES)?;
+    source(output(&destination.join("large.rs"))?, SOURCE_BYTES)?;
+    let tree = destination.join("tree");
+    fs::create_dir(&tree)?;
+    for directory in 0..100 {
+        let folder = tree.join(format!("dir-{directory:03}"));
+        fs::create_dir(&folder)?;
+        for file in 0..100 {
+            let mut writer = output(&folder.join(format!("file-{file:03}.rs")))?;
+            writeln!(writer, "// Synthetic file {directory}/{file}")?;
+            writer.flush()?;
+        }
+    }
+    let pending = destination.join("COMPLETE.tmp");
+    let mut marker = output(&pending)?;
+    writeln!(marker, "synthetic-fixtures-v1")?;
+    marker.flush()?;
+    drop(marker);
+    fs::rename(pending, destination.join("COMPLETE.txt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_message_count_and_roles() -> io::Result<()> {
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        messages(&mut first, 3)?;
+        messages(&mut second, 3)?;
+        assert_eq!(first, second);
+        assert_eq!(first.iter().filter(|&&b| b == b'\n').count(), 3);
+        assert!(first.windows(6).any(|s| s == b"\"user\""));
+        assert!(first.windows(11).any(|s| s == b"\"assistant\""));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_and_ansi_counts() -> io::Result<()> {
+        let mut patch = Vec::new();
+        diff(&mut patch, 5)?;
+        assert_eq!(patch.iter().filter(|&&b| b == b'\n').count(), 13);
+        let mut ansi = Vec::new();
+        terminal(&mut ansi, 7)?;
+        assert_eq!(ansi.iter().filter(|&&b| b == b'\n').count(), 7);
+        assert!(ansi.windows(5).any(|s| s == b"\x1b[32m"));
+        Ok(())
+    }
+
+    #[test]
+    fn source_size_exact() -> io::Result<()> {
+        for bytes in [0, 1, 2, 55, 1024, SOURCE_BYTES] {
+            let mut content = Vec::new();
+            source(&mut content, bytes)?;
+            assert_eq!(content.len(), bytes);
+        }
+        Ok(())
+    }
+}

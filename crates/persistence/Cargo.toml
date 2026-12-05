@@ -1,0 +1,18 @@
+[package]
+name = "ai-persistence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ai-domain = { path = "../domain" }
+sqlx.workspace = true
+fs2.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

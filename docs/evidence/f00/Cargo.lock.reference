@@ -1,0 +1,26 @@
+# Provisional local-only lockfile prepared without Cargo; verify with Cargo.
+version = 4
+
+[[package]]
+name = "ai-cli"
+version = "0.0.1"
+dependencies = [
+ "ai-domain",
+ "ai-ipc",
+ "ai-performance",
+]
+
+[[package]]
+name = "ai-domain"
+version = "0.0.1"
+
+[[package]]
+name = "ai-ipc"
+version = "0.0.1"
+dependencies = [
+ "ai-domain",
+]
+
+[[package]]
+name = "ai-performance"
+version = "0.0.1"

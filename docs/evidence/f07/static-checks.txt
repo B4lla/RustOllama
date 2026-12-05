@@ -1,0 +1,6 @@
+PASS: all previous files preserved except explicit manifests/docs updates
+PASS: original plan identical
+PASS: TOML, 15 workspace members, local dependencies and explicit bin paths
+PASS: JSON, shell syntax
+Rust test declarations: 112 new: 21
+Static checks only: no Rust compilation, type checking or tests.

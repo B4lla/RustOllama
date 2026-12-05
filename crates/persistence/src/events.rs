@@ -1,0 +1,110 @@
+use crate::{Instance, Result, StoreError};
+use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+
+fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
+fn unsigned(value: i64) -> Result<u64> { u64::try_from(value).map_err(|_| StoreError::Integrity) }
+fn state_name(value: RunState) -> &'static str {
+    match value {
+        RunState::Queued => "queued", RunState::Preparing => "preparing", RunState::Model => "model",
+        RunState::ToolRequest => "tool_request", RunState::Approval => "approval", RunState::RunningTool => "running_tool",
+        RunState::Completed => "completed", RunState::Failed => "failed", RunState::Cancelled => "cancelled", RunState::Interrupted => "interrupted",
+    }
+}
+fn parse_state(value: &str) -> Result<RunState> {
+    match value {
+        "queued" => Ok(RunState::Queued), "preparing" => Ok(RunState::Preparing), "model" => Ok(RunState::Model),
+        "tool_request" => Ok(RunState::ToolRequest), "approval" => Ok(RunState::Approval), "running_tool" => Ok(RunState::RunningTool),
+        "completed" => Ok(RunState::Completed), "failed" => Ok(RunState::Failed), "cancelled" => Ok(RunState::Cancelled),
+        "interrupted" => Ok(RunState::Interrupted), _ => Err(StoreError::Integrity),
+    }
+}
+fn origin_name(value: Origin) -> &'static str {
+    match value { Origin::Local => "local", Origin::RemoteNode => "remote_node", Origin::ExternalProvider => "external_provider" }
+}
+fn parse_origin(value: &str) -> Result<Origin> {
+    match value { "local" => Ok(Origin::Local), "remote_node" => Ok(Origin::RemoteNode), "external_provider" => Ok(Origin::ExternalProvider), _ => Err(StoreError::Integrity) }
+}
+fn terminal(value: RunState) -> bool {
+    matches!(value, RunState::Completed | RunState::Failed | RunState::Cancelled | RunState::Interrupted)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRecord { pub event: RunEvent }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryReport { pub interrupted: u64 }
+
+impl Instance {
+    /// Commit metadata and projection together. This is not the F06 state machine:
+    /// only storage invariants are enforced here. Interrupted is recovery-only.
+    pub async fn append_event(&self, event: &RunEvent) -> Result<()> {
+        if event.version() != Version::V1 || event.state() == RunState::Interrupted { return Err(StoreError::InvalidEvent); }
+        let seq = integer(event.sequence())?;
+        let created = integer(event.created_ms())?;
+        let timestamp = integer(event.timestamp_ms())?;
+        let owner = event.owner().as_str();
+        let run = event.run().as_str();
+        let correlation = event.correlation().as_str();
+        let state = state_name(event.state());
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT correlation_id,created_ms,last_seq,last_ms,state FROM run WHERE owner_id=? AND run_id=?")
+            .bind(owner).bind(run).fetch_optional(&mut *tx).await?;
+        match existing {
+            None => {
+                if seq != 1 || event.state() != RunState::Queued { return Err(StoreError::InvalidEvent); }
+                sqlx::query("INSERT INTO run(owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state) VALUES(?,?,?,?,?,?,?)")
+                    .bind(owner).bind(run).bind(correlation).bind(created).bind(timestamp).bind(seq).bind(state)
+                    .execute(&mut *tx).await?;
+            }
+            Some((prior_correlation, prior_created, last, last_ms, prior_state)) => {
+                if prior_correlation != correlation || prior_created != created || last.checked_add(1) != Some(seq)
+                    || timestamp < last_ms || terminal(parse_state(&prior_state)?) || event.state() == RunState::Queued {
+                    return Err(StoreError::InvalidEvent);
+                }
+                let update = sqlx::query("UPDATE run SET last_ms=?,last_seq=?,state=? WHERE owner_id=? AND run_id=? AND last_seq=?")
+                    .bind(timestamp).bind(seq).bind(state).bind(owner).bind(run).bind(last).execute(&mut *tx).await?;
+                if update.rows_affected() != 1 { return Err(StoreError::InvalidEvent); }
+            }
+        }
+        sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) VALUES(?,?,?,?,1,0,?,?)")
+            .bind(owner).bind(run).bind(seq).bind(timestamp).bind(origin_name(event.origin())).bind(state)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    /// Bounded per-run replay, owner scoped. Owner ID is not a credential.
+    /// The caller must be trusted until authenticated IPC is implemented.
+    pub async fn events_after(&self, owner: &OwnerId, run: &RunId, after: u64, limit: u32) -> Result<Vec<EventRecord>> {
+        // Provisional internal safety ceiling, not a product quota.
+        if limit == 0 || limit > 1024 { return Err(StoreError::IntegerRange); }
+        let rows: Vec<(String, i64, i64, i64, String, String)> = sqlx::query_as(
+            "SELECT r.correlation_id,r.created_ms,e.seq,e.timestamp_ms,e.origin,e.state \
+             FROM run_event e JOIN run r ON r.owner_id=e.owner_id AND r.run_id=e.run_id \
+             WHERE e.owner_id=? AND e.run_id=? AND e.seq>? ORDER BY e.seq LIMIT ?")
+            .bind(owner.as_str()).bind(run.as_str()).bind(integer(after)?).bind(i64::from(limit)).fetch_all(&self.pool).await?;
+        rows.into_iter().map(|(correlation, created, seq, timestamp, origin, state)| {
+            let event = RunEvent::new(RunEventInput {
+                run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse(&correlation).map_err(|_| StoreError::Integrity)?,
+                version: Version::V1, sequence: unsigned(seq)?, created_ms: unsigned(created)?, timestamp_ms: unsigned(timestamp)?,
+                origin: parse_origin(&origin)?, state: parse_state(&state)?,
+            }).map_err(|_| StoreError::Integrity)?;
+            Ok(EventRecord { event })
+        }).collect()
+    }
+    /// Called only on startup, while holding the exclusive lease, before any work
+    /// is admitted. No tool/action is replayed. Queued work is left untouched.
+    pub async fn recover_interrupted(&self, now_ms: u64) -> Result<RecoveryReport> {
+        let now = integer(now_ms)?;
+        let mut tx = self.pool.begin().await?;
+        let insert = sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) \
+            SELECT owner_id,run_id,last_seq+1,max(last_ms,?),1,0,'local','interrupted' FROM run \
+            WHERE state IN ('preparing','model','tool_request','approval','running_tool')")
+            .bind(now).execute(&mut *tx).await?;
+        let update = sqlx::query("UPDATE run SET last_seq=last_seq+1,last_ms=max(last_ms,?),state='interrupted' \
+            WHERE state IN ('preparing','model','tool_request','approval','running_tool')")
+            .bind(now).execute(&mut *tx).await?;
+        if insert.rows_affected() != update.rows_affected() { return Err(StoreError::Integrity); }
+        tx.commit().await?;
+        Ok(RecoveryReport { interrupted: update.rows_affected() })
+    }
+}

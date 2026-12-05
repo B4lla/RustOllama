@@ -1,0 +1,4 @@
+PASS prior paths and original plan byte for byte
+PASS TOML, 11 members, dependency paths and explicit binary targets
+PASS JSON and shell syntax
+Rust test declarations: 61, new: 13; not executed

@@ -1,0 +1,24 @@
+PASS: PLAN.md identical byte-for-byte to uploaded source
+PASS: root manifest, lockfile and toolchain TOML parse
+PASS: crates/domain: manifest and Rust source present
+PASS: crates/ipc: manifest and Rust source present
+PASS: crates/performance: manifest and Rust source present
+PASS: bins/ai-cli: manifest and Rust source present
+PASS: workspace and lockfile package names match
+PASS: ai-cli: lockfile dependency names and version agree
+PASS: ai-cli -> ai-domain: local path resolves
+PASS: ai-cli -> ai-ipc: local path resolves
+PASS: ai-cli -> ai-performance: local path resolves
+PASS: ai-domain: lockfile dependency names and version agree
+PASS: ai-ipc: lockfile dependency names and version agree
+PASS: ai-ipc -> ai-domain: local path resolves
+PASS: ai-performance: lockfile dependency names and version agree
+PASS: CI YAML parses and lists Windows and Linux
+PASS: documentary JSON event parses
+PASS: scripts/validate.sh: bash syntax
+PASS: scripts/environment.sh: bash syntax
+PASS: validate.sh reports unavailable Cargo (expected blocked state)
+BLOCKED: Cargo is required; install the pinned toolchain via rustup.
+PASS: environment.sh ran successfully
+INFO: 12 Rust tests declared; none executed.
+INFO: source SHA-256 fc68176770302766d334803be4034fb21c0cb365842c76a89cff6e69bdf687f0
