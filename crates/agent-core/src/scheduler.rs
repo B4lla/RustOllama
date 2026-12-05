@@ -1,0 +1,300 @@
+//! F16 isolated scheduler contract. No timers, storage, execution, or authority.
+//! All inputs (including calendar occurrences, clock and release evidence) are
+//! supplied by the trusted host. A lease is a correlation key, not permission.
+use crate::Revision;
+use ai_tool_broker::Scope;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error { Invalid, Scope, Duplicate, Missing, Clock, State, Denied, Limit, Stale }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missed { Skip, RunOnce }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context { Live, Snapshot(Revision) }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target { Local { model: String }, Provider { model: String, account: String } }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoneyLimit { pub currency: String, pub micros: u64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Occurrence { pub due_ms: u64, pub latest_start_ms: u64 }
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: String,
+    pub revision: Revision,
+    pub policy: Revision,
+    pub prompt: Revision,
+    pub target: Target,
+    pub context: Context,
+    pub timezone: String,
+    pub recurring: bool,
+    pub occurrences: Vec<Occurrence>,
+    pub missed: Missed,
+    pub expires_ms: u64,
+    pub max_tokens: u64,
+    pub max_runtime_ms: u64,
+    pub cost: Option<MoneyLimit>,
+    /// Total attempts, including the first; retries only before dispatch.
+    pub max_attempts: u32,
+    pub retry_delay_ms: u64,
+    pub notify_local: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State { Pending, Claimed, Running, CancelRequested, Unknown, Succeeded, Failed, Skipped, Cancelled, Expired }
+impl State {
+    fn occupies_slot(self) -> bool { matches!(self, Self::Claimed | Self::Running | Self::CancelRequested | Self::Unknown) }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease { pub job: String, pub due_ms: u64, pub attempt: u32, pub worker: String }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome { Success, Failure, Cancelled }
+/// Host revalidates the exact configuration and live permission/account state
+/// before both claim and dispatch. Destructive tools still require live review.
+pub struct Authorization {
+    pub scope: Scope,
+    pub job: String,
+    pub revision: Revision,
+    pub policy: Revision,
+    pub target: Target,
+    pub preapproved: bool,
+    pub valid_until_ms: u64,
+}
+struct Record {
+    occurrence: Occurrence,
+    state: State,
+    attempt: u32,
+    retry_at: u64,
+    lease: Option<Lease>,
+    lease_until: u64,
+    run_until: u64,
+}
+struct Entry { job: Job, paused: bool, records: BTreeMap<u64, Record> }
+/// Finite calendar horizon; host resolves TZ IANA/DST outside this module.
+/// Each (job ID, UTC due) remains reserved until the instance is dropped.
+pub struct Scheduler { scope: Scope, now: u64, parallel: usize, clock_blocked: bool, jobs: BTreeMap<String, Entry> }
+fn id_ok(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) }
+fn text_ok(s: &str) -> bool { !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) }
+impl Job {
+    fn valid(&self, now: u64) -> bool {
+        let target_ok = match &self.target {
+            Target::Local { model } => text_ok(model),
+            Target::Provider { model, account } => text_ok(model) && id_ok(account) && self.cost.is_some(),
+        };
+        let cost_ok = self.cost.as_ref().is_none_or(|c| c.currency.len() == 3 && c.currency.bytes().all(|b| b.is_ascii_uppercase()) && c.micros > 0);
+        id_ok(&self.id) && self.revision != [0; 32] && self.policy != [0; 32] && self.prompt != [0; 32]
+            && !matches!(self.context, Context::Snapshot(r) if r == [0; 32])
+            && target_ok && cost_ok && text_ok(&self.timezone) && self.expires_ms > now
+            && self.max_tokens > 0 && self.max_runtime_ms > 0
+            && (1..=16).contains(&self.max_attempts) && self.retry_delay_ms > 0
+            && (1..=128).contains(&self.occurrences.len()) && (self.recurring || self.occurrences.len() == 1)
+            && self.occurrences.windows(2).all(|w| w[0].due_ms < w[1].due_ms)
+            && self.occurrences.iter().all(|o| o.due_ms <= o.latest_start_ms && o.latest_start_ms < self.expires_ms)
+    }
+}
+impl Scheduler {
+    pub fn new(scope: Scope, now: u64, parallel: usize) -> Result<Self, Error> {
+        if !(1..=32).contains(&parallel) { return Err(Error::Limit); }
+        Ok(Self { scope, now, parallel, clock_blocked: false, jobs: BTreeMap::new() })
+    }
+    fn check(&self, scope: &Scope) -> Result<(), Error> { if self.scope != *scope { Err(Error::Scope) } else { Ok(()) } }
+    pub fn register(&mut self, scope: &Scope, job: Job) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        if !job.valid(self.now) { return Err(Error::Invalid); }
+        if self.jobs.contains_key(&job.id) { return Err(Error::Duplicate); }
+        if self.jobs.len() >= 128 { return Err(Error::Limit); }
+        let records = job.occurrences.iter().map(|&o| (o.due_ms, Record { occurrence: o, state: State::Pending, attempt: 0, retry_at: o.due_ms, lease: None, lease_until: 0, run_until: 0 })).collect();
+        self.jobs.insert(job.id.clone(), Entry { job, paused: false, records });
+        self.refresh();
+        Ok(())
+    }
+    /// Advance wall clock supplied by host. Backwards time fails closed; the
+    /// production host must use monotonic deadlines and handle clock changes.
+    pub fn advance(&mut self, now: u64) -> Result<(), Error> {
+        if now < self.now { self.clock_blocked = true; return Err(Error::Clock); }
+        self.now = now;
+        self.clock_blocked = false;
+        self.refresh();
+        Ok(())
+    }
+    fn refresh(&mut self) {
+        let now = self.now;
+        for entry in self.jobs.values_mut() {
+            let latest_due = entry.records.values().filter(|r| r.occurrence.due_ms <= now).map(|r| r.occurrence.due_ms).max();
+            for r in entry.records.values_mut() {
+                match r.state {
+                    State::Pending if now >= entry.job.expires_ms => r.state = State::Expired,
+                    State::Pending if r.occurrence.due_ms <= now && r.attempt == 0 => {
+                        if (entry.job.missed == Missed::Skip && now > r.occurrence.latest_start_ms)
+                            || (entry.job.missed == Missed::RunOnce && Some(r.occurrence.due_ms) != latest_due) { r.state = State::Skipped; }
+                    }
+                    State::Pending if r.attempt > 0 && now > r.occurrence.latest_start_ms => r.state = State::Expired,
+                    State::Pending if entry.job.missed == Missed::RunOnce && r.occurrence.due_ms <= now && Some(r.occurrence.due_ms) != latest_due => r.state = State::Skipped,
+                    State::Claimed | State::Running | State::CancelRequested if now >= r.lease_until => r.state = State::Unknown,
+                    State::Claimed if now >= entry.job.expires_ms => r.state = State::CancelRequested,
+                    State::Running if now >= r.run_until || now >= entry.job.expires_ms => r.state = State::CancelRequested,
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub fn state(&self, scope: &Scope, job: &str, due: u64) -> Result<State, Error> {
+        self.check(scope)?;
+        Ok(self.jobs.get(job).and_then(|e| e.records.get(&due)).ok_or(Error::Missing)?.state)
+    }
+    /// Earliest strictly future transition. Handle ready() and external
+    /// capacity/authorization changes as events, not by spinning on due work.
+    pub fn next_wakeup(&self, scope: &Scope) -> Result<Option<u64>, Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        let mut next = None;
+        let mut consider = |t: u64| { if t > self.now { next = Some(next.map_or(t, |old: u64| old.min(t))); } };
+        for e in self.jobs.values() {
+            for r in e.records.values() {
+                match r.state {
+                    State::Pending => {
+                        consider(e.job.expires_ms);
+                        consider(r.occurrence.due_ms);
+                        if !e.paused { consider(r.retry_at); }
+                        if e.job.missed == Missed::Skip || r.attempt > 0 {
+                            if let Some(t) = r.occurrence.latest_start_ms.checked_add(1) { consider(t); }
+                        }
+                    }
+                    State::Claimed => { consider(r.lease_until); consider(e.job.expires_ms); }
+                    State::CancelRequested => consider(r.lease_until),
+                    State::Running => { consider(r.lease_until); consider(r.run_until); consider(e.job.expires_ms); }
+                    _ => {}
+                }
+            }
+        }
+        Ok(next)
+    }
+    /// Snapshot of dispatch candidates. Capacity and authorization are checked
+    /// again by claim. Ordered by ready time, then job ID and occurrence.
+    pub fn ready(&self, scope: &Scope) -> Result<Vec<(String, u64)>, Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        let occupied = self.jobs.values().flat_map(|e| e.records.values()).filter(|r| r.state.occupies_slot()).count();
+        if occupied >= self.parallel { return Ok(Vec::new()); }
+        let mut candidates = Vec::new();
+        for (id, e) in &self.jobs {
+            if e.paused || e.records.values().any(|r| r.state.occupies_slot()) { continue; }
+            for r in e.records.values() {
+                if r.state == State::Pending && r.retry_at <= self.now { candidates.push((r.retry_at, id.clone(), r.occurrence.due_ms)); }
+            }
+        }
+        candidates.sort();
+        Ok(candidates.into_iter().map(|(_, id, due)| (id, due)).collect())
+    }
+    pub fn pause(&mut self, scope: &Scope, job: &str, paused: bool) -> Result<(), Error> {
+        self.check(scope)?;
+        self.jobs.get_mut(job).ok_or(Error::Missing)?.paused = paused;
+        self.refresh();
+        Ok(())
+    }
+    fn authorized(scope: &Scope, entry: &Entry, auth: &Authorization, now: u64) -> bool {
+        auth.scope == *scope && auth.job == entry.job.id && auth.revision == entry.job.revision
+            && auth.policy == entry.job.policy && auth.target == entry.job.target
+            && auth.preapproved && now < auth.valid_until_ms && now < entry.job.expires_ms
+    }
+    pub fn claim(&mut self, scope: &Scope, job: &str, due: u64, worker: &str, lease_ms: u64, auth: &Authorization) -> Result<Lease, Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        self.refresh();
+        if !id_ok(worker) || lease_ms == 0 { return Err(Error::Invalid); }
+        let until = self.now.checked_add(lease_ms).ok_or(Error::Invalid)?;
+        let occupied = self.jobs.values().flat_map(|e| e.records.values()).filter(|r| r.state.occupies_slot()).count();
+        if occupied >= self.parallel { return Err(Error::Limit); }
+        if self.jobs.values().flat_map(|e| e.records.values()).any(|r| r.state.occupies_slot() && r.lease.as_ref().is_some_and(|l| l.worker == worker)) { return Err(Error::Limit); }
+        let entry = self.jobs.get_mut(job).ok_or(Error::Missing)?;
+        if entry.paused || entry.records.values().any(|r| r.state.occupies_slot()) { return Err(Error::State); }
+        if !Self::authorized(scope, entry, auth, self.now) { return Err(Error::Denied); }
+        let r = entry.records.get_mut(&due).ok_or(Error::Missing)?;
+        if r.state != State::Pending || self.now < r.retry_at || r.attempt >= entry.job.max_attempts { return Err(Error::State); }
+        r.attempt += 1;
+        let lease = Lease { job: job.into(), due_ms: due, attempt: r.attempt, worker: worker.into() };
+        r.lease = Some(lease.clone()); r.lease_until = until; r.state = State::Claimed;
+        Ok(lease)
+    }
+    fn record_mut<'a>(entry: &'a mut Entry, lease: &Lease) -> Result<&'a mut Record, Error> {
+        let r = entry.records.get_mut(&lease.due_ms).ok_or(Error::Missing)?;
+        if r.lease.as_ref() != Some(lease) { return Err(Error::Stale); }
+        Ok(r)
+    }
+    pub fn start(&mut self, scope: &Scope, lease: &Lease, auth: &Authorization) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        self.refresh();
+        let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
+        if e.paused || !Self::authorized(scope, e, auth, self.now) { return Err(Error::Denied); }
+        let deadline = self.now.checked_add(e.job.max_runtime_ms).ok_or(Error::Invalid)?.min(e.job.expires_ms).min(auth.valid_until_ms);
+        let missed = e.job.missed;
+        let r = Self::record_mut(e, lease)?;
+        if r.state != State::Claimed { return Err(Error::State); }
+        if self.now > r.occurrence.latest_start_ms && (r.attempt > 1 || missed == Missed::Skip) { return Err(Error::Denied); }
+        r.run_until = deadline; r.state = State::Running;
+        Ok(())
+    }
+    /// Renew an unexpired lease with fresh host authorization. A stale or
+    /// quarantined lease cannot be resurrected. Runtime deadline never extends.
+    pub fn renew(&mut self, scope: &Scope, lease: &Lease, lease_ms: u64, auth: &Authorization) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        self.refresh();
+        if lease_ms == 0 { return Err(Error::Invalid); }
+        let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
+        if !Self::authorized(scope, e, auth, self.now) { return Err(Error::Denied); }
+        let until = self.now.checked_add(lease_ms).ok_or(Error::Invalid)?;
+        let r = Self::record_mut(e, lease)?;
+        if !matches!(r.state, State::Claimed | State::Running) { return Err(Error::State); }
+        if r.state == State::Running { r.run_until = r.run_until.min(auth.valid_until_ms); }
+        r.lease_until = until;
+        Ok(())
+    }
+    /// Only call after a trusted supervisor proves nothing was dispatched and
+    /// releases the worker. Never retry a Running or Unknown execution.
+    pub fn reject_before_dispatch(&mut self, scope: &Scope, lease: &Lease) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        self.refresh();
+        let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
+        let retry = self.now.checked_add(e.job.retry_delay_ms).ok_or(Error::Invalid)?;
+        let max_attempts = e.job.max_attempts;
+        let expires = e.job.expires_ms;
+        let r = Self::record_mut(e, lease)?;
+        if r.state != State::Claimed { return Err(Error::State); }
+        r.state = if r.attempt < max_attempts && retry <= r.occurrence.latest_start_ms && retry < expires { State::Pending } else { State::Failed };
+        r.retry_at = retry; r.lease = None;
+        Ok(())
+    }
+    pub fn cancel(&mut self, scope: &Scope, job: &str, due: u64) -> Result<(), Error> {
+        self.check(scope)?;
+        let r = self.jobs.get_mut(job).and_then(|e| e.records.get_mut(&due)).ok_or(Error::Missing)?;
+        match r.state {
+            State::Pending => r.state = State::Cancelled,
+            State::Claimed | State::Running => r.state = State::CancelRequested,
+            State::CancelRequested | State::Unknown => {},
+            _ => return Err(Error::State),
+        }
+        Ok(())
+    }
+    /// Recovery quarantines all live leases; no automatic replay or slot reuse.
+    /// Persistence and reconstruction of this exact state are host work.
+    pub fn recover(&mut self, scope: &Scope) -> Result<(), Error> {
+        self.check(scope)?;
+        for r in self.jobs.values_mut().flat_map(|e| e.records.values_mut()) {
+            if r.state.occupies_slot() { r.state = State::Unknown; }
+        }
+        Ok(())
+    }
+    /// Host must prove worker exit/release and outcome for this exact lease.
+    pub fn reconcile(&mut self, scope: &Scope, lease: &Lease, outcome: Outcome, released: bool) -> Result<(), Error> {
+        self.check(scope)?;
+        if !released { return Err(Error::Denied); }
+        let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
+        let r = Self::record_mut(e, lease)?;
+        if !matches!(r.state, State::Running | State::CancelRequested | State::Unknown) { return Err(Error::State); }
+        r.state = match outcome { Outcome::Success => State::Succeeded, Outcome::Failure => State::Failed, Outcome::Cancelled => State::Cancelled };
+        r.lease = None;
+        Ok(())
+    }
+}

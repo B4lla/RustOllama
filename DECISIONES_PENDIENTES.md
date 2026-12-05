@@ -236,3 +236,19 @@ ADR-015 recoge únicamente el contrato provisional; no se elige SDK release, lí
 | D123 | Aceptación | F06/F10/F12 y gates asociados; runner local/mock integrado y modelo pequeño real, fan-out/fan-in, permisos, conflictos, límites y memoria; F15a/F19b pruebas físicas Intel/Optiplex. Sin Cargo ni hardware. |
 
 ADR-016 documenta el contrato provisional, sin elegir modelos, valores de producción, retención, protocolo, scheduler, persistencia o runner. F15 sigue abierta.
+
+## F16 — Programación y automatizaciones (0.0.17)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D124 | Calendario | Formato de recurrencia, biblioteca TZDB y versión, fechas locales ambiguas/inexistentes en DST, cambios de zona y materialización/renovación de horizonte. No se inventan reglas de DST. |
+| D125 | Missed runs y reloj | Ventana/gracia de Skip, selección RunOnce, interacción pausa/reanudación, reloj monotónico vs UTC, suspensión, apagado y expiración; política de producto pendiente. |
+| D126 | Persistencia | Esquema versionado y migraciones F01, scope canónico, referencias de prompt/snapshot cifrado/retención, job revisions, historial, idempotency keys y tombstones, backup/restore. SQL aislado no es migración. |
+| D127 | Leases y reintentos | Duración/heartbeat, fencing durable multi-host, clock skew, crashes en cada punto, evidencias de liberación, efectos externos con idempotencia, reintentos/backoff y límites. No garantizar exactly-once sin cooperación de las tools. |
+| D128 | Autorización | Preaprobación de ejecución desatendida, revocación en vivo, F05/F06 por tool, revisión de acciones destructivas, vencimiento de cuenta, identidad de supervisor, no envío a terceros por texto programado. |
+| D129 | Presupuestos | Tokens/tiempo/coste por run y agregado, precio/moneda/provenance, consumo desconocido, concurrencia por job/modelo/host, reservas y cancelación efectiva; valores definitivos pendientes. |
+| D130 | Daemon y worker | Timer por próxima ejecución, eventos OS, bandeja/inicio sesión, shutdown limpio, procesos lazy y liberación real, Optiplex opcional sin copiar secretos, ownership y recuperación. |
+| D131 | UX | Editor de jobs y calendario, preview siguiente ejecución/TZ, historial, pause/cancel, contexto live/snapshot, estado de equipo offline y notificaciones locales; formato y política de entrega. |
+| D132 | Aceptación | F01/F06/F12/F15 abiertas; cerrar gates, ejecutar una vez con ventana cerrada, reiniciar, DST, expiración de cuenta, crash/lease y no replay real. Tests Rust pendientes. |
+
+ADR-017: semántica provisional y caps del lab; no se elige TZDB, formato recurrente, configuración de producción, mecanismo de autostart, migración ni política de reintento de efectos externos. F16 permanece abierta.

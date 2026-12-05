@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.16 · F15 laboratorio de delegación y memoria, sobre F00–F14 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.17 · F16 laboratorio de programación, sobre F00–F15 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -199,3 +199,15 @@ cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ```
 
 Ver `docs/delegation-memory-lab.md`, ADR-016 y D115–D123. 15 tests Rust escritos, no ejecutados. F15 abierta; F06/F10/F12 bloquean integración de producto. F15a–F15d y F19b permanecen pendientes.
+
+## Nuevo: programación y automatizaciones (F16, laboratorio)
+
+`ai-agent-core::scheduler` contiene un contrato de ocurrencias UTC con ventanas, missed runs, pausa, selección de próxima fecha, leases, fencing por intento, cancelación, reintentos pre-despacho y cuarentena de resultados inciertos. El modelo/cuenta, contexto y política son explícitos. No hay calendario IANA/DST, daemon, ejecución real ni autorización efectiva. El experimento SQL separado demuestra unicidad, exclusión y reapertura conservadora con SQLite; no es una migración.
+
+```sh
+python scripts/validation/f16_sql_contract.py
+cargo test --locked -p ai-agent-core --test scheduler
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```
+
+Ver `docs/scheduler-lab.md`, ADR-017 y D124–D132. 13 tests Rust escritos, no ejecutados. F16 abierta; F01/F06/F12/F15 bloquean integración de producto.
