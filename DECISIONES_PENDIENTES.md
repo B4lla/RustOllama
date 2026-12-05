@@ -316,3 +316,19 @@ ADR-020 registra decisiones provisionales. No hay protocolo, servidor, mTLS, cre
 | D168 | Gates | F00c/F02/F19/F19a, compilar Rust, F19b en paralelo, demostrar capas de mismo modelo en >=2 dispositivos físicos, telemetría y comparación real; UI y alternativa de jobs independientes. F20a pendiente antes de F21. |
 
 ADR-021 registra las decisiones provisionales. Ninguna revisión upstream, transporte, método de colección, límites definitivos ni tolerancias se han elegido; F20 y F20a no están cerradas.
+
+## F21 — Benchmark Engine, planificación y memoria (0.0.22)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D169 | Colector y matriz | Versiones, hardware, driver, cuantizaciones, workload, contexto/batch/KV, carga fría/caliente, repetición, ruido, matmul, bandwidth y potencia; sin mediciones físicas. |
+| D170 | Claves y persistencia | Codificación canónica y procedencia, DB, fecha/TTL, invalidación driver/runtime/ruta/modelo, evidencia cruda y calidad; sin almacenamiento de benchmarks. |
+| D171 | Ranking | Definir objetivos TTFT, throughput batch, energía/potencia, horizonte de amortización, top-K, desempates e histéresis; fórmulas del lab provisionales. |
+| D172 | Topologías | Enumeración contigua compatible, coste por capa/activaciones/sincronizaciones, enlace 1/10GbE/directo medido, exclusión de Optiplex con baseline y calidad, no inferir causalidad de un score. |
+| D173 | Memoria física | Presupuesto driver/OS/cgroup, aliases CPU/iGPU/NPU, headroom OS/editor, picos completos/KV/temporales, reconciliación externa y presión; no usar RAM nominal. |
+| D174 | Admisión | Vincular decisión y permisos al dispatch, leases distribuidos/fencing, actualización y persistencia de reservas, recuperación tras crash, prioridades, colas, starvation, no migrar activo. |
+| D175 | Model manager | Pesos compartidos por hash/config, KV aislado por sesión, lifecycle, TTL/eviction, referencia y cancelación, sin duplicar ni liberar por supuesto. |
+| D176 | Optimizaciones | mmap, pinned, pools, prefetch, double buffering, zero-copy, KV quant/paging y cache; medir cada variante, calidad y estabilidad antes de activar. |
+| D177 | Gates | F20/F20a y dependencias previas, compilar Rust, baseline local y distribuido físicos, recomendar distinto por contexto/enlace, OOM/caídas, explicación UI, F21a antes de F22/F25. |
+
+ADR-022 documenta elecciones de laboratorio. No se fijan valores de memoria, capacidad, TTL, tolerancias de calidad ni políticas de hardware reales; F21/F21a abiertas.

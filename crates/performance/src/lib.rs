@@ -1,4 +1,6 @@
 //! Deterministic, synthetic inputs shared by native UI candidates. Not benchmarks.
+pub mod planning;
+
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},

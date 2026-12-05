@@ -249,3 +249,14 @@ python scripts/validation/f20_traffic_contract.py
 ```
 
 Ver `docs/distributed-inference-lab.md`, ADR-021 y D160–D168. F20/F20a siguen abiertas; F00c/F02/F19/F19a bloquean integración. F19b sigue pendiente.
+
+## Nuevo: benchmark y planificación (F21/F21a, laboratorio)
+
+`ai-performance::planning` clasifica candidatos suministrados por el host usando recibos de clave exacta, frescura, calidad, cache, tiempos por fase y picos por pool. Seis perfiles, top-K, motivos de exclusión y ledger de memoria con reservas OS/margen, RAM compartida por nodo y liberación confirmada. No mide ni lanza jobs, no enumera placement, no integra F20, no persiste ni gestiona recursos físicos.
+
+```sh
+python scripts/validation/f21_planning_contract.py
+cargo test --locked -p ai-performance --test planning
+```
+
+16 tests Rust escritos, no ejecutados. Ver `docs/benchmark-planning-lab.md`, ADR-022 y D169–D177. F21/F21a abiertas; F20/F20a y gates previos bloquean producto.
