@@ -1,0 +1,10 @@
+syntax = "proto3";
+package rustai.diagnostic.v1;
+
+// Diagnostic-only handshake. One request per connection. Not owner-scoped IPC.
+enum Operation { UNSPECIFIED = 0; PING = 1; STATUS = 2; }
+message ClientHello { uint32 major = 1; uint32 minor = 2; repeated Operation capabilities = 3; }
+message ServerHello { uint32 major = 1; uint32 minor = 2; repeated Operation capabilities = 3; }
+message Request { Operation operation = 1; }
+enum ResultCode { UNKNOWN = 0; OK = 1; UNAVAILABLE = 2; }
+message Reply { Operation operation = 1; ResultCode code = 2; uint32 schema_version = 3; bool wal_enabled = 4; }

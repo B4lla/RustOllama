@@ -1,0 +1,115 @@
+//! F00-R3 protobuf diagnostic subset. The checked-in .proto is the wire contract.
+//! No owner IDs, credentials, mutation or arbitrary text accepted by this surface.
+use crate::negotiate;
+use ai_domain::Version;
+use prost::Message;
+use std::{fmt, io};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+// A tighter endpoint limit than the general D04 control frame ceiling.
+pub const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+const MAX_CAPABILITIES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum Operation { Unspecified = 0, Ping = 1, Status = 2 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum ResultCode { Unknown = 0, Ok = 1, Unavailable = 2 }
+#[derive(Clone, PartialEq, Message)]
+pub struct ClientHello {
+    #[prost(uint32, tag = "1")] pub major: u32,
+    #[prost(uint32, tag = "2")] pub minor: u32,
+    #[prost(enumeration = "Operation", repeated, tag = "3")] pub capabilities: Vec<i32>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ServerHello {
+    #[prost(uint32, tag = "1")] pub major: u32,
+    #[prost(uint32, tag = "2")] pub minor: u32,
+    #[prost(enumeration = "Operation", repeated, tag = "3")] pub capabilities: Vec<i32>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Request {
+    #[prost(enumeration = "Operation", tag = "1")] pub operation: i32,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Reply {
+    #[prost(enumeration = "Operation", tag = "1")] pub operation: i32,
+    #[prost(enumeration = "ResultCode", tag = "2")] pub code: i32,
+    #[prost(uint32, tag = "3")] pub schema_version: u32,
+    #[prost(bool, tag = "4")] pub wal_enabled: bool,
+}
+
+#[derive(Debug)]
+pub enum ControlError { Io(io::Error), Invalid, Incompatible, Unsupported, Unavailable, Timeout, Identity, Path }
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Io(_) => "diagnostic IPC I/O failed",
+            Self::Invalid => "invalid diagnostic IPC message",
+            Self::Incompatible => "incompatible diagnostic IPC version",
+            Self::Unsupported => "unsupported diagnostic IPC operation",
+            Self::Unavailable => "diagnostic IPC operation unavailable",
+            Self::Timeout => "diagnostic IPC deadline exceeded",
+            Self::Identity => "diagnostic IPC peer identity rejected",
+            Self::Path => "unsafe or occupied diagnostic IPC path",
+        })
+    }
+}
+impl std::error::Error for ControlError {}
+impl From<io::Error> for ControlError { fn from(value: io::Error) -> Self { Self::Io(value) } }
+
+fn version(major: u32, minor: u32) -> Result<Version, ControlError> {
+    Version::new(u16::try_from(major).map_err(|_| ControlError::Incompatible)?,
+        u16::try_from(minor).map_err(|_| ControlError::Incompatible)?)
+        .map_err(|_| ControlError::Incompatible)
+}
+fn known(op: i32) -> bool { op == Operation::Ping as i32 || op == Operation::Status as i32 }
+
+pub fn negotiate_hello(hello: &ClientHello) -> Result<ServerHello, ControlError> {
+    let v = negotiate(Version::V1, version(hello.major, hello.minor)?)
+        .map_err(|_| ControlError::Incompatible)?;
+    if hello.capabilities.len() > MAX_CAPABILITIES { return Err(ControlError::Invalid); }
+    let capabilities: Vec<i32> = [Operation::Ping as i32, Operation::Status as i32]
+        .into_iter().filter(|op| hello.capabilities.contains(op)).collect();
+    if capabilities.is_empty() { return Err(ControlError::Unsupported); }
+    Ok(ServerHello { major: u32::from(v.major()), minor: u32::from(v.minor()), capabilities })
+}
+
+pub fn validate_request(hello: &ServerHello, request: &Request) -> Result<Operation, ControlError> {
+    if !known(request.operation) || !hello.capabilities.contains(&request.operation) {
+        return Err(ControlError::Unsupported);
+    }
+    Operation::try_from(request.operation).map_err(|_| ControlError::Unsupported)
+}
+
+pub fn validate_reply(op: Operation, reply: &Reply) -> Result<(), ControlError> {
+    if !known(op as i32) || reply.operation != op as i32 { return Err(ControlError::Invalid); }
+    match (op, ResultCode::try_from(reply.code)) {
+        (Operation::Ping, Ok(ResultCode::Ok)) if reply.schema_version == 0 && !reply.wal_enabled => Ok(()),
+        (Operation::Status, Ok(ResultCode::Ok)) if reply.schema_version > 0 => Ok(()),
+        (Operation::Status, Ok(ResultCode::Unavailable)) if reply.schema_version == 0 && !reply.wal_enabled => Ok(()),
+        _ => Err(ControlError::Invalid),
+    }
+}
+
+/// The connection owner must apply a total deadline and close on any error.
+pub async fn receive<M: Message + Default>(reader: &mut (impl AsyncRead + Unpin)) -> Result<M, ControlError> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header).await?;
+    let len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| ControlError::Invalid)?;
+    if len == 0 || len > MAX_DIAGNOSTIC_BYTES { return Err(ControlError::Invalid); }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).await?;
+    M::decode(bytes.as_slice()).map_err(|_| ControlError::Invalid)
+}
+
+pub async fn send<M: Message>(writer: &mut (impl AsyncWrite + Unpin), message: &M) -> Result<(), ControlError> {
+    let len = message.encoded_len();
+    if len == 0 || len > MAX_DIAGNOSTIC_BYTES { return Err(ControlError::Invalid); }
+    let header = u32::try_from(len).map_err(|_| ControlError::Invalid)?.to_be_bytes();
+    writer.write_all(&header).await?;
+    writer.write_all(&message.encode_to_vec()).await?;
+    writer.flush().await?;
+    Ok(())
+}

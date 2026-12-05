@@ -1,0 +1,131 @@
+//! Linux same-UID local diagnostic transport, not a product authorization broker.
+//! Explicit trusted private directory; no Windows or remote fallback.
+use crate::control::{self, ClientHello, ControlError, Operation, Reply, Request, ServerHello};
+use std::{fs, future::Future, os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::{Path, PathBuf}, time::Duration};
+use tokio::{net::{UnixListener, UnixStream}, time::timeout};
+
+pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
+pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
+fn local_uid() -> Result<u32, ControlError> {
+    let (a, _b) = UnixStream::pair()?;
+    Ok(a.peer_cred()?.uid())
+}
+
+/// A canonical private directory with only trusted/root-owned ancestors. A
+/// root-owned sticky directory (e.g. /tmp) is permitted. Same-UID hostile code
+/// and concurrent same-UID path replacement are outside this diagnostic scope.
+pub fn checked_directory(dir: &Path) -> Result<PathBuf, ControlError> {
+    let uid = local_uid()?;
+    let input = fs::symlink_metadata(dir)?;
+    if !input.is_dir() || input.uid() != uid || input.mode() & 0o077 != 0 {
+        return Err(ControlError::Path);
+    }
+    let canonical = fs::canonicalize(dir)?;
+    let final_meta = fs::symlink_metadata(&canonical)?;
+    if !final_meta.is_dir() || final_meta.uid() != uid || final_meta.mode() & 0o077 != 0 {
+        return Err(ControlError::Path);
+    }
+    for ancestor in canonical.ancestors() {
+        let meta = fs::symlink_metadata(ancestor)?;
+        let root_sticky = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && !root_sticky) {
+            return Err(ControlError::Path);
+        }
+    }
+    Ok(canonical)
+}
+fn check_socket(path: &Path, uid: u32) -> Result<fs::Metadata, ControlError> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 {
+        return Err(ControlError::Path);
+    }
+    Ok(meta)
+}
+fn verify_peer(stream: &UnixStream, uid: u32) -> Result<(), ControlError> {
+    if stream.peer_cred()?.uid() != uid { return Err(ControlError::Identity); }
+    Ok(())
+}
+
+pub struct AuthenticatedPeer(UnixStream);
+
+pub struct Listener {
+    socket: UnixListener,
+    path: PathBuf,
+    uid: u32,
+    device: u64,
+    inode: u64,
+}
+impl Listener {
+    /// Call while holding the existing database directory lease. Never unlink
+    /// an occupied path, including stale sockets after a hard crash.
+    pub fn bind(dir: &Path) -> Result<Self, ControlError> {
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(SOCKET_NAME);
+        let socket = UnixListener::bind(&path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let listener = Self { socket, path, uid, device: meta.dev(), inode: meta.ino() };
+        fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o600))?;
+        check_socket(&listener.path, uid)?;
+        Ok(listener)
+    }
+    /// Accept exactly one peer, and authenticate before reading any payload.
+    /// A rejected connection is dropped rather than returned to dispatch.
+    pub async fn accept(&self) -> Result<AuthenticatedPeer, ControlError> {
+        let (stream, _) = self.socket.accept().await?;
+        verify_peer(&stream, self.uid)?;
+        Ok(AuthenticatedPeer(stream))
+    }
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Never delete an unrelated file. Same-UID concurrent replacement is
+        // outside the trust boundary; do not claim handle-relative containment.
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_socket() && meta.uid() == self.uid && meta.dev() == self.device && meta.ino() == self.inode {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Serve one negotiated request with a single deadline covering all I/O and
+/// handler time. The only possible operation is one of the diagnostic enum.
+pub async fn session<F, Fut>(peer: AuthenticatedPeer, dispatch: F) -> Result<(), ControlError>
+where F: FnOnce(Operation) -> Fut, Fut: Future<Output = Reply> {
+    let mut stream = peer.0;
+    timeout(SESSION_DEADLINE, async {
+        let hello: ClientHello = control::receive(&mut stream).await?;
+        let negotiated = control::negotiate_hello(&hello)?;
+        control::send(&mut stream, &negotiated).await?;
+        let request: Request = control::receive(&mut stream).await?;
+        let op = control::validate_request(&negotiated, &request)?;
+        let reply = dispatch(op).await;
+        control::validate_reply(op, &reply)?;
+        control::send(&mut stream, &reply).await
+    }).await.map_err(|_| ControlError::Timeout)?
+}
+
+/// Connect to a private socket and verify the server UID before sending hello.
+pub async fn request(dir: &Path, op: Operation) -> Result<Reply, ControlError> {
+    timeout(SESSION_DEADLINE, async {
+        if op == Operation::Unspecified { return Err(ControlError::Unsupported); }
+        let uid = local_uid()?;
+        let path = checked_directory(dir)?.join(SOCKET_NAME);
+        check_socket(&path, uid)?;
+        let mut stream = UnixStream::connect(path).await?;
+        verify_peer(&stream, uid)?;
+        let hello = ClientHello { major: 1, minor: 0, capabilities: vec![op as i32] };
+        control::send(&mut stream, &hello).await?;
+        let agreed: ServerHello = control::receive(&mut stream).await?;
+        if agreed.major != 1 || agreed.minor != 0 || agreed.capabilities.as_slice() != [op as i32] {
+            return Err(ControlError::Incompatible);
+        }
+        control::send(&mut stream, &Request { operation: op as i32 }).await?;
+        let reply = control::receive(&mut stream).await?;
+        control::validate_reply(op, &reply)?;
+        Ok(reply)
+    }).await.map_err(|_| ControlError::Timeout)?
+}

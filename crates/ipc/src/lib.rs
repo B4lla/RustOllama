@@ -1,5 +1,8 @@
-//! F00 protocol primitives and bounded byte framing; no listener or authentication.
+//! F00 protocol primitives, bounded framing and Linux-only diagnostic IPC.
 pub mod frame;
+pub mod control;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use ai_domain::{OwnerId, RunEvent, RunId, Version};
 use std::{error::Error, fmt};
