@@ -1,18 +1,19 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.30 · F00-R3 protobuf y transporte UDS Linux, F01-R3 daemon de diagnóstico, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.31 · F01-R4 asociación explícita de propietario Linux y resumen IPC, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
 - `ai-ipc::frame`: framing general u32 BE. F00-R3 añade protobuf de diagnóstico, negociación y transporte UDS Linux con credenciales SO_PEERCRED verificadas en ambas direcciones; Rust sin ejecutar.
 
 - R2 aprobado íntegro en `RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md`; licencia Apache-2.0 para código propio; distribución privada y Git local. D212+ conservadas. Sin API facturable ni activación externa autorizada.
-- Esquema 2: preferencia persistente de autoarranque (por defecto off), inspección `policy`, migración explícita `upgrade`, replay/ACK durable por owner/run/client. No son credenciales. Rust sin compilar.
+- Esquema 3 añade una asociación local Linux explícita y consulta IPC de sólo lectura por propietario. Migración aditiva v1/v2→v3 sin asociar automáticamente a nadie. No hay grants por cliente/run ni soporte Windows.
+- Esquema 2 (conservado): preferencia persistente de autoarranque (por defecto off), inspección `policy`, migración explícita `upgrade`, replay/ACK durable por owner/run/client. No son credenciales. Rust sin compilar.
 - Copias antiguas sin cifrar únicamente como comandos de laboratorio `lab-backup` y `lab-restore`; el backup automático cifrado de producto no está disponible. No usar datos sensibles.
 
 - `ai-domain`, `ai-ipc`, `ai-performance`, `ai-cli` de F00; estado `Interrupted` para recuperación. CLI doctor identifica la fundación del daemon sin afirmar que está ejecutándose.
 - `ai-persistence`: SQLx/SQLite WAL, migración versionada, configuración tipada global/workspace/proyecto/sesión con herencia, transacciones de journal/proyección, replay paginado por run/owner, recuperación de trabajos interrumpidos sin repetir efectos. Copia consistente `VACUUM INTO` y restore no destructivo a una DB nueva.
-- `ai-daemon`: mantenimiento offline y modo foreground original; nuevo `serve-ipc` Linux opt-in con `ipc-ping` y `ipc-status`, sólo diagnóstico de esquema/WAL. Lock exclusivo cooperativo por directorio, sin TCP ni runtime. Ctrl+C o 60 s sin conexión detienen el listener de laboratorio. **No es una garantía de instancia única por usuario, ACL Windows o supervisor de tareas.**
+- `ai-daemon`: mantenimiento offline y modo foreground original; `serve-ipc` Linux opt-in con `ipc-ping`, `ipc-status` y `ipc-owner-summary`, diagnóstico de esquema/WAL y recuentos del propietario explícitamente vinculado. Lock exclusivo cooperativo por directorio, sin TCP ni runtime. Ctrl+C o 60 s sin conexión detienen el listener de laboratorio. **No es una garantía de instancia única por usuario, ACL Windows o supervisor de tareas.**
 - Nuevas pruebas Rust escritas, comprobaciones SQL ejecutadas independientemente, ADR y registro de decisiones. No se ha compilado Rust.
 
 ## Cómo probar
@@ -49,7 +50,7 @@ cargo run --locked -p ai-daemon -- serve .local-data
 
 `serve` conserva el lock hasta Ctrl+C. Desde otra terminal, `status .local-data` debe fallar mientras `serve` tenga la lease. No abrir el DB desde otro proceso ni copiar WAL manualmente. Para Windows, crear tres carpetas nuevas privadas dentro del perfil de usuario (ACL revisada manualmente), sustituir rutas y ejecutar los mismos `cargo run` con PowerShell. No usar red, NAS, carpeta compartida, ancestros no confiables ni restaurar copias no confiables. El estado de Windows sigue sin probar. Se exige un directorio ya existente y privado; R2 ha fijado rutas de producto por plataforma; el CLI sigue usando una ruta explícita de laboratorio. `init` y `restore` no reemplazan datos, ni backup sobrescribe un fichero. Si la inicialización falla, examinar el directorio; no se borra automáticamente.
 
-### IPC de diagnóstico Linux (F00-R3/F01-R3)
+### IPC de diagnóstico Linux (F00-R3/F01-R4)
 
 Una vez resuelto el lockfile y compilado Rust, usar exclusivamente un directorio temporal local de laboratorio sin datos sensibles. Desde la raíz del proyecto:
 
@@ -59,6 +60,8 @@ D=$(mktemp -d /tmp/rust-ai-diag.XXXXXX)
 chmod 700 "$D"
 cargo run --locked -p ai-daemon -- init "$D"
 printf 'Directorio de pruebas: %s\n' "$D"
+# Opcional: asociar un identificador de propietario de fixture, offline.
+cargo run --locked -p ai-daemon -- bind-local-owner "$D" fixture-owner
 cargo run --locked -p ai-daemon -- serve-ipc "$D"
 ```
 
@@ -67,14 +70,15 @@ En otra terminal, sustituir `DIRECTORIO` por el valor impreso (sin compartirlo):
 ```sh
 cargo run --locked -p ai-daemon -- ipc-ping DIRECTORIO
 cargo run --locked -p ai-daemon -- ipc-status DIRECTORIO
+cargo run --locked -p ai-daemon -- ipc-owner-summary DIRECTORIO
 cargo run --locked -p ai-daemon -- status DIRECTORIO
 ```
 
-Los dos primeros deben responder si se negocia correctamente y el UID coincide; el tercero debe fallar por lock. El endpoint rechaza versiones incompatibles y operaciones no negociadas. Usa sólo UDS Linux 0600; no hay Named Pipes ni fallback TCP. No expone datos de chats, runs, propietarios ni acciones. El tiempo de inactividad es de 60 s sin conexión y el deadline de sesión de 5 s (candidato, no SLA). Ctrl+C cierra limpiamente; si hubo SIGKILL y permanece `diagnostic-v1.sock`, comprobar primero que no hay proceso servidor ni conexión activa y retirar manualmente **sólo ese socket de la carpeta de laboratorio**. No eliminar automáticamente rutas ocupadas. A5 aún no implementada: el listener no ejecuta trabajos ni controla sus leases. Ver ADR-030/031 y D220–D222.
+Los dos primeros deben responder si se negocia correctamente y el UID coincide; `ipc-owner-summary` debe devolver 0/0 si se vinculó el propietario de una DB vacía, o fallar si no hay binding. `status` offline debe fallar por lock. El endpoint rechaza versiones incompatibles y operaciones no negociadas. Usa sólo UDS Linux 0600; no hay Named Pipes ni fallback TCP. No expone IDs de propietarios/runs, eventos, texto de chats ni acciones; sólo recuentos del propietario vinculado. La asociación es inmutable y se confirma mediante el comando offline explícito, no se acepta un UID ni owner desde IPC. El UID no es identidad portable entre hosts; no usar con datos sensibles ni trasladar la DB para autorizar otros equipos. No se resuelven ACL, TOCTOU ni grants por cliente/run. El tiempo de inactividad es de 60 s sin conexión y el deadline de sesión de 5 s (candidato, no SLA). Ctrl+C cierra limpiamente; si hubo SIGKILL y permanece `diagnostic-v1.sock`, comprobar primero que no hay proceso servidor ni conexión activa y retirar manualmente **sólo ese socket de la carpeta de laboratorio**. No eliminar automáticamente rutas ocupadas. A5 aún no implementada: el listener no ejecuta trabajos ni controla sus leases. Ver ADR-030/031/032 y D220–D224.
 
-### Migración y replay offline (F01-R2)
+### Migración y replay offline (F01-R2/R4)
 
-Para una DB v1 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1 se rechaza al abrir, v2 se rechaza al volver a migrar. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
+Para una DB v1/v2 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1 y v2 se rechazan al abrir, v3 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
 
 ### F00 todavía disponible
 
@@ -86,7 +90,7 @@ Ruta de fixtures nueva. Datos sintéticos, no benchmark. Consulte `docs/performa
 
 ## Qué falta y por qué
 
-Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. GPUI preferente/Floem alternativa y protobuf con framing u32 BE adoptados por R2; todavía sin spike de UI ni transporte autenticado. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. Desde 0.0.9 se incluye Git local (`develop`), sin remoto ni push. El historial comienza con una importación del ZIP F07; no representa commits históricos anteriores.
+Sin toolchain Rust ni ejecución de CI, sin acceso a los tres equipos objetivo. F00 y F01 permanecen abiertas. GPUI/Floem, shell nativo, IPC binario autenticado y ACL Windows, instancia por usuario, recuperación de procesos huérfanos, log rotado, bandeja/autoarranque y política idle siguen pendientes. GPUI preferente/Floem alternativa y protobuf con framing u32 BE adoptados por R2; todavía sin spike de UI ni transporte de producto autenticado multiplataforma. El UDS de diagnóstico local sigue limitado. No se integra F02 en el daemon hasta superar los gates. Ver `PENDIENTE.md`, `DECISIONES_PENDIENTES.md`, `VALIDATION.md`, `docs/CAPABILITIES.md` y ADR-002. Desde 0.0.9 se incluye Git local (`develop`), sin remoto ni push. El historial comienza con una importación del ZIP F07; no representa commits históricos anteriores.
 
 
 ## Nuevo: probe de inferencia local (F00c/F02, laboratorio)

@@ -1,4 +1,4 @@
-# Matriz de capacidades · F00-R3/F01-R3/0.0.30
+# Matriz de capacidades · F01-R4/0.0.31
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -13,7 +13,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
-| SQLite WAL / migración / settings | Esquema 2, migración explícita, preferencia global persistente y CLI policy | 5 tests SQL PASS; SQLx pendiente |
+| SQLite WAL / migración / settings | Esquema 3, migración explícita v1/v2→v3, preferencia global persistente y CLI policy | 5 tests SQL previos + 6 nuevos PASS; SQLx pendiente |
+| Binding local y resumen IPC | Registro offline inmutable Linux UID→owner; consulta acotada sin claim wire; no grants cliente/run | 6 tests SQL PASS; Rust y seguridad OS de producto pendientes |
 | Replay durable / ACK | Cursores por owner/run/client y comandos offline | SQL real PASS; 3 tests Rust escritos para settings/cursores/migración; identidad OS pendiente |
 | Journal mínimo / recuperación | Escrito; verificación de versión/página y preflight de proyección activa | SQL independiente: PASS; crash de proceso y Rust pendientes |
 | Diagnóstico offline de journal | Escrito: check bajo lease, integridad física/lógica y rechazo de historial incoherente | 6 tests SQL independientes PASS; 5 tests Rust de integración escritos, no ejecutados |
@@ -22,7 +23,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
 | Workspaces persistentes / snapshots / editor | No integrado | N/D |
 | Catálogo / descargas / Ollama import / rollback | No iniciado | N/D |
-| Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, sin owner binding; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
+| Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, binding lógico local sólo para resumen; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
 | GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |
 | Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |
 | Arc / NPU | Contratos offline F22: observación y backend efectivo, fallback, comparación, caché y RAM compartida | 16 tests escritos; no Rust, detección Intel, runtime, conversión ni mediciones físicas |

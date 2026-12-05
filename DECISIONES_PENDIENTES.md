@@ -436,3 +436,13 @@ ADR-029. La decisión D04 está adoptada, su gate sigue abierto.
 | D222 | IMPLEMENTACIÓN/EVIDENCIA | F01: mapear identidad autenticada con owner/client/run y grants, implementar eventos/ACK autorizados, supervisor real de procesos, lifecycle con trabajos/leases/scheduler y autoarranque autorizado. El idle de 60 s es exclusivamente diagnóstico; no cancelar trabajos por desconexión de UI. |
 
 ADR-030/031. No cambia ninguna decisión de producto aprobada, no añade permisos, no declara aceptada F00/F01.
+
+
+## F01-R4 — Asociación de propietario local (0.0.31)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D223 | IMPLEMENTACIÓN/EVIDENCIA | La asociación singleton UID Linux→owner se crea explícitamente offline y es inmutable en este incremento. Definir identidad estable ligada al host/namespace y UID reutilizado, SID Windows, alta/revocación de clientes, reasignación/migración de owner con consentimiento y restauración en otro host. La UID numérica no es portable ni suficiente para autorizar datos sensibles. Revisar binding de filesystem y recovery global bajo lease. D15/D16/D222 siguen abiertos. |
+| D224 | IMPLEMENTACIÓN/EVIDENCIA | OWNER_SUMMARY es capability aditiva de diagnóstico, sólo cuenta runs/interrumpidos; no acepta owner/UID en request ni expone IDs. Persistir grants por cliente/run/chat, revocación, replay/ACK autorizados, control de concurrencia/rate y protección por handles. Verificar Rust/SQLx/protobuf, misma/diferente UID, versiones antiguas, restore y paths adversariales. No habilitar escrituras o ejecución antes de los gates. |
+
+ADR-032. Ninguna decisión de producto aprobada cambia ni se añade permiso operativo.
