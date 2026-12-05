@@ -1,2 +1,4 @@
 crates/git-inspect/tests/fixtures/* -text -diff
 crates/context-engine/tests/fixtures/retrieval.txt -text -diff
+crates/tool-broker/tests/fixtures/f10-schema.json -text
+crates/agent-core/tests/fixtures/f10/fixture/SKILL.md -text

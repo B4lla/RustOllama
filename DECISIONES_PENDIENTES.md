@@ -145,3 +145,18 @@ ADR-009 registra el alcance provisional; F08/F08a no están cerradas. La identid
 | D74 | UI y seguridad de adjuntos | Drag/drop, selector, clipboard, previews, revisión de fragmentos, avisos por modelo sin visión, origen y privacidad; transferencia externa por permiso explícito, logs redactados, antivirus opcional y pruebas de aislamiento, recursos, pérdida de acceso y borrado. |
 
 ADR-010 describe los límites provisionales. F09 de producto permanece bloqueada por F07 y los controles pertinentes de F01/F04/F05/F06; no se ha implementado almacenamiento, extracción ni envío de adjuntos.
+
+## F10 — Skills, instrucciones, MCP y comandos (0.0.11)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D75 | Formato portable y descubrimiento | Versión Agent Skills, parser YAML mantenido/licencias, encoding, directorio/nombre, campos desconocidos, symlinks, roots, referencias/scripts/assets y revisión de importaciones. El lab recibe metadatos ya preparados; no afirma compatibilidad con proveedores. |
+| D76 | Instrucciones y comandos | Precedencia global/proyecto/ancestros/directorio, gestión de conflictos visibles, separación de política obligatoria y datos de repos, CLAUDE.md/AGENTS.md y configs nativas, aliases y comandos /, resolución por archivo objetivo. No se concatenan automáticamente. |
+| D77 | Selección y permisos | Grants efectivos de organización/owner/workspace/proyecto/chat/subagente, identidad y cuentas, deny por ámbito, riesgo, aprobación exacta y revocación concurrente. La exposición del lab no concede autorización. |
+| D78 | Versiones, TTL y persistencia | Identidad por instalación/origen/versión/cuenta, hash de catálogo y schema, revisiones durables, reloj monotónico, TTL por servidor, invalidación, notificaciones, desconexión y recuperación. El lab usa una revisión por instancia y un TTL explícito de catálogo completo, sin fallback offline. |
+| D79 | MCP real | Selección de SDK y versiones tras auditoría, stdio y Streamable HTTP, negociación, paginación, recursos/prompts/callbacks, OAuth, vault, límites de respuesta, timeout, cancelación, sandbox, pool e idle shutdown. Ningún servidor se inicia ni contacta. |
+| D80 | Schemas y argumentos | JSON Schema dialectos y referencias, parsing acotado y campos duplicados, validación de args, versiones/cambios, fingerprint canónico, redacción, riesgo/target y vinculación con broker; `describe` sólo comprueba hash de bytes. |
+| D81 | Contexto, Studio y UX | Editor, snapshots por turno, overrides explícitos, activación de skills, registro de origen, integración con proveedores, no duplicación, historial, import/export, actualización/merge, lazy loading de recursos, medición real de tokens, gestión de llamadas ya enviadas. |
+| D82 | Límites y alcance | Caps provisionales por instancia: 256 tools, descripción 512 B, schema 64 KiB, 32 resultados; 128 skills, descripción 1024 B, fuente 256 KiB. No son presets, límites de RSS ni benchmarks. Revisar presupuesto agregado, búsqueda, concurrencia, memoria y tests reales. |
+
+ADR-011 documenta la decisión provisional. No se ha elegido SDK MCP, formato de configuración de proveedores, parser YAML ni semántica definitiva de precedencia; F06/F07 siguen bloqueando F10 de producto.

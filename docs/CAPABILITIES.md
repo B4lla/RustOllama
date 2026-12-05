@@ -1,4 +1,4 @@
-# Matriz de capacidades · F09 laboratorio/0.0.10
+# Matriz de capacidades · F10 laboratorio/0.0.11
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -32,7 +32,9 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
 | Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
 | Adjuntos, MIME, PDF, vision, OCR y retrieval híbrido | No integrado | N/D |
-| Skills, MCP, marketplace y subagentes | No iniciado | N/D |
+| Skills / toolset lazy | Catálogos puros, selección exacta por scope, revisión/hash y gate de exposición, TTL tools | 14 tests escritos; fixture independiente; Rust no ejecutado |
+| Agent Skills YAML/Studio, AGENTS.md, comandos y MCP runtime | No integrado; no parsing, transporte ni efectos | N/D |
+| Marketplace y subagentes | No iniciado | N/D |
 | Sync distribuido / nodos / RPC / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 

@@ -2,6 +2,7 @@
 //! process, network, or persistence adapter. All host inputs are trusted except
 //! model proposals and text. Never expose this as an authorization boundary.
 pub mod tools;
+pub mod skills;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};

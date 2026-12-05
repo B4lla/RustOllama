@@ -1,0 +1,3 @@
+PASS fixture bytes and SHA-256: SKILL.md (72 bytes), schema (63 bytes); Python 3.13.5
+PASS known synthetic frontmatter text, folder name, JSON object and changed-byte digest
+No Rust executed; no validation of Agent Skills YAML, JSON Schema, permissions, tokens or MCP.

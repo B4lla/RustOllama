@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.10 · F09 laboratorio de recuperación de texto, sobre F00–F08 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.11 · F10 laboratorio de catálogos diferidos, sobre F00–F09 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -128,3 +128,15 @@ cargo test --locked -p ai-context-engine --test retrieval
 ```
 
 Ver `docs/retrieval-lab.md`, ADR-010 y D68–D74. No integrar hasta superar F07 y gates de seguridad aplicables.
+
+## Nuevo: catálogos de skills y tools (F10, laboratorio)
+
+`ai-tool-broker::toolset` y `ai-agent-core::skills`: catálogos por conversación, metadatos sin cuerpos, selección explícita, referencias versionadas por revisión y hash, TTL de catálogo de tools, revocación Off e invalidación al refrescar. Una referencia no es una autorización: no hay llamada MCP, parser JSON Schema, ejecución de scripts, parser YAML ni cambios de política. El host debe suministrar metadatos revisados, reloj y datos autorizados. No se conectan al harness ni al prompt real.
+
+```sh
+python scripts/validation/f10_fixture_contract.py
+cargo test --locked -p ai-tool-broker --test toolset
+cargo test --locked -p ai-agent-core --test skills
+```
+
+Ver `docs/lazy-catalog-lab.md`, ADR-011 y D75–D82. F10/F10a/F10b no están cerradas; F06/F07 bloquean la integración. Los caps son provisionales y no constituyen una medición de tokens.

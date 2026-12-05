@@ -1,0 +1,11 @@
+git version 2.47.3
+PASS branch.changes: 29 bytes (actual Git, not Rust parser)
+PASS conflict.status: 413 bytes (actual Git, not Rust parser)
+PASS detached.status: 79 bytes (actual Git, not Rust parser)
+PASS dirty.status: 651 bytes (actual Git, not Rust parser)
+PASS staged.changes: 42 bytes (actual Git, not Rust parser)
+PASS staged.numstat: 44 bytes (actual Git, not Rust parser)
+PASS unborn.status: 42 bytes (actual Git, not Rust parser)
+PASS working.changes: 35 bytes (actual Git, not Rust parser)
+PASS working.numstat: 41 bytes (actual Git, not Rust parser)
+PASS: divergent local branches, dirty tree, rename, binary, conflict, detached/unborn; no remote

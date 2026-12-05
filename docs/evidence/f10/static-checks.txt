@@ -1,0 +1,4 @@
+PASS 16 workspace members; TOML, JSON, local dependency paths, explicit binary paths, Bash syntax
+PASS F09 ZIP CRC and SHA256SUMS checked before editing; PLAN.md byte-identical; F09 validation preserved
+PASS no remote configured; 14 new Rust test declarations (not executed)
+No Rust compilation or lint validation performed

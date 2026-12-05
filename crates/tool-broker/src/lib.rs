@@ -1,4 +1,6 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
+pub mod toolset;
+
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

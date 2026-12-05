@@ -1,0 +1,18 @@
+# ADR-011 — Catálogos diferidos de skills y tools
+
+Estado: provisional. F10 de producto requiere F06 y F07 aceptadas; F10a y F10b tienen gates adicionales en PLAN.md §21.6. Sin cambios en el grafo de dependencias.
+
+## Decisión
+
+Reutilizar `ai-tool-broker::toolset` y `ai-agent-core::skills` en vez de crates nuevos, siguiendo §4 F10 y §21.2/21.4. No incorporar un SDK MCP ni parser YAML no auditados. `sha2` ya está fijado en el workspace. Ambos módulos son puros, sólo reciben datos de un host confiable y no se conectan al harness. No son una frontera de autenticación ni una API IPC estable.
+
+- Cada catálogo pertenece a una conversación exacta (`Scope` F05); el host resuelve herencia y grants previamente. Tools identificadas por tupla (conector, cuenta, nombre, versión), sin concatenación ambigua ni fallback entre cuentas; identidad restringida de laboratorio. Skills por nombre y origen/hash; colisión invalida todo en lugar de mezclar instrucciones de orígenes diferentes.
+- Reemplazo revoca catálogo anterior incluso si el nuevo es inválido. Todos los modos comienzan Off; selección explícita por host. Cualquier cambio de selección/reemplazo/desconexión invalida referencias mediante revisión local. Off no aparece en discovery ni prompt entries; una llamada con referencia antigua Off falla. TTL de tools por catálogo, reloj monotónico suministrado por host; expiración y retroceso se rechazan. No se conserva catálogo desconectado.
+- Búsqueda literal ASCII case-insensitive y orden por clave, no ranking semántico. OnDemand sólo aparece en búsqueda; AlwaysExposed es candidato de prompt, no schema materializado. `describe` exige bytes exactos por SHA-256 y cap; no almacena cuerpos ni valida JSON Schema. `check_call` revalida exposición y devuelve acción tipada, **no** emite autorización ni ejecuta. El futuro adaptador debe aplicar `Policy::authorize` y validar args/grants/target/riesgo inmediatamente antes de cualquier envío, de forma consistente frente a revocación.
+- Skills no almacenan cuerpos. Manual requiere activación manual; Auto admite sugerencia explícita que el host aún debe autorizar. `activate` verifica referencia, revisión, modo, scope, origen, hash y tamaño del texto SKILL.md completo, no ejecuta YAML/scripts ni abre recursos. Metadatos de discovery suministrados por host, no inferidos ni certificados por el módulo; no se certifica que correspondan a campos YAML hasta integrar parser confiable. No se modifica la política del broker. Un hash verifica igualdad, no autenticidad, ausencia de instrucciones hostiles ni autorización de lectura.
+
+Caps de D82 son defensas locales provisionales. Las asignaciones de entrada, copias de retorno, memoria de prompts y el tamaño agregado entre instancias no están acotados por estos caps. Revisiones reinician al recrear el catálogo y no son tickets durables; el host debe evitar reutilizar referencias externas entre instancias, desconexiones o reinicios. No se garantiza revocación de copias de datos ya retornadas ni de llamadas en vuelo. No hay auditoría persistida.
+
+## Alternativas y gates
+
+MCP real requiere investigación versionada y selección de SDK, parser JSON Schema, transportes/negociación, OAuth/vault, políticas de endpoints y sandbox stdio. Skills reales requieren parser YAML validado, descubrimiento y lectura segura del workspace, precedencia AGENTS.md y overrides revisables, UI y recursos bajo demanda. Comandos y aliases no decididos. No usar descripciones de servidor ni Markdown como autoridad. No habilitar llamadas ni prompt de producto antes de superar F06/F07, y los controles F01/F04/F05/F12 pertinentes. Medir prompt serializado para demostrar ahorro real, no convertir bytes a tokens. D75–D82 recogen incertidumbres. Ninguna fase queda cerrada.
