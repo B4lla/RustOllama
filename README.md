@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.18 · F17 laboratorio de marketplace, sobre F00–F16 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.19 · F18 laboratorio de Node Agent, sobre F00–F17 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -223,3 +223,7 @@ cargo test --locked -p ai-persistence --test portable_preferences
 ```
 
 17 tests Rust escritos, no ejecutados. Ver `docs/marketplace-lab.md`, ADR-018 y D133–D141. F17/F17a/F17b siguen abiertas; F03/F10/F12 y demás gates bloquean integración.
+
+## Nuevo: Node Agent (F18, laboratorio)
+
+`cargo run --locked -p ai-node-agent -- inventory` emite diagnóstico local JSON sin red ni runtime. CPU/AVX2/FMA, memoria Linux y límites cgroup v2 visibles; GPU/NPU y memoria reservable N/D. Contrato puro de supervisión por lease, sin lanzamiento real. 12 tests escritos no ejecutados. Ver `docs/node-agent-lab.md`, ADR-019, D142–D150. F02/F18/F18a abiertas.

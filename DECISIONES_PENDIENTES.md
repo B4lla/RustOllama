@@ -268,3 +268,19 @@ ADR-017: semántica provisional y caps del lab; no se elige TZDB, formato recurr
 | D141 | Aceptación | F03/F10/F12 y F17a/F17b gates; pruebas offline, instalación/borrado, aislamiento de cuentas, refresh/revocation, proveedor real por conector, export sin secretos, compatibilidad real y medición de consumo. |
 
 ADR-018 define contratos provisionales, sin fijar endpoints, protocolos, métodos de login, límites definitivos ni formato final de configuración. F17 no está cerrada.
+
+## F18 — Node Agent (0.0.19)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D142 | Plataformas | Confirmar hardware/OS real y Proxmox/versión Debian LXC; instalación y eliminación Windows limitada, systemd y arranque opcional, rutas de datos/cache. |
+| D143 | CPU/RAM | APIs nativas Windows, topología/CPUID, cuotas CPU/cgroup, namespaces y ancestros ocultos, memoria instalada/disponible/reservable y reservas OS; medición por nodo. |
+| D144 | Aceleradores | IDs estables y alias de pools, drivers/API CUDA/Arc/NPU, memoria dedicada/compartida y topología; no elegir SDK ni anunciar compatibilidad sin verificación. |
+| D145 | Inventario | Esquema durable/versionado, almacenamiento/interfaces, clocks, temperaturas, consumo y provenance; absent vs unknown, políticas de privacidad y frescura. |
+| D146 | Supervisor | Ownership OS, árbol de procesos, reloj/TTL, generación durable, stop/kill/recovery y reconciliación de launch en vuelo; integración F02 y recursos efectivos. |
+| D147 | Aislamiento | Cgroups v2 CPU/RAM, cuotas disco, ACL y usuario, límites LXC sin root host; API Proxmox read-only opcional o exportador autorizado, no credenciales implícitas. |
+| D148 | Distribución | Empaquetado nativo Windows/Linux, firma, actualización/rollback, OCI opcional, permisos mínimos; no escoger instalador ni activar servicio aún. |
+| D149 | Benchmarks | Microbenchmarks exactos por runtime, driver, dispositivo, modelo y contexto, consumo idle y árbol de procesos; evidencias físicas y umbrales del plan. |
+| D150 | Gates | Compilar/probar Rust, cerrar F02, verificar los tres nodos físicos y F18a antes de F19; sin mTLS, RPC, pairing ni telemetría remota en F18 lab. |
+
+ADR-019 registra decisiones provisionales. No se inventan rutas de instalación, perfiles físicos ni soporte de GPU/NPU.

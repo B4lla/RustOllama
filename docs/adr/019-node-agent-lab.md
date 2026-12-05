@@ -1,0 +1,5 @@
+# ADR-019 — Diagnóstico local y lease aislado
+
+Provisional. F02 abierta; F18/F18a no aceptadas. Binario autónomo con consumidor explícito one-shot, sin dependencias nuevas (serde/serde_json ya fijadas). Lecturas Linux acotadas a 256 KiB por fichero como límite defensivo de laboratorio, no SLA. Sólo cgroup v2 en ruta canónica y root visible; los límites de ancestros invisibles no se estiman. Nunca se deduce capacidad reservable de observaciones no atómicas. Windows sólo CPU/OS hasta elegir API nativa. No se decide servicio, driver, runtime, protocolo o sistema de identidad.
+
+La máquina de estados pura modela un runtime a la vez, con generaciones no reutilizadas en memoria y reloj monotónico explícito. El supervisor debe recibir tick antes de cualquier transición en un futuro adapter; la separación actual no garantiza deadlines OS. Stop y confirmación de ausencia son distintos; estado incierto bloquea nuevos starts. No usar este tipo como autoridad ni como prueba de terminación, ni reconstruir Idle tras crash sin reconciliar procesos. No se introduce proceso residente ni acceso a host Proxmox. D142–D150.
