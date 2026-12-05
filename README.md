@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.14 · F13 laboratorio de protocolo Codex, sobre F00–F12 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.15 · F14 laboratorio de Claude Agent SDK, sobre F00–F13 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -175,3 +175,15 @@ cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
 ```
 
 Ver `docs/codex-protocol-lab.md`, ADR-014 y D99–D106. F13/F13a abiertas; F12 bloquea integración real. 17 tests Rust escritos, no ejecutados.
+
+
+## Nuevo: Claude Agent SDK (F14, laboratorio)
+
+`ai-provider-gateway::claude` añade un contrato host-side para una query de agente nativo con billing API, binding F12, correlación de worker/run/session, resume referencial, permisos de un solo uso por digest/revisión/caducidad, cancelación no terminal y usage atribuido. No hay SDK, sidecar, credenciales, CLI, decoder ni callbacks efectivos. No se promete soporte de suscripción ni se calcula cuota.
+
+```sh
+cargo test --locked -p ai-provider-gateway --test claude
+cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
+```
+
+Ver `docs/claude-sdk-lab.md`, ADR-015 y D107–D114. 14 tests Rust escritos, no ejecutados. F14/F14a abiertas; F12 bloquea integración real.

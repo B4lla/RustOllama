@@ -329,3 +329,6 @@ impl Run {
 
 /// Isolated F13 protocol metadata and lifecycle lab.
 pub mod codex;
+
+/// Isolated F14 SDK host-side contract lab.
+pub mod claude;

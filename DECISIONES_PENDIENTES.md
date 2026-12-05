@@ -205,3 +205,18 @@ ADR-013 describe decisiones de laboratorio. No se ha elegido modalidad de login,
 | D106 | Aceptación y compacción | F12/F12a/F12b y gates de seguridad; login/logout, dos cuentas, cambio real sobre repo, aprobación/diff, interrupción, reanudación, costes y cuota donde expuesta, F13a compact manual/auto y telemetría según release, evaluación con fixtures capturados y pruebas reales. |
 
 ADR-014 documenta el subconjunto aislado. No se ha decidido versión, tipo de distribución, método de login, límites definitivos ni política de almacenamiento de eventos desconocidos. F13 no está cerrada.
+
+## F14 — Claude nativo (0.0.15)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D107 | Acceso y distribución | Revisar términos y modalidad autorizada para app local/comercial, SDK API, CLI sin modificar y suscripciones/headless; consultar Anthropic si necesario; no prometer acceso ni capturar OAuth. |
+| D108 | SDK y sidecar | Fijar release oficial, integridad, licencias, Node/TS opcional, framing/versionado, tipos generados, límites de bytes y backpressure; no instalar ni elegir versión sin verificación. |
+| D109 | Supervisor | Spawn lazy, entorno aislado, vault, cwd, hooks/ajustes heredados, árbol de procesos Windows/Linux, timeout/abort/EOF antes de init y resultados inciertos; persistir referencias scope y epoch únicas. |
+| D110 | Permisos | Integrar F05/F06, política de hooks/reglas/callback, canonicalización SHA-256 de argumentos, preview y revisor autenticado, TTL/revocación concurrente, deny/abort efectivo, callbacks múltiples y preguntas nativas. |
+| D111 | Eventos y sesiones | Decoder fijado, init/stream/result, eventos tempranos o fuera de orden, mapeo seguro de IDs, errores 401/429 y costes, logs redacted, recovery/resume/fork, terminal frente a liberación física. |
+| D112 | Modelos y facturación | Discovery/esfuerzo soportado, token/cache/usage y coste con unidad y provenance reales, separar API, créditos y suscripciones. No inferir saldo ni ventanas desconocidas. |
+| D113 | Integraciones | MCP, skills, hooks y subagentes según versión, herramientas y diffs, CLI explícito, sin compartir cuenta/sesión entre modos. Validar F12/F05/F06/F07 antes de conectar. |
+| D114 | Aceptación y compacción | F14/F14a: API autorizada, dos cuentas aisladas, cambios reales, autorización, cancelación, resume, modelo/uso; compact manual/auto y telemetría según soporte, F07b/F10b y pruebas con proveedor. |
+
+ADR-015 recoge únicamente el contrato provisional; no se elige SDK release, límites definitivos, protocolo sidecar, método de login, política efectiva ni distribución. F14 sigue abierta.

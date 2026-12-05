@@ -1,0 +1,32 @@
+# F14 — contrato aislado de Claude Agent SDK
+
+## Fuentes y alcance
+
+PLAN.md F14/F14a es la autoridad. Documentación oficial consultada el 2026-12-05:
+
+- https://code.claude.com/docs/en/agent-sdk/typescript — superficie TypeScript, query, sesiones, eventos, métodos y hooks; no es una versión fijada del paquete.
+- https://code.claude.com/docs/en/agent-sdk/permissions — precedencia de hooks, reglas y callback; no todos los tools pasan por `canUseTool`.
+- https://code.claude.com/docs/en/legal-and-compliance — condiciones de distribución de Claude Code sin modificar y autenticación propia del usuario; no equivale a autorización de mediación OAuth por un tercero.
+
+No se descarga el SDK ni se elige versión o modalidad comercial. El contrato Rust sólo contempla la rama nativa API como subconjunto conservador; no declara ilegales ni incompatibles otras modalidades. CLI oficial, login en binario sin modificar, SDK y headless deben distinguirse y validarse separadamente. No se captura OAuth ni se emula identidad. No se deduce cuota de tokens. No se modifica el plan ante posibles cambios de términos: D107 recoge la decisión pendiente.
+
+## Componente
+
+`ai-provider-gateway::claude::Query` reutiliza Binding/ThreadBinding F12 y UsageReport. Una query por instancia y referencias internas host-side (worker fresco, run, session, thread, policy); no es un schema SDK ni un protocolo sidecar definitivo. El host debe autenticar identidad real del worker y asignar referencias globalmente únicas. `ResumeRef` exige el thread/binding exacto y capability soportada, no prueba que exista una sesión nativa. Init correlacionado antes de aceptar eventos; secuencia contigua acotada a 65.536 (cap provisional). Rechazos no consumen secuencia: el futuro supervisor debe pausar/reconciliar, no saltar eventos inválidos. Los eventos desconocidos son sólo metadata y no autorizan efectos ni completan el run. No se retienen texto ni argumentos, únicamente referencias de evidencia; esto no acredita redacción del transporte.
+
+Una solicitud de permiso pendiente por query, fijada a worker/run/session, secuencia, revisión de política, SHA-256 de los argumentos, preview y caducidad. Sólo una decisión explícita sobre esa solicitud exacta; allow requiere revalidación F12 y misma revisión de política. Deny sigue disponible al expirar/revocar la misma cuenta. No es autorización: el host debe aplicar broker F05, autenticar al revisor, comprobar digest y preview y hacer atómica la decisión y el callback; además, las reglas/hook del SDK deben impedir bypass de callback. Cancelar invalida aprobación pendiente, exige que el host deniegue/aborte callback y distingue solicitud de resultado efectivo. EOF sin terminal produce Unknown; no se interpreta como éxito o cancelación. Resultado tipado definitivo sólo tras init y sin callback pendiente. No se modela cancelación durante arranque ni error previo a init; supervisor futuro debe reconciliar esas situaciones. Terminal no prueba liberación del proceso. No se duplica loop de agente del proveedor.
+
+Uso: última observación F12 atribuida a query, billing API y capability explícita; no suma tokens, no calcula coste, ni saldo/ventana de suscripción. Los valores desconocidos permanecen desconocidos. No se integran costes, discovery, MCP, hooks reales, subagentes, compacción, ni decoder de SDK. No se resuelve paralelismo de callbacks ni eventos anteriores a init, errores nativos, timeout, cierre efectivo de árbol o persistencia/recovery. Todo ello está en D107–D114.
+
+## Reproducción
+
+```sh
+cargo generate-lockfile
+cargo fmt --all
+cargo test --locked -p ai-provider-gateway --test claude
+cargo test --locked -p ai-provider-gateway --test gateway
+cargo test --locked -p ai-provider-gateway --test codex
+cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
+```
+
+Revisar lockfile/MSRV antes de usar `--locked`. 14 tests Rust escritos: admisión, identidad/orden, reanudación, permisos exactos, caducidad/revocación, cancelación, resultado desconocido, usage y límites. No ejecutados en esta entrega. No hay evidencia de interoperabilidad, autenticación, permisos efectivos o seguridad. Los gates de F12/F05/F01/F06/F07 siguen abiertos.
