@@ -1,1 +1,2 @@
 crates/git-inspect/tests/fixtures/* -text -diff
+crates/context-engine/tests/fixtures/retrieval.txt -text -diff

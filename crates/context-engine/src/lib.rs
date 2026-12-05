@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod policy;
+pub mod retrieval;
 pub type Hash = [u8; 32];
 pub const MAX_ITEMS: usize = 4096;
 

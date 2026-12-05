@@ -1,0 +1,5 @@
+PASS lines 1-2: bytes [0,14), UTF-8 exact
+PASS lines 3-4: bytes [14,26), UTF-8 exact
+PASS lines 5-5: bytes [26,36), UTF-8 exact
+PASS fixture size, hash, mixed LF/CRLF, Unicode, blank line and final unterminated line (Python 3.13.5)
+No Rust code executed; no validation of indexing, permissions, budgets or invalidation.

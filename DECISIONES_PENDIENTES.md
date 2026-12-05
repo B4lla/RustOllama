@@ -131,3 +131,17 @@ ADR-008 describe límites conservadores del incremento. F07a/F07b no están cerr
 | D67 | Límites y compatibilidad | Validar parser en Rust, Git Windows/Linux, SHA-256 real, submódulos y paths especiales, capturas y costes grandes, estrategia incremental y formato de UI. Caps de laboratorio no son defaults. |
 
 ADR-009 registra el alcance provisional; F08/F08a no están cerradas. La identidad Git de la entrega (`Local development`, `local-development@localhost`) es sólo metadato local sustituible, no una identidad de usuario ni decisión del producto.
+
+## F09 — Adjuntos y recuperación de contexto (0.0.10)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D68 | Ingesta y formatos | MIME real, listas de formatos soportados, detección encoding, límites por archivo/adjunto/chunk, líneas grandes, PDFs, logs y código; parsers y licencias, archivos maliciosos y macros. Lab sólo acepta texto UTF-8 previamente aprobado. |
+| D69 | Autoridad de lectura | Scope, identidad estable de raíz/archivo, ignore global/proyecto/usuario y secretos, scopes de lectura y exportación separados, grants revocables por snapshot, errores sin fuga. Etiqueta y hash no son permisos. |
+| D70 | CAS y persistencia | CAS general de adjuntos separado de manifiestos de modelos; dedup por hash, owner, ACL, refcount/lease, cuotas incluidas temporales, limpieza y borrado verificable, snapshots y backup. No guardar base64 en eventos/SQLite. |
+| D71 | Indexación y retrieval | FTS5/Tree-sitter, chunking por estructura, búsqueda híbrida, ranking/embeddings, actualización incremental, watcher/invalidation, revalidación antes de uso, cancelación, benchmarks y calidad. Lab usa literal y orden estable, sin ranking. |
+| D72 | Presupuesto de contexto | Tokenizer y plantilla reales F07; medir prompt final, overhead, reserva y truncamiento explícito, relación bytes/píxeles/tokens, política de archivos grandes/carpetas y referencias `@archivo`, `@carpeta`, `@diff`. No convertir bytes a tokens por estimación arbitraria. |
+| D73 | Imágenes y auxiliares | MIME/píxeles/decodificación acotada, thumbnails, downscale autorizado, modelos vision/proyectores efectivos, OCR/captioning etiquetado, ejecución local/remota bajo demanda e Intel/NPU sólo con evidencia y autorización. No seleccionar librerías ni servidores sin investigación. |
+| D74 | UI y seguridad de adjuntos | Drag/drop, selector, clipboard, previews, revisión de fragmentos, avisos por modelo sin visión, origen y privacidad; transferencia externa por permiso explícito, logs redactados, antivirus opcional y pruebas de aislamiento, recursos, pérdida de acceso y borrado. |
+
+ADR-010 describe los límites provisionales. F09 de producto permanece bloqueada por F07 y los controles pertinentes de F01/F04/F05/F06; no se ha implementado almacenamiento, extracción ni envío de adjuntos.

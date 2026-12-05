@@ -1,4 +1,4 @@
-# Matriz de capacidades · F08 laboratorio/0.0.9
+# Matriz de capacidades · F09 laboratorio/0.0.10
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -30,6 +30,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
+| Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
+| Adjuntos, MIME, PDF, vision, OCR y retrieval híbrido | No integrado | N/D |
 | Skills, MCP, marketplace y subagentes | No iniciado | N/D |
 | Sync distribuido / nodos / RPC / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |

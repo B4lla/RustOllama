@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.9 · F08 laboratorio de inspección Git, sobre F00–F07 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.10 · F09 laboratorio de recuperación de texto, sobre F00–F08 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -117,3 +117,14 @@ git remote -v
 ```
 
 El ZIP incluye `.git`; conservar la carpeta oculta al extraer. El autor local de los commits es una identidad técnica provisional, no la identidad del usuario. No hay `main`, remoto ni push.
+
+## Nuevo: selección de adjuntos de texto (F09, laboratorio)
+
+`ai-context-engine::retrieval` indexa snapshots UTF-8 locales suministrados por un host confiable, con caps de texto/fragmentos, scope F07, clasificación explícita y grants por label/hash. Busca literalmente dentro de chunks por líneas, devuelve referencias verificables y revalida revisión, grants y presupuesto al materializar. No lee carpetas, no detecta MIME ni secretos, no tokeniza, no persiste y no envía datos a terceros. La evidencia de fixture es independiente del Rust; el módulo no se ha compilado. F09 no está cerrada.
+
+```sh
+python scripts/validation/retrieval_fixture_contract.py
+cargo test --locked -p ai-context-engine --test retrieval
+```
+
+Ver `docs/retrieval-lab.md`, ADR-010 y D68–D74. No integrar hasta superar F07 y gates de seguridad aplicables.
