@@ -160,3 +160,18 @@ ADR-010 describe los límites provisionales. F09 de producto permanece bloqueada
 | D82 | Límites y alcance | Caps provisionales por instancia: 256 tools, descripción 512 B, schema 64 KiB, 32 resultados; 128 skills, descripción 1024 B, fuente 256 KiB. No son presets, límites de RSS ni benchmarks. Revisar presupuesto agregado, búsqueda, concurrencia, memoria y tests reales. |
 
 ADR-011 documenta la decisión provisional. No se ha elegido SDK MCP, formato de configuración de proveedores, parser YAML ni semántica definitiva de precedencia; F06/F07 siguen bloqueando F10 de producto.
+
+## F11 — Navegador integrado y acceso web (0.0.12)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D83 | WebView2 y host | Fijar versión/SDK tras auditoría, perfil aislado, controller y ciclo de vida, ventana/panel nativo, IPC mínimo, sandbox, shutdown y mediciones del árbol Windows. No se ha iniciado host. |
+| D84 | Política efectiva de egress | Scopes, allowlist/denylist, herencia, dominios y subdominios, toggles separados (Internet/modelos/cloud), HTTP/HTTPS, IDN, puertos, consentimiento y revocación concurrente. El subconjunto del lab no es configuración definitiva. |
+| D85 | DNS, SSRF y transporte | Parser URL y cliente auditados, TLS y proxy, CNAME y resolución controlada, pin de socket, cache/TTL, IPv6 y rangos IANA/cloud específicos, network namespace/firewall, headers, redirects y DNS rebinding real. IPv6 se deniega por ahora. No declarar protección real a partir del parser. |
+| D86 | Preview local | Registro autenticado de procesos/puertos del workspace, origen y aislamiento del perfil localhost, permisos LAN separados, no publicar, WebSockets, cambios de puerto, permisos y limpieza. No se acepta localhost en fetch remoto. |
+| D87 | Search y contenido | Adaptadores/proveedores y licencias, formatos, extracción HTML/PDF, citas y URL final, cache/TTL/privacidad, límites de contexto y fuentes maliciosas, descarga y almacenamiento controlados. No elegir proveedor sin requisitos. |
+| D88 | Navegación y permisos | Tabs/historial/refresh, devtools, CSP, file://, cámara/micrófono, cookies, OAuth en navegador del sistema, uploads/formularios y aprobación, Playwright/CDP aislados, no compartir sesión humana. |
+| D89 | Presupuestos y autoridad | Caps provisionales: URL 4096 B, 128 dominios, 32 respuestas, 10 redirects, 16 MiB por contador wire/decoded. Definir límites de headers, tiempo, concurrencia, memoria, decompression, DNS y auditoría redactada; fingerprint y grants por efecto con revocación efectiva. |
+| D90 | Aceptación y pruebas | SSRF/rebinding/redirects reales en red controlada, conexiones IPv4/IPv6, off efectivo, contenido hostil, fuga de IPC, localhost, cierre y consumo Windows, cancelación, pruebas end-to-end con F05/F09/F06 y UI. Sin evidencia de seguridad en runtime. |
+
+ADR-012 documenta las restricciones deliberadas del laboratorio. No se ha decidido proveedor de búsqueda ni transporte ni política de dominios definitiva; F05/F09 bloquean F11 de producto.

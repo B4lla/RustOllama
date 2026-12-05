@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.11 · F10 laboratorio de catálogos diferidos, sobre F00–F09 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.12 · F11 laboratorio de política web, sobre F00–F10 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -140,3 +140,14 @@ cargo test --locked -p ai-agent-core --test skills
 ```
 
 Ver `docs/lazy-catalog-lab.md`, ADR-011 y D75–D82. F10/F10a/F10b no están cerradas; F06/F07 bloquean la integración. Los caps son provisionales y no constituyen una medición de tokens.
+
+## Nuevo: política de acceso web (F11, laboratorio)
+
+`ai-tool-broker::web_policy` prepara solicitudes de red DNS y GET distintas, con Internet Off por defecto, scope exacto, allowlist de dominios, subconjunto HTTPS estricto, comprobación de respuestas IPv4 y destino pinneado, revalidación por hop, y presupuesto de bytes wire/decoded. No resuelve DNS ni conecta sockets, no autoriza efectos, no implementa navegador ni preview localhost.
+
+```sh
+python scripts/validation/f11_fixture_contract.py
+cargo test --locked -p ai-tool-broker --test web_policy
+```
+
+Ver `docs/web-policy-lab.md`, ADR-012 y D83–D90. F11/F11a/F11b/F11c siguen abiertas; F05/F09 impiden integración. Sin validación Rust ni evidencia de protección SSRF efectiva.
