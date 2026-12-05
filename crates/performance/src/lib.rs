@@ -1,4 +1,5 @@
 //! Deterministic, synthetic inputs shared by native UI candidates. Not benchmarks.
+pub mod experiments;
 pub mod planning;
 pub mod transport;
 

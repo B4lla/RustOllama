@@ -1,23 +1,23 @@
-# Validación — 0.0.24 / F23 laboratorio de transporte y optimizaciones
+# Validación — 0.0.25 / F24 laboratorio de estrategias experimentales
 
-F00–F23 abiertas. F23/F23a de producto requieren F21/F22 y gates previos; no conectar a runtime, daemon, scheduler ni data plane. PLAN.md V6 permanece idéntico. ADR-024 y D187–D194 documentan el alcance provisional.
+F00–F24 abiertas. F24 requiere F21/F23/F23a y gates previos; no conectar a runtime, daemon, scheduler ni data plane. PLAN.md V6 permanece idéntico. ADR-025 y D195–D203 documentan alcance provisional. F23/F24 opcionales para release.
 
 | Comprobación | Resultado real |
 |---|---|
-| Entrega F22 | PASS: SHA256SUMS original, Git fsck, plan idéntico |
+| Entrega F23 | PASS: SHA256SUMS original, Git fsck, plan idéntico |
 | Manifests y estructura | PASS: 19 Cargo.toml, Bash syntax, diff whitespace |
-| F23 Rust | 14 tests escritos; no compilados ni ejecutados |
-| Regresiones independientes anteriores | PASS: 11 scripts anteriores; no ejecutan Rust |
-| F23 oráculo sintético | PASS: bottleneck bidireccional, umbral exacto, contabilidad de créditos; sin Rust ni red |
+| F24 Rust | 15 tests escritos; no compilados ni ejecutados |
+| Regresiones independientes anteriores | PASS: 12 scripts anteriores, no ejecutan Rust |
+| F24 oráculo sintético | PASS: razones, comparación KV, TTFT y umbrales de tiempo; no Rust ni inferencia |
 | `bash scripts/validate.sh` | BLOQUEADO (127): Cargo no disponible |
 | fmt, clippy, build, tests Rust, lockfile, CI | NO EJECUTADOS |
-| iperf, optimizaciones reales, estabilidad/consumo, buffers físicos, TCP/RDMA | NO IMPLEMENTADOS / NO VALIDADOS |
+| Estrategias reales, calidad, energía, estabilidad, runtime/modelo, enlace, KV y MoE | NO IMPLEMENTADOS / NO VALIDADOS |
 
 ## Reproducción
 
 1. `for f in scripts/validation/*.py; do python "$f" || exit 1; done`.
 2. `cargo generate-lockfile` y revisar resolución/MSRV; `cargo fmt --all`; `cargo test --workspace --locked`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo build --workspace --release --locked`.
-3. `cargo test --locked -p ai-performance --test transport`. Ver `docs/transport-lab.md` para matriz física pendiente. Ningún enlace, optimización o flag es activado por el módulo.
+3. `cargo test --locked -p ai-performance --test experiments`. Ver `docs/experiments-lab.md` para evidencia física pendiente. No activa ninguna estrategia.
 4. `git log --oneline`; `git status --short`; `git remote -v`; `git fsck --full`; `sha256sum -c SHA256SUMS` (excluye `.git` y a sí mismo).
 
-El contrato no autentica evidencias, no mide ni reserva memoria física. La ventana de créditos es por sesión y single-owner; el host debe aplicar exclusión y comprobar liberación. Los umbrales son suministrados por el caller, no defaults. F23 no cierra gates de producto. Evidencias: `docs/evidence/f23/`; anterior en `docs/evidence/f22/VALIDATION.md`. Identidad Git técnica provisional heredada, sin remoto/push.
+El contrato no autentica recibos ni acredita soporte; el host debe asegurar identidad, igualdad de trabajo, mediciones y gates. Política explícita de caller, sin defaults de producto; la regla de MoE en 1GbE es conservadora y provisional. Ninguna estrategia está activada. Evidencias: `docs/evidence/f24/`; anterior en `docs/evidence/f23/VALIDATION.md`. Identidad Git técnica provisional heredada, sin remoto/push.

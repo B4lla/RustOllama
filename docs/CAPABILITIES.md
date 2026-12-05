@@ -1,4 +1,4 @@
-# Matriz de capacidades · F23 laboratorio/0.0.24
+# Matriz de capacidades · F24 laboratorio/0.0.25
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -48,6 +48,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Inferencia distribuida / RPC | Contrato offline de evidencia de placement, tráfico y comparaciones; sin RPC activo | 15 tests escritos, oráculo aritmético sintético; sin Rust, inferencia física, cache ni calidad validada |
 | Benchmark y planificación / memoria | Ranking offline de recibos y ledger de pools; sin I/O | 16 tests Rust escritos, no ejecutados; oráculo sintético; sin matriz física, persistencia, scheduler ni reservas reales |
 | Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
+| Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Sync distribuido / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 

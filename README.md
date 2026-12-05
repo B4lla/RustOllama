@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.24 · F23 laboratorio de transporte y optimizaciones, sobre F00–F22 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.25 · F24 laboratorio de estrategias experimentales, sobre F00–F23 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -282,3 +282,15 @@ cargo test --locked -p ai-performance --test transport
 ```
 
 14 tests Rust escritos, no ejecutados. Ver `docs/transport-lab.md`, ADR-024 y D187–D194. F23/F23a abiertas; F21/F22 y gates previos bloquean integración.
+
+
+## Nuevo: estrategias experimentales (F24, laboratorio)
+
+`ai-performance::experiments` evalúa nueve estrategias por separado, con soporte explícito runtime/modelo, métricas prefill/decode, TTFT y bytes/token, consistencia y gates específicos para pipeline, tensor, data parallel, KV, speculative y MoE. Reutiliza el evaluador F23 y devuelve elegibilidad para revisión, nunca activación. No implementa inferencia ni cache distribuida.
+
+```sh
+python scripts/validation/f24_experiment_contract.py
+cargo test --locked -p ai-performance --test experiments
+```
+
+15 tests Rust escritos, no ejecutados. Ver `docs/experiments-lab.md`, ADR-025 y D195–D203. F24 abierta; F21/F23/F23a bloquean integración. F23/F24 son opcionales para release.

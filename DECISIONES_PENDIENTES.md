@@ -363,3 +363,19 @@ ADR-023 registra alcance provisional del laboratorio. No se fijan especificacion
 | D194 | Gates | F21/F22 y gates previos; F23a evaluar pipeline únicamente si RPC no cumple gates, no crear protocolo nuevo sin evidencia. F24 condicionado; F23/F24 opcionales para release según plan. |
 
 ADR-024 documenta el alcance provisional, no una política de producción.
+
+## F24 — Estrategias experimentales avanzadas (0.0.25)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D195 | Compatibilidad | Versiones y modelos compatibles por estrategia, arquitectura, cuantización, drivers, backend y colocación efectiva. No inferir soporte por un recibo sintético. |
+| D196 | Ensayos | Identidad canónica y procedencia autenticada de escenario, variante, soporte, ruta y datos crudos; metodología de TTFT p95, tokens comprometidos, ámbito wire, cold/warm, calidad, energía y estabilidad. |
+| D197 | Política | Fijar tolerancias, repeticiones, ruido, frescura, umbral de mejora, límites de memoria y tráfico; TTFT y criterio KV según objetivo, sin defaults de producto. |
+| D198 | Paralelismo | F23a: fallo RPC A/B antes del stage executor; modelo denso inicial, pipeline/microbatches reales, criterios de enlace tensor, data parallel independiente y estrategia híbrida. |
+| D199 | KV | Layout/versionado, paging, aislamiento/leases, tamaño real, coherencia, transferencia/reconstrucción, recuperación y limpieza; no migración transparente. |
+| D200 | Speculative | Draft/verificador compatibles y semántica, medición aceptación, coordinación, dispositivo efectivo y calidad; no activar NPU por su presencia. |
+| D201 | MoE | Modelo y routing real, expertos residentes, offloading/cache/prefetch y expert parallelism, tráfico de pesos y activaciones; no suprimir expertos; matriz 1GbE y enlaces futuros. |
+| D202 | Integración | Planificador, feature flags, autorización, persistencia, rollback, documentación de resultados descartados y revisión; no activar automáticamente. |
+| D203 | Gates | F21/F23/F23a y previos; compilar Rust y validar estrategias por separado en hardware. F24 opcional para release, no cerrar F25 por tener laboratorio. |
+
+ADR-025 registra el alcance provisional, no una política de producto.
