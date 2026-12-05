@@ -1,24 +1,23 @@
-# Validación — 0.0.29 / F00-R2 + F01-R2
+# Validación — 0.0.30 / F00-R3 + F01-R3
 
-F00–F25 abiertas. PLAN.md V6 idéntico. R2 D01–D211 incorporada íntegra; D212–D219 no cerradas. Ninguna fase se considera aceptada. No se ha compilado ni ejecutado la aplicación.
+F00–F25 siguen abiertas. PLAN.md V6 y la resolución aprobada R2 D01–D211 se conservan íntegros. D212–D222 continúan abiertos. No se ha compilado ni ejecutado Rust; esta entrega contiene código de desarrollo, no un release usable.
 
 | Comprobación | Resultado real |
 |---|---|
-| ZIP original (0.0.27) | PASS: SHA256SUMS original, Git fsck, rama develop limpia y sin remotos |
-| Decisiones | PASS: 211 IDs únicos, documento copiado byte a byte; D212–D215 conservadas |
-| SQL esquema 2 | PASS: 5 tests independientes SQLite 3.46.1: migración aditiva, rollback, defaults, persistencia de preferencia, ACK/CAS, FK/scope y snapshot |
-| Regresiones independientes | PASS: 16 scripts de `scripts/validation/`, incluidos los 15 de entrada |
-| Rust/SQLx | 3 tests de persistencia + 5 de framing + 1 smoke CLI nuevos escritos; smoke anterior actualizado. NO EJECUTADOS |
-| Toolchain/lockfile | BLOQUEADO: Cargo/rustc ausentes; Cargo.lock ausente; intento de consulta a static.rust-lang.org falló por DNS |
-| Seguridad, autenticación, Windows, UI, proveedores, backups cifrados, crash físico y rendimiento | PENDIENTES |
-| Release estable | BLOQUEADA: preflight de código válido, 84 gates sin aceptación, no lockfile |
+| Baseline 0.0.29 | PASS: SHA256SUMS, Git fsck, develop limpia, sin remotos |
+| Regresiones independientes | PASS: 17 scripts Python (16 previos y 1 nuevo) |
+| Nuevo contrato IPC | PASS: 4 pruebas independientes, referencia Python protobuf 6.33.6 y kernel SO_PEERCRED Linux (mismo UID, distinto UID, socket privado y bind ocupado) |
+| Rust | 12 tests nuevos escritos: 6 control, 4 UDS, 2 daemon; NO EJECUTADOS |
+| Rust toolchain, Prost, Tokio net, Cargo.lock | BLOQUEADO: Cargo/rustc ausentes; Cargo.lock ausente. Pin Prost candidato sin resolver. No se han descargado dependencias. |
+| Windows Named Pipe/ACL, binding owner, replay y jobs reales, supervisor, A4/A5 | PENDIENTES |
+| Release | BLOQUEADA: 84 gates sin aceptación; lockfile ausente |
 
 ## Reproducción
 
-1. `python -B scripts/validation/f01_product_policy.py`
+1. `python -B scripts/validation/f00_diagnostic_contract.py` (el test kernel de UID distinto sólo se ejecuta en entorno root aislado con capacidad de cambiar UID de un hijo temporal; no requiere ni modifica cuentas OS; la prueba protobuf requiere opcionalmente Python protobuf).
 2. `for f in scripts/validation/*.py; do python -B "$f" || exit 1; done`
-3. `git fsck --full`; `sha256sum -c SHA256SUMS`; `python -B scripts/release_preflight.py` (1 = diagnóstico válido pero release bloqueada).
-4. Instalar/resolver Rust autorizado y revisar `Cargo.lock` antes de `cargo test --locked -p ai-ipc -p ai-persistence -p ai-daemon`; ejecutar `cargo test --locked -p ai-persistence --test product_cursor` y `cargo test --locked -p ai-daemon --test smoke`. Después `bash scripts/validate.sh` o `./scripts/validate.ps1`.
-5. En directorio privado nuevo y descartable: `cargo run --locked -p ai-daemon -- init .local-data`, `cargo run --locked -p ai-daemon -- policy .local-data`, `cargo run --locked -p ai-daemon -- set-autostart .local-data on`, `cargo run --locked -p ai-daemon -- policy .local-data`, `cargo run --locked -p ai-daemon -- set-autostart .local-data off`. La preferencia no instala servicio. Para DB v1 usar copia offline confiable y `check`/`upgrade` explícito, no sobrescribir. Ver README.
+3. `git fsck --full`; `sha256sum -c SHA256SUMS`; `python -B scripts/release_preflight.py` (exit 1 indica diagnóstico válido, release bloqueada).
+4. Resolver Rust y revisar Cargo.lock, licencias y MSRV: `cargo generate-lockfile`, `cargo metadata --locked --format-version 1`, `cargo fmt --all -- --check`, `cargo test --locked -p ai-ipc -p ai-daemon`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo build --workspace --release --locked`.
+5. En Linux nativo, seguir los comandos `serve-ipc`, `ipc-ping`, `ipc-status` del README con un directorio temporal privado y sin datos sensibles. Verificar timeout, Ctrl+C, lock offline y proceso matado; no retirar socket vivo. En Windows, comprobar que el modo diagnóstico falla sin abrir un transporte de sustitución.
 
-Evidencias independientes: `docs/evidence/f01-r2/` (baseline y SQL), `docs/evidence/f00-r2/independent-validation.txt`. Historial anterior preservado. Las pruebas SQL no prueban SQLx, Rust, daemon, locks ni permisos. Las copias lab son sin cifrar, sólo para fixtures no sensibles; A4 no implementada. Framing sin protobuf ni listener. No se han inventado versiones de upstream ni modificado dependencias externas, ni alterado el plan. Ninguna cuenta, servicio, remoto, firewall ni push se activó.
+Evidencia independiente: `docs/evidence/f00-r3/independent-validation.txt`. Historial de 0.0.29 conservado en `docs/evidence/f01-r3/validation-0.0.29.md`. Los tests Python no prueban Prost ni Tokio ni la aplicación compilada. El deadline de 5 s es candidato; cap diagnóstico 4 KiB, idle 60 s del listener únicamente. La identidad same-UID no autoriza recursos lógicos, no es sandbox ni prueba de seguridad completa. El directorio es explícito y confiable, sin NAS/cloud, sin datos sensibles. No hay acceso a cuentas, firewall, instalación, remoto ni push. No se ha alterado el plan V6.

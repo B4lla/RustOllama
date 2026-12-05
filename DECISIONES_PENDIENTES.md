@@ -425,3 +425,14 @@ ADR-028. No son aprobaciones generales nuevas. D01–D211 mantienen su estado de
 | D219 | IMPLEMENTACIÓN/EVIDENCIA | Protobuf schema/decoder y versión fijada; mensajes hello/request/reply/event, capabilities, tipo de frame negociado, deadlines de transporte, límites globales/por peer, auth Named Pipe/UDS, fuzz y pruebas físicas. El codec escrito sólo encuadra bytes. |
 
 ADR-029. La decisión D04 está adoptada, su gate sigue abierto.
+
+
+## F00-R3/F01-R3 — IPC diagnóstico Linux (0.0.30)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D220 | EVIDENCIA | Resolver pin candidato Prost 0.13.5 y Tokio net, lockfile, MSRV/licencias, paridad .proto/derive (incluidos campos desconocidos), límites y fuzz. El cap 4 KiB y deadline 5 s son del endpoint de diagnóstico, no nuevos presupuestos de producto. |
+| D221 | IMPLEMENTACIÓN/EVIDENCIA | UDS Linux: propietario/ancestros y permisos robustos por handles, socket stale tras SIGKILL, verificación cross-UID real Rust, namespace/FS local, límites de concurrencia y rate, Windows Named Pipe DACL/peer SID. No fallback a TCP. D16/D219 siguen abiertos. |
+| D222 | IMPLEMENTACIÓN/EVIDENCIA | F01: mapear identidad autenticada con owner/client/run y grants, implementar eventos/ACK autorizados, supervisor real de procesos, lifecycle con trabajos/leases/scheduler y autoarranque autorizado. El idle de 60 s es exclusivamente diagnóstico; no cancelar trabajos por desconexión de UI. |
+
+ADR-030/031. No cambia ninguna decisión de producto aprobada, no añade permisos, no declara aceptada F00/F01.

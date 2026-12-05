@@ -1,18 +1,18 @@
-# Matriz de capacidades · F00-R2/F01-R2/0.0.29
+# Matriz de capacidades · F00-R3/F01-R3/0.0.30
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
-| Contratos / framing IPC | Codec u32 BE, I/O acotado y cursor en memoria | 5 tests nuevos escritos; sin Rust, protobuf, listener ni auth |
+| Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |
 | CI Windows / Linux | Configurado | No ejecutado |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
-| Daemon foreground / mantenimiento offline | Escrito; no IPC | Rust y proceso real pendientes |
+| Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
 | SQLite WAL / migración / settings | Esquema 2, migración explícita, preferencia global persistente y CLI policy | 5 tests SQL PASS; SQLx pendiente |
 | Replay durable / ACK | Cursores por owner/run/client y comandos offline | SQL real PASS; 3 tests Rust escritos para settings/cursores/migración; identidad OS pendiente |
 | Journal mínimo / recuperación | Escrito; verificación de versión/página y preflight de proyección activa | SQL independiente: PASS; crash de proceso y Rust pendientes |
@@ -22,7 +22,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
 | Workspaces persistentes / snapshots / editor | No integrado | N/D |
 | Catálogo / descargas / Ollama import / rollback | No iniciado | N/D |
-| Autenticación OS / IPC / tray | No iniciado | N/D |
+| Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, sin owner binding; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
 | GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |
 | Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |
 | Arc / NPU | Contratos offline F22: observación y backend efectivo, fallback, comparación, caché y RAM compartida | 16 tests escritos; no Rust, detección Intel, runtime, conversión ni mediciones físicas |

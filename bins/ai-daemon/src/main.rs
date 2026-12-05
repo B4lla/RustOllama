@@ -1,10 +1,12 @@
-//! Foreground daemon foundation: no network or IPC listener. Offline maintenance
+//! Foreground daemon and opt-in Linux diagnostic IPC. Offline maintenance
 //! commands require the same exclusive directory lease as serve.
+#[cfg(target_os = "linux")]
+mod diagnostic;
 use ai_domain::{product, ClientId, OwnerId, RunId};
 use ai_persistence::{Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation, NO IPC)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
+const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
@@ -17,7 +19,7 @@ fn parse_id<K>(raw: &OsString) -> Result<ai_domain::Id<K>, StoreError> {
 fn parse_number<T: std::str::FromStr>(raw: &OsString) -> Result<T, StoreError> {
     raw.to_str().ok_or(StoreError::IntegerRange)?.parse().map_err(|_| StoreError::IntegerRange)
 }
-async fn run(args: &[OsString]) -> Result<bool, StoreError> {
+async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     match args {
         [] => print!("{HELP}"),
         [cmd] if cmd == "--help" => print!("{HELP}"),
@@ -80,6 +82,17 @@ async fn run(args: &[OsString]) -> Result<bool, StoreError> {
         [cmd, dir] if cmd == "check" => {
             Instance::check(Path::new(dir)).await?;
             println!("database integrity check passed (offline)");
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, dir] if cmd == "serve-ipc" => diagnostic::serve(Path::new(dir)).await?,
+        #[cfg(target_os = "linux")]
+        [cmd, dir] if cmd == "ipc-ping" => diagnostic::client(Path::new(dir), ai_ipc::control::Operation::Ping).await?,
+        #[cfg(target_os = "linux")]
+        [cmd, dir] if cmd == "ipc-status" => diagnostic::client(Path::new(dir), ai_ipc::control::Operation::Status).await?,
+        #[cfg(not(target_os = "linux"))]
+        [cmd, _] if cmd == "serve-ipc" || cmd == "ipc-ping" || cmd == "ipc-status" => {
+            eprintln!("Diagnostic IPC unavailable on this platform; no fallback.");
+            return Ok(false);
         }
         [cmd, dir] if cmd == "serve" => {
             let db = Instance::open(Path::new(dir)).await?;
