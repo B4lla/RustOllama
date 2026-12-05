@@ -66,7 +66,7 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
     let result: Result<(), Box<dyn Error>> = async {
         let listener = linux::Listener::bind(&dir)?;
         let report = db.recover_interrupted(super::now_ms()?).await?;
-        println!("ready (Linux diagnostic IPC only); recovered={}", report.interrupted);
+        println!("ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
         tokio::select! {
             result = listen(&db, &listener, IDLE) => result?,
             signal = tokio::signal::ctrl_c() => signal?,

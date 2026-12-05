@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.32 · F01-R5 permisos locales de replay y metadatos de journal por IPC, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.33 · F01-R6 trabajos internos de mantenimiento persistentes, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -78,7 +78,7 @@ Los dos primeros deben responder si se negocia correctamente y el UID coincide; 
 
 ### Migración y replay offline (F01-R2/R4)
 
-Para una DB v1/v2/v3 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1, v2 y v3 se rechazan al abrir, v4 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
+Para una DB v1/v2/v3/v4 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1, v2, v3 y v4 se rechazan al abrir, v5 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
 
 ### Replay local de metadatos (F01-R5)
 
@@ -97,6 +97,25 @@ cargo run --locked -p ai-daemon -- revoke-replay "$D" RUN CLIENT
 ```
 
 La lectura posterior a la revocación debe fallar; el mismo label no se puede reactivar. `ack-local-replay` sólo acepta la secuencia siguiente o repetir la última confirmada; el comando legado `ack` es mantenimiento de confianza, no una API autorizada. El servidor confía en la identidad UID verificada por kernel, no en el label del cliente: cualquier proceso del mismo UID puede usar el label. No es seguridad entre apps ni autorización para datos sensibles. Restaurar una copia de laboratorio conserva los cursores y revoca todos sus grants; no resuelve identidad portable ni el borrado de historial. No hay auto-ACK, reactivación, red ni acceso externo. Validación independiente: `python -B scripts/validation/f01_replay_grants.py`.
+
+### Trabajo interno de integridad (F01-R6)
+
+Con una DB de laboratorio v5 y el daemon detenido, se puede encolar y ejecutar una comprobación real de SQLite y del journal. No se admiten comandos arbitrarios, scripts ni parámetros de ejecución. Cada invocación usa el lock de instancia.
+
+```sh
+D=$(mktemp -d)
+chmod 700 "$D"
+cargo run --locked -p ai-daemon -- init "$D"
+cargo run --locked -p ai-daemon -- queue-check-job "$D" check-1
+cargo run --locked -p ai-daemon -- check-job-status "$D" check-1
+cargo run --locked -p ai-daemon -- run-check-job "$D" check-1
+cargo run --locked -p ai-daemon -- check-job-status "$D" check-1
+cargo run --locked -p ai-daemon -- queue-check-job "$D" check-2
+cargo run --locked -p ai-daemon -- cancel-check-job "$D" check-2
+cargo run --locked -p ai-daemon -- recover-check-jobs "$D"
+```
+
+Resultado esperado (Rust aún no ejecutado): `check-1` pasa de `queued` a `passed` sólo cuando termina con éxito la rutina real; `check-2` permanece `cancelled`. Un ID terminal no se reutiliza. `failed` significa comprobación no superada, no necesariamente corrupción física. Si se interrumpe tras registrar `running`, el arranque de `serve`/`serve-ipc` o `recover-check-jobs` lo marca `unknown`, sin retry; no se ejecuta la cola automáticamente. El snapshot restaurado cancela jobs en cola y marca desconocidos los que estaban activos; conserva los terminales. Sólo se cancela antes de comenzar; no hay timeout/cancelación activa ni supervisor de hijos, jobs por usuario o IPC de ejecución. El chequeo completo puede ser costoso en DB grandes; no usar con datos sensibles. Ver ADR-034 y D227–D228.
 
 ### F00 todavía disponible
 

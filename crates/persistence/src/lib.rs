@@ -2,6 +2,7 @@
 //! All calls are trusted in-process calls. The instance owns the database lease.
 mod events;
 mod local_owner;
+mod maintenance;
 mod cursors;
 mod product;
 mod replay_grants;
@@ -10,6 +11,7 @@ mod storage;
 
 pub use events::{EventRecord, RecoveryReport};
 pub use local_owner::OwnerSummary;
+pub use maintenance::{CheckJob, CheckJobState};
 pub use product::ProductPreferences;
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
@@ -28,6 +30,8 @@ pub enum StoreError {
     InvalidScope,
     OwnerBinding,
     ReplayGrant,
+    JobTransition,
+    JobCheckFailed,
     InvalidEvent,
     IntegerRange,
     Integrity,
@@ -44,6 +48,8 @@ impl fmt::Display for StoreError {
             Self::MissingDatabase => f.write_str("database does not exist; initialize explicitly"),
             Self::UnsupportedSchema(v) => write!(f, "unsupported schema version: {v}"),
             Self::OwnerBinding => f.write_str("local owner already bound to another principal or owner"),
+            Self::JobCheckFailed => f.write_str("maintenance integrity check did not succeed"),
+            Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),

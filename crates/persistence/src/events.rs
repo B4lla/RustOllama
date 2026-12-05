@@ -31,7 +31,7 @@ fn terminal(value: RunState) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRecord { pub event: RunEvent }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveryReport { pub interrupted: u64 }
+pub struct RecoveryReport { pub interrupted: u64, pub unknown_maintenance_jobs: u64 }
 
 impl Instance {
     /// Commit metadata and projection together. This is not the F06 state machine:
@@ -117,7 +117,9 @@ impl Instance {
             WHERE state IN ('preparing','model','tool_request','approval','running_tool')")
             .bind(now).execute(&mut *tx).await?;
         if insert.rows_affected() != update.rows_affected() { return Err(StoreError::Integrity); }
+        let jobs = sqlx::query(include_str!("../queries/recover_check_jobs.sql"))
+            .bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(RecoveryReport { interrupted: update.rows_affected() })
+        Ok(RecoveryReport { interrupted: update.rows_affected(), unknown_maintenance_jobs: jobs.rows_affected() })
     }
 }

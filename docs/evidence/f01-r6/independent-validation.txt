@@ -1,0 +1,143 @@
+Python 3.13.5
+SQLite 3.46.1
+=== scripts/validation/f00_diagnostic_contract.py ===
+test_distinct_uid_is_observable (__main__.LinuxCredentials.test_distinct_uid_is_observable) ... ok
+test_private_socket_same_uid_and_occupied_path (__main__.LinuxCredentials.test_private_socket_same_uid_and_occupied_path) ... ok
+test_self_socket_pair (__main__.LinuxCredentials.test_self_socket_pair) ... ok
+test_reference_protobuf_hello (__main__.WireFixture.test_reference_protobuf_hello) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 1.079s
+
+OK
+=== scripts/validation/f01_journal_integrity.py ===
+test_recovery_does_not_claim_full_scan (__main__.JournalIntegrity.test_recovery_does_not_claim_full_scan) ... ok
+test_recovery_guards (__main__.JournalIntegrity.test_recovery_guards) ... ok
+test_semantic_errors (__main__.JournalIntegrity.test_semantic_errors) ... ok
+test_stored_version (__main__.JournalIntegrity.test_stored_version) ... ok
+test_valid (__main__.JournalIntegrity.test_valid) ... ok
+test_valid_terminal (__main__.JournalIntegrity.test_valid_terminal) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.008s
+
+OK
+=== scripts/validation/f01_local_owner.py ===
+test_binding_preserved_and_wrong_principal_cannot_read (__main__.LocalOwner.test_binding_preserved_and_wrong_principal_cannot_read) ... ok
+test_empty_owner_and_invalid_values (__main__.LocalOwner.test_empty_owner_and_invalid_values) ... ok
+test_rollback_of_failed_upgrade (__main__.LocalOwner.test_rollback_of_failed_upgrade) ... ok
+test_snapshot_retains_binding_without_rebinding (__main__.LocalOwner.test_snapshot_retains_binding_without_rebinding) ... ok
+test_upgrade_v1_chain (__main__.LocalOwner.test_upgrade_v1_chain) ... ok
+test_v2_upgrade_preserves_rows_and_has_no_binding (__main__.LocalOwner.test_v2_upgrade_preserves_rows_and_has_no_binding) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.048s
+
+OK
+=== scripts/validation/f01_maintenance_jobs.py ===
+test_cancellation_and_clock_regression (__main__.MaintenanceJobs.test_cancellation_and_clock_regression) ... ok
+test_crash_reopen_and_recovery_no_retry (__main__.MaintenanceJobs.test_crash_reopen_and_recovery_no_retry) ... ok
+test_failed_migration_rolls_back (__main__.MaintenanceJobs.test_failed_migration_rolls_back) ... ok
+test_invalid_kind_state_and_identifier (__main__.MaintenanceJobs.test_invalid_kind_state_and_identifier) ... ok
+test_migration_from_v4_preserves_grants_and_preferences (__main__.MaintenanceJobs.test_migration_from_v4_preserves_grants_and_preferences) ... ok
+test_only_one_active_across_connections (__main__.MaintenanceJobs.test_only_one_active_across_connections) ... ok
+test_process_exit_after_durable_claim (__main__.MaintenanceJobs.test_process_exit_after_durable_claim) ... ok
+test_queue_claim_finish_once (__main__.MaintenanceJobs.test_queue_claim_finish_once) ... ok
+test_restore_cancels_queued_and_marks_running_unknown (__main__.MaintenanceJobs.test_restore_cancels_queued_and_marks_running_unknown) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.943s
+
+OK
+=== scripts/validation/f01_product_policy.py ===
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.035s
+
+OK
+=== scripts/validation/f01_replay_grants.py ===
+test_denial_and_same_run_other_owner (__main__.ReplayGrants.test_denial_and_same_run_other_owner) ... ok
+test_failed_migration_rolls_back (__main__.ReplayGrants.test_failed_migration_rolls_back) ... ok
+test_invalid_label_and_no_implicit_run (__main__.ReplayGrants.test_invalid_label_and_no_implicit_run) ... ok
+test_migrate_preserves_cursor_and_does_not_authorize (__main__.ReplayGrants.test_migrate_preserves_cursor_and_does_not_authorize) ... ok
+test_read_does_not_ack_and_end_is_distinct (__main__.ReplayGrants.test_read_does_not_ack_and_end_is_distinct) ... ok
+test_revocation_keeps_cursor_and_tombstone (__main__.ReplayGrants.test_revocation_keeps_cursor_and_tombstone) ... ok
+test_snapshot_revocation_policy (__main__.ReplayGrants.test_snapshot_revocation_policy) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.015s
+
+OK
+=== scripts/validation/f10_fixture_contract.py ===
+PASS fixture bytes and SHA-256: SKILL.md (72 bytes), schema (63 bytes); Python 3.13.5
+PASS known synthetic frontmatter text, folder name, JSON object and changed-byte digest
+No Rust executed; no validation of Agent Skills YAML, JSON Schema, permissions, tokens or MCP.
+=== scripts/validation/f11_fixture_contract.py ===
+PASS independent DNS/GET SHA-256 fingerprints and four changed-field variants; Python 3.13.5
+No Rust executed; no network, SSRF, DNS rebinding, TLS, broker authorization or WebView validation.
+=== scripts/validation/f13_fixture_contract.py ===
+PASS six synthetic NDJSON fixture frames, expected structural fields and canaries; Python 3.13.5
+No Rust executed. No live Codex, wire-schema, auth, redaction or security verification.
+=== scripts/validation/f16_sql_contract.py ===
+PASS unique occurrence, scoped conditional claim, competing writers, job/worker exclusion, attempt fencing
+PASS durable reopen, unknown quarantine, exact release, no replay of terminal occurrence
+SQLite 3.46.1. Isolated schema and Python SQL only; no Rust, host fencing, crash kill, provider or DST validation.
+=== scripts/validation/f18_host_observation.py ===
+PASS kernel-visible memory units and bounds; not installed or reservable RAM
+PASS finite visible cgroup limit and headroom arithmetic
+No Rust, physical target hardware, hidden ancestors, allocation or runtime validated.
+=== scripts/validation/f20_traffic_contract.py ===
+PASS synthetic load/prefill/decode deltas, exact bytes/token, resets, epoch and clock rejection
+No Rust executed; not an RPC measurement, placement, cache, quality or security validation.
+=== scripts/validation/f21_planning_contract.py ===
+PASS: independent F21 synthetic budget, shared-pool and ranking arithmetic; no Rust or physical benchmark
+=== scripts/validation/f22_accelerator_contract.py ===
+PASS: independent F22 synthetic device identity, comparison and shared-memory arithmetic; no Rust or physical benchmark
+=== scripts/validation/f23_transport_contract.py ===
+PASS: independent F23 synthetic link bottleneck, exact thresholds and credit accounting; no Rust or network
+=== scripts/validation/f24_experiment_contract.py ===
+PASS: independent F24 synthetic ratios, KV comparison, latency and elapsed thresholds; no Rust or inference
+=== scripts/validation/f25_preflight_contract.py ===
+test_actual_git_preflight (__main__.PreflightTests.test_actual_git_preflight) ... ok
+test_bad_manifest_format (__main__.PreflightTests.test_bad_manifest_format) ... ok
+test_content_tampering (__main__.PreflightTests.test_content_tampering) ... ok
+test_duplicate_and_case_alias (__main__.PreflightTests.test_duplicate_and_case_alias) ... ok
+test_duplicate_json_keys (__main__.PreflightTests.test_duplicate_json_keys) ... ok
+test_escape_and_git_paths (__main__.PreflightTests.test_escape_and_git_paths) ... ok
+test_hash_coverage (__main__.PreflightTests.test_hash_coverage) ... ok
+test_index_modes (__main__.PreflightTests.test_index_modes) ... ok
+test_invalid_repo_denies (__main__.PreflightTests.test_invalid_repo_denies) ... ok
+test_matrix_matches_plan (__main__.PreflightTests.test_matrix_matches_plan) ... ok
+test_missing_manifest_entry (__main__.PreflightTests.test_missing_manifest_entry) ... ok
+test_missing_root_denies (__main__.PreflightTests.test_missing_root_denies) ... ok
+test_symlink (__main__.PreflightTests.test_symlink) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.066s
+
+OK
+=== scripts/validation/git_fixture_contract.py ===
+git version 2.47.3
+PASS branch.changes: 29 bytes (actual Git, not Rust parser)
+PASS conflict.status: 413 bytes (actual Git, not Rust parser)
+PASS detached.status: 79 bytes (actual Git, not Rust parser)
+PASS dirty.status: 651 bytes (actual Git, not Rust parser)
+PASS staged.changes: 42 bytes (actual Git, not Rust parser)
+PASS staged.numstat: 44 bytes (actual Git, not Rust parser)
+PASS unborn.status: 42 bytes (actual Git, not Rust parser)
+PASS working.changes: 35 bytes (actual Git, not Rust parser)
+PASS working.numstat: 41 bytes (actual Git, not Rust parser)
+PASS: divergent local branches, dirty tree, rename, binary, conflict, detached/unborn; no remote
+=== scripts/validation/retrieval_fixture_contract.py ===
+PASS lines 1-2: bytes [0,14), UTF-8 exact
+PASS lines 3-4: bytes [14,26), UTF-8 exact
+PASS lines 5-5: bytes [26,36), UTF-8 exact
+PASS fixture size, hash, mixed LF/CRLF, Unicode, blank line and final unterminated line (Python 3.13.5)
+No Rust code executed; no validation of indexing, permissions, budgets or invalidation.
+=== scripts/validation/sqlite_contract.py ===
+SQLite 3.46.1 / Python adapter (independent of Rust)
+PASS migration, STRICT tables, WAL and schema version
+PASS scope hierarchy, isolation, precedence, typed settings constraints
+PASS event uniqueness, owner-scoped replay and bound queries
+PASS transactional rollback, recovery and idempotence
+PASS VACUUM INTO from WAL, read-only snapshot, restore SQL and integrity

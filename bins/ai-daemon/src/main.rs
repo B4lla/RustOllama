@@ -2,11 +2,11 @@
 //! commands require the same exclusive directory lease as serve.
 #[cfg(target_os = "linux")]
 mod diagnostic;
-use ai_domain::{product, ClientId, OwnerId, RunId};
-use ai_persistence::{Instance, StoreError, restore_new};
+use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
+use ai_persistence::{CheckJobState, Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
+const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
@@ -31,7 +31,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "upgrade" => {
             Instance::upgrade(Path::new(dir)).await?;
-            println!("schema upgraded to 4");
+            println!("schema upgraded to 5");
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;
@@ -82,6 +82,37 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         [cmd, dir] if cmd == "check" => {
             Instance::check(Path::new(dir)).await?;
             println!("database integrity check passed (offline)");
+        }
+        [cmd, dir, job] if cmd == "queue-check-job" || cmd == "run-check-job"
+            || cmd == "check-job-status" || cmd == "cancel-check-job" => {
+            let id: JobId = parse_id(job)?;
+            let mut db = Instance::open(Path::new(dir)).await?;
+            let result = async {
+                if cmd == "queue-check-job" {
+                    db.queue_check_job(&id, now_ms()?).await?;
+                    println!("state=queued");
+                } else if cmd == "run-check-job" {
+                    let state = db.run_check_job(&id).await?;
+                    println!("state={}", state.as_str());
+                    if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed); }
+                } else if cmd == "cancel-check-job" {
+                    db.cancel_check_job(&id, now_ms()?).await?;
+                    println!("state=cancelled");
+                } else {
+                    let status = db.check_job_status(&id).await?.ok_or(StoreError::JobTransition)?;
+                    println!("state={} created_ms={} updated_ms={} started_ms={}", status.state.as_str(), status.created_ms,
+                        status.updated_ms, status.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                }
+                Ok::<(), StoreError>(())
+            }.await;
+            db.close().await;
+            result?;
+        }
+        [cmd, dir] if cmd == "recover-check-jobs" => {
+            let mut db = Instance::open(Path::new(dir)).await?;
+            let result = db.recover_check_jobs(now_ms()?).await;
+            db.close().await;
+            println!("unknown_maintenance_jobs={}", result?);
         }
         #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "serve-ipc" => diagnostic::serve(Path::new(dir)).await?,
@@ -141,7 +172,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let db = Instance::open(Path::new(dir)).await?;
             let result = async {
                 let report = db.recover_interrupted(now_ms()?).await?;
-                println!("ready (no IPC); recovered={}", report.interrupted);
+                println!("ready (no IPC); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), StoreError>(())
             }.await;

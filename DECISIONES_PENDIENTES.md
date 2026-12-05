@@ -455,3 +455,12 @@ ADR-032. Ninguna decisión de producto aprobada cambia ni se añade permiso oper
 | D226 | EVIDENCIA | Verificar migración v1/v2/v3→v4 con SQLx real, revocación transaccional y restore de snapshot con rollback journal, fallos de disco/power loss, coherencia de cursores, negociación compatible y prueba UDS real; restaurar grants siempre revocados en laboratorio no resuelve tombstones de historial ni backup cifrado A4. |
 
 ADR-033. Decisión conservadora de implementación de laboratorio, no nuevos permisos ni cierre de F01.
+
+## F01-R6 — Trabajos internos de mantenimiento (0.0.33)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D227 | IMPLEMENTACIÓN/EVIDENCIA | El primer trabajo fijo y offline sólo comprueba integridad global de una DB de laboratorio; ID de operador no es credencial, no hay payload ni comandos. Definir manifest/owner/run, UUID v7, leases/fencing por intento, cola con deadline, autorización y revocación online, cancelación activa, progreso/retención y backpressure. Integrar supervisor de hijos y aislamiento F05, scheduler y A5 sin reutilizar IDs terminales ni asumir limpieza física. D18/D24/D42/D46/D130 siguen abiertos. |
+| D228 | EVIDENCIA | Ejecutar migración v1–v4→v5 y rutina real por CLI en Rust/SQLx; medir check y recursos, probar SIGKILL en cada ventana, errores de I/O y de commit, restauración, durabilidad y rollback. SQLite independiente sólo valida SQL; `unknown` no certifica efectos físicos. Restaurar jobs queued→cancelled y running→unknown es decisión conservadora de laboratorio, no resuelve tombstones A4. |
+
+ADR-034. Sin cambios A1–A5 ni autorizaciones nuevas.

@@ -1,0 +1,93 @@
+//! Durable execution of a fixed, internal SQLite integrity check. Offline trusted
+//! operator only; this does not authorize shell commands, sandboxed jobs or IPC.
+use crate::{Instance, Result, StoreError, storage::integrity};
+use ai_domain::JobId;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckJobState { Queued, Running, Passed, Failed, Cancelled, Unknown }
+impl CheckJobState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued", Self::Running => "running", Self::Passed => "passed",
+            Self::Failed => "failed", Self::Cancelled => "cancelled", Self::Unknown => "unknown",
+        }
+    }
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "queued" => Ok(Self::Queued), "running" => Ok(Self::Running), "passed" => Ok(Self::Passed),
+            "failed" => Ok(Self::Failed), "cancelled" => Ok(Self::Cancelled), "unknown" => Ok(Self::Unknown),
+            _ => Err(StoreError::Integrity),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckJob {
+    pub state: CheckJobState,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub started_ms: Option<u64>,
+}
+fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
+fn unsigned(value: i64) -> Result<u64> { u64::try_from(value).map_err(|_| StoreError::Integrity) }
+fn now_ms() -> Result<i64> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| StoreError::IntegerRange)
+}
+
+impl Instance {
+    /// A duplicate job ID is rejected, including terminal IDs. A new task needs
+    /// a new explicit operator-selected ID. IDs are not credentials.
+    pub async fn queue_check_job(&self, id: &JobId, created_ms: u64) -> Result<()> {
+        let created = integer(created_ms)?;
+        let result = sqlx::query(include_str!("../queries/queue_check_job.sql"))
+            .bind(id.as_str()).bind(created).bind(created).execute(&self.pool).await?;
+        if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        Ok(())
+    }
+    pub async fn check_job_status(&self, id: &JobId) -> Result<Option<CheckJob>> {
+        let row: Option<(String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/check_job_status.sql"))
+            .bind(id.as_str()).fetch_optional(&self.pool).await?;
+        row.map(|(state, created, updated, started)| {
+            let state = CheckJobState::parse(&state)?;
+            if updated < created || started.is_some_and(|s| s < created || s > updated)
+                || (started.is_none() != matches!(state, CheckJobState::Queued | CheckJobState::Cancelled)) {
+                return Err(StoreError::Integrity);
+            }
+            Ok(CheckJob { state, created_ms: unsigned(created)?, updated_ms: unsigned(updated)?, started_ms: started.map(unsigned).transpose()? })
+        }).transpose()
+    }
+    /// Only queued jobs may be cancelled. There is no interrupt claim for the
+    /// SQLite worker: an in-flight check cannot be reported as cancelled.
+    pub async fn cancel_check_job(&self, id: &JobId, at_ms: u64) -> Result<()> {
+        let result = sqlx::query(include_str!("../queries/cancel_check_job.sql"))
+            .bind(integer(at_ms)?).bind(id.as_str()).execute(&self.pool).await?;
+        if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        Ok(())
+    }
+    /// Startup/offline recovery only, under the exclusive instance lease, before
+    /// starting tasks. Never replays work and never claims a physical outcome.
+    pub async fn recover_check_jobs(&mut self, at_ms: u64) -> Result<u64> {
+        let result = sqlx::query(include_str!("../queries/recover_check_jobs.sql"))
+            .bind(integer(at_ms)?).execute(&self.pool).await?;
+        Ok(result.rows_affected())
+    }
+    /// Execute the real existing integrity routine. Durable claim is committed
+    /// before the check. A crash or failed result write leaves a running job for
+    /// explicit recovery as unknown; a terminal ID cannot be executed again.
+    /// Exclusive &mut self prevents same-instance recovery while this runs.
+    pub async fn run_check_job(&mut self, id: &JobId) -> Result<CheckJobState> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(include_str!("../queries/claim_check_job.sql"))
+            .bind(now_ms()?).bind(id.as_str()).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        let started: i64 = sqlx::query_scalar("SELECT started_ms FROM maintenance_job WHERE job_id=? AND state='running'")
+            .bind(id.as_str()).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let state = if integrity(&self.pool).await.is_ok() { CheckJobState::Passed } else { CheckJobState::Failed };
+        let result = sqlx::query(include_str!("../queries/finish_check_job.sql"))
+            .bind(state.as_str()).bind(now_ms()?).bind(id.as_str()).bind(started).execute(&self.pool).await?;
+        if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        Ok(state)
+    }
+}

@@ -74,7 +74,7 @@ async fn upgrade_v1_is_explicit_and_preserves_settings() -> TestResult {
     Instance::check(dir.path()).await?;
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(1))));
     Instance::upgrade(dir.path()).await?;
-    assert!(matches!(Instance::upgrade(dir.path()).await, Err(StoreError::UnsupportedSchema(4))));
+    assert!(matches!(Instance::upgrade(dir.path()).await, Err(StoreError::UnsupportedSchema(5))));
     let db = Instance::open(dir.path()).await?;
     assert_eq!(db.resolve_setting(&ai_persistence::Scope::Global, ai_persistence::SettingKey::Theme).await?,
         Some((ai_persistence::Setting::Theme(ai_persistence::Theme::Dark), 0)));

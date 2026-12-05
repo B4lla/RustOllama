@@ -1,0 +1,109 @@
+use ai_domain::JobId;
+use ai_persistence::{CheckJobState, Instance, StoreError, restore_new};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use std::{error::Error, path::Path};
+type TestResult = Result<(), Box<dyn Error>>;
+fn private_dir() -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)] {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+async fn fixture_pool(dir: &Path) -> Result<SqlitePool, sqlx::Error> {
+    SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.join("state.sqlite3")).create_if_missing(true),
+    ).await
+}
+#[tokio::test]
+async fn real_check_runs_once_and_cancelled_job_cannot_start() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    db.queue_check_job(&a, 100).await?;
+    db.queue_check_job(&b, 100).await?;
+    assert!(matches!(db.queue_check_job(&a, 100).await, Err(StoreError::JobTransition)));
+    db.cancel_check_job(&b, 90).await?;
+    assert!(db.run_check_job(&b).await.is_err());
+    assert_eq!(db.run_check_job(&a).await?, CheckJobState::Passed);
+    assert!(db.run_check_job(&a).await.is_err());
+    db.close().await;
+    let db = Instance::open(dir.path()).await?;
+    let status = db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(status.state, CheckJobState::Passed);
+    assert!(status.started_ms.is_some());
+    assert_eq!(db.check_job_status(&b).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Cancelled);
+    db.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn corrupt_journal_does_not_pass_real_check() -> TestResult {
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    // Deliberately malformed fixture; not a production mutation API.
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query("INSERT INTO run VALUES('owner','run','corr',100,100,1,'queued')").execute(&pool).await?;
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let a = JobId::parse("a")?;
+    db.queue_check_job(&a, 100).await?;
+    assert_eq!(db.run_check_job(&a).await?, CheckJobState::Failed);
+    assert_eq!(db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Failed);
+    db.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn startup_recovery_never_retries_uncertain_job_and_restore_cancels_queue() -> TestResult {
+    let dir = private_dir()?;
+    let copies = private_dir()?;
+    let restored = private_dir()?;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.queue_check_job(&a, 100).await?;
+    db.queue_check_job(&b, 100).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_check_job.sql")).bind(110_i64).bind("a").execute(&pool).await?;
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(db.run_check_job(&b).await.is_err());
+    let snapshot = copies.path().join("snapshot.sqlite3");
+    db.backup(&snapshot).await?;
+    let report = db.recover_interrupted(120).await?;
+    assert_eq!(report.unknown_maintenance_jobs, 1);
+    assert_eq!(db.recover_check_jobs(130).await?, 0);
+    assert!(db.run_check_job(&a).await.is_err());
+    assert_eq!(db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.check_job_status(&b).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    restore_new(&snapshot, restored.path()).await?;
+    let mut db = Instance::open(restored.path()).await?;
+    assert_eq!(db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.check_job_status(&b).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Cancelled);
+    assert!(db.run_check_job(&b).await.is_err());
+    db.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn explicit_v4_upgrade_preserves_existing_data() -> TestResult {
+    let dir = private_dir()?;
+    let pool = fixture_pool(dir.path()).await?;
+    for migration in [include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
+        include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql")] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
+    sqlx::query("UPDATE product_preference SET autostart_requested=1").execute(&pool).await?;
+    sqlx::query("PRAGMA user_version=4").execute(&pool).await?;
+    pool.close().await;
+    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(4))));
+    Instance::upgrade(dir.path()).await?;
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.status().await?.schema_version, 5);
+    assert!(db.product_preferences().await?.autostart_requested);
+    assert!(db.check_job_status(&JobId::parse("a")?).await?.is_none());
+    db.close().await;
+    Ok(())
+}
