@@ -407,3 +407,13 @@ ADR-026: diagnóstico local sin autoridad de publicación. F25 no cerrada.
 | D215 | Seguridad | Validar snapshots confiables, escritores externos, WAL/SHM, ACL, locks, rutas y crash/power loss en Windows/Linux; check no constituye autenticación. |
 
 ADR-027: no se cambian schema ni dependencias. F00 y F01 abiertas.
+
+## F01-R2 — Aplicación parcial de R2 (0.0.28)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D216 | EVIDENCIA | Migración v1→v2: probar con SQLx real, backup previo confiable, corte de proceso/disco lleno y recuperación; no downgrade destructivo. |
+| D217 | IMPLEMENTACIÓN/EVIDENCIA | ACK/replay: binding de identidad OS con client/owner, revocación, semántica de consumidores, limpieza de cursores y rotación sin perder eventos. |
+| D218 | IMPLEMENTACIÓN/EVIDENCIA | Autoarranque solicitado es sólo preferencia; registrar/activar servicio de forma autorizada, reconciliar estado real y cierre de UI con leases. Backups A4 siguen sin cifrado ni scheduler. |
+
+ADR-028. No son aprobaciones generales nuevas. D01–D211 mantienen su estado de implementación/evidencia en R2, D212–D215 siguen abiertos.

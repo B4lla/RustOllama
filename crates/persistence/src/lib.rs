@@ -1,10 +1,13 @@
 //! F01 storage foundation. No listener or cross-user authentication is provided.
 //! All calls are trusted in-process calls. The instance owns the database lease.
 mod events;
+mod cursors;
+mod product;
 mod settings;
 mod storage;
 
 pub use events::{EventRecord, RecoveryReport};
+pub use product::ProductPreferences;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
 

@@ -1,4 +1,6 @@
 //! F00: contracts without I/O, credentials, or runtime dependencies.
+pub mod product;
+
 use std::{error::Error, fmt, marker::PhantomData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,7 @@ id_kind!(Run, RunId);
 id_kind!(Owner, OwnerId);
 id_kind!(Correlation, CorrelationId);
 id_kind!(Evidence, EvidenceId);
+id_kind!(Client, ClientId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {

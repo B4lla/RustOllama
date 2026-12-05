@@ -3,7 +3,8 @@ use fs2::FileExt;
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
+const MIGRATION_2: &str = include_str!("../migrations/0002_product_policy.sql");
 const MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const DATABASE: &str = "state.sqlite3";
 
@@ -88,7 +89,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
     let version = schema_version(pool).await?;
-    if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+    if !matches!(version, 1 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -97,6 +98,11 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
         "SELECT owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state FROM run_event LIMIT 0",
     ] {
         sqlx::query(query).execute(pool).await?;
+    }
+    if version == SCHEMA {
+        let values: Vec<(i64, i64)> = sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2").fetch_all(pool).await?;
+        if !matches!(values.as_slice(), [(1, 0)] | [(1, 1)]) { return Err(StoreError::Integrity); }
+        sqlx::query("SELECT owner_id,run_id,client_id,last_seq FROM event_cursor LIMIT 0").execute(pool).await?;
     }
     Ok(())
 }
@@ -118,7 +124,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
     if version != 0 { return Err(StoreError::UnsupportedSchema(version)); }
     sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=1").execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=2").execute(&mut *tx).await?;
     tx.commit().await?;
     verify_schema(pool).await
 }
@@ -159,11 +166,44 @@ impl Instance {
         // converted to WAL before it is rejected.
         let path = dir.join(DATABASE);
         let readonly = connect(&path, true).await?;
-        let checked = verify_schema(&readonly).await;
+        let checked = async {
+            verify_schema(&readonly).await?;
+            let version = schema_version(&readonly).await?;
+            if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+            Ok::<(), StoreError>(())
+        }.await;
         readonly.close().await;
         checked?;
         let pool = connect(&path, false).await?;
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+    }
+    /// Explicit additive upgrade of a trusted v1 lab database. Never migrates
+    /// implicitly, never replaces an existing DB, refuses unknown versions.
+    /// The caller should preserve a trusted offline copy before this operation.
+    pub async fn upgrade(dir: &Path) -> Result<()> {
+        let _lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let path = dir.join(DATABASE);
+        let readonly = connect(&path, true).await?;
+        let checked = async {
+            integrity(&readonly).await?;
+            schema_version(&readonly).await
+        }.await;
+        readonly.close().await;
+        let version = checked?;
+        if version != 1 { return Err(StoreError::UnsupportedSchema(version)); }
+        let pool = connect(&path, false).await?;
+        let result = async {
+            let mut tx = pool.begin().await?;
+            let actual: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+            if actual != 1 { return Err(StoreError::UnsupportedSchema(actual)); }
+            sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=2").execute(&mut *tx).await?;
+            tx.commit().await?;
+            integrity(&pool).await
+        }.await;
+        pool.close().await;
+        result
     }
     pub async fn status(&self) -> Result<Status> {
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&self.pool).await?;
@@ -182,6 +222,7 @@ impl Instance {
         pool.close().await;
         result
     }
+    /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
     pub async fn backup(&self, destination: &Path) -> Result<()> {
         // Even if the DB is temporarily missing, do not allow reserved names

@@ -1,4 +1,4 @@
-# Matriz de capacidades · F01-R1/0.0.27
+# Matriz de capacidades · F01-R2/0.0.28
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -13,10 +13,11 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Escrito; no IPC | Rust y proceso real pendientes |
-| SQLite WAL / migración / settings | Escrito | SQL real vía Python: PASS; SQLx pendiente |
+| SQLite WAL / migración / settings | Esquema 2, migración explícita, preferencia global persistente y CLI policy | 5 tests SQL PASS; SQLx pendiente |
+| Replay durable / ACK | Cursores por owner/run/client y comandos offline | SQL real PASS; 3 tests Rust escritos para settings/cursores/migración; identidad OS pendiente |
 | Journal mínimo / recuperación | Escrito; verificación de versión/página y preflight de proyección activa | SQL independiente: PASS; crash de proceso y Rust pendientes |
 | Diagnóstico offline de journal | Escrito: check bajo lease, integridad física/lógica y rechazo de historial incoherente | 6 tests SQL independientes PASS; 5 tests Rust de integración escritos, no ejecutados |
-| Snapshot / restore a DB nueva | Escrito; comprobación semántica ampliada antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
+| Snapshot / restore a DB nueva | Sólo laboratorio sin cifrar; comprobación semántica ampliada antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
 | CAS de modelos | Laboratorio offline escrito, SHA-256 y manifiestos create-only | Rust no ejecutado; sin modelos reales, leases ni GC |
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
 | Workspaces persistentes / snapshots / editor | No integrado | N/D |

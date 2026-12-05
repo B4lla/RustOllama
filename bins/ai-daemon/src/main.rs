@@ -1,13 +1,21 @@
 //! Foreground daemon foundation: no network or IPC listener. Offline maintenance
 //! commands require the same exclusive directory lease as serve.
+use ai_domain::{product, ClientId, OwnerId, RunId};
 use ai_persistence::{Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation, NO IPC)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon check <private-data-directory>\n  ai-daemon backup <private-data-directory> <new-backup-file>\n  ai-daemon restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only.\n";
+const HELP: &str = "ai-daemon (F01 foundation, NO IPC)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
     u64::try_from(elapsed.as_millis()).map_err(|_| StoreError::IntegerRange)
+}
+fn parse_id<K>(raw: &OsString) -> Result<ai_domain::Id<K>, StoreError> {
+    ai_domain::Id::parse(raw.to_str().ok_or(StoreError::InvalidEvent)?)
+        .map_err(|_| StoreError::InvalidEvent)
+}
+fn parse_number<T: std::str::FromStr>(raw: &OsString) -> Result<T, StoreError> {
+    raw.to_str().ok_or(StoreError::IntegerRange)?.parse().map_err(|_| StoreError::IntegerRange)
 }
 async fn run(args: &[OsString]) -> Result<bool, StoreError> {
     match args {
@@ -18,6 +26,48 @@ async fn run(args: &[OsString]) -> Result<bool, StoreError> {
             let db = Instance::initialize(Path::new(dir)).await?;
             db.close().await;
             println!("initialized");
+        }
+        [cmd, dir] if cmd == "upgrade" => {
+            Instance::upgrade(Path::new(dir)).await?;
+            println!("schema upgraded to 2");
+        }
+        [cmd, dir] if cmd == "policy" => {
+            let db = Instance::open(Path::new(dir)).await?;
+            let result = db.product_preferences().await;
+            db.close().await;
+            let prefs = result?;
+            println!("name={} distribution={} license={}", product::NAME, product::DISTRIBUTION, product::LICENSE);
+            println!("api_budget_eur={} billable_api={} paid_fallback={} auto_push={}", product::ADDITIONAL_API_BUDGET_EUR, product::BILLABLE_API_ENABLED, product::AUTO_PAID_FALLBACK, product::AUTO_PUSH);
+            println!("connectors={} external_write_confirmation={} history={}", product::CONNECTOR_POLICY, product::EXTERNAL_WRITE_CONFIRMATION, product::HISTORY_RETENTION);
+            println!("backups_required={} target={} encryption_required={} exclude_secrets={} implementation=unavailable", product::BACKUPS_ENABLED_REQUIRED, product::BACKUP_TARGET, product::BACKUP_ENCRYPTION_REQUIRED, product::BACKUP_EXCLUDE_SECRETS);
+            println!("autostart_requested={} autostart_activation=unavailable continue_tasks_required={}", prefs.autostart_requested, product::CONTINUE_ACTIVE_TASKS_ON_UI_CLOSE);
+        }
+        [cmd, dir, value] if cmd == "set-autostart" => {
+            let requested = match value.to_str() { Some("on") => true, Some("off") => false, _ => return Ok(false) };
+            let db = Instance::open(Path::new(dir)).await?;
+            let result = db.set_autostart_preference(requested).await;
+            db.close().await;
+            result?;
+            println!("autostart preference saved; no OS service changed");
+        }
+        [cmd, dir, owner, run, client, number] if cmd == "replay" || cmd == "ack" => {
+            let owner: OwnerId = parse_id(owner)?;
+            let run: RunId = parse_id(run)?;
+            let client: ClientId = parse_id(client)?;
+            let db = Instance::open(Path::new(dir)).await?;
+            let result = async {
+                if cmd == "ack" {
+                    db.acknowledge(&owner, &run, &client, parse_number(number)?).await?;
+                    println!("acknowledged");
+                } else {
+                    for record in db.replay_for(&owner, &run, &client, parse_number(number)?).await? {
+                        println!("sequence={} timestamp_ms={} state={:?}", record.event.sequence(), record.event.timestamp_ms(), record.event.state());
+                    }
+                }
+                Ok::<(), StoreError>(())
+            }.await;
+            db.close().await;
+            result?;
         }
         [cmd, dir] if cmd == "status" => {
             let db = Instance::open(Path::new(dir)).await?;
@@ -42,16 +92,16 @@ async fn run(args: &[OsString]) -> Result<bool, StoreError> {
             result?;
             println!("stopped");
         }
-        [cmd, dir, file] if cmd == "backup" => {
+        [cmd, dir, file] if cmd == "lab-backup" => {
             let db = Instance::open(Path::new(dir)).await?;
             let result = db.backup(Path::new(file)).await;
             db.close().await;
             result?;
-            println!("backup created");
+            println!("unencrypted LAB snapshot created");
         }
-        [cmd, file, dir] if cmd == "restore" => {
+        [cmd, file, dir] if cmd == "lab-restore" => {
             restore_new(Path::new(file), Path::new(dir)).await?;
-            println!("restored to new database");
+            println!("LAB snapshot restored to new database");
         }
         _ => return Ok(false),
     }

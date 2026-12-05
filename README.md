@@ -1,8 +1,12 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.27 · F01-R1: integridad de journal y diagnóstico offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.28 · F01-R2: decisiones aprobadas, migración y replay durable, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- R2 aprobado íntegro en `RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md`; licencia Apache-2.0 para código propio; distribución privada y Git local. D212+ conservadas. Sin API facturable ni activación externa autorizada.
+- Esquema 2: preferencia persistente de autoarranque (por defecto off), inspección `policy`, migración explícita `upgrade`, replay/ACK durable por owner/run/client. No son credenciales. Rust sin compilar.
+- Copias antiguas sin cifrar únicamente como comandos de laboratorio `lab-backup` y `lab-restore`; el backup automático cifrado de producto no está disponible. No usar datos sensibles.
 
 - `ai-domain`, `ai-ipc`, `ai-performance`, `ai-cli` de F00; estado `Interrupted` para recuperación. CLI doctor identifica la fundación del daemon sin afirmar que está ejecutándose.
 - `ai-persistence`: SQLx/SQLite WAL, migración versionada, configuración tipada global/workspace/proyecto/sesión con herencia, transacciones de journal/proyección, replay paginado por run/owner, recuperación de trabajos interrumpidos sin repetir efectos. Copia consistente `VACUUM INTO` y restore no destructivo a una DB nueva.
@@ -32,13 +36,20 @@ No se garantiza que esta primera resolución compile: registrar cualquier error 
 mkdir -m 700 .local-data .local-backups .local-restore
 cargo run --locked -p ai-daemon -- init .local-data
 cargo run --locked -p ai-daemon -- status .local-data
-cargo run --locked -p ai-daemon -- backup .local-data .local-backups/snapshot.sqlite3
-cargo run --locked -p ai-daemon -- restore .local-backups/snapshot.sqlite3 .local-restore
+cargo run --locked -p ai-daemon -- policy .local-data
+cargo run --locked -p ai-daemon -- set-autostart .local-data on
+cargo run --locked -p ai-daemon -- set-autostart .local-data off
+cargo run --locked -p ai-daemon -- lab-backup .local-data .local-backups/snapshot.sqlite3
+cargo run --locked -p ai-daemon -- lab-restore .local-backups/snapshot.sqlite3 .local-restore
 cargo run --locked -p ai-daemon -- status .local-restore
 cargo run --locked -p ai-daemon -- serve .local-data
 ```
 
 `serve` conserva el lock hasta Ctrl+C. Desde otra terminal, `status .local-data` debe fallar mientras `serve` tenga la lease. No abrir el DB desde otro proceso ni copiar WAL manualmente. Para Windows, crear tres carpetas nuevas privadas dentro del perfil de usuario (ACL revisada manualmente), sustituir rutas y ejecutar los mismos `cargo run` con PowerShell. No usar red, NAS, carpeta compartida, ancestros no confiables ni restaurar copias no confiables. El estado de Windows sigue sin probar. Se exige un directorio ya existente y privado; no hay ruta de producto decidida. `init` y `restore` no reemplazan datos, ni backup sobrescribe un fichero. Si la inicialización falla, examinar el directorio; no se borra automáticamente.
+
+### Migración y replay offline (F01-R2)
+
+Para una DB v1 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1 se rechaza al abrir, v2 se rechaza al volver a migrar. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
 
 ### F00 todavía disponible
 
