@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.13 · F12 laboratorio de gateway multiproveedor, sobre F00–F11 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.14 · F13 laboratorio de protocolo Codex, sobre F00–F12 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -162,3 +162,16 @@ cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
 ```
 
 Ver `docs/provider-gateway-lab.md`, ADR-013 y D91–D98. 16 tests Rust escritos, no ejecutados. F12/F12a/F12b abiertas; F01/F06/F07 bloquean F12 de producto.
+
+
+## Nuevo: protocolo Codex (F13, laboratorio)
+
+`ai-provider-gateway::codex` distingue respuestas, notificaciones y solicitudes del servidor a partir de una línea JSON acotada. No devuelve payloads, mensajes de error, nombres desconocidos ni IDs de solicitudes del servidor. Máquina de estados aislada sobre el binding F12: inicialización en dos pasos, una petición pendiente, correlación por conexión/ID, start/resume de thread, start/interrupt de turno y resultado terminal explícito. No hay transporte, binario Codex, autenticación, permisos de ejecución ni validación de schemas nativos.
+
+```sh
+python scripts/validation/f13_fixture_contract.py
+cargo test --locked -p ai-provider-gateway --test codex
+cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
+```
+
+Ver `docs/codex-protocol-lab.md`, ADR-014 y D99–D106. F13/F13a abiertas; F12 bloquea integración real. 17 tests Rust escritos, no ejecutados.

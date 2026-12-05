@@ -1,4 +1,4 @@
-# Matriz de capacidades · F12 laboratorio/0.0.13
+# Matriz de capacidades · F13 laboratorio/0.0.14
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -25,7 +25,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |
 | Arc / NPU / RPC | No iniciado | N/D |
 | Gateway multiproveedor | Contrato puro de routing, capacidades, binding, eventos y atribución de uso | 16 tests escritos, Rust no ejecutado; sin adapters ni cuentas reales |
-| Codex / Claude / otros proveedores / Credential Broker | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
+| Codex app-server | Laboratorio de clasificación JSON y lifecycle con binding, referencias y correlación; no adapter real | 17 tests escritos; fixture sintético independiente; sin Rust, binario, schema fijado, login ni RPC real |
+| Claude / otros proveedores / Credential Broker | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |

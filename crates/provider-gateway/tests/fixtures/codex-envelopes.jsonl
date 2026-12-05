@@ -1,0 +1,6 @@
+{"id":1,"result":{"fixture":"secret-canary"}}
+{"id":2,"error":{"code":-32600,"message":"secret-canary"}}
+{"method":"item/agentMessage/delta","params":{"delta":"secret-canary"}}
+{"method":"turn/completed","params":{"turn":{"status":"interrupted"}}}
+{"method":"secret-canary","id":"secret-canary","params":{}}
+{"method":"secret-canary","futureField":123}

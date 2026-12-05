@@ -190,3 +190,18 @@ ADR-012 documenta las restricciones deliberadas del laboratorio. No se ha decidi
 | D98 | Aceptación y pruebas | Resolver toolchain, tests del contrato, adapters simulados completos, al menos un proveedor real permitido, dos perfiles, concurrencia, revocación, cambio de cuenta, rate limits/401/429, cancelación, no fuga en logs, medición de procesos idle y recursos. F01/F06/F07 abiertas; F12a/F12b gates adicionales. |
 
 ADR-013 describe decisiones de laboratorio. No se ha elegido modalidad de login, versión upstream, representación monetaria, mecanismo de aislamiento o límites de producto. F12 no está cerrada.
+
+## F13 — Codex nativo (0.0.14)
+
+| ID | Tema | Pendiente |
+|---|---|---|
+| D99 | Versión y schemas | Seleccionar release oficial, verificar binario/huellas/licencia, generar schemas/TS del mismo release y fijar revisión, campos y negociación. Nombres de métodos contrastados con docs públicas, no se afirma compatibilidad con `main`. |
+| D100 | Autenticación y distribución | Determinar modalidad local/open source, comercial/hosted o API según distribución real y condiciones oficiales; scopes, registro, refresh/logout, vault y revocación. No elegir ni implementar un flujo de login sin autorización. |
+| D101 | Procesos y aislamiento | Supervisor stdio bajo demanda, configuración y directorios soportados, OS sandbox/Job Objects, separación de auth/workspace, identidad del binario y cuenta real, shutdown y mediciones. Ningún proceso externo iniciado. |
+| D102 | Framing y concurrencia | Tamaño, backpressure, límites anidados, stderr, timeout, JSON-RPC sin campo `jsonrpc` o con 2.0 según release, IDs nativos numéricos/string, requests bidireccionales, eventos anteriores al reply, multiplexación y recuperación. Lab restringe 256 KiB por línea, una petición y un turno por conexión, 65.536 peticiones y 4.096 turns; caps provisionales, sin reader. |
+| D103 | Mapping y sesiones | Mapeo durable de IDs nativos, owner/account/chat, epoch único, prueba de pertenencia al reanudar, lectura de historia, reconexión ante pérdida, conciliación de efectos inciertos y turnos activos; evitar duplicados. Referencias internas del lab no prueban identidad ni autorizan resume. |
+| D104 | Eventos, permisos y seguridad | Schemas de delta, item, tool, approval y diff, subagentes, unknown event redaction/retención, revisión de permisos y respuesta explícita correlacionada, cambio de política y revocación. El lab descarta payloads y no responde solicitudes del servidor; no guarda razonamiento privado. |
+| D105 | Discovery, errores y usage | Modelos/esfuerzos paginados, catálogo frente a entitlement, account/read y rateLimits con scope real, account/usage/read si soportado, normalización segura de 401/429 y errores nativos, unidades, ventanas/reset y provenance. Ninguna cuota o token real medido. |
+| D106 | Aceptación y compacción | F12/F12a/F12b y gates de seguridad; login/logout, dos cuentas, cambio real sobre repo, aprobación/diff, interrupción, reanudación, costes y cuota donde expuesta, F13a compact manual/auto y telemetría según release, evaluación con fixtures capturados y pruebas reales. |
+
+ADR-014 documenta el subconjunto aislado. No se ha decidido versión, tipo de distribución, método de login, límites definitivos ni política de almacenamiento de eventos desconocidos. F13 no está cerrada.
