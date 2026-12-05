@@ -102,18 +102,13 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
 }
 async fn integrity(pool: &SqlitePool) -> Result<()> {
     verify_schema(pool).await?;
-    let messages: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check").fetch_all(pool).await?;
-    if messages.len() != 1 || messages[0] != "ok" { return Err(StoreError::Integrity); }
+    // Bound diagnostic output: only the first integrity error is needed.
+    let message: String = sqlx::query_scalar("PRAGMA integrity_check(1)").fetch_one(pool).await?;
+    if message != "ok" { return Err(StoreError::Integrity); }
     if sqlx::query("PRAGMA foreign_key_check").fetch_optional(pool).await?.is_some() {
         return Err(StoreError::Integrity);
     }
-    // A snapshot must retain the full sequence and its last projection.
-    let bad: i64 = sqlx::query_scalar("SELECT count(*) FROM run r WHERE \
-        (SELECT count(*) FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id) != r.last_seq \
-        OR (SELECT min(e.seq) FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id) != 1 \
-        OR (SELECT max(e.seq) FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id) != r.last_seq \
-        OR NOT EXISTS (SELECT 1 FROM run_event e WHERE e.owner_id=r.owner_id AND e.run_id=r.run_id \
-          AND e.seq=r.last_seq AND e.state=r.state AND e.timestamp_ms=r.last_ms)")
+    let bad: i64 = sqlx::query_scalar(include_str!("../queries/journal_integrity.sql"))
         .fetch_one(pool).await?;
     if bad != 0 { return Err(StoreError::Integrity); }
     Ok(())
@@ -175,6 +170,17 @@ impl Instance {
         let counts: (i64, i64) = sqlx::query_as("SELECT count(*), count(CASE WHEN state='interrupted' THEN 1 END) FROM run")
             .fetch_one(&self.pool).await?;
         Ok(Status { schema_version: schema_version(&self.pool).await?, wal_enabled: mode.eq_ignore_ascii_case("wal"), run_count: counts.0, interrupted_count: counts.1 })
+    }
+    /// Offline diagnostic: acquire the directory lease and inspect the existing
+    /// database read-only. Never repairs data or converts its journal mode.
+    /// SQLite may still access WAL/SHM and the lease file may be created.
+    pub async fn check(dir: &Path) -> Result<()> {
+        let _lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let pool = connect(&dir.join(DATABASE), true).await?;
+        let result = integrity(&pool).await;
+        pool.close().await;
+        result
     }
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
     pub async fn backup(&self, destination: &Path) -> Result<()> {

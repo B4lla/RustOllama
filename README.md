@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.26 · F25 auditoría preliminar de release, sobre F00–F24 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.27 · F01-R1: integridad de journal y diagnóstico offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -305,3 +305,16 @@ python -B scripts/release_preflight.py
 ```
 
 El segundo comando devuelve 1 si el diagnóstico es válido pero release bloqueada, 2 si el diagnóstico no es válido. No ejecutar como pipeline de publicación. Ver `docs/security/RELEASE_AUDIT.md`, ADR-026 y D204–D211. Prioridad siguiente: volver a F00/F00a/F00b y lockfile/build; después gates de seguridad e integración.
+
+## F01-R1 — Integridad de persistencia (0.0.27)
+
+`ai-daemon check` realiza una comprobación offline de una base existente bajo el mismo lease cooperativo. No repara ni migra datos, no abre IPC ni ejecuta modelos. Comprueba SQLite, foreign keys, proyección, secuencia, estados terminales, timestamps, versión y scope global. Las mismas comprobaciones se aplican antes de publicar backups/restores. El replay comprueba la versión almacenada y continuidad dentro de la página. La recuperación verifica la última proyección de los runs activos antes de escribir, sin escanear todo el historial al arrancar.
+
+```sh
+python -B scripts/validation/f01_journal_integrity.py
+cargo test --locked -p ai-persistence --test journal_integrity
+cargo test --locked -p ai-daemon --test smoke
+cargo run --locked -p ai-daemon -- check .local-data
+```
+
+Los comandos Cargo requieren resolver F00 primero. No se ha ejecutado la aplicación. La comprobación no autentica datos ni verifica cada transición F06. Las rutas privadas, locks OS, integridad frente a escritores no cooperativos y recovery real siguen pendientes. Ver ADR-027 y D212–D215.

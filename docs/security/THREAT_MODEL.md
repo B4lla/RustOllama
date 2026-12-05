@@ -55,3 +55,7 @@ Huellas, confirmaciones, sesiones, endpoints, métricas y grants son recibos del
 ## F25 — Preflight de entrega (no autoridad de publicación)
 
 El manifiesto SHA256 sólo demuestra coincidencia de bytes, no firma ni confianza. El diagnóstico de fuente requiere un checkout privado sin escritores concurrentes, rechaza links/reparse points y entradas Git no regulares, y no imprime contenido ante fallos. No es una frontera frente a repos hostiles, ni verifica secretos, binarios, dependencias o recibos. No existe intake de evidencia firmada ni aprobación estable en esta versión; los estados sintéticos no habilitan nada. Ver `RELEASE_AUDIT.md` y ADR-026.
+
+## F01-R1 — Journal integrity (partial)
+
+Corrupt or inconsistent history can produce false recovery state. Explicit offline check, backup and restore reject semantic inconsistency using the existing schema. Replay validates stored protocol version and within-page sequence/timestamp; startup checks active projection before recovery. No repair, no automatic re-execution and no change to identity/ACL assumptions. Diagnostic output is bounded, but scan cost is unmeasured. This is not a guarantee of trust for hostile SQLite inputs, full-history checks at startup or tamper resistance; A02/A04 remain open.

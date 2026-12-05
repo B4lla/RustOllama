@@ -3,7 +3,7 @@
 use ai_persistence::{Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation, NO IPC)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon backup <private-data-directory> <new-backup-file>\n  ai-daemon restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only.\n";
+const HELP: &str = "ai-daemon (F01 foundation, NO IPC)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon check <private-data-directory>\n  ai-daemon backup <private-data-directory> <new-backup-file>\n  ai-daemon restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
@@ -25,6 +25,10 @@ async fn run(args: &[OsString]) -> Result<bool, StoreError> {
             db.close().await;
             let status = result?;
             println!("schema={} wal={} runs={} interrupted={}", status.schema_version, status.wal_enabled, status.run_count, status.interrupted_count);
+        }
+        [cmd, dir] if cmd == "check" => {
+            Instance::check(Path::new(dir)).await?;
+            println!("database integrity check passed (offline)");
         }
         [cmd, dir] if cmd == "serve" => {
             let db = Instance::open(Path::new(dir)).await?;

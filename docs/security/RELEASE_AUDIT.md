@@ -36,3 +36,7 @@ El segundo comando emite JSON, código **1** cuando el diagnóstico es válido p
 - Entrega: documentación de configuración, troubleshooting y límites; instalación/actualización/rollback firmados y probados; sin telemetría por defecto, cloud opt-in; backups y migraciones recuperables.
 
 Prioridad de trabajo: volver a F00/F00a/F00b y lockfile/build; F01/F04/F05 antes de exponer agente o transporte. Los 84 registros están abiertos o parciales; no hay aceptación verificable. Las fases experimentales pueden quedar fuera de release sin eliminar sus requisitos del plan.
+
+### Follow-up 0.0.27 — A04 (partial)
+
+F01-R1 adds journal semantic checks and offline `ai-daemon check`; replay rejects invalid versions/within-page gaps and active recovery checks the final projection before writing. SQL-level regression checks executed independently, not Rust/daemon. A04 and all gates remain open; see ADR-027 and D212–D215. No acceptance or change of release authority.

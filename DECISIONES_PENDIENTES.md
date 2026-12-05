@@ -394,3 +394,14 @@ ADR-025 registra el alcance provisional, no una política de producto.
 | D211 | Distribución | Instaladores, CLI/node agent/LXC/OCI, canal, compatibilidad de protocolo, migraciones y backup/restore, soporte y documentación. |
 
 ADR-026: diagnóstico local sin autoridad de publicación. F25 no cerrada.
+
+## F01-R1 — Integridad de journal (0.0.27)
+
+| ID | Área | Pendiente |
+|---|---|---|
+| D212 | Recovery | Decidir cuándo exigir escaneo exhaustivo antes de admitir trabajo y medir su coste; el preflight de proyección activa no detecta corrupción histórica intermedia. |
+| D213 | Diagnóstico | Política de mantenimiento/reparación, exportación de evidencia y recuperación de backups, sin autorizar reparación automática ni pérdida de datos. |
+| D214 | Persistencia | Medir coste de comprobación en historiales grandes y límites de tiempos/IO con datos reales; sin inventar umbrales. |
+| D215 | Seguridad | Validar snapshots confiables, escritores externos, WAL/SHM, ACL, locks, rutas y crash/power loss en Windows/Linux; check no constituye autenticación. |
+
+ADR-027: no se cambian schema ni dependencias. F00 y F01 abiertas.

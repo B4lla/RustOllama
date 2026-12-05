@@ -101,7 +101,7 @@ def unique_object(pairs):
 def validate_matrix(matrix, expected):
     if not isinstance(matrix, dict):
         raise ValueError('invalid matrix')
-    if matrix.get('schema') != 1 or matrix.get('version') != '0.0.26':
+    if matrix.get('schema') != 1 or matrix.get('version') != '0.0.27':
         raise ValueError('unsupported gate schema or version')
     gates = matrix['gates']
     if not isinstance(gates, list):

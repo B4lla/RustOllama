@@ -88,7 +88,7 @@ def main():
             db.execute('COMMIT')
             assert db.execute(recover_insert, (150,)).rowcount == 0
             assert db.execute(recover_update, (150,)).rowcount == 0
-            assert db.execute(replay, ('one','r',2,10)).fetchone()[2:] == (3,102,'local','interrupted')
+            assert db.execute(replay, ('one','r',2,10)).fetchone()[2:] == (3,102,'local','interrupted',1,0)
             assert db.execute('SELECT state FROM run WHERE owner_id=\'two\'').fetchone() == ('queued',)
             print('PASS transactional rollback, recovery and idempotence')
             backup = p / 'backup.sqlite3'
@@ -101,7 +101,7 @@ def main():
                 assert check.execute('PRAGMA foreign_key_check').fetchall() == []
                 assert check.execute('PRAGMA user_version').fetchone() == (1,)
                 assert check.execute(resolve, (0,'global','theme')).fetchone() == ('system',0)
-                assert check.execute(replay, ('one','r',2,10)).fetchone()[2:] == (3,102,'local','interrupted')
+                assert check.execute(replay, ('one','r',2,10)).fetchone()[2:] == (3,102,'local','interrupted',1,0)
                 restored = p / 'restored.sqlite3'
                 restored.touch()
                 check.execute('VACUUM INTO ?', (str(restored),))

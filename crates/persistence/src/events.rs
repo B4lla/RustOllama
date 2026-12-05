@@ -77,15 +77,25 @@ impl Instance {
     pub async fn events_after(&self, owner: &OwnerId, run: &RunId, after: u64, limit: u32) -> Result<Vec<EventRecord>> {
         // Provisional internal safety ceiling, not a product quota.
         if limit == 0 || limit > 1024 { return Err(StoreError::IntegerRange); }
-        let rows: Vec<(String, i64, i64, i64, String, String)> = sqlx::query_as(
-            "SELECT r.correlation_id,r.created_ms,e.seq,e.timestamp_ms,e.origin,e.state \
+        let rows: Vec<(String, i64, i64, i64, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT r.correlation_id,r.created_ms,e.seq,e.timestamp_ms,e.origin,e.state,e.version_major,e.version_minor \
              FROM run_event e JOIN run r ON r.owner_id=e.owner_id AND r.run_id=e.run_id \
              WHERE e.owner_id=? AND e.run_id=? AND e.seq>? ORDER BY e.seq LIMIT ?")
             .bind(owner.as_str()).bind(run.as_str()).bind(integer(after)?).bind(i64::from(limit)).fetch_all(&self.pool).await?;
-        rows.into_iter().map(|(correlation, created, seq, timestamp, origin, state)| {
+        let mut previous_seq = after;
+        let mut previous_timestamp = None;
+        rows.into_iter().map(|(correlation, created, seq, timestamp, origin, state, major, minor)| {
+            let seq = unsigned(seq)?;
+            let timestamp = unsigned(timestamp)?;
+            if (major, minor) != (1, 0) || previous_seq.checked_add(1) != Some(seq)
+                || previous_timestamp.is_some_and(|prior| timestamp < prior) {
+                return Err(StoreError::Integrity);
+            }
+            previous_seq = seq;
+            previous_timestamp = Some(timestamp);
             let event = RunEvent::new(RunEventInput {
                 run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse(&correlation).map_err(|_| StoreError::Integrity)?,
-                version: Version::V1, sequence: unsigned(seq)?, created_ms: unsigned(created)?, timestamp_ms: unsigned(timestamp)?,
+                version: Version::V1, sequence: seq, created_ms: unsigned(created)?, timestamp_ms: timestamp,
                 origin: parse_origin(&origin)?, state: parse_state(&state)?,
             }).map_err(|_| StoreError::Integrity)?;
             Ok(EventRecord { event })
@@ -96,6 +106,9 @@ impl Instance {
     pub async fn recover_interrupted(&self, now_ms: u64) -> Result<RecoveryReport> {
         let now = integer(now_ms)?;
         let mut tx = self.pool.begin().await?;
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
+            .fetch_one(&mut *tx).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
         let insert = sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) \
             SELECT owner_id,run_id,last_seq+1,max(last_ms,?),1,0,'local','interrupted' FROM run \
             WHERE state IN ('preparing','model','tool_request','approval','running_tool')")

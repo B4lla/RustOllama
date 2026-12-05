@@ -1,4 +1,4 @@
-# Matriz de capacidades · F25 auditoría preliminar/0.0.26
+# Matriz de capacidades · F01-R1/0.0.27
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -14,8 +14,9 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Escrito; no IPC | Rust y proceso real pendientes |
 | SQLite WAL / migración / settings | Escrito | SQL real vía Python: PASS; SQLx pendiente |
-| Journal mínimo / recuperación | Escrito | SQL real: PASS; crash de proceso y Rust pendientes |
-| Snapshot / restore a DB nueva | Escrito | SQL VACUUM INTO: PASS; publicación, lock y Windows pendientes |
+| Journal mínimo / recuperación | Escrito; verificación de versión/página y preflight de proyección activa | SQL independiente: PASS; crash de proceso y Rust pendientes |
+| Diagnóstico offline de journal | Escrito: check bajo lease, integridad física/lógica y rechazo de historial incoherente | 6 tests SQL independientes PASS; 5 tests Rust de integración escritos, no ejecutados |
+| Snapshot / restore a DB nueva | Escrito; comprobación semántica ampliada antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
 | CAS de modelos | Laboratorio offline escrito, SHA-256 y manifiestos create-only | Rust no ejecutado; sin modelos reales, leases ni GC |
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
 | Workspaces persistentes / snapshots / editor | No integrado | N/D |
