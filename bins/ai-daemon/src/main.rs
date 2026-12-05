@@ -4,11 +4,13 @@
 mod diagnostic;
 #[cfg(target_os = "linux")]
 mod history;
+#[cfg(target_os = "linux")]
+mod sessions;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
 use ai_persistence::{CheckJobState, Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon lab-create-chat <dir> <chat> (Linux offline)\n  ai-daemon lab-append-message <dir> <chat> <message> <user|assistant> (Linux offline, UTF-8 stdin)\n  ai-daemon lab-list-chats <dir> [after-chat] (Linux offline)\n  ai-daemon lab-read-messages <dir> <chat> <after-seq> (Linux offline)\n  ai-daemon lab-delete-chat <dir> <chat> --confirm (Linux offline)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
+const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon lab-create-chat <dir> <chat> (Linux offline)\n  ai-daemon lab-append-message <dir> <chat> <message> <user|assistant> (Linux offline, UTF-8 stdin)\n  ai-daemon lab-list-chats <dir> [after-chat] (Linux offline)\n  ai-daemon lab-read-messages <dir> <chat> <after-seq> (Linux offline)\n  ai-daemon lab-delete-chat <dir> <chat> --confirm (Linux offline)\n  ai-daemon lab-create-session <dir> <session> <chat> (Linux offline)\n  ai-daemon lab-close-session <dir> <session> (Linux offline)\n  ai-daemon lab-list-sessions <dir> [after-session] (Linux offline)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
@@ -24,6 +26,8 @@ fn parse_number<T: std::str::FromStr>(raw: &OsString) -> Result<T, StoreError> {
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     if history::run(args).await? { return Ok(true); }
+    #[cfg(target_os = "linux")]
+    if sessions::run(args).await? { return Ok(true); }
     match args {
         [] => print!("{HELP}"),
         [cmd] if cmd == "--help" => print!("{HELP}"),
@@ -35,7 +39,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "upgrade" => {
             Instance::upgrade(Path::new(dir)).await?;
-            println!("schema upgraded to 6");
+            println!("schema upgraded to 7");
         }
         [cmd, dir] if cmd == "policy" => {
             let db = Instance::open(Path::new(dir)).await?;

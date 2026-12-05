@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.34 · F01-R7 historial local de conversaciones de laboratorio, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.35 · F01-R8 sesiones lógicas persistentes de laboratorio, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -419,3 +419,29 @@ cargo run --locked -p ai-daemon -- check "$D"
 ```
 
 La entrada de mensajes es UTF-8 hasta 64 KiB, por stdin hasta EOF; salida escapada, 16 filas por llamada. Para la siguiente página indicar último ID de chat a `lab-list-chats` o última secuencia a `lab-read-messages`. Los duplicados y la reutilización de ID borrado se rechazan. En DB anteriores, ejecutar `upgrade` explícitamente sobre copia de laboratorio confiable antes de abrir. ADR-035, D229–D230.
+
+
+## F01-R8 — Sesiones lógicas locales (0.0.35)
+
+Esquema 7, migración explícita desde v1–v6. Una sesión se vincula a una conversación viva del propietario local. Puede quedar abierta entre invocaciones; no significa que exista un proceso, un job o un lease activo. Cierre terminal, IDs no reutilizables, listado por ID (16 filas), y borrado del chat sólo cuando todas sus sesiones están cerradas. Las referencias cerradas permanecen y no recuperan mensajes borrados. El guard de snapshots de R7 sigue vigente. Sólo fixtures de Linux offline; no usar datos sensibles.
+
+```sh
+python -B scripts/validation/f01_sessions.py
+cargo test --locked -p ai-persistence --test sessions
+cargo test --locked -p ai-daemon --test smoke
+# Linux, después de resolver F00 y generar el lockfile
+D=$(mktemp -d)
+chmod 700 "$D"
+cargo run --locked -p ai-daemon -- init "$D"
+cargo run --locked -p ai-daemon -- bind-local-owner "$D" owner-lab
+cargo run --locked -p ai-daemon -- lab-create-chat "$D" chat-1
+cargo run --locked -p ai-daemon -- lab-create-session "$D" session-1 chat-1
+cargo run --locked -p ai-daemon -- lab-list-sessions "$D"
+# Debe fallar mientras exista una sesión abierta:
+cargo run --locked -p ai-daemon -- lab-delete-chat "$D" chat-1 --confirm
+cargo run --locked -p ai-daemon -- lab-close-session "$D" session-1
+cargo run --locked -p ai-daemon -- lab-delete-chat "$D" chat-1 --confirm
+cargo run --locked -p ai-daemon -- check "$D"
+```
+
+Para DB anteriores, ejecutar `upgrade` explícitamente sobre una DB de laboratorio tras preservar una copia offline confiable. ADR-036, D231–D232. No se implementa todavía la conexión a runtime, UI, jobs, proyectos ni backup cifrado.

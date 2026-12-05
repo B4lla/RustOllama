@@ -71,6 +71,7 @@ id_kind!(Correlation, CorrelationId);
 id_kind!(Evidence, EvidenceId);
 id_kind!(Client, ClientId);
 id_kind!(Job, JobId);
+id_kind!(Session, SessionId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {

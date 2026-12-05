@@ -65,7 +65,7 @@ impl Instance {
     /// Explicit whole-chat logical deletion. Tombstone and message removal are one statement.
     /// Not physical erasure, nor a cross-backup tombstone registry.
     pub async fn delete_conversation(&mut self, uid: u32, id: &ConversationId, now: u64) -> Result<()> {
-        let rows = sqlx::query(include_str!("../queries/delete_conversation.sql"))
+        let rows = sqlx::query(include_str!("../queries/delete_conversation_v7.sql"))
             .bind(i64::from(uid)).bind(id.as_str()).bind(integer(now)?).execute(&self.pool).await?.rows_affected();
         if rows != 1 { return Err(StoreError::HistoryUnavailable); }
         Ok(())

@@ -15,7 +15,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=6 wal=true runs=0 interrupted=0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=7 wal=true runs=0 interrupted=0"));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
     let backup = b.path().join("snapshot.sqlite3");
@@ -100,5 +100,29 @@ fn offline_history_roundtrip_and_confirmation() -> io::Result<()> {
     assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
     assert!(call("lab-read-messages", &["chat", "0"])?.stdout.is_empty());
     assert!(!call("lab-create-chat", &["chat"])?.status.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_session_reference_lifecycle() -> io::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    let call = |cmd: &str, args: &[&str]| Command::new(exe).arg(cmd).arg(dir.path()).args(args).output();
+    assert!(call("init", &[])?.status.success());
+    assert!(call("bind-local-owner", &["alice"])?.status.success());
+    assert!(call("lab-create-chat", &["chat"])?.status.success());
+    assert!(call("lab-create-session", &["s1", "chat"])?.status.success());
+    assert!(!call("lab-create-session", &["s1", "chat"])?.status.success());
+    let listed = call("lab-list-sessions", &[])?;
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("closed_ms=none logical_only=true"));
+    assert!(!call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
+    assert!(call("lab-close-session", &["s1"])?.status.success());
+    assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
+    assert!(!call("lab-create-session", &["s2", "chat"])?.status.success());
+    assert!(call("check", &[])?.status.success());
     Ok(())
 }

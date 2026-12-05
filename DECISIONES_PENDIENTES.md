@@ -474,3 +474,13 @@ ADR-034. Sin cambios A1–A5 ni autorizaciones nuevas.
 | D230 | IMPLEMENTACIÓN/EVIDENCIA | Borrado lógico de chat y tombstone dentro de la misma DB, sin garantía de borrado físico ni autoridad externa; diseñar reconciliación de tombstones entre copias y referencias activas, backup automático cifrado, exclusión de secretos, rotación y restore A4. No usar datos sensibles ni snapshots sin cifrar con historial. Probar SQLx/CLI, crash/power loss, integridad, Unicode, concurrencia, rendimiento y límites. |
 
 ADR-035. Ninguna decisión de producto aprobada cambia ni se concede autorización externa.
+
+
+## F01-R8 — Sesiones lógicas persistentes (0.0.35)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D231 | IMPLEMENTACIÓN/EVIDENCIA | Sesión abierta offline no representa lease ni actividad real; definir SessionLease, identidad de instancia, workspace/proyecto, run/job y autorización, heartbeat/fencing, cierre seguro y recuperación coordinada. No asumir ejecución al reiniciar. D222/D223/D227/D229 siguen abiertos. |
+| D232 | IMPLEMENTACIÓN/EVIDENCIA | IDs provisionales, paginación defensiva 16 filas, sesiones cerradas retenidas con tombstone de chat; definir cuotas y retención coordinadas, reconciliación de backup cifrado, pruebas SQLx/CLI, SIGKILL, disco, concurrencia, migraciones y Windows. D230 sigue abierto. |
+
+ADR-036. Sin cambios A1–A5 ni permisos externos.

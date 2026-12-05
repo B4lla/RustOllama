@@ -8,6 +8,7 @@ mod cursors;
 mod product;
 mod replay_grants;
 mod settings;
+mod sessions;
 mod storage;
 
 pub use events::{EventRecord, RecoveryReport};
@@ -16,6 +17,7 @@ pub use local_owner::OwnerSummary;
 pub use maintenance::{CheckJob, CheckJobState};
 pub use product::ProductPreferences;
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
+pub use sessions::SessionSummary;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
 
@@ -35,6 +37,8 @@ pub enum StoreError {
     JobTransition,
     HistoryUnavailable,
     InvalidHistory,
+    SessionUnavailable,
+    InvalidSessionPage,
     HistorySnapshotBlocked,
     JobCheckFailed,
     InvalidEvent,
@@ -55,6 +59,8 @@ impl fmt::Display for StoreError {
             Self::OwnerBinding => f.write_str("local owner already bound to another principal or owner"),
             Self::JobCheckFailed => f.write_str("maintenance integrity check did not succeed"),
             Self::HistoryUnavailable => f.write_str("conversation unavailable or duplicate identity"),
+            Self::SessionUnavailable => f.write_str("session transition unavailable"),
+            Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history or tombstones present"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
