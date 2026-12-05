@@ -446,3 +446,12 @@ ADR-030/031. No cambia ninguna decisión de producto aprobada, no añade permiso
 | D224 | IMPLEMENTACIÓN/EVIDENCIA | OWNER_SUMMARY es capability aditiva de diagnóstico, sólo cuenta runs/interrumpidos; no acepta owner/UID en request ni expone IDs. Persistir grants por cliente/run/chat, revocación, replay/ACK autorizados, control de concurrencia/rate y protección por handles. Verificar Rust/SQLx/protobuf, misma/diferente UID, versiones antiguas, restore y paths adversariales. No habilitar escrituras o ejecución antes de los gates. |
 
 ADR-032. Ninguna decisión de producto aprobada cambia ni se añade permiso operativo.
+
+## F01-R5 — Replay acotado (0.0.32)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D225 | IMPLEMENTACIÓN/EVIDENCIA | Cliente es label de consumidor dentro del mismo UID, no principal autenticado independiente. Grant por run explícito y revocación offline terminal; definir identidad por instancia y host, registro/revocación online, autorización por chat y reanudación, política de rotación y revocación persistente entre restauraciones. No exponer payloads ni ACK por IPC hasta validar identidad y entrega. D217/D222–D224 siguen abiertos. |
+| D226 | EVIDENCIA | Verificar migración v1/v2/v3→v4 con SQLx real, revocación transaccional y restore de snapshot con rollback journal, fallos de disco/power loss, coherencia de cursores, negociación compatible y prueba UDS real; restaurar grants siempre revocados en laboratorio no resuelve tombstones de historial ni backup cifrado A4. |
+
+ADR-033. Decisión conservadora de implementación de laboratorio, no nuevos permisos ni cierre de F01.

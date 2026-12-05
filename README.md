@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.31 · F01-R4 asociación explícita de propietario Linux y resumen IPC, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.32 · F01-R5 permisos locales de replay y metadatos de journal por IPC, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -74,11 +74,29 @@ cargo run --locked -p ai-daemon -- ipc-owner-summary DIRECTORIO
 cargo run --locked -p ai-daemon -- status DIRECTORIO
 ```
 
-Los dos primeros deben responder si se negocia correctamente y el UID coincide; `ipc-owner-summary` debe devolver 0/0 si se vinculó el propietario de una DB vacía, o fallar si no hay binding. `status` offline debe fallar por lock. El endpoint rechaza versiones incompatibles y operaciones no negociadas. Usa sólo UDS Linux 0600; no hay Named Pipes ni fallback TCP. No expone IDs de propietarios/runs, eventos, texto de chats ni acciones; sólo recuentos del propietario vinculado. La asociación es inmutable y se confirma mediante el comando offline explícito, no se acepta un UID ni owner desde IPC. El UID no es identidad portable entre hosts; no usar con datos sensibles ni trasladar la DB para autorizar otros equipos. No se resuelven ACL, TOCTOU ni grants por cliente/run. El tiempo de inactividad es de 60 s sin conexión y el deadline de sesión de 5 s (candidato, no SLA). Ctrl+C cierra limpiamente; si hubo SIGKILL y permanece `diagnostic-v1.sock`, comprobar primero que no hay proceso servidor ni conexión activa y retirar manualmente **sólo ese socket de la carpeta de laboratorio**. No eliminar automáticamente rutas ocupadas. A5 aún no implementada: el listener no ejecuta trabajos ni controla sus leases. Ver ADR-030/031/032 y D220–D224.
+Los dos primeros deben responder si se negocia correctamente y el UID coincide; `ipc-owner-summary` debe devolver 0/0 si se vinculó el propietario de una DB vacía, o fallar si no hay binding. `status` offline debe fallar por lock. El endpoint rechaza versiones incompatibles y operaciones no negociadas. Usa sólo UDS Linux 0600; no hay Named Pipes ni fallback TCP. Además del resumen, `ipc-replay-next` acepta etiquetas de run/cliente explícitamente registradas y devuelve sólo secuencia, timestamp y estado del siguiente evento. No expone contenido de chats, herramientas, acciones, ni permite ACK por IPC. La asociación es inmutable y se confirma mediante el comando offline explícito, no se acepta un UID ni owner desde IPC. El UID no es identidad portable entre hosts; no usar con datos sensibles ni trasladar la DB para autorizar otros equipos. No se resuelven ACL, TOCTOU ni la autenticación independiente de aplicaciones con el mismo UID. El tiempo de inactividad es de 60 s sin conexión y el deadline de sesión de 5 s (candidato, no SLA). Ctrl+C cierra limpiamente; si hubo SIGKILL y permanece `diagnostic-v1.sock`, comprobar primero que no hay proceso servidor ni conexión activa y retirar manualmente **sólo ese socket de la carpeta de laboratorio**. No eliminar automáticamente rutas ocupadas. A5 aún no implementada: el listener no ejecuta trabajos ni controla sus leases. Ver ADR-030/031/032/033 y D220–D226.
 
 ### Migración y replay offline (F01-R2/R4)
 
-Para una DB v1/v2 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1 y v2 se rechazan al abrir, v3 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
+Para una DB v1/v2/v3 de laboratorio, detener el daemon y preservar una copia offline confiable antes de ejecutar `cargo run --locked -p ai-daemon -- check .local-data` y `cargo run --locked -p ai-daemon -- upgrade .local-data`. No se migra automáticamente; v1, v2 y v3 se rechazan al abrir, v4 se rechaza al volver a migrar. La migración no autoriza ningún propietario. Para runs existentes: `cargo run --locked -p ai-daemon -- replay .local-data OWNER RUN CLIENT 100`; sólo después de consumir el evento, `cargo run --locked -p ai-daemon -- ack .local-data OWNER RUN CLIENT SEQUENCE`. Los IDs son los reales del journal, no autorizaciones. No se crean runs desde CLI. Usar únicamente fixtures privadas y sin datos sensibles. Pruebas SQL: `python -B scripts/validation/f01_product_policy.py`.
+
+### Replay local de metadatos (F01-R5)
+
+Requiere un run ya existente de fixture del owner vinculado. Los comandos de administración toman el mismo lock exclusivo; no funcionan mientras el listener está activo. No hay creación de runs desde CLI. Usar `cargo test --locked -p ai-persistence --test replay_grants` para crear fixtures automáticamente.
+
+```sh
+# Con daemon detenido; RUN y CLIENT son etiquetas de fixture.
+cargo run --locked -p ai-daemon -- grant-replay "$D" RUN CLIENT
+cargo run --locked -p ai-daemon -- serve-ipc "$D"
+# En otra terminal, con D apuntando al mismo directorio:
+cargo run --locked -p ai-daemon -- ipc-replay-next "$D" RUN CLIENT
+# Repetir lectura: no cambia el cursor. Detener daemon con Ctrl+C.
+cargo run --locked -p ai-daemon -- ack-local-replay "$D" RUN CLIENT 1
+# Revocación explícita, offline:
+cargo run --locked -p ai-daemon -- revoke-replay "$D" RUN CLIENT
+```
+
+La lectura posterior a la revocación debe fallar; el mismo label no se puede reactivar. `ack-local-replay` sólo acepta la secuencia siguiente o repetir la última confirmada; el comando legado `ack` es mantenimiento de confianza, no una API autorizada. El servidor confía en la identidad UID verificada por kernel, no en el label del cliente: cualquier proceso del mismo UID puede usar el label. No es seguridad entre apps ni autorización para datos sensibles. Restaurar una copia de laboratorio conserva los cursores y revoca todos sus grants; no resuelve identidad portable ni el borrado de historial. No hay auto-ACK, reactivación, red ni acceso externo. Validación independiente: `python -B scripts/validation/f01_replay_grants.py`.
 
 ### F00 todavía disponible
 

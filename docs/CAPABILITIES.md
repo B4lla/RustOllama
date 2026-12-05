@@ -1,4 +1,4 @@
-# Matriz de capacidades · F01-R4/0.0.31
+# Matriz de capacidades · F01-R5/0.0.32
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -13,12 +13,12 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
-| SQLite WAL / migración / settings | Esquema 3, migración explícita v1/v2→v3, preferencia global persistente y CLI policy | 5 tests SQL previos + 6 nuevos PASS; SQLx pendiente |
-| Binding local y resumen IPC | Registro offline inmutable Linux UID→owner; consulta acotada sin claim wire; no grants cliente/run | 6 tests SQL PASS; Rust y seguridad OS de producto pendientes |
-| Replay durable / ACK | Cursores por owner/run/client y comandos offline | SQL real PASS; 3 tests Rust escritos para settings/cursores/migración; identidad OS pendiente |
+| SQLite WAL / migración / settings | Esquema 4, migración explícita v1/v2/v3→v4, preferencia global persistente y CLI policy | 7 nuevos tests SQL PASS; regresiones SQL previas PASS; SQLx pendiente |
+| Binding local y resumen IPC | Registro offline inmutable Linux UID→owner; consulta acotada sin claim wire; grants de replay por run/label explícitos; sin identidad individual por app | 6 tests SQL PASS; Rust y seguridad OS de producto pendientes |
+| Replay durable / ACK | Cursores por owner/run/client, grants revocables, replay de metadatos IPC y ACK offline | 7 tests SQL nuevos PASS; 5 tests Rust nuevos en total escritos, sin ejecutar; ACK IPC y auth individual pendientes |
 | Journal mínimo / recuperación | Escrito; verificación de versión/página y preflight de proyección activa | SQL independiente: PASS; crash de proceso y Rust pendientes |
 | Diagnóstico offline de journal | Escrito: check bajo lease, integridad física/lógica y rechazo de historial incoherente | 6 tests SQL independientes PASS; 5 tests Rust de integración escritos, no ejecutados |
-| Snapshot / restore a DB nueva | Sólo laboratorio sin cifrar; comprobación semántica ampliada antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
+| Snapshot / restore a DB nueva | Sólo laboratorio sin cifrar; restore revoca grants en copia antes de publicación | SQL independiente: PASS; publicación, lock y Windows pendientes |
 | CAS de modelos | Laboratorio offline escrito, SHA-256 y manifiestos create-only | Rust no ejecutado; sin modelos reales, leases ni GC |
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
 | Workspaces persistentes / snapshots / editor | No integrado | N/D |
