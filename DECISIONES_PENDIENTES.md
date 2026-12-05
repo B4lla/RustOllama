@@ -348,3 +348,18 @@ ADR-022 documenta elecciones de laboratorio. No se fijan valores de memoria, cap
 | D186 | Gates | F18, F21/F21a y dependencias previas, compilar Rust, tarea auxiliar NPU real con identidad confirmada, comparación CPU/iGPU/NPU, fallback explícito cuando driver falla. F22 no aceptada. |
 
 ADR-023 registra alcance provisional del laboratorio. No se fijan especificaciones faltantes de hardware, modelos o tolerancias.
+
+## F23 — Optimizaciones y transporte (0.0.24)
+
+| ID | Área | Pendiente de decisión/evidencia |
+|---|---|---|
+| D187 | Enlaces | NIC/controladores/cable y soporte IP real de ambos extremos; no asumir USB-C=USB4 ni velocidad nominal efectiva. |
+| D188 | Evidencia | Colector autenticado, identidad canónica de ruta/peer, timestamps, método iperf3 fijado, interfaz efectiva, pruebas de ambas direcciones, MTU, jitter, pérdida y retransmisiones. |
+| D189 | Transporte | Revisiones upstream, framing binario existente, TCP/túnel autenticado, permisos, firewall, compatibilidad por OS; RDMA sólo con prueba física y soporte verificado. |
+| D190 | Política | Umbrales de mejora, energía, repeticiones, tolerancia, ruido, soak, frescura y métricas de calidad; agregación robusta y comparación de costes. No defaults de producto. |
+| D191 | Buffers | Pools y tamaño real, contabilidad de copias/overhead, quotas globales, identidad de sesión, ownership concurrente, cancelación, deadlines y liberación física; créditos no son reservas. |
+| D192 | Optimización | Baselines físicos por variante: conexiones persistentes, coalescing, batching, solapamiento, buffers y concurrencia; reutilizar upstream, C/C++ sólo si se justifica. Feature flags, rollout y rollback reales. |
+| D193 | Fallos | Control LAN, fallback sólo para nueva carga o sesión tras limpieza, no migrar KV ni striping. Verificar tráfico real del modelo y contención de benchmarks/transferencias. |
+| D194 | Gates | F21/F22 y gates previos; F23a evaluar pipeline únicamente si RPC no cumple gates, no crear protocolo nuevo sin evidencia. F24 condicionado; F23/F24 opcionales para release según plan. |
+
+ADR-024 documenta el alcance provisional, no una política de producción.

@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.23 · F22 laboratorio de evidencia Arc/NPU, sobre F00–F21 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.24 · F23 laboratorio de transporte y optimizaciones, sobre F00–F22 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -271,3 +271,14 @@ cargo test --locked -p ai-runtime --test accelerator
 ```
 
 16 tests Rust escritos, no ejecutados. Ver `docs/accelerator-lab.md`, ADR-023 y D178–D186. F22 sigue abierta; F18, F21/F21a y gates previos bloquean producto.
+
+## Nuevo: optimizaciones y transporte (F23, laboratorio)
+
+`ai-performance::transport` compara dos rutas IP observadas con medición bidireccional y método homogéneo. Evalúa variantes antes/después con política explícita, frescura, calidad, estabilidad, energía y mejora de tiempo; sólo recomienda revisión. `CreditWindow` acota bytes y operaciones pendientes y retiene créditos hasta limpieza confirmada. No conecta sockets, reserva memoria física, activa flags ni modifica rutas.
+
+```sh
+python scripts/validation/f23_transport_contract.py
+cargo test --locked -p ai-performance --test transport
+```
+
+14 tests Rust escritos, no ejecutados. Ver `docs/transport-lab.md`, ADR-024 y D187–D194. F23/F23a abiertas; F21/F22 y gates previos bloquean integración.
