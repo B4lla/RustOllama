@@ -1,5 +1,7 @@
 # Decisiones y especificaciones abiertas
 
+> Actualización: `RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md` (R2) es la especificación vigente para D01–D211; el registro original de abajo se conserva para trazabilidad, no como nuevas preguntas. A1–A5 aprobadas, 169 decisiones técnicas adoptadas y 32 gates de evidencia. No implica cierre de implementación ni autorización de operaciones externas. D212–D215 siguen abiertos y no están cubiertos por R2. Ver `PENDIENTE.md` para la ejecución.
+
 No se han resuelto por suposición. Las referencias de sección remiten al plan original; los detalles del incremento provisional constan en ADR-000.
 
 | ID | Tema | Qué falta resolver o comprobar | Gate |

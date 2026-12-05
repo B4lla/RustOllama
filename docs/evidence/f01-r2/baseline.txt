@@ -1,0 +1,5 @@
+Entrada: 3f80df7 (develop); git status limpio; sin remotos.
+Git fsck --full: PASS. SHA256SUMS de entrada: PASS.
+PLAN.md SHA-256: fc68176770302766d334803be4034fb21c0cb365842c76a89cff6e69bdf687f0.
+Cargo/rustc ausentes; Cargo.lock ausente. Intento de consultar static.rust-lang.org: fallo DNS. No se descargaron dependencias.
+Documento R2 copiado íntegro; D01–D211 cubiertos, D212–D215 sin resolver por R2. No se ejecutó código Rust.
