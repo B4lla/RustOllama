@@ -1,0 +1,15 @@
+# ADR-050 — Recuperación IPC explícita, auditoría de journals y señales compartidas
+
+Estado: implementación escrita, sin ejecución por petición del usuario. A1–A5 y PLAN.md intactos.
+
+## D16/D18/D247: recuperación del endpoint diagnóstico
+
+`lab-recover-ipc-socket <dir> --confirm` es una acción offline explícita Linux. El CLI abre una instancia existente (sin migración, puede abrir WAL/SHM) y mantiene su lease mientras intenta recuperar exclusivamente `diagnostic-v1.sock`. Comprueba directorio privado, tipo socket, UID local, modo 0600 y enlace único, intenta conectar con el deadline diagnóstico existente, exige `ConnectionRefused`, vuelve a comprobar dispositivo/inodo/ctime y sólo entonces elimina el nombre. Si falta el socket devuelve false; una conexión posible, timeout, fichero ordinario, symlink, modo inseguro o identidad cambiada bloquean la acción. El arranque ordinario no elimina sockets. No mata procesos ni permite seleccionar rutas arbitrarias. `remove_abandoned_socket` requiere que el llamador posea la lease; no es una credencial. No protege contra mutaciones hostiles no cooperativas del mismo UID ni garantiza que no exista un proceso extraño con un socket todavía no escuchando. No hay recuperación automática ni Windows IPC.
+
+## D17/D245: auditoría de historial
+
+Se compara la proyección y el journal persistido completo de cada run y job fijo, incluidos IDs pendientes y fuente `legacy_snapshot`. Sólo se admite la extensión de una fila exacta prevista por la cuarentena (prefijo idéntico, misma identidad, tiempo, estado y metadatos de transición). La ausencia de una identidad o una historia distinta con el mismo estado terminal impide `metadata_clear`. La CLI muestra sólo recuentos de discrepancias. Cada inventario de eventos tiene límite defensivo 4096 filas; si excede, se devuelve error, no se acepta un prefijo. La comprobación de integridad, allowlist de esquema y captura se realizan en la misma transacción de lectura para cada DB, no una transacción distribuida. Las dos leases son cooperativas. No autentica linaje, no reconcilia supresiones ni inspecciona el contenido de chats/CAS; no autoriza restore ni backup de producto.
+
+## D18: señales de parada
+
+El supervisor, foreground y diagnóstico comparten registro temprano de SIGINT/SIGTERM Unix o Ctrl+C/Ctrl+Break Windows (foreground/supervisor; diagnóstico Linux). Los modos foreground y diagnóstico comprueban señales ya observables antes de recuperar estado y después de terminar la transacción, sin cancelar recuperación a mitad; el diagnóstico evita publicar el socket si ya observa stop, y prioriza stop frente a aceptar más sesiones en el select. Una sesión diagnóstica en curso puede terminar por cancelación de su future al parar; no contiene operaciones privilegiadas de escritura. La limpieza libera socket y lease en el camino normal; no se promete tiempo máximo de apertura de SQLite, notificación instantánea de señal, garantía ante SIGKILL, cierre de árboles, servicio OS ni recuperación del producto. Pruebas de subproceso escritas, no ejecutadas.

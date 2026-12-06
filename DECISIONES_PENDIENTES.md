@@ -576,3 +576,8 @@ ADR-047/048 implementan una parte de D227/D228, D245/D247 y A5/D18 sin añadir d
 ## F01 — Admisión, auditoría e inventario SQLite 0.0.47
 
 ADR-049 desarrolla parcialmente D244–D247. El gate tiene límite defensivo 4096, identidad local no autenticante y consumidor diagnóstico único; para producto quedan host, scheduler, leases de productores reales, autorización, reconexión, huérfanos y UI/OS. La auditoría usa acuerdo conservador de proyecciones y exige también preferencias actuales; no establece política automática de fusión. El preflight de SQLite rechaza extensiones desconocidas (incluido ANALYZE adicional) sólo para backups de laboratorio; falta validar compatibilidad de SQLite/SQLx y evolución de inventario, CAS, formato cifrado, exclusión de secretos, vault, destino, rotación y reconciliación. D212–D247 continúan abiertas. A1–A5 intactas, sin nuevas decisiones de producto ni ejecución.
+
+
+## F01 — Recuperación IPC, journals y señales 0.0.48
+
+ADR-050 avanza D16/D18/D245–D247. La recuperación Linux exige confirmación y lease cooperativa; no se ha aprobado limpieza automática, eliminación de otros archivos ni recuperación de procesos. La comparación de journals aplica un límite defensivo de 4096 filas por tipo, no una cuota de producto; queda paginación consistente, autenticación de linaje, reconciliación de supresiones y CAS. El manejo de señales es común a modos existentes, no implementa servicios OS, árboles ni autostart. D212–D247 abiertas; A1–A5 intactas, sin nuevas decisiones de producto ni ejecución.
