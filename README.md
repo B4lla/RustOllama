@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.53 · F01 motivos persistentes de cancelación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.54 · F01 fundación SQL transversal v14–17, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.54, sin ejecución:** cuatro migraciones aditivas integradas: v14 CAS por owner/scope/namespace, leases y tombstones; v15 manifests, tags versionados y revisiones de workspace; v16 scheduler con job/revision/occurrence/attempt/grant_ref, idempotencia, pausas, reservas y retención de Unknown; v17 preguntas persistentes por run/session y respuestas versionadas. 14 tablas nuevas, 65 objetos SQL nuevos. Registro único de migraciones para init y upgrade explícito v1–v16; postflight transaccional, inventario de esquema por versión y bloqueo de backup/audit si hay filas nuevas. Sin productores de producto ni ejecución: 2 pruebas Rust nuevas, 5 pruebas SQL independientes nuevas y matriz legacy ampliada, todas pendientes de ejecución. Ver ADR-056, `docs/persistence/MIGRATION_COVERAGE.md` y `docs/evidence/f01-cross-phase-migrations/closure.md`. El CAS físico, los permisos y las restantes migraciones por dominio siguen pendientes.
 
 - **0.0.53, sin ejecución:** SQLite v13 añade motivo de cancelación atómico en la proyección terminal: operador, ventana vencida o cuarentena de restore; históricos sin motivo quedan desconocidos. CLI status/list, guard SQL, inventario de esquema y auditoría de restore actualizados. Upgrade explícito v1–v12 tras copia offline; restauraciones antiguas no inventan causas. Dos tests Rust nuevos y pruebas existentes ampliadas, no ejecutados. Sin nuevas dependencias, sin scheduler de producto. Ver ADR-055 y `docs/evidence/f01-cancel-reason/closure.md`.
 

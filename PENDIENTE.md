@@ -1,8 +1,13 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.53: F01 motivos persistentes de cancelación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.54: fundación SQL transversal v14–17 (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.54: DDL base de v14–17 (CAS, revisiones y tags, scheduler, preguntas), registro de migraciones único, verificación de esquema e integridad, inventario y guard de backups/restore. 14 tablas nuevas. 2 pruebas Rust nuevas y 5 pruebas SQL nuevas escritas, no ejecutadas; matriz v1–v16 ampliada. Ver ADR-056.
+- [ ] **Siguiente bloque SQL:** completar persistencia de permisos/approval/audit (F05/F06), contexto/compactación y adjuntos/FTS (F07/F09), catálogo skills/MCP y toolsets (F10/F17), cuentas/usage (F12–F14), delegación/memoria/nodos/sync (F15/F18/F19) y receipts/experimentos (F20–F24) por dependencia y requisitos. La tabla de cobertura por fase, incluida la parte aún incompleta de F01/F03/F04/F06/F16, está en `docs/persistence/MIGRATION_COVERAGE.md`.
+- [ ] **Desarrollo residual v14–17:** CAS físico, importación/GC y retención de referencias, snapshots/deltas/patches, productores scheduler/Question Broker, auth, cifrado, revalidación y reconciliación, recuperación real y backups de producto. No se habilitan efectos ni se cierran gates por DDL.
+- [ ] **Validación 0.0.54 diferida:** todos los SQL y Rust pendientes, pruebas legacy, rollback DDL tardío, guard y matriz Windows/Linux. Ver `docs/evidence/f01-cross-phase-migrations/closure.md`.
 
 - [x] F01 0.0.53: migración 13, motivo terminal de cancelación explícito, legacy desconocido, guard e integridad, proyección CLI, compatibilidad de inventario y restore, comparación exacta de motivo. Dos pruebas Rust nuevas y pruebas existentes ampliadas, no ejecutadas (ADR-055).
 - [ ] **Desarrollo residual 0.0.53:** scheduler de producto, recurrencias/revisiones/attempts y fencing, motivos del scheduler de agentes, autenticación, leases reales, OS/IPC/UI, vault, CAS y backups cifrados. No confundir motivo declarado con identidad autenticada. Continúan los gates del plan.

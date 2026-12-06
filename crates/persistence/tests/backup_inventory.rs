@@ -22,7 +22,7 @@ async fn preflight_counts_tombstones_and_never_authorizes() -> TestResult {
     db.delete_conversation(42, &chat, 101).await?;
     db.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.sqlite_schema, 13);
+    assert_eq!(report.sqlite_schema, 17);
     assert!(report.sqlite_allocated_bytes > 0);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(report.fixture_blocked);
@@ -57,9 +57,31 @@ async fn fixture_inventory_stays_unknown_for_cas_even_if_sqlite_empty() -> TestR
     let dir = private_dir()?;
     Instance::initialize(dir.path()).await?.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.tables.len(), 19);
+    assert_eq!(report.tables.len(), 33);
     assert!(!report.fixture_blocked);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(!report.backup_authorized());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlinked_cas_metadata_alone_blocks_fixture_backup() -> TestResult {
+    let dir = private_dir()?;
+    let dest = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)
+    ).await?;
+    sqlx::query("INSERT INTO cas_blob(hash,bytes,committed_ms) VALUES(zeroblob(32),5,100)").execute(&pool).await?;
+    pool.close().await;
+    let report = Instance::backup_preflight(dir.path()).await?;
+    assert_eq!(report.tables.iter().find(|t| t.table == "cas_blob").map(|t| t.rows), Some(1));
+    assert!(report.fixture_blocked);
+    assert_eq!(report.cas, CasInventory::Unknown);
+    let db = Instance::open(dir.path()).await?;
+    let target = dest.path().join("snapshot.sqlite3");
+    assert!(matches!(db.backup(&target).await, Err(StoreError::HistorySnapshotBlocked)));
+    assert!(!target.exists());
+    db.close().await;
     Ok(())
 }

@@ -15,7 +15,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=13 wal=true runs=0 interrupted=0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=17 wal=true runs=0 interrupted=0"));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
     let preflight = Command::new(exe).arg("lab-backup-preflight").arg(a.path()).output()?;
