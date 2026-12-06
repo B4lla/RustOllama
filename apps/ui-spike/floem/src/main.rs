@@ -126,6 +126,21 @@ fn shell(model: Model) -> impl IntoView {
                 button(row.text).action(move || {
                     model.update(|m| { let _ = m.dispatch(action); });
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
+            } else if let Some(spans) = row.terminal {
+                dyn_stack(
+                    move || spans.iter().cloned().enumerate().collect::<Vec<_>>(),
+                    |(index, _)| *index,
+                    move |(_, span)| {
+                        let foreground = span.color;
+                        label(move || span.text.clone()).style(move |s| {
+                            let p = model.with(|m| m.palette());
+                            s.color(color(foreground.foreground(p)))
+                        })
+                    },
+                ).style(move |s| {
+                    let p = model.with(|m| m.palette());
+                    s.flex_row().padding(SPACE as f64).background(color(p.surface))
+                }).into_any()
             } else {
                 let kind = row.diff.map(|d| d.kind);
                 label(move || row.text.clone()).style(move |s| {

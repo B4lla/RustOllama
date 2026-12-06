@@ -15,6 +15,8 @@ pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, S
 mod diff;
 pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump};
 use diff::Diff;
+mod terminal;
+pub use terminal::{TerminalColor, TerminalSpan};
 mod search;
 pub use search::{FixtureQuery, Match, SourceToken, MAX_MATCHES, MAX_QUERY_BYTES};
 
@@ -107,6 +109,7 @@ pub struct Row {
     pub text: String,
     pub action: Option<Action>,
     pub diff: Option<DiffLine>,
+    pub terminal: Option<Vec<TerminalSpan>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,7 +700,7 @@ fn read_page(mut reader: impl BufRead, start: usize, max_rows: usize,
 }
 
 fn plain_row(index: usize, text: String) -> io::Result<Row> {
-    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None })
+    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, terminal: None })
 }
 
 fn message_row(index: usize, line: String) -> io::Result<Row> {
@@ -708,15 +711,14 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
     let role = data["role"].as_str().filter(|v| matches!(*v, "user" | "assistant"))
         .ok_or_else(|| invalid("unknown message role"))?;
     let text = data["text"].as_str().ok_or_else(|| invalid("missing message text"))?;
-    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None })
+    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, terminal: None })
 }
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
-    // v1 fixture has only these two SGR escapes; reject other controls rather
-    // than interpreting terminal commands or silently claiming ANSI emulation.
-    let text = line.replace("\x1b[32m", "").replace("\x1b[0m", "");
-    if text.chars().any(char::is_control) { return Err(invalid("unsupported fixture control")); }
-    plain_row(index, text)
+    let mut spans = terminal::parse(&line)?;
+    spans.insert(0, TerminalSpan { text: format!("{:05}  ", index + 1), color: TerminalColor::Default });
+    let text = spans.iter().map(|span| span.text.as_str()).collect::<String>();
+    Ok(Row { index, text, action: None, diff: None, terminal: Some(spans) })
 }
 
 /// Construct paths only from bounded numeric fixture IDs, never row labels.
@@ -756,14 +758,14 @@ fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> 
             if offset == 0 {
                 rows.push(Row { index,
                     text: format!("{} dir-{folder:03}", if open { "▾" } else { "▸" }),
-                    action: Some(Action::ToggleFolder(folder)), diff: None });
+                    action: Some(Action::ToggleFolder(folder)), diff: None, terminal: None });
             } else {
                 let file = offset - 1;
                 let name = format!("file-{file:03}.rs");
                 let metadata = fs::symlink_metadata(path.join(&name))?;
                 if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
                 rows.push(Row { index, text: format!("    {name} · {} B", metadata.len()),
-                    action: Some(Action::OpenFile { folder, file }), diff: None });
+                    action: Some(Action::OpenFile { folder, file }), diff: None, terminal: None });
             }
         }
         cursor = next;
@@ -799,6 +801,22 @@ mod tests {
         assert!(read_page(Cursor::new("a\nb\n"), 0, 1, plain_row).is_err());
         assert!(message_row(0, r#"{"id":1,"role":"user","text":"wrong"}"#.to_owned()).is_err());
         assert!(terminal_row(0, "\x1b[2J".to_owned()).is_err());
+    }
+
+    #[test]
+    fn terminal_pages_keep_color_metadata_and_reject_bad_visible_rows() -> io::Result<()> {
+        let input = "\x1b[32mINFO\x1b[0m fixture\n".repeat(101);
+        let (first, more) = read_page(std::io::Cursor::new(&input), 0, 101, terminal_row)?;
+        assert_eq!(first.len(), PAGE_SIZE);
+        assert!(more);
+        let (last, more) = read_page(std::io::Cursor::new(&input), 100, 101, terminal_row)?;
+        assert!(!more);
+        assert_eq!(last[0].text, "00101  INFO fixture");
+        let spans = last[0].terminal.as_ref().ok_or_else(|| invalid("missing terminal spans"))?;
+        assert_eq!(spans[1].color, TerminalColor::Green);
+        assert!(last[0].action.is_none());
+        assert!(read_page(std::io::Cursor::new("\x1b[2J\n"), 0, 101, terminal_row).is_err());
+        Ok(())
     }
 
     #[test]

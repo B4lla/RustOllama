@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, octavo incremento sin ejecución:** reproducción ANSI acotada con segmentos de color semántico en GPUI/Floem, reset por línea, rechazo de escapes no soportados, cinco tests escritos y contraste ampliado. Sin PTY ni emulación completa.
+
 - **F00a UI, séptimo incremento sin ejecución:** diff estructurado de un archivo, numeración antigua/nueva, tipos de fila y colores, recuento y navegación por bloques, snapshot acotado y refresh seguro. Cinco tests nuevos y contraste ampliado. Sin Git, aplicación de parches ni diff multifichero.
 
 - **F00a UI, sexto incremento sin ejecución:** catálogo EN/ES tipado, temas claro/oscuro, paleta y espaciado compartidos, controles reactivos y estados localizados. Tres tests nuevos. Preferencias en memoria; falta validar estilos reales, DPI y accesibilidad.

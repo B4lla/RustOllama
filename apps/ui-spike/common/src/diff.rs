@@ -166,7 +166,7 @@ impl Diff {
         let end = (start + PAGE_SIZE).min(self.rows.len());
         let rows = self.rows[start..end].iter().enumerate().map(|(i, row)| super::Row {
             index: start+i, text: row.line.format(&self.text[row.bytes.clone()]),
-            action: None, diff: Some(row.line),
+            action: None, diff: Some(row.line), terminal: None,
         }).collect();
         Ok((rows, end < self.rows.len()))
     }

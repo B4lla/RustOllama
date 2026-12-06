@@ -27,7 +27,12 @@ fn page_view(page: &Display, id: &'static str, palette: Palette, cx: &mut Contex
                 _ => (palette.surface, palette.text),
             };
             let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
-                .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg)).child(row.text.clone());
+                .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg));
+            let item = if let Some(spans) = &row.terminal {
+                item.child(div().flex().children(spans.iter().map(|span| {
+                    div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())
+                })))
+            } else { item.child(row.text.clone()) };
             if let Some(action) = row.action {
                 item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                     if this.model.dispatch(action) { cx.notify(); }

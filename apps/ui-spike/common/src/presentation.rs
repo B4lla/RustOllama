@@ -281,6 +281,7 @@ pub struct Palette {
     pub removed: u32,
     pub added_bg: u32,
     pub removed_bg: u32,
+    pub terminal_yellow: u32,
 }
 impl Theme {
     pub const fn palette(self) -> Palette {
@@ -289,13 +290,13 @@ impl Theme {
                 canvas: 0xf3f2ef, surface: 0xffffff, control: 0xeae8e5,
                 selected: 0xe4d8cf, text: 0x242321, muted: 0x595652,
                 disabled: 0x77736f, border: 0xd5d1cb, accent: 0x804632, danger: 0x982e36,
-                added: 0x185c32, removed: 0x982e36, added_bg: 0xe7f4e9, removed_bg: 0xfbe9e9,
+                added: 0x185c32, removed: 0x982e36, added_bg: 0xe7f4e9, removed_bg: 0xfbe9e9, terminal_yellow: 0x795000,
             },
             Self::Dark => Palette {
                 canvas: 0x191a1c, surface: 0x222326, control: 0x303236,
                 selected: 0x47372f, text: 0xf0efed, muted: 0xb9b7b3,
                 disabled: 0x93918e, border: 0x494b50, accent: 0xe7a78c, danger: 0xffa0a5,
-                added: 0xa2e6b3, removed: 0xffa0a5, added_bg: 0x213a2b, removed_bg: 0x442b30,
+                added: 0xa2e6b3, removed: 0xffa0a5, added_bg: 0x213a2b, removed_bg: 0x442b30, terminal_yellow: 0xf5d27a,
             },
         }
     }
@@ -333,6 +334,9 @@ mod tests {
             }
             assert!(contrast(p.added, p.added_bg) >= 4.5);
             assert!(contrast(p.removed, p.removed_bg) >= 4.5);
+            for foreground in [p.added, p.removed, p.terminal_yellow] {
+                assert!(contrast(foreground, p.surface) >= 4.5);
+            }
             for surface in [p.canvas, p.surface] {
                 for foreground in [p.muted, p.accent, p.danger] {
                     assert!(contrast(foreground, surface) >= 4.5);
