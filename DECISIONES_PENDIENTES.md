@@ -523,3 +523,10 @@ ADR-039. A1–A5 intactas; no se concede autoridad externa.
 | D240 | IMPLEMENTACIÓN/EVIDENCIA | Integrar Windows SID/ACL, sinks por proceso, auditoría de permisos separada, redacción de stdout/stderr/headers/errors externos, export explícito, backup cifrado y exclusión de secretos. Probar Rust real, proceso/lease, SIGKILL, disco lleno, corrupción, fallos de rotación, reloj, concurrencia, rendimiento e I/O bloqueante; el sink actual no garantiza fsync, atomicidad de rotación ni seguridad ante mutaciones hostiles del mismo UID. |
 
 ADR-040. A1–A5 intactas. Sin nuevo permiso externo ni política de eliminación de datos de usuario.
+
+## F01-R13 — Diagnóstico de almacenamiento (0.0.40)
+
+| ID | Tipo | Pendiente |
+|---|---|---|
+| D241 | IMPLEMENTACIÓN/EVIDENCIA | Resolver rutas por usuario, ACL/SID Windows, identificación física/local y política de mounts/aliases, permisos privados desde creación SQLite/lease, TOCTOU, cuota/reserva y espacio para staging, errores de disco y consultas lentas. Los tipos de FS permitidos son un filtro conservador provisional, no prueba de localidad ni de escritura; tamaño observado no es tamaño de backup. |
+| D242 | IMPLEMENTACIÓN/EVIDENCIA | Diseñar contrato/inventario de backup cifrado según A4/D17: vault y claves, formato y versionado, exclusión de secretos, consistencia SQLite/CAS, manifiesto/hash, destino verificado al ejecutar, rotación, tombstones y restore probado. R13 es diagnóstico sin efectos y sin autorización; no habilita snapshots de datos sensibles. |

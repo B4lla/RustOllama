@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.39 · F01-R12 logs operativos locales, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.40 · F01-R13 diagnóstico offline de almacenamiento, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -521,3 +521,9 @@ El modo explícito Linux `serve-ipc` registra exclusivamente eventos técnicos J
 Archivos privados 0600 en el directorio de datos verificado: `operational-v1.log`, `operational-v1.1.log`, `operational-v1.2.log`. Rotación por 256 KiB/archivo, cambio de día UTC y cola incompleta; máximo técnico de 768 KiB entre tres slots. Se retiran slots con 30 días desde su última modificación en la siguiente escritura; la cuota puede acortar la retención. No hay timer ni limpieza de conversaciones. Un slot inseguro, error de escritura o ruta ocupada deshabilita el sink hasta el siguiente arranque con un aviso fijo; no altera el journal ni el daemon. Los rechazos de transporte se limitan a uno por minuto en conjunto. No hay fsync ni garantía de persistencia ante caída eléctrica.
 
 Pruebas: `python -B scripts/validation/f01_operational_logs.py` (formato/contrato y observación Linux), `cargo test --locked -p ai-daemon operational_log`, `cargo test --locked -p ai-daemon repeated_rejections_share_one_rate_limit`. Rust pendiente; no se ha probado el daemon real. No se habilita Windows, logs de proveedores, export, backup cifrado ni ejecución de agentes. ADR-040, D239–D240.
+
+## F01-R13 — Diagnóstico de almacenamiento (0.0.40)
+
+Nuevo comando Linux de solo lectura `ai-daemon lab-storage-diagnose <data-dir> [backup-dir]`. Directorios existentes privados, explícitos. Observa archivos de estado, propietario, permisos, enlaces, sidecars huérfanos, tamaño lógico, espacio, montaje, modo ro/rw y separación del destino. No abre la base, no toma lease, no escribe ni autoriza backups. `backup_candidate` es un filtro conservador, no una prueba de idoneidad; no se acredita soporte físico local, ACL, capacidad de snapshot ni cifrado. `backup_authorized=false` siempre. No se cambia SQLite v10; se corrige el mensaje de upgrade que indicaba v8.
+
+Pruebas: `python -B scripts/validation/f01_storage_diagnostic.py` y `cargo test --locked -p ai-daemon storage_diagnostic` (Rust pendiente). ADR-041, D241–D242.

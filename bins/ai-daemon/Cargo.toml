@@ -12,6 +12,9 @@ ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fs2.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
