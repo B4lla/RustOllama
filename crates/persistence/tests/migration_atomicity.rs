@@ -72,3 +72,29 @@ async fn late_migration_conflict_rolls_back_intermediate_schema_and_version() ->
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn equal_job_projection_with_different_legacy_history_is_not_clear() -> TestResult {
+    use ai_domain::{JobId, OwnerId};
+    let a = private_dir()?;
+    let b = private_dir()?;
+    legacy(a.path(), 10).await?;
+    let pool = connect(a.path(), false).await?;
+    sqlx::query("INSERT INTO maintenance_job VALUES('job','integrity_check','cancelled',100,110,NULL)")
+        .execute(&pool).await?;
+    pool.close().await;
+    Instance::upgrade(a.path()).await?;
+    let mut current = Instance::open(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    for db in [&mut current, &mut candidate] { db.bind_local_owner(42, &owner).await?; }
+    let job = JobId::parse("job")?;
+    candidate.queue_check_job(&job, 100).await?;
+    candidate.cancel_check_job(&job, 110).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(report.job_terminal_mismatches, 0);
+    assert_eq!(report.job_history_mismatches, 1);
+    assert!(!report.metadata_clear());
+    assert!(!report.restore_authorized());
+    Ok(())
+}

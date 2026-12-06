@@ -1,6 +1,6 @@
 //! Offline two-instance comparison. Labels and UID equality are not proof of
 //! common lineage. Results never authorize restore or publication.
-use crate::{CheckJob, CheckJobState, Instance, Result, StoreError, maintenance::decode_job, storage::integrity};
+use crate::{CheckJob, CheckJobState, Instance, Result, StoreError, maintenance::decode_job, storage::integrity_on};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Laboratory ceiling; reject rather than silently truncate either inventory.
@@ -75,10 +75,11 @@ fn label(id: &str) -> bool { ai_domain::OwnerId::parse(id).is_ok() }
 async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     // Both instances already hold their own cooperative directory leases.
     // Verify known tables and semantic integrity before capturing metadata.
-    integrity(&instance.pool).await?;
     let mut tx = instance.pool.begin().await?;
+    integrity_on(&mut tx).await?;
     let schema: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
     if schema != crate::storage::SCHEMA { return Err(StoreError::UnsupportedSchema(schema)); }
+    crate::backup_inventory::verify_inventory(&mut tx, schema).await?;
     let binding: (i64, String) = sqlx::query_as("SELECT linux_uid,owner_id FROM local_owner WHERE singleton=1")
         .fetch_optional(&mut *tx).await?.ok_or(StoreError::RestoreAuditUnavailable)?;
     if u32::try_from(binding.0).is_err() || !label(&binding.1) { return Err(StoreError::Integrity); }

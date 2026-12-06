@@ -160,7 +160,7 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
     }
     Ok(())
 }
-async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
+pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
     verify_schema_on(conn).await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *conn).await?;
     // Bound diagnostic output: only the first integrity error is needed.
