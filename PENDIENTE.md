@@ -8,6 +8,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] **F00, formato:** corregidas las diferencias de rustfmt en un cambio mecánico y verificado `cargo fmt --all -- --check`.
 - [x] **F00, build y smoke locales:** los scripts oficiales completaron lockfile, formato, Clippy, pruebas Rust, build release, árbol de features y `doctor --json` en Windows x64 y Linux x64 bajo WSL2. CI remota pendiente. Evidencia en `VALIDATION.md`.
 - [x] **F00a, fixtures:** generación real con `ai-cli perf fixtures` y verificación de tamaños y recuentos en Windows. Prototipos y mediciones pendientes.
+- [x] **F00a/F00b, preflight de UI:** fijados GPUI y Floem para el spike, inventariadas las dependencias de Windows y ejecutado el probe UI Automation con ambos. GPUI expuso el texto de prueba y Floem abrió su ventana sin exponer el elemento. Evidencia y comandos en `benchmarks/ui-accessibility/README.md`.
 
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas e inventario v12. Las pruebas Rust/SQLx y las comprobaciones SQL independientes pasaron (ADR-053).
 - [ ] **Desarrollo residual 0.0.51:** scheduler de producto (recurrencia/TZDB/DST, revisión/ocurrencia/attempt, autorización, fencing, pausa, motivos de vencimiento, reloj/suspensión, integración con daemon, leases y productores reales), identidad OS/app y autorización IPC/ACK, procesos huérfanos y árbol, UI/tray/autostart, ACL Windows y endurecimiento de almacenamiento/TOCTOU/sidecars, cifrado/vault/CAS, inventario autenticado y rotación automática, reconciliación autenticada y limpieza de staging huérfano, integración F02–F25. El timer fijo no es un servicio residente ni una autorización de agentes. Las ventanas bloquean copias de laboratorio incluso si terminales. F00a/F00b y dependencias del plan siguen abiertas.
@@ -243,7 +244,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Próximo incremento recomendado
 
-1. F00a/F00b. Fijar candidatos y licencias, implementar y medir el mismo spike con los fixtures verificados y completar auditoría upstream.
+1. F00a/F00b. Implementar los prototipos comparables con los fixtures verificados, medir el mismo recorrido y completar la auditoría transitiva y de redistribución. Verificar el árbol accesible real y registrar el límite observado de Floem.
 2. F00c. Completar los spikes de runtime y proveedor según acceso, dentro de las condiciones de PLAN.md.
 3. Terminar la aceptación de F00 y continuar F01 con autenticación, UI y restauración de producto antes de integrar F02. Registrar las excepciones opcionales definidas en el plan.
 

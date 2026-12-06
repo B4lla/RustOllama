@@ -7,6 +7,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Cargo metadata con lockfile y smoke de `doctor --json` aprobados en Windows y Linux. |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Generación real y recuentos verificados en Windows. Prototipos y benchmark pendientes. |
+| UI Automation en F00a | Probe de ventana separado para GPUI fijado y Floem 0.2.0 | Windows encontró el texto de prueba en GPUI. El cliente no encontró hijos en la ventana de Floem. Lector, prototipos y mediciones pendientes. |
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Los scripts oficiales pasaron localmente. GitHub Actions pendiente. |
 | Windows x64 / Linux x64 build | Rust 1.85.1 y lockfile fijados | Clippy, build release y smoke aprobados en ambos entornos. Linux probado en contenedor WSL2. |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |

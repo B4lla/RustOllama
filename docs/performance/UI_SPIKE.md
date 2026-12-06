@@ -20,6 +20,14 @@
 
 Capturar con ETW/WPR/WPA o herramienta equivalente, según instalación; distinguir proceso propio/hijos y memoria privada/compartida, no sumar páginas compartidas como únicas. No inventar p95 si tamaño muestral insuficiente. Registrar muestras crudas con fecha, comandos, hash de fixtures, errores y condiciones. En Linux usar PSS/RSS/cgroup cuando corresponda, no extrapolar al Windows objetivo.
 
+## Comprobaciones previas en Windows
+
+El inventario local del 6 de diciembre de 2026 registró Windows 11 Pro x64, build 26300, Ryzen 7 5800X, 34.276.794.368 bytes de memoria reportada y RTX 4070 con driver 32.0.16.1742. El equipo dispone de WPR y DXDiag. Resolución, DPI y plan de energía se verificarán en cada sesión de medición.
+
+Los probes de dependencias se resolvieron en manifiestos Cargo separados. Usaron `cargo generate-lockfile`, `cargo fetch --locked --target x86_64-pc-windows-msvc` y `cargo check --locked --offline --target x86_64-pc-windows-msvc`. GPUI fijado y Floem se enlazaron con Rust 1.100.1. Se versionaron los lockfiles de ambos ejecutables de prueba. [GPUI](../research/gpui.md) · [Floem](../research/floem.md).
+
+En Windows UI Automation, la ventana de GPUI expuso el texto de prueba y Floem abrió la ventana sin hijos reportados por el cliente UIA. Quedan la semántica de los controles del spike, la interacción con lector real y las mediciones. [Comandos del probe](../../benchmarks/ui-accessibility/README.md).
+
 ## Resultado (sin mediciones)
 
 | Métrica | GPUI | Floem | Objetivo propuesto §13 |

@@ -1,5 +1,19 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## F00a/F00b · preflight de candidatos nativos
+
+En Windows 11 x64, GPUI del commit `d62d34e7670e83f6972ce583a54530bab66e8d9e` y Floem 0.2.0 enlazaron y abrieron su ventana de prueba con Rust 1.100.1 y MSVC 14.44.
+
+| Comprobación | Resultado |
+|---|---|
+| GPUI fijado, `measure-uia.ps1` | PASS. Windows UI Automation encontró el nombre esperado y devolvió `ControlType.Text`. |
+| Floem 0.2.0, `measure-uia.ps1` | FAIL en exposición semántica. Ventana nativa encontrada, cero hijos directos y texto ausente de la búsqueda en descendientes. |
+| Compatibilidad del paquete GPUI 0.2.2 con Rust 1.85.1 | FAIL por E0658 en `ar_archive_writer 0.5.1`. La misma resolución pasó `cargo check` con 1.100.1. |
+| Compatibilidad del paquete Floem 0.2.0 con Rust 1.85.1 | PASS en `cargo check`. |
+| Manifiestos aislados de GPUI fijado y Floem, Rust 1.100.1 | PASS en `cargo fmt -- --check`, `cargo clippy --locked --offline -- -D warnings` y `cargo build --locked --offline` para Windows x64. |
+
+NOT RUN en este bloque: lector de pantalla, IME, DPI 150 %, rendimiento y prototipos completos de §13.2. [Reproducción](benchmarks/ui-accessibility/README.md).
+
 ## Validación integrada con Rust 1.85.1
 
 Se corrigieron avisos de Clippy sin modificar las reglas del validador. La prueba de actualización de v1 conservó la comprobación de rechazo de una segunda actualización y se alineó con la versión de destino v12. Siete pruebas de registro operativo y rechazo de IPC pasaron a ejecutarse con el reactor Tokio que necesitan los sockets del daemon.

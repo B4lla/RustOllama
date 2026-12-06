@@ -1,12 +1,12 @@
 # F00b — índice de investigación de upstream
 
-El plan §14 contiene investigación documental previa; no se ha repetido ni verificado su vigencia en esta entrega. No se han descargado repositorios, modelos ni runtimes. No se ha fijado ningún commit upstream. No se ha copiado código externo. No declarar licencias verificadas a partir de este índice.
+El plan §14 contiene la investigación documental previa. La revisión de UI ya tiene paquetes y commits identificados, con inventarios de dependencias para Windows. La evidencia de cada candidato se registra en su informe.
 
 Para cada candidato crear un informe individual con URL, commit/tag exacto, rutas fuente inspeccionadas, licencia/SPDX por componente y transitivas, issues relevantes, mantenimiento, patrón de reutilización, riesgo, decisión (reuse/adapt/reference/reject) y prueba/benchmark reproducible.
 
 | Proyecto | Revisar en fase correspondiente |
 |---|---|
-| Zed/GPUI, Lapce/Floem | F00a: UI, renderer, accesibilidad, licencia por crate |
+| [Zed/GPUI](gpui.md), [Lapce/Floem](floem.md) | F00a: UI, renderer, accesibilidad y licencias directas. Auditoría transitiva de textos y redistribución pendiente. |
 | Alacritty/portable-pty | F00/F05: ANSI, grid, scrollback, ConPTY y licencias |
 | Ollama, llama.cpp/GGML | F00b/c/F02: supervisor, RPC, eviction, flags reales y seguridad |
 | Jan, exo, Distributed Llama, netferencer | F00b/F20: patrones de UX, topología y comparativas, no importar stacks enteros |
