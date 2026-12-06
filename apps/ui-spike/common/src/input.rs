@@ -11,13 +11,14 @@ pub enum Motion { Left, Right, Up, Down, Home, End, DocumentStart, DocumentEnd }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key<'a> {
     Insert(&'a str), Paste(&'a str), Move(Motion, bool), Backspace, Delete,
-    SelectAll, Undo, Redo, Find, Line, Enter, Escape, Copy, Cut, PasteRequest,
+    SelectAll, Undo, Redo, Find, Line, Enter, Escape, Copy, Cut, PasteRequest, Indent, Outdent,
 }
 
 pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: bool, alt: bool) -> Option<Key<'a>> {
     if alt { return None; }
     if primary {
         return match name.to_ascii_lowercase().as_str() {
+            "]" => Some(Key::Indent), "[" => Some(Key::Outdent),
             "a" => Some(Key::SelectAll), "c" => Some(Key::Copy), "x" => Some(Key::Cut),
             "v" => Some(Key::PasteRequest), "f" => Some(Key::Find), "g" => Some(Key::Line),
             "z" if shift => Some(Key::Redo), "z" => Some(Key::Undo), "y" => Some(Key::Redo),
@@ -123,6 +124,45 @@ impl Input {
         Ok(())
     }
 }
+/// Keep leading whitespace and the current line ending when inserting a line.
+pub(crate) fn newline_indent(text: &str, at: usize) -> String {
+    let start = start_of(text, at);
+    let prefix: String = text[start..at].chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+    let ending = if text[at..].find('\n').is_some_and(|i| i > 0 && text.as_bytes()[at+i-1] == b'\r')
+        || (text[at..].find('\n').is_none() && text.contains("\r\n")) { "\r\n" } else { "\n" };
+    format!("{ending}{prefix}")
+}
+
+/// A single contiguous replacement for the selected physical lines. A range
+/// ending exactly at the next line start excludes that line.
+pub(crate) fn indent_change(text: &str, selection: Selection, outdent: bool) -> (Range<usize>, String, Selection) {
+    let r = selection.range();
+    let start = start_of(text, r.start);
+    let last = if !r.is_empty() && r.end == start_of(text, r.end) { r.end-1 } else { r.end };
+    let end = text[last..].find('\n').map_or(text.len(), |i| last+i+1);
+    let mut replacement = String::new();
+    let mut edits = Vec::new();
+    let mut offset = start;
+    let original = &text[start..end];
+    for line in original.split_inclusive('\n').chain(original.is_empty().then_some("")) {
+        let removed = if outdent { if line.starts_with('\t') { 1 } else { line.bytes().take(4).take_while(|&b| b == b' ').count() } } else { 0 };
+        let added = if outdent { 0 } else { 4 };
+        if added != 0 { replacement.push_str("    "); }
+        replacement.push_str(&line[removed..]);
+        edits.push((offset, removed, added));
+        offset += line.len();
+    }
+    let remap = |pos: usize| {
+        let mut mapped = pos as isize;
+        for &(at, removed, added) in &edits {
+            if pos < at { break; }
+            mapped += added as isize - removed.min(pos-at) as isize;
+        }
+        mapped.max(0) as usize
+    };
+    (start..end, replacement, Selection { anchor: remap(selection.anchor), head: remap(selection.head) })
+}
+
 pub(crate) fn history_command(key: Key<'_>) -> Option<EditCommand> {
     match key { Key::Undo => Some(EditCommand::Undo), Key::Redo => Some(EditCommand::Redo), _ => None }
 }
@@ -163,6 +203,24 @@ mod tests {
         assert_eq!(keyboard("z", None, true, true, false), Some(Key::Redo));
         assert_eq!(keyboard("x", Some("x"), false, false, true), None);
         assert_eq!(keyboard("é", Some("é"), false, false, false), Some(Key::Insert("é")));
+    }
+    #[test]
+    fn newline_indentation_preserves_whitespace_and_crlf() {
+        assert_eq!(newline_indent("  foo\r\nbar", 5), "\r\n  ");
+        assert_eq!(newline_indent("\tfoo", 4), "\n\t");
+        assert_eq!(newline_indent("  foo", 1), "\n ");
+    }
+    #[test]
+    fn indent_and_outdent_multiline_selection_are_atomic_ranges() {
+        let text = "a\n  b\nc";
+        let s = Selection { anchor: 0, head: 6 };
+        let (r, changed, selected) = indent_change(text, s, false);
+        assert_eq!(r, 0..6);
+        assert_eq!(changed, "    a\n      b\n");
+        assert_eq!(selected.head, 14);
+        let (r, changed, _) = indent_change("    a\n\tb\nc", Selection { anchor: 0, head: 9 }, true);
+        assert_eq!(r, 0..9);
+        assert_eq!(changed, "a\nb\n");
     }
     #[test]
     fn bounded_drafts_are_validated_without_mutation() {

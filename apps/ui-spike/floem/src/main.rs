@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -99,6 +99,47 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
             move |(_, block)| markdown_block(block, model),
         ).style(move |s| if raw { s.hide() } else { s.flex_col().width_full().row_gap(SPACE_SMALL as f64) }),
     )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
+}
+
+fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, model: RwSignal<Model>) -> impl IntoView {
+    let number = format!("{:05}", code.number);
+    let toggle = match (code.fold_end, code.collapsed) {
+        (Some(_), true) => "▸", (Some(_), false) => "▾", _ => " ",
+    };
+    let active = code.active;
+    let collapsed = code.collapsed;
+    let count = code.folded_count();
+    let limited = code.lexical_limited;
+    let spans = code.spans;
+    h_stack((
+        button(number).action(move || {
+            if let Some(action) = select { model.update(|m| { let _ = m.dispatch(action); }); }
+        }).disabled(move || select.is_none()).style(move |s| {
+            let p = model.with(|m| m.palette());
+            s.width(65.).color(color(if active { p.accent } else { p.muted })).background(color(p.surface))
+        }),
+        button(toggle).action(move || {
+            if let Some(action) = fold { model.update(|m| { let _ = m.dispatch(action); }); }
+        }).disabled(move || fold.is_none()).style(move |s| {
+            let p = model.with(|m| m.palette());
+            s.width(20.).color(color(p.muted)).background(color(p.surface))
+        }),
+        dyn_stack(
+            move || spans.iter().cloned().enumerate().collect::<Vec<_>>(),
+            |(i, _)| *i,
+            move |(_, span)| {
+                let style_span = span.clone();
+                label(move || span.text.clone()).style(move |s| {
+                    let (fg,bg) = style_span.colors(model.with(|m| m.palette()));
+                    s.color(color(fg)).background(color(bg))
+                })
+            },
+        ).style(|s| s.flex_row().min_width(0.)),
+        label(move || model.with(|m| format!("… {count} {}", m.text(Text::FoldedLines))))
+            .style(move |s| if collapsed { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
+        label(move || model.with(|m| m.text(Text::LexicalLimited)))
+            .style(move |s| if limited { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
+    )).style(|s| s.column_gap(SPACE_SMALL as f64).padding(SPACE_SMALL as f64))
 }
 
 fn editor_event(event: &Event, model: RwSignal<Model>) -> EventPropagation {
@@ -261,7 +302,9 @@ fn shell(model: Model) -> impl IntoView {
         move || model.with(|m| m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>()),
         |entry| entry.clone(),
         move |(row, mode)| {
-            if let Some(action) = row.action {
+            if let Some(code) = row.code {
+                code_line(code, row.fold_action, row.action, model).into_any()
+            } else if let Some(action) = row.action {
                 button(row.text).action(move || {
                     model.update(|m| { let _ = m.dispatch(action); });
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
@@ -300,7 +343,13 @@ fn shell(model: Model) -> impl IntoView {
     let secondary_rows = dyn_stack(
         move || model.with(|m| m.split_display().map_or_else(Vec::new, |p| p.rows.clone())),
         |row| row.clone(),
-        |row| label(move || row.text.clone()).style(|s| s.padding(SPACE as f64)),
+        move |row| {
+            if let Some(code) = row.code {
+                code_line(code, None, None, model).into_any()
+            } else {
+                label(move || row.text.clone()).style(|s| s.padding(SPACE as f64)).into_any()
+            }
+        },
     ).style(|s| s.flex_col().width_full());
     let secondary = v_stack((
         label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.heading_for(m.locale())))),

@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem};
 use std::{cell::Cell, io, rc::Rc};
 
@@ -78,6 +78,40 @@ fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Loc
     }
 }
 
+fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, locale: Locale, palette: Palette,
+    cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+    let mut number = div().id(("code-gutter", code.number)).w(px(65.))
+        .text_color(rgb(if code.active { palette.accent } else { palette.muted }))
+        .child(format!("{:05}", code.number));
+    if let Some(action) = select {
+        number = number.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+            if this.model.dispatch(action) { window.focus(&this.editor_focus); cx.notify(); }
+        }));
+    }
+    let mut toggle = div().id(("fold-toggle", code.number)).w(px(20.))
+        .child(match (code.fold_end, code.collapsed) {
+            (Some(_), true) => "▸", (Some(_), false) => "▾", _ => " ",
+        });
+    if let Some(action) = fold {
+        toggle = toggle.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+            if this.model.dispatch(action) { window.focus(&this.editor_focus); cx.notify(); }
+        }));
+    }
+    let gutter = div().flex().child(number).child(toggle);
+    let mut content = div().flex().min_w_0().children(code.spans.iter().map(|s| {
+        let (fg,bg) = s.colors(palette);
+        div().text_color(rgb(fg)).bg(rgb(bg)).child(s.text.clone())
+    }));
+    if code.collapsed {
+        content = content.child(div().text_color(rgb(palette.muted)).child(format!(" … {} {}", code.folded_count(), locale.text(Text::FoldedLines))));
+    }
+    let mut line = div().flex().items_center().gap(px(SPACE_SMALL)).child(gutter).child(content);
+    if code.lexical_limited {
+        line = line.child(div().text_color(rgb(palette.muted)).child(locale.text(Text::LexicalLimited)));
+    }
+    line
+}
+
 fn page_view(page: &Display, id: &'static str, palette: Palette, mode: ChatMode, locale: Locale, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
     div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().gap(px(SPACE_SMALL))
         .children(page.rows.iter().map(|row| {
@@ -89,14 +123,17 @@ fn page_view(page: &Display, id: &'static str, palette: Palette, mode: ChatMode,
             };
             let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
                 .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg));
-            let item = if let Some(message) = &row.chat {
+            let item = if let Some(code) = &row.code {
+                item.child(code_line(code, row.fold_action, row.action, locale, palette, cx))
+            } else if let Some(message) = &row.chat {
                 item.child(chat_message(message, row.index, mode, locale, palette))
             } else if let Some(spans) = &row.terminal {
                 item.child(div().flex().children(spans.iter().map(|span| {
                     div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())
                 })))
             } else { item.child(row.text.clone()) };
-            if let Some(action) = row.action {
+            if row.code.is_some() { item }
+            else if let Some(action) = row.action {
                 item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                     if this.model.dispatch(action) { cx.notify(); }
                 }))

@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, undécimo incremento sin ejecución:** cache léxica acotada por revisión, colores de sintaxis Rust, selección/coincidencias y cursor textual sobre líneas, plegado dentro de página con revelado al navegar, sangría de líneas y autoindentación en ambos adapters. Siete tests comunes escritos. Sin parser completo ni virtualización real.
+
 - **F00a UI, décimo incremento sin ejecución:** editor por teclado en GPUI/Floem con selección UTF-8 por pestaña, movimientos, borrado/inserción, portapapeles explícito, undo/redo, búsqueda libre y salto de línea. Preview del cursor, límites y siete tests escritos. Pendiente IME, selección visual completa y verificación real.
 
 - **F00a UI, noveno incremento sin ejecución:** chat indexado por offsets, salto primera/última página, modo Markdown/source y roles localizados; render nativo de encabezados, listas, citas, código y estilos inline en GPUI/Floem; fixtures variados, límites y fallback explícito. Once tests comunes y uno del generador escritos. Sin DB de producto, red ni acciones de Markdown.

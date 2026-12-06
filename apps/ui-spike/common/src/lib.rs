@@ -15,6 +15,8 @@ pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, S
 mod diff;
 pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump};
 use diff::Diff;
+mod code_view;
+pub use code_view::{CodeKind, CodeLine, CodeSpan};
 mod input;
 pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
@@ -103,6 +105,7 @@ pub enum Action {
     MatchStep { token: SourceToken, generation: u64, selected: usize, forward: bool },
     ClearFind { token: SourceToken, generation: u64 },
     GoToLine { token: SourceToken, line: usize },
+    ToggleFold { token: SourceToken, line: usize, collapsed: bool },
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme),
@@ -119,6 +122,8 @@ pub struct Row {
     pub diff: Option<DiffLine>,
     pub terminal: Option<Vec<TerminalSpan>>,
     pub chat: Option<ChatMessage>,
+    pub code: Option<CodeLine>,
+    pub fold_action: Option<Action>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +159,11 @@ impl Display {
         }
         if self.panel == Panel::Overview { return locale.text(Text::Idle).into(); }
         if self.rows.is_empty() { return locale.text(Text::Empty).into(); }
+        let end = if self.panel == Panel::Source {
+            self.rows.last().map_or(self.start, |row| row.index+1+row.code.as_ref().map_or(0, CodeLine::folded_count))
+        } else { self.start + self.rows.len() };
         format!("{} {}–{} · {}", locale.text(Text::Rows), self.start + 1,
-            self.start + self.rows.len(), locale.text(if self.has_more { Text::More } else { Text::End }))
+            end, locale.text(if self.has_more { Text::More } else { Text::End }))
     }
 }
 
@@ -570,6 +578,12 @@ impl Model {
             Action::Split { generation, command } => return self.apply_split(generation, command),
             Action::Find { token, query } => return self.find_text(token, query.text()).is_ok(),
             Action::GoToLine { token, line } => return self.goto_line(token, line).is_ok(),
+            Action::ToggleFold { token, line, collapsed } => {
+                if self.source_token() != Some(token) || !self.display.rows.iter().any(|r| r.fold_action == Some(action)) { return false; }
+                let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
+                if !tab.toggle_fold(line, collapsed) { return false; }
+                (Panel::Source, self.display.start)
+            }
             Action::MatchStep { token, generation, selected, forward } if self.source_token() == Some(token) => {
                 let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
                 let Some(search) = tab.search.as_mut() else { return false; };
@@ -720,15 +734,41 @@ impl Model {
                 read_page(BufReader::new(file.take(MAX_FILE_BYTES+1)), start, MAX_SOURCE_LINES, plain_row)?
             }
         };
-        if interactive && matches!(&tab.content, Content::Text(_)) {
+        if let Content::Text(buffer) = &tab.content {
             let token = tab.token();
+            let text = buffer.text();
+            let collapsed = if interactive { tab.collapsed.as_slice() } else { &[] };
+            rows.retain(|row| !tab.syntax.hiding(collapsed, row.index+1));
+            let mut offset = input::line_start(text, start+1).unwrap_or(text.len());
+            let mut physical = start+1;
             for row in &mut rows {
-                let line = row.index + 1;
-                let marker = if tab.selected_line == Some(line) { "▶ " }
-                    else if tab.search.as_ref().is_some_and(|s| s.contains_line(line)) { "· " }
-                    else { "  " };
-                row.text = format!("{marker}{}", row.text);
-                row.action = Some(Action::GoToLine { token, line });
+                let line = row.index+1;
+                while physical < line {
+                    offset += text[offset..].find('\n').map_or(text.len()-offset, |i| i+1);
+                    physical += 1;
+                }
+                let raw_end = text[offset..].find('\n').map_or(text.len(), |i| offset+i);
+                let end = if raw_end > offset && text.as_bytes()[raw_end-1] == b'\r' { raw_end-1 } else { raw_end };
+                let matches = if interactive {
+                    tab.search.as_ref().map_or_else(Vec::new, |search| {
+                        let first = search.matches.partition_point(|m| m.line < line);
+                        search.matches[first..].iter().take_while(|m| m.line == line)
+                            .map(|m| offset+m.start..offset+m.end).collect()
+                    })
+                } else { Vec::new() };
+                let mut code = tab.syntax.line(line, offset, &text[offset..end],
+                    interactive.then_some(tab.selection), &matches, collapsed);
+                if !interactive { code.fold_end = None; }
+                if interactive {
+                    let marker = if tab.selected_line == Some(line) { "▶ " }
+                        else if !matches.is_empty() { "· " } else { "  " };
+                    row.text = format!("{marker}{}", row.text);
+                    row.action = Some(Action::GoToLine { token, line });
+                    if code.fold_end.is_some() {
+                        row.fold_action = Some(Action::ToggleFold { token, line, collapsed: code.collapsed });
+                    }
+                }
+                row.code = Some(code);
             }
         }
         Ok(Display { panel: Panel::Source, start, rows, has_more, error: None, source_name: Some(source.name()) })
@@ -803,7 +843,7 @@ fn read_page(mut reader: impl BufRead, start: usize, max_rows: usize,
 }
 
 fn plain_row(index: usize, text: String) -> io::Result<Row> {
-    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, terminal: None, chat: None })
+    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, terminal: None, chat: None, code: None, fold_action: None })
 }
 
 fn message_row(index: usize, line: String) -> io::Result<Row> {
@@ -815,14 +855,14 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
         .ok_or_else(|| invalid("unknown message role"))?;
     let text = data["text"].as_str().ok_or_else(|| invalid("missing message text"))?;
     let chat = ChatMessage::new(if role == "user" { ChatRole::User } else { ChatRole::Assistant }, text)?;
-    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, terminal: None, chat: Some(chat) })
+    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, terminal: None, chat: Some(chat), code: None, fold_action: None })
 }
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
     let mut spans = terminal::parse(&line)?;
     spans.insert(0, TerminalSpan { text: format!("{:05}  ", index + 1), color: TerminalColor::Default });
     let text = spans.iter().map(|span| span.text.as_str()).collect::<String>();
-    Ok(Row { index, text, action: None, diff: None, terminal: Some(spans), chat: None })
+    Ok(Row { index, text, action: None, diff: None, terminal: Some(spans), chat: None, code: None, fold_action: None })
 }
 
 /// Construct paths only from bounded numeric fixture IDs, never row labels.
@@ -862,14 +902,14 @@ fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> 
             if offset == 0 {
                 rows.push(Row { index,
                     text: format!("{} dir-{folder:03}", if open { "▾" } else { "▸" }),
-                    action: Some(Action::ToggleFolder(folder)), diff: None, terminal: None, chat: None });
+                    action: Some(Action::ToggleFolder(folder)), diff: None, terminal: None, chat: None, code: None, fold_action: None });
             } else {
                 let file = offset - 1;
                 let name = format!("file-{file:03}.rs");
                 let metadata = fs::symlink_metadata(path.join(&name))?;
                 if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
                 rows.push(Row { index, text: format!("    {name} · {} B", metadata.len()),
-                    action: Some(Action::OpenFile { folder, file }), diff: None, terminal: None, chat: None });
+                    action: Some(Action::OpenFile { folder, file }), diff: None, terminal: None, chat: None, code: None, fold_action: None });
             }
         }
         cursor = next;
@@ -928,6 +968,31 @@ mod tests {
         let row = message_row(0, r#"{"id":0,"role":"user","text":"código 日本語\nline 2"}"#.to_owned())?;
         assert_eq!(row.text, "user · 1\ncódigo 日本語\nline 2");
         assert_eq!(terminal_row(0, "\x1b[32mINFO\x1b[0m".to_owned())?.text, "00001  INFO");
+        Ok(())
+    }
+
+    #[test]
+    fn source_decoration_folding_navigation_and_revision_invalidation() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        fs::write(root.join("tree/dir-000/file-000.rs"), "fn main() {\n    let x = 1;\n    x;\n}\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::ToggleFolder(0)));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
+        let fold = m.display().rows[0].fold_action.ok_or_else(|| invalid("missing fold"))?;
+        assert!(m.dispatch(fold));
+        assert_eq!(m.display().rows.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0,3]);
+        assert!(!m.dispatch(fold));
+        m.goto_line(token, 2).map_err(|_| invalid("goto failed"))?;
+        assert_eq!(m.display().rows.len(), 4);
+        m.find_text(token, "let").map_err(|_| invalid("find failed"))?;
+        let code = m.display().rows[1].code.as_ref().ok_or_else(|| invalid("missing code"))?;
+        assert!(code.spans.iter().any(|s| s.selected && s.matched && s.text == "let"));
+        assert!(m.keyboard_input(token, Key::Insert("const")));
+        assert!(!m.dispatch(fold));
         Ok(())
     }
 

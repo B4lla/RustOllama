@@ -2,6 +2,7 @@
 use super::{Source, MAX_LINE_BYTES, search::{Search, SourceToken, line_count}};
 use std::ops::Range;
 use crate::input::{self, Selection, Key, Input};
+use crate::code_view::Syntax;
 
 pub const MAX_TABS: usize = 8;
 pub const MAX_BUFFER_BYTES: usize = 64 * 1024;
@@ -128,6 +129,8 @@ pub(crate) struct Tab {
     search_generation: u64,
     pub selection: Selection,
     pub input: Input,
+    pub syntax: Syntax,
+    pub collapsed: Vec<usize>,
 }
 impl Tab {
     pub fn token(&self) -> SourceToken { SourceToken { tab: self.id, revision: self.revision } }
@@ -147,6 +150,7 @@ impl Tab {
         }
         self.search_generation = generation;
         self.search = Some(search);
+        if let Some(line) = self.selected_line { self.reveal(line); }
         Ok(self.selected_line)
     }
     pub fn goto(&mut self, token: SourceToken, line: usize) -> Result<(), EditError> {
@@ -157,6 +161,7 @@ impl Tab {
         if let Content::Text(buffer) = &self.content {
             if let Some(start) = input::line_start(buffer.text(), line) { self.selection = Selection::collapsed(start); }
         }
+        self.reveal(line);
         Ok(())
     }
     fn clear_navigation(&mut self) {
@@ -164,6 +169,25 @@ impl Tab {
         self.selected_line = None;
         self.selection = Selection::default();
         self.input.reset();
+        self.collapsed.clear();
+    }
+    fn rebuild_syntax(&mut self) {
+        self.syntax = match &self.content { Content::Text(b) => Syntax::build(b.text()), _ => Syntax::default() };
+    }
+    pub fn reveal(&mut self, line: usize) { self.syntax.reveal(&mut self.collapsed, line); }
+    pub fn toggle_fold(&mut self, line: usize, expected: bool) -> bool {
+        let Some(fold) = self.syntax.fold(line) else { return false; };
+        if self.collapsed.contains(&line) != expected { return false; }
+        if expected { self.collapsed.retain(|&s| s != line); return true; }
+        // Do not conceal an active caret or selection. The row can be
+        // collapsed after moving the selection outside the fold body.
+        let Content::Text(buffer) = &self.content else { return false; };
+        let r = self.selection.range();
+        let a = input::page_line(buffer.text(), r.start);
+        let b = input::page_line(buffer.text(), r.end);
+        if a <= fold.end && b > fold.start { return false; }
+        self.collapsed.push(line);
+        true
     }
     pub fn selection_text(&self) -> Option<&str> {
         let Content::Text(buffer) = &self.content else { return None; };
@@ -193,9 +217,15 @@ impl Tab {
                 self.selection = Selection::collapsed(at);
             }
             Key::Enter => {
-                let at = range.start + 1;
-                self.replace(token.revision, range, "\n")?;
+                let value = input::newline_indent(text, range.start);
+                let at = range.start + value.len();
+                self.replace(token.revision, range, &value)?;
                 self.selection = Selection::collapsed(at);
+            }
+            Key::Indent | Key::Outdent => {
+                let (range, value, selection) = input::indent_change(text, self.selection, key == Key::Outdent);
+                self.replace(token.revision, range, &value)?;
+                self.selection = selection;
             }
             Key::Backspace | Key::Delete | Key::Cut => {
                 let range = if key == Key::Cut { range } else { self.selection.deletion(text, key == Key::Backspace) };
@@ -212,6 +242,7 @@ impl Tab {
         let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
         let line = input::page_line(buffer.text(), self.selection.head);
         self.selected_line = Some(line);
+        self.reveal(line);
         Ok(line)
     }
     pub fn select_match(&mut self, found: crate::Match) {
@@ -220,6 +251,7 @@ impl Tab {
                 self.selection = Selection { anchor: start+found.start, head: start+found.end };
             }
         }
+        self.reveal(found.line);
     }
     pub fn dirty(&self) -> bool {
         matches!(&self.content, Content::Text(b) if b.dirty())
@@ -235,6 +267,7 @@ impl Tab {
         if !operation(buffer)? { return Ok(false); }
         self.revision = next;
         self.clear_navigation();
+        self.rebuild_syntax();
         self.start = 0;
         Ok(true)
     }
@@ -260,6 +293,7 @@ impl Tab {
             self.revision = self.revision.checked_add(1).ok_or_else(|| std::io::Error::other("revision exhausted"))?;
             self.content = loaded.into();
             self.clear_navigation();
+            self.rebuild_syntax();
         }
         self.start = 0;
         self.external_change = false;
@@ -283,7 +317,8 @@ impl Tabs {
         if self.get(source).is_some() { return Ok(()); }
         if !self.can_open(source) { return Err(EditError::Limit); }
         self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
-        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), input: Input::default() });
+        let syntax = match &loaded { Loaded::Text(text) => Syntax::build(text), _ => Syntax::default() };
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), input: Input::default(), syntax, collapsed: Vec::new() });
         Ok(())
     }
     pub fn close(&mut self, id: u64) -> Result<Option<Source>, EditError> {
