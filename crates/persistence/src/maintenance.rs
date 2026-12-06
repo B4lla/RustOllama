@@ -72,6 +72,14 @@ impl Instance {
             .bind(integer(at_ms)?).execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
+    /// Select a single queued fixed maintenance job in stable order. No claim
+    /// is implied: run_check_job still performs the durable conditional claim.
+    /// Call only under the trusted instance lease, after startup recovery.
+    pub async fn next_check_job(&self) -> Result<Option<JobId>> {
+        let raw: Option<String> = sqlx::query_scalar(include_str!("../queries/next_check_job.sql"))
+            .fetch_optional(&self.pool).await?;
+        raw.map(|id| JobId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()
+    }
     /// Execute the real existing integrity routine. Durable claim is committed
     /// before the check. A crash or failed result write leaves a running job for
     /// explicit recovery as unknown; a terminal ID cannot be executed again.

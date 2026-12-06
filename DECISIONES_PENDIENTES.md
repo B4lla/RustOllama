@@ -553,3 +553,12 @@ ADR-043. No se ha aprobado un formato de backup real ni una migración destructi
 ## F00/F01 — Integración 0.0.43
 
 ADR-044 concreta staging de inicialización y postflight transaccional sin nuevas decisiones de producto. D241/D246 mantienen pendientes limpieza segura de staging huérfano, durabilidad de publicación ante corte eléctrico, ACL Windows y evidencia de SQLx, proceso y disco; no se ha inferido una política de borrado. D212–D246 no se cierran. A1–A5 intactas.
+
+
+## F01 — Supervisor de mantenimiento 0.0.44
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D247 | IMPLEMENTACIÓN/EVIDENCIA | Supervisión de producto: estrategia OS de instancia única y lifecycle/huérfanos, árboles de procesos, identidad del binario, leases UI/jobs, configuración de deadlines/recursos, autostart/tray y aceptación Windows/Linux. Los límites de ADR-045 son defensivos de laboratorio, no SLA ni aprobación de ejecución genérica. D227–D228 siguen abiertas. |
+
+A1–A5 intactas, sin nuevos permisos externos. El worker sólo ejecuta el check interno ya aprobado explícitamente por operador local; no habilita jobs de terceros.

@@ -107,3 +107,24 @@ async fn explicit_v4_upgrade_preserves_existing_data() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn next_check_job_is_stable_and_never_selects_terminal_ids() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    let c = JobId::parse("c")?;
+    db.queue_check_job(&b, 200).await?;
+    db.queue_check_job(&a, 200).await?;
+    db.queue_check_job(&c, 100).await?;
+    assert_eq!(db.next_check_job().await?, Some(c.clone()));
+    db.cancel_check_job(&c, 300).await?;
+    assert_eq!(db.next_check_job().await?, Some(a.clone()));
+    assert_eq!(db.run_check_job(&a).await?, CheckJobState::Passed);
+    assert_eq!(db.next_check_job().await?, Some(b.clone()));
+    assert_eq!(db.run_check_job(&b).await?, CheckJobState::Passed);
+    assert_eq!(db.next_check_job().await?, None);
+    db.close().await;
+    Ok(())
+}

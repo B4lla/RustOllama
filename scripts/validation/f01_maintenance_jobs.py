@@ -32,6 +32,36 @@ class MaintenanceJobs(unittest.TestCase):
         return self.q('claim_check_job',(t,job)).rowcount
     def status(self, job='a', db=None):
         return self.q('check_job_status',(job,),db).fetchone()
+    def test_next_job_is_stable_and_excludes_terminal_ids(self):
+        self.migrate()
+        for job, time in [('b', 200), ('a', 200), ('old', 100), ('cancelled', 50)]:
+            self.queue(job, time)
+        self.q('cancel_check_job', (300, 'cancelled'))
+        self.assertEqual(self.q('next_check_job').fetchone(), ('old',))
+        self.claim('old', 300)
+        self.assertIsNone(self.q('next_check_job').fetchone())
+        self.q('finish_check_job', ('passed', 310, 'old', 300))
+        self.assertEqual(self.q('next_check_job').fetchone(), ('a',))
+        self.claim('a', 320)
+        self.q('finish_check_job', ('failed', 330, 'a', 320))
+        self.assertEqual(self.q('next_check_job').fetchone(), ('b',))
+        self.claim('b', 340)
+        self.q('recover_check_jobs', (350,))
+        self.assertIsNone(self.q('next_check_job').fetchone())
+
+    def test_reopened_queue_selects_only_unclaimed_jobs_after_crash(self):
+        self.migrate(); self.queue('a'); self.queue('b'); self.db.commit()
+        program = "import sqlite3,sys,os; db=sqlite3.connect(sys.argv[1]); db.execute(sys.argv[2],(110,'a')); db.commit(); os._exit(17)"
+        child = subprocess.run([sys.executable,'-c',program,str(self.path),sql('claim_check_job')],timeout=10)
+        self.assertEqual(child.returncode,17)
+        reopened = self.connect(); self.addCleanup(reopened.close)
+        self.assertIsNone(self.q('next_check_job', db=reopened).fetchone())
+        self.assertEqual(self.q('recover_check_jobs',(120,),reopened).rowcount,1)
+        reopened.commit()
+        self.assertEqual(self.q('next_check_job', db=reopened).fetchone(), ('b',))
+        self.assertEqual(self.status('a', db=reopened)[0], 'unknown')
+        self.assertEqual(self.q('claim_check_job',(130,'a'),reopened).rowcount,0)
+
     def test_migration_from_v4_preserves_grants_and_preferences(self):
         self.db.execute("UPDATE product_preference SET autostart_requested=1")
         self.db.execute("INSERT INTO local_owner VALUES(1,42,'alice')")

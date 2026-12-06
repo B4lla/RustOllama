@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.43 · F00/F01 integración, migración atómica y recuperación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.44 · F00/F01 supervisor de mantenimiento y recuperación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -31,7 +31,7 @@ cargo build --workspace --release --locked
 cargo run --locked -p ai-cli -- doctor --json
 ```
 
-No se garantiza que esta primera resolución compile: registrar cualquier error y revisar antes de modificar pins. Después, `bash scripts/validate.sh` (Linux) o `./scripts/validate.ps1` (PowerShell). CI hace bootstrap provisional si no hay lockfile, no demuestra aún reproducibilidad. Ejecutar `python scripts/validation/sqlite_contract.py` opcionalmente: Python solo valida SQL, no es una dependencia de ejecución.
+No se garantiza que esta primera resolución compile: registrar cualquier error y revisar antes de modificar pins. Después, `bash scripts/validate.sh` (Linux) o `./scripts/validate.ps1` (PowerShell). CI rechaza un lockfile ausente o no versionado; no demuestra aún reproducibilidad. Ejecutar `python scripts/validation/sqlite_contract.py` opcionalmente: Python solo valida SQL, no es una dependencia de ejecución.
 
 ### Daemon local (Linux, desde raíz)
 
@@ -547,3 +547,19 @@ Pruebas: `python -B scripts/validation/f01_storage_diagnostic.py` y `cargo test 
 - Inicialización con staging y publicación sin sobrescritura; upgrade valida integridad antes de commit en la misma conexión.
 - Pruebas SQLx de migraciones v1–v9 y rollback tardío; prueba de proceso real de lease y recuperación tras hard kill, escritas y no ejecutadas.
 - Validación independiente: `python -B scripts/validation/f00_f01_integration.py`. Requisitos de cierre: `docs/evidence/f00-f01-integration/closure.md`. No se ha cerrado F00/F01; no hay compilación ni aceptación de UI, identidad o backups.
+
+
+## F01 — Supervisor de mantenimiento 0.0.44
+
+Modo CLI opt-in para trabajos SQLite de integridad ya encolados. No habilita IPC de ejecución, scheduler, autostart ni procesos de terceros. En un checkout compilado y directorio privado de prueba:
+
+```sh
+cargo run --locked -p ai-daemon -- init .local-data
+cargo run --locked -p ai-daemon -- queue-check-job .local-data check-one
+cargo run --locked -p ai-daemon -- queue-check-job .local-data check-two
+cargo run --locked -p ai-daemon -- lab-supervise-maintenance .local-data
+cargo run --locked -p ai-daemon -- check-job-status .local-data check-one
+cargo run --locked -p ai-daemon -- check-job-status .local-data check-two
+```
+
+El hijo posee la lease, recupera estados interrumpidos y consume como máximo 128 checks por tanda. `pending=true` indica trabajo restante; no se reinician IDs terminales. EOF solicita parar entre trabajos y el padre espera, con timeout y kill del hijo directo si hace falta. Un crash no demuestra cancelación ni resultado; recuperación posterior marca `running` como `unknown`. Sin garantía de drenaje de un huérfano bloqueado ni árbol completo. Ver ADR-045 y `docs/evidence/f01-supervisor/closure.md`. Rust no ejecutado.
