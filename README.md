@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.54 · F01 fundación SQL transversal v14–17, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.55 · persistencia SQL de autoridad, contexto, catálogo y proveedores v18–22, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.55, sin ejecución:** v18 autoridad y journal de intents/aprobaciones; v19 ledger, recibos y compactación/undo; v20 adjuntos/derivados, fuentes/chunks y FTS5 efímero fuera de la DB principal; v21 instalaciones/skills/MCP/conectores, revisiones, cuentas, TTL y selección por ámbito; v22 cuentas de proveedor, capabilities, thread/turn y usage. 31 tablas y 156 objetos SQL nuevos. Cadena única v1–22, matriz legacy v1–21, postflight e inventario de backup/audit conservadores. 2 pruebas Rust y 6 fixtures SQL nuevos escritos, no ejecutados. Sin productores de producto ni cambios de autorización. Ver ADR-057 y `docs/persistence/MIGRATION_COVERAGE.md`.
 
 - **0.0.54, sin ejecución:** cuatro migraciones aditivas integradas: v14 CAS por owner/scope/namespace, leases y tombstones; v15 manifests, tags versionados y revisiones de workspace; v16 scheduler con job/revision/occurrence/attempt/grant_ref, idempotencia, pausas, reservas y retención de Unknown; v17 preguntas persistentes por run/session y respuestas versionadas. 14 tablas nuevas, 65 objetos SQL nuevos. Registro único de migraciones para init y upgrade explícito v1–v16; postflight transaccional, inventario de esquema por versión y bloqueo de backup/audit si hay filas nuevas. Sin productores de producto ni ejecución: 2 pruebas Rust nuevas, 5 pruebas SQL independientes nuevas y matriz legacy ampliada, todas pendientes de ejecución. Ver ADR-056, `docs/persistence/MIGRATION_COVERAGE.md` y `docs/evidence/f01-cross-phase-migrations/closure.md`. El CAS físico, los permisos y las restantes migraciones por dominio siguen pendientes.
 

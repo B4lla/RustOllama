@@ -611,3 +611,8 @@ ADR-055 desarrolla parcialmente D227/D228/D245/D247 y la base de F16. Las causas
 ## Fundación SQL transversal v14–17 (0.0.54)
 
 ADR-056 implementa DDL base según D27/D28/D70, D126–D129, F04b/F19c y §22.3 sin resolver sus gates. Scope usa IDs canónicos locales de F01, no identidad ni autorización. Retención de manifests conservadora por FK; sin GC físico. Jobs inicialmente pausados y nueva revisión sólo en pausa sin intento activo; no se migra una ocurrencia implícitamente. Fencing de fila/attempt no sustituye epochs autenticados. Las preguntas no alteran el FSM de run ni autorizan herramientas. Datos históricos no se importan de los laboratorios. Nuevos dominios bloquean backup/audit de fixtures con cualquier fila. Falta resolver integración, seguridad, retención y esquemas específicos restantes; inventario en `docs/persistence/MIGRATION_COVERAGE.md`. A1–A5 intactas, D212–D247 abiertas. Sin nuevas decisiones de producto ni ejecución.
+
+
+## SQL v18–22 (0.0.55)
+
+ADR-057 desarrolla DDL base de D40–D82, D133–D139 y F12–F14. Se exige aprobación explícita para dispatch de laboratorio, no cambia default de lectura de producto; se mantienen pendientes autenticación, policy efectiva, revocación y leases. FTS5 se mantiene efímero en memoria y fuera del inventario de estado para no persistir plaintext nuevo; falta autorización, integración y prueba de soporte real. Cuenta de proveedor API facturable no puede ligarse a sesión/turn; no habilita gasto ni presupone cuota. Los manifests, refs e IDs de cuenta no son autoridad ni credenciales. Retención conservadora y backup/audit fail closed. No se importan datos de labs ni se cambia A1–A5. D212–D247 abiertas. Ver cobertura SQL actualizada.

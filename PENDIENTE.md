@@ -1,8 +1,13 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.54: fundación SQL transversal v14–17 (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.55: persistencia SQL transversal v18–22 (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.55: DDL base v18–22, registro integrado, checks de integridad, inventario de objetos y columnas, FTS5 efímero de laboratorio y guard de copias; 31 tablas nuevas, 2 tests Rust y 6 SQL nuevos escritos. Ver ADR-057.
+- [ ] **Siguiente bloque SQL:** F15/F18/F19 DAG, delegación, memoria con consentimiento, nodos/inventario, leases y epochs, sync/deltas/patches/test jobs; F04/F08 roots/checkpoints, F11 previews y permisos, F02/F20 reservas, F21–F24 receipts y experimentos. Revisar también los huecos de los dominios ya iniciados según cobertura. No declarar cierre por DDL.
+- [ ] **Desarrollo residual v18–22:** evaluador de permisos e identidad efectiva, revocación/lease/auth; productores del ledger y retrieval, cifrado, CAS físico, política de borrado y FTS, skill/connector accounts y vault, adapters oficiales, budget de pago y cuotas, restore/reconcile. Las tablas vacías no habilitan ejecución.
+- [ ] **Validación 0.0.55:** todos los SQL y Rust pendientes; matriz legacy v1–v21, FTS5 real, rollback tardío, regresiones Linux/Windows. Ver `docs/evidence/f01-authority-context-catalog/closure.md`.
 
 - [x] 0.0.54: DDL base de v14–17 (CAS, revisiones y tags, scheduler, preguntas), registro de migraciones único, verificación de esquema e integridad, inventario y guard de backups/restore. 14 tablas nuevas. 2 pruebas Rust nuevas y 5 pruebas SQL nuevas escritas, no ejecutadas; matriz v1–v16 ampliada. Ver ADR-056.
 - [ ] **Siguiente bloque SQL:** completar persistencia de permisos/approval/audit (F05/F06), contexto/compactación y adjuntos/FTS (F07/F09), catálogo skills/MCP y toolsets (F10/F17), cuentas/usage (F12–F14), delegación/memoria/nodos/sync (F15/F18/F19) y receipts/experimentos (F20–F24) por dependencia y requisitos. La tabla de cobertura por fase, incluida la parte aún incompleta de F01/F03/F04/F06/F16, está en `docs/persistence/MIGRATION_COVERAGE.md`.
