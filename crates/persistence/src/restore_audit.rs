@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_RESTORE_AUDIT_ROWS: usize = 4096;
 type Terminal = (String, String, String, String, i64, i64);
 type Preference = (String, i64, String, String, String);
+type RunJournalEvent = (i64, i64, i64, i64, String, String);
+type JobJournalEvent = (i64, String, String, i64, Option<i64>);
+type RunJournalRow = (String, i64, i64, i64, i64, String, String);
+type JobJournalRow = (String, i64, String, String, i64, Option<i64>);
 type RunRow = (String, String, String, i64, i64, i64, Option<String>);
 #[derive(Debug, PartialEq, Eq)]
 struct RunProjection {
@@ -39,6 +43,8 @@ pub struct RestoreAudit {
     pub job_terminal_mismatches: usize,
     pub run_terminal_mismatches: usize,
     pub missing_preferences: usize,
+    pub run_history_mismatches: usize,
+    pub job_history_mismatches: usize,
     pub unfinished_runs: u64,
     pub autostart_requested: bool,
 }
@@ -49,6 +55,7 @@ impl RestoreAudit {
             && self.stale_preferences == 0 && self.active_grants == 0
             && self.pending_jobs == 0 && self.job_terminal_mismatches == 0
             && self.run_terminal_mismatches == 0 && self.missing_preferences == 0
+            && self.run_history_mismatches == 0 && self.job_history_mismatches == 0
             && self.unfinished_runs == 0 && !self.autostart_requested
     }
     pub fn restore_authorized(&self) -> bool { false }
@@ -61,6 +68,8 @@ struct Inventory {
     jobs: BTreeMap<String, CheckJob>,
     runs: BTreeMap<String, RunProjection>,
     active_grant_ids: BTreeSet<Terminal>,
+    run_history: BTreeMap<String, Vec<RunJournalEvent>>,
+    job_history: BTreeMap<String, Vec<JobJournalEvent>>,
 }
 fn label(id: &str) -> bool { ai_domain::OwnerId::parse(id).is_ok() }
 async fn inventory(instance: &mut Instance) -> Result<Inventory> {
@@ -133,6 +142,30 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     let grant_count = grant_rows.len();
     let active_grant_ids: BTreeSet<_> = grant_rows.into_iter().collect();
     if active_grant_ids.len() != grant_count { return Err(StoreError::Integrity); }
+    // Full stored metadata journals, not just the final projection. Bound the
+    // entire inventory; never report agreement on a truncated prefix.
+    let run_events: Vec<RunJournalRow> = sqlx::query_as(
+        "SELECT run_id,seq,timestamp_ms,version_major,version_minor,origin,state FROM run_event ORDER BY run_id,seq LIMIT ?")
+        .bind(limit).fetch_all(&mut *tx).await?;
+    let job_events: Vec<JobJournalRow> = sqlx::query_as(
+        "SELECT job_id,seq,source,state,recorded_ms,started_ms FROM maintenance_history ORDER BY job_id,seq LIMIT ?")
+        .bind(limit).fetch_all(&mut *tx).await?;
+    if run_events.len() > MAX_RESTORE_AUDIT_ROWS || job_events.len() > MAX_RESTORE_AUDIT_ROWS {
+        return Err(StoreError::RestoreAuditUnavailable);
+    }
+    let mut run_history: BTreeMap<String, Vec<RunJournalEvent>> = BTreeMap::new();
+    let mut job_history: BTreeMap<String, Vec<JobJournalEvent>> = BTreeMap::new();
+    for (id, seq, time, major, minor, origin, state) in run_events {
+        if !runs.contains_key(&id) { return Err(StoreError::Integrity); }
+        run_history.entry(id).or_default().push((seq,time,major,minor,origin,state));
+    }
+    for (id, seq, source, state, time, started) in job_events {
+        if !jobs.contains_key(&id) { return Err(StoreError::Integrity); }
+        job_history.entry(id).or_default().push((seq,source,state,time,started));
+    }
+    if run_history.len() != runs.len() || job_history.len() != jobs.len() {
+        return Err(StoreError::Integrity);
+    }
     let pending: (i64, i64, i64, i64) = sqlx::query_as(include_str!("../queries/restore_pending_counts.sql")).fetch_one(&mut *tx).await?;
     if usize::try_from(pending.0).ok() != Some(grant_count) { return Err(StoreError::Integrity); }
     tx.commit().await?;
@@ -140,7 +173,7 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     let terminals: BTreeSet<_> = terminals.into_iter().collect();
     let preferences: BTreeSet<_> = preferences.into_iter().collect();
     if sizes != (terminals.len(), preferences.len()) { return Err(StoreError::Integrity); }
-    Ok(Inventory { binding, terminals, preferences, pending, jobs, runs, active_grant_ids })
+    Ok(Inventory { binding, terminals, preferences, pending, jobs, runs, active_grant_ids, run_history, job_history })
 }
 fn terminal(job: &CheckJob) -> bool {
     matches!(job.state, CheckJobState::Passed | CheckJobState::Failed | CheckJobState::Cancelled | CheckJobState::Unknown)
@@ -177,6 +210,35 @@ fn run_terminal_mismatches(current: &BTreeMap<String, RunProjection>, candidate:
         _ => false,
     }).count()
 }
+/// A quarantined run may append exactly the event emitted by restore SQL.
+/// Any changed prefix, missing identity (even pending) or extra row counts.
+fn run_history_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
+    let ids: BTreeSet<_> = current.run_history.keys().chain(candidate.run_history.keys()).collect();
+    ids.into_iter().filter(|id| {
+        let (Some(a), Some(b), Some(old), Some(new)) = (current.run_history.get(*id),
+            candidate.run_history.get(*id), current.runs.get(*id), candidate.runs.get(*id)) else { return true; };
+        if a == b { return old != new; }
+        if !old.expected_quarantine(new) || b.len() != a.len() + 1 || !b.starts_with(a) { return true; }
+        b.last() != Some(&(new.last_seq, old.last_ms, 1, 0, "local".to_owned(), "interrupted".to_owned()))
+    }).count()
+}
+fn job_history_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
+    let ids: BTreeSet<_> = current.job_history.keys().chain(candidate.job_history.keys()).collect();
+    ids.into_iter().filter(|id| {
+        let (Some(a), Some(b), Some(old), Some(new)) = (current.job_history.get(*id),
+            candidate.job_history.get(*id), current.jobs.get(*id), candidate.jobs.get(*id)) else { return true; };
+        if a == b { return old != new; }
+        if !matches!((old.state,new.state), (CheckJobState::Queued,CheckJobState::Cancelled) | (CheckJobState::Running,CheckJobState::Unknown))
+            || old.created_ms != new.created_ms || old.updated_ms != new.updated_ms || old.started_ms != new.started_ms
+            || b.len() != a.len() + 1 || !b.starts_with(a) { return true; }
+        let seq = i64::try_from(b.len()).ok();
+        !b.last().is_some_and(|(n,source,state,time,started)| {
+            Some(*n) == seq && source == "transition" && state == new.state.as_str()
+                && u64::try_from(*time).ok() == Some(old.updated_ms)
+                && match started { Some(t) => u64::try_from(*t).ok().is_some_and(|v| Some(v) == old.started_ms), None => old.started_ms.is_none() }
+        })
+    }).count()
+}
 impl Instance {
     /// Inspect a trusted, isolated candidate against an explicitly supplied
     /// current authority. No writes, repairs, or claims of complete coverage.
@@ -199,6 +261,8 @@ impl Instance {
             pending_jobs: u64::try_from(jobs).map_err(|_| StoreError::Integrity)?,
             job_terminal_mismatches: job_terminal_mismatches(&authority.jobs, &candidate.jobs),
             run_terminal_mismatches: run_terminal_mismatches(&authority.runs, &candidate.runs),
+            run_history_mismatches: run_history_mismatches(&authority, &candidate),
+            job_history_mismatches: job_history_mismatches(&authority, &candidate),
             unfinished_runs: u64::try_from(runs).map_err(|_| StoreError::Integrity)?,
             autostart_requested: autostart == 1,
         })

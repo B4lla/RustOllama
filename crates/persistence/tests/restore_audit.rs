@@ -116,6 +116,7 @@ async fn restore_quarantines_all_pending_work_and_autostart() -> TestResult {
     assert!(!candidate.product_preferences().await?.autostart_requested);
     let audit = source.audit_restore_candidate(&mut candidate).await?;
     assert_eq!(audit.run_terminal_mismatches, 0);
+    assert_eq!((audit.run_history_mismatches, audit.job_history_mismatches), (0, 0));
     assert!(audit.metadata_clear());
     assert_eq!(source.status().await?.interrupted_count, 0);
     assert!(source.product_preferences().await?.autostart_requested);
@@ -247,5 +248,41 @@ async fn missing_current_preference_is_not_metadata_agreement() -> TestResult {
     assert_eq!((report.stale_preferences, report.missing_preferences), (0, 1));
     assert!(!report.metadata_clear());
     assert!(!report.restore_authorized());
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_terminal_projection_does_not_hide_changed_run_prefix() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    for db in [&mut current, &mut candidate] {
+        db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+        db.append_event(&event("same", 1, RunState::Queued)?).await?;
+    }
+    current.append_event(&event("same", 2, RunState::Preparing)?).await?;
+    candidate.append_event(&event("same", 2, RunState::Model)?).await?;
+    for db in [&mut current, &mut candidate] { db.append_event(&event("same", 3, RunState::Completed)?).await?; }
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(report.run_terminal_mismatches, 0);
+    assert_eq!(report.run_history_mismatches, 1);
+    assert!(!report.metadata_clear());
+    Ok(())
+}
+
+#[tokio::test]
+async fn absent_pending_histories_prevent_agreement() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    for db in [&mut current, &mut candidate] { db.bind_local_owner(42, &OwnerId::parse("alice")?).await?; }
+    current.append_event(&event("pending", 1, RunState::Queued)?).await?;
+    current.queue_check_job(&JobId::parse("pending-job")?, 100).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!((report.run_terminal_mismatches, report.job_terminal_mismatches), (0, 0));
+    assert_eq!((report.run_history_mismatches, report.job_history_mismatches), (1, 1));
+    assert!(!report.metadata_clear());
     Ok(())
 }
