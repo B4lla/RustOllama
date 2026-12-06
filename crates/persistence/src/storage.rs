@@ -79,6 +79,21 @@ fn validate_db_files(dir: &Path) -> Result<bool> {
     }
     regular_if_exists(&dir.join(DATABASE))
 }
+/// A standalone snapshot must not share a basename with SQLite companion
+/// files. Do not follow, delete or reuse companions (even an empty one).
+fn require_no_companions(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match fs::symlink_metadata(PathBuf::from(name)) {
+            Ok(_) => return Err(StoreError::UnsafePath),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn ensure_new_db(dir: &Path) -> Result<()> {
     if validate_db_files(dir)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -404,7 +419,12 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(parent)?;
     if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
-    let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    require_no_companions(destination)?;
+    // Keep SQLite's temporary main file and any rollback/WAL companions inside
+    // a dedicated directory. RAII cleanup owns only this newly created staging
+    // directory, never files adjacent to the final backup name.
+    let staging = tempfile::Builder::new().prefix(".snapshot-").tempdir_in(parent)?;
+    let temporary = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
     let path: &Path = temporary.as_ref();
     let name = path.to_str().ok_or(StoreError::UnsafePath)?;
     // The target is an empty temporary file. VACUUM INTO produces a transactionally
@@ -461,7 +481,16 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
     }.await;
     check.close().await;
     result?;
+    // All SQLite pools are closed before publication. A surviving companion
+    // or unknown file means the copy is not proven standalone.
+    require_no_companions(path)?;
+    let mut entries = fs::read_dir(staging.path())?;
+    if entries.next().transpose()?.is_none() || entries.next().transpose()?.is_some() {
+        return Err(StoreError::Integrity);
+    }
+    if !regular_if_exists(path)? { return Err(StoreError::Integrity); }
     OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
+    require_no_companions(destination)?;
     temporary.persist_noclobber(destination).map_err(|error| error.error)?;
     Ok(())
 }
@@ -471,7 +500,10 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
 pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
     let _lease = lease(dir)?;
     ensure_new_db(dir)?;
+    let source_parent = source.parent().ok_or(StoreError::UnsafePath)?;
+    private_directory(source_parent)?;
     if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
+    require_no_companions(source)?;
     let source_pool = connect(source, true).await?;
     let result = async {
         integrity(&source_pool).await?;

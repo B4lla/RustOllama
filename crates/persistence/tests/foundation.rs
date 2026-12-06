@@ -173,3 +173,45 @@ async fn rejects_public_directory_and_symlink_database() -> TestResult {
     assert_eq!(fs::read(&file)?, b"sentinel");
     Ok(())
 }
+
+#[tokio::test]
+async fn snapshot_refuses_destination_companions_without_touching_them() -> TestResult {
+    let source = private_dir()?;
+    let copies = private_dir()?;
+    let db = Instance::initialize(source.path()).await?;
+    let destination = copies.path().join("snapshot.sqlite3");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = copies.path().join(format!("snapshot.sqlite3{suffix}"));
+        fs::write(&sidecar, b"unrelated")?;
+        assert!(matches!(db.backup(&destination).await, Err(StoreError::UnsafePath)));
+        assert_eq!(fs::read(&sidecar)?, b"unrelated");
+        assert!(!destination.exists());
+        fs::remove_file(sidecar)?;
+    }
+    db.backup(&destination).await?;
+    assert_eq!(fs::read_dir(copies.path())?.count(), 1);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_refuses_source_companions_without_touching_them() -> TestResult {
+    let source = private_dir()?;
+    let copies = private_dir()?;
+    let target = private_dir()?;
+    let db = Instance::initialize(source.path()).await?;
+    let snapshot = copies.path().join("snapshot.sqlite3");
+    db.backup(&snapshot).await?;
+    db.close().await;
+    let companion = copies.path().join("snapshot.sqlite3-wal");
+    fs::write(&companion, b"untrusted companion")?;
+    assert!(matches!(restore_new(&snapshot, target.path()).await, Err(StoreError::UnsafePath)));
+    assert_eq!(fs::read(&companion)?, b"untrusted companion");
+    assert!(!target.path().join("state.sqlite3").exists());
+    fs::remove_file(companion)?;
+    restore_new(&snapshot, target.path()).await?;
+    assert!(target.path().join("state.sqlite3").exists());
+    assert!(!fs::read_dir(target.path())?.filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(".snapshot-")));
+    Ok(())
+}
