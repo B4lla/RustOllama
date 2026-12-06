@@ -2,7 +2,7 @@ use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError}
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 12] = [
+const MIGRATIONS: [&str; 13] = [
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
     include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
@@ -10,6 +10,7 @@ const MIGRATIONS: [&str; 12] = [
     include_str!("../migrations/0009_run_session.sql"), include_str!("../migrations/0010_owner_preferences.sql"),
     include_str!("../migrations/0011_maintenance_history.sql"),
     include_str!("../migrations/0012_maintenance_windows.sql"),
+    include_str!("../migrations/0013_maintenance_cancel_reason.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -40,14 +41,14 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..12 {
+    for version in 1..13 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 12);
+        assert_eq!(db.status().await?.schema_version, 13);
         assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
         db.close().await;
     }
@@ -93,9 +94,28 @@ async fn equal_job_projection_with_different_legacy_history_is_not_clear() -> Te
     candidate.queue_check_job(&job, 100).await?;
     candidate.cancel_check_job(&job, 110).await?;
     let report = current.audit_restore_candidate(&mut candidate).await?;
-    assert_eq!(report.job_terminal_mismatches, 0);
+    assert_eq!(report.job_terminal_mismatches, 1);
     assert_eq!(report.job_history_mismatches, 1);
     assert!(!report.metadata_clear());
     assert!(!report.restore_authorized());
+    Ok(())
+}
+
+#[tokio::test]
+async fn v12_cancelled_jobs_retain_unknown_cause_after_upgrade() -> TestResult {
+    use ai_domain::JobId;
+    use ai_persistence::CheckCancelReason;
+    let dir = private_dir()?;
+    legacy(dir.path(), 12).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("INSERT INTO maintenance_job(job_id,kind,state,created_ms,updated_ms) VALUES('old','integrity_check','queued',100,100)").execute(&pool).await?;
+    sqlx::query(include_str!("../queries/cancel_check_job.sql")).bind(110_i64).bind("old").execute(&pool).await?;
+    pool.close().await;
+    Instance::upgrade(dir.path()).await?;
+    let db = Instance::open(dir.path()).await?;
+    let job = db.check_job_status(&JobId::parse("old")?).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(job.cancel_reason, Some(CheckCancelReason::Unknown));
+    assert_eq!(job.updated_ms, 110);
+    db.close().await;
     Ok(())
 }

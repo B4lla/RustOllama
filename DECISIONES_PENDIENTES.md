@@ -601,3 +601,8 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ## F01 — Inventario consistente de cola 0.0.52
 
 ADR-054 avanza parcialmente D18/D125–D130/D227/D228/D247 sin nueva decisión de producto: snapshot local de una transacción, no prueba de ejecución ni autorización. El drenaje de vencidos usa las cotas existentes de lote; no define política de recurrencia, motivos persistentes ni SLA. D212–D247 permanecen abiertas. A1–A5 intactas.
+
+
+## F01 — Motivos de cancelación 0.0.53
+
+ADR-055 desarrolla parcialmente D227/D228/D245/D247 y la base de F16. Las causas se limitan a operaciones de laboratorio ya existentes; NULL histórico se interpreta desconocido, no se infiere quién canceló. La auditoría distingue cuarentena de cancelación manual; las copias anteriores a v13 con motivos desconocidos pueden requerir revisión. No se autoriza restauración de producto ni se define una política de missed/retry para agentes. D212–D247 abiertas. A1–A5 intactas.

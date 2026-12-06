@@ -101,7 +101,7 @@ async fn explicit_v4_upgrade_preserves_existing_data() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(4))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 12);
+    assert_eq!(db.status().await?.schema_version, 13);
     assert!(db.product_preferences().await?.autostart_requested);
     assert!(db.check_job_status(&JobId::parse("a")?).await?.is_none());
     db.close().await;
@@ -193,6 +193,8 @@ async fn journal_captures_fixed_attempt_and_restore_without_replay() -> TestResu
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].state, CheckJobState::Cancelled);
     assert_eq!(events[1].recorded_ms, 200); // restore preserves projection timestamp
+    assert_eq!(db.check_job_status(&pending).await?.ok_or(StoreError::Integrity)?.cancel_reason,
+        Some(ai_persistence::CheckCancelReason::RestoreQuarantine));
     db.close().await;
     Ok(())
 }
@@ -259,6 +261,8 @@ async fn scheduled_window_persists_and_expiry_is_terminal() -> TestResult {
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].state, CheckJobState::Cancelled);
     assert_eq!(history[1].recorded_ms, 300);
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.cancel_reason,
+        Some(ai_persistence::CheckCancelReason::WindowExpired));
     db.close().await;
     Ok(())
 }
@@ -378,6 +382,35 @@ async fn queue_snapshot_separates_temporal_eligibility_from_active_claim() -> Te
     assert_eq!((ready.running, ready.eligible), (0, 1));
     assert_eq!(ready.next_due, Some(waiting));
     assert!(matches!(db.check_queue_snapshot(u64::MAX).await, Err(StoreError::IntegerRange)));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_reason_is_terminal_and_invalid_transitions_are_rejected() -> TestResult {
+    use ai_persistence::CheckCancelReason;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("manual")?;
+    let pending = JobId::parse("pending")?;
+    db.queue_check_job(&job, 100).await?;
+    db.queue_check_job(&pending, 100).await?;
+    assert_eq!(db.check_job_status(&pending).await?.ok_or(StoreError::Integrity)?.cancel_reason, None);
+    db.cancel_check_job(&job, 120).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    for statement in [
+        "UPDATE maintenance_job SET cancel_reason='restore_quarantine' WHERE job_id='manual'",
+        "UPDATE maintenance_job SET state='cancelled' WHERE job_id='pending'",
+        "UPDATE maintenance_job SET state='cancelled',cancel_reason='window_expired' WHERE job_id='pending'",
+        "UPDATE maintenance_job SET state='cancelled',cancel_reason='restore_quarantine',updated_ms=130 WHERE job_id='pending'",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err());
+    }
+    pool.close().await;
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.cancel_reason, Some(CheckCancelReason::Operator));
+    assert_eq!(db.check_job_status(&pending).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
     db.close().await;
     Ok(())
 }

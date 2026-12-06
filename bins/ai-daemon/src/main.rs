@@ -149,11 +149,14 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed); }
                 } else if cmd == "cancel-check-job" {
                     db.cancel_check_job(&id, now_ms()?).await?;
-                    println!("state=cancelled");
+                    println!("state=cancelled cancel_reason=operator");
                 } else {
                     let status = db.check_job_status(&id).await?.ok_or(StoreError::JobTransition)?;
                     println!("state={} created_ms={} updated_ms={} started_ms={}", status.state.as_str(), status.created_ms,
                         status.updated_ms, status.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                    if let Some(reason) = status.cancel_reason {
+                        println!("cancel_reason={}", reason.as_str());
+                    }
                     if let Some(window) = db.check_job_window(&id).await? {
                         let eligibility = if status.state == CheckJobState::Queued { window.eligibility(now_ms()?) } else { "terminal_or_running" };
                         println!("not_before_ms={} expires_ms={} window={eligibility}", window.not_before_ms, window.expires_ms);
@@ -202,8 +205,9 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             db.close().await;
             let page = result?;
             for record in page.records {
-                println!("job={} state={} created_ms={} updated_ms={} started_ms={}", record.id.as_str(), record.job.state.as_str(),
-                    record.job.created_ms, record.job.updated_ms, record.job.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                println!("job={} state={} created_ms={} updated_ms={} started_ms={} cancel_reason={}", record.id.as_str(), record.job.state.as_str(),
+                    record.job.created_ms, record.job.updated_ms, record.job.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()),
+                    record.job.cancel_reason.map_or("none", |reason| reason.as_str()));
             }
             // Prefix distinguishes an empty next cursor from a valid ID such as 'none'.
             if let Some(next) = page.next { println!("next_job={}", next.as_str()); }

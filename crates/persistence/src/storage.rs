@@ -4,7 +4,8 @@ use sqlx::{SqliteConnection, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJo
 use std::{fs::{self, File, OpenOptions}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use sha2::{Digest, Sha256};
 
-pub(crate) const SCHEMA: i64 = 12;
+pub(crate) const SCHEMA: i64 = 13;
+const MIGRATION_13: &str = include_str!("../migrations/0013_maintenance_cancel_reason.sql");
 const MIGRATION_12: &str = include_str!("../migrations/0012_maintenance_windows.sql");
 const MIGRATION_11: &str = include_str!("../migrations/0011_maintenance_history.sql");
 const MIGRATION_10: &str = include_str!("../migrations/0010_owner_preferences.sql");
@@ -254,7 +255,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
     let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version").fetch_one(&mut *conn).await?;
-    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -315,6 +316,11 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
         let guards: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('maintenance_window_birth','maintenance_window_no_update','maintenance_window_no_delete','maintenance_window_claim_guard')").fetch_one(&mut *conn).await?;
         if guards != 4 { return Err(StoreError::Integrity); }
     }
+    if version >= 13 {
+        sqlx::query("SELECT cancel_reason FROM maintenance_job LIMIT 0").execute(&mut *conn).await?;
+        let guard: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='maintenance_cancel_reason_guard'").fetch_one(&mut *conn).await?;
+        if guard != 1 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
@@ -357,6 +363,10 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_window_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
+    if version >= 13 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_cancel_reason_integrity.sql")).fetch_one(&mut *conn).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -383,7 +393,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=12").execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=13").execute(&mut *tx).await?;
     integrity_on(&mut tx).await?;
     tx.commit().await?;
     Ok(())
@@ -453,7 +464,7 @@ impl Instance {
         let pool = connect(&path, false).await?;
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
     }
-    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11 lab database. Never migrates
+    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
@@ -467,7 +478,7 @@ impl Instance {
         }.await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) { return Err(StoreError::UnsupportedSchema(version)); }
+        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12) { return Err(StoreError::UnsupportedSchema(version)); }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
@@ -485,8 +496,9 @@ impl Instance {
             if actual < 9 { sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?; }
             if actual < 10 { sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?; }
             if actual < 11 { sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?; }
-            sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=12").execute(&mut *tx).await?;
+            if actual < 12 { sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?; }
+            sqlx::raw_sql(MIGRATION_13).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=13").execute(&mut *tx).await?;
             // Run all semantic checks against the uncommitted schema on the
             // SAME connection; on failure the transaction rolls back DDL/version.
             integrity_on(&mut tx).await?;
@@ -622,7 +634,9 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
             if version >= 4 {
                 sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
             }
-            if version >= 5 {
+            if version >= 13 {
+                sqlx::query(include_str!("../queries/restore_check_jobs_v13.sql")).execute(&mut *tx).await?;
+            } else if version >= 5 {
                 sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
             }
             let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;

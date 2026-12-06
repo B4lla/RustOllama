@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.52 · F01 inventario consistente de cola de mantenimiento, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.53 · F01 motivos persistentes de cancelación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.53, sin ejecución:** SQLite v13 añade motivo de cancelación atómico en la proyección terminal: operador, ventana vencida o cuarentena de restore; históricos sin motivo quedan desconocidos. CLI status/list, guard SQL, inventario de esquema y auditoría de restore actualizados. Upgrade explícito v1–v12 tras copia offline; restauraciones antiguas no inventan causas. Dos tests Rust nuevos y pruebas existentes ampliadas, no ejecutados. Sin nuevas dependencias, sin scheduler de producto. Ver ADR-055 y `docs/evidence/f01-cancel-reason/closure.md`.
 
 - **0.0.52, sin ejecución:** vista de cola coherente en una transacción SQLite con un único instante UTC, separa elegibles, futuras, vencidas, activas y candidato despachable. Nuevo comando offline `lab-check-queue <dir>`; el supervisor conserva la selección/claim existentes, drena vencimientos pendientes dentro del batch antes de dormir y genera un resumen consistente. Sin migración, nuevas dependencias, autorización, servicio residente ni recurrencia. Dos tests Rust de persistencia y un test de subproceso escritos, no ejecutados. Ver ADR-054 y `docs/evidence/f01-queue-snapshot/closure.md`.
 

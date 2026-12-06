@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class Integration(unittest.TestCase):
     def test_all_legacy_sql_migration_paths(self):
-        for version in range(1, 12):
+        for version in range(1, 13):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 db = sqlite3.connect(Path(tmp) / 'fixture.sqlite3')
                 try:
@@ -20,13 +20,13 @@ class Integration(unittest.TestCase):
                     db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(1, version + 1)) + f'\nPRAGMA user_version={version};\nCOMMIT;')
                     db.execute("INSERT INTO setting VALUES(0,'global','language','es')")
                     db.commit()
-                    db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(version + 1, 13)) + '\nPRAGMA user_version=12;')
+                    db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(version + 1, 14)) + '\nPRAGMA user_version=13;')
                     self.assertEqual(db.execute('PRAGMA integrity_check(1)').fetchone(), ('ok',))
                     self.assertIsNone(db.execute('PRAGMA foreign_key_check').fetchone())
-                    for q in ['journal_integrity','history_integrity','session_integrity','catalog_integrity','run_session_integrity','owner_preference_integrity','maintenance_history_integrity','maintenance_window_integrity']:
+                    for q in ['journal_integrity','history_integrity','session_integrity','catalog_integrity','run_session_integrity','owner_preference_integrity','maintenance_history_integrity','maintenance_window_integrity','maintenance_cancel_reason_integrity']:
                         self.assertEqual(db.execute(sql(q)).fetchone(), (0,))
                     db.commit()
-                    self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (12,))
+                    self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (13,))
                     self.assertEqual(db.execute('SELECT value FROM setting').fetchone(), ('es',))
                 finally:
                     db.close()
@@ -36,7 +36,7 @@ class Integration(unittest.TestCase):
         try:
             db.executescript(migration(1) + '\nPRAGMA user_version=1; CREATE TABLE owner_preference(sentinel TEXT); INSERT INTO owner_preference VALUES(\'keep\');')
             with self.assertRaises(sqlite3.OperationalError):
-                db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(2, 13)))
+                db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(2, 14)))
             db.rollback()
             self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (1,))
             self.assertEqual(db.execute('SELECT sentinel FROM owner_preference').fetchone(), ('keep',))

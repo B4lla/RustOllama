@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–12 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–13 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -95,6 +95,7 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (12, "trigger", "maintenance_window_no_update"),
     (12, "trigger", "maintenance_window_no_delete"),
     (12, "trigger", "maintenance_window_claim_guard"),
+    (13, "trigger", "maintenance_cancel_reason_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,9 +126,11 @@ pub(crate) async fn verify_inventory(conn: &mut SqliteConnection, version: i64) 
     }
     for table in TABLES.iter().filter(|t| t.since <= version) {
         // xinfo also reports generated/hidden columns; unknown columns fail closed.
+        let mut expected_columns = table.columns.to_vec();
+        if version >= 13 && table.name == "maintenance_job" { expected_columns.push("cancel_reason"); }
         let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid LIMIT ?")
-            .bind(table.name).bind((table.columns.len()+1) as i64).fetch_all(&mut *conn).await?;
-        if !cols.iter().map(String::as_str).eq(table.columns.iter().copied()) {
+            .bind(table.name).bind((expected_columns.len()+1) as i64).fetch_all(&mut *conn).await?;
+        if !cols.iter().map(String::as_str).eq(expected_columns.into_iter()) {
             return Err(StoreError::BackupInventoryUnavailable);
         }
     }

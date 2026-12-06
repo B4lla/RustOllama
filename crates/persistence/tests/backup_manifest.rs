@@ -7,7 +7,7 @@ fn receipt(bytes: &[u8]) -> CiphertextReceipt {
     CiphertextReceipt { bytes: bytes.len() as u64, sha256: Sha256::digest(bytes).into() }
 }
 fn fixture() -> Result<BackupManifest, ManifestError> {
-    BackupManifest::new(12, receipt(b"synthetic snapshot"), CasInventory::Included(receipt(b"synthetic CAS")))
+    BackupManifest::new(13, receipt(b"synthetic snapshot"), CasInventory::Included(receipt(b"synthetic CAS")))
 }
 #[test]
 fn roundtrip_and_payload_sum() -> TestResult {
@@ -16,7 +16,7 @@ fn roundtrip_and_payload_sum() -> TestResult {
     let decoded = BackupManifest::parse_lab_json(&encoded)?;
     assert_eq!(manifest, decoded);
     assert_eq!(decoded.to_lab_json()?, encoded);
-    assert_eq!(decoded.sqlite_schema(), 12);
+    assert_eq!(decoded.sqlite_schema(), 13);
     assert_eq!(decoded.described_payload_bytes(), 31);
     assert!(!decoded.backup_authorized());
     assert!(!decoded.restore_authorized());
@@ -25,8 +25,8 @@ fn roundtrip_and_payload_sum() -> TestResult {
 #[test]
 fn empty_and_unknown_cas_are_distinct() -> TestResult {
     let db = receipt(b"fixture");
-    assert_eq!(BackupManifest::new(12, db, CasInventory::Unknown), Err(ManifestError::UnknownCas));
-    let empty = BackupManifest::new(12, db, CasInventory::VerifiedEmpty)?;
+    assert_eq!(BackupManifest::new(13, db, CasInventory::Unknown), Err(ManifestError::UnknownCas));
+    let empty = BackupManifest::new(13, db, CasInventory::VerifiedEmpty)?;
     assert_eq!(empty.described_payload_bytes(), db.bytes);
     assert_eq!(BackupManifest::parse_lab_json(&empty.to_lab_json()?)?.cas(), CasInventory::VerifiedEmpty);
     assert!(!empty.restore_authorized());
@@ -37,10 +37,10 @@ fn invalid_sizes_and_schema() {
     let db = receipt(b"fixture");
     let zero = receipt(b"");
     let huge = CiphertextReceipt { bytes: u64::MAX, sha256: [0; 32] };
-    assert_eq!(BackupManifest::new(12, zero, CasInventory::VerifiedEmpty), Err(ManifestError::EmptyPayload));
-    assert_eq!(BackupManifest::new(12, db, CasInventory::Included(zero)), Err(ManifestError::EmptyPayload));
-    assert_eq!(BackupManifest::new(12, huge, CasInventory::Included(db)), Err(ManifestError::SizeOverflow));
-    for schema in [-1, 0, 11, 13] {
+    assert_eq!(BackupManifest::new(13, zero, CasInventory::VerifiedEmpty), Err(ManifestError::EmptyPayload));
+    assert_eq!(BackupManifest::new(13, db, CasInventory::Included(zero)), Err(ManifestError::EmptyPayload));
+    assert_eq!(BackupManifest::new(13, huge, CasInventory::Included(db)), Err(ManifestError::SizeOverflow));
+    for schema in [-1, 0, 12, 14] {
         assert_eq!(BackupManifest::new(schema, db, CasInventory::VerifiedEmpty), Err(ManifestError::UnsupportedSchema));
     }
 }

@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.52: F01 inventario consistente de cola (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.53: F01 motivos persistentes de cancelación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] F01 0.0.53: migración 13, motivo terminal de cancelación explícito, legacy desconocido, guard e integridad, proyección CLI, compatibilidad de inventario y restore, comparación exacta de motivo. Dos pruebas Rust nuevas y pruebas existentes ampliadas, no ejecutadas (ADR-055).
+- [ ] **Desarrollo residual 0.0.53:** scheduler de producto, recurrencias/revisiones/attempts y fencing, motivos del scheduler de agentes, autenticación, leases reales, OS/IPC/UI, vault, CAS y backups cifrados. No confundir motivo declarado con identidad autenticada. Continúan los gates del plan.
+- [ ] **Validación 0.0.53 diferida:** migraciones v1–v12, SQL/SQLx, CLI, auditoría y restauración real, regresiones y pruebas Windows/Linux. Ver `docs/evidence/f01-cancel-reason/closure.md`.
 
 - [x] F01 0.0.52: snapshot consistente de cola con partición temporal y candidato condicionado por trabajo activo; CLI offline; supervisor drena vencimientos restantes antes del timer dentro del batch existente y usa un resumen común. Tres pruebas Rust escritas (una de subproceso), no ejecutadas; esquema 12 sin cambios (ADR-054).
 - [ ] **Desarrollo residual 0.0.52:** siguen los bloqueos de 0.0.51, incluido scheduler de producto, motivos persistentes de cancelación, recurrencia, auth, fencing, leases reales, UI/tray, OS y backups cifrados. Este inventario no añade productores ni autoridad.
