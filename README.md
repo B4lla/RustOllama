@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.36 · F01-R9 catálogo lógico de workspaces y proyectos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.37 · F01-R10 vínculo de runs con sesiones, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -479,3 +479,17 @@ cargo run --locked -p ai-daemon -- check "$D"
 ```
 
 Para bases anteriores, preservar copia offline confiable de laboratorio y ejecutar `upgrade` explícitamente antes de abrir. ADR-037, D233–D234. No se integra filesystem, editor, configuración por propietario, jobs ni runtime.
+
+
+## F01-R10 — Runs asociados a sesiones (0.0.37)
+
+Esquema 9, upgrade explícito desde v1–v8. `Instance::append_session_start` es una operación de almacenamiento para consumidores internos confiables: crea proyección, referencia y evento inicial `queued` en la misma transacción; valida binding UID→owner, sesión abierta y orden temporal. No inicia trabajos. Los eventos siguientes mantienen el contrato del journal y recovery existente. Los runs previos y los creados mediante el camino de diagnóstico sin sesión permanecen sin vínculo; no se reasignan. `Instance::run_session` devuelve la referencia histórica y contexto de proyecto, cuando existe, por UID. El cierre exige todos los runs vinculados en estado terminal y un timestamp no anterior a su último evento. Queued no se recupera ni cancela automáticamente. Los snapshots sin cifrar continúan bloqueados por la existencia de conversaciones.
+
+```sh
+python -B scripts/validation/f01_run_sessions.py
+# Tras resolver toolchain y lockfile, sobre una DB de laboratorio:
+cargo test --locked -p ai-persistence --test run_sessions
+cargo run --locked -p ai-daemon -- lab-run-session "$DATA_DIR" run-fixture
+```
+
+La última consulta devuelve `reference=none` si no existe vínculo visible; no crea ni ejecuta runs. Las pruebas Rust crean los fixtures. No hay comando público de creación de runs vinculados ni IPC de producto. ADR-038, D235–D236.

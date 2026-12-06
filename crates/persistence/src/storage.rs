@@ -3,7 +3,8 @@ use fs2::FileExt;
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
-const SCHEMA: i64 = 8;
+const SCHEMA: i64 = 9;
+const MIGRATION_9: &str = include_str!("../migrations/0009_run_session.sql");
 const MIGRATION_8: &str = include_str!("../migrations/0008_project_catalog.sql");
 const MIGRATION_7: &str = include_str!("../migrations/0007_conversation_sessions.sql");
 const MIGRATION_6: &str = include_str!("../migrations/0006_conversation_history.sql");
@@ -95,7 +96,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
     let version = schema_version(pool).await?;
-    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -138,6 +139,9 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
             sqlx::query(query).execute(pool).await?;
         }
     }
+    if version >= 9 {
+        sqlx::query("SELECT owner_id,run_id,session_id FROM run_session LIMIT 0").execute(pool).await?;
+    }
     Ok(())
 }
 pub(crate) async fn integrity(pool: &SqlitePool) -> Result<()> {
@@ -163,6 +167,10 @@ pub(crate) async fn integrity(pool: &SqlitePool) -> Result<()> {
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/catalog_integrity.sql")).fetch_one(pool).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
+    if schema_version(pool).await? >= 9 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(pool).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
@@ -177,7 +185,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=8").execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=9").execute(&mut *tx).await?;
     tx.commit().await?;
     verify_schema(pool).await
 }
@@ -229,7 +238,7 @@ impl Instance {
         let pool = connect(&path, false).await?;
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
     }
-    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7 lab database. Never migrates
+    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
@@ -243,7 +252,7 @@ impl Instance {
         }.await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7) { return Err(StoreError::UnsupportedSchema(version)); }
+        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8) { return Err(StoreError::UnsupportedSchema(version)); }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
@@ -257,8 +266,9 @@ impl Instance {
             if actual < 5 { sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?; }
             if actual < 6 { sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?; }
             if actual < 7 { sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?; }
-            sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=8").execute(&mut *tx).await?;
+            if actual < 8 { sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?; }
+            sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=9").execute(&mut *tx).await?;
             tx.commit().await?;
             integrity(&pool).await
         }.await;

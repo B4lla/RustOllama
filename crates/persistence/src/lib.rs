@@ -8,6 +8,7 @@ mod maintenance;
 mod cursors;
 mod product;
 mod replay_grants;
+mod run_sessions;
 mod settings;
 mod sessions;
 mod storage;
@@ -20,6 +21,7 @@ pub use maintenance::{CheckJob, CheckJobState};
 pub use product::ProductPreferences;
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
 pub use sessions::SessionSummary;
+pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
 
@@ -38,6 +40,7 @@ pub enum StoreError {
     InvalidCatalogPage,
     OwnerBinding,
     ReplayGrant,
+    RunBinding,
     JobTransition,
     HistoryUnavailable,
     InvalidHistory,
@@ -68,6 +71,7 @@ impl fmt::Display for StoreError {
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog or tombstones present"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
+            Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),

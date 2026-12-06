@@ -494,3 +494,12 @@ ADR-036. Sin cambios A1–A5 ni permisos externos.
 | D234 | IMPLEMENTACIÓN/EVIDENCIA | Retirada lógica terminal y bloqueo de snapshots de catálogo, no erasure ni backup de producto. Resolver retención, restauración cifrada con reconciliación de tombstones y autoridad A4, pruebas SQLx/CLI y migración, Windows SID/ACL, crash/power loss, disco, concurrencia y rendimiento. D230/D232 siguen abiertos. |
 
 ADR-037. Restricciones conservadoras de laboratorio; no se cambian A1–A5 ni se conceden permisos.
+
+## F01-R10 — Journal asociado a sesiones (0.0.37)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D235 | IMPLEMENTACIÓN/EVIDENCIA | Vinculación inmutable en alta; no reparenting ni inferencia de runs legacy. Resolver identidad de app, autorización de productor de eventos, integración F05/F06, job/run, supervisor, leases, CAS/fencing, cancelación segura de queued y cierre coordinado. El camino de journal de diagnóstico no requiere sesión y no es una API de producto. |
+| D236 | IMPLEMENTACIÓN/EVIDENCIA | Definir retención y reconciliación de referencias entre copias cifradas, cuotas, paginación de runs, pruebas SQLx/CLI, SIGKILL, disco, concurrencia real y Windows. D230/D232/D234 siguen abiertos. |
+
+ADR-038. Decisiones conservadoras de laboratorio; A1–A5 intactas.

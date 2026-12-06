@@ -1,5 +1,5 @@
 use crate::{Instance, Result, StoreError};
-use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
 
 fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
 fn unsigned(value: i64) -> Result<u64> { u64::try_from(value).map_err(|_| StoreError::Integrity) }
@@ -37,6 +37,15 @@ impl Instance {
     /// Commit metadata and projection together. This is not the F06 state machine:
     /// only storage invariants are enforced here. Interrupted is recovery-only.
     pub async fn append_event(&self, event: &RunEvent) -> Result<()> {
+        self.append_event_inner(event, None).await
+    }
+    /// Offline trusted caller: atomically create the first queued event and bind its session.
+    /// UID must be obtained by the caller, never accepted as an IPC claim.
+    pub async fn append_session_start(&mut self, uid: u32, session: &SessionId, event: &RunEvent) -> Result<()> {
+        if event.sequence() != 1 || event.state() != RunState::Queued { return Err(StoreError::InvalidEvent); }
+        self.append_event_inner(event, Some((uid, session))).await
+    }
+    async fn append_event_inner(&self, event: &RunEvent, binding: Option<(u32, &SessionId)>) -> Result<()> {
         if event.version() != Version::V1 || event.state() == RunState::Interrupted { return Err(StoreError::InvalidEvent); }
         let seq = integer(event.sequence())?;
         let created = integer(event.created_ms())?;
@@ -55,9 +64,15 @@ impl Instance {
                 sqlx::query("INSERT INTO run(owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state) VALUES(?,?,?,?,?,?,?)")
                     .bind(owner).bind(run).bind(correlation).bind(created).bind(timestamp).bind(seq).bind(state)
                     .execute(&mut *tx).await?;
+                if let Some((uid, session)) = binding {
+                    let changed = sqlx::query(include_str!("../queries/bind_new_run_session.sql"))
+                        .bind(i64::from(uid)).bind(owner).bind(run).bind(session.as_str())
+                        .execute(&mut *tx).await?.rows_affected();
+                    if changed != 1 { return Err(StoreError::RunBinding); }
+                }
             }
             Some((prior_correlation, prior_created, last, last_ms, prior_state)) => {
-                if prior_correlation != correlation || prior_created != created || last.checked_add(1) != Some(seq)
+                if binding.is_some() || prior_correlation != correlation || prior_created != created || last.checked_add(1) != Some(seq)
                     || timestamp < last_ms || terminal(parse_state(&prior_state)?) || event.state() == RunState::Queued {
                     return Err(StoreError::InvalidEvent);
                 }
@@ -108,6 +123,8 @@ impl Instance {
         let mut tx = self.pool.begin().await?;
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
             .fetch_one(&mut *tx).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(&mut *tx).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
         let insert = sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) \
             SELECT owner_id,run_id,last_seq+1,max(last_ms,?),1,0,'local','interrupted' FROM run \
