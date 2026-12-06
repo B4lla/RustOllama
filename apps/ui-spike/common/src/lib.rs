@@ -10,6 +10,8 @@ use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMIN
 mod editor;
 pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
 use editor::{Content, Loaded, Tabs};
+mod presentation;
+pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS};
 mod search;
 pub use search::{FixtureQuery, Match, SourceToken, MAX_MATCHES, MAX_QUERY_BYTES};
 
@@ -20,6 +22,18 @@ pub enum SplitAxis { SideBySide, Stacked }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SplitCommand { Previous, Next, PinActive, Close, Swap }
+
+#[derive(Clone, Copy)]
+enum Notice { DirtyClose, TabLimit, EditRejected(EditError) }
+impl Notice {
+    fn render(self, locale: Locale) -> String {
+        match self {
+            Self::DirtyClose => locale.text(Text::DirtyClose).into(),
+            Self::TabLimit => locale.text(Text::TabLimit).into(),
+            Self::EditRejected(error) => format!("{}: {error:?}", locale.text(Text::EditRejected)),
+        }
+    }
+}
 
 struct Split {
     axis: SplitAxis,
@@ -80,6 +94,7 @@ pub enum Action {
     GoToLine { token: SourceToken, line: usize },
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
+    SetLocale(Locale), SetTheme(Theme),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -104,24 +119,26 @@ impl Display {
         Self { panel, start, rows: Vec::new(), has_more: false, error: None, source_name: None }
     }
 
-    pub fn heading(&self) -> String {
+    pub fn heading(&self) -> String { self.heading_for(Locale::En) }
+    pub fn heading_for(&self, locale: Locale) -> String {
         match &self.source_name {
-            Some(name) => format!("Source · {name}"),
-            None => self.panel.label().to_owned(),
+            Some(name) => format!("{} · {name}", locale.panel(Panel::Source)),
+            None => locale.panel(self.panel).into(),
         }
     }
 
     pub fn can_previous(&self) -> bool { self.start != 0 }
     pub fn can_next(&self) -> bool { self.has_more && self.error.is_none() }
 
-    pub fn status(&self) -> String {
+    pub fn status(&self) -> String { self.status_for(Locale::En) }
+    pub fn status_for(&self, locale: Locale) -> String {
         if let Some(error) = &self.error {
-            return format!("Fixture unavailable: {error}");
+            return format!("{}: {error}", locale.text(Text::Unavailable));
         }
-        if self.panel == Panel::Overview { return "Idle · choose a panel".to_owned(); }
-        if self.rows.is_empty() { return "No rows".to_owned(); }
-        format!("Rows {}–{}{}", self.start + 1, self.start + self.rows.len(),
-            if self.has_more { " · more available" } else { " · end" })
+        if self.panel == Panel::Overview { return locale.text(Text::Idle).into(); }
+        if self.rows.is_empty() { return locale.text(Text::Empty).into(); }
+        format!("{} {}–{} · {}", locale.text(Text::Rows), self.start + 1,
+            self.start + self.rows.len(), locale.text(if self.has_more { Text::More } else { Text::End }))
     }
 }
 
@@ -134,10 +151,11 @@ pub struct Model {
     explorer_start: usize,
     source: Source,
     tabs: Tabs,
-    notice: Option<String>,
+    notice: Option<Notice>,
     split: Option<Split>,
     split_page: Option<Display>,
     split_generation: u64,
+    preferences: Preferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,10 +179,17 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0 })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default() })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn preferences(&self) -> Preferences { self.preferences }
+    pub fn locale(&self) -> Locale { self.preferences.locale }
+    pub fn palette(&self) -> Palette { self.preferences.theme.palette() }
+    pub fn text(&self, key: Text) -> &'static str { self.locale().text(key) }
+    pub fn localized_notice(&self) -> String {
+        self.notice.map_or_else(String::new, |notice| notice.render(self.locale()))
+    }
     pub fn split_axis(&self) -> Option<SplitAxis> {
         if self.display.panel != Panel::Source { return None; }
         self.split.as_ref().map(|s| s.axis)
@@ -280,7 +305,7 @@ impl Model {
         });
     }
     pub fn tabs(&self) -> Vec<TabView> { self.tabs.views(self.source) }
-    pub fn editor_notice(&self) -> &str { self.notice.as_deref().unwrap_or("") }
+    pub fn editor_notice(&self) -> String { self.notice.map_or_else(String::new, |notice| notice.render(Locale::En)) }
     pub fn source_token(&self) -> Option<SourceToken> {
         if self.display.panel != Panel::Source || self.display.error.is_some() { return None; }
         let tab = self.tabs.get(self.source)?;
@@ -304,11 +329,12 @@ impl Model {
         let count = self.tabs.get(self.source)?.lines()?;
         (count > 0).then_some(Action::GoToLine { token, line: if last { count } else { 1 } })
     }
-    pub fn search_status(&self) -> String {
+    pub fn search_status(&self) -> String { self.search_status_for(Locale::En) }
+    pub fn search_status_for(&self, locale: Locale) -> String {
         if self.source_token().is_none() { return String::new(); }
         let Some(tab) = self.tabs.get(self.source) else { return String::new(); };
-        let query = tab.search.as_ref().map_or_else(String::new, |s| s.status());
-        let selected = tab.selected_line.map_or_else(String::new, |line| format!("Selected line {line}"));
+        let query = tab.search.as_ref().map_or_else(String::new, |s| s.status_for(locale));
+        let selected = tab.selected_line.map_or_else(String::new, |line| format!("{} {line}", locale.text(Text::SelectedLine)));
         if query.is_empty() { selected } else if selected.is_empty() { query } else { format!("{query} · {selected}") }
     }
     /// Arbitrary literal text is supported by the model. The lab adapters
@@ -334,18 +360,20 @@ impl Model {
         let tab = self.tabs.get(self.source)?;
         tab.can(command).then_some(Action::Edit { tab: tab.id, revision: tab.revision, command })
     }
-    pub fn editor_status(&self) -> String {
+    pub fn editor_status(&self) -> String { self.editor_status_for(Locale::En) }
+    pub fn editor_status_for(&self, locale: Locale) -> String {
         if self.display.panel != Panel::Source { return String::new(); }
         match self.tabs.get(self.source) {
             Some(tab) => {
                 let mode = match &tab.content {
-                    Content::Text(_) => if tab.dirty() { "Modified in memory" } else { "Unmodified buffer" },
-                    Content::Paged => "Large source · read-only",
-                    Content::Unsupported => "Unsupported/binary source · preview disabled",
+                    Content::Text(_) => if tab.dirty() { Text::Modified } else { Text::Unmodified },
+                    Content::Paged => Text::LargeReadOnly,
+                    Content::Unsupported => Text::Unsupported,
                 };
-                format!("{mode}{}", if tab.external_change { " · external change; buffer preserved" } else { "" })
+                if tab.external_change { format!("{} · {}", locale.text(mode), locale.text(Text::External)) }
+                else { locale.text(mode).into() }
             }
-            None => "Source not loaded".into(),
+            None => locale.text(Text::NotLoaded).into(),
         }
     }
     fn source_path(&self, source: Source) -> io::Result<PathBuf> {
@@ -395,6 +423,16 @@ impl Model {
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
+            Action::SetLocale(locale) => {
+                if self.preferences.locale == locale { return false; }
+                self.preferences.locale = locale;
+                return true;
+            }
+            Action::SetTheme(theme) => {
+                if self.preferences.theme == theme { return false; }
+                self.preferences.theme = theme;
+                return true;
+            }
             Action::SetSplit(axis) => return self.set_split(axis),
             Action::Split { generation, command } => return self.apply_split(generation, command),
             Action::Find { token, query } => return self.find_text(token, query.text()).is_ok(),
@@ -435,7 +473,7 @@ impl Model {
                     }
                     Ok(_) => (Panel::Source, self.display.start),
                     Err(EditError::Dirty) => {
-                        self.notice = Some("Undo or explicitly discard edits before closing.".into());
+                        self.notice = Some(Notice::DirtyClose);
                         return true;
                     }
                     Err(_) => return false,
@@ -448,7 +486,7 @@ impl Model {
                     Ok(true) => (Panel::Source, 0),
                     Ok(false) | Err(EditError::Stale) => return false,
                     Err(error) => {
-                        self.notice = Some(format!("Edit rejected: {error:?}"));
+                        self.notice = Some(Notice::EditRejected(error));
                         return true;
                     }
                 }
@@ -464,7 +502,7 @@ impl Model {
                 && folder < FOLDER_COUNT && file < FILES_PER_FOLDER => {
                 let source = Source::File { folder, file };
                 if !self.tabs.can_open(source) {
-                    self.notice = Some("Tab limit reached; close a clean tab first.".into());
+                    self.notice = Some(Notice::TabLimit);
                     return true;
                 }
                 self.source = source;
@@ -892,6 +930,32 @@ mod tests {
         assert!(model.dispatch(Action::CloseTab(first.tab)));
         assert!(model.split_display().is_none() && model.split_axis().is_none());
         assert_eq!(model.tabs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn theme_and_locale_preserve_buffers_and_split() -> io::Result<()> {
+        let (_temp, mut model) = split_fixture()?;
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::Stacked)));
+        let token = model.source_token().ok_or_else(|| invalid("token"))?;
+        model.find_text(token, "fixture").map_err(|_| invalid("find"))?;
+        let edit = model.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(model.dispatch(edit));
+        let before = model.display().clone();
+        let secondary = model.split_display().cloned();
+        let token = model.source_token();
+        assert!(model.dispatch(Action::SetLocale(Locale::Es)));
+        assert!(model.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(!model.dispatch(Action::SetLocale(Locale::Es)));
+        assert!(!model.dispatch(Action::SetTheme(Theme::Dark)));
+        assert_eq!(model.display(), &before);
+        assert_eq!(model.split_display(), secondary.as_ref());
+        assert_eq!(model.source_token(), token);
+        assert!(model.tabs()[0].dirty);
+        assert!(model.display().heading_for(model.locale()).starts_with("Código · "));
+        assert!(model.editor_status_for(model.locale()).contains("Modificado"));
+        assert!(model.dispatch(Action::CloseTab(model.tabs()[0].id)));
+        assert_eq!(model.localized_notice(), "Deshaz o descarta los cambios antes de cerrar.");
         Ok(())
     }
 

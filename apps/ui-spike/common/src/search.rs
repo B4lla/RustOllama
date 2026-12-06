@@ -1,5 +1,5 @@
 //! Bounded literal search over a single buffer revision.
-use super::EditError;
+use super::{EditError, Locale, Text};
 
 pub const MAX_QUERY_BYTES: usize = 256;
 pub const MAX_MATCHES: usize = 1024;
@@ -59,14 +59,17 @@ impl Search {
     pub fn contains_line(&self, line: usize) -> bool {
         self.matches.binary_search_by_key(&line, |m| m.line).is_ok()
     }
-    pub fn status(&self) -> String {
-        if self.total == 0 { return format!("Find {:?}: no matches", self.query); }
+    #[cfg(test)]
+    pub fn status(&self) -> String { self.status_for(Locale::En) }
+    pub fn status_for(&self, locale: Locale) -> String {
+        let find = locale.text(Text::Find);
+        if self.total == 0 { return format!("{find} {:?}: {}", self.query, locale.text(Text::NoMatches)); }
         let location = self.current().map_or_else(String::new, |m|
-            format!(" · line {}, bytes {}–{}", m.line, m.start, m.end));
+            format!(" · {} {}, {} {}–{}", locale.text(Text::Line), m.line, locale.text(Text::Bytes), m.start, m.end));
         let limited = if self.total > self.matches.len() {
-            format!(" · first {} navigable", self.matches.len())
+            format!(" · {}", locale.text(Text::FirstNavigable).replace("{count}", &self.matches.len().to_string()))
         } else { String::new() };
-        format!("Find {:?}: {} / {}{}{}", self.query, self.selected + 1, self.total, limited, location)
+        format!("{find} {:?}: {} / {}{}{}", self.query, self.selected + 1, self.total, limited, location)
     }
 }
 pub(crate) fn line_count(text: &str) -> usize { text.split_terminator('\n').count() }

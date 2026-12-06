@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, sexto incremento sin ejecución:** catálogo EN/ES tipado, temas claro/oscuro, paleta y espaciado compartidos, controles reactivos y estados localizados. Tres tests nuevos. Preferencias en memoria; falta validar estilos reales, DPI y accesibilidad.
+
 - **F00a UI, quinto incremento sin ejecución:** dos paneles lado a lado o apilados, preview fijada a una pestaña/página, navegación independiente, intercambio, cierre y reconstrucción por revisión. Una sola copia de buffer/historial por pestaña; hasta 100 filas extra visibles. Cuatro tests nuevos. Preview secundaria solo lectura; edición completa en ambos paneles, resize y persistencia pendientes.
 
 - **F00a UI, cuarto incremento sin ejecución:** búsqueda literal en buffers pequeños con recuento total y 1024 coincidencias navegables, estado por pestaña, salto a línea/página, marcadores de fila, invalidación por revisión y generación. Controles de términos de fixture en ambos adapters; campo de entrada libre pendiente. Seis tests nuevos.
