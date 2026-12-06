@@ -1,8 +1,17 @@
 //! Linux same-UID local diagnostic transport, not a product authorization broker.
 //! Explicit trusted private directory; no Windows or remote fallback.
 use crate::control::{self, ClientHello, ControlError, Operation, Reply, Request, ServerHello};
-use std::{fs, future::Future, os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::{Component, Path, PathBuf}, time::Duration};
-use tokio::{net::{UnixListener, UnixStream}, time::timeout};
+use std::{
+    fs,
+    future::Future,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
 
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
@@ -25,7 +34,10 @@ pub fn checked_directory(dir: &Path) -> Result<PathBuf, ControlError> {
     // Check the lexical path before canonicalizing: canonicalization alone
     // silently follows intermediate symlinks and hides their existence.
     let absolute = std::path::absolute(dir)?;
-    if absolute.components().any(|part| matches!(part, Component::ParentDir)) {
+    if absolute
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
         return Err(ControlError::Path);
     }
     for ancestor in absolute.ancestors() {
@@ -41,8 +53,10 @@ pub fn checked_directory(dir: &Path) -> Result<PathBuf, ControlError> {
     for ancestor in canonical.ancestors() {
         let meta = fs::symlink_metadata(ancestor)?;
         let root_sticky = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0)
-            || (meta.mode() & 0o022 != 0 && !root_sticky) {
+        if !meta.is_dir()
+            || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && !root_sticky)
+        {
             return Err(ControlError::Path);
         }
     }
@@ -67,29 +81,41 @@ pub async fn remove_abandoned_socket(dir: &Path) -> Result<bool, ControlError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    if before.nlink() != 1 { return Err(ControlError::Path); }
+    if before.nlink() != 1 {
+        return Err(ControlError::Path);
+    }
     match timeout(SESSION_DEADLINE, UnixStream::connect(&path)).await {
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {},
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
         Err(_) => return Err(ControlError::Timeout),
         _ => return Err(ControlError::Path),
     }
     let after = check_socket(&path, uid)?;
-    if (before.dev(), before.ino(), before.ctime(), before.ctime_nsec())
-        != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()) || after.nlink() != 1 {
+    if (
+        before.dev(),
+        before.ino(),
+        before.ctime(),
+        before.ctime_nsec(),
+    ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        || after.nlink() != 1
+    {
         return Err(ControlError::Path);
     }
     fs::remove_file(&path)?;
     Ok(true)
 }
 fn verify_peer(stream: &UnixStream, uid: u32) -> Result<(), ControlError> {
-    if stream.peer_cred()?.uid() != uid { return Err(ControlError::Identity); }
+    if stream.peer_cred()?.uid() != uid {
+        return Err(ControlError::Identity);
+    }
     Ok(())
 }
 
 pub struct AuthenticatedPeer(UnixStream, u32);
 impl AuthenticatedPeer {
     /// UID was obtained from SO_PEERCRED and matched to the local UID.
-    pub fn uid(&self) -> u32 { self.1 }
+    pub fn uid(&self) -> u32 {
+        self.1
+    }
 }
 
 pub struct Listener {
@@ -107,7 +133,13 @@ impl Listener {
         let path = checked_directory(dir)?.join(SOCKET_NAME);
         let socket = UnixListener::bind(&path)?;
         let meta = fs::symlink_metadata(&path)?;
-        let listener = Self { socket, path, uid, device: meta.dev(), inode: meta.ino() };
+        let listener = Self {
+            socket,
+            path,
+            uid,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
         fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o600))?;
         check_socket(&listener.path, uid)?;
         Ok(listener)
@@ -125,7 +157,11 @@ impl Drop for Listener {
         // Never delete an unrelated file. Same-UID concurrent replacement is
         // outside the trust boundary; do not claim handle-relative containment.
         if let Ok(meta) = fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_socket() && meta.uid() == self.uid && meta.dev() == self.device && meta.ino() == self.inode {
+            if meta.file_type().is_socket()
+                && meta.uid() == self.uid
+                && meta.dev() == self.device
+                && meta.ino() == self.inode
+            {
                 let _ = fs::remove_file(&self.path);
             }
         }
@@ -135,7 +171,10 @@ impl Drop for Listener {
 /// Serve one negotiated request with a single deadline covering all I/O and
 /// handler time. The only possible operation is one of the diagnostic enum.
 pub async fn session<F, Fut>(peer: AuthenticatedPeer, dispatch: F) -> Result<(), ControlError>
-where F: FnOnce(Operation, Request) -> Fut, Fut: Future<Output = Reply> {
+where
+    F: FnOnce(Operation, Request) -> Fut,
+    Fut: Future<Output = Reply>,
+{
     let mut stream = peer.0;
     timeout(SESSION_DEADLINE, async {
         let hello: ClientHello = control::receive(&mut stream).await?;
@@ -146,24 +185,39 @@ where F: FnOnce(Operation, Request) -> Fut, Fut: Future<Output = Reply> {
         let reply = dispatch(op, request).await;
         control::validate_reply(op, &reply)?;
         control::send(&mut stream, &reply).await
-    }).await.map_err(|_| ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }
 
 /// Connect to a private socket and verify the server UID before sending hello.
 pub async fn request(dir: &Path, op: Operation) -> Result<Reply, ControlError> {
-    request_message(dir, Request { operation: op as i32, ..Default::default() }).await
+    request_message(
+        dir,
+        Request {
+            operation: op as i32,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, ControlError> {
     let op = Operation::try_from(request.operation).map_err(|_| ControlError::Unsupported)?;
     timeout(SESSION_DEADLINE, async {
-        if op == Operation::Unspecified { return Err(ControlError::Unsupported); }
+        if op == Operation::Unspecified {
+            return Err(ControlError::Unsupported);
+        }
         let uid = local_uid()?;
         let path = checked_directory(dir)?.join(SOCKET_NAME);
         check_socket(&path, uid)?;
         let mut stream = UnixStream::connect(path).await?;
         verify_peer(&stream, uid)?;
-        let hello = ClientHello { major: 1, minor: 0, capabilities: vec![op as i32] };
+        let hello = ClientHello {
+            major: 1,
+            minor: 0,
+            capabilities: vec![op as i32],
+        };
         control::send(&mut stream, &hello).await?;
         let agreed: ServerHello = control::receive(&mut stream).await?;
         if agreed.major != 1 || agreed.minor != 0 || agreed.capabilities.as_slice() != [op as i32] {
@@ -174,5 +228,7 @@ pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, Cont
         let reply = control::receive(&mut stream).await?;
         control::validate_reply(op, &reply)?;
         Ok(reply)
-    }).await.map_err(|_| ControlError::Timeout)?
+    })
+    .await
+    .map_err(|_| ControlError::Timeout)?
 }

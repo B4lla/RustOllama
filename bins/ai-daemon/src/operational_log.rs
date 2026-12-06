@@ -1,16 +1,33 @@
 //! Bounded Linux operational diagnostics. Not the run journal, audit trail or history.
 //! Caller holds the Instance directory lease; hostile same-UID mutation is out of scope.
-use std::{fs::{self, File, Metadata, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const MAX_BYTES: u64 = 256 * 1024;
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const DAY_SECONDS: u64 = 24 * 60 * 60;
-const NAMES: [&str; 3] = ["operational-v1.log", "operational-v1.1.log", "operational-v1.2.log"];
+const NAMES: [&str; 3] = [
+    "operational-v1.log",
+    "operational-v1.1.log",
+    "operational-v1.2.log",
+];
 
 // No free-text logging API, no request, identifier, error or path payloads.
 #[derive(Clone, Copy)]
-pub(crate) enum Event { Starting, Ready, Idle, Stopped, Failed, PeerRejected, SessionRejected }
+pub(crate) enum Event {
+    Starting,
+    Ready,
+    Idle,
+    Stopped,
+    Failed,
+    PeerRejected,
+    SessionRejected,
+}
 impl Event {
     fn fields(self) -> (&'static str, &'static str) {
         match self {
@@ -24,30 +41,52 @@ impl Event {
         }
     }
     fn record(self, now: SystemTime) -> io::Result<String> {
-        let millis = now.duration_since(UNIX_EPOCH).map_err(|_| invalid())?.as_millis();
+        let millis = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_millis();
         let timestamp_ms = u64::try_from(millis).map_err(|_| invalid())?;
         let (level, code) = self.fields();
-        Ok(format!("{{\"v\":1,\"timestamp_ms\":{timestamp_ms},\"level\":\"{level}\",\"event\":\"{code}\"}}\n"))
+        Ok(format!(
+            "{{\"v\":1,\"timestamp_ms\":{timestamp_ms},\"level\":\"{level}\",\"event\":\"{code}\"}}\n"
+        ))
     }
 }
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid operational log state") }
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid operational log state")
+}
 fn check_meta(meta: &Metadata, uid: u32) -> io::Result<()> {
-    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7777 != 0o600
-        || meta.nlink() != 1 || meta.len() > MAX_BYTES { return Err(invalid()); }
+    if !meta.is_file()
+        || meta.uid() != uid
+        || meta.mode() & 0o7777 != 0o600
+        || meta.nlink() != 1
+        || meta.len() > MAX_BYTES
+    {
+        return Err(invalid());
+    }
     Ok(())
 }
 fn inspect(path: &Path, uid: u32) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => { check_meta(&meta, uid)?; Ok(Some(meta)) }
+        Ok(meta) => {
+            check_meta(&meta, uid)?;
+            Ok(Some(meta))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 fn day(time: SystemTime) -> io::Result<u64> {
-    Ok(time.duration_since(UNIX_EPOCH).map_err(|_| invalid())?.as_secs() / DAY_SECONDS)
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid())?
+        .as_secs()
+        / DAY_SECONDS)
 }
 fn complete(path: &Path, meta: &Metadata, uid: u32) -> io::Result<bool> {
-    if meta.len() == 0 { return Ok(true); }
+    if meta.len() == 0 {
+        return Ok(true);
+    }
     let mut file = File::open(path)?;
     check_meta(&file.metadata()?, uid)?;
     file.seek(SeekFrom::End(-1))?;
@@ -56,26 +95,43 @@ fn complete(path: &Path, meta: &Metadata, uid: u32) -> io::Result<bool> {
     Ok(last[0] == b'\n')
 }
 
-struct Store { paths: [PathBuf; 3], uid: u32 }
+struct Store {
+    paths: [PathBuf; 3],
+    uid: u32,
+}
 impl Store {
     fn new(dir: &Path) -> Result<Self, ai_ipc::control::ControlError> {
         let dir = ai_ipc::linux::checked_directory(dir)?;
-        Ok(Self { paths: NAMES.map(|name| dir.join(name)), uid: ai_ipc::linux::local_uid()? })
+        Ok(Self {
+            paths: NAMES.map(|name| dir.join(name)),
+            uid: ai_ipc::linux::local_uid()?,
+        })
     }
     fn append(&self, event: Event, now: SystemTime) -> io::Result<()> {
         let line = event.record(now)?;
         let size = u64::try_from(line.len()).map_err(|_| invalid())?;
-        if size > MAX_BYTES { return Err(invalid()); }
+        if size > MAX_BYTES {
+            return Err(invalid());
+        }
         // Preflight every reserved slot before any mutation. Never touch other paths.
-        let mut slots = [inspect(&self.paths[0], self.uid)?, inspect(&self.paths[1], self.uid)?, inspect(&self.paths[2], self.uid)?];
+        let mut slots = [
+            inspect(&self.paths[0], self.uid)?,
+            inspect(&self.paths[1], self.uid)?,
+            inspect(&self.paths[2], self.uid)?,
+        ];
         let mut expired = [false; 3];
         for (i, slot) in slots.iter().enumerate() {
             if let Some(meta) = slot {
-                expired[i] = now.duration_since(meta.modified()?).is_ok_and(|age| age >= RETENTION);
+                expired[i] = now
+                    .duration_since(meta.modified()?)
+                    .is_ok_and(|age| age >= RETENTION);
             }
         }
         for (i, is_expired) in expired.into_iter().enumerate() {
-            if is_expired { fs::remove_file(&self.paths[i])?; slots[i] = None; }
+            if is_expired {
+                fs::remove_file(&self.paths[i])?;
+                slots[i] = None;
+            }
         }
         if let Some(meta) = &slots[0] {
             let rotate = meta.len().saturating_add(size) > MAX_BYTES
@@ -83,7 +139,9 @@ impl Store {
                 || !complete(&self.paths[0], meta, self.uid)?;
             if rotate {
                 if slots[1].is_some() {
-                    if slots[2].is_some() { fs::remove_file(&self.paths[2])?; }
+                    if slots[2].is_some() {
+                        fs::remove_file(&self.paths[2])?;
+                    }
                     fs::rename(&self.paths[1], &self.paths[2])?;
                 }
                 fs::rename(&self.paths[0], &self.paths[1])?;
@@ -92,7 +150,9 @@ impl Store {
         }
         let mut options = OpenOptions::new();
         options.append(true);
-        if slots[0].is_none() { options.create_new(true).mode(0o600); }
+        if slots[0].is_none() {
+            options.create_new(true).mode(0o600);
+        }
         let mut file = options.open(&self.paths[0])?;
         check_meta(&file.metadata()?, self.uid)?;
         file.write_all(line.as_bytes())?;
@@ -108,7 +168,10 @@ impl OperationalLog {
     pub(crate) fn new(dir: &Path) -> Self {
         match Store::new(dir) {
             Ok(store) => Self(Some(store)),
-            Err(_) => { eprintln!("operational diagnostics unavailable"); Self(None) }
+            Err(_) => {
+                eprintln!("operational diagnostics unavailable");
+                Self(None)
+            }
         }
     }
     pub(crate) fn record(&mut self, event: Event) {
@@ -133,7 +196,11 @@ mod tests {
         Ok((dir, store))
     }
     fn private_file(path: &Path, content: &[u8]) -> io::Result<File> {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
         f.write_all(content)?;
         Ok(f)
     }
@@ -144,7 +211,10 @@ mod tests {
         store.append(Event::Starting, now)?;
         store.append(Event::Ready, now)?;
         let raw = fs::read_to_string(&store.paths[0])?;
-        assert_eq!(raw, Event::Starting.record(now)? + &Event::Ready.record(now)?);
+        assert_eq!(
+            raw,
+            Event::Starting.record(now)? + &Event::Ready.record(now)?
+        );
         assert_eq!(fs::metadata(&store.paths[0])?.mode() & 0o777, 0o600);
         assert!(!store.paths[1].exists());
         Ok(())
@@ -153,11 +223,15 @@ mod tests {
     fn size_and_slots_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, store) = fixture()?;
         for _ in 0..5 {
-            if store.paths[0].exists() { fs::remove_file(&store.paths[0])?; }
+            if store.paths[0].exists() {
+                fs::remove_file(&store.paths[0])?;
+            }
             private_file(&store.paths[0], &vec![b'\n'; MAX_BYTES as usize])?;
             store.append(Event::Ready, SystemTime::now())?;
         }
-        for path in &store.paths { assert!(fs::metadata(path)?.len() <= MAX_BYTES); }
+        for path in &store.paths {
+            assert!(fs::metadata(path)?.len() <= MAX_BYTES);
+        }
         Ok(())
     }
     #[test]
@@ -183,7 +257,8 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn oversized_slot_disables_sink_without_touching_existing_files() -> Result<(), Box<dyn std::error::Error>> {
+    fn oversized_slot_disables_sink_without_touching_existing_files()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (dir, store) = fixture()?;
         private_file(&store.paths[0], b"keep\n")?;
         let oversized = private_file(&store.paths[1], b"")?;
@@ -197,7 +272,8 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn rejects_symlinks_hardlinks_and_unsafe_modes_before_mutation() -> Result<(), Box<dyn std::error::Error>> {
+    fn rejects_symlinks_hardlinks_and_unsafe_modes_before_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         let (dir, store) = fixture()?;
         let target = dir.path().join("unrelated");
