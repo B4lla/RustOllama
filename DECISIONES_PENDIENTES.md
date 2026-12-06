@@ -513,3 +513,13 @@ ADR-038. Decisiones conservadoras de laboratorio; A1–A5 intactas.
 | D238 | IMPLEMENTACIÓN/EVIDENCIA | Identidad por instancia/app y Windows SID/ACL, retención de preferencias de ámbitos históricos, reconciliación entre copias cifradas, cuotas, migración SQLx y pruebas CLI, crash/power loss, disco, concurrencia y rendimiento. El límite de backup sin cifrar es conservador, no cumple A4. |
 
 ADR-039. A1–A5 intactas; no se concede autoridad externa.
+
+
+## F01-R12 — Logs operativos locales (0.0.39)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D239 | IMPLEMENTACIÓN/EVIDENCIA | A4 fija 30 días de logs operativos y 7 días de telemetría detallada. Resolver cuota configurable y ubicación privada de producto, retención temporal exacta frente a cuota y expiración cuando el daemon no se ejecuta. Los 3 slots de 256 KiB son un límite defensivo de laboratorio, no SLA; rotación puede retener menos de 30 días. No afecta historial ni decisiones. |
+| D240 | IMPLEMENTACIÓN/EVIDENCIA | Integrar Windows SID/ACL, sinks por proceso, auditoría de permisos separada, redacción de stdout/stderr/headers/errors externos, export explícito, backup cifrado y exclusión de secretos. Probar Rust real, proceso/lease, SIGKILL, disco lleno, corrupción, fallos de rotación, reloj, concurrencia, rendimiento e I/O bloqueante; el sink actual no garantiza fsync, atomicidad de rotación ni seguridad ante mutaciones hostiles del mismo UID. |
+
+ADR-040. A1–A5 intactas. Sin nuevo permiso externo ni política de eliminación de datos de usuario.

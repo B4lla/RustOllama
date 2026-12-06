@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
+mod operational_log;
+#[cfg(target_os = "linux")]
 mod history;
 #[cfg(target_os = "linux")]
 mod sessions;

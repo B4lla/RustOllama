@@ -1,7 +1,8 @@
 //! Explicit Linux diagnostic process. No job execution or event contents; explicitly granted replay metadata only.
 use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode}, linux};
 use ai_persistence::Instance;
-use std::{error::Error, path::Path, time::Duration};
+use super::operational_log::{Event, OperationalLog};
+use std::{error::Error, path::Path, time::{Duration, Instant}};
 
 // D18's idle target applies here only to the diagnostic listener. Product
 // leases/scheduled jobs are not exposed and must not use this idle policy yet.
@@ -44,35 +45,54 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
     reply
 }
 
-async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration) -> Result<(), ControlError> {
+async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: &mut OperationalLog) -> Result<(), ControlError> {
+    let mut last_rejection: Option<Instant> = None;
     loop {
         match tokio::time::timeout(idle, listener.accept()).await {
             Err(_) => return Ok(()), // no connection for 60 s
-            Ok(Err(ControlError::Identity)) => continue,
+            Ok(Err(ControlError::Identity)) => {
+                record_rejection(log, &mut last_rejection, Event::PeerRejected);
+                continue;
+            },
             Ok(Err(error)) => return Err(error),
             Ok(Ok(peer)) => {
                 // No unbounded tasks or queues. Malformed/slow clients have no
                 // effects; after the deadline the connection is dropped.
                 let uid = peer.uid();
-                let _ = linux::session(peer, |op, request| dispatch(db, uid, op, request)).await;
+                if linux::session(peer, |op, request| dispatch(db, uid, op, request)).await.is_err() {
+                    record_rejection(log, &mut last_rejection, Event::SessionRejected);
+                }
             }
         }
+    }
+}
+
+fn record_rejection(log: &mut OperationalLog, last: &mut Option<Instant>, event: Event) {
+    let now = Instant::now();
+    if last.is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(60)) {
+        *last = Some(now);
+        log.record(event);
     }
 }
 
 pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
     let dir = linux::checked_directory(dir)?;
     let db = Instance::open(&dir).await?;
+    let mut log = OperationalLog::new(&dir);
+    log.record(Event::Starting);
     let result: Result<(), Box<dyn Error>> = async {
         let listener = linux::Listener::bind(&dir)?;
         let report = db.recover_interrupted(super::now_ms()?).await?;
         println!("ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
-        tokio::select! {
-            result = listen(&db, &listener, IDLE) => result?,
-            signal = tokio::signal::ctrl_c() => signal?,
-        }
+        log.record(Event::Ready);
+        let stop = tokio::select! {
+            result = listen(&db, &listener, IDLE, &mut log) => { result?; Event::Idle },
+            signal = tokio::signal::ctrl_c() => { signal?; Event::Stopped },
+        };
+        log.record(stop);
         Ok(())
     }.await;
+    if result.is_err() { log.record(Event::Failed); }
     db.close().await;
     result?;
     println!("stopped");
@@ -109,13 +129,30 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
 
+    #[test]
+    fn repeated_rejections_share_one_rate_limit() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let mut log = OperationalLog::new(dir.path());
+        let mut last = None;
+        record_rejection(&mut log, &mut last, Event::PeerRejected);
+        record_rejection(&mut log, &mut last, Event::SessionRejected);
+        let path = dir.path().join("operational-v1.log");
+        assert_eq!(fs::read_to_string(&path)?.lines().count(), 1);
+        last = Instant::now().checked_sub(Duration::from_secs(60));
+        record_rejection(&mut log, &mut last, Event::SessionRejected);
+        assert_eq!(fs::read_to_string(&path)?.lines().count(), 2);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn idle_listener_returns_and_cleans_up() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let db = Instance::initialize(dir.path()).await?;
         let listener = linux::Listener::bind(dir.path())?;
-        tokio::time::timeout(Duration::from_secs(2), listen(&db, &listener, Duration::from_millis(20))).await??;
+        let mut log = OperationalLog::new(dir.path());
+        tokio::time::timeout(Duration::from_secs(2), listen(&db, &listener, Duration::from_millis(20), &mut log)).await??;
         drop(listener);
         assert!(!dir.path().join(linux::SOCKET_NAME).exists());
         db.close().await;

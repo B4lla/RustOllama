@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.38 · F01-R11 preferencias por propietario, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.39 · F01-R12 logs operativos locales, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -512,3 +512,12 @@ cargo run --locked -p ai-daemon -- lab-resolve-preference "$DATA_DIR" session s1
 ```
 
 La preferencia no cambia UI, runtime, autorización, presupuesto, secretos ni configuraciones externas. ADR-039, D237–D238.
+
+
+## F01-R12 — Logs operativos locales (0.0.39)
+
+El modo explícito Linux `serve-ipc` registra exclusivamente eventos técnicos JSONL v1 (`starting`, `ready`, `idle`, `stopped`, `failed`, `peer_rejected`, `session_rejected`) después de adquirir el lease existente. Campos: versión, timestamp Unix ms, nivel y código fijo. No acepta texto libre, datos de solicitudes, errores crudos, IDs, rutas ni secretos. No es audit log, telemetría detallada ni historial.
+
+Archivos privados 0600 en el directorio de datos verificado: `operational-v1.log`, `operational-v1.1.log`, `operational-v1.2.log`. Rotación por 256 KiB/archivo, cambio de día UTC y cola incompleta; máximo técnico de 768 KiB entre tres slots. Se retiran slots con 30 días desde su última modificación en la siguiente escritura; la cuota puede acortar la retención. No hay timer ni limpieza de conversaciones. Un slot inseguro, error de escritura o ruta ocupada deshabilita el sink hasta el siguiente arranque con un aviso fijo; no altera el journal ni el daemon. Los rechazos de transporte se limitan a uno por minuto en conjunto. No hay fsync ni garantía de persistencia ante caída eléctrica.
+
+Pruebas: `python -B scripts/validation/f01_operational_logs.py` (formato/contrato y observación Linux), `cargo test --locked -p ai-daemon operational_log`, `cargo test --locked -p ai-daemon repeated_rejections_share_one_rate_limit`. Rust pendiente; no se ha probado el daemon real. No se habilita Windows, logs de proveedores, export, backup cifrado ni ejecución de agentes. ADR-040, D239–D240.
