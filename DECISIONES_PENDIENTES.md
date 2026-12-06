@@ -530,3 +530,12 @@ ADR-040. A1–A5 intactas. Sin nuevo permiso externo ni política de eliminació
 |---|---|---|
 | D241 | IMPLEMENTACIÓN/EVIDENCIA | Resolver rutas por usuario, ACL/SID Windows, identificación física/local y política de mounts/aliases, permisos privados desde creación SQLite/lease, TOCTOU, cuota/reserva y espacio para staging, errores de disco y consultas lentas. Los tipos de FS permitidos son un filtro conservador provisional, no prueba de localidad ni de escritura; tamaño observado no es tamaño de backup. |
 | D242 | IMPLEMENTACIÓN/EVIDENCIA | Diseñar contrato/inventario de backup cifrado según A4/D17: vault y claves, formato y versionado, exclusión de secretos, consistencia SQLite/CAS, manifiesto/hash, destino verificado al ejecutar, rotación, tombstones y restore probado. R13 es diagnóstico sin efectos y sin autorización; no habilita snapshots de datos sensibles. |
+
+## F01-R14 — Manifiesto de backup (0.0.41)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D243 | IMPLEMENTACIÓN/EVIDENCIA | Fijar formato autenticado y versionado de backup real, cifrado, vault y claves, exposición de metadata, staging y escritura atómica sin plaintext persistente. El JSON R14 sólo es un contrato de laboratorio; los hashes no autentican. |
+| D244 | IMPLEMENTACIÓN/EVIDENCIA | Inventario real SQLite/CAS consistente bajo lease, exclusión de secretos dentro del payload, reconciliación de tombstones y grants, destino local verificado, cuotas, programación/rotación, restore no destructivo y pruebas de fallos. No inferir ausencia de CAS ni identidad entre copias. |
+
+ADR-042. A4/D17 intactas; D241–D242 siguen abiertas.

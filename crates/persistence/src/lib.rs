@@ -1,5 +1,6 @@
 //! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
+mod backup_manifest;
 mod catalog;
 mod events;
 mod history;
@@ -14,6 +15,7 @@ mod settings;
 mod sessions;
 mod storage;
 
+pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};

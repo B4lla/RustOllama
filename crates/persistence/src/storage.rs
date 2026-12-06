@@ -3,7 +3,7 @@ use fs2::FileExt;
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
-const SCHEMA: i64 = 10;
+pub(crate) const SCHEMA: i64 = 10;
 const MIGRATION_10: &str = include_str!("../migrations/0010_owner_preferences.sql");
 const MIGRATION_9: &str = include_str!("../migrations/0009_run_session.sql");
 const MIGRATION_8: &str = include_str!("../migrations/0008_project_catalog.sql");

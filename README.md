@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.40 · F01-R13 diagnóstico offline de almacenamiento, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.41 · F01-R14 contrato de manifiesto de backup, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -527,3 +527,7 @@ Pruebas: `python -B scripts/validation/f01_operational_logs.py` (formato/contrat
 Nuevo comando Linux de solo lectura `ai-daemon lab-storage-diagnose <data-dir> [backup-dir]`. Directorios existentes privados, explícitos. Observa archivos de estado, propietario, permisos, enlaces, sidecars huérfanos, tamaño lógico, espacio, montaje, modo ro/rw y separación del destino. No abre la base, no toma lease, no escribe ni autoriza backups. `backup_candidate` es un filtro conservador, no una prueba de idoneidad; no se acredita soporte físico local, ACL, capacidad de snapshot ni cifrado. `backup_authorized=false` siempre. No se cambia SQLite v10; se corrige el mensaje de upgrade que indicaba v8.
 
 Pruebas: `python -B scripts/validation/f01_storage_diagnostic.py` y `cargo test --locked -p ai-daemon storage_diagnostic` (Rust pendiente). ADR-041, D241–D242.
+
+## F01-R14 — Manifiesto de backup local (0.0.41)
+
+`ai_persistence::BackupManifest` valida metadatos internos v1: snapshot SQLite, inventario CAS explícito, tamaños y SHA-256, JSON acotado y campos fijos. No crea ni restaura copias, no autoriza operaciones y no prueba cifrado. Ver ADR-042 y D243–D244. Pruebas: `python -B scripts/validation/f01_backup_manifest.py`; `cargo test --locked -p ai-persistence --test backup_manifest` (pendiente de toolchain y lockfile).
