@@ -22,3 +22,17 @@ En una sesión gráfica de Windows, ejecutar con Windows PowerShell para cargar 
 powershell.exe -NoProfile -STA -File benchmarks/ui-accessibility/measure-uia.ps1 -Executable target/ui-accessibility/gpui/x86_64-pc-windows-msvc/debug/f00a-gpui-zed-check.exe -WindowTitle 'F00a GPUI'
 powershell.exe -NoProfile -STA -File benchmarks/ui-accessibility/measure-uia.ps1 -Executable target/ui-accessibility/floem/x86_64-pc-windows-msvc/debug/f00a-floem-check.exe -WindowTitle 'F00a Floem'
 ```
+
+## Recorrido compartido de chat
+
+Pasar `--chat` a cualquiera de los dos ejecutables con la ruta al mismo `messages.jsonl` del generador de fixtures. Se abre una ventana de 780 × 520 con desplazamiento dentro de la página. `Previous`, `Next`, `PageUp` y `PageDown` cambian de página y reinician el desplazamiento al principio.
+
+El lector común usa el JSONL persistido como fuente de solo lectura y decodifica hasta 100 mensajes por página. Conserva los offsets de las páginas visitadas para volver atrás. El primer arranque lee la primera página y comprueba si hay más datos. Si una página posterior es inválida, se conserva la página ya visible y se muestra el error. El recorrido conserva saltos de línea y texto multilingüe y muestra el Markdown como texto del fixture.
+
+```powershell
+cargo run --locked -p ai-cli -- perf fixtures benchmarks/generated
+powershell.exe -NoProfile -STA -File benchmarks/ui-accessibility/measure-chat.ps1 -Executable target/ui-accessibility/gpui/x86_64-pc-windows-msvc/debug/f00a-gpui-zed-check.exe -Fixture benchmarks/generated/messages.jsonl -Candidate GPUI
+powershell.exe -NoProfile -STA -File benchmarks/ui-accessibility/measure-chat.ps1 -Executable target/ui-accessibility/floem/x86_64-pc-windows-msvc/debug/f00a-floem-check.exe -Fixture benchmarks/generated/messages.jsonl -Candidate Floem
+```
+
+La comprobación automática envía las dos teclas a la ventana que inició y observa las transiciones `1-100 → 101-200 → 1-100` en su título. La selección, copia, interpretación de Markdown, IME y las mediciones de §13.2 quedan para los siguientes recorridos.

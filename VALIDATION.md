@@ -1,5 +1,18 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## F00a · chat paginado de los dos prototipos
+
+Fixture compartido `messages.jsonl` con 10.000 mensajes y SHA-256 `e1cd350b4440468826acefae4e8311b6ba9299f6ef49cdd3b08e29860bc52203`. Pruebas ejecutadas en Windows x64 con Rust 1.100.1 y MSVC 14.44.
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo +stable test --locked --offline` en los dos manifiestos | PASS. Tres pruebas del lector en cada ejecutable. Cobertura de 100 páginas, última página parcial, UTF-8 y rechazo de páginas inválidas con conservación del estado. |
+| `cargo +stable clippy --locked --offline --all-targets -- -D warnings` y `cargo +stable build --locked --offline` | PASS en ambos manifiestos para x86_64-pc-windows-msvc. |
+| `measure-chat.ps1` | PASS para GPUI y Floem. PageDown y PageUp produjeron `1-100 → 101-200 → 1-100` en el título de las dos ventanas. |
+| `measure-uia.ps1` sin argumentos de chat | GPUI siguió exponiendo el elemento de prueba. En Floem el texto siguió ausente del árbol UIA. |
+
+El recorrido gráfico comprobó los cambios de página por teclado. Quedan la selección, copia, interpretación de Markdown, IME, medición de rendimiento y el resto de escenarios de escritorio. [Comandos](benchmarks/ui-accessibility/README.md).
+
 ## F00a/F00b · preflight de candidatos nativos
 
 En Windows 11 x64, GPUI del commit `d62d34e7670e83f6972ce583a54530bab66e8d9e` y Floem 0.2.0 enlazaron y abrieron su ventana de prueba con Rust 1.100.1 y MSVC 14.44.

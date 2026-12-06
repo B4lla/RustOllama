@@ -28,6 +28,12 @@ Los probes de dependencias se resolvieron en manifiestos Cargo separados. Usaron
 
 En Windows UI Automation, la ventana de GPUI expuso el texto de prueba y Floem abrió la ventana sin hijos reportados por el cliente UIA. Quedan la semántica de los controles del spike, la interacción con lector real y las mediciones. [Comandos del probe](../../benchmarks/ui-accessibility/README.md).
 
+## Recorrido implementado de chat
+
+Ambos ejecutables consultan el mismo historial JSONL con un lector común de hasta 100 mensajes por página. El lector conserva offsets de páginas visitadas para retroceder y abre el archivo en modo de solo lectura. El arranque lee la primera página y la navegación utiliza los mismos límites en ambos candidatos. El texto se muestra literalmente, incluidos los delimitadores Markdown.
+
+La prueba gráfica confirmó el recorrido `1-100 → 101-200 → 1-100` en GPUI y Floem. Las pruebas del lector recorrieron las 100 páginas y comprobaron que una página inválida conserva el estado anterior. Quedan selección, copia, renderizado Markdown e IME del chat antes de aceptar ese escenario. [Comandos y resultados](../../VALIDATION.md).
+
 ## Resultado (sin mediciones)
 
 | Métrica | GPUI | Floem | Objetivo propuesto §13 |
@@ -40,4 +46,4 @@ En Windows UI Automation, la ventana de GPUI expuso el texto de prueba y Floem a
 | Accesibilidad/IME | N/D | N/D | Prueba real obligatoria |
 | Degradación decode | N/D | N/D | ≤3 % |
 
-No cerrar ADR-001 sin evidencia. Los objetivos de §13 son hipótesis de ingeniería; no resultados. No se ha construido prototipo en esta entrega.
+La decisión de ADR-001 requiere prototipos con el recorrido completo y mediciones. Los valores de §13 siguen siendo objetivos propuestos.

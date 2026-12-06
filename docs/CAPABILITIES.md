@@ -8,6 +8,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Generación real y recuentos verificados en Windows. Prototipos y benchmark pendientes. |
 | UI Automation en F00a | Probe de ventana separado para GPUI fijado y Floem 0.2.0 | Windows encontró el texto de prueba en GPUI. El cliente no encontró hijos en la ventana de Floem. Lector, prototipos y mediciones pendientes. |
+| Chat de prueba F00a | Lectura paginada del JSONL compartido, desplazamiento y navegación en GPUI y Floem | Ambas ventanas pasaron el avance y retroceso con 10.000 mensajes. Selección, copia, renderizado Markdown e IME pendientes. |
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Los scripts oficiales pasaron localmente. GitHub Actions pendiente. |
 | Windows x64 / Linux x64 build | Rust 1.85.1 y lockfile fijados | Clippy, build release y smoke aprobados en ambos entornos. Linux probado en contenedor WSL2. |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
