@@ -1,7 +1,7 @@
 //! Explicit Linux diagnostic process. No job execution or event contents; explicitly granted replay metadata only.
 use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode}, linux};
 use ai_persistence::Instance;
-use ai_domain::lifecycle::{Activity, Decision, IdlePolicy, IDLE_GRACE};
+use ai_domain::lifecycle::{AdmissionGate, Decision, LeaseKind, Schedule, IDLE_GRACE};
 use super::operational_log::{Event, OperationalLog};
 use std::{error::Error, path::Path, time::{Duration, Instant}};
 
@@ -49,12 +49,13 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
 async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: &mut OperationalLog) -> Result<(), ControlError> {
     let mut last_rejection: Option<Instant> = None;
     let epoch = tokio::time::Instant::now();
-    let mut policy = IdlePolicy::new(idle);
+    let mut gate = AdmissionGate::new(idle);
+    gate.set_schedule(epoch.elapsed(), Schedule::Empty).map_err(|_| ControlError::Unavailable)?;
     // Diagnostic listener has no admission of product jobs, chats or terminals.
     // Count only an admitted connection; do not claim inventory of other modes.
     loop {
         let now = epoch.elapsed();
-        let decision = policy.observe(now, Some(Activity::default())).map_err(|_| ControlError::Unavailable)?;
+        let decision = gate.evaluate(now).map_err(|_| ControlError::Unavailable)?;
         let wake = match decision {
             Decision::ShutdownEligible => return Ok(()),
             Decision::WakeAt(at) => at,
@@ -62,7 +63,9 @@ async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: 
         };
         let deadline = epoch.checked_add(wake).ok_or(ControlError::Unavailable)?;
         match tokio::time::timeout_at(deadline, listener.accept()).await {
-            Err(_) => return Ok(()),
+            // The timer is a wakeup, not an authorization to stop. Recheck
+            // and seal admission in the serialized gate before exiting.
+            Err(_) => continue,
             Ok(Err(ControlError::Identity)) => {
                 // Rejected peers never renew the idle grace.
                 record_rejection(log, &mut last_rejection, Event::PeerRejected);
@@ -70,7 +73,7 @@ async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: 
             },
             Ok(Err(error)) => return Err(error),
             Ok(Ok(peer)) => {
-                let _ = policy.observe(epoch.elapsed(), Some(Activity { leases: 1, ..Activity::default() }))
+                let lease = gate.admit(epoch.elapsed(), LeaseKind::Client)
                     .map_err(|_| ControlError::Unavailable)?;
                 let uid = peer.uid();
                 // No unbounded tasks or queues. Malformed/slow clients have no
@@ -78,6 +81,7 @@ async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: 
                 if linux::session(peer, |op, request| dispatch(db, uid, op, request)).await.is_err() {
                     record_rejection(log, &mut last_rejection, Event::SessionRejected);
                 }
+                gate.release(epoch.elapsed(), &lease).map_err(|_| ControlError::Unavailable)?;
             }
         }
     }
