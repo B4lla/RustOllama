@@ -581,3 +581,8 @@ ADR-049 desarrolla parcialmente D244–D247. El gate tiene límite defensivo 409
 ## F01 — Recuperación IPC, journals y señales 0.0.48
 
 ADR-050 avanza D16/D18/D245–D247. La recuperación Linux exige confirmación y lease cooperativa; no se ha aprobado limpieza automática, eliminación de otros archivos ni recuperación de procesos. La comparación de journals aplica un límite defensivo de 4096 filas por tipo, no una cuota de producto; queda paginación consistente, autenticación de linaje, reconciliación de supresiones y CAS. El manejo de señales es común a modos existentes, no implementa servicios OS, árboles ni autostart. D212–D247 abiertas; A1–A5 intactas, sin nuevas decisiones de producto ni ejecución.
+
+
+## F01 — Almacenamiento privado, staging y rotación 0.0.49
+
+ADR-051 amplía D15/D17/D241–D247. D17 fija 7 diarios/4 semanales, pero no TZ ni selección exacta; se adopta para la vista previa únicamente calendario UTC y semanas de lunes, unión de copias más recientes por intervalo y protección conservadora. La cobertura completa y verificación son declaraciones de fixture, no evidencia ni permiso. Límites 1 MiB/4096 son defensivos. Falta catálogo autenticado, política de rotación de producto, claves/vault, CAS, cuotas, source seal, durabilidad padre, limpieza de staging y reconciliación. Linux verifica UID, ancestros y lease sin garantizar seguridad frente a mismo UID hostil, ACL o TOCTOU; Windows continúa pendiente. D212–D247 abiertas; A1–A5 intactas, sin nuevas decisiones de producto ni ejecución.

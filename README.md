@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.48 · F01 recuperación IPC, journals y señales, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.49 · F01 almacenamiento privado, staging y rotación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.49, sin ejecución:** staging aislado de snapshots, rechazo de sidecars preexistentes, comprobación de propiedad/ancestros/lease en Linux y vista previa 7 diarios/4 semanales mediante `lab-backup-rotation-preview` (JSON fixture por stdin). Sin cifrado, catálogo autenticado, borrado ni rotación real; ver ADR-051 y `docs/evidence/f01-private-storage-rotation/closure.md`.
 
 - **0.0.48, sin ejecución:** recuperación explícita de socket abandonado bajo lease, auditoría de journals durable y señales tempranas compartidas en los modos del daemon. No se habilita producto ni se cierran gates.
 - **0.0.47, sin ejecución:** gate de admisión y leases tipadas integrado en IPC diagnóstico Linux, corrección y ampliación de auditoría terminal de restore, inventario SQLite offline y guard de esquema para snapshots de fixtures. CAS desconocido; sin cifrado ni backup de producto. Tests escritos, no ejecutados.
