@@ -114,7 +114,9 @@ async fn restore_quarantines_all_pending_work_and_autostart() -> TestResult {
     let mut candidate = Instance::open(c.path()).await?;
     assert_eq!(candidate.status().await?.interrupted_count, 2);
     assert!(!candidate.product_preferences().await?.autostart_requested);
-    assert!(source.audit_restore_candidate(&mut candidate).await?.metadata_clear());
+    let audit = source.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(audit.run_terminal_mismatches, 0);
+    assert!(audit.metadata_clear());
     assert_eq!(source.status().await?.interrupted_count, 0);
     assert!(source.product_preferences().await?.autostart_requested);
     assert_eq!(candidate.recover_interrupted(200).await?.interrupted, 0);
@@ -188,5 +190,62 @@ async fn exact_pending_quarantine_is_expected_but_unrelated_terminal_is_not() ->
     assert_eq!(current.audit_restore_candidate(&mut candidate).await?.job_terminal_mismatches, 1);
     current.close().await;
     candidate.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_or_changed_terminal_run_prevents_agreement() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    for db in [&mut current, &mut candidate] { db.bind_local_owner(42, &OwnerId::parse("alice")?).await?; }
+    current.append_event(&event("terminal", 1, RunState::Queued)?).await?;
+    current.append_event(&event("terminal", 2, RunState::Completed)?).await?;
+    let missing = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(missing.run_terminal_mismatches, 1);
+    assert!(!missing.metadata_clear());
+    candidate.append_event(&event("terminal", 1, RunState::Queued)?).await?;
+    candidate.append_event(&event("terminal", 2, RunState::Failed)?).await?;
+    let different = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(different.run_terminal_mismatches, 1);
+    assert!(!different.metadata_clear());
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_grant_quarantine_does_not_hide_unrelated_revocations() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    seed(&mut current).await?;
+    seed(&mut candidate).await?;
+    let run = RunId::parse("r")?;
+    candidate.revoke_replay(42, &run, &ClientId::parse("ui")?).await?;
+    assert!(current.audit_restore_candidate(&mut candidate).await?.metadata_clear());
+    let foreign = ClientId::parse("unrelated")?;
+    candidate.grant_replay(42, &run, &foreign).await?;
+    candidate.revoke_replay(42, &run, &foreign).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(report.unexpected_terminal, 1);
+    assert!(!report.metadata_clear());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_current_preference_is_not_metadata_agreement() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    seed(&mut current).await?;
+    seed(&mut candidate).await?;
+    candidate.revoke_replay(42, &RunId::parse("r")?, &ClientId::parse("ui")?).await?;
+    candidate.clear_owner_preference(42, &PreferenceScope::Global, SettingKey::Theme).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!((report.stale_preferences, report.missing_preferences), (0, 1));
+    assert!(!report.metadata_clear());
+    assert!(!report.restore_authorized());
     Ok(())
 }

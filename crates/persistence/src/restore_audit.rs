@@ -7,6 +7,27 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_RESTORE_AUDIT_ROWS: usize = 4096;
 type Terminal = (String, String, String, String, i64, i64);
 type Preference = (String, i64, String, String, String);
+type RunRow = (String, String, String, i64, i64, i64, Option<String>);
+#[derive(Debug, PartialEq, Eq)]
+struct RunProjection {
+    correlation: String,
+    state: String,
+    created_ms: i64,
+    last_ms: i64,
+    last_seq: i64,
+    session: Option<String>,
+}
+impl RunProjection {
+    fn terminal(&self) -> bool {
+        matches!(self.state.as_str(), "completed" | "failed" | "cancelled" | "interrupted")
+    }
+    fn expected_quarantine(&self, candidate: &Self) -> bool {
+        !self.terminal() && candidate.state == "interrupted"
+            && self.correlation == candidate.correlation && self.created_ms == candidate.created_ms
+            && self.last_ms == candidate.last_ms && self.last_seq.checked_add(1) == Some(candidate.last_seq)
+            && self.session == candidate.session
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreAudit {
@@ -16,6 +37,8 @@ pub struct RestoreAudit {
     pub active_grants: u64,
     pub pending_jobs: u64,
     pub job_terminal_mismatches: usize,
+    pub run_terminal_mismatches: usize,
+    pub missing_preferences: usize,
     pub unfinished_runs: u64,
     pub autostart_requested: bool,
 }
@@ -24,7 +47,9 @@ impl RestoreAudit {
     pub fn metadata_clear(&self) -> bool {
         self.missing_terminal == 0 && self.unexpected_terminal == 0
             && self.stale_preferences == 0 && self.active_grants == 0
-            && self.pending_jobs == 0 && self.unfinished_runs == 0 && !self.autostart_requested
+            && self.pending_jobs == 0 && self.job_terminal_mismatches == 0
+            && self.run_terminal_mismatches == 0 && self.missing_preferences == 0
+            && self.unfinished_runs == 0 && !self.autostart_requested
     }
     pub fn restore_authorized(&self) -> bool { false }
 }
@@ -34,6 +59,8 @@ struct Inventory {
     preferences: BTreeSet<Preference>,
     pending: (i64, i64, i64, i64),
     jobs: BTreeMap<String, CheckJob>,
+    runs: BTreeMap<String, RunProjection>,
+    active_grant_ids: BTreeSet<Terminal>,
 }
 fn label(id: &str) -> bool { ai_domain::OwnerId::parse(id).is_ok() }
 async fn inventory(instance: &mut Instance) -> Result<Inventory> {
@@ -79,13 +106,41 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
         if ai_domain::JobId::parse(&id).is_err() { return Err(StoreError::Integrity); }
         if jobs.insert(id, decode_job(&state, created, updated, started)?).is_some() { return Err(StoreError::Integrity); }
     }
-    let pending = sqlx::query_as(include_str!("../queries/restore_pending_counts.sql")).fetch_one(&mut *tx).await?;
+    let run_rows: Vec<RunRow> = sqlx::query_as(include_str!("../queries/restore_run_inventory.sql"))
+        .bind(limit).fetch_all(&mut *tx).await?;
+    let grant_rows: Vec<Terminal> = sqlx::query_as(include_str!("../queries/restore_active_grants.sql"))
+        .bind(limit).fetch_all(&mut *tx).await?;
+    if run_rows.len() > MAX_RESTORE_AUDIT_ROWS || grant_rows.len() > MAX_RESTORE_AUDIT_ROWS {
+        return Err(StoreError::RestoreAuditUnavailable);
+    }
+    let mut runs = BTreeMap::new();
+    for (id, correlation, state, created_ms, last_ms, last_seq, session) in run_rows {
+        if ai_domain::RunId::parse(&id).is_err() || ai_domain::CorrelationId::parse(&correlation).is_err()
+            || created_ms < 0 || last_ms < created_ms || last_seq < 1
+            || session.as_ref().is_some_and(|id| ai_domain::SessionId::parse(id).is_err())
+            || !matches!(state.as_str(), "queued" | "preparing" | "model" | "tool_request" | "approval"
+                | "running_tool" | "completed" | "failed" | "cancelled" | "interrupted") {
+            return Err(StoreError::Integrity);
+        }
+        if runs.insert(id, RunProjection { correlation, state, created_ms, last_ms, last_seq, session }).is_some() {
+            return Err(StoreError::Integrity);
+        }
+    }
+    if grant_rows.iter().any(|(kind,owner,id,parent,created,terminal)| {
+        kind != "grant" || owner != &binding.1 || !label(id) || !runs.contains_key(parent)
+            || *created != 0 || *terminal != 0
+    }) { return Err(StoreError::Integrity); }
+    let grant_count = grant_rows.len();
+    let active_grant_ids: BTreeSet<_> = grant_rows.into_iter().collect();
+    if active_grant_ids.len() != grant_count { return Err(StoreError::Integrity); }
+    let pending: (i64, i64, i64, i64) = sqlx::query_as(include_str!("../queries/restore_pending_counts.sql")).fetch_one(&mut *tx).await?;
+    if usize::try_from(pending.0).ok() != Some(grant_count) { return Err(StoreError::Integrity); }
     tx.commit().await?;
     let sizes = (terminals.len(), preferences.len());
     let terminals: BTreeSet<_> = terminals.into_iter().collect();
     let preferences: BTreeSet<_> = preferences.into_iter().collect();
     if sizes != (terminals.len(), preferences.len()) { return Err(StoreError::Integrity); }
-    Ok(Inventory { binding, terminals, preferences, pending, jobs })
+    Ok(Inventory { binding, terminals, preferences, pending, jobs, runs, active_grant_ids })
 }
 fn terminal(job: &CheckJob) -> bool {
     matches!(job.state, CheckJobState::Passed | CheckJobState::Failed | CheckJobState::Cancelled | CheckJobState::Unknown)
@@ -109,6 +164,19 @@ fn job_terminal_mismatches(current: &BTreeMap<String, CheckJob>, candidate: &BTr
         }
     }).count()
 }
+/// Compare terminal projections, allowing only the existing deterministic
+/// quarantine transformation of an exact current pending run. This does not
+/// compare full event histories or authenticate lineage.
+fn run_terminal_mismatches(current: &BTreeMap<String, RunProjection>, candidate: &BTreeMap<String, RunProjection>) -> usize {
+    let ids: BTreeSet<_> = current.keys().chain(candidate.keys()).collect();
+    ids.into_iter().filter(|id| match (current.get(*id), candidate.get(*id)) {
+        (Some(a), Some(b)) if a.terminal() => a != b,
+        (Some(a), Some(b)) if b.terminal() => !a.expected_quarantine(b),
+        (Some(a), None) => a.terminal(),
+        (None, Some(b)) => b.terminal(),
+        _ => false,
+    }).count()
+}
 impl Instance {
     /// Inspect a trusted, isolated candidate against an explicitly supplied
     /// current authority. No writes, repairs, or claims of complete coverage.
@@ -121,13 +189,16 @@ impl Instance {
         if !matches!(autostart, 0 | 1) { return Err(StoreError::Integrity); }
         Ok(RestoreAudit {
             missing_terminal: authority.terminals.difference(&candidate.terminals).count(),
-            // Extra revoked grants are expected after quarantine. They are not
-            // resurrection; all other extra terminal identities require review.
-            unexpected_terminal: candidate.terminals.difference(&authority.terminals).filter(|row| row.0 != "grant").count(),
+            // Only a previously active exact grant is an expected extra
+            // revocation. An unrelated terminal identity still needs review.
+            unexpected_terminal: candidate.terminals.difference(&authority.terminals)
+                .filter(|row| !authority.active_grant_ids.contains(*row)).count(),
             stale_preferences: candidate.preferences.difference(&authority.preferences).count(),
+            missing_preferences: authority.preferences.difference(&candidate.preferences).count(),
             active_grants: u64::try_from(grants).map_err(|_| StoreError::Integrity)?,
             pending_jobs: u64::try_from(jobs).map_err(|_| StoreError::Integrity)?,
             job_terminal_mismatches: job_terminal_mismatches(&authority.jobs, &candidate.jobs),
+            run_terminal_mismatches: run_terminal_mismatches(&authority.runs, &candidate.runs),
             unfinished_runs: u64::try_from(runs).map_err(|_| StoreError::Integrity)?,
             autostart_requested: autostart == 1,
         })

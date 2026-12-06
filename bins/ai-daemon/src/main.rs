@@ -268,9 +268,9 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             staged.close().await;
             current.close().await;
             let report = result?;
-            println!("missing_terminal={} unexpected_terminal={} stale_preferences={} active_grants={} pending_jobs={} job_terminal_mismatches={} unfinished_runs={} autostart_requested={} metadata_clear={} restore_authorized=false",
+            println!("missing_terminal={} unexpected_terminal={} stale_preferences={} active_grants={} pending_jobs={} job_terminal_mismatches={} run_terminal_mismatches={} missing_preferences={} unfinished_runs={} autostart_requested={} metadata_clear={} restore_authorized=false",
                 report.missing_terminal, report.unexpected_terminal, report.stale_preferences, report.active_grants,
-                report.pending_jobs, report.job_terminal_mismatches, report.unfinished_runs, report.autostart_requested, report.metadata_clear());
+                report.pending_jobs, report.job_terminal_mismatches, report.run_terminal_mismatches, report.missing_preferences, report.unfinished_runs, report.autostart_requested, report.metadata_clear());
             if !report.metadata_clear() { return Err(StoreError::RestoreAuditUnavailable.into()); }
         }
         [cmd, file, dir] if cmd == "lab-restore" => {
