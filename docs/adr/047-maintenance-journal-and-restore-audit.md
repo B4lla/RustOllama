@@ -1,0 +1,8 @@
+# ADR-047 — Historial durable y auditoría de trabajos fijos
+
+Estado: implementación de laboratorio escrita, no aceptada. Plan V6 F01, F01c, D227–D228/D245–D247.
+
+- Migración aditiva v11 sobre v1–v10 en la transacción existente. Cada trabajo v5–v10 recibe una sola observación `legacy_snapshot`, sin reconstruir eventos anteriores. Los nuevos trabajos registran `queued`; cambios reales se registran como `transition`. El modelo de un solo intento permite hasta tres entradas por ID. No se añade retry ni trabajo genérico.
+- Triggers guardan identidad, transiciones y proyección/ledger en la misma sentencia. El check semántico y lectura offline detectan discrepancias conocidas. No es un ledger autenticado ni protección contra un administrador SQLite o manipulación de esquema. El tiempo es el de la proyección; restore conserva ese tiempo, no afirma cuándo sucedió el restore. `transition` no distingue por sí solo cancelación normal y cuarentena.
+- Auditoría de restore añade comparación de proyecciones terminales de trabajos fijos, separada de tombstones por owner. Ausencia, cambio de estado/tiempo e IDs terminales adicionales requieren revisión. Única excepción de acuerdo: `queued→cancelled` o `running→unknown` con los mismos campos temporales, cuando la autoridad conserva exactamente la proyección pendiente. Igualdad no autentica linaje. No compara todo el historial, ni exige inventario idéntico de trabajos pendientes; no autoriza restauración. Se conserva límite existente 4096 por inventario, sin truncamiento.
+- No se ejecutan pruebas en 0.0.46 por instrucción de entrega. Pendientes: SQLx/Rust, compatibilidad del esquema, recuperación, pruebas de corrupción, restore cifrado, roles/ACL y reconciliación autenticada.

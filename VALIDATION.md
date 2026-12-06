@@ -1,22 +1,13 @@
-# Validación — 0.0.45 / F00-F01 inventario y lifecycle
+# Validación — 0.0.46 / F01 journal, restore y lifecycle
 
-F00–F25 siguen abiertas. PLAN.md V6 y R2 D01–D211 intactos; D212–D247 pendientes. No es release de producto.
+**Modo de entrega: desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python ni SQLite. No se aportan resultados nuevos de pruebas ni se declara cerrada ninguna fase. No se han instalado dependencias ni cambiado permisos externos.
 
-| Comprobación | Resultado real |
+| Bloque | Evidencia actual |
 |---|---|
-| Baseline 0.0.44 | SHA256SUMS correcto; develop limpio; git fsck PASS |
-| Regresiones independientes | 30 scripts Python ejecutados, exit 0; SQLite 3.46.1 |
-| SQLite mantenimiento | 13 tests PASS; 2 nuevos de inventario, seis estados, paginación, límites y ausencia de mutaciones |
-| Rust/SQLx | 4 tests nuevos escritos (1 persistencia, 3 CLI/subproceso); no ejecutados |
-| Compilación | BLOQUEADA: Cargo, rustc y Cargo.lock ausentes; no se instalaron binarios ni descargaron dependencias |
-| CI/Windows | Sin ejecución |
+| Migración v11 y CLI journal | 2 nuevas pruebas Rust de persistencia, smoke ampliado, 5 pruebas SQL independientes escritas; sin ejecutar |
+| Auditoría terminal de restore | 2 pruebas Rust nuevas escritas, sin ejecutar |
+| Lifecycle A5/D18 | 3 pruebas unitarias nuevas escritas, listener modificado; sin ejecutar |
+| Compatibilidad esquema | Actualizadas expectativas actuales y matriz de migraciones v1–v10; sin ejecutar |
+| Entrega | Git local, revisión estática del diff y manifiesto SHA-256 de distribución |
 
-## Reproducción
-
-1. `python -B scripts/validation/f01_maintenance_jobs.py`
-2. `for f in scripts/validation/*.py; do python -B "$f" || exit 1; done`
-3. `git fsck --full`; `sha256sum -c SHA256SUMS`; `python -B scripts/release_preflight.py` (1 esperado, 2 error).
-4. Con toolchain autorizado, generar y revisar Cargo.lock, licencias y MSRV; commitearlo antes de ejecutar `bash scripts/validate.sh` o `pwsh -File scripts/validate.ps1`.
-5. `cargo test --locked -p ai-persistence --test maintenance_jobs`; `cargo test --locked -p ai-daemon --test supervised_maintenance --test crash_recovery`.
-
-Evidencia: `docs/evidence/f01-supervisor-lifecycle/independent-validation.txt`. Historial anterior: `docs/evidence/f01-supervisor-lifecycle/validation-0.0.44.md`. Ruta de cierre: `docs/evidence/f01-supervisor-lifecycle/closure.md`. ADR-046. Las pruebas Python no ejecutan el supervisor Rust. No se han probado los cambios de señales, timeout, reaping ni la CLI real, ni huérfanos, límites OS, fallos de disco, ACL, UI, identidad ni backups A4. Las páginas y límites temporales son defensivos de laboratorio; no son SLA ni configuración aprobada de producto.
+La evidencia histórica de 0.0.45 se conserva en `docs/evidence/f01-journal-lifecycle/validation-0.0.45.md`; no certifica el estado actual. No hay Cargo.lock vigente; sigue pendiente resolver y revisar dependencias y toolchain. Ver comandos y riesgos en `docs/evidence/f01-journal-lifecycle/closure.md`. ADR-047/048; D212–D247 abiertas. La política de lifecycle es un contrato de decisión, no un supervisor de producto completo; el audit de restore no autentica linaje ni autoriza restaurar datos.

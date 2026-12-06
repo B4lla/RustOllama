@@ -566,3 +566,8 @@ A1–A5 intactas, sin nuevos permisos externos. El worker sólo ejecuta el check
 ## F01 — Inventario y ciclo de vida 0.0.45
 
 ADR-046 amplía D247 sin resolverla: registro temprano de señales, timeout de start e inventario offline. Mantener límites como defensivos de laboratorio; falta validar cancelación, carrera de start/claim, huérfanos, límites OS, Windows, UI, identidad y leases. No se ha aprobado una política de scheduler, reinicio ni autostart. D212–D247 permanecen abiertas. A1–A5 intactas.
+
+
+## F01 — Journal, restore y lifecycle 0.0.46
+
+ADR-047/048 implementan una parte de D227/D228, D245/D247 y A5/D18 sin añadir decisiones de producto. El journal conserva baseline de migración, máximo tres estados por trabajo fijo (un solo intento), no certifica origen de la transición, tiempo real del restore ni autenticidad. La auditoría compara proyecciones terminales, no historial completo ni inventario de pendientes; sigue pendiente linaje autenticado, reconciliación, CAS y cifrado. Lifecycle aplica los 60 s aprobados; quedan host real, identidad, leases, scheduler, serialización de admisión/shutdown, UI, tray, huérfanos y validación. D212–D247 continúan abiertas. Se difiere toda ejecución por petición del usuario, no se declara un gate superado.

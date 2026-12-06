@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.45 · F00/F01 inventario y ciclo de vida del supervisor, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.46 · F01 journal, auditoría de trabajos y política de lifecycle, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.46, sin ejecución:** esquema 11, historial durable de mantenimiento, auditoría de trabajos terminales en restauraciones y contrato event-driven A5/D18 consumido por el listener diagnóstico. Tests escritos, no ejecutados. Para una DB de prueba v1–v10, realizar upgrade explícito tras copia offline; el manifiesto lógico de backup acepta esquema actual 11. No hay cierre de fase ni producto validado.
 
 - `ai-ipc::frame`: framing general u32 BE. F00-R3 añade protobuf de diagnóstico, negociación y transporte UDS Linux con credenciales SO_PEERCRED verificadas en ambas direcciones; Rust sin ejecutar.
 
@@ -578,3 +580,19 @@ cargo test --locked -p ai-daemon --test supervised_maintenance --test crash_reco
 ```
 
 El inventario no cambia estados. `running` puede ser un trabajo abandonado, `unknown` requiere revisión y no se reintenta. La paginación es por ID, no por prioridad; no es snapshot entre procesos. El supervisor registra señales antes del arranque y acota la autorización de inicio a 10 s. Sólo drena el hijo directo y checks fijos. No se garantiza cancelación inmediata, árbol de procesos ni autostart. ADR-046 y D247. Pruebas Rust aún no ejecutadas; las consultas SQL independientes sí.
+
+
+## F01 — Journal, restore y lifecycle 0.0.46
+
+Comandos futuros, con toolchain y lockfile revisados, directorio privado de prueba y sin otro proceso con lease:
+
+```sh
+# Sólo si el directorio contiene una DB anterior v1-v10 y hay copia de prueba:
+cargo run --locked -p ai-daemon -- upgrade .local-data
+cargo run --locked -p ai-daemon -- lab-check-job-history .local-data check-one
+cargo test --locked -p ai-domain lifecycle
+cargo test --locked -p ai-persistence --test maintenance_jobs --test restore_audit --test migration_atomicity --test backup_manifest
+python -B scripts/validation/f01_maintenance_history.py
+```
+
+El historial distingue `legacy_snapshot` de eventos registrados; no reconstruye estados antiguos. Las transiciones se guardan en la misma sentencia que el cambio de proyección. `lab-audit-restore` añade `job_terminal_mismatches` sin afirmar autorización o linaje. A5/D18 aplica 60 s de idle después de observar inventario sin actividad ni eventos; un inventario incompleto impide el shutdown y un evento futuro reemplaza el timer de idle. El listener diagnóstico usa la política sólo para conexiones; no se ha integrado el host de producto, UI ni scheduler. ADR-047/048. Ninguna prueba de esta entrega se ha ejecutado. Ver `VALIDATION.md` y `docs/evidence/f01-journal-lifecycle/closure.md`.
