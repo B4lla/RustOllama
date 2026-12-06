@@ -562,3 +562,7 @@ ADR-044 concreta staging de inicialización y postflight transaccional sin nueva
 | D247 | IMPLEMENTACIÓN/EVIDENCIA | Supervisión de producto: estrategia OS de instancia única y lifecycle/huérfanos, árboles de procesos, identidad del binario, leases UI/jobs, configuración de deadlines/recursos, autostart/tray y aceptación Windows/Linux. Los límites de ADR-045 son defensivos de laboratorio, no SLA ni aprobación de ejecución genérica. D227–D228 siguen abiertas. |
 
 A1–A5 intactas, sin nuevos permisos externos. El worker sólo ejecuta el check interno ya aprobado explícitamente por operador local; no habilita jobs de terceros.
+
+## F01 — Inventario y ciclo de vida 0.0.45
+
+ADR-046 amplía D247 sin resolverla: registro temprano de señales, timeout de start e inventario offline. Mantener límites como defensivos de laboratorio; falta validar cancelación, carrera de start/claim, huérfanos, límites OS, Windows, UI, identidad y leases. No se ha aprobado una política de scheduler, reinicio ni autostart. D212–D247 permanecen abiertas. A1–A5 intactas.

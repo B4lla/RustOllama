@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/domain", "crates/ipc", "crates/performance", "bins/ai-cli", "crates/persistence", "bins/ai-daemon", "crates/runtime", "crates/runtime-llamacpp", "crates/gguf-format", "crates/model-store", "crates/workspace", "crates/tool-broker", "crates/terminal", "crates/agent-core", "crates/context-engine", "crates/git-inspect", "crates/provider-gateway", "bins/node-agent"]
 
 [workspace.package]
-version = "0.0.44"
+version = "0.0.45"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -11,7 +11,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 sqlx = { version = "=0.8.3", default-features = false, features = ["runtime-tokio", "sqlite"] }
-tokio = { version = "=1.44.2", features = ["rt", "macros", "signal", "process", "time", "io-util"] }
+tokio = { version = "=1.44.2", features = ["rt", "macros", "signal", "process", "time", "io-util", "sync"] }
 fs2 = "=0.4.3"
 tempfile = "=3.19.1"
 serde = { version = "=1.0.219", features = ["derive"] }

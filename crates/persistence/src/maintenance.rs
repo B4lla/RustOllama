@@ -78,7 +78,7 @@ impl Instance {
             Ok(CheckJobRecord { id: JobId::parse(&id).map_err(|_| StoreError::Integrity)?, job: decode_job(&state, created, updated, started)? })
         }).collect::<Result<Vec<_>>>()?;
         let next = if records.len() > limit as usize {
-            records.pop();
+            let _ = records.pop();
             Some(records.last().ok_or(StoreError::Integrity)?.id.clone())
         } else { None };
         Ok(CheckJobPage { records, next })

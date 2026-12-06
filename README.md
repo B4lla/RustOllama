@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.44 · F00/F01 supervisor de mantenimiento y recuperación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.45 · F00/F01 inventario y ciclo de vida del supervisor, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -115,7 +115,7 @@ cargo run --locked -p ai-daemon -- cancel-check-job "$D" check-2
 cargo run --locked -p ai-daemon -- recover-check-jobs "$D"
 ```
 
-Resultado esperado (Rust aún no ejecutado): `check-1` pasa de `queued` a `passed` sólo cuando termina con éxito la rutina real; `check-2` permanece `cancelled`. Un ID terminal no se reutiliza. `failed` significa comprobación no superada, no necesariamente corrupción física. Si se interrumpe tras registrar `running`, el arranque de `serve`/`serve-ipc` o `recover-check-jobs` lo marca `unknown`, sin retry; no se ejecuta la cola automáticamente. El snapshot restaurado cancela jobs en cola y marca desconocidos los que estaban activos; conserva los terminales. Sólo se cancela antes de comenzar; no hay timeout/cancelación activa ni supervisor de hijos, jobs por usuario o IPC de ejecución. El chequeo completo puede ser costoso en DB grandes; no usar con datos sensibles. Ver ADR-034 y D227–D228.
+Resultado esperado (Rust aún no ejecutado): `check-1` pasa de `queued` a `passed` sólo cuando termina con éxito la rutina real; `check-2` permanece `cancelled`. Un ID terminal no se reutiliza. `failed` significa comprobación no superada, no necesariamente corrupción física. Si se interrumpe tras registrar `running`, el arranque de `serve`/`serve-ipc` o `recover-check-jobs` lo marca `unknown`, sin retry; no se ejecuta la cola automáticamente. El snapshot restaurado cancela jobs en cola y marca desconocidos los que estaban activos; conserva los terminales. Sólo se cancela antes de comenzar; no hay cancelación activa del check, supervisor de árbol, jobs por usuario o IPC de ejecución; el supervisor fijo de laboratorio descrito más abajo sólo limita el hijo directo. El chequeo completo puede ser costoso en DB grandes; no usar con datos sensibles. Ver ADR-034 y D227–D228.
 
 ### F00 todavía disponible
 
@@ -563,3 +563,18 @@ cargo run --locked -p ai-daemon -- check-job-status .local-data check-two
 ```
 
 El hijo posee la lease, recupera estados interrumpidos y consume como máximo 128 checks por tanda. `pending=true` indica trabajo restante; no se reinician IDs terminales. EOF solicita parar entre trabajos y el padre espera, con timeout y kill del hijo directo si hace falta. Un crash no demuestra cancelación ni resultado; recuperación posterior marca `running` como `unknown`. Sin garantía de drenaje de un huérfano bloqueado ni árbol completo. Ver ADR-045 y `docs/evidence/f01-supervisor/closure.md`. Rust no ejecutado.
+
+## F01 — Inventario y ciclo de vida 0.0.45
+
+Con una DB de prueba privada ya inicializada y sin otro proceso que posea la lease:
+
+```sh
+cargo run --locked -p ai-daemon -- lab-check-job-summary .local-data
+cargo run --locked -p ai-daemon -- lab-list-check-jobs .local-data
+# Si la salida devuelve next_job=<id>, sustituir job-15 por ese ID:
+cargo run --locked -p ai-daemon -- lab-list-check-jobs .local-data job-15
+cargo test --locked -p ai-persistence --test maintenance_jobs
+cargo test --locked -p ai-daemon --test supervised_maintenance --test crash_recovery
+```
+
+El inventario no cambia estados. `running` puede ser un trabajo abandonado, `unknown` requiere revisión y no se reintenta. La paginación es por ID, no por prioridad; no es snapshot entre procesos. El supervisor registra señales antes del arranque y acota la autorización de inicio a 10 s. Sólo drena el hijo directo y checks fijos. No se garantiza cancelación inmediata, árbol de procesos ni autostart. ADR-046 y D247. Pruebas Rust aún no ejecutadas; las consultas SQL independientes sí.

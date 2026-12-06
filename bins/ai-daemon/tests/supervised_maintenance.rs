@@ -60,3 +60,78 @@ async fn worker_without_start_and_supervisor_with_busy_lease_do_not_claim() -> T
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_start_and_open_pipe_timeout_leave_queue_untouched() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("queued")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    for input in [Some(b'X'), None] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg("lab-maintenance-worker").arg(dir.path()).stdin(Stdio::piped())
+            .stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        let mut pipe = child.stdin.take().ok_or_else(|| std::io::Error::other("missing control pipe"))?;
+        if let Some(byte) = input { pipe.write_all(&[byte]).await?; }
+        // Keep the pipe open: timeout must not require EOF or a blocking read to finish.
+        assert!(!timeout(Duration::from_secs(20), child.wait()).await??.success());
+        drop(pipe);
+        let db = Instance::open(dir.path()).await?;
+        assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+        db.close().await;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_before_start_exits_without_claim_or_recovery() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("queued")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg("lab-maintenance-worker").arg(dir.path()).stdin(Stdio::piped())
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let pipe = child.stdin.take().ok_or_else(|| std::io::Error::other("missing control pipe"))?;
+    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("missing stdout"))?;
+    let mut lines = BufReader::new(stdout).lines();
+    let line = timeout(Duration::from_secs(5), lines.next_line()).await??;
+    assert_eq!(line.as_deref(), Some("maintenance worker waiting for start"));
+    // Only the just-spawned test child is targeted, never a PID from a file.
+    let pid = child.id().ok_or_else(|| std::io::Error::other("child exited"))?;
+    assert!(timeout(Duration::from_secs(3), Command::new("/bin/kill").arg("-TERM").arg(pid.to_string()).status()).await??.success());
+    let status = timeout(Duration::from_secs(5), child.wait()).await??;
+    drop(pipe);
+    // Non-success is expected, but graceful handling must produce an exit code.
+    assert_eq!(status.code(), Some(1));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_inventory_cli_does_not_consume_or_recover_queue() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("queued")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    let summary = daemon("lab-check-job-summary", dir.path()).await?;
+    assert!(summary.status.success());
+    assert!(String::from_utf8(summary.stdout)?.contains("queued=1 running=0 passed=0 failed=0 cancelled=0 unknown=0"));
+    let listing = daemon("lab-list-check-jobs", dir.path()).await?;
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout)?;
+    assert!(listing.contains("job=queued state=queued"));
+    assert!(listing.contains("end_of_page=true"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
