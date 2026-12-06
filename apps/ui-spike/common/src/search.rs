@@ -1,0 +1,115 @@
+//! Bounded literal search over a single buffer revision.
+use super::EditError;
+
+pub const MAX_QUERY_BYTES: usize = 256;
+pub const MAX_MATCHES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceToken { pub tab: u64, pub revision: u64 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FixtureQuery { Fixture, Comment, Const }
+impl FixtureQuery {
+    pub const fn text(self) -> &'static str {
+        match self { Self::Fixture => "fixture", Self::Comment => "UI spike edit", Self::Const => "const" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Match {
+    pub line: usize, // one-based physical line
+    pub start: usize, // UTF-8 bytes relative to line
+    pub end: usize,
+}
+
+pub(crate) struct Search {
+    pub query: String,
+    pub generation: u64,
+    pub matches: Vec<Match>,
+    pub total: usize,
+    pub selected: usize,
+}
+
+impl Search {
+    pub fn new(text: &str, query: &str, generation: u64) -> Result<Self, EditError> {
+        if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.chars().any(char::is_control) {
+            return Err(EditError::InvalidQuery);
+        }
+        let mut matches = Vec::new();
+        let mut total = 0;
+        for (index, line) in text.split_terminator('\n').enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            for (start, value) in line.match_indices(query) {
+                total += 1;
+                if matches.len() < MAX_MATCHES {
+                    matches.push(Match { line: index + 1, start, end: start + value.len() });
+                }
+            }
+        }
+        Ok(Self { query: query.to_owned(), generation, matches, total, selected: 0 })
+    }
+    pub fn current(&self) -> Option<Match> { self.matches.get(self.selected).copied() }
+    pub fn step(&mut self, forward: bool) -> Option<Match> {
+        let count = self.matches.len();
+        if count <= 1 { return None; }
+        self.selected = if forward { (self.selected + 1) % count }
+            else { (self.selected + count - 1) % count };
+        self.current()
+    }
+    pub fn contains_line(&self, line: usize) -> bool {
+        self.matches.binary_search_by_key(&line, |m| m.line).is_ok()
+    }
+    pub fn status(&self) -> String {
+        if self.total == 0 { return format!("Find {:?}: no matches", self.query); }
+        let location = self.current().map_or_else(String::new, |m|
+            format!(" · line {}, bytes {}–{}", m.line, m.start, m.end));
+        let limited = if self.total > self.matches.len() {
+            format!(" · first {} navigable", self.matches.len())
+        } else { String::new() };
+        format!("Find {:?}: {} / {}{}{}", self.query, self.selected + 1, self.total, limited, location)
+    }
+}
+pub(crate) fn line_count(text: &str) -> usize { text.split_terminator('\n').count() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unicode_crlf_and_nonoverlap() -> Result<(), EditError> {
+        let s = Search::new("é日本 é\r\néé\nx", "é", 1)?;
+        assert_eq!(s.total, 4);
+        assert_eq!(s.matches[0], Match { line: 1, start: 0, end: 2 });
+        assert_eq!(s.matches[1], Match { line: 1, start: 9, end: 11 });
+        assert_eq!(s.matches[3], Match { line: 2, start: 2, end: 4 });
+        assert_eq!(Search::new("aaaa", "aa", 1)?.total, 2);
+        assert!(!s.contains_line(3));
+        assert_eq!(line_count("a\n\n"), 2);
+        assert_eq!(line_count(""), 0);
+        Ok(())
+    }
+    #[test]
+    fn reject_invalid_queries() {
+        for query in ["", "a\nb", "\0"] {
+            assert!(matches!(Search::new("a", query, 1), Err(EditError::InvalidQuery)));
+        }
+        assert!(matches!(Search::new("a", &"x".repeat(MAX_QUERY_BYTES+1), 1), Err(EditError::InvalidQuery)));
+    }
+    #[test]
+    fn bounded_navigation_and_wrap() -> Result<(), EditError> {
+        let mut s = Search::new(&"a".repeat(MAX_MATCHES+3), "a", 9)?;
+        assert_eq!(s.total, MAX_MATCHES+3);
+        assert_eq!(s.matches.len(), MAX_MATCHES);
+        assert!(s.status().contains("first 1024 navigable"));
+        assert_eq!(s.step(false).map(|m| m.start), Some(MAX_MATCHES-1));
+        assert_eq!(s.step(true).map(|m| m.start), Some(0));
+        Ok(())
+    }
+    #[test]
+    fn zero_or_single_match_is_not_a_step() -> Result<(), EditError> {
+        let mut empty = Search::new("x", "z", 1)?;
+        assert!(empty.current().is_none() && empty.step(true).is_none());
+        let mut single = Search::new("x", "x", 2)?;
+        assert!(single.current().is_some() && single.step(false).is_none());
+        Ok(())
+    }
+}

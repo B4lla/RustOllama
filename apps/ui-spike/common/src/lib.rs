@@ -10,6 +10,8 @@ use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMIN
 mod editor;
 pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
 use editor::{Content, Loaded, Tabs};
+mod search;
+pub use search::{FixtureQuery, Match, SourceToken, MAX_MATCHES, MAX_QUERY_BYTES};
 
 pub const PAGE_SIZE: usize = 100;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -58,6 +60,10 @@ pub enum Action {
     OpenLargeSource,
     SelectTab(u64), CloseTab(u64),
     Edit { tab: u64, revision: u64, command: EditCommand },
+    Find { token: SourceToken, query: FixtureQuery },
+    MatchStep { token: SourceToken, generation: u64, selected: usize, forward: bool },
+    ClearFind { token: SourceToken, generation: u64 },
+    GoToLine { token: SourceToken, line: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -142,6 +148,54 @@ impl Model {
     pub fn display(&self) -> &Display { &self.display }
     pub fn tabs(&self) -> Vec<TabView> { self.tabs.views(self.source) }
     pub fn editor_notice(&self) -> &str { self.notice.as_deref().unwrap_or("") }
+    pub fn source_token(&self) -> Option<SourceToken> {
+        if self.display.panel != Panel::Source || self.display.error.is_some() { return None; }
+        let tab = self.tabs.get(self.source)?;
+        matches!(&tab.content, Content::Text(_)).then(|| tab.token())
+    }
+    pub fn find_action(&self, query: FixtureQuery) -> Option<Action> {
+        Some(Action::Find { token: self.source_token()?, query })
+    }
+    pub fn match_action(&self, forward: bool) -> Option<Action> {
+        let token = self.source_token()?;
+        let search = self.tabs.get(self.source)?.search.as_ref()?;
+        (search.matches.len() > 1).then_some(Action::MatchStep { token, generation: search.generation, selected: search.selected, forward })
+    }
+    pub fn clear_find_action(&self) -> Option<Action> {
+        let token = self.source_token()?;
+        let generation = self.tabs.get(self.source)?.search.as_ref()?.generation;
+        Some(Action::ClearFind { token, generation })
+    }
+    pub fn edge_line_action(&self, last: bool) -> Option<Action> {
+        let token = self.source_token()?;
+        let count = self.tabs.get(self.source)?.lines()?;
+        (count > 0).then_some(Action::GoToLine { token, line: if last { count } else { 1 } })
+    }
+    pub fn search_status(&self) -> String {
+        if self.source_token().is_none() { return String::new(); }
+        let Some(tab) = self.tabs.get(self.source) else { return String::new(); };
+        let query = tab.search.as_ref().map_or_else(String::new, |s| s.status());
+        let selected = tab.selected_line.map_or_else(String::new, |line| format!("Selected line {line}"));
+        if query.is_empty() { selected } else if selected.is_empty() { query } else { format!("{query} · {selected}") }
+    }
+    /// Arbitrary literal text is supported by the model. The lab adapters
+    /// currently use explicit preset terms, not native text entry.
+    pub fn find_text(&mut self, token: SourceToken, query: &str) -> Result<(), EditError> {
+        if self.source_token() != Some(token) { return Err(EditError::Stale); }
+        let tab = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
+        let line = tab.find(token, query)?;
+        let start = line.map_or(tab.start, |line| (line - 1) / PAGE_SIZE * PAGE_SIZE);
+        self.notice = None;
+        self.update_display(Panel::Source, start, false);
+        Ok(())
+    }
+    pub fn goto_line(&mut self, token: SourceToken, line: usize) -> Result<(), EditError> {
+        if self.source_token() != Some(token) { return Err(EditError::Stale); }
+        self.tabs.get_mut(self.source).ok_or(EditError::Missing)?.goto(token, line)?;
+        self.notice = None;
+        self.update_display(Panel::Source, (line - 1) / PAGE_SIZE * PAGE_SIZE, false);
+        Ok(())
+    }
     pub fn editor_action(&self, command: EditCommand) -> Option<Action> {
         if self.display.panel != Panel::Source { return None; }
         let tab = self.tabs.get(self.source)?;
@@ -208,6 +262,23 @@ impl Model {
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
+            Action::Find { token, query } => return self.find_text(token, query.text()).is_ok(),
+            Action::GoToLine { token, line } => return self.goto_line(token, line).is_ok(),
+            Action::MatchStep { token, generation, selected, forward } if self.source_token() == Some(token) => {
+                let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
+                let Some(search) = tab.search.as_mut() else { return false; };
+                if search.generation != generation || search.selected != selected { return false; }
+                let Some(found) = search.step(forward) else { return false; };
+                tab.selected_line = Some(found.line);
+                (Panel::Source, (found.line - 1) / PAGE_SIZE * PAGE_SIZE)
+            }
+            Action::ClearFind { token, generation } if self.source_token() == Some(token) => {
+                let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
+                if tab.search.as_ref().map(|s| s.generation) != Some(generation) { return false; }
+                tab.search = None;
+                tab.selected_line = None;
+                (Panel::Source, tab.start)
+            }
             Action::Select(panel) if panel != self.display.panel =>
                 (panel, if panel == Panel::Explorer { self.explorer_start } else if panel == Panel::Source { self.tabs.get(self.source).map_or(0, |t| t.start) } else { 0 }),
             Action::SelectTab(id) if self.display.panel == Panel::Source => {
@@ -303,7 +374,7 @@ impl Model {
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
-        let (rows, has_more) = match panel {
+        let (mut rows, has_more) = match panel {
             Panel::Overview => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.text_page("messages.jsonl", start, MESSAGE_COUNT, message_row)?,
@@ -321,6 +392,21 @@ impl Model {
             Panel::Changes => self.text_page("changes.diff", start, DIFF_LINES + 3, plain_row)?,
             Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
         };
+        if panel == Panel::Source {
+            if let Some(tab) = self.tabs.get(self.source) {
+                if matches!(&tab.content, Content::Text(_)) {
+                    let token = tab.token();
+                    for row in &mut rows {
+                        let line = row.index + 1;
+                        let marker = if tab.selected_line == Some(line) { "▶ " }
+                            else if tab.search.as_ref().is_some_and(|s| s.contains_line(line)) { "· " }
+                            else { "  " };
+                        row.text = format!("{marker}{}", row.text);
+                        row.action = Some(Action::GoToLine { token, line });
+                    }
+                }
+            }
+        }
         Ok(Display { panel, start, rows, has_more, error: None, source_name: (panel == Panel::Source).then(|| self.source.name()) })
     }
 
@@ -594,6 +680,71 @@ mod tests {
         assert!(model.dispatch(Action::Previous));
         assert!(model.dispatch(Action::ToggleFolder(0)));
         assert!(!model.display().can_next());
+        Ok(())
+    }
+
+    #[test]
+    fn find_jumps_pages_and_revision_invalidates_matches() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "fixture\n".repeat(202))?;
+        }
+        let mut model = Model::new(root.to_path_buf())?;
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::ToggleFolder(0));
+        model.dispatch(Action::OpenFile { folder: 0, file: 0 });
+        let token = model.source_token().ok_or_else(|| invalid("missing token"))?;
+        model.find_text(token, "fixture").map_err(|_| invalid("find"))?;
+        assert!(model.search_status().contains("1 / 202"));
+        let previous = model.match_action(false).ok_or_else(|| invalid("step"))?;
+        assert!(model.dispatch(previous));
+        assert_eq!(model.display().start, 200);
+        assert!(model.display().rows[1].text.starts_with("▶ "));
+        assert!(!model.dispatch(previous));
+        let next = model.match_action(true).ok_or_else(|| invalid("next"))?;
+        assert!(model.dispatch(next));
+        assert_eq!(model.display().start, 0);
+        let old_clear = model.clear_find_action().ok_or_else(|| invalid("clear"))?;
+        model.find_text(token, "missing").map_err(|_| invalid("find"))?;
+        assert!(model.search_status().contains("no matches"));
+        assert!(!model.dispatch(old_clear));
+        model.goto_line(token, 201).map_err(|_| invalid("goto"))?;
+        assert_eq!(model.display().start, 200);
+        assert_eq!(model.goto_line(token, 203), Err(EditError::InvalidRange));
+        let edit = model.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(model.dispatch(edit));
+        assert!(model.search_status().is_empty());
+        assert_eq!(model.find_text(token, "fixture"), Err(EditError::Stale));
+        assert_eq!(model.goto_line(token, 1), Err(EditError::Stale));
+        Ok(())
+    }
+
+    #[test]
+    fn search_is_tab_local_and_clean_refresh_invalidates_old_token() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "fixture\n")?;
+        }
+        let mut model = Model::new(root.to_path_buf())?;
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::ToggleFolder(0));
+        model.dispatch(Action::OpenFile { folder: 0, file: 0 });
+        let first = model.source_token().ok_or_else(|| invalid("token"))?;
+        model.find_text(first, "fixture").map_err(|_| invalid("find"))?;
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::OpenFile { folder: 0, file: 1 });
+        assert!(model.search_status().is_empty());
+        assert_eq!(model.goto_line(first, 1), Err(EditError::Stale));
+        assert!(model.dispatch(Action::SelectTab(first.tab)));
+        assert!(model.search_status().contains("1 / 1"));
+        fs::write(root.join("tree/dir-000/file-000.rs"), "changed\n")?;
+        assert!(model.dispatch(Action::Refresh));
+        assert!(model.search_status().is_empty());
+        assert_eq!(model.find_text(first, "fixture"), Err(EditError::Stale));
         Ok(())
     }
 

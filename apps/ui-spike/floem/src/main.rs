@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, EditCommand, Model, Panel, model_from_args};
+use ai_ui_spike_common::{Action, EditCommand, FixtureQuery, Model, Panel, model_from_args};
 use floem::{
     IntoView,
     reactive::{RwSignal, SignalWith, SignalUpdate},
@@ -58,6 +58,26 @@ fn shell(model: Model) -> impl IntoView {
         edit_button("Redo", EditCommand::Redo),
         edit_button("Discard edits", EditCommand::Discard),
     )).style(|s| s.column_gap(4.));
+    fn search_button(name: &'static str, action: fn(&Model) -> Option<Action>, model: RwSignal<Model>) -> impl IntoView {
+        button(name).action(move || model.update(|m| {
+            if let Some(action) = action(m) { let _ = m.dispatch(action); }
+        })).disabled(move || model.with(|m| action(m).is_none()))
+    }
+    let find_toolbar = v_stack((
+        h_stack((
+            search_button("Find fixture", |m| m.find_action(FixtureQuery::Fixture), model),
+            search_button("Find edit", |m| m.find_action(FixtureQuery::Comment), model),
+            search_button("Find const", |m| m.find_action(FixtureQuery::Const), model),
+            search_button("Clear find", Model::clear_find_action, model),
+        )).style(|s| s.column_gap(4.)),
+        h_stack((
+            search_button("Previous match", |m| m.match_action(false), model),
+            search_button("Next match", |m| m.match_action(true), model),
+            search_button("First line", |m| m.edge_line_action(false), model),
+            search_button("Last line", |m| m.edge_line_action(true), model),
+        )).style(|s| s.column_gap(4.)),
+        label(move || model.with(|m| m.search_status())),
+    )).style(|s| s.row_gap(4.));
     let rows = dyn_stack(
         move || model.with(|m| m.display().rows.clone()),
         |row| row.clone(),
@@ -76,6 +96,7 @@ fn shell(model: Model) -> impl IntoView {
         toolbar,
         tabs,
         edit_toolbar,
+        find_toolbar,
         label(move || model.with(|m| m.editor_status())),
         label(move || model.with(|m| m.editor_notice().to_owned())),
         label(move || model.with(|m| m.display().status())),

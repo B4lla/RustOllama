@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, EditCommand, Model, PANELS, Panel, model_from_args};
+use ai_ui_spike_common::{Action, EditCommand, FixtureQuery, Model, PANELS, Panel, model_from_args};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb};
 use std::{cell::Cell, io, rc::Rc};
 
@@ -59,12 +59,29 @@ impl Render for Shell {
                 edits = edits.child(control(id, label, action, true, false, cx));
             }
         }
+        let mut search = div().flex().gap_1().flex_wrap();
+        for (id, label, action) in [
+            ("find-fixture", "Find fixture", self.model.find_action(FixtureQuery::Fixture)),
+            ("find-comment", "Find edit", self.model.find_action(FixtureQuery::Comment)),
+            ("find-const", "Find const", self.model.find_action(FixtureQuery::Const)),
+            ("previous-match", "Previous match", self.model.match_action(false)),
+            ("next-match", "Next match", self.model.match_action(true)),
+            ("clear-find", "Clear find", self.model.clear_find_action()),
+            ("first-line", "First line", self.model.edge_line_action(false)),
+            ("last-line", "Last line", self.model.edge_line_action(true)),
+        ] {
+            if let Some(action) = action {
+                search = search.child(control(id, label, action, true, false, cx));
+            }
+        }
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_2().p_3()
             .bg(rgb(0xffffff))
             .child(div().text_xl().child(page.heading()))
             .child(toolbar)
             .child(tabs)
             .child(edits)
+            .child(search)
+            .child(self.model.search_status())
             .child(self.model.editor_status())
             .child(self.model.editor_notice().to_owned())
             .child(page.status())

@@ -1,5 +1,5 @@
 //! Memory-only, bounded text buffers for the native UI fixture. No save API.
-use super::{Source, MAX_LINE_BYTES};
+use super::{Source, MAX_LINE_BYTES, search::{Search, SourceToken, line_count}};
 use std::ops::Range;
 
 pub const MAX_TABS: usize = 8;
@@ -10,7 +10,7 @@ const MAX_HISTORY: usize = 16;
 pub enum EditCommand { Comment, Undo, Redo, Discard }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditError { Stale, InvalidRange, Limit, ReadOnly, Dirty, Missing }
+pub enum EditError { Stale, InvalidRange, InvalidQuery, Limit, ReadOnly, Dirty, Missing }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TabView {
@@ -122,8 +122,36 @@ pub(crate) struct Tab {
     pub revision: u64,
     pub start: usize,
     pub external_change: bool,
+    pub search: Option<Search>,
+    pub selected_line: Option<usize>,
+    search_generation: u64,
 }
 impl Tab {
+    pub fn token(&self) -> SourceToken { SourceToken { tab: self.id, revision: self.revision } }
+    pub fn lines(&self) -> Option<usize> {
+        match &self.content { Content::Text(b) => Some(line_count(b.text())), _ => None }
+    }
+    pub fn find(&mut self, token: SourceToken, query: &str) -> Result<Option<usize>, EditError> {
+        if self.token() != token { return Err(EditError::Stale); }
+        let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
+        let generation = self.search_generation.checked_add(1).ok_or(EditError::Limit)?;
+        let search = Search::new(buffer.text(), query, generation)?;
+        self.selected_line = search.current().map(|m| m.line);
+        self.search_generation = generation;
+        self.search = Some(search);
+        Ok(self.selected_line)
+    }
+    pub fn goto(&mut self, token: SourceToken, line: usize) -> Result<(), EditError> {
+        if self.token() != token { return Err(EditError::Stale); }
+        let count = self.lines().ok_or(EditError::ReadOnly)?;
+        if line == 0 || line > count { return Err(EditError::InvalidRange); }
+        self.selected_line = Some(line);
+        Ok(())
+    }
+    fn clear_navigation(&mut self) {
+        self.search = None;
+        self.selected_line = None;
+    }
     pub fn dirty(&self) -> bool {
         matches!(&self.content, Content::Text(b) if b.dirty())
     }
@@ -137,6 +165,7 @@ impl Tab {
         let Content::Text(buffer) = &mut self.content else { return Err(EditError::ReadOnly); };
         if !operation(buffer)? { return Ok(false); }
         self.revision = next;
+        self.clear_navigation();
         self.start = 0;
         Ok(true)
     }
@@ -161,6 +190,7 @@ impl Tab {
         if !matches!((&self.content, &loaded), (Content::Paged, Loaded::Paged) | (Content::Unsupported, Loaded::Unsupported)) {
             self.revision = self.revision.checked_add(1).ok_or_else(|| std::io::Error::other("revision exhausted"))?;
             self.content = loaded.into();
+            self.clear_navigation();
         }
         self.start = 0;
         self.external_change = false;
@@ -184,7 +214,7 @@ impl Tabs {
         if self.get(source).is_some() { return Ok(()); }
         if !self.can_open(source) { return Err(EditError::Limit); }
         self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
-        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false });
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0 });
         Ok(())
     }
     pub fn close(&mut self, id: u64) -> Result<Option<Source>, EditError> {
