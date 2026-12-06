@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, duodécimo incremento sin ejecución:** páginas compartidas Arc, cola de lectura latest-only con generación/cancelación y adaptadores GPUI/Floem para chat, diff, terminal y explorer; índice directo de terminal y virtualización GPUI más listas fijas Floem. Siete tests comunes escritos. Sin mediciones, virtualización variable Floem ni I/O de source/split asíncrona.
+
 - **F00a UI, undécimo incremento sin ejecución:** cache léxica acotada por revisión, colores de sintaxis Rust, selección/coincidencias y cursor textual sobre líneas, plegado dentro de página con revelado al navegar, sangría de líneas y autoindentación en ambos adapters. Siete tests comunes escritos. Sin parser completo ni virtualización real.
 
 - **F00a UI, décimo incremento sin ejecución:** editor por teclado en GPUI/Floem con selección UTF-8 por pestaña, movimientos, borrado/inserción, portapapeles explícito, undo/redo, búsqueda libre y salto de línea. Preview del cursor, límites y siete tests escritos. Pendiente IME, selección visual completa y verificación real.

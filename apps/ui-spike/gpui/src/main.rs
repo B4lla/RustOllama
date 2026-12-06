@@ -1,11 +1,46 @@
 //! Native GPUI candidate, no product connection and no background services.
 use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
-use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem};
-use std::{cell::Cell, io, rc::Rc};
+use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, WeakEntity, ClickEvent, list};
+use std::{cell::Cell, io, rc::Rc, sync::Arc};
 
-struct Shell { model: Model, editor_focus: FocusHandle }
+struct PaneList {
+    state: ListState,
+    page: Option<(Panel, usize, Option<String>, Arc<Vec<ai_ui_spike_common::Row>>, ChatMode, Locale)>,
+}
+impl PaneList {
+    fn new() -> Self { Self { state: ListState::new(0, ListAlignment::Top, px(120.)), page: None } }
+    fn prepare(&mut self, page: &Display, mode: ChatMode, locale: Locale) {
+        let same_location = self.page.as_ref().is_some_and(|(panel,start,name,_,_,_)|
+            *panel == page.panel && *start == page.start && *name == page.source_name);
+        let unchanged = self.page.as_ref().is_some_and(|(_,_,_,rows,old_mode,old_locale)|
+            Arc::ptr_eq(rows, &page.rows) && *old_mode == mode && *old_locale == locale);
+        if !same_location { self.state.reset(page.rows.len()); }
+        else if !unchanged { self.state.splice(0..self.state.item_count(), page.rows.len()); }
+        self.page = Some((page.panel, page.start, page.source_name.clone(), Arc::clone(&page.rows), mode, locale));
+    }
+    fn clear(&mut self) { if self.page.take().is_some() { self.state.reset(0); } }
+}
+
+struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secondary: PaneList }
 
 impl Shell {
+    fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
+        let changed = self.model.dispatch(action);
+        if changed { self.pump_read(cx); cx.notify(); }
+        changed
+    }
+    fn pump_read(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.model.take_read() else { return; };
+        let work = cx.background_executor().spawn(async move { request.run() });
+        cx.spawn(async move |entity, cx| {
+            let completion = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                let changed = this.model.complete_read(completion);
+                this.pump_read(cx);
+                if changed { cx.notify(); }
+            });
+        }).detach();
+    }
     fn editor_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(token) = self.model.source_token() else { return; };
         let k = &event.keystroke;
@@ -33,7 +68,7 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
         .text_color(rgb(if enabled { palette.text } else { palette.disabled })).child(label);
     if enabled {
         button.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-            if this.model.dispatch(action) { cx.notify(); }
+            let _ = this.dispatch(action, cx);
         }))
     } else { button }
 }
@@ -78,24 +113,27 @@ fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Loc
     }
 }
 
+fn row_click(entity: WeakEntity<Shell>, action: Action, focus: bool) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| {
+        let _ = entity.update(cx, |this, cx| {
+            if this.dispatch(action, cx) && focus { window.focus(&this.editor_focus); }
+        });
+    }
+}
 fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, locale: Locale, palette: Palette,
-    cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+    entity: &WeakEntity<Shell>) -> impl IntoElement + use<> {
     let mut number = div().id(("code-gutter", code.number)).w(px(65.))
         .text_color(rgb(if code.active { palette.accent } else { palette.muted }))
         .child(format!("{:05}", code.number));
     if let Some(action) = select {
-        number = number.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-            if this.model.dispatch(action) { window.focus(&this.editor_focus); cx.notify(); }
-        }));
+        number = number.cursor_pointer().on_click(row_click(entity.clone(), action, true));
     }
     let mut toggle = div().id(("fold-toggle", code.number)).w(px(20.))
         .child(match (code.fold_end, code.collapsed) {
             (Some(_), true) => "▸", (Some(_), false) => "▾", _ => " ",
         });
     if let Some(action) = fold {
-        toggle = toggle.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-            if this.model.dispatch(action) { window.focus(&this.editor_focus); cx.notify(); }
-        }));
+        toggle = toggle.cursor_pointer().on_click(row_click(entity.clone(), action, true));
     }
     let gutter = div().flex().child(number).child(toggle);
     let mut content = div().flex().min_w_0().children(code.spans.iter().map(|s| {
@@ -112,33 +150,36 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
     line
 }
 
-fn page_view(page: &Display, id: &'static str, palette: Palette, mode: ChatMode, locale: Locale, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
-    div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().gap(px(SPACE_SMALL))
-        .children(page.rows.iter().map(|row| {
-            let (bg, fg) = match row.diff.map(|d| d.kind) {
-                Some(DiffKind::Added) => (palette.added_bg, palette.added),
-                Some(DiffKind::Removed) => (palette.removed_bg, palette.removed),
-                Some(DiffKind::Hunk | DiffKind::Header | DiffKind::Marker) => (palette.control, palette.muted),
-                _ => (palette.surface, palette.text),
-            };
-            let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
-                .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg));
-            let item = if let Some(code) = &row.code {
-                item.child(code_line(code, row.fold_action, row.action, locale, palette, cx))
-            } else if let Some(message) = &row.chat {
-                item.child(chat_message(message, row.index, mode, locale, palette))
-            } else if let Some(spans) = &row.terminal {
-                item.child(div().flex().children(spans.iter().map(|span| {
-                    div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())
-                })))
-            } else { item.child(row.text.clone()) };
-            if row.code.is_some() { item }
-            else if let Some(action) = row.action {
-                item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    if this.model.dispatch(action) { cx.notify(); }
-                }))
-            } else { item }
-        }))
+fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
+    entity: WeakEntity<Shell>) -> impl IntoElement + use<> {
+    state.prepare(page, mode, locale);
+    let rows = Arc::clone(&page.rows);
+    let content = list(state.state.clone(), move |index, _, _| {
+        let Some(row) = rows.get(index) else { return div().into_any_element(); };
+        let (bg, fg) = match row.diff.map(|d| d.kind) {
+            Some(DiffKind::Added) => (palette.added_bg, palette.added),
+            Some(DiffKind::Removed) => (palette.removed_bg, palette.removed),
+            Some(DiffKind::Hunk | DiffKind::Header | DiffKind::Marker) => (palette.control, palette.muted),
+            _ => (palette.surface, palette.text),
+        };
+        let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
+            .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg));
+        let item = if let Some(code) = &row.code {
+            item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
+        } else if let Some(message) = &row.chat {
+            item.child(chat_message(message, row.index, mode, locale, palette))
+        } else if let Some(spans) = &row.terminal {
+            item.child(div().flex().children(spans.iter().map(|span| {
+                div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())
+            })))
+        } else { item.child(row.text.clone()) };
+        let item = if row.code.is_none() {
+            if let Some(action) = row.action { item.cursor_pointer().on_click(row_click(entity.clone(), action, false)) }
+            else { item }
+        } else { item };
+        item.into_any_element()
+    }).flex_1().min_w_0().min_h_0().size_full();
+    div().id(id).flex().flex_1().min_w_0().min_h_0().child(content)
 }
 
 impl Render for Shell {
@@ -196,11 +237,11 @@ impl Render for Shell {
                         .bg(rgb(if tab.active { palette.selected } else { palette.control }))
                         .cursor_pointer().child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.model.dispatch(Action::SelectTab(id)) { cx.notify(); }
+                            let _ = this.dispatch(Action::SelectTab(id), cx);
                         })))
                     .child(div().id(("close-tab", id as usize)).p_1().cursor_pointer().child("×")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.model.dispatch(Action::CloseTab(id)) { cx.notify(); }
+                            let _ = this.dispatch(Action::CloseTab(id), cx);
                         }))));
             }
         }
@@ -257,7 +298,7 @@ impl Render for Shell {
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if self.model.split_axis() == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(page.status_for(locale)).child(page_view(page, "primary-page", palette, self.model.chat_mode(), locale, cx));
+            .child(page.status_for(locale)).child(page_view(page, "primary-page", &mut self.primary, palette, self.model.chat_mode(), locale, cx.entity().downgrade()));
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
             let mut controls = div().flex().gap(px(SPACE_SMALL));
@@ -273,7 +314,9 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", palette, self.model.chat_mode(), locale, cx)));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade())));
+        } else {
+            self.secondary.clear();
         }
         let settings = div().flex().gap(px(SPACE_SMALL)).flex_wrap()
             .child(control("light", locale.text(Text::Light), Action::SetTheme(Theme::Light), true, prefs.theme == Theme::Light, palette, cx))
@@ -312,14 +355,15 @@ impl Render for Shell {
 }
 
 fn main() -> io::Result<()> {
-    let model = model_from_args()?;
+    let mut model = model_from_args()?;
+    model.enable_background_reads();
     let failed = Rc::new(Cell::new(false));
     let failure = Rc::clone(&failed);
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() { cx.quit(); }
         }).detach();
-        match cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|cx| Shell { model, editor_focus: cx.focus_handle() })) {
+        match cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|cx| Shell { model, editor_focus: cx.focus_handle(), primary: PaneList::new(), secondary: PaneList::new() })) {
             Ok(_) => cx.activate(true),
             Err(error) => {
                 eprintln!("GPUI window creation failed: {error}");

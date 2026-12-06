@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
-use ai_performance::{DIFF_LINES, FILE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
+use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
 
 mod editor;
 pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
@@ -22,6 +22,9 @@ pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
 mod chat_index;
+mod read_queue;
+pub use read_queue::{ReadRequest, ReadCompletion};
+use read_queue::{ReadQueue, ReadStore};
 use chat_index::ChatIndex;
 mod terminal;
 pub use terminal::{TerminalColor, TerminalSpan};
@@ -130,15 +133,16 @@ pub struct Row {
 pub struct Display {
     pub panel: Panel,
     pub start: usize,
-    pub rows: Vec<Row>,
+    pub rows: std::sync::Arc<Vec<Row>>,
     pub has_more: bool,
     pub error: Option<String>,
     pub source_name: Option<String>,
+    pub loading: bool,
 }
 
 impl Display {
     fn empty(panel: Panel, start: usize) -> Self {
-        Self { panel, start, rows: Vec::new(), has_more: false, error: None, source_name: None }
+        Self { panel, start, rows: std::sync::Arc::new(Vec::new()), has_more: false, error: None, source_name: None, loading: false }
     }
 
     pub fn heading(&self) -> String { self.heading_for(Locale::En) }
@@ -149,11 +153,12 @@ impl Display {
         }
     }
 
-    pub fn can_previous(&self) -> bool { self.start != 0 }
-    pub fn can_next(&self) -> bool { self.has_more && self.error.is_none() }
+    pub fn can_previous(&self) -> bool { self.start != 0 && !self.loading }
+    pub fn can_next(&self) -> bool { self.has_more && self.error.is_none() && !self.loading }
 
     pub fn status(&self) -> String { self.status_for(Locale::En) }
     pub fn status_for(&self, locale: Locale) -> String {
+        if self.loading { return locale.text(Text::LoadingPage).into(); }
         if let Some(error) = &self.error {
             return format!("{}: {error}", locale.text(Text::Unavailable));
         }
@@ -186,6 +191,9 @@ pub struct Model {
     chat: Option<ChatIndex>,
     chat_generation: u64,
     chat_mode: ChatMode,
+    terminal_index: Option<ChatIndex>,
+    background_reads: bool,
+    reads: ReadQueue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,10 +217,84 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, background_reads: false, reads: ReadQueue::default() })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    /// Native adapters opt in before the first navigation; synchronous tests
+    /// and existing consumers retain the same dispatch semantics by default.
+    pub fn enable_background_reads(&mut self) { self.background_reads = true; }
+    pub fn read_ready(&self) -> bool { self.reads.ready() }
+    pub fn take_read(&mut self) -> Option<ReadRequest> { self.reads.take() }
+    pub fn complete_read(&mut self, result: ReadCompletion) -> bool {
+        if !self.reads.complete(&result) || !self.display.loading
+            || self.display.panel != result.display.panel || self.display.start != result.display.start { return false; }
+        let success = result.display.error.is_none();
+        if success {
+            match result.store {
+                ReadStore::Chat(index) => self.chat = index,
+                ReadStore::Changes(diff) => self.diff = diff,
+                ReadStore::Terminal(index) => self.terminal_index = index,
+                ReadStore::Explorer(_) => {}
+            }
+        }
+        self.display = result.display;
+        true
+    }
+    /// Allows the native adapter to recover if spawning a worker fails.
+    pub fn read_start_failed(&mut self, generation: u64) -> bool {
+        if !self.reads.finish(generation) || !self.display.loading { return false; }
+        self.display.loading = false;
+        self.display.error = Some(io::ErrorKind::Other.to_string());
+        true
+    }
+    fn queue_read(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        let reset_chat = panel == Panel::Chat && (refresh || self.chat.is_none());
+        let reset_diff = panel == Panel::Changes && (refresh || self.diff.is_none());
+        if (reset_chat && self.chat_generation == u64::MAX) || (reset_diff && self.diff_generation == u64::MAX) {
+            self.reads.cancel();
+            self.chat = None;
+            self.diff = None;
+            self.terminal_index = None;
+            self.display = Display::empty(panel, 0);
+            self.display.error = Some(io::ErrorKind::Other.to_string());
+            self.rebuild_split();
+            return;
+        }
+        let store = match panel {
+            Panel::Chat => {
+                if refresh || self.chat.is_none() {
+                    start = 0;
+                    self.chat = None;
+                    self.chat_generation += 1;
+                }
+                ReadStore::Chat(self.chat.take())
+            }
+            Panel::Changes => {
+                if refresh || self.diff.is_none() {
+                    start = 0;
+                    self.diff = None;
+                    self.diff_generation += 1;
+                }
+                ReadStore::Changes(self.diff.take())
+            }
+            Panel::Terminal => {
+                if refresh { start = 0; self.terminal_index = None; }
+                ReadStore::Terminal(self.terminal_index.take())
+            }
+            Panel::Explorer => ReadStore::Explorer(self.expanded),
+            _ => return,
+        };
+        if panel != Panel::Chat { self.chat = None; }
+        if panel != Panel::Changes { self.diff = None; }
+        if panel != Panel::Terminal { self.terminal_index = None; }
+        self.display = Display::empty(panel, start);
+        match self.reads.enqueue(self.root.clone(), start, store) {
+            Ok(()) => self.display.loading = true,
+            Err(error) => self.display.error = Some(error.kind().to_string()),
+        }
+        self.rebuild_split();
+    }
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
     pub fn chat_status(&self) -> String {
         if self.display.panel != Panel::Chat || self.display.error.is_some() { return String::new(); }
@@ -675,6 +757,12 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel == Panel::Explorer { self.explorer_start = start; }
+        if self.background_reads && matches!(panel, Panel::Chat | Panel::Changes | Panel::Terminal | Panel::Explorer) {
+            self.queue_read(panel, start, refresh);
+            return;
+        }
+        self.reads.cancel();
+        if panel != Panel::Terminal { self.terminal_index = None; }
         if panel != Panel::Chat { self.chat = None; }
         let ready = if panel == Panel::Chat {
             self.diff = None;
@@ -690,6 +778,15 @@ impl Model {
                 start = 0;
                 self.reload_diff()
             } else { Ok(()) }
+        } else if panel == Panel::Terminal {
+            self.diff = None;
+            if refresh || self.terminal_index.is_none() {
+                if refresh { start = 0; }
+                self.terminal_index = None;
+                regular_file(&self.root.join("terminal.ansi"), MAX_FILE_BYTES)
+                    .and_then(|file| ChatIndex::build_for(file, TERMINAL_LINES, None))
+                    .map(|index| self.terminal_index = Some(index))
+            } else { Ok(()) }
         } else { self.diff = None; Ok(()) };
         if panel == Panel::Source && refresh {
             if let Some(tab) = self.tabs.get(self.source) { start = tab.start; }
@@ -700,6 +797,7 @@ impl Model {
                 let mut page = Display::empty(panel, start);
                 // Only an error kind is exposed; avoid leaking local paths.
                 page.error = Some(format!("{}", error.kind()));
+                if panel == Panel::Terminal { self.terminal_index = None; }
                 if panel == Panel::Source { page.source_name = Some(self.source.name()); }
                 page
             }
@@ -717,9 +815,9 @@ impl Model {
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
             Panel::Changes => self.diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(start)?,
-            Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
+            Panel::Terminal => self.terminal_index.as_ref().ok_or_else(|| invalid("terminal index unavailable"))?.page_for(start, terminal_row, None)?,
         };
-        Ok(Display { panel, start, rows, has_more, error: None, source_name: None })
+        Ok(Display { panel, start, rows: std::sync::Arc::new(rows), has_more, error: None, source_name: None, loading: false })
     }
 
     /// The secondary view borrows the same tab buffer, never a cloned editor.
@@ -771,14 +869,10 @@ impl Model {
                 row.code = Some(code);
             }
         }
-        Ok(Display { panel: Panel::Source, start, rows, has_more, error: None, source_name: Some(source.name()) })
+        Ok(Display { panel: Panel::Source, start, rows: std::sync::Arc::new(rows), has_more, error: None, source_name: Some(source.name()), loading: false })
     }
 
-    fn text_page(&self, name: &str, start: usize, max_rows: usize,
-        decode: fn(usize, String) -> io::Result<Row>) -> io::Result<(Vec<Row>, bool)> {
-        let file = regular_file(&self.root.join(name), MAX_FILE_BYTES)?;
-        read_page(BufReader::new(file.take(MAX_FILE_BYTES + 1)), start, max_rows, decode)
-    }
+
 }
 
 /// Require an explicit directory argument. Do not silently use a real project.
@@ -968,6 +1062,94 @@ mod tests {
         let row = message_row(0, r#"{"id":0,"role":"user","text":"código 日本語\nline 2"}"#.to_owned())?;
         assert_eq!(row.text, "user · 1\ncódigo 日本語\nline 2");
         assert_eq!(terminal_row(0, "\x1b[32mINFO\x1b[0m".to_owned())?.text, "00001  INFO");
+        Ok(())
+    }
+
+    #[test]
+    fn background_model_publishes_only_latest_request_and_retains_page_handles() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"), "{\"id\":0,\"role\":\"user\",\"text\":\"ok\"}\n")?;
+        fs::write(root.join("terminal.ansi"), "first\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.display().loading);
+        assert!(m.display().rows.is_empty());
+        assert!(!m.dispatch(Action::Next));
+        let stale = m.take_read().ok_or_else(|| invalid("no first request"))?;
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        assert!(m.take_read().is_none());
+        assert!(!m.complete_read(stale.run()));
+        let latest = m.take_read().ok_or_else(|| invalid("no latest request"))?;
+        assert!(m.complete_read(latest.run()));
+        assert_eq!(m.display().panel, Panel::Terminal);
+        assert!(m.display().rows[0].text.contains("first"));
+        let rows = std::sync::Arc::clone(&m.display().rows);
+        assert!(m.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(std::sync::Arc::ptr_eq(&rows, &m.display().rows));
+        assert!(m.dispatch(Action::Refresh));
+        let pending = m.take_read().ok_or_else(|| invalid("no refresh"))?;
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(!m.complete_read(pending.run()));
+        assert_eq!(m.display().panel, Panel::Overview);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_last_source_tab_queues_explorer_again() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        fs::write(root.join("tree/dir-000/file-000.rs"), "let x = 1;\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.read_ready());
+        let job = m.take_read().ok_or_else(|| invalid("no explorer request"))?;
+        assert!(!m.read_ready());
+        assert!(m.complete_read(job.run()));
+        // Expanding a fixture folder requires the deterministic fixture children.
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "let x = 1;\n")?;
+        }
+        assert!(m.dispatch(Action::ToggleFolder(0)));
+        let job = m.take_read().ok_or_else(|| invalid("no expanded request"))?;
+        assert!(m.complete_read(job.run()));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        let token = m.source_token().ok_or_else(|| invalid("no source"))?;
+        assert!(m.dispatch(Action::CloseTab(token.tab)));
+        assert_eq!(m.display().panel, Panel::Explorer);
+        assert!(m.display().loading && m.read_ready());
+        let job = m.take_read().ok_or_else(|| invalid("no return request"))?;
+        assert!(m.complete_read(job.run()));
+        assert!(!m.display().loading);
+        Ok(())
+    }
+
+    #[test]
+    fn background_read_spawn_failure_can_retry_and_page_directly() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"), "line\n".repeat(101))?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        let failed = m.take_read().ok_or_else(|| invalid("no read"))?;
+        assert!(m.read_start_failed(failed.generation()));
+        drop(failed);
+        assert!(!m.display().loading);
+        assert!(m.display().error.is_some());
+        assert!(m.dispatch(Action::Refresh));
+        let job = m.take_read().ok_or_else(|| invalid("no retry"))?;
+        assert!(m.complete_read(job.run()));
+        assert!(m.dispatch(Action::Next));
+        let job = m.take_read().ok_or_else(|| invalid("no next"))?;
+        assert!(m.complete_read(job.run()));
+        assert_eq!(m.display().rows[0].index, 100);
+        assert!(!m.display().has_more);
         Ok(())
     }
 

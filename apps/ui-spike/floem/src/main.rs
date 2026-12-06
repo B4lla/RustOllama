@@ -5,18 +5,69 @@ use floem::{
     event::{Event, EventListener, EventPropagation},
     keyboard::{Key, NamedKey, Modifiers},
     prelude::Color,
-    reactive::{RwSignal, SignalWith, SignalUpdate},
-    views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack},
+    reactive::{RwSignal, Scope, SignalWith, SignalUpdate},
+    ext_event::create_ext_action,
+    views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack, virtual_stack, VirtualDirection, VirtualItemSize, VirtualVector},
     text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight},
 };
-use std::io;
+use std::{io, sync::Arc, ops::Range};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
-fn control(name: Text, action: Action, model: RwSignal<Model>) -> impl IntoView {
+#[derive(Clone, Copy)]
+struct ReadUi { model: RwSignal<Model>, scope: Scope }
+impl ReadUi {
+    fn dispatch(self, action: Action) {
+        self.model.update(|m| { let _ = m.dispatch(action); });
+        self.pump();
+    }
+    fn pump(self) {
+        if !self.model.with(|m| m.read_ready()) { return; }
+        let mut request = None;
+        self.model.update(|m| request = m.take_read());
+        let Some(request) = request else { return; };
+        let generation = request.generation();
+        let delivery_scope = self.scope.create_child();
+        let notify = create_ext_action(delivery_scope, move |completion| {
+            self.model.update(|m| { let _ = m.complete_read(completion); });
+            self.pump();
+            delivery_scope.dispose();
+        });
+        if std::thread::Builder::new().name("fixture-read".into())
+            .spawn(move || notify(request.run())).is_err() {
+            delivery_scope.dispose();
+            self.model.update(|m| { let _ = m.read_start_failed(generation); });
+        }
+    }
+}
+
+struct VirtualRows { rows: Arc<Vec<ai_ui_spike_common::Row>> }
+impl VirtualVector<ai_ui_spike_common::Row> for VirtualRows {
+    fn total_len(&self) -> usize { self.rows.len() }
+    fn slice(&mut self, range: Range<usize>) -> impl Iterator<Item = ai_ui_spike_common::Row> {
+        let start = range.start.min(self.rows.len());
+        let end = range.end.min(self.rows.len()).max(start);
+        self.rows[start..end].iter().cloned()
+    }
+}
+// Short, flat fixture rows have an explicit fixed-height layout. This is
+// a laboratory contract to validate at real DPI and font settings.
+fn fixed_rows(model: &Model) -> bool {
+    matches!(model.display().panel, Panel::Explorer | Panel::Terminal | Panel::Changes)
+        && !model.display().rows.is_empty()
+        && model.display().rows.iter().all(|r| r.text.chars().count() <= 100
+            && r.text.chars().all(|c| (c.is_ascii() && !c.is_control()) || matches!(c, '▸' | '▾')))
+}
+fn fixed_width(model: &Model) -> f64 {
+    let count = model.display().rows.iter().map(|r| r.text.chars().count()).max().unwrap_or(0);
+    (count as f64 * 12. + 32.).max(200.)
+}
+
+fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
+    let model = ui.model;
     button(label(move || model.with(|m| m.text(name)))).action(move || {
-        model.update(|m| { let _ = m.dispatch(action); });
+        ui.dispatch(action);
     }).disabled(move || model.with(|m| match action {
         Action::Previous => !m.display().can_previous(),
         Action::Next => !m.display().can_next(),
@@ -190,22 +241,24 @@ fn editor_event(event: &Event, model: RwSignal<Model>) -> EventPropagation {
     if handled { EventPropagation::Stop } else { EventPropagation::Continue }
 }
 
-fn shell(model: Model) -> impl IntoView {
+fn shell(mut model: Model) -> impl IntoView {
+    model.enable_background_reads();
     let model = RwSignal::new(model);
+    let ui = ReadUi { model, scope: Scope::current() };
     let nav = v_stack((
         label(move || model.with(|m| m.text(Text::Workbench))),
-        control(Text::Overview, Action::Select(Panel::Overview), model),
-        control(Text::Chat, Action::Select(Panel::Chat), model),
-        control(Text::Explorer, Action::Select(Panel::Explorer), model),
-        control(Text::Source, Action::Select(Panel::Source), model),
-        control(Text::Changes, Action::Select(Panel::Changes), model),
-        control(Text::Terminal, Action::Select(Panel::Terminal), model),
+        control(Text::Overview, Action::Select(Panel::Overview), ui),
+        control(Text::Chat, Action::Select(Panel::Chat), ui),
+        control(Text::Explorer, Action::Select(Panel::Explorer), ui),
+        control(Text::Source, Action::Select(Panel::Source), ui),
+        control(Text::Changes, Action::Select(Panel::Changes), ui),
+        control(Text::Terminal, Action::Select(Panel::Terminal), ui),
     )).style(|s| s.width(NAV_WIDTH as f64).padding(SPACE as f64).row_gap(SPACE_SMALL as f64));
     let toolbar = h_stack((
-        control(Text::Previous, Action::Previous, model),
-        control(Text::Next, Action::Next, model),
-        control(Text::Refresh, Action::Refresh, model),
-        control(Text::LargeFixture, Action::OpenLargeSource, model),
+        control(Text::Previous, Action::Previous, ui),
+        control(Text::Next, Action::Next, ui),
+        control(Text::Refresh, Action::Refresh, ui),
+        control(Text::LargeFixture, Action::OpenLargeSource, ui),
     )).style(|s| s.column_gap(SPACE as f64));
     let tabs = dyn_stack(
         move || model.with(|m| if m.display().panel == Panel::Source { m.tabs() } else { Vec::new() }),
@@ -214,9 +267,9 @@ fn shell(model: Model) -> impl IntoView {
             let id = tab.id;
             let name = format!("{}{}{}", if tab.active { "• " } else { "" }, tab.name, if tab.dirty { " *" } else { "" });
             h_stack((
-                button(name).action(move || model.update(|m| { let _ = m.dispatch(Action::SelectTab(id)); }))
+                button(name).action(move || ui.dispatch(Action::SelectTab(id)))
                     .style(move |s| { let p = model.with(|m| m.palette()); s.background(color(if tab.active { p.selected } else { p.control })).color(color(p.text)).border_color(color(p.border)) }),
-                button(label(move || model.with(|m| m.text(Text::CloseTab)))).action(move || model.update(|m| { let _ = m.dispatch(Action::CloseTab(id)); }))
+                button(label(move || model.with(|m| m.text(Text::CloseTab)))).action(move || ui.dispatch(Action::CloseTab(id)))
                     .style(move |s| { let p = model.with(|m| m.palette()); s.background(color(p.control)).color(color(p.text)).border_color(color(p.border)) }),
             )).style(|s| s.column_gap(SPACE_SMALL as f64))
         },
@@ -236,10 +289,11 @@ fn shell(model: Model) -> impl IntoView {
         edit_button(Text::Redo, EditCommand::Redo),
         edit_button(Text::Discard, EditCommand::Discard),
     )).style(|s| s.column_gap(SPACE_SMALL as f64));
-    fn search_button(name: Text, action: fn(&Model) -> Option<Action>, model: RwSignal<Model>) -> impl IntoView {
-        button(label(move || model.with(|m| m.text(name)))).action(move || model.update(|m| {
-            if let Some(action) = action(m) { let _ = m.dispatch(action); }
-        })).disabled(move || model.with(|m| action(m).is_none())).style(move |s| {
+    fn search_button(name: Text, action: fn(&Model) -> Option<Action>, ui: ReadUi) -> impl IntoView {
+        let model = ui.model;
+        button(label(move || model.with(|m| m.text(name)))).action(move || {
+            if let Some(action) = model.with(action) { ui.dispatch(action); }
+        }).disabled(move || model.with(|m| action(m).is_none())).style(move |s| {
             let p = model.with(|m| m.palette());
             s.background(color(p.control)).color(color(p.text)).border_color(color(p.border))
                 .border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).disabled(|s| s.color(color(p.disabled)))
@@ -260,53 +314,53 @@ fn shell(model: Model) -> impl IntoView {
         });
     let find_toolbar = v_stack((
         h_stack((
-            search_button(Text::FindFixture, |m| m.find_action(FixtureQuery::Fixture), model),
-            search_button(Text::FindEdit, |m| m.find_action(FixtureQuery::Comment), model),
-            search_button(Text::FindConst, |m| m.find_action(FixtureQuery::Const), model),
-            search_button(Text::ClearFind, Model::clear_find_action, model),
+            search_button(Text::FindFixture, |m| m.find_action(FixtureQuery::Fixture), ui),
+            search_button(Text::FindEdit, |m| m.find_action(FixtureQuery::Comment), ui),
+            search_button(Text::FindConst, |m| m.find_action(FixtureQuery::Const), ui),
+            search_button(Text::ClearFind, Model::clear_find_action, ui),
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         h_stack((
-            search_button(Text::PreviousMatch, |m| m.match_action(false), model),
-            search_button(Text::NextMatch, |m| m.match_action(true), model),
-            search_button(Text::FirstLine, |m| m.edge_line_action(false), model),
-            search_button(Text::LastLine, |m| m.edge_line_action(true), model),
+            search_button(Text::PreviousMatch, |m| m.match_action(false), ui),
+            search_button(Text::NextMatch, |m| m.match_action(true), ui),
+            search_button(Text::FirstLine, |m| m.edge_line_action(false), ui),
+            search_button(Text::LastLine, |m| m.edge_line_action(true), ui),
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.search_status_for(m.locale()))),
     )).style(|s| s.row_gap(SPACE_SMALL as f64));
     let split_toolbar = h_stack((
-        search_button(Text::SideBySide, |m| m.split_axis_action(SplitAxis::SideBySide), model),
-        search_button(Text::Stacked, |m| m.split_axis_action(SplitAxis::Stacked), model),
-        search_button(Text::PinActive, |m| m.split_action(SplitCommand::PinActive), model),
-        search_button(Text::SwapPanes, |m| m.split_action(SplitCommand::Swap), model),
-        search_button(Text::CloseSplit, |m| m.split_action(SplitCommand::Close), model),
+        search_button(Text::SideBySide, |m| m.split_axis_action(SplitAxis::SideBySide), ui),
+        search_button(Text::Stacked, |m| m.split_axis_action(SplitAxis::Stacked), ui),
+        search_button(Text::PinActive, |m| m.split_action(SplitCommand::PinActive), ui),
+        search_button(Text::SwapPanes, |m| m.split_action(SplitCommand::Swap), ui),
+        search_button(Text::CloseSplit, |m| m.split_action(SplitCommand::Close), ui),
     )).style(|s| s.column_gap(SPACE_SMALL as f64));
     let diff_toolbar = v_stack((
         h_stack((
-            search_button(Text::PrevBlock, |m| m.diff_action(DiffJump::PreviousBlock), model),
-            search_button(Text::NextBlock, |m| m.diff_action(DiffJump::NextBlock), model),
-            search_button(Text::PrevHunk, |m| m.diff_action(DiffJump::PreviousHunk), model),
-            search_button(Text::NextHunk, |m| m.diff_action(DiffJump::NextHunk), model),
+            search_button(Text::PrevBlock, |m| m.diff_action(DiffJump::PreviousBlock), ui),
+            search_button(Text::NextBlock, |m| m.diff_action(DiffJump::NextBlock), ui),
+            search_button(Text::PrevHunk, |m| m.diff_action(DiffJump::PreviousHunk), ui),
+            search_button(Text::NextHunk, |m| m.diff_action(DiffJump::NextHunk), ui),
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.diff_status())),
     )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes) { s } else { s.hide() });
     let chat_toolbar = h_stack((
-        control(Text::ChatRendered, Action::SetChatMode(ChatMode::Rendered), model),
-        control(Text::ChatSource, Action::SetChatMode(ChatMode::Source), model),
-        search_button(Text::ChatFirst, |m| m.chat_edge_action(false), model),
-        search_button(Text::ChatLast, |m| m.chat_edge_action(true), model),
+        control(Text::ChatRendered, Action::SetChatMode(ChatMode::Rendered), ui),
+        control(Text::ChatSource, Action::SetChatMode(ChatMode::Source), ui),
+        search_button(Text::ChatFirst, |m| m.chat_edge_action(false), ui),
+        search_button(Text::ChatLast, |m| m.chat_edge_action(true), ui),
         label(move || model.with(|m| m.chat_status())),
     )).style(move |s| {
         if model.with(|m| m.display().panel == Panel::Chat) { s.column_gap(SPACE_SMALL as f64) } else { s.hide() }
     });
     let rows = dyn_stack(
-        move || model.with(|m| m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>()),
+        move || model.with(|m| if fixed_rows(m) { Vec::new() } else { m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
         move |(row, mode)| {
             if let Some(code) = row.code {
                 code_line(code, row.fold_action, row.action, model).into_any()
             } else if let Some(action) = row.action {
                 button(row.text).action(move || {
-                    model.update(|m| { let _ = m.dispatch(action); });
+                    ui.dispatch(action);
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
             } else if let Some(message) = row.chat {
                 chat_message(message, row.index, mode, model).into_any()
@@ -340,8 +394,52 @@ fn shell(model: Model) -> impl IntoView {
             }
         },
     ).style(|s| s.flex_col().width_full());
+    let fixed = virtual_stack(
+        VirtualDirection::Vertical,
+        VirtualItemSize::Fixed(Box::new(|| 32.)),
+        move || model.with(|m| VirtualRows { rows: if fixed_rows(m) { Arc::clone(&m.display().rows) } else { Arc::new(Vec::new()) } }),
+        |row| row.clone(),
+        move |row| {
+            let kind = row.diff.map(|d| d.kind);
+            let terminal = row.terminal;
+            let text = row.text;
+            let action = row.action;
+            let spans = terminal.unwrap_or_default();
+            if action.is_some() {
+                button(text).action(move || { if let Some(action) = action { ui.dispatch(action); } })
+                    .style(move |s| {
+                        let p = model.with(|m| m.palette());
+                        s.height(32.).min_height(32.).max_height(32.).padding(SPACE_SMALL as f64)
+                            .background(color(p.surface)).color(color(p.text))
+                    }).into_any()
+            } else if !spans.is_empty() {
+                dyn_stack(move || spans.iter().cloned().enumerate().collect::<Vec<_>>(), |(i,_)| *i,
+                    move |(_, span)| {
+                        let fg = span.color;
+                        label(move || span.text.clone()).style(move |s| s.color(color(fg.foreground(model.with(|m| m.palette())))))
+                    })
+                    .style(|s| s.flex_row().height(32.).min_height(32.).max_height(32.)).into_any()
+            } else {
+                label(move || text.clone()).style(move |s| {
+                    let p = model.with(|m| m.palette());
+                    let (bg, fg) = match kind {
+                        Some(DiffKind::Added) => (p.added_bg, p.added),
+                        Some(DiffKind::Removed) => (p.removed_bg, p.removed),
+                        Some(DiffKind::Header | DiffKind::Hunk | DiffKind::Marker) => (p.control, p.muted),
+                        _ => (p.surface, p.text),
+                    };
+                    s.height(32.).min_height(32.).max_height(32.).padding(SPACE_SMALL as f64)
+                        .background(color(bg)).color(color(fg))
+                }).into_any()
+            }
+        },
+    ).style(move |s| {
+        if model.with(fixed_rows) {
+            s.flex_col().width_full().min_width(model.with(fixed_width)).font_size(14.)
+        } else { s.hide() }
+    });
     let secondary_rows = dyn_stack(
-        move || model.with(|m| m.split_display().map_or_else(Vec::new, |p| p.rows.clone())),
+        move || model.with(|m| m.split_display().map_or_else(Vec::new, |p| p.rows.as_ref().clone())),
         |row| row.clone(),
         move |row| {
             if let Some(code) = row.code {
@@ -355,8 +453,8 @@ fn shell(model: Model) -> impl IntoView {
         label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.heading_for(m.locale())))),
         label(move || model.with(|m| m.text(Text::PinnedPreview))),
         h_stack((
-            search_button(Text::Previous, |m| m.split_action(SplitCommand::Previous), model),
-            search_button(Text::Next, |m| m.split_action(SplitCommand::Next), model),
+            search_button(Text::Previous, |m| m.split_action(SplitCommand::Previous), ui),
+            search_button(Text::Next, |m| m.split_action(SplitCommand::Next), ui),
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.status_for(m.locale())))),
         scroll(secondary_rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
@@ -366,7 +464,7 @@ fn shell(model: Model) -> impl IntoView {
     });
     let primary = v_stack((
         label(move || model.with(|m| m.display().status_for(m.locale()))),
-        scroll(rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+        scroll(v_stack((fixed, rows)).style(|s| s.width_full().flex_col())).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
     )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.));
     let panes = h_stack((primary, secondary)).style(move |s| {
         let s = s.flex_grow(1.).min_width(0.).min_height(0.).width_full().row_gap(SPACE as f64).column_gap(SPACE as f64);
@@ -400,10 +498,10 @@ fn shell(model: Model) -> impl IntoView {
     v_stack((
         h_stack((
             label(move || model.with(|m| m.text(Text::FloemTitle))),
-            control(Text::Light, Action::SetTheme(Theme::Light), model),
-            control(Text::Dark, Action::SetTheme(Theme::Dark), model),
-            control(Text::English, Action::SetLocale(Locale::En), model),
-            control(Text::Spanish, Action::SetLocale(Locale::Es), model),
+            control(Text::Light, Action::SetTheme(Theme::Light), ui),
+            control(Text::Dark, Action::SetTheme(Theme::Dark), ui),
+            control(Text::English, Action::SetLocale(Locale::En), ui),
+            control(Text::Spanish, Action::SetLocale(Locale::Es), ui),
         )).style(|s| s.padding(PADDING as f64).column_gap(SPACE_SMALL as f64)),
         h_stack((nav, content, details)).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
         label(move || model.with(|m| m.text(if m.display().panel == Panel::Terminal {
