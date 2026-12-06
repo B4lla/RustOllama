@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.49 · F01 almacenamiento privado, staging y rotación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.50 · F01 fuente verificada, publicación y handshake, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.50, sin ejecución:** backup y restore adquieren leases cooperativas en ambos directorios; restore prepara el candidato aislado con `VACUUM INTO` y verifica SHA-256, longitud y metadatos de la fuente antes/después, con las conexiones de origen cerradas antes de publicar. No se crea una copia raw adicional. Inicialización/snapshot sincronizan el directorio padre Linux después de la publicación create-only, con error explícito de durabilidad desconocida. Supervisor fijo con handshake S/prepared/R y salida acotada; sin claim ni recuperación antes de R. Ver ADR-052 y `docs/evidence/f01-sealed-publication-handshake/closure.md`. Los directorios de copias pasan a contener `instance.lock`; no eliminarlo mientras otro proceso pueda usarlo. No implica cifrado, autenticación, ni prueba ante corte eléctrico.
 
 - **0.0.49, sin ejecución:** staging aislado de snapshots, rechazo de sidecars preexistentes, comprobación de propiedad/ancestros/lease en Linux y vista previa 7 diarios/4 semanales mediante `lab-backup-rotation-preview` (JSON fixture por stdin). Sin cifrado, catálogo autenticado, borrado ni rotación real; ver ADR-051 y `docs/evidence/f01-private-storage-rotation/closure.md`.
 

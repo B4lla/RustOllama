@@ -586,3 +586,8 @@ ADR-050 avanza D16/D18/D245–D247. La recuperación Linux exige confirmación y
 ## F01 — Almacenamiento privado, staging y rotación 0.0.49
 
 ADR-051 amplía D15/D17/D241–D247. D17 fija 7 diarios/4 semanales, pero no TZ ni selección exacta; se adopta para la vista previa únicamente calendario UTC y semanas de lunes, unión de copias más recientes por intervalo y protección conservadora. La cobertura completa y verificación son declaraciones de fixture, no evidencia ni permiso. Límites 1 MiB/4096 son defensivos. Falta catálogo autenticado, política de rotación de producto, claves/vault, CAS, cuotas, source seal, durabilidad padre, limpieza de staging y reconciliación. Linux verifica UID, ancestros y lease sin garantizar seguridad frente a mismo UID hostil, ACL o TOCTOU; Windows continúa pendiente. D212–D247 abiertas; A1–A5 intactas, sin nuevas decisiones de producto ni ejecución.
+
+
+## F01 — Fuente verificada, publicación y handshake 0.0.50
+
+ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, también en origen/destino de copia, y la huella no prueba autenticidad, inmutabilidad frente al mismo UID hostil ni aislamiento. Coste de dos lecturas completas de la fuente, buffer de 64 KiB, sin cuota de producto. Sync padre Linux posterior a publicación; error no equivale a rollback. Windows ACL/SID y durabilidad del directorio, limpieza huérfana, límites físicos y corte eléctrico siguen pendientes. El handshake interno S/R no autoriza a clientes y el cap 4096 bytes de stdout es defensivo, no SLA. No cambia decisiones A1–A5, ni resuelve D212–D247. No se ejecutan pruebas o compilación.

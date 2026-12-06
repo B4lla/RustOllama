@@ -31,7 +31,7 @@ fn acknowledge(message: &[u8]) -> io::Result<()> {
 async fn expect_ack(reader: &mut tokio::process::ChildStdout, expected: &[u8]) -> io::Result<()> {
     let mut bytes = vec![0; expected.len()];
     reader.read_exact(&mut bytes).await?;
-    if bytes != expected { return Err(io::Error::other("invalid worker acknowledgement")); }
+    if bytes.as_slice() != expected { return Err(io::Error::other("invalid worker acknowledgement")); }
     Ok(())
 }
 
