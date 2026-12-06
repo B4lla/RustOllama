@@ -167,7 +167,8 @@ impl Instance {
         if limit == 0 || limit > 1024 {
             return Err(StoreError::IntegerRange);
         }
-        let rows: Vec<(String, i64, i64, i64, String, String, i64, i64)> = sqlx::query_as(
+        type ReplayRow = (String, i64, i64, i64, String, String, i64, i64);
+        let rows: Vec<ReplayRow> = sqlx::query_as(
             "SELECT r.correlation_id,r.created_ms,e.seq,e.timestamp_ms,e.origin,e.state,e.version_major,e.version_minor \
              FROM run_event e JOIN run r ON r.owner_id=e.owner_id AND r.run_id=e.run_id \
              WHERE e.owner_id=? AND e.run_id=? AND e.seq>? ORDER BY e.seq LIMIT ?")

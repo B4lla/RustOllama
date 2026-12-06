@@ -93,7 +93,7 @@ fn valid_item(item: &Item) -> bool {
         && item.bytes > 0
         && item.sources.len() <= MAX_ITEMS
         && item.sources.iter().all(|s| valid_id(s))
-        && (item.category == Category::Summary) == !item.sources.is_empty()
+        && (item.category == Category::Summary) != item.sources.is_empty()
 }
 fn removable(item: &Item) -> bool {
     item.category == Category::History && !item.pinned && !item.critical

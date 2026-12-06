@@ -2,7 +2,7 @@
 
 Estado: implementación de laboratorio escrita, aceptación pendiente. Amplía F01 y la base de F16 (D18/D125–D130, D227/D228/D247). No introduce un scheduler de producto ni modifica el plan V6.
 
-La validación posterior aprobó las tres pruebas de ventanas en SQLite independiente. La compilación de dependencias quedó bloqueada por el enlazador MSVC antes de las pruebas Rust/SQLx. Ver `VALIDATION.md`.
+La validación posterior aprobó las tres pruebas de ventanas en SQLite independiente, las pruebas Rust/SQLx y la ejecución del supervisor con una próxima ventana en Windows x64 y Linux x64. Los escenarios pendientes de producto y OS figuran en `VALIDATION.md`.
 
 ## Decisión e integración
 

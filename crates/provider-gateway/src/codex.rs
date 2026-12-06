@@ -191,8 +191,8 @@ impl Session {
             self.binding()
                 .revalidate(profile, negotiated, now_ms)
                 .map_err(|_| Error::Identity)?;
-        } else if &profile.key != &self.binding().selection().account
-            || &profile.scope != &self.binding().selection().scope
+        } else if profile.key != self.binding().selection().account
+            || profile.scope != self.binding().selection().scope
         {
             // Stopping the same run remains possible after expiry/revocation.
             return Err(Error::Identity);

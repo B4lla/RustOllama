@@ -110,7 +110,7 @@ async fn upgrade_v1_is_explicit_and_preserves_settings() -> TestResult {
     Instance::upgrade(dir.path()).await?;
     assert!(matches!(
         Instance::upgrade(dir.path()).await,
-        Err(StoreError::UnsupportedSchema(11))
+        Err(StoreError::UnsupportedSchema(12))
     ));
     let db = Instance::open(dir.path()).await?;
     assert_eq!(

@@ -656,7 +656,7 @@ impl Instance {
         .await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+        if !matches!(version, 1..=11) {
             return Err(StoreError::UnsupportedSchema(version));
         }
         let pool = connect(&path, false).await?;

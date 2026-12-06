@@ -17,6 +17,7 @@ pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
+/// Requires a Tokio runtime with I/O enabled.
 pub fn local_uid() -> Result<u32, ControlError> {
     let (a, _b) = UnixStream::pair()?;
     Ok(a.peer_cred()?.uid())

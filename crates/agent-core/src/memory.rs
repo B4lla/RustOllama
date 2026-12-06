@@ -109,10 +109,7 @@ impl Memory {
         let old = self.entries.get(&record.id);
         match (old, replaces) {
             (Some(r), Some(expected))
-                if r.evidence == *expected && r.evidence != record.evidence =>
-            {
-                ()
-            }
+                if r.evidence == *expected && r.evidence != record.evidence => {}
             (Some(_), None) => return Err(Error::Duplicate),
             (None, None) => (),
             _ => return Err(Error::Stale),

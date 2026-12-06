@@ -2,7 +2,7 @@
 
 ## Estado
 
-0.0.51. El lockfile está resuelto. Las comprobaciones independientes de ventanas, migraciones y manifiesto pasaron en Windows, con la prueba de Bash omitida por plataforma. Queda validar la integración SQLx y el temporizador en procesos reales. Se requieren MSVC x64 con Windows SDK para Windows y compilador C para Linux. Usar fixtures sintéticos. Ver `VALIDATION.md`.
+0.0.51. El lockfile está resuelto. Las comprobaciones de ventanas, migraciones, SQLx y temporizador en procesos reales pasaron con fixtures en Windows x64 y Linux x64. La comprobación de Bash se ejecutó en Linux. Ver `VALIDATION.md` para plataformas, herramientas y resultados. Los escenarios de producto y de fallos OS que figuran abajo siguen pendientes.
 
 ## Comandos (desde la raíz)
 
