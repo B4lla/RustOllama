@@ -2,10 +2,10 @@
 #[path = "../../chat.rs"]
 mod chat;
 
-use chat::{Direction, FixtureChat};
+use chat::{Direction, FixtureChat, Row};
 use gpui::{
-    AccessibleAction, App, Bounds, Context, FocusHandle, Render, Role, ScrollHandle,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    AccessibleAction, App, Bounds, ClipboardItem, Context, FocusHandle, Render, Role, ScrollHandle,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgba, size,
 };
 use std::io;
 
@@ -33,10 +33,10 @@ impl Probe {
     fn button(
         &self,
         name: &'static str,
-        direction: Direction,
+        enabled: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let enabled = self.chat.can_turn(direction);
         div()
             .id(name)
             .role(Role::Button)
@@ -48,14 +48,43 @@ impl Probe {
             .when(!enabled, |button| button.opacity(0.5))
             .when(enabled, |button| {
                 let view = cx.entity().downgrade();
+                let click = action.clone();
                 button
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |view, _, window, cx| view.turn(direction, window, cx)),
-                    )
+                    .on_click(cx.listener(move |view, _, window, cx| click(view, window, cx)))
                     .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let _ = view.update(cx, |view, cx| view.turn(direction, window, cx));
+                        let _ = view.update(cx, |view, cx| action(view, window, cx));
                     })
+            })
+    }
+
+    fn select(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.chat.select(id);
+        cx.notify();
+    }
+
+    fn copy(&self, cx: &App) {
+        if let Some(text) = self.chat.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+    }
+
+    fn row(&self, row: &Row, cx: &Context<Self>) -> impl IntoElement {
+        let id = row.id;
+        let view = cx.entity().downgrade();
+        let selected = self.chat.selected_id() == Some(id);
+        div()
+            .id(id)
+            .role(Role::ListBoxOption)
+            .aria_label(row.text.clone())
+            .aria_selected(selected)
+            .when(selected, |row| row.bg(rgba(0x4d83df35)))
+            .cursor_pointer()
+            .py_2()
+            .child(row.text.clone())
+            .on_click(cx.listener(move |view, _, _, cx| view.select(id, cx)))
+            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                let _ = view.update(cx, |view, cx| view.select(id, cx));
             })
     }
 }
@@ -66,10 +95,20 @@ impl Render for Probe {
             .id("chat")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.modified() {
+                let modifiers = event.keystroke.modifiers;
+                let key = event.keystroke.key.as_str();
+                if key == "c"
+                    && modifiers.control
+                    && !(modifiers.alt || modifiers.shift || modifiers.platform || modifiers.function)
+                {
+                    view.copy(cx);
+                    cx.stop_propagation();
                     return;
                 }
-                let direction = match event.keystroke.key.as_str() {
+                if modifiers.modified() {
+                    return;
+                }
+                let direction = match key {
                     "pageup" => Direction::Previous,
                     "pagedown" => Direction::Next,
                     _ => return,
@@ -86,24 +125,37 @@ impl Render for Probe {
                 div()
                     .flex()
                     .gap_2()
-                    .child(self.button("Previous", Direction::Previous, cx))
+                    .child(self.button(
+                        "Previous",
+                        self.chat.can_turn(Direction::Previous),
+                        |view, window, cx| view.turn(Direction::Previous, window, cx),
+                        cx,
+                    ))
                     .child(self.chat.caption())
-                    .child(self.button("Next", Direction::Next, cx)),
+                    .child(self.button(
+                        "Next",
+                        self.chat.can_turn(Direction::Next),
+                        |view, window, cx| view.turn(Direction::Next, window, cx),
+                        cx,
+                    ))
+                    .child(self.button(
+                        "Copy",
+                        self.chat.selected_id().is_some(),
+                        |view, _, cx| view.copy(cx),
+                        cx,
+                    )),
             )
             .when_some(self.error.clone(), |root, error| root.child(error))
             .child(
                 div()
                     .id("chat-page")
+                    .role(Role::ListBox)
+                    .aria_label("Chat messages")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(
-                        self.chat
-                            .rows()
-                            .iter()
-                            .map(|row| div().id(row.id).py_2().child(row.text.clone())),
-                    ),
+                    .children(self.chat.rows().iter().map(|row| self.row(row, cx))),
             )
     }
 }

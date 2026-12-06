@@ -32,7 +32,7 @@ En Windows UI Automation, la ventana de GPUI expuso el texto de prueba y Floem a
 
 Ambos ejecutables consultan el mismo historial JSONL con un lector común de hasta 100 mensajes por página. El lector conserva offsets de páginas visitadas para retroceder y abre el archivo en modo de solo lectura. El arranque lee la primera página y la navegación utiliza los mismos límites en ambos candidatos. El texto se muestra literalmente, incluidos los delimitadores Markdown.
 
-La prueba gráfica confirmó el recorrido `1-100 → 101-200 → 1-100` en GPUI y Floem. Las pruebas del lector recorrieron las 100 páginas y comprobaron que una página inválida conserva el estado anterior. Quedan selección, copia, renderizado Markdown e IME del chat antes de aceptar ese escenario. [Comandos y resultados](../../VALIDATION.md).
+La prueba gráfica confirmó el recorrido `1-100 → 101-200 → 1-100` en GPUI y Floem. Las pruebas del lector recorrieron las 100 páginas y comprobaron que una página inválida conserva el estado anterior. El incremento posterior añade selección y copia por fila en ambos candidatos y queda pendiente de validación local. Antes de aceptar el escenario quedan selección de fragmentos, renderizado Markdown e IME. [Comandos y resultados](../../VALIDATION.md).
 
 ## Resultado (sin mediciones)
 

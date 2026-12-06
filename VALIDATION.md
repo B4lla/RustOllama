@@ -1,5 +1,11 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## F00a · selección y copia por mensaje
+
+**NOT RUN.** Se añadió selección de un mensaje por página y copia explícita mediante botón o `Ctrl+C` en GPUI y Floem. La validación queda diferida por petición del usuario. La evidencia de abajo corresponde al recorrido anterior de paginación.
+
+Para la futura validación local, queda comprobar la selección y copia de filas con Unicode y saltos de línea, el botón desactivado sin selección y la limpieza tras cambiar de página. Una página inválida debe conservar la selección de la página visible. Queda revisar la exposición del elemento seleccionado mediante UI Automation.
+
 ## F00a · chat paginado de los dos prototipos
 
 Fixture compartido `messages.jsonl` con 10.000 mensajes y SHA-256 `e1cd350b4440468826acefae4e8311b6ba9299f6ef49cdd3b08e29860bc52203`. Pruebas ejecutadas en Windows x64 con Rust 1.100.1 y MSVC 14.44.

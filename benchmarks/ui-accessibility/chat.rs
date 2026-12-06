@@ -47,6 +47,7 @@ pub struct Chat<R> {
     history: Vec<u64>,
     offset: u64,
     page: Page,
+    selected: Option<usize>,
 }
 
 pub fn from_args() -> io::Result<Option<FixtureChat>> {
@@ -75,11 +76,31 @@ impl<R: BufRead + Seek> Chat<R> {
             history: Vec::new(),
             offset: 0,
             page,
+            selected: None,
         })
     }
 
     pub fn rows(&self) -> &[Row] {
         &self.page.rows
+    }
+
+    pub fn select(&mut self, id: usize) {
+        if self.page.rows.iter().any(|row| row.id == id) {
+            self.selected = Some(id);
+        }
+    }
+
+    pub fn selected_id(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let id = self.selected?;
+        self.page
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.text.as_str())
     }
 
     pub fn caption(&self) -> String {
@@ -114,6 +135,7 @@ impl<R: BufRead + Seek> Chat<R> {
         }
         self.offset = offset;
         self.page = page;
+        self.selected = None;
         Ok(true)
     }
 }

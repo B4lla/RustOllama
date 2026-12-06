@@ -4,10 +4,11 @@ mod chat;
 
 use chat::{Direction, FixtureChat, Row};
 use floem::{
-    Application, IntoView,
+    Application, Clipboard, IntoView,
     action::set_window_title,
-    keyboard::{Key, NamedKey},
+    keyboard::{Key, Modifiers, NamedKey},
     kurbo::Point,
+    peniko::Color,
     reactive::{RwSignal, SignalUpdate, SignalWith, create_rw_signal},
     views::{Decorators, button, dyn_stack, h_stack, label, scroll, v_stack},
     window::WindowConfig,
@@ -32,33 +33,74 @@ impl PageView {
     }
 }
 
-fn turn(
-    chat: &RefCell<FixtureChat>,
+#[derive(Clone)]
+struct ChatView {
+    chat: Rc<RefCell<FixtureChat>>,
     page: RwSignal<PageView>,
     error: RwSignal<String>,
-    direction: Direction,
-) {
-    let mut chat = chat.borrow_mut();
-    match chat.turn(direction) {
-        Ok(false) => (),
-        Ok(true) => {
-            set_window_title(format!("F00a Floem | {}", chat.caption()));
-            page.set(PageView::new(&chat));
-            error.set(String::new());
+    selected: RwSignal<Option<usize>>,
+}
+
+impl ChatView {
+    fn new(chat: FixtureChat) -> Self {
+        Self {
+            page: create_rw_signal(PageView::new(&chat)),
+            chat: Rc::new(RefCell::new(chat)),
+            error: create_rw_signal(String::new()),
+            selected: create_rw_signal(None),
         }
-        Err(failure) => error.set(failure.to_string()),
+    }
+
+    fn turn(&self, direction: Direction) {
+        let result = self.chat.borrow_mut().turn(direction);
+        match result {
+            Ok(false) => (),
+            Ok(true) => {
+                let page = PageView::new(&self.chat.borrow());
+                set_window_title(format!("F00a Floem | {}", page.caption));
+                self.selected.set(None);
+                self.page.set(page);
+                self.error.set(String::new());
+            }
+            Err(failure) => self.error.set(failure.to_string()),
+        }
+    }
+
+    fn select(&self, id: usize) {
+        let selected = {
+            let mut chat = self.chat.borrow_mut();
+            chat.select(id);
+            chat.selected_id()
+        };
+        self.selected.set(selected);
+    }
+
+    fn copy(&self) {
+        let text = self.chat.borrow().selected_text().map(str::to_owned);
+        if let Some(text) = text {
+            match Clipboard::set_contents(text) {
+                Ok(()) => self.error.set(String::new()),
+                Err(_) => self.error.set("Could not copy the selected message".into()),
+            }
+        }
     }
 }
 
 fn chat_view(chat: FixtureChat) -> impl IntoView {
-    let page = create_rw_signal(PageView::new(&chat));
-    let error = create_rw_signal(String::new());
-    let chat = Rc::new(RefCell::new(chat));
+    let view = ChatView::new(chat);
+    let (page, error, selected) = (view.page, view.error, view.selected);
     let previous = {
-        let chat = chat.clone();
-        move || turn(&chat, page, error, Direction::Previous)
+        let view = view.clone();
+        move || view.turn(Direction::Previous)
     };
-    let next = move || turn(&chat, page, error, Direction::Next);
+    let next = {
+        let view = view.clone();
+        move || view.turn(Direction::Next)
+    };
+    let copy = {
+        let view = view.clone();
+        move || view.copy()
+    };
     v_stack((
         h_stack((
             button("Previous")
@@ -68,6 +110,9 @@ fn chat_view(chat: FixtureChat) -> impl IntoView {
             button("Next")
                 .action(next.clone())
                 .disabled(move || !page.with(|page| page.next)),
+            button("Copy")
+                .action(copy.clone())
+                .disabled(move || selected.with(Option::is_none)),
         ))
         .style(|s| s.gap(8)),
         label(move || error.with(Clone::clone)).style(move |s| {
@@ -80,7 +125,20 @@ fn chat_view(chat: FixtureChat) -> impl IntoView {
         scroll(dyn_stack(
             move || page.with(|page| page.rows.clone()),
             |row| row.id,
-            |row| label(move || row.text.clone()).style(|s| s.padding_vert(8)),
+            move |row| {
+                let id = row.id;
+                let view = view.clone();
+                button(label(move || row.text.clone()))
+                    .action(move || view.select(id))
+                    .style(move |s| {
+                        let s = s.padding_vert(8);
+                        if selected.with(|selected| *selected == Some(id)) {
+                            s.background(Color::rgba8(0x4d, 0x83, 0xdf, 0x35))
+                        } else {
+                            s
+                        }
+                    })
+            },
         ))
         .scroll_to(move || page.with(|_| Some(Point::ZERO)))
         .style(|s| s.flex_grow(1_f32).min_height(0)),
@@ -96,6 +154,11 @@ fn chat_view(chat: FixtureChat) -> impl IntoView {
         Key::Named(NamedKey::PageDown),
         |modifiers| modifiers.is_empty(),
         move |_| next(),
+    )
+    .on_key_down(
+        Key::Character("c".into()),
+        |modifiers| modifiers == Modifiers::CONTROL,
+        move |_| copy(),
     )
     .style(|s| s.size_full().padding(12).gap(8))
 }

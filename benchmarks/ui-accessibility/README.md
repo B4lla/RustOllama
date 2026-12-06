@@ -35,4 +35,6 @@ powershell.exe -NoProfile -STA -File benchmarks/ui-accessibility/measure-chat.ps
 powershell.exe -NoProfile -STA -File benchmarks/ui-accessibility/measure-chat.ps1 -Executable target/ui-accessibility/floem/x86_64-pc-windows-msvc/debug/f00a-floem-check.exe -Fixture benchmarks/generated/messages.jsonl -Candidate Floem
 ```
 
-La comprobación automática envía las dos teclas a la ventana que inició y observa las transiciones `1-100 → 101-200 → 1-100` en su título. La selección, copia, interpretación de Markdown, IME y las mediciones de §13.2 quedan para los siguientes recorridos.
+La comprobación automática de paginación envía las dos teclas a la ventana que inició y observa las transiciones `1-100 → 101-200 → 1-100` en su título.
+
+Para seleccionar un mensaje, pulsar su fila. `Copy` y `Ctrl+C` copian la fila seleccionada, incluida la cabecera con ID y rol. Cambiar de página correctamente borra la selección. La selección de fragmentos de texto, la interpretación de Markdown, IME y las mediciones de §13.2 quedan pendientes. La selección por fila y la copia están implementadas con validación en Windows diferida.
