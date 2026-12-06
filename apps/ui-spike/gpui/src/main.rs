@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb};
 use std::{cell::Cell, io, rc::Rc};
 
@@ -20,8 +20,14 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
 fn page_view(page: &Display, id: &'static str, palette: Palette, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
     div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().gap(px(SPACE_SMALL))
         .children(page.rows.iter().map(|row| {
+            let (bg, fg) = match row.diff.map(|d| d.kind) {
+                Some(DiffKind::Added) => (palette.added_bg, palette.added),
+                Some(DiffKind::Removed) => (palette.removed_bg, palette.removed),
+                Some(DiffKind::Hunk | DiffKind::Header | DiffKind::Marker) => (palette.control, palette.muted),
+                _ => (palette.surface, palette.text),
+            };
             let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
-                .border_color(rgb(palette.border)).child(row.text.clone());
+                .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg)).child(row.text.clone());
             if let Some(action) = row.action {
                 item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                     if this.model.dispatch(action) { cx.notify(); }
@@ -102,6 +108,19 @@ impl Render for Shell {
                 split_toolbar = split_toolbar.child(control(id, label, action, true, false, palette, cx));
             }
         }
+        let mut diff_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
+        if panel == Panel::Changes {
+            for (id, label, command) in [
+                ("prev-block", Text::PrevBlock, DiffJump::PreviousBlock),
+                ("next-block", Text::NextBlock, DiffJump::NextBlock),
+                ("prev-hunk", Text::PrevHunk, DiffJump::PreviousHunk),
+                ("next-hunk", Text::NextHunk, DiffJump::NextHunk),
+            ] {
+                if let Some(action) = self.model.diff_action(command) {
+                    diff_toolbar = diff_toolbar.child(control(id, locale.text(label), action, true, false, palette, cx));
+                }
+            }
+        }
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if self.model.split_axis() == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
@@ -139,6 +158,8 @@ impl Render for Shell {
             .child(self.model.editor_status_for(locale))
             .child(self.model.localized_notice())
             .child(split_toolbar)
+            .child(diff_toolbar)
+            .child(self.model.diff_status())
             .child(panes);
         let details = div().flex().flex_col().gap(px(SPACE)).w(px(CONTEXT_WIDTH)).p(px(PADDING))
             .child(locale.text(Text::Context))

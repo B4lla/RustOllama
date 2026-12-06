@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
 use floem::{
     IntoView,
     prelude::Color,
@@ -109,6 +109,15 @@ fn shell(model: Model) -> impl IntoView {
         search_button(Text::SwapPanes, |m| m.split_action(SplitCommand::Swap), model),
         search_button(Text::CloseSplit, |m| m.split_action(SplitCommand::Close), model),
     )).style(|s| s.column_gap(SPACE_SMALL as f64));
+    let diff_toolbar = v_stack((
+        h_stack((
+            search_button(Text::PrevBlock, |m| m.diff_action(DiffJump::PreviousBlock), model),
+            search_button(Text::NextBlock, |m| m.diff_action(DiffJump::NextBlock), model),
+            search_button(Text::PrevHunk, |m| m.diff_action(DiffJump::PreviousHunk), model),
+            search_button(Text::NextHunk, |m| m.diff_action(DiffJump::NextHunk), model),
+        )).style(|s| s.column_gap(SPACE_SMALL as f64)),
+        label(move || model.with(|m| m.diff_status())),
+    )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes) { s } else { s.hide() });
     let rows = dyn_stack(
         move || model.with(|m| m.display().rows.clone()),
         |row| row.clone(),
@@ -118,7 +127,17 @@ fn shell(model: Model) -> impl IntoView {
                     model.update(|m| { let _ = m.dispatch(action); });
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
             } else {
-                label(move || row.text.clone()).style(|s| s.padding(SPACE as f64)).into_any()
+                let kind = row.diff.map(|d| d.kind);
+                label(move || row.text.clone()).style(move |s| {
+                    let p = model.with(|m| m.palette());
+                    let (bg, fg) = match kind {
+                        Some(DiffKind::Added) => (p.added_bg, p.added),
+                        Some(DiffKind::Removed) => (p.removed_bg, p.removed),
+                        Some(DiffKind::Hunk | DiffKind::Header | DiffKind::Marker) => (p.control, p.muted),
+                        _ => (p.surface, p.text),
+                    };
+                    s.padding(SPACE as f64).background(color(bg)).color(color(fg))
+                }).into_any()
             }
         },
     ).style(|s| s.flex_col().width_full());
@@ -158,6 +177,7 @@ fn shell(model: Model) -> impl IntoView {
         label(move || model.with(|m| m.editor_status_for(m.locale()))),
         label(move || model.with(|m| m.localized_notice())),
         split_toolbar,
+        diff_toolbar,
         panes,
     )).style(move |s| {
         let p = model.with(|m| m.palette());

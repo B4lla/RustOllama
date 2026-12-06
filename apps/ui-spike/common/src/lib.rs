@@ -12,6 +12,9 @@ pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
 use editor::{Content, Loaded, Tabs};
 mod presentation;
 pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS};
+mod diff;
+pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump};
+use diff::Diff;
 mod search;
 pub use search::{FixtureQuery, Match, SourceToken, MAX_MATCHES, MAX_QUERY_BYTES};
 
@@ -95,6 +98,7 @@ pub enum Action {
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme),
+    JumpDiff { generation: u64, start: usize, command: DiffJump },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -102,6 +106,7 @@ pub struct Row {
     pub index: usize,
     pub text: String,
     pub action: Option<Action>,
+    pub diff: Option<DiffLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +161,8 @@ pub struct Model {
     split_page: Option<Display>,
     split_generation: u64,
     preferences: Preferences,
+    diff: Option<Diff>,
+    diff_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,10 +186,33 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default() })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0 })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn diff_action(&self, command: DiffJump) -> Option<Action> {
+        if self.display.panel != Panel::Changes || self.display.error.is_some() { return None; }
+        self.diff.as_ref()?.target(self.display.start, command)?;
+        Some(Action::JumpDiff { generation: self.diff_generation, start: self.display.start, command })
+    }
+    pub fn diff_status(&self) -> String {
+        if self.display.panel != Panel::Changes || self.display.error.is_some() { return String::new(); }
+        self.diff.as_ref().map_or_else(String::new, |d| {
+            let s = d.summary;
+            format!("+{} / −{} · {} {} · {} {} · {}",
+                s.added, s.removed, s.hunks, self.text(Text::Hunks),
+                s.blocks, self.text(Text::ChangeBlocks), self.text(Text::DiffColumns))
+        })
+    }
+    fn reload_diff(&mut self) -> io::Result<()> {
+        self.diff = None;
+        self.diff_generation = self.diff_generation.checked_add(1).ok_or_else(|| invalid("diff generation exhausted"))?;
+        let file = regular_file(&self.root.join("changes.diff"), MAX_FILE_BYTES)?;
+        let mut text = String::new();
+        file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
+        self.diff = Some(Diff::parse(text)?);
+        Ok(())
+    }
     pub fn preferences(&self) -> Preferences { self.preferences }
     pub fn locale(&self) -> Locale { self.preferences.locale }
     pub fn palette(&self) -> Palette { self.preferences.theme.palette() }
@@ -423,6 +453,11 @@ impl Model {
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
+            Action::JumpDiff { generation, start, command } => {
+                if self.diff_action(command) != Some(action) || generation != self.diff_generation { return false; }
+                let Some(target) = self.diff.as_ref().and_then(|d| d.target(start, command)) else { return false; };
+                (Panel::Changes, target)
+            }
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
@@ -527,7 +562,15 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel == Panel::Explorer { self.explorer_start = start; }
-        let ready = if panel == Panel::Source { self.prepare_source(refresh) } else { Ok(()) };
+        let ready = if panel == Panel::Source {
+            self.diff = None;
+            self.prepare_source(refresh)
+        } else if panel == Panel::Changes {
+            if refresh || self.diff.is_none() {
+                start = 0;
+                self.reload_diff()
+            } else { Ok(()) }
+        } else { self.diff = None; Ok(()) };
         if panel == Panel::Source && refresh {
             if let Some(tab) = self.tabs.get(self.source) { start = tab.start; }
         }
@@ -553,7 +596,7 @@ impl Model {
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.text_page("messages.jsonl", start, MESSAGE_COUNT, message_row)?,
             Panel::Source => return self.source_page(self.source, start, true),
-            Panel::Changes => self.text_page("changes.diff", start, DIFF_LINES + 3, plain_row)?,
+            Panel::Changes => self.diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(start)?,
             Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
         };
         Ok(Display { panel, start, rows, has_more, error: None, source_name: None })
@@ -654,7 +697,7 @@ fn read_page(mut reader: impl BufRead, start: usize, max_rows: usize,
 }
 
 fn plain_row(index: usize, text: String) -> io::Result<Row> {
-    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None })
+    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None })
 }
 
 fn message_row(index: usize, line: String) -> io::Result<Row> {
@@ -665,7 +708,7 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
     let role = data["role"].as_str().filter(|v| matches!(*v, "user" | "assistant"))
         .ok_or_else(|| invalid("unknown message role"))?;
     let text = data["text"].as_str().ok_or_else(|| invalid("missing message text"))?;
-    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None })
+    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None })
 }
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
@@ -713,14 +756,14 @@ fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> 
             if offset == 0 {
                 rows.push(Row { index,
                     text: format!("{} dir-{folder:03}", if open { "▾" } else { "▸" }),
-                    action: Some(Action::ToggleFolder(folder)) });
+                    action: Some(Action::ToggleFolder(folder)), diff: None });
             } else {
                 let file = offset - 1;
                 let name = format!("file-{file:03}.rs");
                 let metadata = fs::symlink_metadata(path.join(&name))?;
                 if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
                 rows.push(Row { index, text: format!("    {name} · {} B", metadata.len()),
-                    action: Some(Action::OpenFile { folder, file }) });
+                    action: Some(Action::OpenFile { folder, file }), diff: None });
             }
         }
         cursor = next;
@@ -775,7 +818,7 @@ mod tests {
         let mut model = Model::new(root.to_path_buf())?;
         assert_eq!(model.display().panel, Panel::Overview);
         assert!(!model.dispatch(Action::Next));
-        fs::write(root.join("changes.diff"), "line\n".repeat(101))?;
+        fs::write(root.join("changes.diff"), format!("--- a/x\n+++ b/x\n@@ -1,49 +1,49 @@\n{}{}", "-old\n".repeat(49), "+new\n".repeat(49)))?;
         assert!(model.dispatch(Action::Select(Panel::Changes)));
         assert_eq!(model.display().rows.len(), 100);
         assert!(model.dispatch(Action::Next));
@@ -930,6 +973,34 @@ mod tests {
         assert!(model.dispatch(Action::CloseTab(first.tab)));
         assert!(model.split_display().is_none() && model.split_axis().is_none());
         assert_eq!(model.tabs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn diff_snapshot_refresh_and_stale_jump() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1,102 +1,102 @@\n-a\n+b\n{}-c\n+d\n", " x\n".repeat(100));
+        fs::write(root.join("changes.diff"), &patch)?;
+        let mut model = Model::new(root.to_path_buf())?;
+        model.dispatch(Action::Select(Panel::Changes));
+        assert!(model.diff_status().contains("+2 / −2"));
+        let jump = model.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("jump"))?;
+        fs::write(root.join("changes.diff"), "broken")?;
+        assert!(model.dispatch(jump));
+        assert_eq!(model.display().start, 100);
+        assert!(!model.dispatch(jump));
+        assert!(model.dispatch(Action::Refresh));
+        assert!(model.display().error.is_some());
+        assert!(model.display().rows.is_empty());
+        assert!(model.diff_status().is_empty());
+        fs::write(root.join("changes.diff"), patch)?;
+        assert!(model.dispatch(Action::Refresh));
+        assert_eq!(model.display().start, 0);
+        assert!(!model.dispatch(jump));
+        model.dispatch(Action::Select(Panel::Overview));
+        assert!(model.diff.is_none());
         Ok(())
     }
 

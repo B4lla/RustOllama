@@ -80,10 +80,31 @@ pub enum Text {
     Bytes,
     SelectedLine,
     FirstNavigable,
+    Hunks,
+    ChangeBlocks,
+    DiffColumns,
+    PrevBlock,
+    NextBlock,
+    PrevHunk,
+    NextHunk,
 }
 impl Text {
     pub const fn get(self, locale: Locale) -> &'static str {
         match (self, locale) {
+            (Self::Hunks, Locale::En) => "hunks",
+            (Self::Hunks, Locale::Es) => "bloques de diff",
+            (Self::ChangeBlocks, Locale::En) => "change groups",
+            (Self::ChangeBlocks, Locale::Es) => "grupos de cambios",
+            (Self::DiffColumns, Locale::En) => "Old / new line",
+            (Self::DiffColumns, Locale::Es) => "Línea anterior / nueva",
+            (Self::PrevBlock, Locale::En) => "Previous change group",
+            (Self::PrevBlock, Locale::Es) => "Grupo anterior",
+            (Self::NextBlock, Locale::En) => "Next change group",
+            (Self::NextBlock, Locale::Es) => "Grupo siguiente",
+            (Self::PrevHunk, Locale::En) => "Previous hunk",
+            (Self::PrevHunk, Locale::Es) => "Bloque anterior",
+            (Self::NextHunk, Locale::En) => "Next hunk",
+            (Self::NextHunk, Locale::Es) => "Bloque siguiente",
             (Self::Overview, Locale::En) => "Overview",
             (Self::Overview, Locale::Es) => "Inicio",
             (Self::Chat, Locale::En) => "Chat",
@@ -256,6 +277,10 @@ pub struct Palette {
     pub border: u32,
     pub accent: u32,
     pub danger: u32,
+    pub added: u32,
+    pub removed: u32,
+    pub added_bg: u32,
+    pub removed_bg: u32,
 }
 impl Theme {
     pub const fn palette(self) -> Palette {
@@ -264,11 +289,13 @@ impl Theme {
                 canvas: 0xf3f2ef, surface: 0xffffff, control: 0xeae8e5,
                 selected: 0xe4d8cf, text: 0x242321, muted: 0x595652,
                 disabled: 0x77736f, border: 0xd5d1cb, accent: 0x804632, danger: 0x982e36,
+                added: 0x185c32, removed: 0x982e36, added_bg: 0xe7f4e9, removed_bg: 0xfbe9e9,
             },
             Self::Dark => Palette {
                 canvas: 0x191a1c, surface: 0x222326, control: 0x303236,
                 selected: 0x47372f, text: 0xf0efed, muted: 0xb9b7b3,
                 disabled: 0x93918e, border: 0x494b50, accent: 0xe7a78c, danger: 0xffa0a5,
+                added: 0xa2e6b3, removed: 0xffa0a5, added_bg: 0x213a2b, removed_bg: 0x442b30,
             },
         }
     }
@@ -304,6 +331,8 @@ mod tests {
             for surface in [p.canvas, p.surface, p.control, p.selected] {
                 assert!(contrast(p.text, surface) >= 4.5);
             }
+            assert!(contrast(p.added, p.added_bg) >= 4.5);
+            assert!(contrast(p.removed, p.removed_bg) >= 4.5);
             for surface in [p.canvas, p.surface] {
                 for foreground in [p.muted, p.accent, p.danger] {
                     assert!(contrast(foreground, surface) >= 4.5);
@@ -313,7 +342,7 @@ mod tests {
     }
     #[test]
     fn catalog_has_nonempty_strings_in_both_languages() {
-        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable] {
+        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
             assert!(!key.get(Locale::En).is_empty());
             assert!(!key.get(Locale::Es).is_empty());
         }
