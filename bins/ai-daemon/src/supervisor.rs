@@ -210,10 +210,16 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             if stop.load(Ordering::Acquire) { break; }
             let now = super::now_ms()?;
             expired += db.expire_check_windows(now).await?;
+            if stop.load(Ordering::Acquire) { break; }
             let id = match db.next_check_job_at(now).await? {
                 Some(id) => id,
-                None if wait_window && !waited => {
-                    let Some(next) = db.next_check_window_start(now).await? else { break; };
+                None => {
+                    let queue = db.check_queue_snapshot(now).await?;
+                    // Continue draining expired jobs within the existing iteration
+                    // budget even when there is no dispatchable job.
+                    if queue.expired != 0 { continue; }
+                    if !wait_window || waited || queue.running != 0 { break; }
+                    let Some(next) = queue.next_window_ms else { break; };
                     let delay = Duration::from_millis(next.saturating_sub(now));
                     if delay.is_zero() || delay > WINDOW_WAIT_LIMIT { break; }
                     waited = true;
@@ -226,21 +232,21 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
                     // a backward clock jump cannot trigger repeated timer waits.
                     continue;
                 }
-                None => break,
             };
             if stop.load(Ordering::Acquire) { break; }
             let state = db.run_check_job(&id).await?;
             if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
             completed += 1;
         }
-        let pending = db.next_check_job().await?.is_some();
+        let queue = db.check_queue_snapshot(super::now_ms()?).await?;
         let stopped = stop.load(Ordering::Acquire);
-        let now = super::now_ms()?;
-        let future = db.next_check_window_start(now).await?;
-        let expired_remaining = db.has_expired_check_windows(now).await?;
-        let queued_total = db.summarize_check_jobs().await?.queued;
+        let pending = queue.dispatch_pending();
+        let expired_remaining = queue.expired != 0;
+        let queued_total = queue.queued;
         println!("maintenance completed={completed} pending={pending} stop_requested={stopped}");
-        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", future.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", queue.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        println!("maintenance observed_ms={} unscheduled={} due={} future={} expired={} running={}",
+            queue.observed_ms, queue.unscheduled, queue.due, queue.future, queue.expired, queue.running);
         Ok::<bool, ai_persistence::StoreError>(stopped)
     }.await;
     db.close().await;

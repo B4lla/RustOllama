@@ -25,7 +25,7 @@ pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
-pub use maintenance::{CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckWindow};
+pub use maintenance::{CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueSnapshot, CheckWindow};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};

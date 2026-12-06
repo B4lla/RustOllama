@@ -315,3 +315,35 @@ async fn scheduled_windows_block_unencrypted_snapshot_and_incomplete_audit() -> 
     assert_eq!(report.tables.iter().find(|t| t.table == "maintenance_window").map(|t| t.rows), Some(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_snapshot_classifies_without_mutating_and_excludes_terminal_jobs() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let manual = JobId::parse("manual")?;
+    let scheduled = JobId::parse("scheduled")?;
+    let terminal = JobId::parse("terminal")?;
+    db.queue_check_job(&manual, 100).await?;
+    db.schedule_check_job(&scheduled, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.schedule_check_job(&terminal, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.cancel_check_job(&terminal, 150).await?;
+    for (at, due, future, expired, next) in [
+        (199, 0, 1, 0, Some(200)),
+        (200, 1, 0, 0, None),
+        (299, 1, 0, 0, None),
+        (300, 0, 0, 1, None),
+    ] {
+        let queue = db.check_queue_snapshot(at).await?;
+        assert_eq!((queue.queued, queue.running, queue.unscheduled), (2, 0, 1));
+        assert_eq!((queue.due, queue.future, queue.expired, queue.next_window_ms), (due, future, expired, next));
+        assert_eq!(queue.observed_ms, at);
+        assert!(queue.dispatch_pending());
+    }
+    assert_eq!(db.check_job_status(&scheduled).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(db.expire_check_windows(300).await?, 1);
+    let queue = db.check_queue_snapshot(250).await?;
+    assert_eq!((queue.queued, queue.due, queue.expired), (1, 0, 0));
+    db.close().await;
+    Ok(())
+}

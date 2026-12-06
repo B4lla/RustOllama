@@ -2,6 +2,8 @@
 
 **Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
 
+Complemento F01: diagnóstico de cola y drenaje acotado de expirados. Dos tests Rust y un test SQL añadidos, no ejecutados. Ver `docs/evidence/f01-maintenance-queue/closure.md`. Sin cambio de versión, esquema ni dependencias.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

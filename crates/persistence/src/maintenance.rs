@@ -49,6 +49,24 @@ pub struct CheckJobSummary {
     pub queued: u64, pub running: u64, pub passed: u64,
     pub failed: u64, pub cancelled: u64, pub unknown: u64,
 }
+/// Read-only classification of the fixed queue, using one statement and UTC instant.
+/// Due is temporal eligibility, not permission; a running job blocks dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckQueueSnapshot {
+    pub observed_ms: u64,
+    pub queued: u64,
+    pub running: u64,
+    pub unscheduled: u64,
+    pub due: u64,
+    pub future: u64,
+    pub expired: u64,
+    pub next_window_ms: Option<u64>,
+}
+impl CheckQueueSnapshot {
+    pub fn dispatch_pending(self) -> bool {
+        self.running == 0 && (self.unscheduled != 0 || self.due != 0)
+    }
+}
 /// A legacy snapshot records only the last state visible at migration, not an
 /// execution event. Recorded time is the durable projection time, not an audit clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +194,28 @@ impl Instance {
             Some(records.last().ok_or(StoreError::Integrity)?.id.clone())
         } else { None };
         Ok(CheckJobPage { records, next })
+    }
+    /// One SQLite snapshot; no expiry materialization, recovery or claim.
+    pub async fn check_queue_snapshot(&self, at_ms: u64) -> Result<CheckQueueSnapshot> {
+        let row: (i64, i64, i64, i64, i64, i64, Option<i64>) =
+            sqlx::query_as(include_str!("../queries/check_queue_snapshot.sql"))
+                .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
+        let (queued, running, unscheduled, due, future, expired, next) = row;
+        let snapshot = CheckQueueSnapshot {
+            observed_ms: at_ms, queued: unsigned(queued)?, running: unsigned(running)?,
+            unscheduled: unsigned(unscheduled)?, due: unsigned(due)?,
+            future: unsigned(future)?, expired: unsigned(expired)?,
+            next_window_ms: next.map(unsigned).transpose()?,
+        };
+        let classified = snapshot.unscheduled.checked_add(snapshot.due)
+            .and_then(|n| n.checked_add(snapshot.future))
+            .and_then(|n| n.checked_add(snapshot.expired));
+        if classified != Some(snapshot.queued) || snapshot.running > 1
+            || (snapshot.future == 0) != snapshot.next_window_ms.is_none()
+            || snapshot.next_window_ms.is_some_and(|next| next <= at_ms) {
+            return Err(StoreError::Integrity);
+        }
+        Ok(snapshot)
     }
     /// One statement, fixed six-state output, no execution or recovery effect.
     pub async fn summarize_check_jobs(&self) -> Result<CheckJobSummary> {
