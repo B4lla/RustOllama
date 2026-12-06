@@ -1,7 +1,7 @@
 //! Offline two-instance comparison. Labels and UID equality are not proof of
 //! common lineage. Results never authorize restore or publication.
-use crate::{Instance, Result, StoreError, storage::integrity};
-use std::collections::BTreeSet;
+use crate::{CheckJob, CheckJobState, Instance, Result, StoreError, maintenance::decode_job, storage::integrity};
+use std::collections::{BTreeMap, BTreeSet};
 
 // Laboratory ceiling; reject rather than silently truncate either inventory.
 pub const MAX_RESTORE_AUDIT_ROWS: usize = 4096;
@@ -15,6 +15,7 @@ pub struct RestoreAudit {
     pub stale_preferences: usize,
     pub active_grants: u64,
     pub pending_jobs: u64,
+    pub job_terminal_mismatches: usize,
     pub unfinished_runs: u64,
     pub autostart_requested: bool,
 }
@@ -32,6 +33,7 @@ struct Inventory {
     terminals: BTreeSet<Terminal>,
     preferences: BTreeSet<Preference>,
     pending: (i64, i64, i64, i64),
+    jobs: BTreeMap<String, CheckJob>,
 }
 fn label(id: &str) -> bool { ai_domain::OwnerId::parse(id).is_ok() }
 async fn inventory(instance: &mut Instance) -> Result<Inventory> {
@@ -69,13 +71,43 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
         owner != &binding.1 || !(0..=3).contains(kind) || !label(id)
         || !matches!((key.as_str(),value.as_str()), ("theme","system" | "light" | "dark") | ("language","en" | "es"))
     }) { return Err(StoreError::Integrity); }
+    let job_rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/restore_job_inventory.sql"))
+        .bind(limit).fetch_all(&mut *tx).await?;
+    if job_rows.len() > MAX_RESTORE_AUDIT_ROWS { return Err(StoreError::RestoreAuditUnavailable); }
+    let mut jobs = BTreeMap::new();
+    for (id, state, created, updated, started) in job_rows {
+        if ai_domain::JobId::parse(&id).is_err() { return Err(StoreError::Integrity); }
+        if jobs.insert(id, decode_job(&state, created, updated, started)?).is_some() { return Err(StoreError::Integrity); }
+    }
     let pending = sqlx::query_as(include_str!("../queries/restore_pending_counts.sql")).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let sizes = (terminals.len(), preferences.len());
     let terminals: BTreeSet<_> = terminals.into_iter().collect();
     let preferences: BTreeSet<_> = preferences.into_iter().collect();
     if sizes != (terminals.len(), preferences.len()) { return Err(StoreError::Integrity); }
-    Ok(Inventory { binding, terminals, preferences, pending })
+    Ok(Inventory { binding, terminals, preferences, pending, jobs })
+}
+fn terminal(job: &CheckJob) -> bool {
+    matches!(job.state, CheckJobState::Passed | CheckJobState::Failed | CheckJobState::Cancelled | CheckJobState::Unknown)
+}
+/// Compare terminal projections only. A matching quarantine transition is
+/// expected when the authority still records that exact pending projection.
+/// This is conservative metadata agreement, never proof of common lineage.
+fn job_terminal_mismatches(current: &BTreeMap<String, CheckJob>, candidate: &BTreeMap<String, CheckJob>) -> usize {
+    let ids: BTreeSet<_> = current.keys().chain(candidate.keys()).collect();
+    ids.into_iter().filter(|id| {
+        match (current.get(*id), candidate.get(*id)) {
+            (Some(a), Some(b)) if terminal(a) => a != b,
+            (Some(a), Some(b)) if terminal(b) => {
+                let expected = matches!((a.state,b.state),
+                    (CheckJobState::Queued,CheckJobState::Cancelled) | (CheckJobState::Running,CheckJobState::Unknown));
+                !expected || a.created_ms != b.created_ms || a.updated_ms != b.updated_ms || a.started_ms != b.started_ms
+            }
+            (Some(a), None) => terminal(a),
+            (None, Some(b)) => terminal(b),
+            _ => false,
+        }
+    }).count()
 }
 impl Instance {
     /// Inspect a trusted, isolated candidate against an explicitly supplied
@@ -95,6 +127,7 @@ impl Instance {
             stale_preferences: candidate.preferences.difference(&authority.preferences).count(),
             active_grants: u64::try_from(grants).map_err(|_| StoreError::Integrity)?,
             pending_jobs: u64::try_from(jobs).map_err(|_| StoreError::Integrity)?,
+            job_terminal_mismatches: job_terminal_mismatches(&authority.jobs, &candidate.jobs),
             unfinished_runs: u64::try_from(runs).map_err(|_| StoreError::Integrity)?,
             autostart_requested: autostart == 1,
         })

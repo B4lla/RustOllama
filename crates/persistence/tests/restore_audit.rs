@@ -143,3 +143,50 @@ async fn new_db_and_lease_are_not_created_publicly() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_job_absence_and_stale_quarantine_are_not_clear() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    for db in [&mut current, &mut candidate] { db.bind_local_owner(42, &OwnerId::parse("alice")?).await?; }
+    let job = JobId::parse("old")?;
+    current.queue_check_job(&job, 100).await?;
+    current.cancel_check_job(&job, 120).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(report.job_terminal_mismatches, 1);
+    assert!(!report.metadata_clear());
+    candidate.queue_check_job(&job, 100).await?;
+    candidate.cancel_check_job(&job, 110).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(report.job_terminal_mismatches, 1);
+    assert!(!report.metadata_clear());
+    current.close().await;
+    candidate.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_pending_quarantine_is_expected_but_unrelated_terminal_is_not() -> TestResult {
+    let a = private_dir()?;
+    let b = private_dir()?;
+    let mut current = Instance::initialize(a.path()).await?;
+    let mut candidate = Instance::initialize(b.path()).await?;
+    for db in [&mut current, &mut candidate] { db.bind_local_owner(42, &OwnerId::parse("alice")?).await?; }
+    let job = JobId::parse("pending")?;
+    current.queue_check_job(&job, 100).await?;
+    candidate.queue_check_job(&job, 100).await?;
+    candidate.cancel_check_job(&job, 100).await?;
+    let report = current.audit_restore_candidate(&mut candidate).await?;
+    assert_eq!(report.job_terminal_mismatches, 0);
+    assert!(report.metadata_clear());
+    assert!(!report.restore_authorized());
+    let unrelated = JobId::parse("unrelated")?;
+    candidate.queue_check_job(&unrelated, 100).await?;
+    candidate.cancel_check_job(&unrelated, 100).await?;
+    assert_eq!(current.audit_restore_candidate(&mut candidate).await?.job_terminal_mismatches, 1);
+    current.close().await;
+    candidate.close().await;
+    Ok(())
+}

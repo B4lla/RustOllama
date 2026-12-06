@@ -58,4 +58,11 @@ class MaintenanceHistory(unittest.TestCase):
         self.db.execute("DELETE FROM maintenance_history WHERE job_id='a'")
         self.assertEqual(self.check(),1)
 
+    def test_restore_inventory_is_bounded_and_contains_no_payload(self):
+        self.migrate()
+        for job in ['c','a','b']: self.queue(job)
+        self.db.execute(sql('cancel_check_job'), (120,'a'))
+        rows = self.db.execute(sql('restore_job_inventory'), (2,)).fetchall()
+        self.assertEqual(rows, [('a','cancelled',100,120,None),('b','queued',100,100,None)])
+
 if __name__ == '__main__': unittest.main()

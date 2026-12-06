@@ -58,7 +58,7 @@ pub struct CheckHistoryEvent {
     pub seq: u64, pub source: CheckHistorySource, pub state: CheckJobState,
     pub recorded_ms: u64, pub started_ms: Option<u64>,
 }
-fn decode_job(state: &str, created: i64, updated: i64, started: Option<i64>) -> Result<CheckJob> {
+pub(crate) fn decode_job(state: &str, created: i64, updated: i64, started: Option<i64>) -> Result<CheckJob> {
     let state = CheckJobState::parse(state)?;
     if updated < created || started.is_some_and(|s| s < created || s > updated)
         || (started.is_none() != matches!(state, CheckJobState::Queued | CheckJobState::Cancelled)) {
