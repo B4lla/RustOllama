@@ -215,7 +215,7 @@ impl AdmissionGate {
         let serial = self.next_serial.checked_add(1).ok_or(AdmissionError::Limit)?;
         let activity = self.activity(self.schedule, None, Some(kind));
         self.policy.observe(now, activity)?;
-        self.leases.insert(serial, kind);
+        let _ = self.leases.insert(serial, kind);
         self.next_serial = serial;
         Ok(ActivityLease { instance: self.instance.clone(), serial })
     }
@@ -229,7 +229,7 @@ impl AdmissionGate {
         }
         let activity = self.activity(self.schedule, Some(lease.serial), None);
         self.policy.observe(now, activity)?;
-        self.leases.remove(&lease.serial);
+        let _ = self.leases.remove(&lease.serial);
         Ok(())
     }
     /// Re-evaluate the authoritative inventory after a wake. Shutdown is
