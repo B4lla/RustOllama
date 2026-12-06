@@ -105,3 +105,41 @@ async fn rejects_intermediate_symlink_and_parent_component() -> Result<(), Contr
     assert!(linux::checked_directory(&child).is_ok());
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_recovery_removes_only_refused_private_socket() -> Result<(), ControlError> {
+    let dir = private_dir()?;
+    let path = dir.path().join(linux::SOCKET_NAME);
+    assert!(!linux::remove_abandoned_socket(dir.path()).await?);
+    let socket = tokio::net::UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(linux::remove_abandoned_socket(dir.path()).await.is_err());
+    assert!(path.exists());
+    drop(socket); // Raw listener leaves the filesystem socket behind.
+    assert!(linux::remove_abandoned_socket(dir.path()).await?);
+    assert!(!path.exists());
+    let _listener = linux::Listener::bind(dir.path())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_rejects_regular_file_symlink_and_insecure_socket() -> Result<(), ControlError> {
+    let dir = private_dir()?;
+    let path = dir.path().join(linux::SOCKET_NAME);
+    fs::write(&path, b"preserve")?;
+    assert!(linux::remove_abandoned_socket(dir.path()).await.is_err());
+    assert_eq!(fs::read(&path)?, b"preserve");
+    fs::remove_file(&path)?;
+    let target = dir.path().join("target");
+    fs::write(&target, b"preserve")?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    assert!(linux::remove_abandoned_socket(dir.path()).await.is_err());
+    assert!(fs::symlink_metadata(&path)?.file_type().is_symlink());
+    fs::remove_file(&path)?;
+    let socket = tokio::net::UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+    drop(socket);
+    assert!(linux::remove_abandoned_socket(dir.path()).await.is_err());
+    assert!(path.exists());
+    Ok(())
+}

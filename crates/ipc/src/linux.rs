@@ -55,6 +55,32 @@ fn check_socket(path: &Path, uid: u32) -> Result<fs::Metadata, ControlError> {
     }
     Ok(meta)
 }
+/// Explicit offline maintenance only. Caller must hold the same exclusive
+/// instance-directory lease as Listener::bind throughout this operation.
+/// A live, inaccessible, timed-out or replaced endpoint is never removed.
+/// As for bind, hostile concurrent changes by the same UID are out of scope.
+pub async fn remove_abandoned_socket(dir: &Path) -> Result<bool, ControlError> {
+    let uid = local_uid()?;
+    let path = checked_directory(dir)?.join(SOCKET_NAME);
+    let before = match fs::symlink_metadata(&path) {
+        Ok(_) => check_socket(&path, uid)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if before.nlink() != 1 { return Err(ControlError::Path); }
+    match timeout(SESSION_DEADLINE, UnixStream::connect(&path)).await {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {},
+        Err(_) => return Err(ControlError::Timeout),
+        _ => return Err(ControlError::Path),
+    }
+    let after = check_socket(&path, uid)?;
+    if (before.dev(), before.ino(), before.ctime(), before.ctime_nsec())
+        != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()) || after.nlink() != 1 {
+        return Err(ControlError::Path);
+    }
+    fs::remove_file(&path)?;
+    Ok(true)
+}
 fn verify_peer(stream: &UnixStream, uid: u32) -> Result<(), ControlError> {
     if stream.peer_cred()?.uid() != uid { return Err(ControlError::Identity); }
     Ok(())
