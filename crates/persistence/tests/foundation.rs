@@ -215,3 +215,46 @@ async fn restore_refuses_source_companions_without_touching_them() -> TestResult
         .any(|entry| entry.file_name().to_string_lossy().starts_with(".snapshot-")));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn storage_rejects_symlink_and_writable_ancestors() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let outer = private_dir()?;
+    let child = outer.path().join("child");
+    fs::create_dir(&child)?;
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
+    let link = outer.path().join("alias");
+    symlink(outer.path(), &link)?;
+    assert!(matches!(Instance::initialize(&link.join("child")).await, Err(StoreError::UnsafePath)));
+    fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o770))?;
+    assert!(matches!(Instance::initialize(&child).await, Err(StoreError::UnsafePath)));
+    assert!(!child.join("instance.lock").exists());
+    fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o700))?;
+    let db = Instance::initialize(&child).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn storage_rejects_writable_shared_lease_database_and_sidecars() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    for name in ["instance.lock", "state.sqlite3"] {
+        let path = dir.path().join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+        assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsafePath)));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    let sidecar = dir.path().join("state.sqlite3-wal");
+    // Preserve a sentinel; rejection must precede any SQLite open.
+    fs::write(&sidecar, b"sentinel")?;
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o666))?;
+    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsafePath)));
+    assert_eq!(fs::read(&sidecar)?, b"sentinel");
+    fs::remove_file(sidecar)?;
+    Instance::open(dir.path()).await?.close().await;
+    Ok(())
+}

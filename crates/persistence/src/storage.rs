@@ -30,6 +30,50 @@ fn reject_link(meta: &fs::Metadata) -> Result<()> {
     }
     Ok(())
 }
+// Use the kernel's SO_PEERCRED on a private socket pair, never USER/UID
+// environment variables. These checks address other local users, not hostile
+// concurrent path replacement by the same UID or authenticated app identity.
+#[cfg(target_os = "linux")]
+fn local_uid() -> Result<u32> {
+    let (a, _b) = tokio::net::UnixStream::pair()?;
+    Ok(a.peer_cred()?.uid())
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_directory(path: &Path, uid: u32) -> Result<()> {
+    use std::{os::unix::fs::MetadataExt, path::Component};
+    let absolute = std::path::absolute(path)?;
+    if absolute.components().any(|part| matches!(part, Component::ParentDir)) {
+        return Err(StoreError::UnsafePath);
+    }
+    let final_meta = fs::symlink_metadata(&absolute)?;
+    if !final_meta.is_dir() || final_meta.uid() != uid || final_meta.mode() & 0o077 != 0 {
+        return Err(StoreError::UnsafePath);
+    }
+    // Inspect the lexical ancestors as well: canonicalizing first would hide
+    // symlinks. Root-owned sticky ancestors such as /tmp are allowed.
+    for ancestor in absolute.ancestors() {
+        let meta = fs::symlink_metadata(ancestor)?;
+        let root_sticky = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && !root_sticky) {
+            return Err(StoreError::UnsafePath);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_regular(meta: &fs::Metadata, uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // A legacy read bit is tolerated only inside the already checked private
+    // directory. Never accept another owner's file or a writable shared file.
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
+        return Err(StoreError::UnsafePath);
+    }
+    Ok(())
+}
+
 fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     reject_link(&meta)?;
@@ -39,6 +83,8 @@ fn private_directory(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 { return Err(StoreError::UnsafePath); }
     }
+    #[cfg(target_os = "linux")]
+    check_linux_directory(path, local_uid()?)?;
     // Windows ACL/owner verification is not implemented. See ADR-002.
     Ok(())
 }
@@ -52,6 +98,8 @@ fn regular_if_exists(path: &Path) -> Result<bool> {
                 use std::os::unix::fs::MetadataExt;
                 if meta.nlink() != 1 { return Err(StoreError::UnsafePath); }
             }
+            #[cfg(target_os = "linux")]
+            check_linux_regular(&meta, local_uid()?)?;
             Ok(true)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -66,7 +114,19 @@ fn lease(dir: &Path) -> Result<Lease> {
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    let file = options.open(path)?;
+    let file = options.open(&path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = local_uid()?;
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(&path)?;
+        check_linux_regular(&opened, uid)?;
+        check_linux_regular(&named, uid)?;
+        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(StoreError::UnsafePath);
+        }
+    }
     match FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Lease { _file: file }),
         Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Err(StoreError::Busy),
