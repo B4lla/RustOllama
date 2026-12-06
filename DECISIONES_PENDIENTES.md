@@ -591,3 +591,8 @@ ADR-051 amplía D15/D17/D241–D247. D17 fija 7 diarios/4 semanales, pero no TZ 
 ## F01 — Fuente verificada, publicación y handshake 0.0.50
 
 ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, también en origen/destino de copia, y la huella no prueba autenticidad, inmutabilidad frente al mismo UID hostil ni aislamiento. Coste de dos lecturas completas de la fuente, buffer de 64 KiB, sin cuota de producto. Sync padre Linux posterior a publicación; error no equivale a rollback. Windows ACL/SID y durabilidad del directorio, limpieza huérfana, límites físicos y corte eléctrico siguen pendientes. El handshake interno S/R no autoriza a clientes y el cap 4096 bytes de stdout es defensivo, no SLA. No cambia decisiones A1–A5, ni resuelve D212–D247. No se ejecutan pruebas o compilación.
+
+
+### 0.0.51 — Ventanas persistentes (ADR-053)
+
+D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
