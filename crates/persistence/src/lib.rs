@@ -1,6 +1,7 @@
 //! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
 mod backup_manifest;
+mod backup_inventory;
 mod catalog;
 mod events;
 mod history;
@@ -16,6 +17,7 @@ mod settings;
 mod sessions;
 mod storage;
 
+pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
@@ -54,6 +56,7 @@ pub enum StoreError {
     SessionUnavailable,
     InvalidSessionPage,
     HistorySnapshotBlocked,
+    BackupInventoryUnavailable,
     RestoreAuditUnavailable,
     JobCheckFailed,
     InvalidEvent,
@@ -78,6 +81,7 @@ impl fmt::Display for StoreError {
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
+            Self::BackupInventoryUnavailable => f.write_str("backup schema inventory unavailable or unrecognized"),
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences or tombstones present"),
             Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),

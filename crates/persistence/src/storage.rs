@@ -348,6 +348,23 @@ impl Instance {
         pool.close().await;
         result
     }
+    /// Offline, read-only SQLite inventory under the same cooperative directory
+    /// lease. Does not create a snapshot or discover the separate CAS.
+    pub async fn backup_preflight(dir: &Path) -> Result<crate::BackupPreflight> {
+        let _lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let pool = connect(&dir.join(DATABASE), true).await?;
+        let result = async {
+            let mut tx = pool.begin().await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+            let report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            integrity_on(&mut tx).await?;
+            tx.commit().await?;
+            Ok::<_, StoreError>(report)
+        }.await;
+        pool.close().await;
+        result
+    }
     /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
     pub async fn backup(&self, destination: &Path) -> Result<()> {
@@ -362,20 +379,28 @@ impl Instance {
     pub async fn close(self) { self.pool.close().await; }
 }
 
+/// Keep the fixture guard and schema inventory together; do not snapshot
+/// unknown schema extensions that may contain arbitrary user content.
+async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+    crate::backup_inventory::verify_inventory(&mut tx, version).await?;
+    for (since, query) in [
+        (6, include_str!("../queries/history_snapshot_blocked.sql")),
+        (8, include_str!("../queries/catalog_snapshot_blocked.sql")),
+        (10, include_str!("../queries/owner_preference_snapshot_blocked.sql")),
+    ] {
+        if version >= since {
+            let blocked: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
+            if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) -> Result<()> {
-    // Do not publish unencrypted history or allow restoring history without tombstone reconciliation.
-    if schema_version(pool).await? >= 6 {
-        let blocked: i64 = sqlx::query_scalar(include_str!("../queries/history_snapshot_blocked.sql")).fetch_one(pool).await?;
-        if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
-    }
-    if schema_version(pool).await? >= 8 {
-        let blocked: i64 = sqlx::query_scalar(include_str!("../queries/catalog_snapshot_blocked.sql")).fetch_one(pool).await?;
-        if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
-    }
-    if schema_version(pool).await? >= 10 {
-        let blocked: i64 = sqlx::query_scalar(include_str!("../queries/owner_preference_snapshot_blocked.sql")).fetch_one(pool).await?;
-        if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
-    }
+    fixture_snapshot_guard(pool).await?;
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(parent)?;
     if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
@@ -392,6 +417,7 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
             .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
         let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
         let result = async {
+            fixture_snapshot_guard(&restored).await?;
             integrity(&restored).await?;
             let version = schema_version(&restored).await?;
             let mut tx = restored.begin().await?;
@@ -429,19 +455,8 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
     }
     let check = connect(path, true).await?;
     let result = async {
+        fixture_snapshot_guard(&check).await?;
         integrity(&check).await?;
-        if schema_version(&check).await? >= 6 {
-            let blocked: i64 = sqlx::query_scalar(include_str!("../queries/history_snapshot_blocked.sql")).fetch_one(&check).await?;
-            if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
-        }
-        if schema_version(&check).await? >= 8 {
-            let blocked: i64 = sqlx::query_scalar(include_str!("../queries/catalog_snapshot_blocked.sql")).fetch_one(&check).await?;
-            if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
-        }
-        if schema_version(&check).await? >= 10 {
-            let blocked: i64 = sqlx::query_scalar(include_str!("../queries/owner_preference_snapshot_blocked.sql")).fetch_one(&check).await?;
-            if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
-        }
         Ok::<(), StoreError>(())
     }.await;
     check.close().await;

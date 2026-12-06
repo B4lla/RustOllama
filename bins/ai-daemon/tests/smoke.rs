@@ -18,6 +18,11 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(String::from_utf8_lossy(&out.stdout).contains("schema=11 wal=true runs=0 interrupted=0"));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
+    let preflight = Command::new(exe).arg("lab-backup-preflight").arg(a.path()).output()?;
+    assert!(preflight.status.success());
+    let preflight = String::from_utf8_lossy(&preflight.stdout);
+    assert!(preflight.contains("cas=unknown fixture_blocked=false backup_authorized=false"));
+    assert!(preflight.contains("table=maintenance_history rows=0"));
     let backup = b.path().join("snapshot.sqlite3");
     assert!(Command::new(exe).arg("lab-backup").arg(a.path()).arg(&backup).status()?.success());
     assert!(Command::new(exe).arg("lab-restore").arg(&backup).arg(c.path()).status()?.success());
