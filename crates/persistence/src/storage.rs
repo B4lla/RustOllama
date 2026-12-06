@@ -27,6 +27,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_attachment_retrieval_metadata.sql"),
     include_str!("../migrations/0021_extension_catalog.sql"),
     include_str!("../migrations/0022_provider_account_metadata.sql"),
+    include_str!("../migrations/0023_node_resource_registry.sql"),
+    include_str!("../migrations/0024_delegation_memory.sql"),
+    include_str!("../migrations/0025_workspace_sync_metadata.sql"),
+    include_str!("../migrations/0026_test_job_metadata.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 const DATABASE: &str = "state.sqlite3";
@@ -389,6 +393,10 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         (20, include_str!("../queries/retrieval_metadata_integrity.sql")),
         (21, include_str!("../queries/extension_catalog_integrity.sql")),
         (22, include_str!("../queries/provider_metadata_integrity.sql")),
+        (23, include_str!("../queries/node_resource_integrity.sql")),
+        (24, include_str!("../queries/delegation_memory_integrity.sql")),
+        (25, include_str!("../queries/workspace_sync_integrity.sql")),
+        (26, include_str!("../queries/test_job_integrity.sql")),
     ] {
         if version >= since {
             let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;

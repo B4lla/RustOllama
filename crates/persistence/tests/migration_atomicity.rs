@@ -2,7 +2,7 @@ use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError}
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 22] = [
+const MIGRATIONS: [&str; 26] = [
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
     include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
@@ -20,6 +20,10 @@ const MIGRATIONS: [&str; 22] = [
     include_str!("../migrations/0020_attachment_retrieval_metadata.sql"),
     include_str!("../migrations/0021_extension_catalog.sql"),
     include_str!("../migrations/0022_provider_account_metadata.sql"),
+    include_str!("../migrations/0023_node_resource_registry.sql"),
+    include_str!("../migrations/0024_delegation_memory.sql"),
+    include_str!("../migrations/0025_workspace_sync_metadata.sql"),
+    include_str!("../migrations/0026_test_job_metadata.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -50,14 +54,14 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..22 {
+    for version in 1..26 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 22);
+        assert_eq!(db.status().await?.schema_version, 26);
         assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
         db.close().await;
     }
@@ -164,6 +168,26 @@ async fn v17_to_v22_failure_rolls_back_even_after_four_domains() -> TestResult {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('tool_policy_revision','context_revision','attachment_record','extension_installation','provider_account_epoch')").fetch_one(&pool).await?;
     assert_eq!(count, 0);
     let sentinel: String = sqlx::query_scalar("SELECT sentinel FROM provider_usage_receipt").fetch_one(&pool).await?;
+    assert_eq!(sentinel, "keep");
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v22_to_v26_late_conflict_preserves_legacy_schema() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 22).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("CREATE TABLE test_job_result(sentinel TEXT)").execute(&pool).await?;
+    sqlx::query("INSERT INTO test_job_result VALUES('keep')").execute(&pool).await?;
+    pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    assert_eq!(version, 22);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('node_identity_epoch','resource_lease','delegated_task','project_memory_revision','workspace_delta','test_job')").fetch_one(&pool).await?;
+    assert_eq!(count, 0);
+    let sentinel: String = sqlx::query_scalar("SELECT sentinel FROM test_job_result").fetch_one(&pool).await?;
     assert_eq!(sentinel, "keep");
     pool.close().await;
     Ok(())

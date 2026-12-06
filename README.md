@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.55 · persistencia SQL de autoridad, contexto, catálogo y proveedores v18–22, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.56 · persistencia SQL de nodos, delegación, sincronización y tests v23–26, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.56, sin ejecución:** v23 identidad/epoch de nodo, inventario, memoria compartida y reservas; v24 DAG, presupuestos, intent/result/review y memoria por consentimiento; v25 raíces, deltas, snapshots, transferencias y patch intent/review/receipt; v26 perfiles de tests, intentos, plataforma, leases y resultados. 28 tablas y 146 objetos nuevos. Cadena única v1–26, legacy v1–25, postflight e inventario de backup/audit conservadores. 2 pruebas Rust y 5 fixtures SQL nuevos escritos, no ejecutados. Sin productores de producto ni cambios de autorización. Ver ADR-058 y `docs/persistence/MIGRATION_COVERAGE.md`.
 
 - **0.0.55, sin ejecución:** v18 autoridad y journal de intents/aprobaciones; v19 ledger, recibos y compactación/undo; v20 adjuntos/derivados, fuentes/chunks y FTS5 efímero fuera de la DB principal; v21 instalaciones/skills/MCP/conectores, revisiones, cuentas, TTL y selección por ámbito; v22 cuentas de proveedor, capabilities, thread/turn y usage. 31 tablas y 156 objetos SQL nuevos. Cadena única v1–22, matriz legacy v1–21, postflight e inventario de backup/audit conservadores. 2 pruebas Rust y 6 fixtures SQL nuevos escritos, no ejecutados. Sin productores de producto ni cambios de autorización. Ver ADR-057 y `docs/persistence/MIGRATION_COVERAGE.md`.
 

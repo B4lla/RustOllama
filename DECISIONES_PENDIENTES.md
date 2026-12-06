@@ -616,3 +616,8 @@ ADR-056 implementa DDL base según D27/D28/D70, D126–D129, F04b/F19c y §22.3 
 ## SQL v18–22 (0.0.55)
 
 ADR-057 desarrolla DDL base de D40–D82, D133–D139 y F12–F14. Se exige aprobación explícita para dispatch de laboratorio, no cambia default de lectura de producto; se mantienen pendientes autenticación, policy efectiva, revocación y leases. FTS5 se mantiene efímero en memoria y fuera del inventario de estado para no persistir plaintext nuevo; falta autorización, integración y prueba de soporte real. Cuenta de proveedor API facturable no puede ligarse a sesión/turn; no habilita gasto ni presupone cuota. Los manifests, refs e IDs de cuenta no son autoridad ni credenciales. Retención conservadora y backup/audit fail closed. No se importan datos de labs ni se cambia A1–A5. D212–D247 abiertas. Ver cobertura SQL actualizada.
+
+
+## SQL v23–26 (0.0.56)
+
+ADR-058 desarrolla DDL base de F15/F18/F19/F21 conforme D115–D123, D145–D159, D173–D175 y contratos de workspace sync/test runner. Admisión conservadora por inventory/epoch, release explícito y evidencia, una tentativa por task/test hasta retry autorizado. Consentimiento por proyecto, decisiones sin TTL, vista consent_current exige filtro TTL y revalidación; sin borrado físico. Raíces y hashes no son handles ni grants; patch review no autoriza efecto. No pairing, transport, scheduler, transferencias, tests, acceso a recursos ni credenciales. Pendientes retención, grants, revocación en vivo, fencing auténtico, cleanup y reconcile. A1–A5 intactas, D212–D247 abiertas. Ver cobertura.

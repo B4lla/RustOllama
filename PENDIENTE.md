@@ -1,8 +1,13 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.55: persistencia SQL transversal v18–22 (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.56: persistencia SQL distribuida v23–26 (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.56: DDL base v23–26, registro integrado, checks de integridad, inventario y guard de copias; 28 tablas nuevas, 2 tests Rust y 5 SQL escritos. Ver ADR-058.
+- [ ] **Siguiente bloque SQL:** F08 repos/worktrees/checkpoints, F11 browser/preview, F02/F20 perfiles/instancias de runtime, F21–F24 receipts y experimentos, F17b settings/layout, huecos de grants/retención y schema por fase. Revisar cobertura y cerrar sólo lo que tenga contrato aprobado.
+- [ ] **Desarrollo residual v23–26:** pairing/mTLS, identidad/ACL, observaciones auténticas, heartbeat/fencing/reconciliación, DAG/harness, memoria con TTL/revoke, transferencias y merge seguro, perfiles y runner de tests aislado, GC/retención y backup cifrado. No se habilita producto con DDL vacío.
+- [ ] **Validación 0.0.56:** SQL y Rust pendientes; matriz legacy v1–v25, rollback tardío, regresiones Linux/Windows. Ver `docs/evidence/f01-distributed-metadata/closure.md`.
 
 - [x] 0.0.55: DDL base v18–22, registro integrado, checks de integridad, inventario de objetos y columnas, FTS5 efímero de laboratorio y guard de copias; 31 tablas nuevas, 2 tests Rust y 6 SQL nuevos escritos. Ver ADR-057.
 - [ ] **Siguiente bloque SQL:** F15/F18/F19 DAG, delegación, memoria con consentimiento, nodos/inventario, leases y epochs, sync/deltas/patches/test jobs; F04/F08 roots/checkpoints, F11 previews y permisos, F02/F20 reservas, F21–F24 receipts y experimentos. Revisar también los huecos de los dominios ya iniciados según cobertura. No declarar cierre por DDL.
