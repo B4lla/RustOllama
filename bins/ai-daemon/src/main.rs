@@ -15,6 +15,7 @@ mod catalog;
 #[cfg(target_os = "linux")]
 mod preferences;
 mod supervisor;
+mod stop_signals;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
 use ai_persistence::{CheckJobState, Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
@@ -242,11 +243,14 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         [cmd, dir] if cmd == "lab-supervise-maintenance" => supervisor::supervise(Path::new(dir)).await?,
         [cmd, dir] if cmd == "lab-maintenance-worker" => supervisor::worker(Path::new(dir)).await?,
         [cmd, dir] if cmd == "serve" => {
+            let mut signals = stop_signals::StopSignals::register()?;
             let db = Instance::open(Path::new(dir)).await?;
             let result = async {
+                if signals.stop_pending().await { return Ok(()); }
                 let report = db.recover_interrupted(now_ms()?).await?;
+                if signals.stop_pending().await { return Ok(()); }
                 println!("ready (no IPC); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
-                tokio::signal::ctrl_c().await?;
+                signals.wait().await;
                 Ok::<(), StoreError>(())
             }.await;
             db.close().await;

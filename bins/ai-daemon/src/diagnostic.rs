@@ -3,6 +3,7 @@ use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, 
 use ai_persistence::Instance;
 use ai_domain::lifecycle::{AdmissionGate, Decision, LeaseKind, Schedule, IDLE_GRACE};
 use super::operational_log::{Event, OperationalLog};
+use super::stop_signals::StopSignals;
 use std::{error::Error, path::Path, time::{Duration, Instant}};
 
 // D18's idle target applies here only to the diagnostic listener. Product
@@ -96,18 +97,31 @@ fn record_rejection(log: &mut OperationalLog, last: &mut Option<Instant>, event:
 }
 
 pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let mut signals = StopSignals::register()?;
     let dir = linux::checked_directory(dir)?;
     let db = Instance::open(&dir).await?;
     let mut log = OperationalLog::new(&dir);
     log.record(Event::Starting);
     let result: Result<(), Box<dyn Error>> = async {
+        // Observe an already queued stop before publishing the endpoint.
+        if signals.stop_pending().await {
+            log.record(Event::Stopped);
+            return Ok(());
+        }
         let listener = linux::Listener::bind(&dir)?;
         let report = db.recover_interrupted(super::now_ms()?).await?;
+        // Do not cancel a recovery transaction midway; finish it and then
+        // observe stop before admitting a client.
+        if signals.stop_pending().await {
+            log.record(Event::Stopped);
+            return Ok(());
+        }
         println!("ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
         log.record(Event::Ready);
         let stop = tokio::select! {
+            biased;
+            _ = signals.wait() => Event::Stopped,
             result = listen(&db, &listener, IDLE, &mut log) => { result?; Event::Idle },
-            signal = tokio::signal::ctrl_c() => { signal?; Event::Stopped },
         };
         log.record(stop);
         Ok(())

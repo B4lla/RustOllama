@@ -33,10 +33,34 @@ fn live_daemon_status_uses_socket_not_offline_lock() -> io::Result<()> {
     assert!(String::from_utf8_lossy(&summary.stdout).contains("owner_runs=0 owner_interrupted=0 read_only=true"));
     assert!(!Command::new(exe).arg("bind-local-owner").arg(dir.path()).arg("local-owner").status()?.success());
     assert!(!Command::new(exe).arg("status").arg(dir.path()).output()?.status.success());
+    // A cooperative live daemon holds the lease: recovery must not probe or unlink.
+    assert!(!Command::new(exe).arg("lab-recover-ipc-socket").arg(dir.path()).arg("--confirm").status()?.success());
     // Hard crash leaves the socket. Never automatically unlink it on restart.
     daemon.0.kill()?;
     daemon.0.wait()?;
     assert!(dir.path().join(ai_ipc::linux::SOCKET_NAME).exists());
     assert!(!Command::new(exe).arg("serve-ipc").arg(dir.path()).output()?.status.success());
+    assert!(!Command::new(exe).arg("lab-recover-ipc-socket").arg(dir.path()).status()?.success());
+    assert!(dir.path().join(ai_ipc::linux::SOCKET_NAME).exists());
+    assert!(Command::new(exe).arg("lab-recover-ipc-socket").arg(dir.path()).arg("--confirm").status()?.success());
+    assert!(!dir.path().join(ai_ipc::linux::SOCKET_NAME).exists());
+    let mut restarted = ChildGuard(Command::new(exe).arg("serve-ipc").arg(dir.path())
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if dir.path().join(ai_ipc::linux::SOCKET_NAME).exists() && Command::new(exe).arg("ipc-ping").arg(dir.path()).output()?.status.success() { break; }
+        if restarted.0.try_wait()?.is_some() || Instant::now() >= until { return Err(io::Error::other("restart failed")); }
+        thread::sleep(Duration::from_millis(25));
+    }
+    // SIGTERM is a normal shutdown, not a crash; the listener and lease go away.
+    assert!(Command::new("kill").arg("-TERM").arg(restarted.0.id().to_string()).status()?.success());
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = restarted.0.try_wait()? { assert!(status.success()); break; }
+        if Instant::now() >= until { return Err(io::Error::other("SIGTERM shutdown timed out")); }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!dir.path().join(ai_ipc::linux::SOCKET_NAME).exists());
+    assert!(Command::new(exe).arg("status").arg(dir.path()).status()?.success());
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Explicit, foreground laboratory supervisor for the daemon's own fixed
 //! maintenance worker. No shell, external adapters, automatic restart or IPC.
 use ai_persistence::{CheckJobState, Instance};
+use super::stop_signals::StopSignals;
 use std::{
     io::{self, Read},
     path::Path,
@@ -17,45 +18,6 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 const REAP_LIMIT: Duration = Duration::from_secs(5);
 const START_LIMIT: Duration = Duration::from_secs(10);
 const START: u8 = b'S';
-
-// Register OS handlers before spawning the worker or waiting for the start byte.
-// A SIGTERM delivered to the Unix supervisor follows the same drain path as SIGINT.
-#[cfg(unix)]
-struct StopSignals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-}
-#[cfg(unix)]
-impl StopSignals {
-    fn register() -> io::Result<Self> {
-        use tokio::signal::unix::{signal, SignalKind};
-        Ok(Self { interrupt: signal(SignalKind::interrupt())?, terminate: signal(SignalKind::terminate())? })
-    }
-    async fn wait(&mut self) {
-        tokio::select! { _ = self.interrupt.recv() => {}, _ = self.terminate.recv() => {} }
-    }
-}
-#[cfg(windows)]
-struct StopSignals {
-    interrupt: tokio::signal::windows::CtrlC,
-    ctrl_break: tokio::signal::windows::CtrlBreak,
-}
-#[cfg(windows)]
-impl StopSignals {
-    fn register() -> io::Result<Self> {
-        Ok(Self { interrupt: tokio::signal::windows::ctrl_c()?, ctrl_break: tokio::signal::windows::ctrl_break()? })
-    }
-    async fn wait(&mut self) {
-        tokio::select! { _ = self.interrupt.recv() => {}, _ = self.ctrl_break.recv() => {} }
-    }
-}
-#[cfg(not(any(unix, windows)))]
-struct StopSignals;
-#[cfg(not(any(unix, windows)))]
-impl StopSignals {
-    fn register() -> io::Result<Self> { Err(io::Error::other("maintenance signals unsupported")) }
-    async fn wait(&mut self) {}
-}
 
 async fn stop_and_reap(child: &mut Child) -> io::Result<()> {
     match timeout(DRAIN_LIMIT, child.wait()).await {
