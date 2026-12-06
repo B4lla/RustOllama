@@ -14,6 +14,20 @@ mod search;
 pub use search::{FixtureQuery, Match, SourceToken, MAX_MATCHES, MAX_QUERY_BYTES};
 
 pub const PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitAxis { SideBySide, Stacked }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitCommand { Previous, Next, PinActive, Close, Swap }
+
+struct Split {
+    axis: SplitAxis,
+    tab: u64,
+    start: usize,
+    generation: u64,
+    observed_revision: u64,
+}
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_SOURCE_LINES: usize = SOURCE_BYTES; // minimum one byte per physical line
@@ -64,6 +78,8 @@ pub enum Action {
     MatchStep { token: SourceToken, generation: u64, selected: usize, forward: bool },
     ClearFind { token: SourceToken, generation: u64 },
     GoToLine { token: SourceToken, line: usize },
+    SetSplit(SplitAxis),
+    Split { generation: u64, command: SplitCommand },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -109,7 +125,7 @@ impl Display {
     }
 }
 
-/// A single current page, no hidden copies of other panels. File I/O is
+/// One primary page and at most one visible split preview. File I/O is
 /// synchronous in the spike, not a production UI-thread design.
 pub struct Model {
     root: PathBuf,
@@ -119,6 +135,9 @@ pub struct Model {
     source: Source,
     tabs: Tabs,
     notice: Option<String>,
+    split: Option<Split>,
+    split_page: Option<Display>,
+    split_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,10 +161,124 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0 })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn split_axis(&self) -> Option<SplitAxis> {
+        if self.display.panel != Panel::Source { return None; }
+        self.split.as_ref().map(|s| s.axis)
+    }
+    pub fn split_display(&self) -> Option<&Display> { self.split_page.as_ref() }
+    pub fn split_axis_action(&self, axis: SplitAxis) -> Option<Action> {
+        if self.display.panel != Panel::Source || self.display.error.is_some() { return None; }
+        self.tabs.get(self.source)?;
+        (self.split_axis() != Some(axis)).then_some(Action::SetSplit(axis))
+    }
+    pub fn split_action(&self, command: SplitCommand) -> Option<Action> {
+        if self.display.panel != Panel::Source { return None; }
+        let split = self.split.as_ref()?;
+        let page = self.split_page.as_ref()?;
+        let enabled = match command {
+            SplitCommand::Previous => page.can_previous(),
+            SplitCommand::Next => page.can_next(),
+            SplitCommand::Close => true,
+            SplitCommand::PinActive => self.tabs.get(self.source).is_some_and(|t|
+                self.display.error.is_none() && (t.id != split.tab || self.display.start != split.start)),
+            SplitCommand::Swap => page.error.is_none() && self.tabs.get(self.source).is_some()
+                && self.display.error.is_none()
+                && (self.tabs.get(self.source).is_some_and(|t| t.id != split.tab) || self.display.start != split.start),
+        };
+        enabled.then_some(Action::Split { generation: split.generation, command })
+    }
+    fn next_split_generation(&mut self) -> Option<u64> {
+        self.split_generation = self.split_generation.checked_add(1)?;
+        Some(self.split_generation)
+    }
+    fn set_split(&mut self, axis: SplitAxis) -> bool {
+        if self.split_axis_action(axis).is_none() { return false; }
+        let Some(tab) = self.tabs.get(self.source) else { return false; };
+        let (id, revision) = (tab.id, tab.revision);
+        let Some(generation) = self.next_split_generation() else { return false; };
+        if let Some(split) = self.split.as_mut() {
+            split.axis = axis;
+            split.generation = generation;
+        } else {
+            self.split = Some(Split { axis, tab: id, start: self.display.start,
+                generation, observed_revision: revision });
+        }
+        self.rebuild_split();
+        true
+    }
+    fn apply_split(&mut self, generation: u64, command: SplitCommand) -> bool {
+        if self.split_action(command) != Some(Action::Split { generation, command }) { return false; }
+        let Some(next) = self.next_split_generation() else { return false; };
+        if command == SplitCommand::Close {
+            self.split = None;
+            self.split_page = None;
+            return true;
+        }
+        let Some(split) = self.split.as_mut() else { return false; };
+        split.generation = next;
+        match command {
+            SplitCommand::Previous => split.start = split.start.saturating_sub(PAGE_SIZE),
+            SplitCommand::Next => split.start += PAGE_SIZE,
+            SplitCommand::PinActive => {
+                let Some(tab) = self.tabs.get(self.source) else { return false; };
+                split.tab = tab.id;
+                split.start = self.display.start;
+                split.observed_revision = tab.revision;
+            }
+            SplitCommand::Swap => {
+                let Some(source) = self.tabs.source_for(split.tab) else { return false; };
+                let Some(active) = self.tabs.get(self.source) else { return false; };
+                let target_start = split.start;
+                split.tab = active.id;
+                split.start = self.display.start;
+                split.observed_revision = active.revision;
+                self.source = source;
+                self.update_display(Panel::Source, target_start, false);
+                return true;
+            }
+            SplitCommand::Close => return false,
+        }
+        self.rebuild_split();
+        true
+    }
+    fn rebuild_split(&mut self) {
+        self.split_page = None;
+        let Some(split) = self.split.as_ref() else { return; };
+        let Some(source) = self.tabs.source_for(split.tab) else {
+            // A clean tab was closed. Never retain a dangling reference.
+            self.split = None;
+            return;
+        };
+        if self.display.panel != Panel::Source { return; }
+        let Some(tab) = self.tabs.get(source) else { return; };
+        let revision = tab.revision;
+        let mut start = split.start;
+        if revision != split.observed_revision {
+            if let Some(count) = tab.lines() {
+                start = start.min(count.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
+            } else { start = 0; }
+        }
+        // Invalidate queued UI events when any primary update rebuilds the preview.
+        let Some(generation) = self.next_split_generation() else { self.split = None; return; };
+        if let Some(split) = self.split.as_mut() {
+            split.start = start;
+            split.observed_revision = revision;
+            split.generation = generation;
+        }
+        self.split_page = Some(match self.source_page(source, start, false) {
+            Ok(page) => page,
+            Err(error) => {
+                let mut page = Display::empty(Panel::Source, start);
+                page.source_name = Some(source.name());
+                page.error = Some(format!("{}", error.kind()));
+                page
+            }
+        });
+    }
     pub fn tabs(&self) -> Vec<TabView> { self.tabs.views(self.source) }
     pub fn editor_notice(&self) -> &str { self.notice.as_deref().unwrap_or("") }
     pub fn source_token(&self) -> Option<SourceToken> {
@@ -215,14 +348,14 @@ impl Model {
             None => "Source not loaded".into(),
         }
     }
-    fn source_path(&self) -> io::Result<PathBuf> {
-        match self.source {
+    fn source_path(&self, source: Source) -> io::Result<PathBuf> {
+        match source {
             Source::Large => Ok(self.root.join("large.rs")),
             Source::File { folder, file } => fixture_file(&self.root, folder, file),
         }
     }
     fn read_source(&self) -> io::Result<Loaded> {
-        let file = regular_file(&self.source_path()?, MAX_FILE_BYTES)?;
+        let file = regular_file(&self.source_path(self.source)?, MAX_FILE_BYTES)?;
         if self.source == Source::Large { return Ok(Loaded::Paged); }
         let mut bytes = Vec::new();
         file.take((MAX_BUFFER_BYTES+1) as u64).read_to_end(&mut bytes)?;
@@ -262,6 +395,8 @@ impl Model {
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
+            Action::SetSplit(axis) => return self.set_split(axis),
+            Action::Split { generation, command } => return self.apply_split(generation, command),
             Action::Find { token, query } => return self.find_text(token, query.text()).is_ok(),
             Action::GoToLine { token, line } => return self.goto_line(token, line).is_ok(),
             Action::MatchStep { token, generation, selected, forward } if self.source_token() == Some(token) => {
@@ -371,43 +506,45 @@ impl Model {
         if panel == Panel::Source {
             if let Some(tab) = self.tabs.get_mut(self.source) { tab.start = start; }
         }
+        self.rebuild_split();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
-        let (mut rows, has_more) = match panel {
+        let (rows, has_more) = match panel {
             Panel::Overview => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.text_page("messages.jsonl", start, MESSAGE_COUNT, message_row)?,
-            Panel::Source => {
-                let tab = self.tabs.get(self.source).ok_or_else(|| invalid("missing source tab"))?;
-                match &tab.content {
-                    Content::Text(buffer) => read_page(std::io::Cursor::new(buffer.text().as_bytes()), start, MAX_SOURCE_LINES, plain_row)?,
-                    Content::Unsupported => (Vec::new(), false),
-                    Content::Paged => {
-                        let file = regular_file(&self.source_path()?, MAX_FILE_BYTES)?;
-                        read_page(BufReader::new(file.take(MAX_FILE_BYTES+1)), start, MAX_SOURCE_LINES, plain_row)?
-                    }
-                }
-            }
+            Panel::Source => return self.source_page(self.source, start, true),
             Panel::Changes => self.text_page("changes.diff", start, DIFF_LINES + 3, plain_row)?,
             Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
         };
-        if panel == Panel::Source {
-            if let Some(tab) = self.tabs.get(self.source) {
-                if matches!(&tab.content, Content::Text(_)) {
-                    let token = tab.token();
-                    for row in &mut rows {
-                        let line = row.index + 1;
-                        let marker = if tab.selected_line == Some(line) { "▶ " }
-                            else if tab.search.as_ref().is_some_and(|s| s.contains_line(line)) { "· " }
-                            else { "  " };
-                        row.text = format!("{marker}{}", row.text);
-                        row.action = Some(Action::GoToLine { token, line });
-                    }
-                }
+        Ok(Display { panel, start, rows, has_more, error: None, source_name: None })
+    }
+
+    /// The secondary view borrows the same tab buffer, never a cloned editor.
+    /// Its own page is read-only and carries no primary editor row actions.
+    fn source_page(&self, source: Source, start: usize, interactive: bool) -> io::Result<Display> {
+        let tab = self.tabs.get(source).ok_or_else(|| invalid("missing source tab"))?;
+        let (mut rows, has_more) = match &tab.content {
+            Content::Text(buffer) => read_page(std::io::Cursor::new(buffer.text().as_bytes()), start, MAX_SOURCE_LINES, plain_row)?,
+            Content::Unsupported => (Vec::new(), false),
+            Content::Paged => {
+                let file = regular_file(&self.source_path(source)?, MAX_FILE_BYTES)?;
+                read_page(BufReader::new(file.take(MAX_FILE_BYTES+1)), start, MAX_SOURCE_LINES, plain_row)?
+            }
+        };
+        if interactive && matches!(&tab.content, Content::Text(_)) {
+            let token = tab.token();
+            for row in &mut rows {
+                let line = row.index + 1;
+                let marker = if tab.selected_line == Some(line) { "▶ " }
+                    else if tab.search.as_ref().is_some_and(|s| s.contains_line(line)) { "· " }
+                    else { "  " };
+                row.text = format!("{marker}{}", row.text);
+                row.action = Some(Action::GoToLine { token, line });
             }
         }
-        Ok(Display { panel, start, rows, has_more, error: None, source_name: (panel == Panel::Source).then(|| self.source.name()) })
+        Ok(Display { panel: Panel::Source, start, rows, has_more, error: None, source_name: Some(source.name()) })
     }
 
     fn text_page(&self, name: &str, start: usize, max_rows: usize,
@@ -680,6 +817,96 @@ mod tests {
         assert!(model.dispatch(Action::Previous));
         assert!(model.dispatch(Action::ToggleFolder(0)));
         assert!(!model.display().can_next());
+        Ok(())
+    }
+
+    fn split_fixture() -> io::Result<(tempfile::TempDir, Model)> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), format!("fixture {file}\n").repeat(202))?;
+        }
+        let mut model = Model::new(root.to_path_buf())?;
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::ToggleFolder(0));
+        model.dispatch(Action::OpenFile { folder: 0, file: 0 });
+        Ok((temp, model))
+    }
+    fn split_cmd(model: &mut Model, command: SplitCommand) -> io::Result<bool> {
+        let action = model.split_action(command).ok_or_else(|| invalid("split action unavailable"))?;
+        Ok(model.dispatch(action))
+    }
+
+    #[test]
+    fn split_uses_same_buffer_with_independent_pages_and_swap() -> io::Result<()> {
+        let (_temp, mut model) = split_fixture()?;
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        assert_eq!(model.tabs().len(), 1);
+        assert!(split_cmd(&mut model, SplitCommand::Next)?);
+        assert_eq!(model.display().start, 0);
+        assert_eq!(model.split_display().map(|p| p.start), Some(100));
+        assert!(split_cmd(&mut model, SplitCommand::Swap)?);
+        assert_eq!(model.display().start, 100);
+        assert_eq!(model.split_display().map(|p| p.start), Some(0));
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::Stacked)));
+        assert_eq!(model.split_axis(), Some(SplitAxis::Stacked));
+        assert_eq!(model.split_display().map(|p| p.start), Some(0));
+        assert!(model.split_display().is_some_and(|p| p.rows.iter().all(|r| r.action.is_none())));
+        Ok(())
+    }
+
+    #[test]
+    fn split_tracks_revision_and_clamps_after_buffer_shrinks() -> io::Result<()> {
+        let (_temp, mut model) = split_fixture()?;
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        split_cmd(&mut model, SplitCommand::Next)?;
+        split_cmd(&mut model, SplitCommand::Next)?;
+        let stale = model.split_action(SplitCommand::Previous).ok_or_else(|| invalid("previous"))?;
+        let token = model.source_token().ok_or_else(|| invalid("token"))?;
+        let length = "fixture 0\n".repeat(202).len();
+        model.replace_editor_text(token.tab, token.revision, 0..length, "short\n")
+            .map_err(|_| invalid("edit"))?;
+        assert_eq!(model.split_display().map(|p| p.start), Some(0));
+        assert!(model.split_display().is_some_and(|p| p.rows[0].text.contains("short")));
+        assert!(!model.dispatch(stale));
+        assert_eq!(model.tabs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn split_retains_other_tab_and_releases_when_closed() -> io::Result<()> {
+        let (_temp, mut model) = split_fixture()?;
+        let first = model.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::Stacked)));
+        model.dispatch(Action::Select(Panel::Explorer));
+        assert!(model.split_display().is_none());
+        assert!(model.dispatch(Action::OpenFile { folder: 0, file: 1 }));
+        assert!(model.display().heading().contains("file-001"));
+        assert!(model.split_display().is_some_and(|p| p.heading().contains("file-000")));
+        assert!(split_cmd(&mut model, SplitCommand::Swap)?);
+        assert!(model.display().heading().contains("file-000"));
+        assert!(model.split_display().is_some_and(|p| p.heading().contains("file-001")));
+        assert!(split_cmd(&mut model, SplitCommand::PinActive)?);
+        assert!(model.split_display().is_some_and(|p| p.heading().contains("file-000")));
+        assert!(model.dispatch(Action::CloseTab(first.tab)));
+        assert!(model.split_display().is_none() && model.split_axis().is_none());
+        assert_eq!(model.tabs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_split_never_closes_dirty_buffer() -> io::Result<()> {
+        let (_temp, mut model) = split_fixture()?;
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        let edit = model.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(model.dispatch(edit));
+        let close = model.split_action(SplitCommand::Close).ok_or_else(|| invalid("close"))?;
+        assert!(model.dispatch(close));
+        assert_eq!(model.tabs().len(), 1);
+        assert!(model.tabs()[0].dirty);
+        assert!(model.dispatch(Action::SetSplit(SplitAxis::Stacked)));
+        assert!(!model.dispatch(close));
         Ok(())
     }
 

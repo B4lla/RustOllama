@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, EditCommand, FixtureQuery, Model, Panel, model_from_args};
+use ai_ui_spike_common::{Action, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, model_from_args};
 use floem::{
     IntoView,
     reactive::{RwSignal, SignalWith, SignalUpdate},
@@ -78,6 +78,13 @@ fn shell(model: Model) -> impl IntoView {
         )).style(|s| s.column_gap(4.)),
         label(move || model.with(|m| m.search_status())),
     )).style(|s| s.row_gap(4.));
+    let split_toolbar = h_stack((
+        search_button("Side by side", |m| m.split_axis_action(SplitAxis::SideBySide), model),
+        search_button("Stacked", |m| m.split_axis_action(SplitAxis::Stacked), model),
+        search_button("Pin active", |m| m.split_action(SplitCommand::PinActive), model),
+        search_button("Swap panes", |m| m.split_action(SplitCommand::Swap), model),
+        search_button("Close split", |m| m.split_action(SplitCommand::Close), model),
+    )).style(|s| s.column_gap(4.));
     let rows = dyn_stack(
         move || model.with(|m| m.display().rows.clone()),
         |row| row.clone(),
@@ -91,6 +98,33 @@ fn shell(model: Model) -> impl IntoView {
             }
         },
     ).style(|s| s.flex_col().width_full());
+    let secondary_rows = dyn_stack(
+        move || model.with(|m| m.split_display().map_or_else(Vec::new, |p| p.rows.clone())),
+        |row| row.clone(),
+        |row| label(move || row.text.clone()).style(|s| s.padding(8.)),
+    ).style(|s| s.flex_col().width_full());
+    let secondary = v_stack((
+        label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.heading()))),
+        label(|| "Pinned preview · read-only"),
+        h_stack((
+            search_button("Previous", |m| m.split_action(SplitCommand::Previous), model),
+            search_button("Next", |m| m.split_action(SplitCommand::Next), model),
+        )).style(|s| s.column_gap(4.)),
+        label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.status()))),
+        scroll(secondary_rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+    )).style(move |s| {
+        let s = s.flex_grow(1.).min_width(0.).min_height(0.).padding(8.);
+        if model.with(|m| m.split_axis().is_none()) { s.hide() } else { s }
+    });
+    let primary = v_stack((
+        label(move || model.with(|m| m.display().status())),
+        scroll(rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+    )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.));
+    let panes = h_stack((primary, secondary)).style(move |s| {
+        let s = s.flex_grow(1.).min_width(0.).min_height(0.).width_full().row_gap(8.).column_gap(8.);
+        if model.with(|m| m.split_axis()) == Some(SplitAxis::Stacked) { s.flex_col() }
+        else { s.flex_row() }
+    });
     let content = v_stack((
         label(move || model.with(|m| m.display().heading())).style(|s| s.font_size(20.)),
         toolbar,
@@ -99,8 +133,8 @@ fn shell(model: Model) -> impl IntoView {
         find_toolbar,
         label(move || model.with(|m| m.editor_status())),
         label(move || model.with(|m| m.editor_notice().to_owned())),
-        label(move || model.with(|m| m.display().status())),
-        scroll(rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+        split_toolbar,
+        panes,
     )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.).padding(12.).row_gap(8.));
     let details = v_stack((
         label(|| "Context / fixture"),

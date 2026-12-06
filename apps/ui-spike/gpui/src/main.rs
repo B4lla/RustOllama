@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, EditCommand, FixtureQuery, Model, PANELS, Panel, model_from_args};
+use ai_ui_spike_common::{Action, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, model_from_args};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb};
 use std::{cell::Cell, io, rc::Rc};
 
@@ -15,6 +15,19 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
             if this.model.dispatch(action) { cx.notify(); }
         }))
     } else { button }
+}
+
+fn page_view(page: &Display, id: &'static str, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+    div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().gap_1()
+        .children(page.rows.iter().map(|row| {
+            let item = div().id(("fixture-row", row.index)).p_2().border_b_1()
+                .border_color(rgb(0xece9e5)).child(row.text.clone());
+            if let Some(action) = row.action {
+                item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    if this.model.dispatch(action) { cx.notify(); }
+                }))
+            } else { item }
+        }))
 }
 
 impl Render for Shell {
@@ -74,6 +87,39 @@ impl Render for Shell {
                 search = search.child(control(id, label, action, true, false, cx));
             }
         }
+        let mut split_toolbar = div().flex().gap_1().flex_wrap();
+        for (id, label, action) in [
+            ("split-side", "Side by side", self.model.split_axis_action(SplitAxis::SideBySide)),
+            ("split-stack", "Stacked", self.model.split_axis_action(SplitAxis::Stacked)),
+            ("split-pin", "Pin active", self.model.split_action(SplitCommand::PinActive)),
+            ("split-swap", "Swap panes", self.model.split_action(SplitCommand::Swap)),
+            ("split-close", "Close split", self.model.split_action(SplitCommand::Close)),
+        ] {
+            if let Some(action) = action {
+                split_toolbar = split_toolbar.child(control(id, label, action, true, false, cx));
+            }
+        }
+        let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap_2();
+        if self.model.split_axis() == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
+        let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
+            .child(page.status()).child(page_view(page, "primary-page", cx));
+        panes = panes.child(primary);
+        if let Some(secondary) = self.model.split_display() {
+            let mut controls = div().flex().gap_1();
+            for (id, label, command) in [
+                ("split-previous", "Previous", SplitCommand::Previous),
+                ("split-next", "Next", SplitCommand::Next),
+            ] {
+                if let Some(action) = self.model.split_action(command) {
+                    controls = controls.child(control(id, label, action, true, false, cx));
+                }
+            }
+            panes = panes.child(div().flex().flex_col().flex_1().min_h_0().min_w_0()
+                .border_1().border_color(rgb(0xe4e0db)).p_2()
+                .child(secondary.heading()).child("Pinned preview · read-only")
+                .child(controls).child(secondary.status())
+                .child(page_view(secondary, "secondary-page", cx)));
+        }
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_2().p_3()
             .bg(rgb(0xffffff))
             .child(div().text_xl().child(page.heading()))
@@ -84,18 +130,8 @@ impl Render for Shell {
             .child(self.model.search_status())
             .child(self.model.editor_status())
             .child(self.model.editor_notice().to_owned())
-            .child(page.status())
-            .child(div().id((panel.label(), page.start)).flex().flex_col().flex_1().min_h_0()
-                .overflow_y_scroll().gap_1()
-                .children(page.rows.iter().map(|row| {
-                    let item = div().id(("fixture-row", row.index)).p_2().border_b_1()
-                        .border_color(rgb(0xece9e5)).child(row.text.clone());
-                    if let Some(action) = row.action {
-                        item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            if this.model.dispatch(action) { cx.notify(); }
-                        }))
-                    } else { item }
-                })));
+            .child(split_toolbar)
+            .child(panes);
         let details = div().flex().flex_col().gap_2().w(px(205.)).p_3()
             .child("Context / fixture")
             .child(panel.description())
