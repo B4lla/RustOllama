@@ -25,7 +25,7 @@ pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
-pub use maintenance::{CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary};
+pub use maintenance::{CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckWindow};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
@@ -88,7 +88,7 @@ impl fmt::Display for StoreError {
             Self::SourceChanged => f.write_str("restore source changed; candidate not published"),
             Self::PublicationDurabilityUnknown(_) => f.write_str("file published; directory sync failed, durability unknown; inspect before retry"),
             Self::BackupInventoryUnavailable => f.write_str("backup schema inventory unavailable or unrecognized"),
-            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences or tombstones present"),
+            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences, schedules or tombstones present"),
             Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),

@@ -28,7 +28,7 @@ def oracle(raw):
     obj = json.loads(raw, object_pairs_hook=unique)
     if type(obj) is not dict or set(obj) != {'version', 'sqlite_schema', 'sqlite_snapshot', 'cas'}:
         raise ValueError('shape')
-    if type(obj['version']) is not int or obj['version'] != 1 or type(obj['sqlite_schema']) is not int or obj['sqlite_schema'] != 11:
+    if type(obj['version']) is not int or obj['version'] != 1 or type(obj['sqlite_schema']) is not int or obj['sqlite_schema'] != 12:
         raise ValueError('version')
     def size(r):
         if type(r) is not dict or set(r) != {'bytes', 'sha256'}:
@@ -49,7 +49,7 @@ def oracle(raw):
 
 
 def fixture():
-    return {'version': 1, 'sqlite_schema': 11, 'sqlite_snapshot': receipt(b'synthetic snapshot'),
+    return {'version': 1, 'sqlite_schema': 12, 'sqlite_snapshot': receipt(b'synthetic snapshot'),
             'cas': {'included': receipt(b'synthetic CAS')}}
 
 
@@ -72,7 +72,7 @@ class Contract(unittest.TestCase):
         with self.assertRaises(ValueError): oracle(json.dumps(f).encode())
 
     def test_reject_sizes_and_versions(self):
-        for key, value in [('version', 2), ('sqlite_schema', 9), ('sqlite_schema', 12)]:
+        for key, value in [('version', 2), ('sqlite_schema', 9), ('sqlite_schema', 13)]:
             f = fixture(); f[key] = value
             with self.assertRaises(ValueError): oracle(json.dumps(f).encode())
         for n in (0, -1, MAX_U64, MAX_U64 + 1):

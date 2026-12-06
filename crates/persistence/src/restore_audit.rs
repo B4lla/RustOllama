@@ -80,6 +80,9 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     let schema: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
     if schema != crate::storage::SCHEMA { return Err(StoreError::UnsupportedSchema(schema)); }
     crate::backup_inventory::verify_inventory(&mut tx, schema).await?;
+    // Until authenticated schedule reconciliation exists, refuse to claim agreement.
+    let schedules: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_window)").fetch_one(&mut *tx).await?;
+    if schedules != 0 { return Err(StoreError::RestoreAuditUnavailable); }
     let binding: (i64, String) = sqlx::query_as("SELECT linux_uid,owner_id FROM local_owner WHERE singleton=1")
         .fetch_optional(&mut *tx).await?.ok_or(StoreError::RestoreAuditUnavailable)?;
     if u32::try_from(binding.0).is_err() || !label(&binding.1) { return Err(StoreError::Integrity); }

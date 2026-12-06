@@ -1,0 +1,42 @@
+"""Independent contract for v12 SQL; authored, NOT executed for 0.0.51."""
+import sqlite3
+import unittest
+from f01_maintenance_jobs import migration, sql
+
+class MaintenanceWindows(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.execute('PRAGMA foreign_keys=ON')
+        self.db.executescript('\n'.join(migration(i) for i in range(1, 13)))
+
+    def schedule(self, job='a', start=200, end=300):
+        self.db.execute(sql('queue_check_job'), (job, 100, 100))
+        self.db.execute('INSERT INTO maintenance_window VALUES(?,?,?)', (job, start, end))
+
+    def test_selection_and_claim_boundaries(self):
+        self.schedule()
+        for at, eligible in [(199, False), (200, True), (299, True), (300, False)]:
+            self.assertEqual(self.db.execute(sql('next_due_check_job'), (at,)).fetchone(), ('a',) if eligible else None)
+        for at in [199, 300]:
+            self.assertEqual(self.db.execute(sql('claim_due_check_job'), (at, 'a')).rowcount, 0)
+        self.assertEqual(self.db.execute(sql('claim_due_check_job'), (200, 'a')).rowcount, 1)
+        self.assertEqual(self.db.execute(sql('maintenance_window_integrity')).fetchone(), (0,))
+
+    def test_expired_cancellation_is_durable_and_bounded(self):
+        for n in range(129): self.schedule(f'job{n:03}')
+        self.assertEqual(self.db.execute(sql('expire_check_windows'), (299,)).rowcount, 0)
+        self.assertEqual(self.db.execute(sql('expire_check_windows'), (300,)).rowcount, 128)
+        self.assertEqual(self.db.execute(sql('expire_check_windows'), (300,)).rowcount, 1)
+        self.assertEqual(self.db.execute(sql('expire_check_windows'), (300,)).rowcount, 0)
+        self.assertIsNone(self.db.execute(sql('next_due_check_job'), (250,)).fetchone())
+        self.assertEqual(self.db.execute(sql('maintenance_history_integrity')).fetchone(), (0,))
+
+    def test_raw_claim_and_window_mutation_are_guarded(self):
+        self.schedule()
+        for statement in ["UPDATE maintenance_job SET state='running',started_ms=300,updated_ms=300 WHERE job_id='a'",
+                          "UPDATE maintenance_window SET expires_ms=500 WHERE job_id='a'",
+                          "DELETE FROM maintenance_window WHERE job_id='a'"]:
+            with self.assertRaises(sqlite3.IntegrityError): self.db.execute(statement)
+
+if __name__ == '__main__': unittest.main()

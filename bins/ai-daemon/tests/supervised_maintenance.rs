@@ -164,3 +164,30 @@ async fn prepared_worker_without_run_byte_never_recovers_or_claims() -> TestResu
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_scheduled_batch_waits_for_near_window_and_never_replays_expired() -> TestResult {
+    use ai_persistence::CheckWindow;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let past = JobId::parse("expired")?;
+    let near = JobId::parse("near")?;
+    let far = JobId::parse("far")?;
+    db.schedule_check_job(&past, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.schedule_check_job(&near, now, CheckWindow { not_before_ms: now + 2500, expires_ms: now + 60_000 }).await?;
+    db.schedule_check_job(&far, now, CheckWindow { not_before_ms: now + 600_000, expires_ms: now + 660_000 }).await?;
+    db.close().await;
+    let output = daemon("lab-supervise-scheduled-maintenance", dir.path()).await?;
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout)?;
+    assert!(output.contains("maintenance completed=1"));
+    assert!(output.contains("expired_cancelled=1"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&past).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Cancelled);
+    assert_eq!(db.check_job_status(&near).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Passed);
+    assert_eq!(db.check_job_status(&far).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}

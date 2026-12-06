@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–11 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–12 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -26,6 +26,7 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 9, name: "run_session", columns: &["owner_id", "run_id", "session_id"] },
     TableSpec { since: 10, name: "owner_preference", columns: &["owner_id", "scope_kind", "scope_id", "key", "value"] },
     TableSpec { since: 11, name: "maintenance_history", columns: &["job_id", "seq", "source", "state", "recorded_ms", "started_ms"] },
+    TableSpec { since: 12, name: "maintenance_window", columns: &["job_id", "not_before_ms", "expires_ms"] },
 ];
 // Only objects with non-NULL SQL appear here. SQLite-owned autoindexes have
 // NULL SQL and are excluded; their semantics are not authenticated by this check.
@@ -87,6 +88,13 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (11, "trigger", "maintenance_history_update_guard"),
     (11, "trigger", "maintenance_history_delete_guard"),
     (11, "view", "maintenance_history_invalid"),
+    (12, "table", "maintenance_window"),
+    (12, "index", "maintenance_window_start"),
+    (12, "index", "maintenance_window_expiry"),
+    (12, "trigger", "maintenance_window_birth"),
+    (12, "trigger", "maintenance_window_no_update"),
+    (12, "trigger", "maintenance_window_no_delete"),
+    (12, "trigger", "maintenance_window_claim_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +148,7 @@ pub(crate) async fn inventory(conn: &mut SqliteConnection, version: i64) -> Resu
     }
     // Same guards as the actual unencrypted fixture snapshot. A retained
     // tombstone is a row even when all message payloads have been removed.
-    let fixture_blocked = tables.iter().any(|t| t.rows != 0 && matches!(t.table, "conversation" | "owner_workspace" | "owner_preference"));
+    let fixture_blocked = tables.iter().any(|t| t.rows != 0 && matches!(t.table, "conversation" | "owner_workspace" | "owner_preference" | "maintenance_window"));
     Ok(BackupPreflight { sqlite_schema: version, sqlite_allocated_bytes: bytes, tables,
         cas: CasInventory::Unknown, fixture_blocked })
 }

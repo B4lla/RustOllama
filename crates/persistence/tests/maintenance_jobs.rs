@@ -101,7 +101,7 @@ async fn explicit_v4_upgrade_preserves_existing_data() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(4))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 11);
+    assert_eq!(db.status().await?.schema_version, 12);
     assert!(db.product_preferences().await?.autostart_requested);
     assert!(db.check_job_status(&JobId::parse("a")?).await?.is_none());
     db.close().await;
@@ -224,5 +224,94 @@ async fn v10_upgrade_records_baseline_not_fictitious_events() -> TestResult {
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].state, CheckJobState::Unknown);
     db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_window_persists_and_expiry_is_terminal() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let job = JobId::parse("scheduled")?;
+    let window = CheckWindow { not_before_ms: 200, expires_ms: 300 };
+    let db = Instance::initialize(dir.path()).await?;
+    db.schedule_check_job(&job, 100, window).await?;
+    assert!(db.schedule_check_job(&job, 100, window).await.is_err());
+    let invalid = JobId::parse("invalid")?;
+    assert!(db.schedule_check_job(&invalid, 201, window).await.is_err());
+    assert!(db.check_job_status(&invalid).await?.is_none());
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_window(&job).await?, Some(window));
+    assert_eq!(db.next_check_window_start(199).await?, Some(200));
+    assert_eq!(db.next_check_job_at(199).await?, None);
+    assert_eq!(db.next_check_job_at(200).await?, Some(job.clone()));
+    assert_eq!(db.next_check_job_at(299).await?, Some(job.clone()));
+    assert_eq!(db.next_check_job_at(300).await?, None);
+    // Real wall clock is long past this fixture window: direct dispatch rejects.
+    assert!(matches!(db.run_check_job(&job).await, Err(StoreError::JobTransition)));
+    assert_eq!(db.expire_check_windows(299).await?, 0);
+    assert!(db.has_expired_check_windows(300).await?);
+    assert_eq!(db.expire_check_windows(300).await?, 1);
+    assert!(!db.has_expired_check_windows(300).await?);
+    assert_eq!(db.expire_check_windows(301).await?, 0);
+    assert_eq!(db.next_check_job_at(250).await?, None); // backwards clock does not reopen terminal ID
+    let history = db.check_job_history(&job).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].state, CheckJobState::Cancelled);
+    assert_eq!(history[1].recorded_ms, 300);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_claim_sql_and_trigger_enforce_half_open_window() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let job = JobId::parse("scheduled")?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.schedule_check_job(&job, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    for t in [199_i64, 300] {
+        let claim = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
+            .bind(t).bind(job.as_str()).execute(&pool).await?;
+        assert_eq!(claim.rows_affected(), 0);
+    }
+    assert!(sqlx::query("UPDATE maintenance_job SET state='running',started_ms=199,updated_ms=199 WHERE job_id='scheduled'").execute(&pool).await.is_err());
+    assert!(sqlx::query("UPDATE maintenance_window SET expires_ms=400 WHERE job_id='scheduled'").execute(&pool).await.is_err());
+    let claim = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
+        .bind(200_i64).bind(job.as_str()).execute(&pool).await?;
+    assert_eq!(claim.rows_affected(), 1);
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_check_jobs(201).await?, 1);
+    assert_eq!(db.next_check_job_at(202).await?, None);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_windows_block_unencrypted_snapshot_and_incomplete_audit() -> TestResult {
+    use ai_domain::OwnerId;
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let copies = private_dir()?;
+    let candidate = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let mut other = Instance::initialize(candidate.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    db.bind_local_owner(42, &owner).await?;
+    other.bind_local_owner(42, &owner).await?;
+    db.schedule_check_job(&JobId::parse("scheduled")?, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.expire_check_windows(300).await?;
+    let target = copies.path().join("snapshot.sqlite3");
+    assert!(matches!(db.backup(&target).await, Err(StoreError::HistorySnapshotBlocked)));
+    assert!(!target.exists());
+    assert!(matches!(db.audit_restore_candidate(&mut other).await, Err(StoreError::RestoreAuditUnavailable)));
+    db.close().await;
+    other.close().await;
+    let report = Instance::backup_preflight(dir.path()).await?;
+    assert!(report.fixture_blocked);
+    assert_eq!(report.tables.iter().find(|t| t.table == "maintenance_window").map(|t| t.rows), Some(1));
     Ok(())
 }

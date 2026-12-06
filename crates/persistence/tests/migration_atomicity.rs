@@ -2,13 +2,14 @@ use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError}
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 11] = [
+const MIGRATIONS: [&str; 12] = [
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
     include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
     include_str!("../migrations/0007_conversation_sessions.sql"), include_str!("../migrations/0008_project_catalog.sql"),
     include_str!("../migrations/0009_run_session.sql"), include_str!("../migrations/0010_owner_preferences.sql"),
     include_str!("../migrations/0011_maintenance_history.sql"),
+    include_str!("../migrations/0012_maintenance_windows.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -39,14 +40,14 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..11 {
+    for version in 1..12 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 11);
+        assert_eq!(db.status().await?.schema_version, 12);
         assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
         db.close().await;
     }

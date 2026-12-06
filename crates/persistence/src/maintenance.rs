@@ -28,6 +28,17 @@ pub struct CheckJob {
     pub updated_ms: u64,
     pub started_ms: Option<u64>,
 }
+/// Explicit UTC start window, inclusive start and exclusive expiry. The
+/// immutable job identity is retained; no retry or rescheduling of that ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckWindow { pub not_before_ms: u64, pub expires_ms: u64 }
+impl CheckWindow {
+    pub fn eligibility(self, at_ms: u64) -> &'static str {
+        if at_ms < self.not_before_ms { "future" }
+        else if at_ms >= self.expires_ms { "expired" }
+        else { "eligible" }
+    }
+}
 /// Bounded offline inventory, ordered by immutable job ID, not queue priority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckJobRecord { pub id: JobId, pub job: CheckJob }
@@ -82,6 +93,48 @@ impl Instance {
             .bind(id.as_str()).bind(created).bind(created).execute(&self.pool).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         Ok(())
+    }
+    /// Atomically create the job and its immutable window, without dispatch.
+    pub async fn schedule_check_job(&self, id: &JobId, created_ms: u64, window: CheckWindow) -> Result<()> {
+        if created_ms > window.not_before_ms || window.not_before_ms >= window.expires_ms {
+            return Err(StoreError::JobTransition);
+        }
+        let created = integer(created_ms)?;
+        let start = integer(window.not_before_ms)?;
+        let end = integer(window.expires_ms)?;
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(include_str!("../queries/queue_check_job.sql"))
+            .bind(id.as_str()).bind(created).bind(created).execute(&mut *tx).await?;
+        if inserted.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        sqlx::query("INSERT INTO maintenance_window(job_id,not_before_ms,expires_ms) VALUES(?,?,?)")
+            .bind(id.as_str()).bind(start).bind(end).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn check_job_window(&self, id: &JobId) -> Result<Option<CheckWindow>> {
+        let row: Option<(i64,i64)> = sqlx::query_as("SELECT not_before_ms,expires_ms FROM maintenance_window WHERE job_id=?")
+            .bind(id.as_str()).fetch_optional(&self.pool).await?;
+        row.map(|(start,end)| {
+            if end <= start { return Err(StoreError::Integrity); }
+            Ok(CheckWindow { not_before_ms: unsigned(start)?, expires_ms: unsigned(end)? })
+        }).transpose()
+    }
+    /// Terminally cancel at most 128 expired queued windows. The job journal
+    /// records cancellation; neither an expired nor a cancelled ID is retried.
+    pub async fn expire_check_windows(&self, at_ms: u64) -> Result<u64> {
+        Ok(sqlx::query(include_str!("../queries/expire_check_windows.sql"))
+            .bind(integer(at_ms)?).execute(&self.pool).await?.rows_affected())
+    }
+    pub async fn has_expired_check_windows(&self, at_ms: u64) -> Result<bool> {
+        let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_window w JOIN maintenance_job j ON j.job_id=w.job_id WHERE j.state='queued' AND w.expires_ms<=?)")
+            .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
+        Ok(pending != 0)
+    }
+    /// Earliest future window among queued jobs. No timer or permission implied.
+    pub async fn next_check_window_start(&self, at_ms: u64) -> Result<Option<u64>> {
+        let time: Option<i64> = sqlx::query_scalar("SELECT min(w.not_before_ms) FROM maintenance_window w JOIN maintenance_job j ON j.job_id=w.job_id WHERE j.state='queued' AND w.not_before_ms>?")
+            .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
+        time.map(unsigned).transpose()
     }
     pub async fn check_job_status(&self, id: &JobId) -> Result<Option<CheckJob>> {
         let row: Option<(String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/check_job_status.sql"))
@@ -163,8 +216,11 @@ impl Instance {
     /// is implied: run_check_job still performs the durable conditional claim.
     /// Call only under the trusted instance lease, after startup recovery.
     pub async fn next_check_job(&self) -> Result<Option<JobId>> {
-        let raw: Option<String> = sqlx::query_scalar(include_str!("../queries/next_check_job.sql"))
-            .fetch_optional(&self.pool).await?;
+        self.next_check_job_at(unsigned(now_ms()?)?).await
+    }
+    pub async fn next_check_job_at(&self, at_ms: u64) -> Result<Option<JobId>> {
+        let raw: Option<String> = sqlx::query_scalar(include_str!("../queries/next_due_check_job.sql"))
+            .bind(integer(at_ms)?).fetch_optional(&self.pool).await?;
         raw.map(|id| JobId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()
     }
     /// Execute the real existing integrity routine. Durable claim is committed
@@ -173,7 +229,7 @@ impl Instance {
     /// Exclusive &mut self prevents same-instance recovery while this runs.
     pub async fn run_check_job(&mut self, id: &JobId) -> Result<CheckJobState> {
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(include_str!("../queries/claim_check_job.sql"))
+        let result = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
             .bind(now_ms()?).bind(id.as_str()).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         let started: i64 = sqlx::query_scalar("SELECT started_ms FROM maintenance_job WHERE job_id=? AND state='running'")

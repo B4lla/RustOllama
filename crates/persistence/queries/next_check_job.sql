@@ -1,3 +1,4 @@
+-- Historical v5/v11 fixture query only; current runtime uses next_due_check_job.sql.
 -- Only trusted offline/worker callers under the instance lease.
 SELECT job_id FROM maintenance_job
 WHERE kind='integrity_check' AND state='queued'
