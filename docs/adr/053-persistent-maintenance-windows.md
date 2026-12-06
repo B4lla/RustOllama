@@ -2,6 +2,8 @@
 
 Estado: implementación de laboratorio escrita, aceptación pendiente. Amplía F01 y la base de F16 (D18/D125–D130, D227/D228/D247). No introduce un scheduler de producto ni modifica el plan V6.
 
+La validación posterior aprobó las tres pruebas de ventanas en SQLite independiente. La compilación de dependencias quedó bloqueada por el enlazador MSVC antes de las pruebas Rust/SQLx. Ver `VALIDATION.md`.
+
 ## Decisión e integración
 
 - Migración 12 aditiva: tabla `maintenance_window` vinculada al ID inmutable de `maintenance_job`; UTC epoch ms, inicio inclusivo y expiración exclusiva. Crear job + ventana + primer evento en una transacción. No hay payload, comando externo, recurrencia, cuenta ni grant. Crear una ventana pasada o duplicar un ID se rechaza en la API de alta (CLI usa reloj actual). Una vez creada, la ventana no puede editarse ni borrarse.

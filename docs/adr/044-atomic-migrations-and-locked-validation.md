@@ -1,6 +1,6 @@
 # ADR-044 — Publicación de inicialización, migración y aceptación reproducible
 
-Estado: implementación pendiente de compilar; F00/F01 siguen abiertas. Fuente PLAN.md §4, F00/F01; no cambia A1–A5.
+Estado: lockfile resuelto y validación de implementación parcial. F00 y F01 siguen abiertas. Fuente PLAN.md §4, F00/F01.
 
 ## Decisión de implementación
 
@@ -11,4 +11,10 @@ Estado: implementación pendiente de compilar; F00/F01 siguen abiertas. Fuente P
 
 ## Límites
 
-Sin toolchain ni Cargo.lock. D241/D246 (permisos, sidecars, publicación/fsync, disco) y D219–D222 (transporte/identidad) siguen abiertas. La inicialización staging no garantiza fsync de directorio o limpieza tras corte eléctrico, ni ACL Windows. No se ha habilitado backup cifrado ni autoarranque. El test de proceso es sólo una aceptación parcial de F01 y requiere ejecución en ambas plataformas.
+D241/D246 (permisos, sidecars, publicación/fsync, disco) y D219–D222 (transporte/identidad) siguen abiertas. La durabilidad de directorio, limpieza tras corte eléctrico y ACL Windows requieren evidencia. El test de proceso requiere ejecución en ambas plataformas.
+
+## Resolución de dependencias de 0.0.51
+
+Se conserva Rust 1.85.1 y los manifests existentes. Cargo generó el lockfile desde los manifests actuales porque la referencia histórica corresponde a otra composición del workspace. `cargo metadata --offline --locked --format-version 1` resuelve 193 paquetes de registro. Sus MSRV declarados, cuando presentes, son compatibles con 1.85.1. El árbol de features activo en Windows conserva SQLite vía SQLx y reqwest para el probe local.
+
+La revisión inicial de metadatos muestra alternativas permisivas, identificadores Unicode-3.0 y expresiones históricas como `MIT/Apache-2.0`. La alternativa LGPL de `r-efi` figura junto con MIT y Apache-2.0 y el paquete queda fuera del árbol para Windows x64 y Linux x64. La auditoría de textos, avisos de redistribución, dependencias incorporadas como SQLite y procedencia sigue abierta. El build y las pruebas deben confirmar la compatibilidad efectiva de la resolución. Ver `VALIDATION.md`.
