@@ -96,7 +96,7 @@ async fn explicit_v8_upgrade_does_not_assign_old_runs() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(8))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 10);
+    assert_eq!(db.status().await?.schema_version, 11);
     assert_eq!(db.status().await?.run_count, 1);
     assert!(db.run_session(42, &RunId::parse("old")?).await?.is_none());
     db.close().await;

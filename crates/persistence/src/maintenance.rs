@@ -38,6 +38,26 @@ pub struct CheckJobSummary {
     pub queued: u64, pub running: u64, pub passed: u64,
     pub failed: u64, pub cancelled: u64, pub unknown: u64,
 }
+/// A legacy snapshot records only the last state visible at migration, not an
+/// execution event. Recorded time is the durable projection time, not an audit clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckHistorySource { LegacySnapshot, Queued, Transition }
+impl CheckHistorySource {
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::LegacySnapshot => "legacy_snapshot", Self::Queued => "queued", Self::Transition => "transition" }
+    }
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "legacy_snapshot" => Ok(Self::LegacySnapshot), "queued" => Ok(Self::Queued),
+            "transition" => Ok(Self::Transition), _ => Err(StoreError::Integrity),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckHistoryEvent {
+    pub seq: u64, pub source: CheckHistorySource, pub state: CheckJobState,
+    pub recorded_ms: u64, pub started_ms: Option<u64>,
+}
 fn decode_job(state: &str, created: i64, updated: i64, started: Option<i64>) -> Result<CheckJob> {
     let state = CheckJobState::parse(state)?;
     if updated < created || started.is_some_and(|s| s < created || s > updated)
@@ -67,6 +87,27 @@ impl Instance {
         let row: Option<(String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/check_job_status.sql"))
             .bind(id.as_str()).fetch_optional(&self.pool).await?;
         row.map(|(state, created, updated, started)| decode_job(&state, created, updated, started)).transpose()
+    }
+    /// Bounded, consistent read under the existing offline instance lease.
+    /// None means no such job; a missing or inconsistent ledger is an error.
+    pub async fn check_job_history(&self, id: &JobId) -> Result<Option<Vec<CheckHistoryEvent>>> {
+        let mut tx = self.pool.begin().await?;
+        let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_job WHERE job_id=?)")
+            .bind(id.as_str()).fetch_one(&mut *tx).await?;
+        if exists == 0 { tx.commit().await?; return Ok(None); }
+        let invalid: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_history_invalid WHERE job_id=?)")
+            .bind(id.as_str()).fetch_one(&mut *tx).await?;
+        if invalid != 0 { return Err(StoreError::Integrity); }
+        let rows: Vec<(i64, String, String, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/read_check_job_history.sql"))
+            .bind(id.as_str()).fetch_all(&mut *tx).await?;
+        if !(1..=3).contains(&rows.len()) { return Err(StoreError::Integrity); }
+        let events = rows.into_iter().map(|(seq, source, state, recorded, started)| {
+            Ok(CheckHistoryEvent { seq: unsigned(seq)?, source: CheckHistorySource::parse(&source)?,
+                state: CheckJobState::parse(&state)?, recorded_ms: unsigned(recorded)?,
+                started_ms: started.map(unsigned).transpose()? })
+        }).collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(Some(events))
     }
     /// Offline observation only. A cursor is not a credential or snapshot;
     /// newly inserted IDs before it require a fresh scan from the beginning.

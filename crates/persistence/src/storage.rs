@@ -3,7 +3,8 @@ use fs2::FileExt;
 use sqlx::{SqliteConnection, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
-pub(crate) const SCHEMA: i64 = 10;
+pub(crate) const SCHEMA: i64 = 11;
+const MIGRATION_11: &str = include_str!("../migrations/0011_maintenance_history.sql");
 const MIGRATION_10: &str = include_str!("../migrations/0010_owner_preferences.sql");
 const MIGRATION_9: &str = include_str!("../migrations/0009_run_session.sql");
 const MIGRATION_8: &str = include_str!("../migrations/0008_project_catalog.sql");
@@ -101,7 +102,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
     let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version").fetch_one(&mut *conn).await?;
-    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -151,6 +152,12 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
         sqlx::query("SELECT owner_id,scope_kind,scope_id,key,value FROM owner_preference LIMIT 0").execute(&mut *conn).await?;
         sqlx::query("SELECT owner_id,kind,id,workspace_id,project_id,live FROM owner_preference_scope LIMIT 0").execute(&mut *conn).await?;
     }
+    if version >= 11 {
+        sqlx::query("SELECT job_id,seq,source,state,recorded_ms,started_ms FROM maintenance_history LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT job_id FROM maintenance_history_invalid LIMIT 0").execute(&mut *conn).await?;
+        let guards: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('maintenance_job_insert_guard','maintenance_job_record_insert','maintenance_job_transition_guard','maintenance_job_record_update','maintenance_job_delete_guard','maintenance_history_update_guard','maintenance_history_delete_guard')").fetch_one(&mut *conn).await?;
+        if guards != 7 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
@@ -185,6 +192,10 @@ async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/owner_preference_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
+    if version >= 11 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_history_integrity.sql")).fetch_one(&mut *conn).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -209,7 +220,8 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=10").execute(&mut *tx).await?;
+    sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
+    sqlx::query("PRAGMA user_version=11").execute(&mut *tx).await?;
     integrity_on(&mut tx).await?;
     tx.commit().await?;
     Ok(())
@@ -277,7 +289,7 @@ impl Instance {
         let pool = connect(&path, false).await?;
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
     }
-    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9 lab database. Never migrates
+    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9/v10 lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
@@ -291,7 +303,7 @@ impl Instance {
         }.await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9) { return Err(StoreError::UnsupportedSchema(version)); }
+        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10) { return Err(StoreError::UnsupportedSchema(version)); }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
@@ -307,8 +319,9 @@ impl Instance {
             if actual < 7 { sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?; }
             if actual < 8 { sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?; }
             if actual < 9 { sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?; }
-            sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=10").execute(&mut *tx).await?;
+            if actual < 10 { sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?; }
+            sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA user_version=11").execute(&mut *tx).await?;
             // Run all semantic checks against the uncommitted schema on the
             // SAME connection; on failure the transaction rolls back DDL/version.
             integrity_on(&mut tx).await?;

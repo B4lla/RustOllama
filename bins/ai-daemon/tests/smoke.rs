@@ -15,7 +15,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=10 wal=true runs=0 interrupted=0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=11 wal=true runs=0 interrupted=0"));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
     let backup = b.path().join("snapshot.sqlite3");
@@ -67,6 +67,14 @@ fn fixed_check_job_runs_across_cli_invocations() -> io::Result<()> {
     assert!(result.status.success());
     assert!(String::from_utf8_lossy(&result.stdout).contains("state=passed"));
     assert!(!job("run-check-job", "first")?.status.success());
+    let journal = job("lab-check-job-history", "first")?;
+    assert!(journal.status.success());
+    let journal = String::from_utf8_lossy(&journal.stdout);
+    assert_eq!(journal.lines().count(), 3);
+    assert!(journal.contains("seq=1 source=queued state=queued"));
+    assert!(journal.contains("seq=2 source=transition state=running"));
+    assert!(journal.contains("seq=3 source=transition state=passed"));
+    assert!(!job("lab-check-job-history", "missing")?.status.success());
     assert!(job("queue-check-job", "second")?.status.success());
     assert!(job("cancel-check-job", "second")?.status.success());
     assert!(!job("run-check-job", "second")?.status.success());
