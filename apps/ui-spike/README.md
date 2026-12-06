@@ -1,0 +1,40 @@
+# F00a — Native UI candidates (development only)
+
+Two standalone native windows share the exact same fixture reader and page-navigation model. No application database, runtime, browser, PTY, LSP, network request, provider or background task is connected. Both offer Overview, Chat, Explorer, Source, Changes and Terminal, plus a fixture context panel and previous/next/refresh. Opening the shell checks only the fixture marker; selecting a panel reads up to 100 retained rows and one lookahead, scanning earlier file lines without retaining them. Both models enforce page boundaries, with disabled Previous/Next controls. The Floem adapter uses a single model signal and borrows metadata without cloning the page for status labels; the render tree still owns its displayed rows. File metadata is read in batches of 100. No text is fabricated at render time; the inputs are generated synthetic files.
+
+## Candidate pins, not product approval
+
+| Candidate | Direct crate | Published source metadata | License declared |
+|---|---|---|---|
+| GPUI | =0.2.2 | 69e2130295c2649963eb639fc70b4f2ee8ea1624, dirty=true | Apache-2.0 |
+| Floem | =0.2.0 | 574638db95a4cf898f6156fa1db375de7a1d49c3 | MIT |
+
+GPUI's published archive is not demonstrated identical to its commit. Use the registry archive identity/checksum when resolving the lockfile. Neither transitive dependency audit, MSRV compatibility, Windows support nor successful build is established. The candidate workspaces are intentionally isolated from each other and the product workspace; the shared library is a path dependency. Root workspace dependencies and toolchain are unchanged. Do not add these candidates to product dependencies until F00a/F00b gates pass. No code copied from Zed or Lapce application repositories.
+
+Sources:
+- https://docs.rs/crate/gpui/0.2.2/source/Cargo.toml
+- https://docs.rs/crate/gpui/0.2.2/source/.cargo_vcs_info.json
+- https://docs.rs/crate/floem/0.2.0/source/Cargo.toml
+- https://docs.rs/crate/floem/0.2.0/source/.cargo_vcs_info.json
+
+## Deferred commands (from repository root)
+
+First resolve and audit the existing root lockfile per README. Select a toolchain for both candidates only after resolving MSRV and native build prerequisites; do not silently change the product toolchain.
+
+```sh
+cargo run --locked -p ai-cli -- perf fixtures benchmarks/generated
+cargo generate-lockfile --manifest-path apps/ui-spike/common/Cargo.toml
+cargo test --locked --manifest-path apps/ui-spike/common/Cargo.toml
+cargo generate-lockfile --manifest-path apps/ui-spike/gpui/Cargo.toml
+cargo generate-lockfile --manifest-path apps/ui-spike/floem/Cargo.toml
+cargo metadata --locked --manifest-path apps/ui-spike/gpui/Cargo.toml
+cargo metadata --locked --manifest-path apps/ui-spike/floem/Cargo.toml
+cargo run --locked --manifest-path apps/ui-spike/gpui/Cargo.toml --release -- benchmarks/generated
+cargo run --locked --manifest-path apps/ui-spike/floem/Cargo.toml --release -- benchmarks/generated
+```
+
+Audit the resolved trees and lockfiles before committing them. These commands have **not** been run. Never point either candidate at sensitive or real project files; marker validation is not authorization or a sandbox.
+
+## What is not yet a full F00a spike
+
+The current spike is a first native read-only workbench. JSONL persistence is the existing fixture format, not a product DB or indexed query. It scans from the start on page changes and does synchronous lab I/O. Pagination is not per-pixel row virtualization. Chat Markdown remains source text; source is read-only; the terminal strips the two known fixture SGR codes instead of emulating ANSI. The explorer lists deterministic generated paths and verifies actual metadata; it is not an expandable tree. Neither candidate has a production editor, IME/selection/accessibility verification, keyboard parity, clipboard, multiwindow, theme/localization, live PTY, real telemetry or inference workload. Floem and GPUI visual controls still need layout parity review. No metrics or framework selection are claimed. See docs/performance/UI_SPIKE.md for all remaining gates.

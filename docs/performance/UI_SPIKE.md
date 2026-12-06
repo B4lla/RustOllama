@@ -32,4 +32,4 @@ Capturar con ETW/WPR/WPA o herramienta equivalente, según instalación; disting
 | Accesibilidad/IME | N/D | N/D | Prueba real obligatoria |
 | Degradación decode | N/D | N/D | ≤3 % |
 
-No cerrar ADR-001 sin evidencia. Los objetivos de §13 son hipótesis de ingeniería; no resultados. No se ha construido prototipo en esta entrega.
+No cerrar ADR-001 sin evidencia. Los objetivos de §13 son hipótesis de ingeniería; no resultados. Se han escrito dos primeros workbenches candidatos con paginación compartida en `apps/ui-spike`; no se han construido ni ejecutado binarios. Su README documenta comandos, alcance y faltantes. No iniciar mediciones normativas hasta completar paridad de Markdown/editor/terminal, virtualización, accesibilidad y escenarios del cuadro.

@@ -1,0 +1,67 @@
+//! Native Floem candidate using the same read-only model and page size as GPUI.
+use ai_ui_spike_common::{Action, Model, Panel, model_from_args};
+use floem::{
+    IntoView,
+    reactive::{RwSignal, SignalWith, SignalUpdate},
+    views::{Decorators, button, dyn_stack, h_stack, label, scroll, v_stack},
+};
+use std::io;
+
+fn control(name: &'static str, action: Action, model: RwSignal<Model>) -> impl IntoView {
+    button(name).action(move || {
+        model.update(|m| { let _ = m.dispatch(action); });
+    }).disabled(move || model.with(|m| match action {
+        Action::Previous => !m.display().can_previous(),
+        Action::Next => !m.display().can_next(),
+        _ => false,
+    }))
+}
+
+fn shell(model: Model) -> impl IntoView {
+    let model = RwSignal::new(model);
+    let nav = v_stack((
+        label(|| "Workbench"),
+        control("Overview", Action::Select(Panel::Overview), model),
+        control("Chat", Action::Select(Panel::Chat), model),
+        control("Explorer", Action::Select(Panel::Explorer), model),
+        control("Source", Action::Select(Panel::Source), model),
+        control("Changes", Action::Select(Panel::Changes), model),
+        control("Terminal", Action::Select(Panel::Terminal), model),
+    )).style(|s| s.width(150.).padding(8.).row_gap(4.));
+    let toolbar = h_stack((
+        control("Previous", Action::Previous, model),
+        control("Next", Action::Next, model),
+        control("Refresh", Action::Refresh, model),
+    )).style(|s| s.column_gap(8.));
+    let rows = dyn_stack(
+        move || model.with(|m| m.display().rows.clone()),
+        |row| row.clone(),
+        |row| label(move || row.text.clone()).style(|s| s.padding(8.)),
+    ).style(|s| s.flex_col().width_full());
+    let content = v_stack((
+        label(move || model.with(|m| m.display().panel.label())).style(|s| s.font_size(20.)),
+        toolbar,
+        label(move || model.with(|m| m.display().status())),
+        scroll(rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+    )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.).padding(12.).row_gap(8.));
+    let details = v_stack((
+        label(|| "Context / fixture"),
+        label(move || model.with(|m| m.display().panel.description())),
+        label(move || model.with(|m| format!("Rows retained: {}", m.display().rows.len()))),
+        label(|| "Tokens / GPU / usage: not measured"),
+        label(|| "No product actions enabled"),
+    )).style(|s| s.width(205.).padding(12.).row_gap(8.));
+    v_stack((
+        label(|| "Rust AI · Floem candidate · synthetic fixtures").style(|s| s.padding(12.)),
+        h_stack((nav, content, details)).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+        label(move || if model.with(|m| m.display().panel) == Panel::Terminal {
+            "Terminal playback only"
+        } else { "Offline · read-only laboratory" }).style(|s| s.padding(8.)),
+    )).style(|s| s.width_full().height_full())
+}
+
+fn main() -> io::Result<()> {
+    let model = model_from_args()?;
+    floem::launch(move || shell(model));
+    Ok(())
+}
