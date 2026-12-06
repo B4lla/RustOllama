@@ -32,6 +32,35 @@ class MaintenanceJobs(unittest.TestCase):
         return self.q('claim_check_job',(t,job)).rowcount
     def status(self, job='a', db=None):
         return self.q('check_job_status',(job,),db).fetchone()
+    def test_inventory_keyset_and_all_states_without_mutation(self):
+        self.migrate()
+        for job in ['z', 'c', 'b', 'a', 'd', 'e']:
+            self.queue(job)
+        self.claim('a'); self.q('finish_check_job', ('passed', 120, 'a', 110))
+        self.claim('b'); self.q('finish_check_job', ('failed', 120, 'b', 110))
+        self.q('cancel_check_job', (120, 'c'))
+        self.claim('d'); self.q('recover_check_jobs', (120,))
+        self.claim('e')
+        before = self.db.execute('SELECT * FROM maintenance_job ORDER BY job_id').fetchall()
+        self.assertEqual(self.q('summarize_check_jobs').fetchall(), [(state, 1) for state in ['cancelled','failed','passed','queued','running','unknown']])
+        cursor = ''; observed = []
+        while True:
+            rows = self.q('list_check_jobs', (cursor, 3)).fetchall()
+            observed += [row[0] for row in rows[:2]]
+            if len(rows) <= 2: break
+            cursor = rows[1][0]
+        self.assertEqual(observed, ['a','b','c','d','e','z'])
+        self.assertEqual(self.q('list_check_jobs', ('zz', 3)).fetchall(), [])
+        self.assertEqual(self.db.execute('SELECT * FROM maintenance_job ORDER BY job_id').fetchall(), before)
+    def test_inventory_empty_and_exact_page_boundary(self):
+        self.migrate()
+        self.assertEqual(self.q('summarize_check_jobs').fetchall(), [])
+        self.assertEqual(self.q('list_check_jobs', ('', 17)).fetchall(), [])
+        for i in range(16): self.queue(f'job-{i:02}')
+        self.assertEqual(len(self.q('list_check_jobs', ('', 17)).fetchall()), 16)
+        self.queue('job-16')
+        self.assertEqual(len(self.q('list_check_jobs', ('', 17)).fetchall()), 17)
+        self.assertEqual([r[0] for r in self.q('list_check_jobs', ('job-15', 17)).fetchall()], ['job-16'])
     def test_next_job_is_stable_and_excludes_terminal_ids(self):
         self.migrate()
         for job, time in [('b', 200), ('a', 200), ('old', 100), ('cancelled', 50)]:

@@ -128,3 +128,37 @@ async fn next_check_job_is_stable_and_never_selects_terminal_ids() -> TestResult
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn inventory_is_bounded_and_does_not_recover_or_mutate_jobs() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?, Default::default());
+    assert!(matches!(db.list_check_jobs(None, 0).await, Err(StoreError::InvalidJobPage)));
+    assert!(matches!(db.list_check_jobs(None, 17).await, Err(StoreError::InvalidJobPage)));
+    for i in (0..17).rev() {
+        db.queue_check_job(&JobId::parse(&format!("job-{i:02}"))?, 100).await?;
+    }
+    let first = JobId::parse("job-00")?;
+    db.cancel_check_job(&first, 120).await?;
+    let passed = JobId::parse("job-01")?;
+    db.run_check_job(&passed).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_check_job.sql")).bind(130_i64).bind("job-02").execute(&pool).await?;
+    pool.close().await;
+    let db = Instance::open(dir.path()).await?;
+    let summary = db.summarize_check_jobs().await?;
+    assert_eq!((summary.queued, summary.running, summary.passed, summary.cancelled, summary.unknown), (14, 1, 1, 1, 0));
+    let page = db.list_check_jobs(None, 16).await?;
+    assert_eq!(page.records.len(), 16);
+    assert_eq!(page.records[0].id, first);
+    assert_eq!(page.next, Some(JobId::parse("job-15")?));
+    let last = db.list_check_jobs(page.next.as_ref(), 16).await?;
+    assert_eq!(last.records.len(), 1);
+    assert_eq!(last.records[0].id, JobId::parse("job-16")?);
+    assert!(last.next.is_none());
+    assert_eq!(db.summarize_check_jobs().await?, summary);
+    db.close().await;
+    Ok(())
+}

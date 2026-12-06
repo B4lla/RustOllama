@@ -28,6 +28,24 @@ pub struct CheckJob {
     pub updated_ms: u64,
     pub started_ms: Option<u64>,
 }
+/// Bounded offline inventory, ordered by immutable job ID, not queue priority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckJobRecord { pub id: JobId, pub job: CheckJob }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckJobPage { pub records: Vec<CheckJobRecord>, pub next: Option<JobId> }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CheckJobSummary {
+    pub queued: u64, pub running: u64, pub passed: u64,
+    pub failed: u64, pub cancelled: u64, pub unknown: u64,
+}
+fn decode_job(state: &str, created: i64, updated: i64, started: Option<i64>) -> Result<CheckJob> {
+    let state = CheckJobState::parse(state)?;
+    if updated < created || started.is_some_and(|s| s < created || s > updated)
+        || (started.is_none() != matches!(state, CheckJobState::Queued | CheckJobState::Cancelled)) {
+        return Err(StoreError::Integrity);
+    }
+    Ok(CheckJob { state, created_ms: unsigned(created)?, updated_ms: unsigned(updated)?, started_ms: started.map(unsigned).transpose()? })
+}
 fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
 fn unsigned(value: i64) -> Result<u64> { u64::try_from(value).map_err(|_| StoreError::Integrity) }
 fn now_ms() -> Result<i64> {
@@ -48,15 +66,43 @@ impl Instance {
     pub async fn check_job_status(&self, id: &JobId) -> Result<Option<CheckJob>> {
         let row: Option<(String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/check_job_status.sql"))
             .bind(id.as_str()).fetch_optional(&self.pool).await?;
-        row.map(|(state, created, updated, started)| {
-            let state = CheckJobState::parse(&state)?;
-            if updated < created || started.is_some_and(|s| s < created || s > updated)
-                || (started.is_none() != matches!(state, CheckJobState::Queued | CheckJobState::Cancelled)) {
-                return Err(StoreError::Integrity);
-            }
-            Ok(CheckJob { state, created_ms: unsigned(created)?, updated_ms: unsigned(updated)?, started_ms: started.map(unsigned).transpose()? })
-        }).transpose()
+        row.map(|(state, created, updated, started)| decode_job(&state, created, updated, started)).transpose()
     }
+    /// Offline observation only. A cursor is not a credential or snapshot;
+    /// newly inserted IDs before it require a fresh scan from the beginning.
+    pub async fn list_check_jobs(&self, after: Option<&JobId>, limit: u32) -> Result<CheckJobPage> {
+        if !(1..=16).contains(&limit) { return Err(StoreError::InvalidJobPage); }
+        let rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/list_check_jobs.sql"))
+            .bind(after.map_or("", JobId::as_str)).bind(i64::from(limit) + 1).fetch_all(&self.pool).await?;
+        let mut records: Vec<CheckJobRecord> = rows.into_iter().map(|(id, state, created, updated, started)| {
+            Ok(CheckJobRecord { id: JobId::parse(&id).map_err(|_| StoreError::Integrity)?, job: decode_job(&state, created, updated, started)? })
+        }).collect::<Result<Vec<_>>>()?;
+        let next = if records.len() > limit as usize {
+            records.pop();
+            Some(records.last().ok_or(StoreError::Integrity)?.id.clone())
+        } else { None };
+        Ok(CheckJobPage { records, next })
+    }
+    /// One statement, fixed six-state output, no execution or recovery effect.
+    pub async fn summarize_check_jobs(&self) -> Result<CheckJobSummary> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(include_str!("../queries/summarize_check_jobs.sql"))
+            .fetch_all(&self.pool).await?;
+        let mut summary = CheckJobSummary::default();
+        for (state, count) in rows {
+            let count = unsigned(count)?;
+            match CheckJobState::parse(&state)? {
+                CheckJobState::Queued => summary.queued = count,
+                CheckJobState::Running => summary.running = count,
+                CheckJobState::Passed => summary.passed = count,
+                CheckJobState::Failed => summary.failed = count,
+                CheckJobState::Cancelled => summary.cancelled = count,
+                CheckJobState::Unknown => summary.unknown = count,
+            }
+        }
+        if summary.running > 1 { return Err(StoreError::Integrity); }
+        Ok(summary)
+    }
+
     /// Only queued jobs may be cancelled. There is no interrupt claim for the
     /// SQLite worker: an in-flight check cannot be reported as cancelled.
     pub async fn cancel_check_job(&self, id: &JobId, at_ms: u64) -> Result<()> {

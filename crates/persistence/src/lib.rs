@@ -21,7 +21,7 @@ pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
-pub use maintenance::{CheckJob, CheckJobState};
+pub use maintenance::{CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
@@ -48,6 +48,7 @@ pub enum StoreError {
     ReplayGrant,
     RunBinding,
     JobTransition,
+    InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
     SessionUnavailable,
@@ -78,6 +79,7 @@ impl fmt::Display for StoreError {
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences or tombstones present"),
+            Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
