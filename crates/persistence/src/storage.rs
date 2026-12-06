@@ -1,7 +1,8 @@
 use crate::{Result, StoreError};
 use fs2::FileExt;
 use sqlx::{SqliteConnection, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
-use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
+use std::{fs::{self, File, OpenOptions}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
+use sha2::{Digest, Sha256};
 
 pub(crate) const SCHEMA: i64 = 11;
 const MIGRATION_11: &str = include_str!("../migrations/0011_maintenance_history.sql");
@@ -160,6 +161,72 @@ fn require_no_companions(path: &Path) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
+    Ok(())
+}
+
+// Observational seal of a trusted standalone fixture, not a MAC or a
+// guarantee against a malicious same-UID writer. Hash only the initial length;
+// a growing input cannot keep the reader alive indefinitely.
+#[derive(Debug, PartialEq, Eq)]
+struct SourceStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
+    reject_link(meta)?;
+    if !meta.is_file() { return Err(StoreError::UnsafePath); }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    if meta.nlink() != 1 { return Err(StoreError::UnsafePath); }
+    #[cfg(target_os = "linux")]
+    check_linux_regular(meta, local_uid()?)?;
+    Ok(SourceStamp {
+        len: meta.len(), modified: meta.modified()?,
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+    })
+}
+#[derive(Debug, PartialEq, Eq)]
+struct SourceSeal { stamp: SourceStamp, digest: [u8; 32] }
+fn seal_source(path: &Path) -> Result<SourceSeal> {
+    require_no_companions(path)?;
+    let before = source_stamp(&fs::symlink_metadata(path)?)?;
+    let mut file = File::open(path)?;
+    if source_stamp(&file.metadata()?)? != before { return Err(StoreError::SourceChanged); }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = before.len;
+    while remaining > 0 {
+        let chunk = remaining.min(buffer.len() as u64) as usize;
+        let read = file.read(&mut buffer[..chunk])?;
+        if read == 0 { return Err(StoreError::SourceChanged); }
+        hasher.update(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    if file.read(&mut buffer[..1])? != 0
+        || source_stamp(&file.metadata()?)? != before
+        || source_stamp(&fs::symlink_metadata(path)?)? != before {
+        return Err(StoreError::SourceChanged);
+    }
+    require_no_companions(path)?;
+    Ok(SourceSeal { stamp: before, digest: hasher.finalize().into() })
+}
+fn verify_source(path: &Path, expected: &SourceSeal) -> Result<()> {
+    if &seal_source(path)? != expected { return Err(StoreError::SourceChanged); }
+    Ok(())
+}
+
+/// The file is already published at this point. Do not retry by replacing it
+/// or report that the operation was rolled back if the directory sync fails.
+fn sync_published_parent(parent: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    File::open(parent).and_then(|directory| directory.sync_all())
+        .map_err(StoreError::PublicationDurabilityUnknown)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = parent; // No directory durability guarantee on other platforms.
     Ok(())
 }
 
@@ -350,6 +417,7 @@ impl Instance {
         if entries.len() != 1 { return Err(StoreError::Integrity); }
         OpenOptions::new().read(true).write(true).open(staged_path)?.sync_all()?;
         staged.persist_noclobber(&path).map_err(|error| error.error)?;
+        sync_published_parent(dir)?;
         // If opening WAL fails after publication, the valid database remains;
         // the operator can retry open/status, not replace it with a new DB.
         let pool = connect(&path, false).await?;
@@ -459,7 +527,10 @@ impl Instance {
         if fs::canonicalize(parent)? == fs::canonicalize(&self.directory)? {
             return Err(StoreError::UnsafePath);
         }
-        snapshot(&self.pool, destination, false).await
+        // Use the same nonblocking lease in the destination directory: a
+        // restore or another cooperating writer cannot race publication.
+        let _destination_lease = lease(parent)?;
+        prepare_snapshot(&self.pool, destination, false).await?.publish(destination)
     }
     pub async fn close(self) { self.pool.close().await; }
 }
@@ -484,7 +555,22 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) -> Result<()> {
+struct PreparedSnapshot {
+    // Drop the temporary file before its owned directory on error.
+    temporary: tempfile::TempPath,
+    _staging: tempfile::TempDir,
+}
+impl PreparedSnapshot {
+    fn publish(self, destination: &Path) -> Result<()> {
+        let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
+        private_directory(parent)?;
+        require_no_companions(destination)?;
+        self.temporary.persist_noclobber(destination).map_err(|error| error.error)?;
+        sync_published_parent(parent)
+    }
+}
+
+async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) -> Result<PreparedSnapshot> {
     fixture_snapshot_guard(pool).await?;
     let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(parent)?;
@@ -561,9 +647,7 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
     }
     if !regular_if_exists(path)? { return Err(StoreError::Integrity); }
     OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
-    require_no_companions(destination)?;
-    temporary.persist_noclobber(destination).map_err(|error| error.error)?;
-    Ok(())
+    Ok(PreparedSnapshot { temporary, _staging: staging })
 }
 
 /// Restore only into an empty, private, leased directory; never replace a DB.
@@ -573,13 +657,42 @@ pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
     ensure_new_db(dir)?;
     let source_parent = source.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(source_parent)?;
+    if fs::canonicalize(source_parent)? == fs::canonicalize(dir)? {
+        return Err(StoreError::UnsafePath);
+    }
+    let _source_lease = lease(source_parent)?;
     if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
-    require_no_companions(source)?;
+    let seal = seal_source(source)?;
     let source_pool = connect(source, true).await?;
+    let destination = dir.join(DATABASE);
     let result = async {
         integrity(&source_pool).await?;
-        snapshot(&source_pool, &dir.join(DATABASE), true).await
+        prepare_snapshot(&source_pool, &destination, true).await
     }.await;
     source_pool.close().await;
-    result
+    let prepared = result?;
+    // Verify the source again only after SQLite has released its handles.
+    // The isolated candidate remains unpublished until both checks succeed.
+    verify_source(source, &seal)?;
+    prepared.publish(&destination)
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn seal_detects_same_length_change_and_companion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        private_staging(dir.path())?;
+        let path = dir.path().join("fixture");
+        fs::write(&path, b"one")?;
+        let seal = seal_source(&path)?;
+        verify_source(&path, &seal)?;
+        fs::write(&path, b"two")?;
+        assert!(matches!(verify_source(&path, &seal), Err(StoreError::SourceChanged)));
+        fs::write(dir.path().join("fixture-wal"), b"")?;
+        assert!(matches!(seal_source(&path), Err(StoreError::UnsafePath)));
+        Ok(())
+    }
 }

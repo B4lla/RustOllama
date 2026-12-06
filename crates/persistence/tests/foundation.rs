@@ -189,7 +189,8 @@ async fn snapshot_refuses_destination_companions_without_touching_them() -> Test
         fs::remove_file(sidecar)?;
     }
     db.backup(&destination).await?;
-    assert_eq!(fs::read_dir(copies.path())?.count(), 1);
+    assert_eq!(fs::read_dir(copies.path())?.count(), 2);
+    assert!(copies.path().join("instance.lock").is_file());
     db.close().await;
     Ok(())
 }
@@ -256,5 +257,26 @@ async fn storage_rejects_writable_shared_lease_database_and_sidecars() -> TestRe
     assert_eq!(fs::read(&sidecar)?, b"sentinel");
     fs::remove_file(sidecar)?;
     Instance::open(dir.path()).await?.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_and_restore_refuse_busy_peer_directory() -> TestResult {
+    let source = private_dir()?;
+    let copies = private_dir()?;
+    let target = private_dir()?;
+    let db = Instance::initialize(source.path()).await?;
+    let peer = Instance::initialize(copies.path()).await?;
+    let file = copies.path().join("snapshot.sqlite3");
+    assert!(matches!(db.backup(&file).await, Err(StoreError::Busy)));
+    assert!(!file.exists());
+    peer.close().await;
+    db.backup(&file).await?;
+    let peer = Instance::open(copies.path()).await?;
+    assert!(matches!(restore_new(&file, target.path()).await, Err(StoreError::Busy)));
+    assert!(!target.path().join("state.sqlite3").exists());
+    peer.close().await;
+    restore_new(&file, target.path()).await?;
+    db.close().await;
     Ok(())
 }
