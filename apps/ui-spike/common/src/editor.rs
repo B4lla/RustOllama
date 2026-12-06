@@ -1,6 +1,7 @@
 //! Memory-only, bounded text buffers for the native UI fixture. No save API.
 use super::{Source, MAX_LINE_BYTES, search::{Search, SourceToken, line_count}};
 use std::ops::Range;
+use crate::input::{self, Selection, Key, Input};
 
 pub const MAX_TABS: usize = 8;
 pub const MAX_BUFFER_BYTES: usize = 64 * 1024;
@@ -125,6 +126,8 @@ pub(crate) struct Tab {
     pub search: Option<Search>,
     pub selected_line: Option<usize>,
     search_generation: u64,
+    pub selection: Selection,
+    pub input: Input,
 }
 impl Tab {
     pub fn token(&self) -> SourceToken { SourceToken { tab: self.id, revision: self.revision } }
@@ -137,6 +140,11 @@ impl Tab {
         let generation = self.search_generation.checked_add(1).ok_or(EditError::Limit)?;
         let search = Search::new(buffer.text(), query, generation)?;
         self.selected_line = search.current().map(|m| m.line);
+        if let Some(found) = search.current() {
+            if let Some(start) = input::line_start(buffer.text(), found.line) {
+                self.selection = Selection { anchor: start+found.start, head: start+found.end };
+            }
+        }
         self.search_generation = generation;
         self.search = Some(search);
         Ok(self.selected_line)
@@ -146,11 +154,72 @@ impl Tab {
         let count = self.lines().ok_or(EditError::ReadOnly)?;
         if line == 0 || line > count { return Err(EditError::InvalidRange); }
         self.selected_line = Some(line);
+        if let Content::Text(buffer) = &self.content {
+            if let Some(start) = input::line_start(buffer.text(), line) { self.selection = Selection::collapsed(start); }
+        }
         Ok(())
     }
     fn clear_navigation(&mut self) {
         self.search = None;
         self.selected_line = None;
+        self.selection = Selection::default();
+        self.input.reset();
+    }
+    pub fn selection_text(&self) -> Option<&str> {
+        let Content::Text(buffer) = &self.content else { return None; };
+        let r = self.selection.range();
+        if r.is_empty() { return None; }
+        buffer.text().get(r)
+    }
+    pub fn cursor_status(&self) -> Option<(usize, usize, String)> {
+        let Content::Text(buffer) = &self.content else { return None; };
+        let text = buffer.text();
+        if !self.selection.valid(text) { return None; }
+        Some((self.selection.head, self.selection.range().len(), input::cursor_line(text, self.selection)))
+    }
+    pub fn keyboard_edit(&mut self, token: SourceToken, key: Key<'_>) -> Result<usize, EditError> {
+        if self.token() != token { return Err(EditError::Stale); }
+        let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
+        let text = buffer.text();
+        if !self.selection.valid(text) { return Err(EditError::InvalidRange); }
+        let range = self.selection.range();
+        match key {
+            Key::Move(motion, extend) => self.selection = self.selection.moved(text, motion, extend),
+            Key::SelectAll => self.selection = Selection { anchor: 0, head: text.len() },
+            Key::Escape => self.selection = Selection::collapsed(self.selection.head),
+            Key::Insert(value) | Key::Paste(value) => {
+                let at = range.start.checked_add(value.len()).ok_or(EditError::Limit)?;
+                self.replace(token.revision, range, value)?;
+                self.selection = Selection::collapsed(at);
+            }
+            Key::Enter => {
+                let at = range.start + 1;
+                self.replace(token.revision, range, "\n")?;
+                self.selection = Selection::collapsed(at);
+            }
+            Key::Backspace | Key::Delete | Key::Cut => {
+                let range = if key == Key::Cut { range } else { self.selection.deletion(text, key == Key::Backspace) };
+                let at = range.start;
+                self.replace(token.revision, range, "")?;
+                self.selection = Selection::collapsed(at);
+            }
+            Key::Undo | Key::Redo => {
+                let command = input::history_command(key).ok_or(EditError::InvalidRange)?;
+                self.edit(token.revision, command)?;
+            }
+            _ => return Err(EditError::InvalidQuery),
+        }
+        let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
+        let line = input::page_line(buffer.text(), self.selection.head);
+        self.selected_line = Some(line);
+        Ok(line)
+    }
+    pub fn select_match(&mut self, found: crate::Match) {
+        if let Content::Text(buffer) = &self.content {
+            if let Some(start) = input::line_start(buffer.text(), found.line) {
+                self.selection = Selection { anchor: start+found.start, head: start+found.end };
+            }
+        }
     }
     pub fn dirty(&self) -> bool {
         matches!(&self.content, Content::Text(b) if b.dirty())
@@ -214,7 +283,7 @@ impl Tabs {
         if self.get(source).is_some() { return Ok(()); }
         if !self.can_open(source) { return Err(EditError::Limit); }
         self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
-        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0 });
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), input: Input::default() });
         Ok(())
     }
     pub fn close(&mut self, id: u64) -> Result<Option<Source>, EditError> {

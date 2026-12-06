@@ -54,6 +54,7 @@ pub enum Text {
     CloseTab,
     OverviewHelp,
     ChatHelp,
+    CursorByte, SelectedBytes, KeyboardEditor, KeyboardHint,
     ChatUser, ChatAssistant, ChatRendered, ChatSource, ChatFirst, ChatLast, ChatTotal, ChatFallback,
     ExplorerHelp,
     SourceHelp,
@@ -92,6 +93,14 @@ pub enum Text {
 impl Text {
     pub const fn get(self, locale: Locale) -> &'static str {
         match (self, locale) {
+            (Self::CursorByte, Locale::En) => "Cursor byte",
+            (Self::CursorByte, Locale::Es) => "Byte del cursor",
+            (Self::SelectedBytes, Locale::En) => "Selected bytes",
+            (Self::SelectedBytes, Locale::Es) => "Bytes seleccionados",
+            (Self::KeyboardEditor, Locale::En) => "Focus keyboard editor",
+            (Self::KeyboardEditor, Locale::Es) => "Activar editor por teclado",
+            (Self::KeyboardHint, Locale::En) => "Ctrl/Command+F find · +G line · Esc cancel · Tab leaves",
+            (Self::KeyboardHint, Locale::Es) => "Ctrl/Command+F buscar · +G línea · Esc cancelar · Tab sale",
             (Self::ChatUser, Locale::En) => "User",
             (Self::ChatUser, Locale::Es) => "Usuario",
             (Self::ChatAssistant, Locale::En) => "Assistant",
@@ -363,7 +372,7 @@ mod tests {
     }
     #[test]
     fn catalog_has_nonempty_strings_in_both_languages() {
-        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
+        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
             assert!(!key.get(Locale::En).is_empty());
             assert!(!key.get(Locale::Es).is_empty());
         }

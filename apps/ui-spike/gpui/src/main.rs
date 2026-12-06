@@ -1,9 +1,30 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
-use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight};
+use ai_ui_spike_common::{Action, Key, keyboard, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem};
 use std::{cell::Cell, io, rc::Rc};
 
-struct Shell { model: Model }
+struct Shell { model: Model, editor_focus: FocusHandle }
+
+impl Shell {
+    fn editor_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(token) = self.model.source_token() else { return; };
+        let k = &event.keystroke;
+        let m = k.modifiers;
+        let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        let handled = match key {
+            Key::Copy | Key::Cut => {
+                if let Some(text) = self.model.selected_text(token) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key == Key::Cut { self.model.keyboard_input(token, Key::Cut) } else { true }
+                } else { false }
+            }
+            Key::PasteRequest => cx.read_from_clipboard().and_then(|item| item.text())
+                .is_some_and(|text| self.model.keyboard_input(token, Key::Paste(&text))),
+            _ => self.model.keyboard_input(token, key),
+        };
+        if handled { cx.stop_propagation(); cx.notify(); }
+    }
+}
 
 fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
     selected: bool, palette: Palette, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
@@ -114,6 +135,20 @@ impl Render for Shell {
             }
             chat_toolbar = chat_toolbar.child(self.model.chat_status());
         }
+        let mut keyboard_editor = div().flex().flex_col().gap(px(SPACE_SMALL));
+        if self.model.source_token().is_some() {
+            keyboard_editor = keyboard_editor.child(div().id("keyboard-editor")
+                .track_focus(&self.editor_focus).p(px(SPACE)).rounded(px(CONTROL_RADIUS))
+                .border_1().border_color(rgb(palette.border))
+                .bg(rgb(palette.control))
+                .child(locale.text(Text::KeyboardEditor))
+                .child(div().child(self.model.input_status()))
+                .child(div().text_color(rgb(palette.muted)).child(locale.text(Text::KeyboardHint)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
+                    window.focus(&this.editor_focus);
+                }))
+                .on_key_down(cx.listener(Self::editor_key)));
+        }
         let mut tabs = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Source {
             for tab in self.model.tabs() {
@@ -215,6 +250,7 @@ impl Render for Shell {
             .child(chat_toolbar)
             .child(tabs)
             .child(edits)
+            .child(keyboard_editor)
             .child(search)
             .child(self.model.search_status_for(locale))
             .child(self.model.editor_status_for(locale))
@@ -246,7 +282,7 @@ fn main() -> io::Result<()> {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() { cx.quit(); }
         }).detach();
-        match cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|_| Shell { model })) {
+        match cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|cx| Shell { model, editor_focus: cx.focus_handle() })) {
             Ok(_) => cx.activate(true),
             Err(error) => {
                 eprintln!("GPUI window creation failed: {error}");

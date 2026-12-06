@@ -15,6 +15,8 @@ pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, S
 mod diff;
 pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump};
 use diff::Diff;
+mod input;
+pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
 mod chat_index;
@@ -371,6 +373,62 @@ impl Model {
         let tab = self.tabs.get(self.source)?;
         matches!(&tab.content, Content::Text(_)).then(|| tab.token())
     }
+    pub fn input_mode(&self) -> Option<InputMode> {
+        self.source_token()?;
+        Some(self.tabs.get(self.source)?.input.mode)
+    }
+    pub fn input_status(&self) -> String {
+        if self.source_token().is_none() { return String::new(); }
+        let Some(tab) = self.tabs.get(self.source) else { return String::new(); };
+        match tab.input.mode {
+            InputMode::Find => format!("{}: {}│", self.text(Text::Find), tab.input.draft),
+            InputMode::Line => format!("{}: {}│", self.text(Text::Line), tab.input.draft),
+            InputMode::Edit => tab.cursor_status().map_or_else(String::new, |(head, size, line)|
+                format!("{} {head} · {} {size}\n{line}", self.text(Text::CursorByte), self.text(Text::SelectedBytes))),
+        }
+    }
+    pub fn selected_text(&self, token: SourceToken) -> Option<String> {
+        if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit) { return None; }
+        self.tabs.get(self.source)?.selection_text().map(str::to_owned)
+    }
+    pub fn keyboard_input(&mut self, token: SourceToken, key: Key<'_>) -> bool {
+        if self.source_token() != Some(token) { return false; }
+        match self.apply_keyboard(token, key) {
+            Ok(handled) => { self.notice = None; handled }
+            Err(error) => { self.notice = Some(Notice::EditRejected(error)); true }
+        }
+    }
+    fn apply_keyboard(&mut self, token: SourceToken, key: Key<'_>) -> Result<bool, EditError> {
+        let tab = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
+        match key {
+            Key::Find => { tab.input.open(InputMode::Find); return Ok(true); }
+            Key::Line => { tab.input.open(InputMode::Line); return Ok(true); }
+            _ => {}
+        }
+        if tab.input.mode != InputMode::Edit {
+            match key {
+                Key::Insert(value) | Key::Paste(value) => tab.input.insert(value)?,
+                Key::Backspace => { let _ = tab.input.draft.pop(); }
+                Key::Escape => tab.input.reset(),
+                Key::Enter => {
+                    let mode = tab.input.mode;
+                    let draft = tab.input.draft.clone();
+                    match mode {
+                        InputMode::Find => self.find_text(token, &draft)?,
+                        InputMode::Line => self.goto_line(token, draft.parse::<usize>().map_err(|_| EditError::InvalidRange)?)?,
+                        InputMode::Edit => return Ok(false),
+                    }
+                    if let Some(tab) = self.tabs.get_mut(self.source) { tab.input.reset(); }
+                }
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
+        if matches!(key, Key::Copy | Key::PasteRequest) { return Ok(false); }
+        let line = tab.keyboard_edit(token, key)?;
+        self.update_display(Panel::Source, (line - 1) / PAGE_SIZE * PAGE_SIZE, false);
+        Ok(true)
+    }
     pub fn find_action(&self, query: FixtureQuery) -> Option<Action> {
         Some(Action::Find { token: self.source_token()?, query })
     }
@@ -398,7 +456,7 @@ impl Model {
         if query.is_empty() { selected } else if selected.is_empty() { query } else { format!("{query} · {selected}") }
     }
     /// Arbitrary literal text is supported by the model. The lab adapters
-    /// currently use explicit preset terms, not native text entry.
+    /// also expose keyboard entry through the focused laboratory editor.
     pub fn find_text(&mut self, token: SourceToken, query: &str) -> Result<(), EditError> {
         if self.source_token() != Some(token) { return Err(EditError::Stale); }
         let tab = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
@@ -518,6 +576,7 @@ impl Model {
                 if search.generation != generation || search.selected != selected { return false; }
                 let Some(found) = search.step(forward) else { return false; };
                 tab.selected_line = Some(found.line);
+                tab.select_match(found);
                 (Panel::Source, (found.line - 1) / PAGE_SIZE * PAGE_SIZE)
             }
             Action::ClearFind { token, generation } if self.source_token() == Some(token) => {
@@ -869,6 +928,60 @@ mod tests {
         let row = message_row(0, r#"{"id":0,"role":"user","text":"código 日本語\nline 2"}"#.to_owned())?;
         assert_eq!(row.text, "user · 1\ncódigo 日本語\nline 2");
         assert_eq!(terminal_row(0, "\x1b[32mINFO\x1b[0m".to_owned())?.text, "00001  INFO");
+        Ok(())
+    }
+
+    #[test]
+    fn native_keyboard_edits_search_line_and_rejects_stale_tokens() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        fs::write(root.join("tree/dir-000/file-000.rs"), "é alpha\n日本語 beta\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::ToggleFolder(0)));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        let token = m.source_token().ok_or_else(|| invalid("missing source token"))?;
+        assert!(m.keyboard_input(token, Key::Move(Motion::Right, true)));
+        assert_eq!(m.selected_text(token).as_deref(), Some("é"));
+        assert!(m.keyboard_input(token, Key::Insert("x")));
+        assert!(!m.keyboard_input(token, Key::Insert("stale")));
+        let token = m.source_token().ok_or_else(|| invalid("missing revised token"))?;
+        assert!(m.keyboard_input(token, Key::Find));
+        assert!(m.keyboard_input(token, Key::Insert("日本語")));
+        assert!(m.keyboard_input(token, Key::Enter));
+        assert_eq!(m.selected_text(token).as_deref(), Some("日本語"));
+        assert!(m.keyboard_input(token, Key::Line));
+        assert!(m.keyboard_input(token, Key::Insert("1")));
+        assert!(m.keyboard_input(token, Key::Enter));
+        assert!(m.input_status().contains("│x alpha"));
+        assert!(m.keyboard_input(token, Key::Undo));
+        assert!(m.input_status().contains("│é alpha"));
+        assert_eq!(fs::read_to_string(root.join("tree/dir-000/file-000.rs"))?, "é alpha\n日本語 beta\n");
+        Ok(())
+    }
+
+    #[test]
+    fn native_keyboard_invalid_draft_and_read_only_are_safe() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        fs::write(root.join("tree/dir-000/file-000.rs"), "one\n")?;
+        fs::write(root.join("large.rs"), "read only\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::ToggleFolder(0)));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
+        assert!(m.keyboard_input(token, Key::Line));
+        assert!(m.keyboard_input(token, Key::Insert("99")));
+        assert!(m.keyboard_input(token, Key::Enter));
+        assert_eq!(m.input_mode(), Some(InputMode::Line));
+        assert!(m.input_status().contains("99"));
+        assert!(m.keyboard_input(token, Key::Escape));
+        assert!(m.dispatch(Action::OpenLargeSource));
+        assert!(m.source_token().is_none());
+        assert!(!m.keyboard_input(token, Key::Insert("wrong")));
         Ok(())
     }
 

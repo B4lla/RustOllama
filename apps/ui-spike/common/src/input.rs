@@ -1,0 +1,183 @@
+//! Shared keyboard editing semantics; no OS events or clipboard access here.
+use crate::{EditCommand, EditError, MAX_QUERY_BYTES};
+use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMode { #[default] Edit, Find, Line }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion { Left, Right, Up, Down, Home, End, DocumentStart, DocumentEnd }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key<'a> {
+    Insert(&'a str), Paste(&'a str), Move(Motion, bool), Backspace, Delete,
+    SelectAll, Undo, Redo, Find, Line, Enter, Escape, Copy, Cut, PasteRequest,
+}
+
+pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: bool, alt: bool) -> Option<Key<'a>> {
+    if alt { return None; }
+    if primary {
+        return match name.to_ascii_lowercase().as_str() {
+            "a" => Some(Key::SelectAll), "c" => Some(Key::Copy), "x" => Some(Key::Cut),
+            "v" => Some(Key::PasteRequest), "f" => Some(Key::Find), "g" => Some(Key::Line),
+            "z" if shift => Some(Key::Redo), "z" => Some(Key::Undo), "y" => Some(Key::Redo),
+            "home" => Some(Key::Move(Motion::DocumentStart, shift)),
+            "end" => Some(Key::Move(Motion::DocumentEnd, shift)),
+            _ => None,
+        };
+    }
+    match name {
+        "left" => Some(Key::Move(Motion::Left, shift)), "right" => Some(Key::Move(Motion::Right, shift)),
+        "up" => Some(Key::Move(Motion::Up, shift)), "down" => Some(Key::Move(Motion::Down, shift)),
+        "home" => Some(Key::Move(Motion::Home, shift)), "end" => Some(Key::Move(Motion::End, shift)),
+        "backspace" => Some(Key::Backspace), "delete" => Some(Key::Delete),
+        "enter" => Some(Key::Enter), "escape" => Some(Key::Escape),
+        "tab" => None, // keep keyboard focus traversal
+        _ => text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).map(Key::Insert),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Selection { pub anchor: usize, pub head: usize }
+impl Selection {
+    pub fn range(self) -> Range<usize> { self.anchor.min(self.head)..self.anchor.max(self.head) }
+    pub fn collapsed(at: usize) -> Self { Self { anchor: at, head: at } }
+    pub fn valid(self, text: &str) -> bool {
+        self.anchor <= text.len() && self.head <= text.len()
+            && text.is_char_boundary(self.anchor) && text.is_char_boundary(self.head)
+    }
+    pub fn moved(self, text: &str, motion: Motion, extend: bool) -> Self {
+        let range = self.range();
+        let head = if !extend && !range.is_empty() && motion == Motion::Left { range.start }
+            else if !extend && !range.is_empty() && motion == Motion::Right { range.end }
+            else { target(text, self.head, motion) };
+        Self { anchor: if extend { self.anchor } else { head }, head }
+    }
+    pub fn deletion(self, text: &str, backwards: bool) -> Range<usize> {
+        let range = self.range();
+        if !range.is_empty() { return range; }
+        if backwards { previous(text, self.head)..self.head } else { self.head..next(text, self.head) }
+    }
+}
+fn previous(text: &str, at: usize) -> usize {
+    if text[..at].ends_with("\r\n") { return at-2; }
+    text[..at].char_indices().next_back().map_or(0, |(i,_)| i)
+}
+fn next(text: &str, at: usize) -> usize {
+    if text[at..].starts_with("\r\n") { return at+2; }
+    at + text[at..].chars().next().map_or(0, char::len_utf8)
+}
+fn start_of(text: &str, at: usize) -> usize { text[..at].rfind('\n').map_or(0, |i| i+1) }
+fn end_of(text: &str, at: usize) -> usize {
+    let end = text[at..].find('\n').map_or(text.len(), |i| at+i);
+    if end > at && text.as_bytes()[end-1] == b'\r' { end-1 } else { end }
+}
+fn at_column(text: &str, start: usize, column: usize) -> usize {
+    let end = end_of(text, start);
+    text[start..end].char_indices().nth(column).map_or(end, |(i,_)| start+i)
+}
+fn target(text: &str, at: usize, motion: Motion) -> usize {
+    let start = start_of(text, at);
+    let column = text[start..at].chars().count();
+    match motion {
+        Motion::Left => previous(text, at), Motion::Right => next(text, at),
+        Motion::Home => start, Motion::End => end_of(text, at),
+        Motion::DocumentStart => 0, Motion::DocumentEnd => text.len(),
+        Motion::Up if start > 0 => at_column(text, start_of(text, start-1), column),
+        Motion::Down => text[at..].find('\n').map_or(at, |i| at_column(text, at+i+1, column)),
+        _ => at,
+    }
+}
+pub(crate) fn line_start(text: &str, line: usize) -> Option<usize> {
+    if line == 0 { return None; }
+    if line == 1 { return Some(0); }
+    text.match_indices('\n').nth(line-2).map(|(i,_)| i+1)
+}
+pub(crate) fn page_line(text: &str, head: usize) -> usize {
+    let actual = text[..head].bytes().filter(|&b| b == b'\n').count()+1;
+    actual.min(crate::search::line_count(text).max(1))
+}
+pub(crate) fn cursor_line(text: &str, selection: Selection) -> String {
+    let at = selection.head;
+    let start = start_of(text, at);
+    let end = end_of(text, at).max(at);
+    format!("{}│{}", &text[start..at], &text[at..end])
+}
+
+#[derive(Default)]
+pub(crate) struct Input {
+    pub mode: InputMode,
+    pub draft: String,
+}
+impl Input {
+    pub fn reset(&mut self) { self.mode = InputMode::Edit; self.draft.clear(); }
+    pub fn open(&mut self, mode: InputMode) { self.mode = mode; self.draft.clear(); }
+    pub fn insert(&mut self, value: &str) -> Result<(), EditError> {
+        if self.mode == InputMode::Edit || value.chars().any(char::is_control)
+            || (self.mode == InputMode::Line && !value.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(EditError::InvalidQuery);
+        }
+        let max = if self.mode == InputMode::Line { 10 } else { MAX_QUERY_BYTES };
+        if value.len() > max - self.draft.len() { return Err(EditError::Limit); }
+        self.draft.push_str(value);
+        Ok(())
+    }
+}
+pub(crate) fn history_command(key: Key<'_>) -> Option<EditCommand> {
+    match key { Key::Undo => Some(EditCommand::Undo), Key::Redo => Some(EditCommand::Redo), _ => None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unicode_crlf_motion_and_deletion() {
+        let t = "aé\r\n日";
+        let s = Selection::collapsed(3);
+        assert_eq!(s.moved(t, Motion::Right, false).head, 5);
+        assert_eq!(s.deletion(t, true), 1..3);
+        assert_eq!(s.deletion(t, false), 3..5);
+        assert_eq!(Selection::collapsed(5).moved(t, Motion::Left, false).head, 3);
+    }
+    #[test]
+    fn reversed_selection_and_collapse() {
+        let s = Selection::collapsed(4).moved("abcd", Motion::Left, true);
+        assert_eq!(s.range(), 3..4);
+        assert_eq!(s.moved("abcd", Motion::Right, false), Selection::collapsed(4));
+        assert_eq!(s.moved("abcd", Motion::Left, false), Selection::collapsed(3));
+    }
+    #[test]
+    fn vertical_navigation_and_trailing_line() {
+        let t = "abc\né\n";
+        let s = Selection::collapsed(2).moved(t, Motion::Down, false);
+        assert_eq!(s.head, 6);
+        assert_eq!(s.moved(t, Motion::Down, false).head, 7);
+        assert_eq!(page_line(t, 7), 2);
+        assert_eq!(cursor_line(t, Selection::collapsed(7)), "│");
+        assert_eq!(line_start(t, 2), Some(4));
+    }
+    #[test]
+    fn keymap_keeps_tab_and_unknown_modifiers_unhandled() {
+        assert_eq!(keyboard("tab", Some("\t"), false, false, false), None);
+        assert_eq!(keyboard("f", Some("f"), false, true, false), Some(Key::Find));
+        assert_eq!(keyboard("z", None, true, true, false), Some(Key::Redo));
+        assert_eq!(keyboard("x", Some("x"), false, false, true), None);
+        assert_eq!(keyboard("é", Some("é"), false, false, false), Some(Key::Insert("é")));
+    }
+    #[test]
+    fn bounded_drafts_are_validated_without_mutation() {
+        let mut d = Input::default();
+        d.open(InputMode::Line);
+        assert!(d.insert("abc").is_err());
+        assert_eq!(d.draft, "");
+        assert!(d.insert("123").is_ok());
+        assert!(d.insert("12345678").is_err());
+        assert_eq!(d.draft, "123");
+        d.open(InputMode::Find);
+        assert!(d.insert(&"a".repeat(MAX_QUERY_BYTES+1)).is_err());
+        assert!(d.insert("日本語").is_ok());
+        d.reset();
+        assert_eq!(d.mode, InputMode::Edit);
+        assert!(d.draft.is_empty());
+    }
+}

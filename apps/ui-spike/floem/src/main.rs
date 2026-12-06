@@ -1,7 +1,9 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
 use floem::{
-    IntoView,
+    IntoView, Clipboard,
+    event::{Event, EventListener, EventPropagation},
+    keyboard::{Key, NamedKey, Modifiers},
     prelude::Color,
     reactive::{RwSignal, SignalWith, SignalUpdate},
     views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack},
@@ -99,6 +101,54 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
     )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
 }
 
+fn editor_event(event: &Event, model: RwSignal<Model>) -> EventPropagation {
+    let Event::KeyDown(event) = event else { return EventPropagation::Continue; };
+    let Some(token) = model.with(|m| m.source_token()) else { return EventPropagation::Continue; };
+    let (name, text) = match &event.key.logical_key {
+        Key::Character(s) => (s.as_str(), Some(s.as_str())),
+        Key::Named(NamedKey::ArrowLeft) => ("left", None),
+        Key::Named(NamedKey::ArrowRight) => ("right", None),
+        Key::Named(NamedKey::ArrowUp) => ("up", None),
+        Key::Named(NamedKey::ArrowDown) => ("down", None),
+        Key::Named(NamedKey::Home) => ("home", None),
+        Key::Named(NamedKey::End) => ("end", None),
+        Key::Named(NamedKey::Backspace) => ("backspace", None),
+        Key::Named(NamedKey::Delete) => ("delete", None),
+        Key::Named(NamedKey::Enter) => ("enter", None),
+        Key::Named(NamedKey::Escape) => ("escape", None),
+        _ => return EventPropagation::Continue,
+    };
+    let modifiers = event.modifiers;
+    let Some(key) = keyboard(name, text, modifiers.contains(Modifiers::SHIFT),
+        modifiers.intersects(Modifiers::CONTROL | Modifiers::META),
+        modifiers.intersects(Modifiers::ALT | Modifiers::ALTGR)) else { return EventPropagation::Continue; };
+    let handled = match key {
+        EditorKey::Copy | EditorKey::Cut => {
+            if let Some(text) = model.with(|m| m.selected_text(token)) {
+                if Clipboard::set_contents(text).is_err() { false }
+                else if key == EditorKey::Cut {
+                    let mut handled = false;
+                    model.update(|m| handled = m.keyboard_input(token, EditorKey::Cut));
+                    handled
+                } else { true }
+            } else { false }
+        }
+        EditorKey::PasteRequest => {
+            let mut handled = false;
+            if let Ok(text) = Clipboard::get_contents() {
+                model.update(|m| handled = m.keyboard_input(token, EditorKey::Paste(&text)));
+            }
+            handled
+        }
+        _ => {
+            let mut handled = false;
+            model.update(|m| handled = m.keyboard_input(token, key));
+            handled
+        }
+    };
+    if handled { EventPropagation::Stop } else { EventPropagation::Continue }
+}
+
 fn shell(model: Model) -> impl IntoView {
     let model = RwSignal::new(model);
     let nav = v_stack((
@@ -154,6 +204,19 @@ fn shell(model: Model) -> impl IntoView {
                 .border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).disabled(|s| s.color(color(p.disabled)))
         })
     }
+    let keyboard_editor = v_stack((
+        label(move || model.with(|m| m.text(Text::KeyboardEditor))),
+        label(move || model.with(|m| m.input_status())),
+        label(move || model.with(|m| m.text(Text::KeyboardHint))),
+    )).keyboard_navigable()
+        .on_event(EventListener::KeyDown, move |event| editor_event(event, model))
+        .style(move |s| {
+            let p = model.with(|m| m.palette());
+            if model.with(|m| m.source_token().is_some()) {
+                s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).background(color(p.control))
+                    .border_radius(CONTROL_RADIUS as f64).border(1.).border_color(color(p.border))
+            } else { s.hide() }
+        });
     let find_toolbar = v_stack((
         h_stack((
             search_button(Text::FindFixture, |m| m.find_action(FixtureQuery::Fixture), model),
@@ -267,6 +330,7 @@ fn shell(model: Model) -> impl IntoView {
         chat_toolbar,
         tabs,
         edit_toolbar,
+        keyboard_editor,
         find_toolbar,
         label(move || model.with(|m| m.editor_status_for(m.locale()))),
         label(move || model.with(|m| m.localized_notice())),
