@@ -1,9 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.46 · F01 journal, auditoría de trabajos y política de lifecycle, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.47 · F01 admisión, auditoría e inventario SQLite, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
+- **0.0.47, sin ejecución:** gate de admisión y leases tipadas integrado en IPC diagnóstico Linux, corrección y ampliación de auditoría terminal de restore, inventario SQLite offline y guard de esquema para snapshots de fixtures. CAS desconocido; sin cifrado ni backup de producto. Tests escritos, no ejecutados.
 - **0.0.46, sin ejecución:** esquema 11, historial durable de mantenimiento, auditoría de trabajos terminales en restauraciones y contrato event-driven A5/D18 consumido por el listener diagnóstico. Tests escritos, no ejecutados. Para una DB de prueba v1–v10, realizar upgrade explícito tras copia offline; el manifiesto lógico de backup acepta esquema actual 11. No hay cierre de fase ni producto validado.
 
 - `ai-ipc::frame`: framing general u32 BE. F00-R3 añade protobuf de diagnóstico, negociación y transporte UDS Linux con credenciales SO_PEERCRED verificadas en ambas direcciones; Rust sin ejecutar.
@@ -596,3 +597,8 @@ python -B scripts/validation/f01_maintenance_history.py
 ```
 
 El historial distingue `legacy_snapshot` de eventos registrados; no reconstruye estados antiguos. Las transiciones se guardan en la misma sentencia que el cambio de proyección. `lab-audit-restore` añade `job_terminal_mismatches` sin afirmar autorización o linaje. A5/D18 aplica 60 s de idle después de observar inventario sin actividad ni eventos; un inventario incompleto impide el shutdown y un evento futuro reemplaza el timer de idle. El listener diagnóstico usa la política sólo para conexiones; no se ha integrado el host de producto, UI ni scheduler. ADR-047/048. Ninguna prueba de esta entrega se ha ejecutado. Ver `VALIDATION.md` y `docs/evidence/f01-journal-lifecycle/closure.md`.
+
+
+## F01 — Admisión, auditoría e inventario SQLite 0.0.47
+
+`AdmissionGate` conserva actividad independiente de clientes, chats, jobs y terminales, y cierra admisión al confirmar idle bajo el mismo propietario serializado. El consumidor Linux únicamente admite conexiones same-UID del diagnóstico. El scheduler de producto sigue pendiente. La auditoría de restore incluye discrepancias de trabajos, runs terminales, preferencias ausentes y revocaciones inesperadas. El nuevo comando `ai-daemon lab-backup-preflight <private-data-directory>` observa recuentos de tablas y tamaño lógico SQLite bajo lease, con allowlist de objetos/columnas de las migraciones, sin payload. No crea copias ni afirma que CAS esté vacío; los snapshots no cifrados se limitan a fixtures no sensibles. Ver ADR-049 y `docs/evidence/f01-admission-backup/closure.md`. Ninguna prueba ni compilación ejecutada en esta entrega.

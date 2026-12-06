@@ -1,0 +1,15 @@
+# ADR-049 — Admisión serializada, auditoría e inventario SQLite
+
+Estado: implementación de laboratorio escrita; compilación, ejecución y aceptación diferidas por petición del usuario. A1–A5 y PLAN.md intactos.
+
+## A5/D18: coordinación local
+
+`AdmissionGate` es un coordinador de un único propietario mutable. El host registra leases tipadas e independientes de cliente, chat, job y terminal; una lease no autentica ni autoriza nada. Las referencias de otra instancia o ya liberadas no modifican actividad. Se exige inventario de scheduler explícito: unknown impide shutdown, next conserva el deadline monotónico hasta nueva observación, empty habilita gracia si no hay leases. El timer es una señal de reevaluación; elegibilidad y cierre de admisión se hacen en la misma mutación. La carrera se resuelve por orden serializado, no por una observación antigua. El límite 4096 es defensivo, no una cuota de producto. El consumidor real es únicamente `serve-ipc` Linux, con una sesión same-UID previamente admitida; usa el gate para adquirir/liberar y revalidar el timeout. No se implementa todavía un scheduler de producto, identidad por app, recuperación de leases tras reinicio, ni shutdown de hijos/tray/autoarranque.
+
+## Restore
+
+Se corrige `metadata_clear`: omitía `job_terminal_mismatches`. El inventario añade las proyecciones de runs terminales y su vínculo inmutable a sesión. Sólo se admite la transformación de cuarentena exacta a interrupted con secuencia siguiente, timestamp/identidad/vínculo conservados. Se distinguen preferencias ausentes de obsoletas; la excepción para grants revocados adicionales se limita al grant activo exacto de la autoridad. El criterio de acuerdo de metadatos es conservador, no una decisión de fusión ni autorización de restore. El inventario limitado no compara el journal completo ni demuestra linaje autenticado, no ejecuta supresiones ni inventa identidades. `restore_authorized` permanece falso.
+
+## A4/D17: inventario real de SQLite
+
+El comando `lab-backup-preflight` adquiere la lease de almacenamiento y abre SQLite read-only; consulta versión, nombres/tipos de objetos declarados por migraciones v1–v11, columnas incluidas las ocultas, recuentos por tabla y tamaño lógico de páginas dentro de transacción; valida integridad. No exporta filas, textos, IDs ni valores. CAS siempre unknown incluso con SQLite vacío; no se calcula tamaño de ciphertext. El guard de snapshots de fixtures compara los objetos y columnas esperados antes de VACUUM, en la copia antes de cuarentena y tras ello antes de publicar; rechaza extensiones desconocidas, incluyendo objetos adicionales de ANALYZE. No se usa SQL procedente de la BD como instrucciones. El inventario de nombres no autentica definiciones SQL ni prueba ausencia de secretos en datos existentes. Se mantienen los guards de historial, catálogo y preferencias; snapshots legacy siguen exclusivamente para fixtures no sensibles. El entorno presupone directorio confiable sin cambios no cooperativos. No hay formato cifrado, clave, vault, inventario CAS, rotación, reconciliación autenticada, ni autorización de backup/restore de producto. No se ha añadido una dependencia.

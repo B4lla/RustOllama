@@ -571,3 +571,8 @@ ADR-046 amplía D247 sin resolverla: registro temprano de señales, timeout de s
 ## F01 — Journal, restore y lifecycle 0.0.46
 
 ADR-047/048 implementan una parte de D227/D228, D245/D247 y A5/D18 sin añadir decisiones de producto. El journal conserva baseline de migración, máximo tres estados por trabajo fijo (un solo intento), no certifica origen de la transición, tiempo real del restore ni autenticidad. La auditoría compara proyecciones terminales, no historial completo ni inventario de pendientes; sigue pendiente linaje autenticado, reconciliación, CAS y cifrado. Lifecycle aplica los 60 s aprobados; quedan host real, identidad, leases, scheduler, serialización de admisión/shutdown, UI, tray, huérfanos y validación. D212–D247 continúan abiertas. Se difiere toda ejecución por petición del usuario, no se declara un gate superado.
+
+
+## F01 — Admisión, auditoría e inventario SQLite 0.0.47
+
+ADR-049 desarrolla parcialmente D244–D247. El gate tiene límite defensivo 4096, identidad local no autenticante y consumidor diagnóstico único; para producto quedan host, scheduler, leases de productores reales, autorización, reconexión, huérfanos y UI/OS. La auditoría usa acuerdo conservador de proyecciones y exige también preferencias actuales; no establece política automática de fusión. El preflight de SQLite rechaza extensiones desconocidas (incluido ANALYZE adicional) sólo para backups de laboratorio; falta validar compatibilidad de SQLite/SQLx y evolución de inventario, CAS, formato cifrado, exclusión de secretos, vault, destino, rotación y reconciliación. D212–D247 continúan abiertas. A1–A5 intactas, sin nuevas decisiones de producto ni ejecución.
