@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Model, Panel, model_from_args};
+use ai_ui_spike_common::{Action, EditCommand, Model, Panel, model_from_args};
 use floem::{
     IntoView,
     reactive::{RwSignal, SignalWith, SignalUpdate},
@@ -35,6 +35,29 @@ fn shell(model: Model) -> impl IntoView {
         control("Refresh", Action::Refresh, model),
         control("Large fixture", Action::OpenLargeSource, model),
     )).style(|s| s.column_gap(8.));
+    let tabs = dyn_stack(
+        move || model.with(|m| if m.display().panel == Panel::Source { m.tabs() } else { Vec::new() }),
+        |tab| tab.clone(),
+        move |tab| {
+            let id = tab.id;
+            let name = format!("{}{}{}", if tab.active { "• " } else { "" }, tab.name, if tab.dirty { " *" } else { "" });
+            h_stack((
+                button(name).action(move || model.update(|m| { let _ = m.dispatch(Action::SelectTab(id)); })),
+                button("×").action(move || model.update(|m| { let _ = m.dispatch(Action::CloseTab(id)); })),
+            )).style(|s| s.column_gap(4.))
+        },
+    ).style(|s| s.flex_row());
+    let edit_button = |name, command| button(name).action(move || {
+        model.update(|m| {
+            if let Some(action) = m.editor_action(command) { let _ = m.dispatch(action); }
+        });
+    }).disabled(move || model.with(|m| m.editor_action(command).is_none()));
+    let edit_toolbar = h_stack((
+        edit_button("Insert fixture comment", EditCommand::Comment),
+        edit_button("Undo", EditCommand::Undo),
+        edit_button("Redo", EditCommand::Redo),
+        edit_button("Discard edits", EditCommand::Discard),
+    )).style(|s| s.column_gap(4.));
     let rows = dyn_stack(
         move || model.with(|m| m.display().rows.clone()),
         |row| row.clone(),
@@ -51,6 +74,10 @@ fn shell(model: Model) -> impl IntoView {
     let content = v_stack((
         label(move || model.with(|m| m.display().heading())).style(|s| s.font_size(20.)),
         toolbar,
+        tabs,
+        edit_toolbar,
+        label(move || model.with(|m| m.editor_status())),
+        label(move || model.with(|m| m.editor_notice().to_owned())),
         label(move || model.with(|m| m.display().status())),
         scroll(rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
     )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.).padding(12.).row_gap(8.));
@@ -66,7 +93,7 @@ fn shell(model: Model) -> impl IntoView {
         h_stack((nav, content, details)).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
         label(move || if model.with(|m| m.display().panel) == Panel::Terminal {
             "Terminal playback only"
-        } else { "Offline · read-only laboratory" }).style(|s| s.padding(8.)),
+        } else { "Offline · memory-only laboratory" }).style(|s| s.padding(8.)),
     )).style(|s| s.width_full().height_full())
 }
 

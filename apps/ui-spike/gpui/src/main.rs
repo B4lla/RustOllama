@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Model, PANELS, Panel, model_from_args};
+use ai_ui_spike_common::{Action, EditCommand, Model, PANELS, Panel, model_from_args};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb};
 use std::{cell::Cell, io, rc::Rc};
 
@@ -31,10 +31,42 @@ impl Render for Shell {
             .child(control("refresh", "Refresh", Action::Refresh, true, false, cx))
             .child(control("large-source", "Large fixture", Action::OpenLargeSource,
                 self.model.can_open_large_source(), false, cx));
+        let mut tabs = div().flex().gap_1().flex_wrap();
+        if panel == Panel::Source {
+            for tab in self.model.tabs() {
+                let id = tab.id;
+                let label = format!("{}{}", tab.name, if tab.dirty { " *" } else { "" });
+                tabs = tabs.child(div().flex().gap_1().items_center()
+                    .child(div().id(("tab", id as usize)).p_2()
+                        .bg(rgb(if tab.active { 0xddd8d1 } else { 0xf0eeeb }))
+                        .cursor_pointer().child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.model.dispatch(Action::SelectTab(id)) { cx.notify(); }
+                        })))
+                    .child(div().id(("close-tab", id as usize)).p_1().cursor_pointer().child("×")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.model.dispatch(Action::CloseTab(id)) { cx.notify(); }
+                        }))));
+            }
+        }
+        let mut edits = div().flex().gap_1().flex_wrap();
+        for (id, label, command) in [
+            ("comment", "Insert fixture comment", EditCommand::Comment),
+            ("undo", "Undo", EditCommand::Undo), ("redo", "Redo", EditCommand::Redo),
+            ("discard", "Discard edits", EditCommand::Discard),
+        ] {
+            if let Some(action) = self.model.editor_action(command) {
+                edits = edits.child(control(id, label, action, true, false, cx));
+            }
+        }
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_2().p_3()
             .bg(rgb(0xffffff))
             .child(div().text_xl().child(page.heading()))
             .child(toolbar)
+            .child(tabs)
+            .child(edits)
+            .child(self.model.editor_status())
+            .child(self.model.editor_notice().to_owned())
             .child(page.status())
             .child(div().id((panel.label(), page.start)).flex().flex_col().flex_1().min_h_0()
                 .overflow_y_scroll().gap_1()
@@ -58,7 +90,7 @@ impl Render for Shell {
                 .child("Rust AI · GPUI candidate · synthetic fixtures"))
             .child(div().flex().flex_1().min_h_0().child(nav).child(content).child(details))
             .child(div().p_2().border_t_1().border_color(rgb(0xe4e0db))
-                .child(if panel == Panel::Terminal { "Terminal playback only" } else { "Offline · read-only laboratory" }))
+                .child(if panel == Panel::Terminal { "Terminal playback only" } else { "Offline · memory-only laboratory" }))
     }
 }
 

@@ -1,0 +1,261 @@
+//! Memory-only, bounded text buffers for the native UI fixture. No save API.
+use super::{Source, MAX_LINE_BYTES};
+use std::ops::Range;
+
+pub const MAX_TABS: usize = 8;
+pub const MAX_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_HISTORY: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditCommand { Comment, Undo, Redo, Discard }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditError { Stale, InvalidRange, Limit, ReadOnly, Dirty, Missing }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TabView {
+    pub id: u64,
+    pub name: String,
+    pub active: bool,
+    pub dirty: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Loaded { Text(String), Paged, Unsupported }
+pub(crate) fn classify(bytes: Vec<u8>) -> Loaded {
+    if bytes.len() > MAX_BUFFER_BYTES { return Loaded::Paged; }
+    match String::from_utf8(bytes) {
+        Ok(text) if supported(&text) => Loaded::Text(text),
+        _ => Loaded::Unsupported,
+    }
+}
+fn supported(text: &str) -> bool {
+    text.len() <= MAX_BUFFER_BYTES
+        && text.split_inclusive('\n').all(|line| line.len() <= MAX_LINE_BYTES)
+        && !text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+}
+
+pub(crate) struct Buffer {
+    original: String,
+    text: String,
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+impl Buffer {
+    fn new(text: String) -> Self {
+        Self { original: text.clone(), text, undo: Vec::new(), redo: Vec::new() }
+    }
+    pub fn text(&self) -> &str { &self.text }
+    fn dirty(&self) -> bool { self.text != self.original }
+    fn push(stack: &mut Vec<String>, text: String) {
+        if stack.len() == MAX_HISTORY { stack.remove(0); }
+        stack.push(text);
+    }
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Result<bool, EditError> {
+        if range.start > range.end || range.end > self.text.len()
+            || !self.text.is_char_boundary(range.start) || !self.text.is_char_boundary(range.end) {
+            return Err(EditError::InvalidRange);
+        }
+        let retained = self.text.len() - (range.end - range.start);
+        if text.len() > MAX_BUFFER_BYTES - retained { return Err(EditError::Limit); }
+        if &self.text[range.clone()] == text { return Ok(false); }
+        let mut next = self.text.clone();
+        next.replace_range(range, text);
+        if !supported(&next) { return Err(EditError::Limit); }
+        Self::push(&mut self.undo, std::mem::replace(&mut self.text, next));
+        self.redo.clear();
+        Ok(true)
+    }
+    fn comment(&self) -> &'static str {
+        if self.text.is_empty() || self.text.ends_with('\n') { "// UI spike edit\n" }
+        else { "\n// UI spike edit\n" }
+    }
+    fn can(&self, command: EditCommand) -> bool {
+        match command {
+            EditCommand::Comment => self.text.len() + self.comment().len() <= MAX_BUFFER_BYTES,
+            EditCommand::Undo => !self.undo.is_empty(),
+            EditCommand::Redo => !self.redo.is_empty(),
+            EditCommand::Discard => self.dirty(),
+        }
+    }
+    fn edit(&mut self, command: EditCommand) -> Result<bool, EditError> {
+        match command {
+            EditCommand::Comment => {
+                let end = self.text.len();
+                let comment = self.comment();
+                self.replace(end..end, comment)
+            }
+            EditCommand::Undo => {
+                let Some(previous) = self.undo.pop() else { return Ok(false); };
+                Self::push(&mut self.redo, std::mem::replace(&mut self.text, previous));
+                Ok(true)
+            }
+            EditCommand::Redo => {
+                let Some(next) = self.redo.pop() else { return Ok(false); };
+                Self::push(&mut self.undo, std::mem::replace(&mut self.text, next));
+                Ok(true)
+            }
+            EditCommand::Discard => {
+                if !self.dirty() { return Ok(false); }
+                self.text.clone_from(&self.original);
+                self.undo.clear();
+                self.redo.clear();
+                Ok(true)
+            }
+        }
+    }
+}
+pub(crate) enum Content { Text(Buffer), Paged, Unsupported }
+impl From<Loaded> for Content {
+    fn from(value: Loaded) -> Self {
+        match value {
+            Loaded::Text(text) => Self::Text(Buffer::new(text)),
+            Loaded::Paged => Self::Paged,
+            Loaded::Unsupported => Self::Unsupported,
+        }
+    }
+}
+pub(crate) struct Tab {
+    pub id: u64,
+    pub source: Source,
+    pub content: Content,
+    pub revision: u64,
+    pub start: usize,
+    pub external_change: bool,
+}
+impl Tab {
+    pub fn dirty(&self) -> bool {
+        matches!(&self.content, Content::Text(b) if b.dirty())
+    }
+    pub fn can(&self, command: EditCommand) -> bool {
+        matches!(&self.content, Content::Text(b) if b.can(command))
+    }
+    fn change(&mut self, expected: u64,
+        operation: impl FnOnce(&mut Buffer) -> Result<bool, EditError>) -> Result<bool, EditError> {
+        if self.revision != expected { return Err(EditError::Stale); }
+        let next = self.revision.checked_add(1).ok_or(EditError::Limit)?;
+        let Content::Text(buffer) = &mut self.content else { return Err(EditError::ReadOnly); };
+        if !operation(buffer)? { return Ok(false); }
+        self.revision = next;
+        self.start = 0;
+        Ok(true)
+    }
+    pub fn edit(&mut self, expected: u64, command: EditCommand) -> Result<bool, EditError> {
+        self.change(expected, |buffer| buffer.edit(command))
+    }
+    pub fn replace(&mut self, expected: u64, range: Range<usize>, text: &str) -> Result<bool, EditError> {
+        self.change(expected, |buffer| buffer.replace(range, text))
+    }
+    pub fn refresh(&mut self, observed: std::io::Result<Loaded>) -> std::io::Result<()> {
+        if let Content::Text(buffer) = &self.content {
+            if matches!(&observed, Ok(Loaded::Text(text)) if text == &buffer.original) {
+                self.external_change = false;
+                return Ok(());
+            }
+            if buffer.dirty() {
+                self.external_change = true;
+                return Ok(());
+            }
+        }
+        let loaded = observed?;
+        if !matches!((&self.content, &loaded), (Content::Paged, Loaded::Paged) | (Content::Unsupported, Loaded::Unsupported)) {
+            self.revision = self.revision.checked_add(1).ok_or_else(|| std::io::Error::other("revision exhausted"))?;
+            self.content = loaded.into();
+        }
+        self.start = 0;
+        self.external_change = false;
+        Ok(())
+    }
+}
+#[derive(Default)]
+pub(crate) struct Tabs {
+    entries: Vec<Tab>,
+    next_id: u64,
+}
+impl Tabs {
+    pub fn get(&self, source: Source) -> Option<&Tab> { self.entries.iter().find(|t| t.source == source) }
+    pub fn get_mut(&mut self, source: Source) -> Option<&mut Tab> { self.entries.iter_mut().find(|t| t.source == source) }
+    pub fn source_for(&self, id: u64) -> Option<Source> { self.entries.iter().find(|t| t.id == id).map(|t| t.source) }
+    pub fn views(&self, active: Source) -> Vec<TabView> {
+        self.entries.iter().map(|t| TabView { id: t.id, name: t.source.name(), active: t.source == active, dirty: t.dirty() }).collect()
+    }
+    pub fn can_open(&self, source: Source) -> bool { self.get(source).is_some() || self.entries.len() < MAX_TABS }
+    pub fn open(&mut self, source: Source, loaded: Loaded) -> Result<(), EditError> {
+        if self.get(source).is_some() { return Ok(()); }
+        if !self.can_open(source) { return Err(EditError::Limit); }
+        self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false });
+        Ok(())
+    }
+    pub fn close(&mut self, id: u64) -> Result<Option<Source>, EditError> {
+        let i = self.entries.iter().position(|t| t.id == id).ok_or(EditError::Missing)?;
+        if self.entries[i].dirty() { return Err(EditError::Dirty); }
+        self.entries.remove(i);
+        Ok(self.entries.get(i).or_else(|| self.entries.last()).map(|t| t.source))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unicode_range_undo_redo_and_branch() {
+        let mut b = Buffer::new("aé日".into());
+        assert_eq!(b.replace(2..3, "x"), Err(EditError::InvalidRange));
+        assert_eq!(b.replace(1..3, "x"), Ok(true));
+        assert!(b.dirty());
+        assert_eq!(b.edit(EditCommand::Undo), Ok(true));
+        assert!(!b.dirty());
+        assert_eq!(b.edit(EditCommand::Redo), Ok(true));
+        assert_eq!(b.text(), "ax日");
+        assert_eq!(b.edit(EditCommand::Undo), Ok(true));
+        assert_eq!(b.replace(0..1, "b"), Ok(true));
+        assert!(!b.can(EditCommand::Redo));
+        assert_eq!(b.edit(EditCommand::Discard), Ok(true));
+        assert_eq!(b.text(), "aé日");
+    }
+    #[test]
+    fn bounded_history_and_content_classification() {
+        assert_eq!(classify(vec![0]), Loaded::Unsupported);
+        assert_eq!(classify(vec![255]), Loaded::Unsupported);
+        assert_eq!(classify(vec![b'x'; MAX_BUFFER_BYTES+1]), Loaded::Paged);
+        let mut b = Buffer::new(String::new());
+        assert_eq!(b.replace(0..0, &"x".repeat(MAX_LINE_BYTES+1)), Err(EditError::Limit));
+        for _ in 0..MAX_HISTORY+3 { assert_eq!(b.edit(EditCommand::Comment), Ok(true)); }
+        assert_eq!(b.undo.len(), MAX_HISTORY);
+    }
+    #[test]
+    fn tabs_limit_stale_revision_dirty_close() -> Result<(), EditError> {
+        let mut tabs = Tabs::default();
+        for file in 0..MAX_TABS { tabs.open(Source::File { folder: 0, file }, Loaded::Text("x".into()))?; }
+        assert_eq!(tabs.open(Source::Large, Loaded::Paged), Err(EditError::Limit));
+        let source = Source::File { folder: 0, file: 0 };
+        let tab = tabs.get_mut(source).ok_or(EditError::Missing)?;
+        let id = tab.id;
+        assert_eq!(tab.edit(0, EditCommand::Comment), Ok(true));
+        assert_eq!(tab.edit(0, EditCommand::Undo), Err(EditError::Stale));
+        assert_eq!(tabs.close(id), Err(EditError::Dirty));
+        let tab = tabs.get_mut(source).ok_or(EditError::Missing)?;
+        assert_eq!(tab.edit(1, EditCommand::Discard), Ok(true));
+        tabs.close(id)?;
+        tabs.open(source, Loaded::Text("x".into()))?;
+        assert_ne!(tabs.get(source).ok_or(EditError::Missing)?.id, id);
+        Ok(())
+    }
+    #[test]
+    fn dirty_refresh_does_not_overwrite_buffer() -> std::io::Result<()> {
+        let mut tabs = Tabs::default();
+        tabs.open(Source::File { folder: 0, file: 0 }, Loaded::Text("old".into())).map_err(|_| std::io::Error::other("open"))?;
+        let tab = tabs.get_mut(Source::File { folder: 0, file: 0 }).ok_or_else(|| std::io::Error::other("missing"))?;
+        assert_eq!(tab.edit(0, EditCommand::Comment), Ok(true));
+        tab.refresh(Ok(Loaded::Text("external".into())))?;
+        assert!(tab.external_change && tab.dirty());
+        tab.refresh(Err(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+        assert!(tab.dirty());
+        assert_eq!(tab.edit(1, EditCommand::Discard), Ok(true));
+        tab.refresh(Ok(Loaded::Text("external".into())))?;
+        assert!(!tab.external_change && !tab.dirty());
+        assert!(matches!(&tab.content, Content::Text(b) if b.text()=="external"));
+        Ok(())
+    }
+}

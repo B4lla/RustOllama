@@ -9,7 +9,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
-| UI nativa F00a | Dos candidatos de workbench read-only con seis paneles, modelo común paginado, árbol expandible de fixtures y vista fuente real | Siete tests escritos; no compilado, no selección de framework ni métricas |
+| UI nativa F00a | Dos candidatos con seis paneles, árbol expandible, pestañas, buffers pequeños en memoria e historial | Doce tests escritos; sin compilar, entrada nativa/splits/guardado pendientes; sin selección de framework ni métricas |
 | Shell de producto / editor / PTY interactiva / navegador | No iniciado | Gate F00a/F01 abierto |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |

@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, tercer incremento sin ejecución:** pestañas y buffers UTF-8 pequeños, revisiones/rangos, undo/redo, indicadores de cambios, cierre protegido y refresh conservador; edición de comentario de fixture en ambos adapters. Sin guardado, entrada nativa o splits. Cinco tests nuevos.
+
 - **F00a UI, segundo incremento sin ejecución:** árbol de 100 carpetas de fixtures expandibles, hasta 10k archivos, paginación de nodos visibles, apertura read-only de archivos reales y retorno conservando estado, en GPUI y Floem. Dos tests nuevos y uno ampliado. No es un explorador de proyectos reales.
 
 - **F00a UI nativa, incremento independiente sin ejecución:** candidatos GPUI 0.2.2 y Floem 0.2.0 en `apps/ui-spike`, ventanas de workbench de solo lectura y modelo compartido, seis paneles, paginación de hasta 100 filas sobre fixtures en disco, navegación y manejo de errores. Workspaces aislados, sin dependencias nuevas en el producto. Cinco tests comunes escritos. No es el desktop de producto, no se ha compilado ni elegido framework. Ver `apps/ui-spike/README.md`.

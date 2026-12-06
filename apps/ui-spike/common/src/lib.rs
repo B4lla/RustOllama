@@ -1,4 +1,4 @@
-//! Shared, read-only view model for F00a's two native candidates.
+//! Shared view model for F00a's two native candidates; edits remain in memory.
 //! Only generated synthetic fixtures are supported. No product DB, IPC or processes.
 use std::{
     fs::{self, File},
@@ -6,6 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
+
+mod editor;
+pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
+use editor::{Content, Loaded, Tabs};
 
 pub const PAGE_SIZE: usize = 100;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -39,7 +43,7 @@ impl Panel {
             Self::Overview => "No runtime, browser, provider or terminal process is started.",
             Self::Chat => "Persisted synthetic JSONL messages; Markdown shown as source.",
             Self::Explorer => "Expandable fixture folders; metadata for the current page only.",
-            Self::Source => "Read-only source lines, not an editable buffer.",
+            Self::Source => "Fixture source tabs; memory-only edits, no save.",
             Self::Changes => "Unified diff source; no patch application.",
             Self::Terminal => "Recorded ANSI fixture; no PTY or command execution.",
         }
@@ -52,6 +56,8 @@ pub enum Action {
     ToggleFolder(usize),
     OpenFile { folder: usize, file: usize },
     OpenLargeSource,
+    SelectTab(u64), CloseTab(u64),
+    Edit { tab: u64, revision: u64, command: EditCommand },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -105,10 +111,12 @@ pub struct Model {
     expanded: [bool; FOLDER_COUNT],
     explorer_start: usize,
     source: Source,
+    tabs: Tabs,
+    notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source { Large, File { folder: usize, file: usize } }
+pub(crate) enum Source { Large, File { folder: usize, file: usize } }
 
 impl Source {
     fn name(self) -> String {
@@ -128,12 +136,67 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn tabs(&self) -> Vec<TabView> { self.tabs.views(self.source) }
+    pub fn editor_notice(&self) -> &str { self.notice.as_deref().unwrap_or("") }
+    pub fn editor_action(&self, command: EditCommand) -> Option<Action> {
+        if self.display.panel != Panel::Source { return None; }
+        let tab = self.tabs.get(self.source)?;
+        tab.can(command).then_some(Action::Edit { tab: tab.id, revision: tab.revision, command })
+    }
+    pub fn editor_status(&self) -> String {
+        if self.display.panel != Panel::Source { return String::new(); }
+        match self.tabs.get(self.source) {
+            Some(tab) => {
+                let mode = match &tab.content {
+                    Content::Text(_) => if tab.dirty() { "Modified in memory" } else { "Unmodified buffer" },
+                    Content::Paged => "Large source · read-only",
+                    Content::Unsupported => "Unsupported/binary source · preview disabled",
+                };
+                format!("{mode}{}", if tab.external_change { " · external change; buffer preserved" } else { "" })
+            }
+            None => "Source not loaded".into(),
+        }
+    }
+    fn source_path(&self) -> io::Result<PathBuf> {
+        match self.source {
+            Source::Large => Ok(self.root.join("large.rs")),
+            Source::File { folder, file } => fixture_file(&self.root, folder, file),
+        }
+    }
+    fn read_source(&self) -> io::Result<Loaded> {
+        let file = regular_file(&self.source_path()?, MAX_FILE_BYTES)?;
+        if self.source == Source::Large { return Ok(Loaded::Paged); }
+        let mut bytes = Vec::new();
+        file.take((MAX_BUFFER_BYTES+1) as u64).read_to_end(&mut bytes)?;
+        Ok(editor::classify(bytes))
+    }
+    fn prepare_source(&mut self, refresh: bool) -> io::Result<()> {
+        if self.tabs.get(self.source).is_some() {
+            if refresh {
+                let observed = self.read_source();
+                if let Some(tab) = self.tabs.get_mut(self.source) { tab.refresh(observed)?; }
+            }
+            return Ok(());
+        }
+        let loaded = self.read_source()?;
+        self.tabs.open(self.source, loaded).map_err(|_| io::Error::other("tab limit"))
+    }
+    /// Exact tab/revision and UTF-8 byte range; native typing adapter still pending.
+    pub fn replace_editor_text(&mut self, tab: u64, revision: u64,
+        range: std::ops::Range<usize>, text: &str) -> Result<bool, EditError> {
+        if self.display.panel != Panel::Source { return Err(EditError::Stale); }
+        let active = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
+        if active.id != tab { return Err(EditError::Stale); }
+        let changed = active.replace(revision, range, text)?;
+        if changed { self.update_display(Panel::Source, 0, false); }
+        Ok(changed)
+    }
     pub fn can_open_large_source(&self) -> bool {
-        self.display.panel == Panel::Source && self.source != Source::Large
+        self.display.panel == Panel::Source && self.source != Source::Large && self.tabs.can_open(Source::Large)
     }
 
     fn visible_action(&self, action: Action) -> bool {
@@ -146,7 +209,44 @@ impl Model {
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
             Action::Select(panel) if panel != self.display.panel =>
-                (panel, if panel == Panel::Explorer { self.explorer_start } else { 0 }),
+                (panel, if panel == Panel::Explorer { self.explorer_start } else if panel == Panel::Source { self.tabs.get(self.source).map_or(0, |t| t.start) } else { 0 }),
+            Action::SelectTab(id) if self.display.panel == Panel::Source => {
+                let Some(source) = self.tabs.source_for(id) else { return false; };
+                self.source = source;
+                (Panel::Source, self.tabs.get(source).map_or(0, |t| t.start))
+            }
+            Action::CloseTab(id) if self.display.panel == Panel::Source => {
+                let active = self.tabs.source_for(id) == Some(self.source);
+                match self.tabs.close(id) {
+                    Ok(next) if active => {
+                        if let Some(source) = next {
+                            self.source = source;
+                            (Panel::Source, self.tabs.get(source).map_or(0, |t| t.start))
+                        } else {
+                            self.source = Source::Large;
+                            (Panel::Explorer, self.explorer_start)
+                        }
+                    }
+                    Ok(_) => (Panel::Source, self.display.start),
+                    Err(EditError::Dirty) => {
+                        self.notice = Some("Undo or explicitly discard edits before closing.".into());
+                        return true;
+                    }
+                    Err(_) => return false,
+                }
+            }
+            Action::Edit { tab, revision, command } if self.display.panel == Panel::Source => {
+                let Some(active) = self.tabs.get_mut(self.source) else { return false; };
+                if active.id != tab { return false; }
+                match active.edit(revision, command) {
+                    Ok(true) => (Panel::Source, 0),
+                    Ok(false) | Err(EditError::Stale) => return false,
+                    Err(error) => {
+                        self.notice = Some(format!("Edit rejected: {error:?}"));
+                        return true;
+                    }
+                }
+            }
             Action::ToggleFolder(folder) if self.visible_action(action) && folder < FOLDER_COUNT => {
                 self.expanded[folder] = !self.expanded[folder];
                 // Keep the toggled directory on the resulting page even if
@@ -156,12 +256,17 @@ impl Model {
             }
             Action::OpenFile { folder, file } if self.visible_action(action)
                 && folder < FOLDER_COUNT && file < FILES_PER_FOLDER => {
-                self.source = Source::File { folder, file };
-                (Panel::Source, 0)
+                let source = Source::File { folder, file };
+                if !self.tabs.can_open(source) {
+                    self.notice = Some("Tab limit reached; close a clean tab first.".into());
+                    return true;
+                }
+                self.source = source;
+                (Panel::Source, self.tabs.get(source).map_or(0, |t| t.start))
             }
             Action::OpenLargeSource if self.can_open_large_source() => {
                 self.source = Source::Large;
-                (Panel::Source, 0)
+                (Panel::Source, self.tabs.get(self.source).map_or(0, |t| t.start))
             }
             Action::Select(_) => return false,
             Action::Previous if self.display.can_previous() =>
@@ -171,8 +276,18 @@ impl Model {
             Action::Refresh => (self.display.panel, self.display.start),
             _ => return false,
         };
+        self.notice = None;
+        self.update_display(panel, start, action == Action::Refresh);
+        true
+    }
+
+    fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel == Panel::Explorer { self.explorer_start = start; }
-        self.display = match self.load(panel, start) {
+        let ready = if panel == Panel::Source { self.prepare_source(refresh) } else { Ok(()) };
+        if panel == Panel::Source && refresh {
+            if let Some(tab) = self.tabs.get(self.source) { start = tab.start; }
+        }
+        self.display = match ready.and_then(|()| self.load(panel, start)) {
             Ok(page) => page,
             Err(error) => {
                 let mut page = Display::empty(panel, start);
@@ -182,7 +297,9 @@ impl Model {
                 page
             }
         };
-        true
+        if panel == Panel::Source {
+            if let Some(tab) = self.tabs.get_mut(self.source) { tab.start = start; }
+        }
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
@@ -191,12 +308,15 @@ impl Model {
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.text_page("messages.jsonl", start, MESSAGE_COUNT, message_row)?,
             Panel::Source => {
-                let path = match self.source {
-                    Source::Large => self.root.join("large.rs"),
-                    Source::File { folder, file } => fixture_file(&self.root, folder, file)?,
-                };
-                let file = regular_file(&path, MAX_FILE_BYTES)?;
-                read_page(BufReader::new(file.take(MAX_FILE_BYTES + 1)), start, MAX_SOURCE_LINES, plain_row)?
+                let tab = self.tabs.get(self.source).ok_or_else(|| invalid("missing source tab"))?;
+                match &tab.content {
+                    Content::Text(buffer) => read_page(std::io::Cursor::new(buffer.text().as_bytes()), start, MAX_SOURCE_LINES, plain_row)?,
+                    Content::Unsupported => (Vec::new(), false),
+                    Content::Paged => {
+                        let file = regular_file(&self.source_path()?, MAX_FILE_BYTES)?;
+                        read_page(BufReader::new(file.take(MAX_FILE_BYTES+1)), start, MAX_SOURCE_LINES, plain_row)?
+                    }
+                }
             }
             Panel::Changes => self.text_page("changes.diff", start, DIFF_LINES + 3, plain_row)?,
             Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
@@ -474,6 +594,40 @@ mod tests {
         assert!(model.dispatch(Action::Previous));
         assert!(model.dispatch(Action::ToggleFolder(0)));
         assert!(!model.display().can_next());
+        Ok(())
+    }
+
+    #[test]
+    fn tab_edits_survive_navigation_and_never_write_fixture() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "fixture\n")?;
+        }
+        let mut model = Model::new(root.to_path_buf())?;
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::ToggleFolder(0));
+        model.dispatch(Action::OpenFile { folder: 0, file: 0 });
+        let action = model.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit unavailable"))?;
+        assert!(model.dispatch(action));
+        assert!(!model.dispatch(action));
+        let first = model.tabs()[0].id;
+        assert!(model.tabs()[0].dirty);
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::OpenFile { folder: 0, file: 1 });
+        assert_eq!(model.tabs().len(), 2);
+        model.dispatch(Action::SelectTab(first));
+        assert!(model.display().rows.iter().any(|r| r.text.contains("UI spike edit")));
+        assert!(model.dispatch(Action::CloseTab(first)));
+        assert_eq!(model.tabs().len(), 2);
+        assert!(!model.editor_notice().is_empty());
+        let undo = model.editor_action(EditCommand::Undo).ok_or_else(|| invalid("undo unavailable"))?;
+        assert!(model.dispatch(undo));
+        assert!(!model.tabs()[0].dirty);
+        assert!(model.dispatch(Action::CloseTab(first)));
+        assert_eq!(model.tabs().len(), 1);
+        assert_eq!(fs::read_to_string(root.join("tree/dir-000/file-000.rs"))?, "fixture\n");
         Ok(())
     }
 
