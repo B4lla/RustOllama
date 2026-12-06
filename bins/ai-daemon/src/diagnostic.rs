@@ -1,12 +1,13 @@
 //! Explicit Linux diagnostic process. No job execution or event contents; explicitly granted replay metadata only.
 use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode}, linux};
 use ai_persistence::Instance;
+use ai_domain::lifecycle::{Activity, Decision, IdlePolicy, IDLE_GRACE};
 use super::operational_log::{Event, OperationalLog};
 use std::{error::Error, path::Path, time::{Duration, Instant}};
 
 // D18's idle target applies here only to the diagnostic listener. Product
 // leases/scheduled jobs are not exposed and must not use this idle policy yet.
-const IDLE: Duration = Duration::from_secs(60);
+const IDLE: Duration = IDLE_GRACE;
 
 async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> Reply {
     let mut reply = Reply { operation: op as i32, code: ResultCode::Unavailable as i32,
@@ -47,18 +48,33 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
 
 async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: &mut OperationalLog) -> Result<(), ControlError> {
     let mut last_rejection: Option<Instant> = None;
+    let epoch = tokio::time::Instant::now();
+    let mut policy = IdlePolicy::new(idle);
+    // Diagnostic listener has no admission of product jobs, chats or terminals.
+    // Count only an admitted connection; do not claim inventory of other modes.
     loop {
-        match tokio::time::timeout(idle, listener.accept()).await {
-            Err(_) => return Ok(()), // no connection for 60 s
+        let now = epoch.elapsed();
+        let decision = policy.observe(now, Some(Activity::default())).map_err(|_| ControlError::Unavailable)?;
+        let wake = match decision {
+            Decision::ShutdownEligible => return Ok(()),
+            Decision::WakeAt(at) => at,
+            _ => return Err(ControlError::Unavailable),
+        };
+        let deadline = epoch.checked_add(wake).ok_or(ControlError::Unavailable)?;
+        match tokio::time::timeout_at(deadline, listener.accept()).await {
+            Err(_) => return Ok(()),
             Ok(Err(ControlError::Identity)) => {
+                // Rejected peers never renew the idle grace.
                 record_rejection(log, &mut last_rejection, Event::PeerRejected);
                 continue;
             },
             Ok(Err(error)) => return Err(error),
             Ok(Ok(peer)) => {
+                let _ = policy.observe(epoch.elapsed(), Some(Activity { leases: 1, ..Activity::default() }))
+                    .map_err(|_| ControlError::Unavailable)?;
+                let uid = peer.uid();
                 // No unbounded tasks or queues. Malformed/slow clients have no
                 // effects; after the deadline the connection is dropped.
-                let uid = peer.uid();
                 if linux::session(peer, |op, request| dispatch(db, uid, op, request)).await.is_err() {
                     record_rejection(log, &mut last_rejection, Event::SessionRejected);
                 }

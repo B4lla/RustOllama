@@ -1,4 +1,5 @@
 //! F00: contracts without I/O, credentials, or runtime dependencies.
+pub mod lifecycle;
 pub mod product;
 
 use std::{error::Error, fmt, marker::PhantomData};
