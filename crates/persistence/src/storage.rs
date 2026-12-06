@@ -1,6 +1,6 @@
 use crate::{Result, StoreError};
 use fs2::FileExt;
-use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
+use sqlx::{SqliteConnection, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, time::Duration};
 
 pub(crate) const SCHEMA: i64 = 10;
@@ -99,8 +99,8 @@ async fn connect(path: &Path, read_only: bool) -> Result<SqlitePool> {
 async fn schema_version(pool: &SqlitePool) -> Result<i64> {
     Ok(sqlx::query_scalar("PRAGMA user_version").fetch_one(pool).await?)
 }
-async fn verify_schema(pool: &SqlitePool) -> Result<()> {
-    let version = schema_version(pool).await?;
+async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
+    let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version").fetch_one(&mut *conn).await?;
     if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
@@ -109,15 +109,15 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
         "SELECT owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state FROM run LIMIT 0",
         "SELECT owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state FROM run_event LIMIT 0",
     ] {
-        sqlx::query(query).execute(pool).await?;
+        sqlx::query(query).execute(&mut *conn).await?;
     }
     if version >= 2 {
-        let values: Vec<(i64, i64)> = sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2").fetch_all(pool).await?;
+        let values: Vec<(i64, i64)> = sqlx::query_as("SELECT singleton,autostart_requested FROM product_preference LIMIT 2").fetch_all(&mut *conn).await?;
         if !matches!(values.as_slice(), [(1, 0)] | [(1, 1)]) { return Err(StoreError::Integrity); }
-        sqlx::query("SELECT owner_id,run_id,client_id,last_seq FROM event_cursor LIMIT 0").execute(pool).await?;
+        sqlx::query("SELECT owner_id,run_id,client_id,last_seq FROM event_cursor LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 3 {
-        let rows: Vec<(i64, i64, String)> = sqlx::query_as("SELECT singleton,linux_uid,owner_id FROM local_owner LIMIT 2").fetch_all(pool).await?;
+        let rows: Vec<(i64, i64, String)> = sqlx::query_as("SELECT singleton,linux_uid,owner_id FROM local_owner LIMIT 2").fetch_all(&mut *conn).await?;
         match rows.as_slice() {
             [] => {},
             [(1, uid, owner)] if u32::try_from(*uid).is_ok() && ai_domain::OwnerId::parse(owner).is_ok() => {},
@@ -125,66 +125,75 @@ async fn verify_schema(pool: &SqlitePool) -> Result<()> {
         }
     }
     if version >= 4 {
-        sqlx::query("SELECT owner_id,run_id,client_id,revoked FROM replay_grant LIMIT 0").execute(pool).await?;
+        sqlx::query("SELECT owner_id,run_id,client_id,revoked FROM replay_grant LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 5 {
-        sqlx::query("SELECT job_id,kind,state,created_ms,updated_ms,started_ms FROM maintenance_job LIMIT 0").execute(pool).await?;
-        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_job WHERE state='running'").fetch_one(pool).await?;
+        sqlx::query("SELECT job_id,kind,state,created_ms,updated_ms,started_ms FROM maintenance_job LIMIT 0").execute(&mut *conn).await?;
+        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM maintenance_job WHERE state='running'").fetch_one(&mut *conn).await?;
         if active > 1 { return Err(StoreError::Integrity); }
     }
     if version >= 6 {
-        sqlx::query("SELECT owner_id,conversation_id,created_ms,deleted_ms FROM conversation LIMIT 0").execute(pool).await?;
-        sqlx::query("SELECT owner_id,conversation_id,seq,message_id,role,body,created_ms FROM conversation_message LIMIT 0").execute(pool).await?;
+        sqlx::query("SELECT owner_id,conversation_id,created_ms,deleted_ms FROM conversation LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT owner_id,conversation_id,seq,message_id,role,body,created_ms FROM conversation_message LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 7 {
-        sqlx::query("SELECT owner_id,session_id,conversation_id,created_ms,closed_ms FROM conversation_session LIMIT 0").execute(pool).await?;
+        sqlx::query("SELECT owner_id,session_id,conversation_id,created_ms,closed_ms FROM conversation_session LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 8 {
         for query in ["SELECT owner_id,workspace_id,retired FROM owner_workspace LIMIT 0", "SELECT owner_id,project_id,workspace_id,retired FROM owner_project LIMIT 0", "SELECT owner_id,conversation_id,project_id FROM conversation_project LIMIT 0"] {
-            sqlx::query(query).execute(pool).await?;
+            sqlx::query(query).execute(&mut *conn).await?;
         }
     }
     if version >= 9 {
-        sqlx::query("SELECT owner_id,run_id,session_id FROM run_session LIMIT 0").execute(pool).await?;
+        sqlx::query("SELECT owner_id,run_id,session_id FROM run_session LIMIT 0").execute(&mut *conn).await?;
     }
     if version >= 10 {
-        sqlx::query("SELECT owner_id,scope_kind,scope_id,key,value FROM owner_preference LIMIT 0").execute(pool).await?;
-        sqlx::query("SELECT owner_id,kind,id,workspace_id,project_id,live FROM owner_preference_scope LIMIT 0").execute(pool).await?;
+        sqlx::query("SELECT owner_id,scope_kind,scope_id,key,value FROM owner_preference LIMIT 0").execute(&mut *conn).await?;
+        sqlx::query("SELECT owner_id,kind,id,workspace_id,project_id,live FROM owner_preference_scope LIMIT 0").execute(&mut *conn).await?;
     }
     Ok(())
 }
-pub(crate) async fn integrity(pool: &SqlitePool) -> Result<()> {
-    verify_schema(pool).await?;
+async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
+    verify_schema_on(conn).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *conn).await?;
     // Bound diagnostic output: only the first integrity error is needed.
-    let message: String = sqlx::query_scalar("PRAGMA integrity_check(1)").fetch_one(pool).await?;
+    let message: String = sqlx::query_scalar("PRAGMA integrity_check(1)").fetch_one(&mut *conn).await?;
     if message != "ok" { return Err(StoreError::Integrity); }
-    if sqlx::query("PRAGMA foreign_key_check").fetch_optional(pool).await?.is_some() {
+    if sqlx::query("PRAGMA foreign_key_check").fetch_optional(&mut *conn).await?.is_some() {
         return Err(StoreError::Integrity);
     }
     let bad: i64 = sqlx::query_scalar(include_str!("../queries/journal_integrity.sql"))
-        .fetch_one(pool).await?;
+        .fetch_one(&mut *conn).await?;
     if bad != 0 { return Err(StoreError::Integrity); }
-    if schema_version(pool).await? >= 6 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/history_integrity.sql")).fetch_one(pool).await?;
+    if version >= 6 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/history_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
-    if schema_version(pool).await? >= 7 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/session_integrity.sql")).fetch_one(pool).await?;
+    if version >= 7 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/session_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
-    if schema_version(pool).await? >= 8 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/catalog_integrity.sql")).fetch_one(pool).await?;
+    if version >= 8 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/catalog_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
-    if schema_version(pool).await? >= 9 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(pool).await?;
+    if version >= 9 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
-    if schema_version(pool).await? >= 10 {
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/owner_preference_integrity.sql")).fetch_one(pool).await?;
+    if version >= 10 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/owner_preference_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
     Ok(())
+}
+async fn verify_schema(pool: &SqlitePool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    verify_schema_on(&mut conn).await
+}
+pub(crate) async fn integrity(pool: &SqlitePool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    integrity_on(&mut conn).await
 }
 async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
@@ -201,8 +210,9 @@ async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?;
     sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
     sqlx::query("PRAGMA user_version=10").execute(&mut *tx).await?;
+    integrity_on(&mut tx).await?;
     tx.commit().await?;
-    verify_schema(pool).await
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,16 +235,27 @@ impl Instance {
         let lease = lease(dir)?;
         ensure_new_db(dir)?;
         let path = dir.join(DATABASE);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-        options.open(&path)?;
+        // Stage a complete standalone database on the same filesystem. A failed
+        // migration must not publish an empty state.sqlite3 that blocks retries.
+        let staging = tempfile::Builder::new().prefix(".init-").tempdir_in(dir)?;
+        let staged = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
+        let staged_path: &Path = staged.as_ref();
+        let options = SqliteConnectOptions::new().filename(staged_path)
+            .create_if_missing(false).foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+        let result = initialize_schema(&pool).await;
+        pool.close().await;
+        result?;
+        // DELETE mode must leave a self-contained database. Never publish if
+        // a journal or other unexpected entry remains in the private staging dir.
+        let entries = fs::read_dir(staging.path())?.collect::<io::Result<Vec<_>>>()?;
+        if entries.len() != 1 { return Err(StoreError::Integrity); }
+        OpenOptions::new().read(true).write(true).open(staged_path)?.sync_all()?;
+        staged.persist_noclobber(&path).map_err(|error| error.error)?;
+        // If opening WAL fails after publication, the valid database remains;
+        // the operator can retry open/status, not replace it with a new DB.
         let pool = connect(&path, false).await?;
-        if let Err(err) = initialize_schema(&pool).await {
-            pool.close().await;
-            return Err(err);
-        }
         Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
@@ -288,8 +309,11 @@ impl Instance {
             if actual < 9 { sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?; }
             sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
             sqlx::query("PRAGMA user_version=10").execute(&mut *tx).await?;
+            // Run all semantic checks against the uncommitted schema on the
+            // SAME connection; on failure the transaction rolls back DDL/version.
+            integrity_on(&mut tx).await?;
             tx.commit().await?;
-            integrity(&pool).await
+            Ok(())
         }.await;
         pool.close().await;
         result

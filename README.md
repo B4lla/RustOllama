@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.42 · F01-R15–R17 recuperación y auditoría de restore, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.43 · F00/F01 integración, migración atómica y recuperación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -540,3 +540,10 @@ Pruebas: `python -B scripts/validation/f01_storage_diagnostic.py` y `cargo test 
 - DB y lease nuevos se crean con permisos Unix 0600 (sujetos a umask). No repara permisos legacy ni valida ACL Windows.
 - `python -B scripts/validation/f01_restore_audit.py`; `cargo test --locked -p ai-persistence --test restore_audit`; `cargo test --locked -p ai-daemon --test smoke` (Rust pendiente).
 - A4/backup cifrado y restauración sensible siguen bloqueados; ADR-043, D245–D246. Ruta de cierre agrupada: `docs/evidence/f01-r15-r17/closure-f00-f01.md`.
+
+## F00/F01 — Bloque de integración 0.0.43
+
+- CI Windows/Linux exige lockfile revisado y versionado; no genera lockfiles automáticamente.
+- Inicialización con staging y publicación sin sobrescritura; upgrade valida integridad antes de commit en la misma conexión.
+- Pruebas SQLx de migraciones v1–v9 y rollback tardío; prueba de proceso real de lease y recuperación tras hard kill, escritas y no ejecutadas.
+- Validación independiente: `python -B scripts/validation/f00_f01_integration.py`. Requisitos de cierre: `docs/evidence/f00-f01-integration/closure.md`. No se ha cerrado F00/F01; no hay compilación ni aceptación de UI, identidad o backups.

@@ -549,3 +549,7 @@ ADR-042. A4/D17 intactas; D241–D242 siguen abiertas.
 | D246 | IMPLEMENTACIÓN/EVIDENCIA | Política de cuarentena y reactivación explícita de autoarranque de producto, pruebas Rust/SQLx/CLI, SIGKILL, disco, publicación/fsync, permisos legacy y sidecars, Windows SID/ACL; A4 y D241–D244 siguen abiertas. La cuarentena implementada es sólo de fixtures, no cambia A1–A5. |
 
 ADR-043. No se ha aprobado un formato de backup real ni una migración destructiva.
+
+## F00/F01 — Integración 0.0.43
+
+ADR-044 concreta staging de inicialización y postflight transaccional sin nuevas decisiones de producto. D241/D246 mantienen pendientes limpieza segura de staging huérfano, durabilidad de publicación ante corte eléctrico, ACL Windows y evidencia de SQLx, proceso y disco; no se ha inferido una política de borrado. D212–D246 no se cierran. A1–A5 intactas.

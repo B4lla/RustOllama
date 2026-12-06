@@ -1,22 +1,23 @@
-# Validación — 0.0.42 / F01-R15–R17
+# Validación — 0.0.43 / bloque F00-F01 de integración
 
-Bloque conjunto de recuperación y restore de laboratorio. F00–F25 siguen abiertas. PLAN.md V6 y la resolución aprobada R2 D01–D211 se conservan íntegros; D212–D246 abiertos. No es un release utilizable.
+F00–F25 siguen abiertas. PLAN.md V6 y R2 D01–D211 se conservan; D212–D246 siguen pendientes. No es release de producto.
 
 | Comprobación | Resultado real |
 |---|---|
-| Baseline 0.0.41 | SHA256SUMS correcto, develop limpio, git fsck PASS |
-| Regresiones independientes | 29 scripts Python ejecutados con exit 0 |
-| Restore SQL | 8 tests independientes PASS: inventario, supresiones ausentes, discrepancias de tiempos, revocaciones, preferencias, límite, cuarentena y rollback |
-| Rust/CLI | 6 tests de persistencia y 1 smoke Linux escritos, no ejecutados |
-| Toolchain y Cargo.lock | BLOQUEADO: Cargo/rustc y lockfile ausentes; no se descargaron dependencias |
-| Seguridad, A4/A5, Windows y shell | PENDIENTES: sin reconciliación autenticada, cifrado, vault, UI, supervisor ni aceptación de producto |
+| Baseline 0.0.42 | SHA256SUMS correcto; develop limpio; git fsck PASS |
+| Regresiones independientes | 30 scripts Python ejecutados, exit 0 |
+| Nuevo bloque | 3 tests Python PASS: 9 rutas SQL de migración, rollback por conflicto tardío y 3 rechazos del gate de lockfile Linux |
+| Bash | Sintaxis PASS; script real de validación rechaza ausencia de Cargo (127) |
+| Rust/SQLx | 3 tests nuevos de aceptación escritos (2 migración, 1 recuperación de proceso) y 1 helper de subproceso ignorado por ejecución normal; no ejecutados |
+| CI/Windows | Sin ejecución; PowerShell no disponible |
+| Compilación | BLOQUEADA: Cargo, rustc y Cargo.lock ausentes; no se instalaron binarios ni descargaron dependencias |
 
 ## Reproducción
 
-1. `python -B scripts/validation/f01_restore_audit.py`
+1. `python -B scripts/validation/f00_f01_integration.py`
 2. `for f in scripts/validation/*.py; do python -B "$f" || exit 1; done`
-3. `git fsck --full`; `sha256sum -c SHA256SUMS`; `python -B scripts/release_preflight.py` (exit 1 indica release bloqueada, 2 error de diagnóstico).
-4. Resolver Rust y revisar Cargo.lock, licencias y MSRV: `cargo generate-lockfile`, `cargo metadata --locked --format-version 1`, `cargo fmt --all -- --check`, `cargo test --locked -p ai-persistence --test restore_audit`, `cargo test --locked -p ai-daemon --test smoke`, `cargo test --locked -p ai-persistence -p ai-ipc -p ai-daemon`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo build --workspace --release --locked`.
-5. Ruta de cierre agrupada: `docs/evidence/f01-r15-r17/closure-f00-f01.md`.
+3. `git fsck --full`; `sha256sum -c SHA256SUMS`; `python -B scripts/release_preflight.py` (1 esperado, 2 error).
+4. Con toolchain autorizado, generar y revisar Cargo.lock, licencias y MSRV; commitearlo antes de ejecutar `bash scripts/validate.sh` o `pwsh -File scripts/validate.ps1`.
+5. Pruebas focalizadas: `cargo test --locked -p ai-persistence --test migration_atomicity`; `cargo test --locked -p ai-daemon --test crash_recovery`.
 
-Evidencia: `docs/evidence/f01-r15-r17/independent-validation.txt`. Historial anterior: `docs/evidence/f01-r15-r17/validation-0.0.41.md`. Los tests Python ejecutan las consultas SQL con SQLite 3.46.1 y un oráculo independiente, no prueban SQLx, Rust, CLI, permisos ni publicación. ADR-043. El informe de auditoría no autoriza restore; se mantienen los bloqueos de datos sensibles.
+Evidencia: `docs/evidence/f00-f01-integration/independent-validation.txt`. Historial anterior: `docs/evidence/f00-f01-integration/validation-0.0.42.md`. Ruta de cierre: `docs/evidence/f00-f01-integration/closure.md`. ADR-044. Los tests SQL independientes no prueban SQLx; el stub de Cargo sólo se usa para comprobar rechazos del shell en un Git descartable, nunca acredita compilación. No se han probado fsync de directorio, corte eléctrico, UI, otro usuario, SID/ACL, supervisor ni backups A4.
