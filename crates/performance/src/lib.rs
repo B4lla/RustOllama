@@ -18,10 +18,17 @@ pub const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 fn messages(mut out: impl Write, count: usize) -> io::Result<()> {
     for i in 0..count {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
-        writeln!(
-            out,
-            r#"{{"id":{i},"role":"{role}","text":"Synthetic message {i}: **Markdown** — código 日本語.\nSecond line."}}"#
-        )?;
+        let body = match i % 8 {
+            0 => r#"**Markdown** — código 日本語.\nSecond line."#,
+            1 => r#"## Summary\n- First item\n- *Second item*"#,
+            2 => r#"> Quoted fixture\n\n1. First\n2. Second"#,
+            3 => r#"```rust\n  let value = 42;\n```\nDone."#,
+            4 => r#"Inline `code` and **strong** text."#,
+            5 => r#"Literal [link](https://example.invalid) and <tag>."#,
+            6 => r#"```text\nUnclosed fence: source fallback."#,
+            _ => r#"Plain text — español, 日本語, Ελληνικά."#,
+        };
+        writeln!(out, r#"{{"id":{i},"role":"{role}","text":"Synthetic message {i}\n{body}"}}"#)?;
     }
     out.flush()
 }
@@ -108,6 +115,18 @@ mod tests {
         assert_eq!(first.iter().filter(|&&b| b == b'\n').count(), 3);
         assert!(first.windows(6).any(|s| s == b"\"user\""));
         assert!(first.windows(11).any(|s| s == b"\"assistant\""));
+        Ok(())
+    }
+
+    #[test]
+    fn varied_chat_fixture_keeps_one_physical_line_per_message() -> io::Result<()> {
+        let mut data = Vec::new();
+        messages(&mut data, 8)?;
+        let text = std::str::from_utf8(&data).map_err(io::Error::other)?;
+        assert_eq!(text.lines().count(), 8);
+        for (marker, line) in [("## Summary", 1), ("```rust", 3), ("[link]", 5), ("Unclosed fence", 6)] {
+            assert!(text.lines().nth(line).is_some_and(|s| s.contains(marker)));
+        }
         Ok(())
     }
 

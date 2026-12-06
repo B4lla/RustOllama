@@ -1,10 +1,11 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
 use floem::{
     IntoView,
     prelude::Color,
     reactive::{RwSignal, SignalWith, SignalUpdate},
-    views::{Decorators, button, dyn_stack, h_stack, label, scroll, v_stack},
+    views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack},
+    text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight},
 };
 use std::io;
 
@@ -24,12 +25,78 @@ fn control(name: Text, action: Action, model: RwSignal<Model>) -> impl IntoView 
             Action::Select(panel) => m.display().panel == panel,
             Action::SetTheme(theme) => m.preferences().theme == theme,
             Action::SetLocale(locale) => m.locale() == locale,
+            Action::SetChatMode(mode) => m.chat_mode() == mode,
             _ => false,
         }));
         s.background(color(if selected { p.selected } else { p.control })).color(color(p.text))
             .border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64)
             .disabled(|s| s.color(color(p.disabled)))
     })
+}
+
+fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
+    let kind = block.kind;
+    let language = block.language.clone();
+    let rich = rich_text(move || {
+        let p = model.with(|m| m.palette());
+        let fg = if kind == BlockKind::Quote { p.muted } else { p.text };
+        let mut base = Attrs::new().color(color(fg)).font_size(block.font_size());
+        if matches!(kind, BlockKind::Heading(_)) { base = base.weight(Weight::BOLD); }
+        let mut attrs = AttrsList::new(base);
+        let mut text = String::new();
+        for span in &block.spans {
+            let start = text.len();
+            text.push_str(&span.text);
+            let style = match span.kind {
+                InlineKind::Plain => base,
+                InlineKind::Strong => base.weight(Weight::BOLD),
+                InlineKind::Emphasis => base.style(FontStyle::Italic),
+                InlineKind::Code if kind != BlockKind::Code => base.color(color(p.accent)),
+                InlineKind::Code => base,
+            };
+            if start != text.len() { attrs.add_span(start..text.len(), style); }
+        }
+        let mut layout = TextLayout::new();
+        layout.set_text(&text, attrs);
+        layout
+    }).style(|s| s.min_width(0.).width_full());
+    v_stack((
+        label(move || language.clone().unwrap_or_default()).style(move |s| {
+            let p = model.with(|m| m.palette());
+            if kind == BlockKind::Code { s.color(color(p.muted)) } else { s.hide() }
+        }),
+        rich,
+    )).style(move |s| {
+        let p = model.with(|m| m.palette());
+        let s = s.min_width(0.).width_full();
+        match kind {
+            BlockKind::Code => s.background(color(p.control)).padding(SPACE as f64).border_radius(CONTROL_RADIUS as f64),
+            BlockKind::Blank => s.height(SPACE as f64),
+            _ => s,
+        }
+    })
+}
+
+fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSignal<Model>) -> impl IntoView {
+    let role = message.role;
+    let fallback = matches!(&message.markdown, Markdown::SourceOnly) && mode == ChatMode::Rendered;
+    let blocks = match message.markdown {
+        Markdown::Rendered(blocks) if mode == ChatMode::Rendered => Some(blocks),
+        _ => None,
+    };
+    let raw = blocks.is_none();
+    v_stack((
+        label(move || model.with(|m| format!("{} · {}", role.label(m.locale()), index+1)))
+            .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
+        label(move || model.with(|m| m.text(Text::ChatFallback)))
+            .style(move |s| if fallback { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
+        label(move || message.source.clone()).style(move |s| if raw { s.min_width(0.).width_full() } else { s.hide() }),
+        dyn_stack(
+            move || blocks.as_ref().map_or_else(Vec::new, |b| b.iter().cloned().enumerate().collect::<Vec<_>>()),
+            |(i, _)| *i,
+            move |(_, block)| markdown_block(block, model),
+        ).style(move |s| if raw { s.hide() } else { s.flex_col().width_full().row_gap(SPACE_SMALL as f64) }),
+    )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
 }
 
 fn shell(model: Model) -> impl IntoView {
@@ -118,14 +185,25 @@ fn shell(model: Model) -> impl IntoView {
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.diff_status())),
     )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes) { s } else { s.hide() });
+    let chat_toolbar = h_stack((
+        control(Text::ChatRendered, Action::SetChatMode(ChatMode::Rendered), model),
+        control(Text::ChatSource, Action::SetChatMode(ChatMode::Source), model),
+        search_button(Text::ChatFirst, |m| m.chat_edge_action(false), model),
+        search_button(Text::ChatLast, |m| m.chat_edge_action(true), model),
+        label(move || model.with(|m| m.chat_status())),
+    )).style(move |s| {
+        if model.with(|m| m.display().panel == Panel::Chat) { s.column_gap(SPACE_SMALL as f64) } else { s.hide() }
+    });
     let rows = dyn_stack(
-        move || model.with(|m| m.display().rows.clone()),
-        |row| row.clone(),
-        move |row| {
+        move || model.with(|m| m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>()),
+        |entry| entry.clone(),
+        move |(row, mode)| {
             if let Some(action) = row.action {
                 button(row.text).action(move || {
                     model.update(|m| { let _ = m.dispatch(action); });
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
+            } else if let Some(message) = row.chat {
+                chat_message(message, row.index, mode, model).into_any()
             } else if let Some(spans) = row.terminal {
                 dyn_stack(
                     move || spans.iter().cloned().enumerate().collect::<Vec<_>>(),
@@ -186,6 +264,7 @@ fn shell(model: Model) -> impl IntoView {
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         toolbar,
+        chat_toolbar,
         tabs,
         edit_toolbar,
         find_toolbar,

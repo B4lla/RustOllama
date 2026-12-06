@@ -54,6 +54,7 @@ pub enum Text {
     CloseTab,
     OverviewHelp,
     ChatHelp,
+    ChatUser, ChatAssistant, ChatRendered, ChatSource, ChatFirst, ChatLast, ChatTotal, ChatFallback,
     ExplorerHelp,
     SourceHelp,
     ChangesHelp,
@@ -91,6 +92,22 @@ pub enum Text {
 impl Text {
     pub const fn get(self, locale: Locale) -> &'static str {
         match (self, locale) {
+            (Self::ChatUser, Locale::En) => "User",
+            (Self::ChatUser, Locale::Es) => "Usuario",
+            (Self::ChatAssistant, Locale::En) => "Assistant",
+            (Self::ChatAssistant, Locale::Es) => "Asistente",
+            (Self::ChatRendered, Locale::En) => "Rendered",
+            (Self::ChatRendered, Locale::Es) => "Formateado",
+            (Self::ChatSource, Locale::En) => "Source text",
+            (Self::ChatSource, Locale::Es) => "Texto original",
+            (Self::ChatFirst, Locale::En) => "First page",
+            (Self::ChatFirst, Locale::Es) => "Primera página",
+            (Self::ChatLast, Locale::En) => "Last page",
+            (Self::ChatLast, Locale::Es) => "Última página",
+            (Self::ChatTotal, Locale::En) => "Messages",
+            (Self::ChatTotal, Locale::Es) => "Mensajes",
+            (Self::ChatFallback, Locale::En) => "Source shown: unsupported or oversized formatting",
+            (Self::ChatFallback, Locale::Es) => "Texto original: formato no soportado o fuera de límites",
             (Self::Hunks, Locale::En) => "hunks",
             (Self::Hunks, Locale::Es) => "bloques de diff",
             (Self::ChangeBlocks, Locale::En) => "change groups",
@@ -189,8 +206,8 @@ impl Text {
             (Self::CloseTab, Locale::Es) => "Cerrar pestaña",
             (Self::OverviewHelp, Locale::En) => "No runtime, browser, provider or terminal process is started.",
             (Self::OverviewHelp, Locale::Es) => "No se inicia ningún runtime, navegador, proveedor ni proceso de terminal.",
-            (Self::ChatHelp, Locale::En) => "Persisted synthetic JSONL messages; Markdown shown as source.",
-            (Self::ChatHelp, Locale::Es) => "Mensajes JSONL sintéticos persistidos; Markdown como texto fuente.",
+            (Self::ChatHelp, Locale::En) => "Indexed synthetic JSONL messages; rendered Markdown or source.",
+            (Self::ChatHelp, Locale::Es) => "Mensajes JSONL sintéticos indexados; Markdown o texto original.",
             (Self::ExplorerHelp, Locale::En) => "Expandable fixture folders; metadata for the current page only.",
             (Self::ExplorerHelp, Locale::Es) => "Carpetas expandibles; solo metadatos de la página actual.",
             (Self::SourceHelp, Locale::En) => "Fixture source tabs; memory-only edits, no save.",
@@ -346,7 +363,7 @@ mod tests {
     }
     #[test]
     fn catalog_has_nonempty_strings_in_both_languages() {
-        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
+        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
             assert!(!key.get(Locale::En).is_empty());
             assert!(!key.get(Locale::Es).is_empty());
         }

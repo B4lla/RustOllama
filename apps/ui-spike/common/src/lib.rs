@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
-use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
+use ai_performance::{DIFF_LINES, FILE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
 
 mod editor;
 pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
@@ -15,6 +15,10 @@ pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, S
 mod diff;
 pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump};
 use diff::Diff;
+mod markdown;
+pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
+mod chat_index;
+use chat_index::ChatIndex;
 mod terminal;
 pub use terminal::{TerminalColor, TerminalSpan};
 mod search;
@@ -76,7 +80,7 @@ impl Panel {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Overview => "No runtime, browser, provider or terminal process is started.",
-            Self::Chat => "Persisted synthetic JSONL messages; Markdown shown as source.",
+            Self::Chat => "Indexed synthetic JSONL messages; rendered Markdown or source.",
             Self::Explorer => "Expandable fixture folders; metadata for the current page only.",
             Self::Source => "Fixture source tabs; memory-only edits, no save.",
             Self::Changes => "Unified diff source; no patch application.",
@@ -100,6 +104,8 @@ pub enum Action {
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme),
+    SetChatMode(ChatMode),
+    ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
 }
 
@@ -110,6 +116,7 @@ pub struct Row {
     pub action: Option<Action>,
     pub diff: Option<DiffLine>,
     pub terminal: Option<Vec<TerminalSpan>>,
+    pub chat: Option<ChatMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +173,9 @@ pub struct Model {
     preferences: Preferences,
     diff: Option<Diff>,
     diff_generation: u64,
+    chat: Option<ChatIndex>,
+    chat_generation: u64,
+    chat_mode: ChatMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,10 +199,27 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0 })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
+    pub fn chat_status(&self) -> String {
+        if self.display.panel != Panel::Chat || self.display.error.is_some() { return String::new(); }
+        self.chat.as_ref().map_or_else(String::new, |c| format!("{}: {}", self.text(Text::ChatTotal), c.count()))
+    }
+    pub fn chat_edge_action(&self, last: bool) -> Option<Action> {
+        if self.display.panel != Panel::Chat || self.display.error.is_some() { return None; }
+        let target = if last { self.chat.as_ref()?.last_start() } else { 0 };
+        if target == self.display.start { return None; }
+        Some(Action::ChatEdge { generation: self.chat_generation, start: self.display.start, last })
+    }
+    fn reload_chat(&mut self) -> io::Result<()> {
+        self.chat = None;
+        self.chat_generation = self.chat_generation.checked_add(1).ok_or_else(|| invalid("chat generation exhausted"))?;
+        self.chat = Some(ChatIndex::build(regular_file(&self.root.join("messages.jsonl"), MAX_FILE_BYTES)?)?);
+        Ok(())
+    }
     pub fn diff_action(&self, command: DiffJump) -> Option<Action> {
         if self.display.panel != Panel::Changes || self.display.error.is_some() { return None; }
         self.diff.as_ref()?.target(self.display.start, command)?;
@@ -456,6 +483,16 @@ impl Model {
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
+            Action::SetChatMode(mode) if self.display.panel == Panel::Chat => {
+                if self.chat_mode == mode { return false; }
+                self.chat_mode = mode;
+                return true;
+            }
+            Action::ChatEdge { generation, start, last } => {
+                if self.chat_edge_action(last) != Some(action) || generation != self.chat_generation || start != self.display.start { return false; }
+                let target = if last { self.chat.as_ref().map_or(0, ChatIndex::last_start) } else { 0 };
+                (Panel::Chat, target)
+            }
             Action::JumpDiff { generation, start, command } => {
                 if self.diff_action(command) != Some(action) || generation != self.diff_generation { return false; }
                 let Some(target) = self.diff.as_ref().and_then(|d| d.target(start, command)) else { return false; };
@@ -565,7 +602,14 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel == Panel::Explorer { self.explorer_start = start; }
-        let ready = if panel == Panel::Source {
+        if panel != Panel::Chat { self.chat = None; }
+        let ready = if panel == Panel::Chat {
+            self.diff = None;
+            if refresh || self.chat.is_none() {
+                start = 0;
+                self.reload_chat()
+            } else { Ok(()) }
+        } else if panel == Panel::Source {
             self.diff = None;
             self.prepare_source(refresh)
         } else if panel == Panel::Changes {
@@ -597,7 +641,7 @@ impl Model {
         let (rows, has_more) = match panel {
             Panel::Overview => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
-            Panel::Chat => self.text_page("messages.jsonl", start, MESSAGE_COUNT, message_row)?,
+            Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
             Panel::Changes => self.diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(start)?,
             Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
@@ -700,7 +744,7 @@ fn read_page(mut reader: impl BufRead, start: usize, max_rows: usize,
 }
 
 fn plain_row(index: usize, text: String) -> io::Result<Row> {
-    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, terminal: None })
+    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, terminal: None, chat: None })
 }
 
 fn message_row(index: usize, line: String) -> io::Result<Row> {
@@ -711,14 +755,15 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
     let role = data["role"].as_str().filter(|v| matches!(*v, "user" | "assistant"))
         .ok_or_else(|| invalid("unknown message role"))?;
     let text = data["text"].as_str().ok_or_else(|| invalid("missing message text"))?;
-    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, terminal: None })
+    let chat = ChatMessage::new(if role == "user" { ChatRole::User } else { ChatRole::Assistant }, text)?;
+    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, terminal: None, chat: Some(chat) })
 }
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
     let mut spans = terminal::parse(&line)?;
     spans.insert(0, TerminalSpan { text: format!("{:05}  ", index + 1), color: TerminalColor::Default });
     let text = spans.iter().map(|span| span.text.as_str()).collect::<String>();
-    Ok(Row { index, text, action: None, diff: None, terminal: Some(spans) })
+    Ok(Row { index, text, action: None, diff: None, terminal: Some(spans), chat: None })
 }
 
 /// Construct paths only from bounded numeric fixture IDs, never row labels.
@@ -758,14 +803,14 @@ fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> 
             if offset == 0 {
                 rows.push(Row { index,
                     text: format!("{} dir-{folder:03}", if open { "▾" } else { "▸" }),
-                    action: Some(Action::ToggleFolder(folder)), diff: None, terminal: None });
+                    action: Some(Action::ToggleFolder(folder)), diff: None, terminal: None, chat: None });
             } else {
                 let file = offset - 1;
                 let name = format!("file-{file:03}.rs");
                 let metadata = fs::symlink_metadata(path.join(&name))?;
                 if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
                 rows.push(Row { index, text: format!("    {name} · {} B", metadata.len()),
-                    action: Some(Action::OpenFile { folder, file }), diff: None, terminal: None });
+                    action: Some(Action::OpenFile { folder, file }), diff: None, terminal: None, chat: None });
             }
         }
         cursor = next;
@@ -824,6 +869,61 @@ mod tests {
         let row = message_row(0, r#"{"id":0,"role":"user","text":"código 日本語\nline 2"}"#.to_owned())?;
         assert_eq!(row.text, "user · 1\ncódigo 日本語\nline 2");
         assert_eq!(terminal_row(0, "\x1b[32mINFO\x1b[0m".to_owned())?.text, "00001  INFO");
+        Ok(())
+    }
+
+    #[test]
+    fn chat_mode_edges_refresh_and_hidden_index() -> io::Result<()> {
+        use std::io::Write;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let mut file = File::create(root.join("messages.jsonl"))?;
+        for i in 0..201 { writeln!(file, "{{\"id\":{i},\"role\":\"assistant\",\"text\":\"**fixture**\"}}")?; }
+        drop(file);
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(!m.dispatch(Action::SetChatMode(ChatMode::Source)));
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let edge = m.chat_edge_action(true).ok_or_else(|| invalid("missing last page"))?;
+        assert!(m.dispatch(Action::SetChatMode(ChatMode::Source)));
+        assert_eq!(m.display().start, 0);
+        assert!(m.dispatch(edge));
+        assert_eq!(m.display().start, 200);
+        assert!(!m.dispatch(edge));
+        assert!(m.chat_edge_action(true).is_none());
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.dispatch(edge)); // previous generation
+        assert_eq!(m.chat_mode(), ChatMode::Source);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.chat.is_none());
+        assert!(m.chat_edge_action(true).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert_eq!(m.chat_mode(), ChatMode::Source);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_refresh_recovers_from_changed_file_and_rejects_bad_messages() -> io::Result<()> {
+        use std::io::Write;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("messages.jsonl");
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let mut file = File::create(&path)?;
+        for i in 0..101 { writeln!(file, "{{\"id\":{i},\"role\":\"user\",\"text\":\"ok\"}}")?; }
+        drop(file);
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        fs::OpenOptions::new().append(true).open(&path)?.write_all(b"bad\n")?;
+        assert!(m.dispatch(Action::Next));
+        assert!(m.display().error.is_some());
+        assert!(m.display().rows.is_empty());
+        assert!(m.dispatch(Action::Refresh));
+        assert_eq!(m.display().rows.len(), PAGE_SIZE);
+        assert!(m.dispatch(Action::Next));
+        assert!(m.display().error.is_some());
+        assert!(m.display().rows.is_empty());
+        assert!(message_row(0, r#"{"id":0,"role":"user","text":"\u0000"}"#.into()).is_err());
         Ok(())
     }
 

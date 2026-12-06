@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, noveno incremento sin ejecución:** chat indexado por offsets, salto primera/última página, modo Markdown/source y roles localizados; render nativo de encabezados, listas, citas, código y estilos inline en GPUI/Floem; fixtures variados, límites y fallback explícito. Once tests comunes y uno del generador escritos. Sin DB de producto, red ni acciones de Markdown.
+
 - **F00a UI, octavo incremento sin ejecución:** reproducción ANSI acotada con segmentos de color semántico en GPUI/Floem, reset por línea, rechazo de escapes no soportados, cinco tests escritos y contraste ampliado. Sin PTY ni emulación completa.
 
 - **F00a UI, séptimo incremento sin ejecución:** diff estructurado de un archivo, numeración antigua/nueva, tipos de fila y colores, recuento y navegación por bloques, snapshot acotado y refresh seguro. Cinco tests nuevos y contraste ampliado. Sin Git, aplicación de parches ni diff multifichero.

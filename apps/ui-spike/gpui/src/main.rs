@@ -1,6 +1,6 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
-use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb};
+use ai_ui_spike_common::{Action, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight};
 use std::{cell::Cell, io, rc::Rc};
 
 struct Shell { model: Model }
@@ -17,7 +17,47 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
     } else { button }
 }
 
-fn page_view(page: &Display, id: &'static str, palette: Palette, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for span in &block.spans {
+        let start = text.len();
+        text.push_str(&span.text);
+        let style = match span.kind {
+            InlineKind::Plain => continue,
+            InlineKind::Strong => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
+            InlineKind::Emphasis => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
+            InlineKind::Code if block.kind != BlockKind::Code => HighlightStyle { color: Some(rgb(palette.accent).into()), ..Default::default() },
+            InlineKind::Code => continue,
+        };
+        if start != text.len() { highlights.push((start..text.len(), style)); }
+    }
+    let mut node = div().min_w_0().flex().flex_col().text_size(px(block.font_size()));
+    if matches!(block.kind, BlockKind::Heading(_)) { node = node.font_weight(FontWeight::BOLD); }
+    if block.kind == BlockKind::Quote { node = node.text_color(rgb(palette.muted)); }
+    if block.kind == BlockKind::Code {
+        node = node.bg(rgb(palette.control)).p(px(SPACE)).rounded(px(CONTROL_RADIUS));
+        if let Some(language) = &block.language { node = node.child(div().text_color(rgb(palette.muted)).child(language.clone())); }
+    }
+    if block.kind == BlockKind::Blank { return node.h(px(SPACE)); }
+    node.child(StyledText::new(text).with_highlights(highlights))
+}
+
+fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette) -> impl IntoElement + use<> {
+    let mut card = div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL))
+        .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
+            .child(format!("{} · {}", message.role.label(locale), index+1)));
+    match (&message.markdown, mode) {
+        (Markdown::Rendered(blocks), ChatMode::Rendered) => card.children(blocks.iter().map(|b| markdown_block(b, palette))),
+        (Markdown::SourceOnly, ChatMode::Rendered) => {
+            card = card.child(div().text_color(rgb(palette.muted)).child(locale.text(Text::ChatFallback)));
+            card.child(message.source.clone())
+        }
+        (_, ChatMode::Source) => card.child(message.source.clone()),
+    }
+}
+
+fn page_view(page: &Display, id: &'static str, palette: Palette, mode: ChatMode, locale: Locale, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
     div().id(id).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().gap(px(SPACE_SMALL))
         .children(page.rows.iter().map(|row| {
             let (bg, fg) = match row.diff.map(|d| d.kind) {
@@ -28,7 +68,9 @@ fn page_view(page: &Display, id: &'static str, palette: Palette, cx: &mut Contex
             };
             let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
                 .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg));
-            let item = if let Some(spans) = &row.terminal {
+            let item = if let Some(message) = &row.chat {
+                item.child(chat_message(message, row.index, mode, locale, palette))
+            } else if let Some(spans) = &row.terminal {
                 item.child(div().flex().children(spans.iter().map(|span| {
                     div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())
                 })))
@@ -58,6 +100,20 @@ impl Render for Shell {
             .child(control("refresh", locale.text(Text::Refresh), Action::Refresh, true, false, palette, cx))
             .child(control("large-source", locale.text(Text::LargeFixture), Action::OpenLargeSource,
                 self.model.can_open_large_source(), false, palette, cx));
+        let mut chat_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
+        if panel == Panel::Chat {
+            for (id, label, mode) in [
+                ("chat-rendered", Text::ChatRendered, ChatMode::Rendered),
+                ("chat-source", Text::ChatSource, ChatMode::Source),
+            ] {
+                chat_toolbar = chat_toolbar.child(control(id, locale.text(label), Action::SetChatMode(mode), true, self.model.chat_mode() == mode, palette, cx));
+            }
+            for (id, label, last) in [("chat-first", Text::ChatFirst, false), ("chat-last", Text::ChatLast, true)] {
+                let action = self.model.chat_edge_action(last);
+                chat_toolbar = chat_toolbar.child(control(id, locale.text(label), action.unwrap_or(Action::Select(Panel::Chat)), action.is_some(), false, palette, cx));
+            }
+            chat_toolbar = chat_toolbar.child(self.model.chat_status());
+        }
         let mut tabs = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Source {
             for tab in self.model.tabs() {
@@ -129,7 +185,7 @@ impl Render for Shell {
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if self.model.split_axis() == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(page.status_for(locale)).child(page_view(page, "primary-page", palette, cx));
+            .child(page.status_for(locale)).child(page_view(page, "primary-page", palette, self.model.chat_mode(), locale, cx));
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
             let mut controls = div().flex().gap(px(SPACE_SMALL));
@@ -145,7 +201,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", palette, cx)));
+                .child(page_view(secondary, "secondary-page", palette, self.model.chat_mode(), locale, cx)));
         }
         let settings = div().flex().gap(px(SPACE_SMALL)).flex_wrap()
             .child(control("light", locale.text(Text::Light), Action::SetTheme(Theme::Light), true, prefs.theme == Theme::Light, palette, cx))
@@ -156,6 +212,7 @@ impl Render for Shell {
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
             .child(toolbar)
+            .child(chat_toolbar)
             .child(tabs)
             .child(edits)
             .child(search)
