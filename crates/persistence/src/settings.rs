@@ -25,14 +25,14 @@ pub enum Language { English, Spanish }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKey { Theme, Language }
 impl SettingKey {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self { Self::Theme => "theme", Self::Language => "language" }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting { Theme(Theme), Language(Language) }
 impl Setting {
-    fn parts(self) -> (SettingKey, &'static str) {
+    pub(crate) fn parts(self) -> (SettingKey, &'static str) {
         match self {
             Self::Theme(Theme::System) => (SettingKey::Theme, "system"),
             Self::Theme(Theme::Light) => (SettingKey::Theme, "light"),
@@ -41,7 +41,7 @@ impl Setting {
             Self::Language(Language::Spanish) => (SettingKey::Language, "es"),
         }
     }
-    fn parse(key: SettingKey, value: &str) -> Result<Self> {
+    pub(crate) fn parse(key: SettingKey, value: &str) -> Result<Self> {
         match (key, value) {
             (SettingKey::Theme, "system") => Ok(Self::Theme(Theme::System)),
             (SettingKey::Theme, "light") => Ok(Self::Theme(Theme::Light)),

@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.37 · F01-R10 vínculo de runs con sesiones, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.38 · F01-R11 preferencias por propietario, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -493,3 +493,22 @@ cargo run --locked -p ai-daemon -- lab-run-session "$DATA_DIR" run-fixture
 ```
 
 La última consulta devuelve `reference=none` si no existe vínculo visible; no crea ni ejecuta runs. Las pruebas Rust crean los fixtures. No hay comando público de creación de runs vinculados ni IPC de producto. ADR-038, D235–D236.
+
+
+## F01-R11 — Preferencias por propietario (0.0.38)
+
+Esquema 10, upgrade explícito v1–v9. `PreferenceScope` usa el catálogo y el ID de sesión real. Para tema (`system`, `light`, `dark`) e idioma (`en`, `es`), se resuelve sesión > proyecto > workspace > global del propietario; un chat sin proyecto sólo hereda global. Una preferencia explícita devuelve valor, tipo e ID del ámbito fuente; `unset` no implica un default. Eliminar un override recupera la herencia y es idempotente para un ámbito válido. UID deriva del OS en CLI Linux offline; no autoriza aplicaciones ni filesystem. Los ámbitos cerrados o retirados no permiten lectura/escritura efectiva y conservan sus registros hasta definir retención. Las tablas legacy `scope` y `setting` y la política A1–A5 no se migran ni modifican automáticamente. Se bloquean snapshots sin cifrar con preferencias nuevas.
+
+```sh
+python -B scripts/validation/f01_owner_preferences.py
+# Tras resolver toolchain y lockfile, en una DB de laboratorio inicializada y vinculada:
+cargo test --locked -p ai-persistence --test owner_preferences
+cargo run --locked -p ai-daemon -- lab-set-preference "$DATA_DIR" global global theme dark
+cargo run --locked -p ai-daemon -- lab-resolve-preference "$DATA_DIR" global global theme
+cargo run --locked -p ai-daemon -- lab-clear-preference "$DATA_DIR" global global theme
+# Para sesión activa s1, con o sin proyecto según fixtures anteriores:
+cargo run --locked -p ai-daemon -- lab-set-preference "$DATA_DIR" session s1 language es
+cargo run --locked -p ai-daemon -- lab-resolve-preference "$DATA_DIR" session s1 theme
+```
+
+La preferencia no cambia UI, runtime, autorización, presupuesto, secretos ni configuraciones externas. ADR-039, D237–D238.

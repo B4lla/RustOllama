@@ -83,7 +83,7 @@ async fn explicit_v7_upgrade_preserves_unscoped_session() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(7))));
     Instance::upgrade(dir.path()).await?;
     let mut db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 9);
+    assert_eq!(db.status().await?.schema_version, 10);
     assert_eq!(db.list_sessions(42, None, 16).await?.len(), 1);
     assert!(db.session_project(42, &SessionId::parse("session")?).await?.is_none());
     let workspace = WorkspaceId::parse("w")?;

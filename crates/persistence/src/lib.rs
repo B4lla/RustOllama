@@ -7,6 +7,7 @@ mod local_owner;
 mod maintenance;
 mod cursors;
 mod product;
+mod owner_preferences;
 mod replay_grants;
 mod run_sessions;
 mod settings;
@@ -19,6 +20,7 @@ pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_
 pub use local_owner::OwnerSummary;
 pub use maintenance::{CheckJob, CheckJobState};
 pub use product::ProductPreferences;
+pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
 pub use sessions::SessionSummary;
 pub use run_sessions::RunSessionRef;
@@ -69,7 +71,7 @@ impl fmt::Display for StoreError {
             Self::SessionUnavailable => f.write_str("session transition unavailable"),
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
-            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog or tombstones present"),
+            Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences or tombstones present"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),

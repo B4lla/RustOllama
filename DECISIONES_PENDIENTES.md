@@ -503,3 +503,13 @@ ADR-037. Restricciones conservadoras de laboratorio; no se cambian A1–A5 ni se
 | D236 | IMPLEMENTACIÓN/EVIDENCIA | Definir retención y reconciliación de referencias entre copias cifradas, cuotas, paginación de runs, pruebas SQLx/CLI, SIGKILL, disco, concurrencia real y Windows. D230/D232/D234 siguen abiertos. |
 
 ADR-038. Decisiones conservadoras de laboratorio; A1–A5 intactas.
+
+
+## F01-R11 — Preferencias por propietario (0.0.38)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D237 | IMPLEMENTACIÓN/EVIDENCIA | Resolver importación explícita y conflictos de settings legacy sin inferir owner ni convertir ConversationId en SessionId. Definir defaults del consumidor, catálogo futuro de preferencias, aplicación UI/runtime, revisión de cambios y concurrencia. No añadir secretos, permisos, presupuesto, autoarranque ni settings libres a este almacén. |
+| D238 | IMPLEMENTACIÓN/EVIDENCIA | Identidad por instancia/app y Windows SID/ACL, retención de preferencias de ámbitos históricos, reconciliación entre copias cifradas, cuotas, migración SQLx y pruebas CLI, crash/power loss, disco, concurrencia y rendimiento. El límite de backup sin cifrar es conservador, no cumple A4. |
+
+ADR-039. A1–A5 intactas; no se concede autoridad externa.

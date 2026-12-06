@@ -99,7 +99,7 @@ async fn explicit_v5_upgrade_preserves_preferences_and_jobs() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(5))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 9);
+    assert_eq!(db.status().await?.schema_version, 10);
     assert!(db.product_preferences().await?.autostart_requested);
     db.close().await;
     Ok(())
