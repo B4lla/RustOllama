@@ -135,3 +135,32 @@ async fn offline_inventory_cli_does_not_consume_or_recover_queue() -> TestResult
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn prepared_worker_without_run_byte_never_recovers_or_claims() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("queued")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    for run in [Some(b'X'), None] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg("lab-maintenance-worker").arg(dir.path()).stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        let mut control = child.stdin.take().ok_or_else(|| std::io::Error::other("missing control"))?;
+        let output = child.stdout.take().ok_or_else(|| std::io::Error::other("missing output"))?;
+        let mut lines = BufReader::new(output).lines();
+        assert_eq!(timeout(Duration::from_secs(5), lines.next_line()).await??.as_deref(), Some("maintenance worker waiting for start"));
+        control.write_all(b"S").await?;
+        assert_eq!(timeout(Duration::from_secs(10), lines.next_line()).await??.as_deref(), Some("maintenance worker prepared"));
+        assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
+        if let Some(byte) = run { control.write_all(&[byte]).await?; }
+        assert!(!timeout(Duration::from_secs(20), child.wait()).await??.success());
+        drop(control);
+        let db = Instance::open(dir.path()).await?;
+        assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+        db.close().await;
+    }
+    Ok(())
+}
