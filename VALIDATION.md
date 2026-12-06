@@ -1,12 +1,12 @@
-# Validación — 0.0.51 / F01 ventanas persistentes
+# Validación — 0.0.52 / F01 inventario consistente de cola
 
-**Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
+**Desarrollo sin ejecución**, por petición del usuario. No se han ejecutado Rust, SQL, CLI, scripts, compilación ni pruebas. La evidencia histórica de 0.0.51 se conserva en `docs/evidence/f01-queue-snapshot/validation-0.0.51.md`.
 
 | Bloque | Evidencia actual |
 |---|---|
-| Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |
-| Supervisor con timer | 1 prueba de subproceso nueva; no ejecutada |
-| Migraciones/compatibilidad | Matriz legacy ampliada a v11, fixtures de esquema/manifiesto/inventario actualizados; no ejecutados |
-| Entrega | Git local, diff, manifiesto SHA-256 |
+| Snapshot SQLx y partición | 2 pruebas Rust escritas, no ejecutadas |
+| CLI y supervisor | Integración y 1 prueba de subproceso escritas, no ejecutadas |
+| Compatibilidad | Sin cambio de esquema 12 ni dependencias; pendiente comprobar |
+| Gates F00/F01 | Abiertos; Cargo.lock y toolchain sin resolver |
 
-La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+Comandos y escenarios: `docs/evidence/f01-queue-snapshot/closure.md`, ADR-054. No se declara aceptación.

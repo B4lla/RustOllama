@@ -1,4 +1,4 @@
-# Matriz de capacidades · F01 ventanas persistentes de mantenimiento/0.0.51
+# Matriz de capacidades · F01 inventario consistente de cola/0.0.52
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -22,6 +22,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Verificación de fuente / publicación | SHA-256 streaming antes/después, leases en ambos directorios, cierre de origen antes de publicar; sync padre Linux con error de durabilidad incierta | 2 tests nuevos y 1 ampliado, sin ejecutar; sin autenticidad, Windows fsync, cuotas ni evidencia de crash |
 | Handshake de worker fijo | Confirmaciones exactas, S para abrir, R para recuperar/claim, deadline común, stdout acotado y señal durante espera | 1 test de subproceso nuevo, no ejecutado; sin identidad app, scheduler ni aislamiento OS |
 | Scheduler de mantenimiento fijo | SQLite v12, ventana UTC inmutable, selección/claim, cancelación de vencidos y timer supervisado opt-in de una espera; guard de backup/restore/audit | 4 pruebas Rust y 3 SQL nuevas escritas, no ejecutadas; sin recurrencias, auth, servicio residente ni scheduler de agentes |
+| Inventario temporal de cola fija | Snapshot de lectura con partición y candidato condicionado; CLI offline; supervisor usa snapshot para resumen y drenaje antes del timer | 3 tests escritos (uno de subproceso), no ejecutados; sin auth, recurrencia ni scheduler de producto |
 | Staging de backup/restore | Directorio temporal propio, permisos privados antes de escribir, rechazo de compañeros SQLite, publicación create-only | 2 tests escritos, no ejecutados; estabilidad observacional y fsync padre Linux añadidos; autenticación, evidencia y recuperación de staging pendientes |
 | Propiedad de almacenamiento Linux | UID kernel, ancestros, archivos y lease verificada por handle/nombre, sin ACL Windows | 2 tests escritos, no ejecutados; ACL, TOCTOU, namespaces y multiusuario pendientes |
 | Rotación de backups D17 | Vista previa acotada 7 diarios/4 semanales UTC, sin filesystem ni autorización de borrado | 3 tests escritos, no ejecutados; inventario autenticado y rotación real pendientes |

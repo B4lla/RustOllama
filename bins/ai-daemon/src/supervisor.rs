@@ -212,8 +212,13 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             expired += db.expire_check_windows(now).await?;
             let id = match db.next_check_job_at(now).await? {
                 Some(id) => id,
-                None if wait_window && !waited => {
-                    let Some(next) = db.next_check_window_start(now).await? else { break; };
+                None => {
+                    let queue = db.check_queue_snapshot(now).await?;
+                    // Expiry cleanup is limited per statement. Drain remaining
+                    // expired jobs within the existing finite batch before sleep.
+                    if queue.expired > 0 { continue; }
+                    if queue.running != 0 || queue.next_due.is_some() || !wait_window || waited { break; }
+                    let Some(next) = queue.next_window_ms else { break; };
                     let delay = Duration::from_millis(next.saturating_sub(now));
                     if delay.is_zero() || delay > WINDOW_WAIT_LIMIT { break; }
                     waited = true;
@@ -226,21 +231,21 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
                     // a backward clock jump cannot trigger repeated timer waits.
                     continue;
                 }
-                None => break,
             };
             if stop.load(Ordering::Acquire) { break; }
             let state = db.run_check_job(&id).await?;
             if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
             completed += 1;
         }
-        let pending = db.next_check_job().await?.is_some();
         let stopped = stop.load(Ordering::Acquire);
-        let now = super::now_ms()?;
-        let future = db.next_check_window_start(now).await?;
-        let expired_remaining = db.has_expired_check_windows(now).await?;
-        let queued_total = db.summarize_check_jobs().await?.queued;
+        let queue = db.check_queue_snapshot(super::now_ms()?).await?;
+        let pending = queue.next_due.is_some();
+        let expired_remaining = queue.expired > 0;
         println!("maintenance completed={completed} pending={pending} stop_requested={stopped}");
-        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", future.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={} next_window_ms={}", queue.queued_total,
+            queue.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        println!("maintenance observed_ms={} eligible={} future={} expired={} running={}",
+            queue.observed_ms, queue.eligible, queue.future, queue.expired, queue.running);
         Ok::<bool, ai_persistence::StoreError>(stopped)
     }.await;
     db.close().await;

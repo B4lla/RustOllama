@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ventanas persistentes de mantenimiento (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.52: F01 inventario consistente de cola (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] F01 0.0.52: snapshot consistente de cola con partición temporal y candidato condicionado por trabajo activo; CLI offline; supervisor drena vencimientos restantes antes del timer dentro del batch existente y usa un resumen común. Tres pruebas Rust escritas (una de subproceso), no ejecutadas; esquema 12 sin cambios (ADR-054).
+- [ ] **Desarrollo residual 0.0.52:** siguen los bloqueos de 0.0.51, incluido scheduler de producto, motivos persistentes de cancelación, recurrencia, auth, fencing, leases reales, UI/tray, OS y backups cifrados. Este inventario no añade productores ni autoridad.
+- [ ] **Validación 0.0.52 diferida:** Rust/SQLx, CLI, límites de backlog, consistencia de snapshots y supervisor real. Ver `docs/evidence/f01-queue-snapshot/closure.md`; ninguna fase cerrada.
 
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).
 - [ ] **Desarrollo residual 0.0.51:** scheduler de producto (recurrencia/TZDB/DST, revisión/ocurrencia/attempt, autorización, fencing, pausa, motivos de vencimiento, reloj/suspensión, integración con daemon, leases y productores reales), identidad OS/app y autorización IPC/ACK, procesos huérfanos y árbol, UI/tray/autostart, ACL Windows y endurecimiento de almacenamiento/TOCTOU/sidecars, cifrado/vault/CAS, inventario autenticado y rotación automática, reconciliación autenticada y limpieza de staging huérfano, integración F02–F25. El timer fijo no es un servicio residente ni una autorización de agentes. Las ventanas bloquean copias de laboratorio incluso si terminales. F00a/F00b y dependencias del plan siguen abiertas.

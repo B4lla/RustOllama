@@ -315,3 +315,69 @@ async fn scheduled_windows_block_unencrypted_snapshot_and_incomplete_audit() -> 
     assert_eq!(report.tables.iter().find(|t| t.table == "maintenance_window").map(|t| t.rows), Some(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_snapshot_partitions_at_exact_boundaries_without_mutation() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let plain = JobId::parse("plain")?;
+    let first = JobId::parse("first")?;
+    let later = JobId::parse("later")?;
+    let cancelled = JobId::parse("cancelled")?;
+    db.queue_check_job(&plain, 100).await?;
+    db.schedule_check_job(&first, 101, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.schedule_check_job(&later, 102, CheckWindow { not_before_ms: 400, expires_ms: 500 }).await?;
+    db.schedule_check_job(&cancelled, 103, CheckWindow { not_before_ms: 400, expires_ms: 500 }).await?;
+    db.cancel_check_job(&cancelled, 150).await?;
+    for (at, eligible, future, expired, next) in [
+        (199, 1, 2, 0, Some(200)),
+        (200, 2, 1, 0, Some(400)),
+        (299, 2, 1, 0, Some(400)),
+        (300, 1, 1, 1, Some(400)),
+        (400, 2, 0, 1, None),
+        (500, 1, 0, 2, None),
+    ] {
+        let q = db.check_queue_snapshot(at).await?;
+        assert_eq!((q.observed_ms, q.queued_total, q.eligible, q.future, q.expired, q.running), (at, 3, eligible, future, expired, 0));
+        assert_eq!(q.next_window_ms, next);
+        assert_eq!(q.next_due, Some(plain.clone()));
+    }
+    assert_eq!(db.check_job_status(&first).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(db.expire_check_windows(500).await?, 2);
+    let q = db.check_queue_snapshot(199).await?;
+    assert_eq!((q.queued_total, q.eligible, q.future, q.expired), (1, 1, 0, 0));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_snapshot_separates_temporal_eligibility_from_active_claim() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let empty = db.check_queue_snapshot(100).await?;
+    assert_eq!((empty.queued_total, empty.eligible, empty.future, empty.expired, empty.running), (0, 0, 0, 0, 0));
+    assert!(empty.next_due.is_none());
+    assert!(empty.next_window_ms.is_none());
+    let active = JobId::parse("active")?;
+    let waiting = JobId::parse("waiting")?;
+    db.queue_check_job(&active, 100).await?;
+    db.queue_check_job(&waiting, 101).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    let claim = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
+        .bind(110_i64).bind(active.as_str()).execute(&pool).await?;
+    assert_eq!(claim.rows_affected(), 1);
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let blocked = db.check_queue_snapshot(120).await?;
+    assert_eq!((blocked.queued_total, blocked.eligible, blocked.running), (1, 1, 1));
+    assert!(blocked.next_due.is_none());
+    db.recover_check_jobs(121).await?;
+    let ready = db.check_queue_snapshot(122).await?;
+    assert_eq!((ready.running, ready.eligible), (0, 1));
+    assert_eq!(ready.next_due, Some(waiting));
+    assert!(matches!(db.check_queue_snapshot(u64::MAX).await, Err(StoreError::IntegerRange)));
+    db.close().await;
+    Ok(())
+}

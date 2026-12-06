@@ -49,6 +49,20 @@ pub struct CheckJobSummary {
     pub queued: u64, pub running: u64, pub passed: u64,
     pub failed: u64, pub cancelled: u64, pub unknown: u64,
 }
+/// Read-only, point-in-time partition of queued fixed maintenance jobs.
+/// Eligibility is temporal, not permission to dispatch; a running job blocks
+/// next_due. All fields are observed in one SQLite read transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckQueueSnapshot {
+    pub observed_ms: u64,
+    pub queued_total: u64,
+    pub eligible: u64,
+    pub future: u64,
+    pub expired: u64,
+    pub running: u64,
+    pub next_window_ms: Option<u64>,
+    pub next_due: Option<JobId>,
+}
 /// A legacy snapshot records only the last state visible at migration, not an
 /// execution event. Recorded time is the durable projection time, not an audit clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +209,35 @@ impl Instance {
         }
         if summary.running > 1 { return Err(StoreError::Integrity); }
         Ok(summary)
+    }
+
+    /// Observe the fixed queue without expiring, claiming, or recovering jobs.
+    /// The caller supplies one UTC observation time; the database snapshot is
+    /// local, and this result never authorizes or reserves a future claim.
+    pub async fn check_queue_snapshot(&self, at_ms: u64) -> Result<CheckQueueSnapshot> {
+        let at = integer(at_ms)?;
+        let mut tx = self.pool.begin().await?;
+        let (total, eligible, future, expired, running, next): (i64, i64, i64, i64, i64, Option<i64>) =
+            sqlx::query_as(include_str!("../queries/check_queue_snapshot.sql"))
+                .bind(at).fetch_one(&mut *tx).await?;
+        let raw: Option<String> = sqlx::query_scalar(include_str!("../queries/next_due_check_job.sql"))
+            .bind(at).fetch_optional(&mut *tx).await?;
+        let next_due = raw.map(|id| JobId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()?;
+        let snapshot = CheckQueueSnapshot {
+            observed_ms: at_ms, queued_total: unsigned(total)?, eligible: unsigned(eligible)?,
+            future: unsigned(future)?, expired: unsigned(expired)?, running: unsigned(running)?,
+            next_window_ms: next.map(unsigned).transpose()?, next_due,
+        };
+        let partition = snapshot.eligible.checked_add(snapshot.future)
+            .and_then(|n| n.checked_add(snapshot.expired));
+        if partition != Some(snapshot.queued_total) || snapshot.running > 1
+            || (snapshot.future == 0) != snapshot.next_window_ms.is_none()
+            || snapshot.next_window_ms.is_some_and(|next| next <= at_ms)
+            || snapshot.next_due.is_some() != (snapshot.running == 0 && snapshot.eligible > 0) {
+            return Err(StoreError::Integrity);
+        }
+        tx.commit().await?;
+        Ok(snapshot)
     }
 
     /// Only queued jobs may be cancelled. There is no interrupt claim for the
