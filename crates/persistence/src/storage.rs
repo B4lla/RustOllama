@@ -61,7 +61,11 @@ fn lease(dir: &Path) -> Result<Lease> {
     private_directory(dir)?;
     let path = dir.join("instance.lock");
     regular_if_exists(&path)?;
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let file = options.open(path)?;
     match FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Lease { _file: file }),
         Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Err(StoreError::Busy),
@@ -221,7 +225,11 @@ impl Instance {
         let lease = lease(dir)?;
         ensure_new_db(dir)?;
         let path = dir.join(DATABASE);
-        OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        options.open(&path)?;
         let pool = connect(&path, false).await?;
         if let Err(err) = initialize_schema(&pool).await {
             pool.close().await;
@@ -340,19 +348,43 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
     // The target is an empty temporary file. VACUUM INTO produces a transactionally
     // consistent snapshot including committed WAL data. Do not copy DB/WAL separately.
     sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
-    // Restoring an old snapshot must not silently reactivate replay grants.
+    // Restoring an old snapshot must not silently reactivate grants or pending work.
     // Modify only the unpublished temporary copy, with rollback journal mode.
     if revoke_grants {
         let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
             .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
         let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
         let result = async {
-            if schema_version(&restored).await? >= 4 {
-                sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&restored).await?;
+            integrity(&restored).await?;
+            let version = schema_version(&restored).await?;
+            let mut tx = restored.begin().await?;
+            let exhausted: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted') AND last_seq=9223372036854775807)").fetch_one(&mut *tx).await?;
+            if exhausted != 0 { return Err(StoreError::Integrity); }
+            let inserted = sqlx::query(include_str!("../queries/restore_interrupt_events.sql")).execute(&mut *tx).await?;
+            let updated = sqlx::query(include_str!("../queries/restore_interrupt_runs.sql")).execute(&mut *tx).await?;
+            if inserted.rows_affected() != updated.rows_affected() { return Err(StoreError::Integrity); }
+            if version >= 2 {
+                sqlx::query("UPDATE product_preference SET autostart_requested=0 WHERE singleton=1").execute(&mut *tx).await?;
             }
-            if schema_version(&restored).await? >= 5 {
-                sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&restored).await?;
+            if version >= 4 {
+                sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
             }
+            if version >= 5 {
+                sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
+            }
+            let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
+            if pending != 0 { return Err(StoreError::Integrity); }
+            for (minimum, query) in [
+                (2, "SELECT EXISTS(SELECT 1 FROM product_preference WHERE autostart_requested<>0)"),
+                (4, "SELECT EXISTS(SELECT 1 FROM replay_grant WHERE revoked<>1)"),
+                (5, "SELECT EXISTS(SELECT 1 FROM maintenance_job WHERE state IN ('queued','running'))"),
+            ] {
+                if version >= minimum {
+                    let pending: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
+                    if pending != 0 { return Err(StoreError::Integrity); }
+                }
+            }
+            tx.commit().await?;
             Ok::<(), StoreError>(())
         }.await;
         restored.close().await;

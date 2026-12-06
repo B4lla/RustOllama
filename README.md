@@ -1,6 +1,6 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.41 · F01-R14 contrato de manifiesto de backup, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.42 · F01-R15–R17 recuperación y auditoría de restore, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
@@ -531,3 +531,12 @@ Pruebas: `python -B scripts/validation/f01_storage_diagnostic.py` y `cargo test 
 ## F01-R14 — Manifiesto de backup local (0.0.41)
 
 `ai_persistence::BackupManifest` valida metadatos internos v1: snapshot SQLite, inventario CAS explícito, tamaños y SHA-256, JSON acotado y campos fijos. No crea ni restaura copias, no autoriza operaciones y no prueba cifrado. Ver ADR-042 y D243–D244. Pruebas: `python -B scripts/validation/f01_backup_manifest.py`; `cargo test --locked -p ai-persistence --test backup_manifest` (pendiente de toolchain y lockfile).
+
+
+## F01-R15–R17 — Bloque de recuperación y restore (0.0.42)
+
+- `lab-restore` de fixtures: cuarentena transaccional de runs no terminales, grants, jobs y autoarranque antes de publicar; origen intacto y sin sobrescritura.
+- `lab-audit-restore <current-authority-dir> <isolated-candidate-dir>` (Linux offline): compara supresiones retenidas y preferencias de esquema 10; requiere binding de UID en ambas DBs; exit 0 sólo si los metadatos coinciden, no autoriza restauración. Se abre bajo leases en WAL, no es análisis forense.
+- DB y lease nuevos se crean con permisos Unix 0600 (sujetos a umask). No repara permisos legacy ni valida ACL Windows.
+- `python -B scripts/validation/f01_restore_audit.py`; `cargo test --locked -p ai-persistence --test restore_audit`; `cargo test --locked -p ai-daemon --test smoke` (Rust pendiente).
+- A4/backup cifrado y restauración sensible siguen bloqueados; ADR-043, D245–D246. Ruta de cierre agrupada: `docs/evidence/f01-r15-r17/closure-f00-f01.md`.

@@ -157,3 +157,28 @@ fn offline_project_catalog_lifecycle() -> io::Result<()> {
     assert!(call("check", &[])?.status.success());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_restore_audit_rejects_stale_and_does_not_authorize() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let authority = tempfile::tempdir()?;
+    let candidate = tempfile::tempdir()?;
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    for dir in [&authority, &candidate] {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        assert!(Command::new(exe).arg("init").arg(dir.path()).status()?.success());
+        assert!(Command::new(exe).arg("bind-local-owner").arg(dir.path()).arg("alice").status()?.success());
+        assert!(Command::new(exe).arg("lab-create-chat").arg(dir.path()).arg("chat").status()?.success());
+    }
+    let audit = || Command::new(exe).arg("lab-audit-restore").arg(authority.path()).arg(candidate.path()).output();
+    let clean = audit()?;
+    assert!(clean.status.success());
+    assert!(String::from_utf8(clean.stdout)?.contains("metadata_clear=true restore_authorized=false"));
+    assert!(Command::new(exe).arg("lab-delete-chat").arg(authority.path()).args(["chat", "--confirm"]).status()?.success());
+    let stale = audit()?;
+    assert!(!stale.status.success());
+    assert!(String::from_utf8(stale.stdout)?.contains("missing_terminal=1"));
+    assert!(!Command::new(exe).arg("lab-audit-restore").arg(authority.path()).arg(authority.path()).output()?.status.success());
+    Ok(())
+}

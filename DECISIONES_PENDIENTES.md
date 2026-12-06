@@ -539,3 +539,13 @@ ADR-040. A1–A5 intactas. Sin nuevo permiso externo ni política de eliminació
 | D244 | IMPLEMENTACIÓN/EVIDENCIA | Inventario real SQLite/CAS consistente bajo lease, exclusión de secretos dentro del payload, reconciliación de tombstones y grants, destino local verificado, cuotas, programación/rotación, restore no destructivo y pruebas de fallos. No inferir ausencia de CAS ni identidad entre copias. |
 
 ADR-042. A4/D17 intactas; D241–D242 siguen abiertas.
+
+
+## F01-R15–R17 — Recuperación y auditoría de restore (0.0.42)
+
+| ID | Estado | Pendiente |
+|---|---|---|
+| D245 | IMPLEMENTACIÓN/EVIDENCIA | Identidad de linaje autenticada y autoridad de supresiones vigente, ledger durable de borrados incluido CAS y preferencias, política de discrepancias y fusión en copia aislada; no inferir ausencia ni conceder autorización por UID/label. Límite defensivo 4096 por inventario, sin paginación de producto. |
+| D246 | IMPLEMENTACIÓN/EVIDENCIA | Política de cuarentena y reactivación explícita de autoarranque de producto, pruebas Rust/SQLx/CLI, SIGKILL, disco, publicación/fsync, permisos legacy y sidecars, Windows SID/ACL; A4 y D241–D244 siguen abiertas. La cuarentena implementada es sólo de fixtures, no cambia A1–A5. |
+
+ADR-043. No se ha aprobado un formato de backup real ni una migración destructiva.

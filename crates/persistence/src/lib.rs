@@ -10,6 +10,7 @@ mod cursors;
 mod product;
 mod owner_preferences;
 mod replay_grants;
+mod restore_audit;
 mod run_sessions;
 mod settings;
 mod sessions;
@@ -24,6 +25,7 @@ pub use maintenance::{CheckJob, CheckJobState};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
+pub use restore_audit::{RestoreAudit, MAX_RESTORE_AUDIT_ROWS};
 pub use sessions::SessionSummary;
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
@@ -51,6 +53,7 @@ pub enum StoreError {
     SessionUnavailable,
     InvalidSessionPage,
     HistorySnapshotBlocked,
+    RestoreAuditUnavailable,
     JobCheckFailed,
     InvalidEvent,
     IntegerRange,
@@ -73,6 +76,7 @@ impl fmt::Display for StoreError {
             Self::SessionUnavailable => f.write_str("session transition unavailable"),
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
+            Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences or tombstones present"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
