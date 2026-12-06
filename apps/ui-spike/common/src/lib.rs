@@ -11,6 +11,9 @@ pub const PAGE_SIZE: usize = 100;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_SOURCE_LINES: usize = SOURCE_BYTES; // minimum one byte per physical line
+const FOLDER_COUNT: usize = 100;
+const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
+const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal }
@@ -35,7 +38,7 @@ impl Panel {
         match self {
             Self::Overview => "No runtime, browser, provider or terminal process is started.",
             Self::Chat => "Persisted synthetic JSONL messages; Markdown shown as source.",
-            Self::Explorer => "Paged fixture file metadata; no recursive eager tree.",
+            Self::Explorer => "Expandable fixture folders; metadata for the current page only.",
             Self::Source => "Read-only source lines, not an editable buffer.",
             Self::Changes => "Unified diff source; no patch application.",
             Self::Terminal => "Recorded ANSI fixture; no PTY or command execution.",
@@ -43,13 +46,19 @@ impl Panel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action { Select(Panel), Previous, Next, Refresh }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    Select(Panel), Previous, Next, Refresh,
+    ToggleFolder(usize),
+    OpenFile { folder: usize, file: usize },
+    OpenLargeSource,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Row {
     pub index: usize,
     pub text: String,
+    pub action: Option<Action>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +68,19 @@ pub struct Display {
     pub rows: Vec<Row>,
     pub has_more: bool,
     pub error: Option<String>,
+    pub source_name: Option<String>,
 }
 
 impl Display {
     fn empty(panel: Panel, start: usize) -> Self {
-        Self { panel, start, rows: Vec::new(), has_more: false, error: None }
+        Self { panel, start, rows: Vec::new(), has_more: false, error: None, source_name: None }
+    }
+
+    pub fn heading(&self) -> String {
+        match &self.source_name {
+            Some(name) => format!("Source · {name}"),
+            None => self.panel.label().to_owned(),
+        }
     }
 
     pub fn can_previous(&self) -> bool { self.start != 0 }
@@ -85,6 +102,21 @@ impl Display {
 pub struct Model {
     root: PathBuf,
     display: Display,
+    expanded: [bool; FOLDER_COUNT],
+    explorer_start: usize,
+    source: Source,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source { Large, File { folder: usize, file: usize } }
+
+impl Source {
+    fn name(self) -> String {
+        match self {
+            Self::Large => "large.rs".to_owned(),
+            Self::File { folder, file } => format!("dir-{folder:03}/file-{file:03}.rs"),
+        }
+    }
 }
 
 impl Model {
@@ -96,16 +128,41 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0) })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    pub fn can_open_large_source(&self) -> bool {
+        self.display.panel == Panel::Source && self.source != Source::Large
+    }
+
+    fn visible_action(&self, action: Action) -> bool {
+        self.display.panel == Panel::Explorer && self.display.error.is_none()
+            && self.display.rows.iter().any(|row| row.action == Some(action))
+    }
 
     /// Returns false for a boundary no-op; errors clear the previous page so
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         let (panel, start) = match action {
-            Action::Select(panel) if panel != self.display.panel => (panel, 0),
+            Action::Select(panel) if panel != self.display.panel =>
+                (panel, if panel == Panel::Explorer { self.explorer_start } else { 0 }),
+            Action::ToggleFolder(folder) if self.visible_action(action) && folder < FOLDER_COUNT => {
+                self.expanded[folder] = !self.expanded[folder];
+                // Keep the toggled directory on the resulting page even if
+                // collapsing it removes all rows on a later page.
+                let anchor = folder + self.expanded[..folder].iter().filter(|&&open| open).count() * FILES_PER_FOLDER;
+                (Panel::Explorer, anchor / PAGE_SIZE * PAGE_SIZE)
+            }
+            Action::OpenFile { folder, file } if self.visible_action(action)
+                && folder < FOLDER_COUNT && file < FILES_PER_FOLDER => {
+                self.source = Source::File { folder, file };
+                (Panel::Source, 0)
+            }
+            Action::OpenLargeSource if self.can_open_large_source() => {
+                self.source = Source::Large;
+                (Panel::Source, 0)
+            }
             Action::Select(_) => return false,
             Action::Previous if self.display.can_previous() =>
                 (self.display.panel, self.display.start.saturating_sub(PAGE_SIZE)),
@@ -114,12 +171,14 @@ impl Model {
             Action::Refresh => (self.display.panel, self.display.start),
             _ => return false,
         };
+        if panel == Panel::Explorer { self.explorer_start = start; }
         self.display = match self.load(panel, start) {
             Ok(page) => page,
             Err(error) => {
                 let mut page = Display::empty(panel, start);
                 // Only an error kind is exposed; avoid leaking local paths.
                 page.error = Some(format!("{}", error.kind()));
+                if panel == Panel::Source { page.source_name = Some(self.source.name()); }
                 page
             }
         };
@@ -129,13 +188,20 @@ impl Model {
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
             Panel::Overview => (Vec::new(), false),
-            Panel::Explorer => explorer_page(&self.root, start)?,
+            Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.text_page("messages.jsonl", start, MESSAGE_COUNT, message_row)?,
-            Panel::Source => self.text_page("large.rs", start, MAX_SOURCE_LINES, plain_row)?,
+            Panel::Source => {
+                let path = match self.source {
+                    Source::Large => self.root.join("large.rs"),
+                    Source::File { folder, file } => fixture_file(&self.root, folder, file)?,
+                };
+                let file = regular_file(&path, MAX_FILE_BYTES)?;
+                read_page(BufReader::new(file.take(MAX_FILE_BYTES + 1)), start, MAX_SOURCE_LINES, plain_row)?
+            }
             Panel::Changes => self.text_page("changes.diff", start, DIFF_LINES + 3, plain_row)?,
             Panel::Terminal => self.text_page("terminal.ansi", start, TERMINAL_LINES, terminal_row)?,
         };
-        Ok(Display { panel, start, rows, has_more, error: None })
+        Ok(Display { panel, start, rows, has_more, error: None, source_name: (panel == Panel::Source).then(|| self.source.name()) })
     }
 
     fn text_page(&self, name: &str, start: usize, max_rows: usize,
@@ -207,7 +273,7 @@ fn read_page(mut reader: impl BufRead, start: usize, max_rows: usize,
 }
 
 fn plain_row(index: usize, text: String) -> io::Result<Row> {
-    Ok(Row { index, text: format!("{:05}  {text}", index + 1) })
+    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None })
 }
 
 fn message_row(index: usize, line: String) -> io::Result<Row> {
@@ -218,7 +284,7 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
     let role = data["role"].as_str().filter(|v| matches!(*v, "user" | "assistant"))
         .ok_or_else(|| invalid("unknown message role"))?;
     let text = data["text"].as_str().ok_or_else(|| invalid("missing message text"))?;
-    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1) })
+    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None })
 }
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
@@ -229,22 +295,56 @@ fn terminal_row(index: usize, line: String) -> io::Result<Row> {
     plain_row(index, text)
 }
 
-fn explorer_page(root: &Path, start: usize) -> io::Result<(Vec<Row>, bool)> {
-    if start >= FILE_COUNT { return Err(invalid("file page outside fixture bounds")); }
+/// Construct paths only from bounded numeric fixture IDs, never row labels.
+fn fixture_folder(root: &Path, folder: usize) -> io::Result<PathBuf> {
+    if folder >= FOLDER_COUNT { return Err(invalid("folder outside fixture bounds")); }
     let tree = root.join("tree");
     regular_dir(&tree)?;
-    let end = (start + PAGE_SIZE).min(FILE_COUNT);
-    let mut rows = Vec::with_capacity(PAGE_SIZE);
-    for index in start..end {
-        let dir = format!("dir-{:03}", index / 100);
-        let name = format!("file-{:03}.rs", index % 100);
-        let folder = tree.join(&dir);
-        regular_dir(&folder)?;
-        let metadata = fs::symlink_metadata(folder.join(&name))?;
-        if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
-        rows.push(Row { index, text: format!("{dir}/{name} · {} B", metadata.len()) });
+    let dir = tree.join(format!("dir-{folder:03}"));
+    regular_dir(&dir)?;
+    Ok(dir)
+}
+
+fn fixture_file(root: &Path, folder: usize, file: usize) -> io::Result<PathBuf> {
+    if file >= FILES_PER_FOLDER { return Err(invalid("file outside fixture bounds")); }
+    Ok(fixture_folder(root, folder)?.join(format!("file-{file:03}.rs")))
+}
+
+/// Flatten logical folder/file identities without walking unopened folders.
+/// Each folder contributes one row plus its children only when expanded.
+/// The row index is a stable node ID, not its changing visible position.
+fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> io::Result<(Vec<Row>, bool)> {
+    let count = FOLDER_COUNT + expanded.iter().filter(|&&open| open).count() * FILES_PER_FOLDER;
+    if start >= count || count > MAX_TREE_ROWS { return Err(invalid("tree page outside fixture bounds")); }
+    let end = (start + PAGE_SIZE).min(count);
+    let mut rows = Vec::with_capacity(end - start);
+    let mut cursor = 0;
+    for (folder, &open) in expanded.iter().enumerate() {
+        let span = 1 + if open { FILES_PER_FOLDER } else { 0 };
+        let next = cursor + span;
+        if next <= start { cursor = next; continue; }
+        if cursor >= end { break; }
+        // Verify the visible directory, including when only children are in view.
+        let path = fixture_folder(root, folder)?;
+        for position in start.max(cursor)..end.min(next) {
+            let offset = position - cursor;
+            let index = folder * (FILES_PER_FOLDER + 1) + offset;
+            if offset == 0 {
+                rows.push(Row { index,
+                    text: format!("{} dir-{folder:03}", if open { "▾" } else { "▸" }),
+                    action: Some(Action::ToggleFolder(folder)) });
+            } else {
+                let file = offset - 1;
+                let name = format!("file-{file:03}.rs");
+                let metadata = fs::symlink_metadata(path.join(&name))?;
+                if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
+                rows.push(Row { index, text: format!("    {name} · {} B", metadata.len()),
+                    action: Some(Action::OpenFile { folder, file }) });
+            }
+        }
+        cursor = next;
     }
-    Ok((rows, end < FILE_COUNT))
+    Ok((rows, end < count))
 }
 
 #[cfg(test)]
@@ -312,19 +412,91 @@ mod tests {
         Ok(())
     }
 
+    fn fixture_tree(root: &Path) -> io::Result<()> {
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        for folder in 0..FOLDER_COUNT {
+            fs::create_dir_all(root.join(format!("tree/dir-{folder:03}")))?;
+        }
+        Ok(())
+    }
+
     #[test]
-    fn explorer_checks_real_entries_and_missing_file() -> io::Result<()> {
+    fn explorer_does_not_read_collapsed_children_and_checks_visible_files() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let folder = root.join("tree/dir-099");
-        fs::create_dir_all(&folder)?;
-        for index in 0..100 { fs::write(folder.join(format!("file-{index:03}.rs")), "fixture")?; }
-        let (rows, more) = explorer_page(root, 9900)?;
+        fixture_tree(root)?;
+        let mut expanded = [false; FOLDER_COUNT];
+        let (rows, more) = explorer_page(root, &expanded, 0)?;
         assert_eq!(rows.len(), 100);
-        assert_eq!(rows[99].index, 9999);
         assert!(!more);
+        assert_eq!(rows[99].action, Some(Action::ToggleFolder(99)));
+        expanded[99] = true;
+        assert!(explorer_page(root, &expanded, 100).is_err());
+        let folder = root.join("tree/dir-099");
+        for index in 0..FILES_PER_FOLDER {
+            fs::write(folder.join(format!("file-{index:03}.rs")), "fixture")?;
+        }
+        let (rows, more) = explorer_page(root, &expanded, 100)?;
+        assert_eq!(rows.len(), 100);
+        assert!(!more);
+        assert_eq!(rows[99].action, Some(Action::OpenFile { folder: 99, file: 99 }));
         fs::remove_file(folder.join("file-099.rs"))?;
-        assert!(explorer_page(root, 9900).is_err());
+        assert!(explorer_page(root, &expanded, 100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn folder_expansion_and_file_preview_keep_explorer_position() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "const VALUE: u8 = 1;\n")?;
+        }
+        fs::write(root.join("large.rs"), "large source\n")?;
+        let mut model = Model::new(root.to_path_buf())?;
+        assert!(model.dispatch(Action::Select(Panel::Explorer)));
+        assert!(!model.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        assert!(model.dispatch(Action::ToggleFolder(0)));
+        assert!(model.display().can_next());
+        assert_eq!(model.display().rows[1].action, Some(Action::OpenFile { folder: 0, file: 0 }));
+        assert!(model.dispatch(Action::Next));
+        assert_eq!(model.display().start, 100);
+        assert!(!model.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        assert!(model.dispatch(Action::OpenFile { folder: 0, file: 99 }));
+        assert_eq!(model.display().heading(), "Source · dir-000/file-099.rs");
+        assert!(model.display().rows[0].text.contains("const VALUE"));
+        assert!(model.can_open_large_source());
+        assert!(model.dispatch(Action::OpenLargeSource));
+        assert_eq!(model.display().heading(), "Source · large.rs");
+        assert!(model.dispatch(Action::Select(Panel::Explorer)));
+        assert_eq!(model.display().start, 100);
+        assert!(model.dispatch(Action::Previous));
+        assert!(model.dispatch(Action::ToggleFolder(0)));
+        assert!(!model.display().can_next());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_failure_does_not_show_previous_file_and_keeps_identity() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        for file in 0..FILES_PER_FOLDER {
+            fs::write(root.join(format!("tree/dir-000/file-{file:03}.rs")), "fixture\n")?;
+        }
+        let mut model = Model::new(root.to_path_buf())?;
+        model.dispatch(Action::Select(Panel::Explorer));
+        model.dispatch(Action::ToggleFolder(0));
+        fs::remove_file(root.join("tree/dir-000/file-000.rs"))?;
+        assert!(model.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        assert!(model.display().error.is_some());
+        assert!(model.display().rows.is_empty());
+        assert_eq!(model.display().heading(), "Source · dir-000/file-000.rs");
+        fs::write(root.join("tree/dir-000/file-000.rs"), "recovered")?;
+        assert!(model.dispatch(Action::Refresh));
+        assert!(model.display().error.is_none());
+        assert!(model.display().rows[0].text.contains("recovered"));
         Ok(())
     }
 }

@@ -13,6 +13,7 @@ fn control(name: &'static str, action: Action, model: RwSignal<Model>) -> impl I
     }).disabled(move || model.with(|m| match action {
         Action::Previous => !m.display().can_previous(),
         Action::Next => !m.display().can_next(),
+        Action::OpenLargeSource => !m.can_open_large_source(),
         _ => false,
     }))
 }
@@ -32,14 +33,23 @@ fn shell(model: Model) -> impl IntoView {
         control("Previous", Action::Previous, model),
         control("Next", Action::Next, model),
         control("Refresh", Action::Refresh, model),
+        control("Large fixture", Action::OpenLargeSource, model),
     )).style(|s| s.column_gap(8.));
     let rows = dyn_stack(
         move || model.with(|m| m.display().rows.clone()),
         |row| row.clone(),
-        |row| label(move || row.text.clone()).style(|s| s.padding(8.)),
+        move |row| {
+            if let Some(action) = row.action {
+                button(row.text).action(move || {
+                    model.update(|m| { let _ = m.dispatch(action); });
+                }).style(|s| s.padding(8.)).into_any()
+            } else {
+                label(move || row.text.clone()).style(|s| s.padding(8.)).into_any()
+            }
+        },
     ).style(|s| s.flex_col().width_full());
     let content = v_stack((
-        label(move || model.with(|m| m.display().panel.label())).style(|s| s.font_size(20.)),
+        label(move || model.with(|m| m.display().heading())).style(|s| s.font_size(20.)),
         toolbar,
         label(move || model.with(|m| m.display().status())),
         scroll(rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),

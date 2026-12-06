@@ -28,16 +28,25 @@ impl Render for Shell {
         let toolbar = div().flex().gap_2().items_center()
             .child(control("previous", "Previous", Action::Previous, page.can_previous(), false, cx))
             .child(control("next", "Next", Action::Next, page.can_next(), false, cx))
-            .child(control("refresh", "Refresh", Action::Refresh, true, false, cx));
+            .child(control("refresh", "Refresh", Action::Refresh, true, false, cx))
+            .child(control("large-source", "Large fixture", Action::OpenLargeSource,
+                self.model.can_open_large_source(), false, cx));
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_2().p_3()
             .bg(rgb(0xffffff))
-            .child(div().text_xl().child(panel.label()))
+            .child(div().text_xl().child(page.heading()))
             .child(toolbar)
             .child(page.status())
             .child(div().id((panel.label(), page.start)).flex().flex_col().flex_1().min_h_0()
                 .overflow_y_scroll().gap_1()
-                .children(page.rows.iter().map(|row| div().p_2().border_b_1()
-                    .border_color(rgb(0xece9e5)).child(row.text.clone()))));
+                .children(page.rows.iter().map(|row| {
+                    let item = div().id(("fixture-row", row.index)).p_2().border_b_1()
+                        .border_color(rgb(0xece9e5)).child(row.text.clone());
+                    if let Some(action) = row.action {
+                        item.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            if this.model.dispatch(action) { cx.notify(); }
+                        }))
+                    } else { item }
+                })));
         let details = div().flex().flex_col().gap_2().w(px(205.)).p_3()
             .child("Context / fixture")
             .child(panel.description())

@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, segundo incremento sin ejecución:** árbol de 100 carpetas de fixtures expandibles, hasta 10k archivos, paginación de nodos visibles, apertura read-only de archivos reales y retorno conservando estado, en GPUI y Floem. Dos tests nuevos y uno ampliado. No es un explorador de proyectos reales.
+
 - **F00a UI nativa, incremento independiente sin ejecución:** candidatos GPUI 0.2.2 y Floem 0.2.0 en `apps/ui-spike`, ventanas de workbench de solo lectura y modelo compartido, seis paneles, paginación de hasta 100 filas sobre fixtures en disco, navegación y manejo de errores. Workspaces aislados, sin dependencias nuevas en el producto. Cinco tests comunes escritos. No es el desktop de producto, no se ha compilado ni elegido framework. Ver `apps/ui-spike/README.md`.
 
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.
