@@ -88,6 +88,15 @@ fn private_directory(path: &Path) -> Result<()> {
     // Windows ACL/owner verification is not implemented. See ADR-002.
     Ok(())
 }
+/// Set the mode before creating any database bytes in a fresh staging directory.
+fn private_staging(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    private_directory(dir)
+}
 fn regular_if_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -325,6 +334,7 @@ impl Instance {
         // Stage a complete standalone database on the same filesystem. A failed
         // migration must not publish an empty state.sqlite3 that blocks retries.
         let staging = tempfile::Builder::new().prefix(".init-").tempdir_in(dir)?;
+        private_staging(staging.path())?;
         let staged = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
         let staged_path: &Path = staged.as_ref();
         let options = SqliteConnectOptions::new().filename(staged_path)
@@ -484,6 +494,7 @@ async fn snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: bool) ->
     // a dedicated directory. RAII cleanup owns only this newly created staging
     // directory, never files adjacent to the final backup name.
     let staging = tempfile::Builder::new().prefix(".snapshot-").tempdir_in(parent)?;
+    private_staging(staging.path())?;
     let temporary = tempfile::NamedTempFile::new_in(staging.path())?.into_temp_path();
     let path: &Path = temporary.as_ref();
     let name = path.to_str().ok_or(StoreError::UnsafePath)?;
