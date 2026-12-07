@@ -797,6 +797,11 @@ impl Render for Shell {
                 diff_toolbar = diff_toolbar.child(control(id, locale.text(label), Action::SetDiffMode(mode),
                     !page.loading && page.error.is_none(), self.model.diff_mode() == mode, palette, cx));
             }
+            let collapsed = self.model.diff_context_collapsed();
+            if let Some(action) = self.model.diff_context_action(!collapsed) {
+                let label = if collapsed { Text::DiffExpandContext } else { Text::DiffCollapseContext };
+                diff_toolbar = diff_toolbar.child(control("diff-context", locale.text(label), action, true, collapsed, palette, cx));
+            }
             for (id,label,forward) in [("diff-prev-file", Text::DiffPreviousFile, false),
                 ("diff-next-file", Text::DiffNextFile, true)] {
                 if let Some(action) = self.model.diff_file_step(forward) {

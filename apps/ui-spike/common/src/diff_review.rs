@@ -1,6 +1,6 @@
 //! Page-local, read-only comparison projection. Raw physical rows remain the
 //! sole navigation and clipboard source of truth.
-use crate::{DiffKind, Row};
+use crate::{DiffKind, Locale, Row, Text};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -61,6 +61,42 @@ fn paired_row(base: &Row, pair: DiffPair) -> Row {
     row.diff_pair = Some(pair);
     row
 }
+/// Keep three context lines at each edge of a long physical run and
+/// replace its middle with one explicitly non-diff, read-only marker.
+/// Never fold headers, markers, changes or rows from a neighboring page.
+pub(crate) fn fold_context(rows: &[Row], locale: Locale) -> Vec<Row> {
+    const EDGE: usize = 3;
+    let mut out = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let start = i;
+        if !rows[i].diff.is_some_and(|line| line.kind == DiffKind::Context) {
+            out.push(rows[i].clone());
+            i += 1;
+            continue;
+        }
+        while i < rows.len() && rows[i].diff.is_some_and(|line| line.kind == DiffKind::Context) {
+            i += 1;
+        }
+        let run = &rows[start..i];
+        // Replacing a single line would not reduce the displayed row count.
+        if run.len() <= 2 * EDGE + 1 {
+            out.extend_from_slice(run);
+            continue;
+        }
+        out.extend_from_slice(&run[..EDGE]);
+        let mut marker = run[EDGE].clone();
+        marker.text = format!("… {} {} …", run.len() - 2 * EDGE, locale.text(Text::DiffHiddenContext));
+        marker.diff = None;
+        marker.diff_pair = None;
+        marker.action = None;
+        marker.fold_action = None;
+        out.push(marker);
+        out.extend_from_slice(&run[run.len() - EDGE..]);
+    }
+    out
+}
+
 pub(crate) fn project(rows: &[Row]) -> Vec<Row> {
     let mut out = Vec::with_capacity(rows.len());
     let mut i = 0;
@@ -137,6 +173,45 @@ mod tests {
         assert!(rows[5].diff_pair.as_ref().is_some_and(|p| p.old.is_none()));
         Ok(())
     }
+    #[test]
+    fn folding_keeps_edges_changes_and_exact_physical_indices() -> io::Result<()> {
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1,12 +1,12 @@\n{}-old\n+new\n", " x\n".repeat(11));
+        let diff = Diff::parse(patch.clone())?;
+        let (raw, _) = diff.page(0)?;
+        let folded = fold_context(&raw, Locale::En);
+        assert_eq!(folded.len(), raw.len() - 4);
+        let marker = &folded[6];
+        assert_eq!(marker.index, 6);
+        assert!(marker.diff.is_none() && marker.action.is_none());
+        assert!(marker.text.contains("5"));
+        assert!(marker.text.contains(Locale::En.text(Text::DiffHiddenContext)));
+        assert_eq!(folded[7].index, 11);
+        assert_eq!(folded.last().map(|r| r.index), raw.last().map(|r| r.index));
+        let paired = project(&folded);
+        assert_eq!(paired.iter().filter(|r| r.diff.is_none()).count(), 1);
+        assert!(paired.last().is_some_and(|r| r.diff_pair.as_ref().is_some_and(|p| p.old.is_some() && p.new.is_some())));
+        assert_eq!(diff.copy_page(0), Some(patch.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn folding_is_page_local_and_leaves_short_runs_unchanged() -> io::Result<()> {
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1,106 +1,106 @@\n{}-old\n+new\n", " x\n".repeat(105));
+        let d = Diff::parse(patch)?;
+        let (first, _) = d.page(0)?;
+        let (second, _) = d.page(PAGE_SIZE)?;
+        let folded = fold_context(&first, Locale::Es);
+        assert_eq!(folded.first().map(|r| r.index), Some(0));
+        assert_eq!(folded.last().map(|r| r.index), Some(PAGE_SIZE - 1));
+        assert!(folded.iter().any(|r| r.text.contains(Locale::Es.text(Text::DiffHiddenContext))));
+        // The second page has eight context lines; the first hidden index is local.
+        let tail = fold_context(&second, Locale::Es);
+        assert_eq!(tail.first().map(|r| r.index), Some(PAGE_SIZE));
+        assert_eq!(tail.iter().filter(|r| r.diff.is_none()).count(), 1);
+        assert_eq!(fold_context(&second[..7], Locale::Es), second[..7]);
+        Ok(())
+    }
+
     #[test]
     fn projection_is_page_local_and_never_uses_an_off_page_partner() -> io::Result<()> {
         let text = format!("--- a/x\n+++ b/x\n@@ -1,97 +1,97 @@\n{}{}", "-x\n".repeat(97), "+y\n".repeat(97));

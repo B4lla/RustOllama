@@ -821,6 +821,8 @@ fn shell(mut model: Model) -> impl IntoView {
         h_stack((
             control(Text::DiffUnified, Action::SetDiffMode(DiffMode::Unified), ui),
             control(Text::DiffSideBySide, Action::SetDiffMode(DiffMode::SideBySide), ui),
+            search_button(Text::DiffCollapseContext, |m| m.diff_context_action(true), ui),
+            search_button(Text::DiffExpandContext, |m| m.diff_context_action(false), ui),
             search_button(Text::DiffPreviousFile, |m| m.diff_file_step(false), ui),
             search_button(Text::DiffNextFile, |m| m.diff_file_step(true), ui),
             copy_diff,
@@ -831,7 +833,7 @@ fn shell(mut model: Model) -> impl IntoView {
             search_button(Text::NextBlock, |m| m.diff_action(DiffJump::NextBlock), ui),
             search_button(Text::PrevHunk, |m| m.diff_action(DiffJump::PreviousHunk), ui),
             search_button(Text::NextHunk, |m| m.diff_action(DiffJump::NextHunk), ui),
-        )).style(|s| s.column_gap(SPACE_SMALL as f64)),
+        )).style(|s| s.column_gap(SPACE_SMALL as f64).flex_wrap(FlexWrap::Wrap)),
         label(move || model.with(|m| m.diff_status())),
     )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes) { s } else { s.hide() });
     let chat_search = v_stack((

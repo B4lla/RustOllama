@@ -255,18 +255,29 @@ impl Diff {
         Ok((rows, end < self.rows.len()))
     }
 
-    /// Jump to the page containing a hunk or contiguous modification block.
-    /// Ignore anchors already inside the current page; no wrap.
-    pub fn target(&self, start: usize, command: DiffJump) -> Option<usize> {
+    /// Exact physical anchor, independent of presentation and page size.
+    /// With no focus, forward includes the first anchor on the current page;
+    /// backward starts before the page. A focused anchor is strictly excluded.
+    /// No wrap and no scan of diff text.
+    pub fn anchor(&self, start: usize, focused: Option<usize>, command: DiffJump) -> Option<usize> {
+        if start >= self.rows.len() { return None; }
         let (anchors, forward) = match command {
             DiffJump::PreviousBlock => (&self.blocks, false),
             DiffJump::NextBlock => (&self.blocks, true),
             DiffJump::PreviousHunk => (&self.hunks, false),
             DiffJump::NextHunk => (&self.hunks, true),
         };
-        let anchor = if forward { anchors.iter().find(|&&i| i >= start + PAGE_SIZE) }
-            else { anchors.iter().rev().find(|&&i| i < start) }?;
-        Some(*anchor / PAGE_SIZE * PAGE_SIZE)
+        if focused.is_some_and(|row| row < start || row >= start.saturating_add(PAGE_SIZE) || row >= self.rows.len()) {
+            return None;
+        }
+        let origin = focused.unwrap_or(start);
+        if forward {
+            let at = anchors.partition_point(|&row| row < origin || (focused.is_some() && row == origin));
+            anchors.get(at).copied()
+        } else {
+            let at = anchors.partition_point(|&row| row < origin).checked_sub(1)?;
+            anchors.get(at).copied()
+        }
     }
 }
 
@@ -359,6 +370,21 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn exact_anchors_do_not_skip_same_page_or_wrap() -> io::Result<()> {
+        let d = Diff::parse(patch("@@ -1,3 +1,3 @@\n-a\n+b\n x\n-c\n+d\n@@ -8 +8 @@\n-e\n+f\n"))?;
+        assert_eq!(d.anchor(0, None, DiffJump::NextHunk), Some(2));
+        assert_eq!(d.anchor(0, Some(2), DiffJump::NextHunk), Some(8));
+        assert_eq!(d.anchor(0, Some(8), DiffJump::NextHunk), None);
+        assert_eq!(d.anchor(0, Some(8), DiffJump::PreviousHunk), Some(2));
+        assert_eq!(d.anchor(0, Some(2), DiffJump::PreviousHunk), None);
+        assert_eq!(d.anchor(0, None, DiffJump::NextBlock), Some(3));
+        assert_eq!(d.anchor(0, Some(3), DiffJump::NextBlock), Some(6));
+        assert_eq!(d.anchor(0, Some(6), DiffJump::NextBlock), Some(9));
+        assert_eq!(d.anchor(0, Some(99), DiffJump::NextBlock), None);
+        Ok(())
+    }
+
+    #[test]
     fn page_navigation_and_real_fixture_size() -> io::Result<()> {
         let body = format!("@@ -1,2500 +1,2500 @@\n{}{}", "-old\n".repeat(2500), "+new\n".repeat(2500));
         let d = Diff::parse(patch(&body))?;
@@ -367,11 +393,12 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(!more);
         assert_eq!(rows[2].diff.and_then(|m| m.new), Some(2500));
-        assert_eq!(d.target(5000, DiffJump::PreviousBlock), Some(0));
+        assert_eq!(d.anchor(5000, None, DiffJump::PreviousBlock), Some(3));
         let d = Diff::parse(patch(&format!("@@ -1,102 +1,102 @@\n-a\n+b\n{}-c\n+d\n", " x\n".repeat(100))))?;
         assert_eq!(d.summary.blocks, 2);
-        assert_eq!(d.target(0, DiffJump::NextBlock), Some(100));
-        assert_eq!(d.target(100, DiffJump::PreviousBlock), Some(0));
+        assert_eq!(d.anchor(0, None, DiffJump::NextBlock), Some(3));
+        assert_eq!(d.anchor(0, Some(3), DiffJump::NextBlock), Some(105));
+        assert_eq!(d.anchor(100, None, DiffJump::PreviousBlock), Some(3));
         Ok(())
     }
 }

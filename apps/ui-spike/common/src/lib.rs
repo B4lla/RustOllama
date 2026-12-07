@@ -236,7 +236,8 @@ pub enum Action {
     Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
-    JumpDiff { generation: u64, start: usize, command: DiffJump },
+    JumpDiff { generation: u64, start: usize, from: Option<usize>, to: usize, command: DiffJump },
+    SetDiffContext { generation: u64, start: usize, collapsed: bool },
     SetDiffMode(DiffMode),
     SetTerminalRecording(TerminalRecording),
     Terminal { token: TerminalToken, command: TerminalCommand },
@@ -317,7 +318,9 @@ pub struct Model {
     diff_generation: u64,
     diff_mode: DiffMode,
     diff_view: Option<Display>,
+    // Physical row, not a file ordinal or projected row index.
     diff_focus: Option<usize>,
+    diff_context_collapsed: bool,
     chat: Option<ChatIndex>,
     chat_generation: u64,
     chat_mode: ChatMode,
@@ -387,7 +390,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -542,9 +545,16 @@ impl Model {
     fn rebuild_diff_view(&mut self) {
         self.diff_view = None;
         if self.display.panel == Panel::Changes && !self.display.loading && self.display.error.is_none()
-            && self.diff_mode == DiffMode::SideBySide {
+            && (self.diff_mode == DiffMode::SideBySide || self.diff_context_collapsed) {
             let mut view = self.display.clone();
-            view.rows = std::sync::Arc::new(diff_review::project(&self.display.rows));
+            let rows = if self.diff_context_collapsed {
+                diff_review::fold_context(&self.display.rows, self.locale())
+            } else {
+                self.display.rows.as_ref().clone()
+            };
+            view.rows = std::sync::Arc::new(if self.diff_mode == DiffMode::SideBySide {
+                diff_review::project(&rows)
+            } else { rows });
             self.diff_view = Some(view);
         }
     }
@@ -1578,8 +1588,9 @@ impl Model {
     pub fn diff_file_index(&self) -> Option<usize> {
         self.diff_copy_token()?;
         let diff = self.diff.as_ref()?;
-        self.diff_focus.filter(|&i| diff.files.get(i).is_some_and(|f|
-            f.start >= self.display.start && f.start < self.display.start + PAGE_SIZE))
+        self.diff_focus
+            .filter(|&row| row >= self.display.start && row < self.display.start.saturating_add(PAGE_SIZE))
+            .and_then(|row| diff.file_at(row))
             .or_else(|| diff.file_at(self.display.start))
     }
     pub fn diff_file_count(&self) -> usize {
@@ -1602,15 +1613,24 @@ impl Model {
             file.summary.hunks, self.text(Text::Hunks))
     }
     pub fn diff_focus_row(&self) -> Option<usize> {
-        let index = self.diff_focus?;
-        if self.diff_file_index() != Some(index) { return None; }
-        let start = self.diff.as_ref()?.files.get(index)?.start;
-        self.presentation_display().rows.iter().position(|r| r.index == start)
+        self.diff_copy_token()?;
+        let anchor = self.diff_focus?;
+        self.presentation_display().rows.iter().position(|r| r.index == anchor ||
+            r.diff_pair.as_ref().is_some_and(|pair|
+                pair.old.as_ref().is_some_and(|cell| cell.index == anchor) ||
+                pair.new.as_ref().is_some_and(|cell| cell.index == anchor)))
+    }
+    pub fn diff_context_collapsed(&self) -> bool { self.diff_context_collapsed }
+    pub fn diff_context_action(&self, collapsed: bool) -> Option<Action> {
+        let token = self.diff_copy_token()?;
+        (self.diff_context_collapsed != collapsed).then_some(Action::SetDiffContext {
+            generation: token.generation, start: token.start, collapsed,
+        })
     }
     pub fn diff_action(&self, command: DiffJump) -> Option<Action> {
-        if self.display.panel != Panel::Changes || self.display.loading || self.display.error.is_some() { return None; }
-        self.diff.as_ref()?.target(self.display.start, command)?;
-        Some(Action::JumpDiff { generation: self.diff_generation, start: self.display.start, command })
+        let token = self.diff_copy_token()?;
+        let to = self.diff.as_ref()?.anchor(token.start, self.diff_focus, command)?;
+        Some(Action::JumpDiff { generation: token.generation, start: token.start, from: self.diff_focus, to, command })
     }
     pub fn diff_status(&self) -> String {
         if self.display.panel != Panel::Changes || self.display.error.is_some() { return String::new(); }
@@ -2163,10 +2183,17 @@ impl Model {
             }
             Action::FocusDiffFile { generation, start, from, to } => {
                 if self.diff_file_action(to) != Some(Action::FocusDiffFile { generation, start, from, to }) { return false; }
-                let Some(target) = self.diff.as_ref().and_then(|d| d.files.get(to)).map(|f| f.start/PAGE_SIZE*PAGE_SIZE) else { return false; };
-                self.diff_focus = Some(to);
+                let Some(anchor) = self.diff.as_ref().and_then(|d| d.files.get(to)).map(|f| f.start) else { return false; };
+                self.diff_focus = Some(anchor);
+                let target = anchor / PAGE_SIZE * PAGE_SIZE;
                 if target == self.display.start { return true; }
                 (Panel::Changes, target)
+            }
+            Action::SetDiffContext { collapsed, .. } => {
+                if self.diff_context_action(collapsed) != Some(action) { return false; }
+                self.diff_context_collapsed = collapsed;
+                self.rebuild_diff_view();
+                return true;
             }
             Action::SaveSession => return self.save_session(),
             Action::Layout(command) => return self.apply_layout(command),
@@ -2182,14 +2209,17 @@ impl Model {
                 let target = if last { self.chat.as_ref().map_or(0, ChatIndex::last_start) } else { 0 };
                 (Panel::Chat, target)
             }
-            Action::JumpDiff { generation, start, command } => {
-                if self.diff_action(command) != Some(action) || generation != self.diff_generation { return false; }
-                let Some(target) = self.diff.as_ref().and_then(|d| d.target(start, command)) else { return false; };
+            Action::JumpDiff { to, command, .. } => {
+                if self.diff_action(command) != Some(action) { return false; }
+                self.diff_focus = Some(to);
+                let target = to / PAGE_SIZE * PAGE_SIZE;
+                if target == self.display.start { return true; }
                 (Panel::Changes, target)
             }
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
+                self.rebuild_diff_view();
                 self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
                 return true;
             }
@@ -2294,7 +2324,7 @@ impl Model {
             _ => return false,
         };
         self.notice = None;
-        if !matches!(action, Action::FocusDiffFile { .. }) { self.diff_focus = None; }
+        if !matches!(action, Action::FocusDiffFile { .. } | Action::JumpDiff { .. }) { self.diff_focus = None; }
         self.update_display(panel, start, action == Action::Refresh);
         true
     }
@@ -2329,7 +2359,10 @@ impl Model {
         self.terminal_view = None;
         if panel != Panel::Terminal || refresh { self.clear_terminal_state(); }
         else if start != self.display.start { self.terminal_selection = None; self.terminal_extend = false; }
-        if panel != Panel::Changes || refresh { self.diff_focus = None; }
+        if panel != Panel::Changes || refresh {
+            self.diff_focus = None;
+            self.diff_context_collapsed = false;
+        }
         if panel == Panel::Explorer { self.explorer_start = start; }
         if panel != Panel::Source {
             self.source_indexes.clear();
@@ -4560,6 +4593,76 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn diff_exact_navigation_and_fold_are_independent_of_copy_and_mode() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1,13 +1,13 @@\n-a\n+b\n{}-c\n+d\n@@ -20 +20 @@\n-e\n+f\n", " x\n".repeat(11));
+        fs::write(root.join("changes.diff"), &patch)?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        let copy = m.diff_copy_token().ok_or_else(|| invalid("copy"))?;
+        let raw = std::sync::Arc::clone(&m.display().rows);
+        let first = m.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("first"))?;
+        assert!(m.dispatch(first));
+        assert_eq!(m.diff_focus_row(), Some(3));
+        let next = m.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("next"))?;
+        assert!(m.dispatch(next));
+        assert!(!m.dispatch(next));
+        assert_eq!(m.diff_focus_row(), Some(16));
+        let collapse = m.diff_context_action(true).ok_or_else(|| invalid("collapse"))?;
+        assert!(m.dispatch(collapse));
+        assert!(!m.dispatch(collapse));
+        assert!(m.diff_context_collapsed());
+        assert_eq!(m.diff_focus_row(), Some(12));
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert_eq!(m.diff_focus_row(), Some(11));
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));
+        assert!(m.presentation_display().rows.iter().any(|r| r.text.contains(m.text(Text::DiffHiddenContext))));
+        assert_eq!(m.diff_copy_page(copy).as_deref(), Some(patch.as_str()));
+        assert!(std::sync::Arc::ptr_eq(&raw, &m.display().rows));
+        let expand = m.diff_context_action(false).ok_or_else(|| invalid("expand"))?;
+        assert!(m.dispatch(expand));
+        assert_eq!(m.diff_focus_row(), Some(15));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.dispatch(collapse));
+        assert!(m.diff_copy_page(copy).is_none());
+        assert!(!m.diff_context_collapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn diff_background_jump_keeps_focus_only_for_accepted_page() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1,102 +1,102 @@\n-a\n+b\n{}-c\n+d\n", " x\n".repeat(100));
+        fs::write(root.join("changes.diff"), patch)?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        finish_fixture_read(&mut m)?;
+        let first = m.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("first"))?;
+        assert!(m.dispatch(first));
+        let collapse = m.diff_context_action(true).ok_or_else(|| invalid("collapse"))?;
+        assert!(m.dispatch(collapse));
+        let jump = m.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("jump"))?;
+        assert!(m.dispatch(jump));
+        assert!(m.display().loading);
+        assert!(m.diff_focus_row().is_none());
+        assert!(!m.dispatch(jump));
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display().start, PAGE_SIZE);
+        assert_eq!(m.diff_focus_row(), Some(5));
+        assert!(m.diff_context_collapsed());
+        assert!(!m.dispatch(collapse));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.diff_focus_row().is_none());
+        assert!(!m.diff_context_collapsed());
+        Ok(())
+    }
+
+    #[test]
     fn diff_snapshot_refresh_and_stale_jump() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -4569,6 +4672,10 @@ mod tests {
         let mut model = Model::new(root.to_path_buf())?;
         model.dispatch(Action::Select(Panel::Changes));
         assert!(model.diff_status().contains("+2 / −2"));
+        let first = model.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("first jump"))?;
+        assert!(model.dispatch(first));
+        assert_eq!(model.diff_focus_row(), Some(3));
+        assert!(!model.dispatch(first));
         let jump = model.diff_action(DiffJump::NextBlock).ok_or_else(|| invalid("jump"))?;
         fs::write(root.join("changes.diff"), "broken")?;
         assert!(model.dispatch(jump));
