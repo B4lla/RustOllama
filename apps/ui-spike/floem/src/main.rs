@@ -16,7 +16,7 @@ use floem::kurbo::Point;
 use floem::style::FlexWrap;
 use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP, CloseScope};
 use floem::window::WindowId;
-use ai_ui_spike_common::{CopySpec,ChatToken,tab_navigation_shortcut,flat_page_width,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT};
+use ai_ui_spike_common::{CopySpec,ChatToken,ChatCodeToken,ReviewCopy,tab_navigation_shortcut,flat_page_width,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -304,8 +304,9 @@ fn diff_cell(cell: Option<DiffCell>, model: RwSignal<Model>) -> impl IntoView {
     })
 }
 
-fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
-    let kind = block.kind;
+fn markdown_block(block:Block,ui:ReadUi,copy:Option<ChatCodeToken>)->impl IntoView{
+    let model=ui.model;
+    let kind=block.kind;
     if block.is_table_row() {
         let header = kind == BlockKind::TableHeader;
         let cells = block.spans;
@@ -351,10 +352,12 @@ fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
         layout
     }).style(|s| s.min_width(0.).width_full());
     v_stack((
-        label(move || language.clone().unwrap_or_default()).style(move |s| {
-            let p = model.with(|m| m.palette());
-            if kind == BlockKind::Code { s.color(color(p.muted)) } else { s.hide() }
-        }),
+        h_stack((
+            label(move ||language.clone().unwrap_or_default()).style(move |s|s.color(color(model.with(|m|m.palette().muted)))),
+            dyn_stack(move ||copy.into_iter().map(|token|CopySpec{
+                id:"chat-copy-code",label:Text::ChatCopyCode,token:ReviewCopy::ChatCode(token)
+            }).collect::<Vec<_>>(),|spec|*spec,move |spec|review_copy_control(spec,ui)),
+        )).style(move |s|if kind==BlockKind::Code{s.flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64)}else{s.hide()}),
         rich,
     )).style(move |s| {
         let p = model.with(|m| m.palette());
@@ -398,7 +401,10 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, ui:ReadUi,to
         dyn_stack(
             move || blocks.as_ref().map_or_else(Vec::new, |b| b.iter().cloned().enumerate().collect::<Vec<_>>()),
             |(i, _)| *i,
-            move |(_, block)| markdown_block(block, model),
+            move |(ordinal,block)|{
+                let copy=block.code_text().and_then(|_|token.map(|page|ChatCodeToken{page,index,block:ordinal}));
+                markdown_block(block,ui,copy)
+            },
         ).style(move |s| if raw { s.hide() } else { s.flex_col().width_full().row_gap(SPACE_SMALL as f64) }),
     )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
 }

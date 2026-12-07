@@ -35,7 +35,7 @@ mod pointer;
 pub use pointer::{PointerSelection, SpanHit, span_hits, display_spans};
 pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
-pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
+pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan,ChatCodeToken};
 mod chat_index;
 mod chat_review;
 mod composer;
@@ -1852,6 +1852,22 @@ impl Model {
         if self.chat_selection_copy_token()!=Some(token){return None;}
         self.chat_selection.jsonl(&self.display.rows)
     }
+    pub fn chat_code_token(&self,index:usize,block:usize)->Option<ChatCodeToken>{
+        if self.chat_mode!=ChatMode::Rendered{return None;}
+        let page=self.chat_token()?;
+        let message=self.display.rows.iter().find(|r|r.index==index)?.chat.as_ref()?;
+        let Markdown::Rendered(blocks)=&message.markdown else{return None;};
+        blocks.get(block)?.code_text()?;
+        Some(ChatCodeToken{page,index,block})
+    }
+    /// Copy the literal displayed code body only. Markdown parsing normalizes
+    /// CRLF to LF; the original message copy remains exact and independent.
+    pub fn chat_copy_code(&self,token:ChatCodeToken)->Option<String>{
+        if self.chat_code_token(token.index,token.block)!=Some(token){return None;}
+        let message=self.display.rows.iter().find(|r|r.index==token.index)?.chat.as_ref()?;
+        let Markdown::Rendered(blocks)=&message.markdown else{return None;};
+        blocks.get(token.block)?.code_text().map(str::to_owned)
+    }
     pub fn chat_copy_at(&self,token:ChatToken,index:usize,expected:&str)->Option<String>{
         if self.chat_token()!=Some(token){return None;}
         self.chat_copy(index,expected)
@@ -2055,6 +2071,7 @@ impl Model {
             ReviewCopy::DiffSection(token)=>self.diff_copy_section(token),
             ReviewCopy::Terminal(token)=>self.terminal_copy(token),
             ReviewCopy::Chat(token)=>self.chat_copy_selected(token),
+            ReviewCopy::ChatCode(token)=>self.chat_copy_code(token),
         }
     }
     pub fn diff_status(&self) -> String {
@@ -5401,6 +5418,34 @@ mod tests {
         assert!(m.dispatch(Action::Refresh));
         finish_fixture_read(&mut m)?;
         assert!(m.chat_selection_copy_token().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn chat_code_copy_is_literal_bounded_to_visible_rendered_block_and_generation()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let body="before\r\n~~~rust\r\n  let x = **raw**;\r\n\r\n~~~\r\nafter";
+        fs::write(root.join("messages.jsonl"),format!("{}\n",serde_json::json!({"id":0,"role":"assistant","text":body})))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.chat_code_token(0,0).is_none());
+        assert!(m.chat_code_token(0,2).is_none());
+        assert!(m.chat_code_token(1,1).is_none());
+        let token=m.chat_code_token(0,1).ok_or_else(||invalid("code"))?;
+        assert_eq!(m.review_copy(ReviewCopy::ChatCode(token)).as_deref(),Some("  let x = **raw**;\n"));
+        assert_eq!(m.chat_copy_at(token.page,0,body).as_deref(),Some(body));
+        assert!(m.dispatch(Action::SetChatMode(ChatMode::Source)));
+        assert!(m.chat_copy_code(token).is_none());
+        assert!(m.dispatch(Action::SetChatMode(ChatMode::Rendered)));
+        assert_eq!(m.chat_copy_code(token).as_deref(),Some("  let x = **raw**;\n"));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.chat_copy_code(token).is_none());
+        let next=m.chat_code_token(0,1).ok_or_else(||invalid("new code"))?;
+        assert_ne!(token,next);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.chat_copy_code(next).is_none());
         Ok(())
     }
 

@@ -4,7 +4,7 @@ use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlState, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 use gpui::{relative, size, WindowBounds};
-use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,ControlSpec,tab_navigation_shortcut};
+use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,ChatCodeToken,ControlSpec,tab_navigation_shortcut};
 
 struct PaneList {
     state: ListState,
@@ -293,7 +293,7 @@ fn review_copy_control(spec:CopySpec,locale:Locale,palette:Palette,cx:&mut Conte
             }
         }))
 }
-fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
+fn markdown_block(block:&Block,palette:Palette,copy:Option<(ChatCodeToken,WeakEntity<Shell>,Locale)>)->impl IntoElement + use<> {
     if block.is_table_row() {
         let header = block.kind == BlockKind::TableHeader;
         return div().flex().min_w_0().bg(rgb(if header { palette.control } else { palette.surface }))
@@ -323,7 +323,28 @@ fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
     if block.kind == BlockKind::Quote { node = node.text_color(rgb(palette.muted)); }
     if block.kind == BlockKind::Code {
         node = node.bg(rgb(palette.control)).p(px(SPACE)).rounded(px(CONTROL_RADIUS));
-        if let Some(language) = &block.language { node = node.child(div().text_color(rgb(palette.muted)).child(language.clone())); }
+        let mut header=div().flex().flex_wrap().items_center().gap(px(SPACE_SMALL));
+        if let Some(language)=&block.language{header=header.child(div().text_color(rgb(palette.muted)).child(language.clone()));}
+        if let Some((token,entity,locale))=copy{
+            let key_entity=entity.clone();
+            header=header.child(div().id(("chat-code-copy",token.index*256+token.block)).tab_index(0)
+                .p(px(CONTROL_PADDING)).rounded(px(CONTROL_RADIUS)).border_1().border_color(rgb(palette.border))
+                .in_focus(move |s|s.border_color(rgb(palette.accent))).cursor_pointer()
+                .child(locale.text(Text::ChatCopyCode))
+                .on_click(move |_,_,cx|{
+                    let _=entity.update(cx,|this,cx|{
+                        if let Some(text)=this.model.chat_copy_code(token){cx.write_to_clipboard(ClipboardItem::new_string(text));}
+                    });
+                }).on_key_down(move |event:&KeyDownEvent,_,cx|{
+                    if matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                        let _=key_entity.update(cx,|this,cx|{
+                            if let Some(text)=this.model.chat_copy_code(token){cx.write_to_clipboard(ClipboardItem::new_string(text));}
+                        });
+                        cx.stop_propagation();
+                    }
+                }));
+        }
+        node=node.child(header);
     }
     if block.kind == BlockKind::Blank { return node.h(px(SPACE)).into_any_element(); }
     node.child(StyledText::new(text).with_highlights(highlights)).into_any_element()
@@ -331,6 +352,7 @@ fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
 
 fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>,pick:Option<ControlSpec>) -> impl IntoElement + use<> {
     let expected = message.source.clone();
+    let code_entity=entity.clone();
     let keyboard_entity=entity.clone();
     let select_entity=entity.clone();
     let keyboard_select_entity=entity.clone();
@@ -375,7 +397,10 @@ fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Loc
     }
     let mut card=div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL)).child(header);
     match (&message.markdown, mode) {
-        (Markdown::Rendered(blocks), ChatMode::Rendered) => card.children(blocks.iter().map(|b| markdown_block(b, palette))),
+        (Markdown::Rendered(blocks),ChatMode::Rendered)=>card.children(blocks.iter().enumerate().map(|(ordinal,b)|{
+            let copy=b.code_text().and_then(|_|token.map(|page|(ChatCodeToken{page,index,block:ordinal},code_entity.clone(),locale)));
+            markdown_block(b,palette,copy)
+        })),
         (Markdown::SourceOnly, ChatMode::Rendered) => {
             card = card.child(div().text_color(rgb(palette.muted)).child(locale.text(Text::ChatFallback)));
             card.child(message.source.clone())

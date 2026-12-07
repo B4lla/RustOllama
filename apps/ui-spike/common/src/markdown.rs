@@ -1,6 +1,6 @@
 //! Deliberately bounded, non-executable Markdown subset for the UI laboratory.
 //! Unsupported syntax is literal; incomplete fences and budget overruns use source view.
-use crate::{invalid, Locale, Text, MAX_LINE_BYTES};
+use crate::{invalid, Locale, Text, MAX_LINE_BYTES, ChatToken};
 use std::io;
 
 const MAX_LINES: usize = 128;
@@ -8,6 +8,13 @@ const MAX_SPANS: usize = 128;
 const MAX_TABLE_COLUMNS: usize = 6;
 const MAX_TABLE_ROWS: usize = 16;
 const MAX_CELL_BYTES: usize = 160;
+const MAX_INDENT:usize=12;
+const MAX_QUOTE_DEPTH:usize=4;
+const MAX_FENCE:usize=8;
+
+/// The rendered code excerpt is an inert clipboard value, never a command.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct ChatCodeToken{pub page:ChatToken,pub index:usize,pub block:usize}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChatMode { #[default] Rendered, Source }
@@ -33,6 +40,13 @@ pub struct Block {
     pub spans: Vec<InlineSpan>,
 }
 impl Block {
+    pub fn code_text(&self)->Option<&str>{
+        if self.kind!=BlockKind::Code{return None;}
+        match self.spans.as_slice(){
+            [span] if span.kind==InlineKind::Code=>Some(span.text.as_str()),
+            _=>None,
+        }
+    }
     pub fn is_table_row(&self) -> bool {
         matches!(self.kind, BlockKind::TableHeader | BlockKind::TableRow)
     }
@@ -114,7 +128,42 @@ fn inline(line: &str, prefix: &str) -> Vec<InlineSpan> {
     spans
 }
 
-fn block_line(line: &str) -> Block {
+// A small explicit nesting grammar: up to 12 leading spaces for
+// list/task items, and up to four successive quote markers. We preserve
+// unsupported indentation literally instead of guessing an AST.
+fn nested_line(line:&str)->Option<Block>{
+    let indent=line.bytes().take_while(|&b|b==b' ').count();
+    if indent>0&&indent<=MAX_INDENT&&indent%2==0{
+        let body=&line[indent..];
+        let block=flat_line(body);
+        if matches!(block.kind,BlockKind::Unordered|BlockKind::Ordered|BlockKind::Task(_)){
+            let mut spans=Vec::new();
+            push(&mut spans,InlineKind::Plain,&line[..indent]);
+            for span in block.spans{push(&mut spans,span.kind,&span.text);}
+            return Some(Block{kind:block.kind,language:None,spans});
+        }
+    }
+    let mut body=line;
+    let mut depth=0;
+    while let Some(rest)=body.strip_prefix("> "){
+        depth+=1;body=rest;
+        if depth>MAX_QUOTE_DEPTH{return None;}
+    }
+    if depth>1{
+        return Some(Block{kind:BlockKind::Quote,language:None,spans:inline(body,&"│ ".repeat(depth))});
+    }
+    None
+}
+fn block_line(line:&str)->Block{
+    if let Some(block)=nested_line(line){return block;}
+    // An unsupported deep quote must not silently lose its first marker.
+    if line.starts_with("> > > > > "){
+        return Block{kind:BlockKind::Paragraph,language:None,
+            spans:vec![InlineSpan{kind:InlineKind::Plain,text:line.to_owned()}]};
+    }
+    flat_line(line)
+}
+fn flat_line(line: &str) -> Block {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
     let (kind, prefix, body) = if line.trim().is_empty() {
         (BlockKind::Blank, "", line)
@@ -156,6 +205,17 @@ fn table_row(line: &str, columns: usize, kind: BlockKind) -> Option<Block> {
         .map(|cell| InlineSpan { kind: InlineKind::Plain, text: cell.to_owned() }).collect() })
 }
 
+// Fences use the same marker for open/close; shorter internal runs are
+// literal code. No info-string attributes, links or execution.
+fn fence(line:&str)->Option<(u8,usize,&str)>{
+    let marker=*line.as_bytes().first()?;
+    if !matches!(marker,b'`'|b'~'){return None;}
+    let count=line.bytes().take_while(|&b|b==marker).count();
+    (count>=3).then(||(marker,count,&line[count..]))
+}
+fn closes_fence(line:&str,marker:u8,count:usize)->bool{
+    fence(line).is_some_and(|(m,n,rest)|m==marker&&n>=count&&n<=MAX_FENCE&&rest.trim().is_empty())
+}
 fn parse(source: &str) -> Option<Vec<Block>> {
     let mut blocks = Vec::new();
     let mut total_spans = 0;
@@ -182,18 +242,19 @@ fn parse(source: &str) -> Option<Vec<Block>> {
             }
             continue;
         }
-        let block = if let Some(info) = line.strip_prefix("```") {
-            if info.len() > 24 || !info.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+')) {
+        let block = if let Some((marker,count,info))=fence(line){
+            let info=info.trim();
+            if count>MAX_FENCE||info.len()>24||!info.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'+')){
                 return None;
             }
-            let mut code = Vec::new();
-            while lines.peek().is_some_and(|s| *s != "```") {
-                if let Some(s) = lines.next() { code.push(s); }
+            let mut code=Vec::new();
+            while lines.peek().is_some_and(|s|!closes_fence(s,marker,count)){
+                if let Some(s)=lines.next(){code.push(s);}
             }
-            if lines.next() != Some("```") { return None; }
-            Block { kind: BlockKind::Code, language: (!info.is_empty()).then(|| info.to_owned()),
-                spans: vec![InlineSpan { kind: InlineKind::Code, text: code.join("\n") }] }
-        } else { block_line(line) };
+            if !lines.next().is_some_and(|s|closes_fence(s,marker,count)){return None;}
+            Block{kind:BlockKind::Code,language:(!info.is_empty()).then(||info.to_owned()),
+                spans:vec![InlineSpan{kind:InlineKind::Code,text:code.join("\n")}]}
+        }else{block_line(line)};
         total_spans += block.spans.len();
         if total_spans > MAX_SPANS { return None; }
         blocks.push(block);
@@ -211,6 +272,39 @@ mod tests {
         }
     }
     fn text(block: &Block) -> String { block.spans.iter().map(|s| s.text.as_str()).collect() }
+    #[test]
+    fn nested_list_and_quote_rendering_is_bounded_and_inert()->io::Result<()>{
+        let source="- parent\n  - **child**\n    2. ordered\n      - [x] done\n> > 日本語\n> > > > > deep\n              - literal\n   - odd";
+        let blocks=rendered(source)?;
+        assert_eq!(text(&blocks[0]),"• parent");
+        assert_eq!(text(&blocks[1]),"  • child");
+        assert_eq!(blocks[1].kind,BlockKind::Unordered);
+        assert!(blocks[1].spans.iter().any(|s|s.kind==InlineKind::Strong&&s.text=="child"));
+        assert_eq!(text(&blocks[2]),"    2. ordered");
+        assert_eq!(text(&blocks[3]),"      ☑ done");
+        assert_eq!(text(&blocks[4]),"│ │ 日本語");
+        assert_eq!(text(&blocks[5]),"> > > > > deep");
+        assert_eq!(text(&blocks[6]),"              - literal");
+        assert_eq!(text(&blocks[7]),"   - odd");
+        Ok(())
+    }
+    #[test]
+    fn fences_support_tildes_longer_runs_and_literal_inner_fences()->io::Result<()>{
+        let source="~~~~ rust\n  x\n~~~\n```\n~~~~~  \nend";
+        let blocks=rendered(source)?;
+        assert_eq!(blocks[0].kind,BlockKind::Code);
+        assert_eq!(blocks[0].language.as_deref(),Some("rust"));
+        assert_eq!(blocks[0].code_text(),Some("  x\n~~~\n```"));
+        assert_eq!(text(&blocks[1]),"end");
+        let blocks=rendered("````text\n```\n````")?;
+        assert_eq!(blocks[0].code_text(),Some("```"));
+        for source in ["~~~~\nwrong\n~~~","~~~~~~~~~\nx\n~~~~~~~~~","~~~rust attrs\nx\n~~~"]{
+            let msg=ChatMessage::new(ChatRole::Assistant,source)?;
+            assert_eq!(msg.markdown,Markdown::SourceOnly);
+            assert_eq!(msg.source,source);
+        }
+        Ok(())
+    }
     #[test]
     fn headings_quotes_lists_blank_and_unicode() -> io::Result<()> {
         let blocks = rendered("# título\n\n> 日本語\n- uno\n2. dos\ntexto")?;

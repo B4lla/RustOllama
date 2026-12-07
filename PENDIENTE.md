@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: Markdown acotado con listas/tareas indentadas, citas anidadas, fences de tildes/backticks de longitud variable y fallback literal; copiar bloque de código con token página/generación/mensaje/ordinal en GPUI/Floem. Tres tests escritos, no ejecutados.
+- [ ] **Residual de Markdown:** validar geometría, accesibilidad y clipboard; cuerpo de bloque copia LF normalizado y no ejecuta nada; tablas con alineación/celdas inline, AST CommonMark/GFM completo y resaltado de código siguen pendientes.
+
 - [x] F00a UI: geometría común de filas planas sobre proyección real, landing por foco físico/proyectado y offsets lógicos de filas fijas/variables explícitas, sin repetir scroll en estado igual; foco primario común y marcado de diff pareado; navegación teclado filas fijas. Tres tests escritos, no ejecutados.
 - [ ] **Residual de viewport:** verificar entrega de offsets Floem y GPUI, DPI, wrapping, scroll natural enriquecido, continuidad entre páginas y métricas; no afirmar scroll exacto en layout natural.
 
