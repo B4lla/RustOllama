@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, respuestas visuales V6 sin ejecución:** décimo panel, parser de fixtures acotado, flujo lineal, barras/tabla ordenable, métrica, pregunta confirmable y checklist nativos, fallback textual. 8 tests escritos, 186 acumulados sin ejecutar; sin integración de modelos ni persistencia. Ver `apps/ui-spike/README.md`.
+
 - **F00a UI, contexto sin ejecución:** noveno panel, desglose de bytes/referencias del borrador con tokens desconocidos, pin/exclusión/preview/undo de metadata, política solicitada sin aplicación, acceso desde chat. Corrección estática del compositor GPUI. 5 tests escritos, 178 acumulados sin ejecutar; sin compactación real. Ver `apps/ui-spike/README.md`.
 
 - **F00a UI, Studio/toolset sin ejecución:** octavo panel con tres secciones, 3 skills sintéticas editables, copia portable de texto, reversión, 5 conectores candidatos y modos de exposición solicitados por borrador; sin permisos, instalación ni exposición efectiva. 5 tests escritos, 173 acumulados sin ejecutar. Ver `apps/ui-spike/README.md`.

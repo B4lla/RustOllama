@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{VisualLine,VisualMark,Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
@@ -218,6 +218,10 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
             .in_focus(move |s| s.border_color(rgb(palette.accent)))
             .cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
             let _ = this.dispatch(action, cx);
+        })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx| {
+            if matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                let _=this.dispatch(action,cx);cx.stop_propagation();
+            }
         }))
     } else { button }
 }
@@ -379,7 +383,7 @@ fn diff_cell(cell: Option<&DiffCell>, palette: Palette) -> impl IntoElement + us
 }
 
 fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
-    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>) -> impl IntoElement + use<> {
+    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>) -> impl IntoElement + use<> {
     state.prepare(page, mode, locale, focus);
     let rows = Arc::clone(&page.rows);
     let content = list(state.state.clone(), move |index, _, _| {
@@ -398,7 +402,23 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
         let matched = matches!(row.action, Some(Action::Terminal { command: TerminalCommand::Row { matched:true,.. },.. }));
         let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
             .border_color(rgb(if focus == Some(index) || marked || matched { palette.accent } else { palette.border })).bg(rgb(bg)).text_color(rgb(fg));
-        let item = if let Some(code) = &row.code {
+        let item = if let Some(visual)=visuals.get(index) {
+            let mut view=div().flex().flex_col().gap(px(SPACE_SMALL)).min_w_0();
+            match visual.mark {
+                VisualMark::Node=>{view=view.child(div().border_1().border_color(rgb(palette.accent)).bg(rgb(palette.control)).p(px(SPACE)).child(visual.label.clone()));}
+                VisualMark::Arrow=>{view=view.child(div().text_color(rgb(palette.muted)).child(visual.label.clone()));}
+                VisualMark::Metric=>{view=view.child(visual.label.clone()).child(div().text_xl().font_weight(FontWeight::BOLD).child(visual.value.clone()));}
+                VisualMark::Bar(percent)=>{
+                    view=view.child(div().flex().gap(px(SPACE)).child(visual.label.clone()).child(visual.value.clone()))
+                        .child(div().h(px(10.)).w_full().bg(rgb(palette.control))
+                            .child(div().h(px(10.)).w(relative(f32::from(percent)/100.)).bg(rgb(palette.accent))));
+                }
+                VisualMark::Table=>{view=view.child(div().flex().child(div().flex_1().child(visual.label.clone())).child(div().flex_1().child(visual.value.clone())));}
+                VisualMark::Radio(selected)|VisualMark::Option(selected)=>{view=view.child(div().bg(rgb(if selected{palette.selected}else{palette.control})).p(px(SPACE_SMALL)).child(visual.text()));}
+                VisualMark::Plain=>{view=view.child(visual.text());}
+            }
+            item.child(view)
+        } else if let Some(code) = &row.code {
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
             item.child(chat_message(message, row.index, mode, locale, palette, entity.clone(),
@@ -413,7 +433,16 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 })))
         } else { item.child(row.text.clone()) };
         let item = if row.code.is_none() {
-            if let Some(action) = row.action { item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false)) }
+            if let Some(action) = row.action {
+                let weak=entity.clone();
+                item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
+                    .on_key_down(move |event:&KeyDownEvent,_,cx| {
+                        if matches!(action,Action::Visual{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                            let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
+                            cx.stop_propagation();
+                        }
+                    })
+            }
             else { item }
         } else { item };
         item.into_any_element()
@@ -480,6 +509,10 @@ impl Render for Shell {
                 }
                 settings_toolbar=settings_toolbar.child(options);
             }
+        }
+        let mut visual_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (id,label,action,selected) in self.model.visual_controls() {
+            visual_toolbar=visual_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Visual)),action.is_some(),selected,palette,cx));
         }
         let mut context_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         if panel==Panel::Context {
@@ -579,7 +612,8 @@ impl Render for Shell {
                 .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(control("compose-toolset",locale.text(Text::StudioEditToolset),self.model.open_toolset_action().unwrap_or(Action::Select(Panel::Studio)),self.model.open_toolset_action().is_some(),false,palette,cx)).child(self.model.toolset_status()))
                 .child(div().flex().flex_wrap().gap(px(SPACE_SMALL))
                     .child(control("compose-context-plan",locale.text(Text::ContextOpen),self.model.open_context_action().unwrap_or(Action::Select(Panel::Context)),self.model.open_context_action().is_some(),false,palette,cx))
-                    .child(self.model.context_summary()))
+                    .child(self.model.context_summary())
+                    .child(control("compose-visual",locale.text(Text::VisualOpen),self.model.open_visual_action().unwrap_or(Action::Select(Panel::Visual)),self.model.open_visual_action().is_some(),false,palette,cx)))
                 .child(self.model.compose_status());
         }
         self.native_token = self.model.source_token().filter(|_| self.model.input_mode() == Some(InputMode::Edit));
@@ -743,7 +777,7 @@ impl Render for Shell {
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
             palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row()).or_else(|| self.model.chat_focus_row()),
-            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect()));
+            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -760,7 +794,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new())));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new())));
         } else {
             self.secondary.clear();
         }
@@ -791,6 +825,7 @@ impl Render for Shell {
             .child(settings_toolbar)
             .child(studio_toolbar)
             .child(context_toolbar)
+            .child(visual_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)

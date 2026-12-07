@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{VisualMark,Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -629,6 +629,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::Settings, Action::Select(Panel::Settings), ui),
         control(Text::Studio, Action::Select(Panel::Studio), ui),
         control(Text::ContextPanel, Action::Select(Panel::Context), ui),
+        control(Text::VisualPanel, Action::Select(Panel::Visual), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
         let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
@@ -859,7 +860,7 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move ||model.with(|m|m.text(Text::ComposeContext))),compose_refs,
         compose_controls,h_stack((search_button(Text::StudioEditToolset,Model::open_toolset_action,ui),label(move ||model.with(Model::toolset_status))))
             .style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
-        h_stack((search_button(Text::ContextOpen,Model::open_context_action,ui),label(move ||model.with(Model::context_summary))))
+        h_stack((search_button(Text::ContextOpen,Model::open_context_action,ui),label(move ||model.with(Model::context_summary)),search_button(Text::VisualOpen,Model::open_visual_action,ui)))
             .style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),label(move ||model.with(Model::compose_status)),
     )).style(move |s| {
         if model.with(|m|m.composer_token().is_some()) {
@@ -924,10 +925,39 @@ fn shell(mut model: Model) -> impl IntoView {
             .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
             .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
     ).style(move |s|if model.with(|m|m.display().panel==Panel::Context){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let visual_toolbar=dyn_stack(
+        move ||model.with(Model::visual_controls),|entry|*entry,
+        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
+    ).style(move |s|if model.with(|m|m.display().panel==Panel::Visual){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row, m.chat_mode(),visual)}).collect::<Vec<_>>() }),
         |entry| entry.clone(),
-        move |(row, mode)| {
+        move |(row, mode,visual)| {
+            if let Some(v)=visual {
+                let view=match v.mark {
+                    VisualMark::Node=>label(move ||v.label.clone()).style(move |s|{let p=model.with(|m|m.palette());s.padding(SPACE as f64).background(color(p.control)).border(1.).border_color(color(p.accent))}).into_any(),
+                    VisualMark::Arrow=>label(move ||v.label.clone()).style(move |s|s.color(color(model.with(|m|m.palette().muted)))).into_any(),
+                    VisualMark::Metric=>v_stack((label(move ||v.label.clone()),label(move ||v.value.clone()).style(|s|s.font_size(20.)))).into_any(),
+                    VisualMark::Bar(percent)=>{
+                        let title=v.label.clone();let value=v.value.clone();
+                        v_stack((h_stack((label(move ||title.clone()),label(move ||value.clone()))).style(|s|s.column_gap(SPACE as f64)),
+                            h_stack((label(||"").style(move |s|s.flex_basis(0.).flex_grow(f32::from(percent)).height(10.).background(color(model.with(|m|m.palette().accent)))),
+                                label(||"").style(move |s|s.flex_basis(0.).flex_grow(f32::from(100-percent)).height(10.).background(color(model.with(|m|m.palette().control)))))).style(|s|s.width_full())
+                        )).style(|s|s.width_full().row_gap(SPACE_SMALL as f64)).into_any()
+                    }
+                    VisualMark::Table=>h_stack((label(move ||v.label.clone()).style(|s|s.flex_basis(0.).flex_grow(1.)),label(move ||v.value.clone()).style(|s|s.flex_basis(0.).flex_grow(1.)))).style(|s|s.width_full()).into_any(),
+                    VisualMark::Radio(selected)|VisualMark::Option(selected)=>{
+                        let text=v.text();
+                        if let Some(action)=row.action {
+                            button(label(move ||text.clone())).keyboard_navigable().action(move ||ui.dispatch(action)).style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected{p.selected}else{p.control})).color(color(p.text))}).into_any()
+                        }else{label(move ||text.clone()).into_any()}
+                    }
+                    VisualMark::Plain=>label(move ||v.text()).into_any(),
+                };
+                return v_stack((view,)).style(|s|s.padding(SPACE as f64).width_full()).into_any();
+            }
             if let Some(pair) = row.diff_pair {
                 h_stack((diff_cell(pair.old, model), diff_cell(pair.new, model))).style(|s| s.width_full().min_width(0.)).into_any()
             } else if let Some(code) = row.code {
@@ -1051,6 +1081,7 @@ fn shell(mut model: Model) -> impl IntoView {
         settings_toolbar,
         studio_toolbar,
         context_toolbar,
+        visual_toolbar,
         tabs,
         edit_toolbar,
         keyboard_editor,

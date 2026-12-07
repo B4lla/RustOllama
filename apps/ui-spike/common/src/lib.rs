@@ -41,6 +41,9 @@ mod composer;
 mod settings;
 mod studio;
 mod context_plan;
+mod visual;
+pub use visual::{VisualSample, VisualCommand, VisualSort, VisualLine, VisualMark, QuestionState};
+use visual::VisualState;
 pub use context_plan::{ContextCommand, ContextToken, CompactPolicy};
 pub use studio::{StudioSection,StudioItem,Exposure,StudioCommand,StudioToken};
 use studio::Studio;
@@ -102,10 +105,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual }
 
-pub const PANELS: [Panel; 9] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context,
+pub const PANELS: [Panel; 10] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual,
 ];
 
 impl Panel {
@@ -120,6 +123,7 @@ impl Panel {
             Self::Settings => "Settings",
             Self::Studio => "Studio",
             Self::Context => "Context",
+            Self::Visual => "Visual",
         }
     }
 
@@ -134,6 +138,7 @@ impl Panel {
             Self::Settings => "Local presentation settings and disconnected catalog.",
             Self::Studio => "Fixture skills, disconnected marketplace and requested toolset.",
             Self::Context => "Draft-only context selection and requested compaction policy.",
+            Self::Visual => "Validated native visual response fixtures.",
         }
     }
 }
@@ -160,6 +165,8 @@ pub enum Action {
     Studio { revision: u64, command: StudioCommand },
     OpenToolset(ComposerToken),
     OpenContext(ComposerToken),
+    OpenVisual(ComposerToken),
+    Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
@@ -258,6 +265,8 @@ pub struct Model {
     settings: Settings,
     studio: Studio,
     context_generation:u64,
+    visual:VisualState,
+    visual_lines:Vec<VisualLine>,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
@@ -303,7 +312,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -484,7 +493,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -532,7 +541,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -552,7 +561,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -800,6 +809,44 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn open_visual_action(&self)->Option<Action> {
+        let token=self.composer_token()?;
+        (!self.composer.confirming() && self.visual.revision!=u64::MAX).then_some(Action::OpenVisual(token))
+    }
+    pub fn visual_action(&self,command:VisualCommand)->Option<Action> {
+        if self.display.panel!=Panel::Visual || self.display.loading || self.display.error.is_some() {return None;}
+        self.visual.allowed(command).then_some(Action::Visual {revision:self.visual.revision,command})
+    }
+    pub fn visual_lines(&self)->&[VisualLine] {if self.display.panel==Panel::Visual {&self.visual_lines}else{&[]}}
+    pub fn visual_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Visual {return Vec::new();}
+        let mut controls=Vec::new();
+        let mut add=|id,label,command,selected|controls.push((id,label,self.visual_action(command),selected));
+        for sample in VisualSample::ALL {add(sample.id(),sample.label(),VisualCommand::Sample(sample),self.visual.sample==sample);}
+        add("visual-fallback",Text::VisualFallback,VisualCommand::Fallback,self.visual.fallback);
+        if self.visual.sample==VisualSample::Data && !self.visual.fallback {
+            add("visual-table",Text::VisualTable,VisualCommand::Table,self.visual.table);
+            for (id,sort) in [("visual-original",VisualSort::Original),("visual-ascending",VisualSort::Ascending),("visual-descending",VisualSort::Descending)] {
+                add(id,sort.label(),VisualCommand::Sort(sort),self.visual.sort==sort);
+            }
+        }
+        if self.visual.sample==VisualSample::Question && self.visual.question==QuestionState::Pending && !self.visual.fallback {
+            add("visual-submit",Text::VisualSubmit,VisualCommand::Submit,false);
+            add("visual-cancel",Text::ComposeCancel,VisualCommand::Cancel,false);
+        }
+        controls
+    }
+    fn rebuild_visual(&mut self) {
+        if self.display.panel!=Panel::Visual {return;}
+        let lines=self.visual.lines(self.locale());
+        let rows=lines.iter().enumerate().map(|(index,line)|Row {index,text:line.text(),
+            action:line.command.and_then(|command|self.visual_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
+        self.visual_lines=lines;
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_visual_change(&mut self) {
+        if self.display.panel==Panel::Visual {let _=self.visual.advance();self.rebuild_visual();}
     }
     pub fn open_context_action(&self)->Option<Action> {
         let token=self.composer_token()?;
@@ -1672,6 +1719,15 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::OpenVisual(token) => {
+                if self.open_visual_action()!=Some(Action::OpenVisual(token)) {return false;}
+                self.update_display(Panel::Visual,0,false);return true;
+            }
+            Action::Visual {revision,command} => {
+                if self.visual_action(command)!=Some(Action::Visual {revision,command}) {return false;}
+                if !self.visual.apply(command) {return false;}
+                self.rebuild_visual();return true;
+            }
             Action::OpenContext(token) => {
                 if self.open_context_action()!=Some(Action::OpenContext(token)) {return false;}
                 self.update_display(Panel::Context,0,false);return true;
@@ -1734,13 +1790,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -1844,6 +1900,8 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel==Panel::Visual && (refresh || self.display.panel!=Panel::Visual) {self.visual.enter();}
+        if panel!=Panel::Visual {self.visual_lines.clear();}
         if panel==Panel::Context && (refresh || self.display.panel!=Panel::Context) {self.context_generation=self.context_generation.saturating_add(1);}
         if panel!=Panel::Context || refresh {self.composer.dismiss_context_preview();}
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
@@ -1923,11 +1981,12 @@ impl Model {
         self.rebuild_settings();
         self.rebuild_studio();
         self.rebuild_context();
+        self.rebuild_visual();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -3024,6 +3083,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn visual_controls_are_revision_bound_and_answers_are_window_local() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Visual)));assert!(!m.read_ready());
+        let select=m.visual_action(VisualCommand::Sample(VisualSample::Question)).ok_or_else(||invalid("sample"))?;
+        assert!(m.dispatch(select));assert!(!m.dispatch(select));
+        assert!(m.visual_action(VisualCommand::Submit).is_none());
+        let pick=m.visual_action(VisualCommand::Single(0)).ok_or_else(||invalid("pick"))?;
+        assert!(m.dispatch(pick));
+        let submit=m.visual_action(VisualCommand::Submit).ok_or_else(||invalid("submit"))?;
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.dispatch(Action::Select(Panel::Visual)));assert!(!m.dispatch(submit));
+        let submit=m.visual_action(VisualCommand::Submit).ok_or_else(||invalid("submit"))?;
+        assert!(m.dispatch(submit));assert!(!m.dispatch(submit));
+        assert_eq!(m.visual.question,QuestionState::Answered);
+        assert!(m.display.rows.iter().all(|r|r.action.is_none()));
+        let child=m.fork_window()?;assert_eq!(child.visual.question,QuestionState::Pending);
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn visual_native_and_text_views_preserve_chart_values() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Visual)));
+        for command in [VisualCommand::Sample(VisualSample::Data),VisualCommand::Sort(VisualSort::Descending)] {
+            let action=m.visual_action(command).ok_or_else(||invalid("data"))?;assert!(m.dispatch(action));
+        }
+        assert!(m.visual_lines().iter().any(|r|r.mark==VisualMark::Bar(100)));
+        let fallback=m.visual_action(VisualCommand::Fallback).ok_or_else(||invalid("fallback"))?;
+        assert!(m.dispatch(fallback));assert!(m.visual_lines().iter().all(|r|r.mark==VisualMark::Plain));
+        assert!(m.display.rows.iter().any(|r|r.text.contains("25 items")));
+        assert!(m.visual_action(VisualCommand::Table).is_none());
+        Ok(())
+    }
     #[test]
     fn context_preview_and_rollback_preserve_chat_history_and_pins() -> io::Result<()> {
         let temp=tempfile::tempdir()?;let root=temp.path();
