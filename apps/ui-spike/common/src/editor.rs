@@ -385,6 +385,27 @@ impl Tabs {
         self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new() });
         Ok(())
     }
+    /// Exact current identities and revisions; no buffer text is copied.
+    pub fn revisions(&self) -> Vec<(SourceToken, bool)> {
+        self.entries.iter().map(|tab| (tab.token(), tab.dirty())).collect()
+    }
+    /// Close an explicitly reviewed set atomically. Validate every member
+    /// before removing any, preserving order and the nearest surviving tab.
+    pub fn close_reviewed(&mut self, targets: &[SourceToken], active: Source) -> Result<Option<Source>, EditError> {
+        if targets.is_empty() || targets.len() > self.entries.len() { return Err(EditError::Missing); }
+        for (i, token) in targets.iter().enumerate() {
+            if targets[..i].iter().any(|t| t.tab == token.tab) { return Err(EditError::Stale); }
+            if !self.entries.iter().any(|t| t.token() == *token) { return Err(EditError::Stale); }
+        }
+        let removed = |tab: &Tab| targets.iter().any(|t| t.tab == tab.id);
+        let at = self.entries.iter().position(|tab| tab.source == active).unwrap_or(0);
+        let next = self.entries.iter().find(|t| t.source == active && !removed(t))
+            .or_else(|| self.entries.iter().skip(at).find(|t| !removed(t)))
+            .or_else(|| self.entries[..at].iter().rev().find(|t| !removed(t)))
+            .map(|t| t.source);
+        self.entries.retain(|t| !removed(t));
+        Ok(next)
+    }
     pub fn close(&mut self, id: u64) -> Result<Option<Source>, EditError> {
         let i = self.entries.iter().position(|t| t.id == id).ok_or(EditError::Missing)?;
         if self.entries[i].dirty() { return Err(EditError::Dirty); }
@@ -422,6 +443,26 @@ mod tests {
         for _ in 0..MAX_HISTORY+3 { assert_eq!(b.edit(EditCommand::Comment), Ok(true)); }
         assert_eq!(b.undo.len(), MAX_HISTORY);
     }
+    #[test]
+    fn reviewed_batch_rejects_stale_or_duplicate_members_atomically() -> Result<(), EditError> {
+        let mut tabs = Tabs::default();
+        let a = Source::File { folder:0,file:0 };
+        let b = Source::File { folder:0,file:1 };
+        let c = Source::File { folder:0,file:2 };
+        for source in [a,b,c] { tabs.open(source,Loaded::Text("x\n".into()))?; }
+        let initial = tabs.revisions();
+        let tab = tabs.get_mut(b).ok_or(EditError::Missing)?;
+        tab.edit(tab.revision,EditCommand::Comment)?;
+        assert_eq!(tabs.close_reviewed(&[initial[0].0,initial[1].0],b),Err(EditError::Stale));
+        assert_eq!(tabs.close_reviewed(&[initial[0].0,initial[0].0],b),Err(EditError::Stale));
+        assert_eq!(tabs.revisions().len(),3);
+        let now = tabs.revisions();
+        assert_eq!(tabs.close_reviewed(&[now[0].0,now[1].0],b)?,Some(c));
+        assert_eq!(tabs.revisions().len(),1);
+        assert_eq!(tabs.close_reviewed(&[now[2].0],c)?,None);
+        Ok(())
+    }
+
     #[test]
     fn tabs_limit_stale_revision_dirty_close() -> Result<(), EditError> {
         let mut tabs = Tabs::default();

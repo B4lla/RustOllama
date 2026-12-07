@@ -16,7 +16,7 @@
 | Editor/explorer | 10k archivos reales, 2 MiB fuente, 5k líneas diff, resize y scroll; lazy tree y viewport; saltos exactos hunk/grupo dentro y entre páginas, plegado local en ambos modos, copia física y foco real |
 | Terminal | 10k líneas ANSI, búsqueda literal cancelable con cambio de grabación/página, scrollback acotado, output streaming, resize y cancelación real PTY |
 | Ajustes y catálogo | Navegación por seis secciones, inspección/back, cambio tema/idioma/layout, checkpoint compatible; comprobar que no inicia discovery, OAuth ni operaciones externas |
-| Accesibilidad | Teclado, lectores/UI Automation, DPI 100/150 %, múltiples ventanas y focos |
+| Accesibilidad | Teclado, lectores/UI Automation, DPI 100/150 %, múltiples ventanas y focos, cancelación/confirmación de cierre dirty, pérdida de foco, cierre OS GPUI y bloqueo de veto OS Floem 0.2.0 |
 | Carga simultánea | Mismo backend/prompt cuando esté validado; medir input-to-frame p95 y decode headless vs UI |
 
 Capturar con ETW/WPR/WPA o herramienta equivalente, según instalación; distinguir proceso propio/hijos y memoria privada/compartida, no sumar páginas compartidas como únicas. No inventar p95 si tamaño muestral insuficiente. Registrar muestras crudas con fecha, comandos, hash de fixtures, errores y condiciones. En Linux usar PSS/RSS/cgroup cuando corresponda, no extrapolar al Windows objetivo.

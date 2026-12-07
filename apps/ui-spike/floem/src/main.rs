@@ -14,22 +14,37 @@ use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
 use floem::{ViewId, view::View};
 use floem::kurbo::Point;
 use floem::style::FlexWrap;
-use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
+use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP, CloseScope};
+use floem::window::WindowId;
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 #[derive(Clone, Copy)]
-struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
+struct ReadUi { model: RwSignal<Model>, window_id: WindowId, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
 impl ReadUi {
     fn dispatch(self, action: Action) {
         self.ime_stop();
+        if action == Action::RequestClose(CloseScope::Window) {
+            let mut allowed = false;
+            self.model.update(|m| allowed = m.request_window_close());
+            if allowed { floem::window::close_window(self.window_id); }
+            return;
+        }
+        if let Action::ConfirmClose(id) = action {
+            if self.model.with(Model::close_review_scope) == Some(CloseScope::Window) {
+                let mut allowed = false;
+                self.model.update(|m| allowed = m.confirm_window_close(id));
+                if allowed { floem::window::close_window(self.window_id); }
+                return;
+            }
+        }
         if action == Action::NewWindow {
             let child = self.model.with(Model::fork_window);
             match child {
                 Ok(child) => {
                     self.model.update(|m| m.clear_window_notice());
-                    floem::window::new_window(move |_| shell(child), None);
+                    floem::window::new_window(move |id| shell(child,id), None);
                 }
                 Err(_) => self.model.update(|m| m.report_window_failure()),
             }
@@ -655,10 +670,10 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
     if handled { ui.pump(); ui.ime_start(); EventPropagation::Stop } else { EventPropagation::Continue }
 }
 
-fn shell(mut model: Model) -> impl IntoView {
+fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
-    let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
+    let ui = ReadUi { model, window_id, scope: Scope::current(), editor_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
     ui.pump();
     let groups=dyn_stack(
         move ||model.with(Model::navigation_groups),|entry|*entry,
@@ -698,7 +713,21 @@ fn shell(mut model: Model) -> impl IntoView {
                     .style(move |s| { let p = model.with(|m| m.palette()); s.background(color(p.control)).color(color(p.text)).border_color(color(p.border)) }),
             )).style(|s| s.column_gap(SPACE_SMALL as f64))
         },
-    ).style(|s| s.flex_row());
+    ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap));
+    let tab_batch = h_stack((
+        button(label(move ||model.with(|m|m.text(Text::CloseOthers))))
+            .keyboard_navigable().disabled(move ||model.with(|m|m.tabs().len()<2 || m.display().panel!=Panel::Source))
+            .action(move || {
+                let action = model.with(|m|m.tabs().into_iter().find(|t|t.active)
+                    .and_then(|t|m.close_request_action(CloseScope::Others(t.id))));
+                if let Some(action)=action {ui.dispatch(action);}
+            }),
+        button(label(move ||model.with(|m|m.text(Text::CloseAllTabs))))
+            .keyboard_navigable().disabled(move ||model.with(|m|m.close_request_action(CloseScope::AllTabs).is_none()))
+            .action(move || {
+                if let Some(action)=model.with(|m|m.close_request_action(CloseScope::AllTabs)){ui.dispatch(action);}
+            }),
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Source){s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
     let edit_button = |name: Text, command| button(label(move || model.with(|m| m.text(name)))).action(move || {
         if let Some(action) = model.with(|m| m.editor_action(command)) { ui.dispatch(action); }
     }).disabled(move || model.with(|m| m.editor_action(command).is_none())).style(move |s| {
@@ -1131,6 +1160,7 @@ fn shell(mut model: Model) -> impl IntoView {
         library_toolbar,
         audit_toolbar,
         tabs,
+        tab_batch,
         edit_toolbar,
         keyboard_editor,
         find_toolbar,
@@ -1181,8 +1211,18 @@ fn shell(mut model: Model) -> impl IntoView {
             label(move || model.with(|m| m.session_status())),
             control(Text::LayoutTools, Action::Layout(LayoutCommand::ToggleTools), ui),
             control(Text::NewWindow, Action::NewWindow, ui),
+            control(Text::CloseWindow, Action::RequestClose(CloseScope::Window), ui),
             label(move || model.with(Model::window_notice)),
         )).style(|s| s.padding(PADDING as f64).flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64)),
+        label(move ||model.with(|m|m.text(Text::CloseSystemWarning))).style(|s|s.padding(SPACE_SMALL as f64)),
+        v_stack((
+            label(move ||model.with(Model::close_review_summary)),
+            label(move ||model.with(|m|m.close_review_tabs().join(" · "))),
+            h_stack((
+                search_button(Text::CloseCancel,Model::close_cancel_action,ui),
+                search_button(Text::CloseConfirm,Model::close_confirm_action,ui),
+            )).style(|s|s.column_gap(SPACE_SMALL as f64)),
+        )).style(move |s|if model.with(|m|m.close_review_scope().is_some()){s.padding(SPACE_SMALL as f64)}else{s.hide()}),
         layout_summary,
         layout_tools,
         workspace,
@@ -1218,6 +1258,6 @@ fn shell(mut model: Model) -> impl IntoView {
 fn main() -> io::Result<()> {
     let model = model_from_args()?;
     let config = model.window_size().map(|s| floem::window::WindowConfig::default().size((f64::from(s.width), f64::from(s.height))));
-    floem::Application::new().window(move |_| shell(model), config).run();
+    floem::Application::new().window(move |id| shell(model,id), config).run();
     Ok(())
 }

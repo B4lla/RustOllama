@@ -199,6 +199,21 @@ impl Panel {
     }
 }
 
+/// Destructive operations are reviewed against a bounded window-local snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CloseScope { Tab(u64), Others(u64), AllTabs, Discard(u64), Window }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloseSnapshot {
+    panel: Panel,
+    active: Option<u64>,
+    tabs: Vec<(SourceToken, bool)>,
+    targets: Vec<SourceToken>,
+    dirty: usize,
+    composer: Option<(u64, bool)>,
+    studio: Option<(u64, bool)>,
+}
+struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     Select(Panel), OpenNavigation, Previous, Next, Refresh,
@@ -206,6 +221,7 @@ pub enum Action {
     OpenFile { folder: usize, file: usize },
     OpenLargeSource,
     SelectTab(u64), CloseTab(u64),
+    RequestClose(CloseScope), ConfirmClose(u64), CancelClose(u64),
     Edit { tab: u64, revision: u64, command: EditCommand },
     Find { token: SourceToken, query: FixtureQuery },
     MatchStep { token: SourceToken, generation: u64, selected: usize, forward: bool },
@@ -370,6 +386,8 @@ pub struct Model {
     window_size: Option<WindowSize>,
     windows: WindowLease,
     window_notice: Option<Text>,
+    close_revision: u64,
+    close_review: Option<CloseReview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,7 +411,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -637,6 +655,121 @@ impl Model {
         child.chat_mode = self.chat_mode;
         child.enable_background_reads();
         Ok(child)
+    }
+    fn close_snapshot(&self, scope: CloseScope) -> Option<CloseSnapshot> {
+        let window = scope == CloseScope::Window;
+        if !window && self.display.panel != Panel::Source { return None; }
+        let tabs = self.tabs.revisions();
+        let active = self.tabs.get(self.source).map(|t| t.id);
+        let exists = |id| tabs.iter().any(|(token,_)| token.tab == id);
+        match scope {
+            CloseScope::Tab(id) | CloseScope::Others(id) | CloseScope::Discard(id) if !exists(id) => return None,
+            CloseScope::Discard(id) if active != Some(id) || self.display.loading => return None,
+            _ => {}
+        }
+        let matches = |token: &SourceToken| match scope {
+            CloseScope::Tab(id) | CloseScope::Discard(id) => token.tab == id,
+            CloseScope::Others(id) => token.tab != id,
+            CloseScope::AllTabs | CloseScope::Window => true,
+        };
+        let targets = tabs.iter().filter(|(token,_)| matches(token)).map(|(token,_)| *token).collect::<Vec<_>>();
+        let dirty = tabs.iter().filter(|(token,dirty)| *dirty && matches(token)).count();
+        if !window && (targets.is_empty() || (matches!(scope, CloseScope::Discard(_)) && dirty == 0)) { return None; }
+        Some(CloseSnapshot { panel:self.display.panel, active, tabs, targets, dirty,
+            composer:window.then(|| (self.composer.revision(), self.composer.has_draft())),
+            studio:window.then(|| (self.studio.revision, self.studio.any_dirty())) })
+    }
+    pub fn close_request_action(&self, scope: CloseScope) -> Option<Action> {
+        self.close_snapshot(scope)?;
+        Some(Action::RequestClose(scope))
+    }
+    fn begin_close(&mut self, scope: CloseScope) -> bool {
+        let Some(snapshot) = self.close_snapshot(scope) else { return false; };
+        if self.close_review.as_ref().is_some_and(|r| r.scope == scope && r.snapshot == snapshot) { return true; }
+        let Some(id) = self.close_revision.checked_add(1) else { self.close_review = None; return false; };
+        self.close_revision = id;
+        self.close_review = Some(CloseReview { id, scope, snapshot });
+        true
+    }
+    /// Native adapters call this for the app close control and (when supported)
+    /// the OS close callback. Repeated close requests never imply confirmation.
+    pub fn request_window_close(&mut self) -> bool {
+        self.pointer_end();
+        self.composition_cancel();
+        let Some(snapshot) = self.close_snapshot(CloseScope::Window) else { return false; };
+        if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,dirty)| dirty)
+            && !snapshot.studio.is_some_and(|(_,dirty)| dirty) {
+            self.close_review = None;
+            return true;
+        }
+        let _ = self.begin_close(CloseScope::Window);
+        false
+    }
+    pub fn close_review_scope(&self) -> Option<CloseScope> { self.close_review.as_ref().map(|r| r.scope) }
+    pub fn close_cancel_action(&self) -> Option<Action> {
+        Some(Action::CancelClose(self.close_review.as_ref()?.id))
+    }
+    pub fn close_confirm_action(&self) -> Option<Action> {
+        let review = self.close_review.as_ref()?;
+        (self.close_snapshot(review.scope).as_ref() == Some(&review.snapshot)).then_some(Action::ConfirmClose(review.id))
+    }
+    pub fn close_review_summary(&self) -> String {
+        let Some(r) = self.close_review.as_ref() else { return String::new(); };
+        if self.close_confirm_action().is_none() { return self.text(Text::CloseReviewStale).into(); }
+        let label = match r.scope {
+            CloseScope::Tab(_) => Text::CloseTab,
+            CloseScope::Others(_) => Text::CloseOthers,
+            CloseScope::AllTabs => Text::CloseAllTabs,
+            CloseScope::Discard(_) => Text::Discard,
+            CloseScope::Window => Text::CloseWindow,
+        };
+        let mut summary = format!("{} · {}: {} · {}: {}", self.text(label),self.text(Text::CloseAffected),
+            r.snapshot.targets.len(),self.text(Text::CloseDirty),r.snapshot.dirty);
+        if r.snapshot.composer.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseChatDraft))); }
+        if r.snapshot.studio.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseSkillDrafts))); }
+        if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,dirty)| dirty)
+            || r.snapshot.studio.is_some_and(|(_,dirty)| dirty) {
+            summary.push_str(&format!(" · {}",self.text(Text::CloseLoss)));
+        }
+        summary
+    }
+    pub fn close_review_tabs(&self) -> Vec<String> {
+        let Some(r) = self.close_review.as_ref() else { return Vec::new(); };
+        if self.close_confirm_action().is_none() { return Vec::new(); }
+        self.tabs().into_iter().filter(|tab| r.snapshot.targets.iter().any(|t| t.tab == tab.id))
+            .map(|tab| format!("{}{}", tab.name, if tab.dirty { " *" } else { "" })).collect()
+    }
+    /// Consumes exactly one currently valid review. The native adapter owns
+    /// the actual window effect; no contents are discarded in this method.
+    pub fn confirm_window_close(&mut self, id: u64) -> bool {
+        if self.close_review_scope() != Some(CloseScope::Window)
+            || self.close_confirm_action() != Some(Action::ConfirmClose(id)) { return false; }
+        self.close_review = None;
+        true
+    }
+    fn confirm_tab_close(&mut self, id: u64) -> bool {
+        if self.close_review_scope() == Some(CloseScope::Window)
+            || self.close_confirm_action() != Some(Action::ConfirmClose(id)) { return false; }
+        let Some(review) = self.close_review.take() else { return false; };
+        if let CloseScope::Discard(id) = review.scope {
+            let Some(token) = review.snapshot.targets.first() else { return false; };
+            let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
+            if tab.id != id || tab.edit(token.revision, EditCommand::Discard) != Ok(true) { return false; }
+            self.notice = None;
+            self.update_display(Panel::Source,0,false);
+            return true;
+        }
+        let Ok(next) = self.tabs.close_reviewed(&review.snapshot.targets,self.source) else { return false; };
+        self.notice = None;
+        if let Some(source) = next {
+            self.source = source;
+            let start = self.tabs.get(source).map_or(0, |t| t.start);
+            self.update_display(Panel::Source,start,false);
+        } else {
+            self.source = Source::Large;
+            self.update_display(Panel::Explorer,self.explorer_start,false);
+        }
+        true
     }
     pub fn report_window_failure(&mut self) { self.window_notice = Some(Text::WindowFailed); }
     pub fn clear_window_notice(&mut self) { self.window_notice = None; }
@@ -2275,7 +2408,15 @@ impl Model {
             }
             Action::SaveSession => return self.save_session(),
             Action::Layout(command) => return self.apply_layout(command),
-            Action::NewWindow => return false, // effect belongs to the native adapter
+            Action::NewWindow | Action::RequestClose(CloseScope::Window) => return false, // native effects
+            Action::RequestClose(scope) => return self.begin_close(scope),
+            Action::ConfirmClose(id) => return self.confirm_tab_close(id),
+            Action::CancelClose(id) => {
+                if self.close_cancel_action() != Some(Action::CancelClose(id)) { return false; }
+                self.close_review = None;
+                self.notice = None;
+                return true;
+            }
             Action::SetChatMode(mode) if self.display.panel == Panel::Chat => {
                 if self.chat_mode == mode { return false; }
                 self.chat_mode = mode;
@@ -2355,14 +2496,18 @@ impl Model {
                     Ok(_) => (Panel::Source, self.display.start),
                     Err(EditError::Dirty) => {
                         self.notice = Some(Notice::DirtyClose);
-                        return true;
+                        return self.begin_close(CloseScope::Tab(id));
                     }
                     Err(_) => return false,
                 }
             }
             Action::Edit { tab, revision, command } if self.display.panel == Panel::Source && !self.display.loading => {
                 let Some(active) = self.tabs.get_mut(self.source) else { return false; };
-                if active.id != tab { return false; }
+                if active.id != tab || active.revision != revision { return false; }
+                if command == EditCommand::Discard {
+                    if !active.can(command) { return false; }
+                    return self.begin_close(CloseScope::Discard(tab));
+                }
                 match active.edit(revision, command) {
                     Ok(true) => (Panel::Source, 0),
                     Ok(false) | Err(EditError::Stale) => return false,
@@ -5027,6 +5172,113 @@ mod tests {
         assert!(model.dispatch(Action::Refresh));
         assert!(model.search_status().is_empty());
         assert_eq!(model.find_text(first, "fixture"), Err(EditError::Stale));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_dirty_tab_close_and_discard_are_distinct_and_single_use() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let source = m.source_token().ok_or_else(|| invalid("token"))?;
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        let discard = m.editor_action(EditCommand::Discard).ok_or_else(|| invalid("discard"))?;
+        assert!(m.dispatch(discard));
+        assert!(m.tabs()[0].dirty);
+        assert_eq!(m.close_review_scope(),Some(CloseScope::Discard(source.tab)));
+        let old = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        let cancel = m.close_cancel_action().ok_or_else(|| invalid("cancel"))?;
+        assert!(m.dispatch(cancel));
+        assert!(!m.dispatch(old));
+        assert!(m.dispatch(discard));
+        let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        assert_ne!(old,confirm);
+        assert!(m.dispatch(confirm));
+        assert!(!m.tabs()[0].dirty);
+        assert!(!m.dispatch(confirm));
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        assert!(m.dispatch(Action::CloseTab(source.tab)));
+        assert!(m.tabs()[0].dirty);
+        let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        assert!(m.dispatch(confirm));
+        assert!(m.tabs().is_empty());
+        assert_eq!(m.display.panel,Panel::Explorer);
+        assert!(!m.dispatch(confirm));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_close_review_cannot_discard_a_new_revision_or_different_panel() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        let id = m.tabs()[0].id;
+        assert!(m.dispatch(Action::CloseTab(id)));
+        let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.replace_editor_text(token.tab,token.revision,0..0,"more ").is_ok());
+        assert!(m.close_confirm_action().is_none());
+        assert_eq!(m.close_review_summary(),m.text(Text::CloseReviewStale));
+        assert!(!m.dispatch(confirm));
+        assert!(m.dispatch(Action::CloseTab(id)));
+        let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(!m.dispatch(confirm));
+        assert!(m.tabs()[0].dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn close_others_and_all_reconcile_active_and_pinned_preview() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let keep = m.tabs()[0].id;
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::OpenFile { folder:0,file:1 }));
+        let other = m.tabs().iter().find(|t|t.id!=keep).ok_or_else(|| invalid("other"))?.id;
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        assert!(m.dispatch(Action::RequestClose(CloseScope::Others(other))));
+        assert_eq!(m.close_review_tabs().len(),1);
+        let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        assert!(m.dispatch(confirm));
+        assert_eq!(m.tabs().len(),1);
+        assert_eq!(m.tabs()[0].id,other);
+        assert!(m.tabs()[0].dirty && m.tabs()[0].active);
+        assert!(m.split_axis().is_none());
+        assert!(m.dispatch(Action::RequestClose(CloseScope::AllTabs)));
+        let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
+        assert!(m.dispatch(confirm));
+        assert!(m.tabs().is_empty());
+        assert_eq!(m.display.panel,Panel::Explorer);
+        Ok(())
+    }
+
+    #[test]
+    fn window_close_requires_explicit_review_for_hidden_editor_and_chat_drafts() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token = m.composer_token().ok_or_else(|| invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("draft")));
+        assert!(!m.request_window_close());
+        let Some(Action::ConfirmClose(id)) = m.close_confirm_action() else { return Err(invalid("confirm")); };
+        assert!(!m.request_window_close());
+        assert_eq!(m.close_confirm_action(),Some(Action::ConfirmClose(id)));
+        assert!(m.close_review_summary().contains(m.text(Text::CloseChatDraft)));
+        assert!(!m.dispatch(Action::ConfirmClose(id)));
+        let token = m.composer_token().ok_or_else(|| invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert(" newer")));
+        assert!(!m.confirm_window_close(id));
+        assert!(!m.request_window_close());
+        let Some(Action::ConfirmClose(next)) = m.close_confirm_action() else { return Err(invalid("confirm")); };
+        assert_ne!(next,id);
+        assert!(m.confirm_window_close(next));
+        assert!(!m.confirm_window_close(next));
+        assert!(m.tabs()[0].dirty); // native effect, not a destructive model mutation
+        let mut child = m.fork_window()?;
+        assert!(child.request_window_close());
         Ok(())
     }
 

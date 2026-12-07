@@ -4,6 +4,7 @@ use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlState, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 use gpui::{relative, size, WindowBounds};
+use ai_ui_spike_common::CloseScope;
 
 struct PaneList {
     state: ListState,
@@ -37,6 +38,21 @@ impl PaneList {
 struct Shell { model: Model, editor_focus: FocusHandle, composer_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
 
 impl Shell {
+    fn dispatch_control(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match action {
+            Action::RequestClose(CloseScope::Window) => {
+                if self.model.request_window_close() { window.remove_window(); }
+                cx.notify();
+                true
+            }
+            Action::ConfirmClose(id) if self.model.close_review_scope()==Some(CloseScope::Window) => {
+                let allowed = self.model.confirm_window_close(id);
+                if allowed { window.remove_window(); cx.notify(); }
+                allowed
+            }
+            _ => self.dispatch(action,cx),
+        }
+    }
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
         self.native_token = None;
         if action == Action::NewWindow {
@@ -245,10 +261,10 @@ fn optional_control(id:&'static str,label:&'static str,action:Option<Action>,
     if let Some(action)=action{
         button.tab_index(0).in_focus(move |s|s.border_color(rgb(visual.focus_border)))
             .cursor_pointer().on_click(cx.listener(move |this,_,window,cx|{
-                if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+                if this.dispatch_control(action,window,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
             })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx|{
                 if matches!(event.keystroke.key.as_str(),"enter"|"space"){
-                    if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+                    if this.dispatch_control(action,window,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
                     cx.stop_propagation();
                 }
             }))
@@ -714,6 +730,13 @@ impl Render for Shell {
                         }))));
             }
         }
+        if panel == Panel::Source {
+            let active = self.model.tabs().into_iter().find(|tab| tab.active).map(|tab| tab.id);
+            let others = active.and_then(|id|self.model.close_request_action(CloseScope::Others(id)));
+            tabs = tabs.child(optional_control("close-others",locale.text(Text::CloseOthers),others,false,palette,cx))
+                .child(optional_control("close-all-tabs",locale.text(Text::CloseAllTabs),
+                    self.model.close_request_action(CloseScope::AllTabs),false,palette,cx));
+        }
         let mut edits = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         for (id, label, command) in [
             ("comment", locale.text(Text::Comment), EditCommand::Comment),
@@ -869,7 +892,16 @@ impl Render for Shell {
             .child(control("layout-tools", locale.text(Text::LayoutTools), Action::Layout(LayoutCommand::ToggleTools),
                 true, self.model.layout_tools_visible(), palette, cx))
             .child(control("new-window", locale.text(Text::NewWindow), Action::NewWindow, true, false, palette, cx))
+            .child(control("close-window",locale.text(Text::CloseWindow),Action::RequestClose(CloseScope::Window),true,false,palette,cx))
             .child(self.model.window_notice());
+        let mut close_review = div().flex().flex_col().gap(px(SPACE_SMALL));
+        if self.model.close_review_scope().is_some() {
+            close_review = close_review.child(self.model.close_review_summary())
+                .child(self.model.close_review_tabs().join(" · "))
+                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL))
+                    .child(optional_control("close-cancel",locale.text(Text::CloseCancel),self.model.close_cancel_action(),false,palette,cx))
+                    .child(optional_control("close-confirm",locale.text(Text::CloseConfirm),self.model.close_confirm_action(),false,palette,cx)));
+        }
         let mut layout_tools = div().flex().flex_wrap().gap(px(SPACE_SMALL));
         if self.model.layout_tools_visible() {
             layout_tools = layout_tools.child(self.model.layout_status());
@@ -930,7 +962,7 @@ impl Render for Shell {
                 if event.pressed_button != Some(MouseButton::Left) { this.model.pointer_end(); }
             }))
             .child(div().p(px(PADDING)).border_b_1().border_color(rgb(palette.border))
-                .child(locale.text(Text::GpuiTitle)).child(settings).child(layout_tools))
+                .child(locale.text(Text::GpuiTitle)).child(settings).child(layout_tools).child(close_review))
             .child(workspace)
             .child(div().p(px(SPACE)).border_t_1().border_color(rgb(palette.border))
                 .child(if panel == Panel::Terminal { locale.text(Text::TerminalOnly) } else { locale.text(Text::Offline) }))
@@ -943,6 +975,14 @@ fn window_options(model: &Model, cx: &App) -> WindowOptions {
     WindowOptions { window_bounds: bounds, ..Default::default() }
 }
 fn make_shell(model: Model, window: &mut Window, cx: &mut Context<Shell>) -> Shell {
+    let weak = cx.entity().downgrade();
+    window.on_window_should_close(cx,move |_, app| {
+        weak.update(app,|shell,cx| {
+            let allowed = shell.model.request_window_close();
+            cx.notify();
+            allowed
+        }).unwrap_or(false)
+    });
     cx.observe_window_activation(window, |this: &mut Shell, window, cx| {
         if !window.is_window_active() { this.cancel_native_input(cx); }
     }).detach();
