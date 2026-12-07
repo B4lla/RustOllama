@@ -1,7 +1,8 @@
 //! Native GPUI candidate, no product connection and no background services.
 use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
-use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list};
-use std::{cell::Cell, io, rc::Rc, sync::Arc};
+use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
+use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
+use ai_ui_spike_common::{SourceToken, InputMode};
 
 struct PaneList {
     state: ListState,
@@ -25,10 +26,11 @@ impl PaneList {
     fn clear(&mut self) { let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
 }
 
-struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secondary: PaneList }
+struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
 
 impl Shell {
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
+        self.native_token = None;
         let changed = self.model.dispatch(action);
         if changed { self.pump_read(cx); cx.notify(); }
         changed
@@ -50,6 +52,9 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        // In Edit mode the platform input handler owns printable text.
+        // Draft fields keep the previous bounded keyboard path.
+        if self.model.input_mode() == Some(InputMode::Edit) && matches!(key, Key::Insert(_)) { return; }
         let handled = match key {
             Key::Copy | Key::Cut => {
                 if let Some(text) = self.model.selected_text(token) {
@@ -61,7 +66,70 @@ impl Shell {
                 .is_some_and(|text| self.model.keyboard_input(token, Key::Paste(&text))),
             _ => self.model.keyboard_input(token, key),
         };
-        if handled { self.pump_read(cx); cx.stop_propagation(); cx.notify(); }
+        if handled { self.native_token = None; self.pump_read(cx); cx.stop_propagation(); cx.notify(); }
+    }
+}
+
+impl Shell {
+    fn focused_input(&self, window: &Window) -> Option<SourceToken> {
+        let token = self.native_token?;
+        (self.editor_focus.is_focused(window) && window.is_window_active()
+            && self.model.source_token() == Some(token)
+            && self.model.input_mode() == Some(InputMode::Edit)).then_some(token)
+    }
+    fn cancel_native_input(&mut self, cx: &mut Context<Self>) {
+        self.native_token = None;
+        self.model.pointer_end();
+        if self.model.composition_cancel() { cx.notify(); }
+    }
+}
+
+impl EntityInputHandler for Shell {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
+        window: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        let p = self.model.native_text(self.focused_input(window)?)?;
+        let text = p.text_for_range(range.clone())?.to_owned();
+        *adjusted = Some(range);
+        Some(text)
+    }
+    fn selected_text_range(&mut self, _: bool, window: &mut Window,
+        _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let p = self.model.native_text(self.focused_input(window)?)?;
+        Some(UTF16Selection { range: p.selected, reversed: p.reversed })
+    }
+    fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.model.native_text(self.focused_input(window)?)?.marked
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        // The shared preedit is transient. Do not silently write it on unmark.
+        if self.model.composition_cancel() { cx.notify(); }
+    }
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(token) = self.focused_input(window) else { return; };
+        if self.model.native_replace(token, range, text).is_ok() {
+            self.native_token = self.model.source_token().filter(|t| t.tab == token.tab);
+            self.pump_read(cx);
+            cx.notify();
+        }
+    }
+    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
+        selected: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(token) = self.focused_input(window) else { return; };
+        if self.model.native_mark(token, range, text, selected).is_ok() { cx.notify(); }
+    }
+    fn bounds_for_range(&mut self, range: Range<usize>, element_bounds: Bounds<Pixels>,
+        window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let p = self.model.native_text(self.focused_input(window)?)?;
+        p.text_for_range(range)?;
+        // Temporary candidate anchor: dedicated status editor region, not
+        // a measured range/caret within the virtualized source page.
+        Some(element_bounds)
+    }
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window,
+        _: &mut Context<Self>) -> Option<usize> {
+        // No document-wide hit geometry is cached; reject instead of guessing.
+        None
     }
 }
 
@@ -181,6 +249,7 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
                 let mode = PointerSelection::from_click(m.shift, event.click_count);
                 let _ = entity.update(cx, |this, cx| {
                     if this.model.pointer_begin(token, line, byte, mode) {
+                        this.native_token = None;
                         this.pump_read(cx);
                         window.focus(&this.editor_focus);
                         cx.notify();
@@ -277,14 +346,24 @@ impl Render for Shell {
             }
             chat_toolbar = chat_toolbar.child(self.model.chat_status());
         }
+        self.native_token = self.model.source_token().filter(|_| self.model.input_mode() == Some(InputMode::Edit));
         let mut keyboard_editor = div().flex().flex_col().gap(px(SPACE_SMALL));
         if self.model.source_token().is_some() {
+            let focus = self.editor_focus.clone();
+            let entity = cx.entity();
+            let native_enabled = self.native_token.is_some();
+            let input_canvas = canvas(|_, _, _| (), move |bounds, (), window, cx| {
+                if native_enabled && focus.is_focused(window) {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                }
+            }).w_full().h(px(1.));
             keyboard_editor = keyboard_editor.child(div().id("keyboard-editor")
                 .track_focus(&self.editor_focus).p(px(SPACE)).rounded(px(CONTROL_RADIUS))
                 .border_1().border_color(rgb(palette.border))
                 .bg(rgb(palette.control))
                 .child(locale.text(Text::KeyboardEditor))
                 .child(div().child(self.model.input_status()))
+                .child(input_canvas)
                 .child(div().text_color(rgb(palette.muted)).child(locale.text(Text::KeyboardHint)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
                     window.focus(&this.editor_focus);
@@ -435,10 +514,12 @@ fn main() -> io::Result<()> {
             if cx.windows().is_empty() { cx.quit(); }
         }).detach();
         match cx.open_window(WindowOptions::default(), move |window, cx| cx.new(|cx| {
-            cx.observe_window_activation(window, |this: &mut Shell, window, _| {
-                if !window.is_window_active() { this.model.pointer_end(); }
+            cx.observe_window_activation(window, |this: &mut Shell, window, cx| {
+                if !window.is_window_active() { this.cancel_native_input(cx); }
             }).detach();
-            let mut shell = Shell { model, editor_focus: cx.focus_handle(), primary: PaneList::new(), secondary: PaneList::new() };
+            let editor_focus = cx.focus_handle();
+            cx.on_blur(&editor_focus, window, |this: &mut Shell, _, cx| this.cancel_native_input(cx)).detach();
+            let mut shell = Shell { model, editor_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
             shell.pump_read(cx);
             shell
         })) {

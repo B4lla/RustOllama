@@ -295,6 +295,19 @@ impl Tab {
         self.reveal(line);
         Ok(line)
     }
+    pub fn native_replace(&mut self, token: SourceToken, range: Range<usize>, value: &str)
+        -> Result<(bool, usize), EditError> {
+        if self.token() != token || self.input.mode != crate::InputMode::Edit { return Err(EditError::Stale); }
+        let at = range.start.checked_add(value.len()).ok_or(EditError::Limit)?;
+        let changed = self.replace(token.revision, range, value)?;
+        let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
+        self.selection = Selection::collapsed(crate::unicode::ceil(buffer.text(), at));
+        self.preferred_column = None;
+        let line = input::page_line(buffer.text(), self.selection.head);
+        self.selected_line = Some(line);
+        self.reveal(line);
+        Ok((changed, line))
+    }
     pub fn select_match(&mut self, found: crate::Match) {
         self.preferred_column = None;
         if let Content::Text(buffer) = &self.content {

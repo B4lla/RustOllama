@@ -20,6 +20,8 @@ pub use code_view::{CodeKind, CodeLine, CodeSpan};
 mod input;
 mod unicode;
 mod composition;
+mod native_text;
+pub use native_text::{NativeText, utf16_to_byte, byte_to_utf16, utf16_range, byte_range};
 mod session;
 use session::{Session, SessionStore, TabState, SplitState};
 pub use composition::{Composition, MAX_PREEDIT_BYTES};
@@ -773,6 +775,46 @@ impl Model {
             && self.input_mode() == Some(InputMode::Edit))
     }
     pub fn composition_cancel(&mut self) -> bool { self.composition.take().is_some() }
+    pub fn native_text(&self, token: SourceToken) -> Option<NativeText> {
+        if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit) { return None; }
+        let tab = self.tabs.get(self.source)?;
+        let Content::Text(buffer) = &tab.content else { return None; };
+        NativeText::new(buffer.text(), tab.selection, self.composition())
+    }
+    pub fn native_mark(&mut self, token: SourceToken, range: Option<std::ops::Range<usize>>,
+        value: &str, selected: Option<std::ops::Range<usize>>) -> Result<(), EditError> {
+        let projected = self.native_text(token).ok_or(EditError::Stale)?;
+        if !projected.accepts_mark(range.as_ref()) { return Err(EditError::InvalidRange); }
+        let cursor = match selected {
+            Some(r) => {
+                let bytes = byte_range(value, r).ok_or(EditError::InvalidRange)?;
+                Some((bytes.start, bytes.end))
+            }
+            None => None,
+        };
+        self.composition_update(token, value, cursor)
+    }
+    pub fn native_replace(&mut self, token: SourceToken, range: Option<std::ops::Range<usize>>,
+        value: &str) -> Result<bool, EditError> {
+        let projected = self.native_text(token).ok_or(EditError::Stale)?;
+        if projected.marked.is_some() {
+            if !projected.accepts_mark(range.as_ref()) { return Err(EditError::InvalidRange); }
+            return self.composition_commit(token, value);
+        }
+        let bytes = byte_range(&projected.text, range.unwrap_or(projected.selected))
+            .ok_or(EditError::InvalidRange)?;
+        // Native mutation may not split graphemes, including CRLF. Explicit
+        // byte-range fixture APIs retain their separate exact-byte contract.
+        if !unicode::boundary(&projected.text, bytes.start) || !unicode::boundary(&projected.text, bytes.end) {
+            return Err(EditError::InvalidRange);
+        }
+        self.pointer_end();
+        let tab = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
+        let (changed, line) = tab.native_replace(token, bytes, value)?;
+        self.notice = None;
+        self.update_display(Panel::Source, (line-1)/PAGE_SIZE*PAGE_SIZE, false);
+        Ok(changed)
+    }
     pub fn composition_update(&mut self, token: SourceToken, text: &str,
         cursor: Option<(usize, usize)>) -> Result<(), EditError> {
         if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit) {
@@ -1844,6 +1886,66 @@ mod tests {
         assert!(m.keyboard_input(token, Key::Backspace));
         assert_eq!(m.display().start, 0);
         assert!(!m.display().has_more);
+        Ok(())
+    }
+    #[test]
+    fn native_utf16_direct_commit_replaces_exact_range_and_preserves_caret() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let path = temp.path().join("tree/dir-000/file-000.rs");
+        fs::write(&path, "a😀é\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_eq!(m.native_replace(token, Some(1..2), "x"), Err(EditError::InvalidRange));
+        assert_eq!(m.native_replace(token, Some(1..3), "日"), Ok(true));
+        let next = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_eq!(m.native_replace(token, None, "stale"), Err(EditError::Stale));
+        let p = m.native_text(next).ok_or_else(|| invalid("projection"))?;
+        assert_eq!(p.text, "a日é\n");
+        assert_eq!(p.selected, 2..2);
+        assert!(m.keyboard_input(next, Key::Undo));
+        assert!(!m.tabs()[0].dirty);
+        assert_eq!(fs::read_to_string(path)?, "a😀é\n");
+        Ok(())
+    }
+    #[test]
+    fn native_mark_projects_text_then_commits_as_single_edit() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "abc\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.pointer_select(token, 1, 1, PointerSelection::Caret));
+        assert_eq!(m.native_mark(token, None, "😀", Some(0..1)), Err(EditError::InvalidRange));
+        assert_eq!(m.native_mark(token, None, "😀", Some(2..2)), Ok(()));
+        let p = m.native_text(token).ok_or_else(|| invalid("projection"))?;
+        assert_eq!(p.text, "a😀bc\n");
+        assert_eq!(p.marked, Some(1..3));
+        assert_eq!(p.selected, 3..3);
+        assert_eq!(m.native_mark(token, Some(1..2), "日", None), Err(EditError::InvalidRange));
+        assert_eq!(m.native_mark(token, Some(1..3), "日本", None), Ok(()));
+        assert!(!m.tabs()[0].dirty);
+        assert_eq!(m.native_replace(token, Some(1..3), "日本"), Ok(true));
+        let next = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_eq!(m.native_text(next).map(|p| p.text), Some("a日本bc\n".into()));
+        assert!(m.keyboard_input(next, Key::Undo));
+        assert!(!m.tabs()[0].dirty);
+        Ok(())
+    }
+    #[test]
+    fn native_input_rejects_readonly_drafts_and_partial_graphemes() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "e\u{301}\r\n")?;
+        fs::write(temp.path().join("large.rs"), "large\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_eq!(m.native_replace(token, Some(0..1), "x"), Err(EditError::InvalidRange));
+        assert_eq!(m.native_replace(token, Some(3..3), "x"), Err(EditError::InvalidRange));
+        assert!(m.keyboard_input(token, Key::Find));
+        assert!(m.native_text(token).is_none());
+        assert_eq!(m.native_mark(token, None, "日", None), Err(EditError::Stale));
+        assert!(m.keyboard_input(token, Key::Escape));
+        assert!(m.dispatch(Action::OpenLargeSource));
+        assert!(m.native_text(token).is_none());
+        assert_eq!(m.native_replace(token, None, "x"), Err(EditError::Stale));
         Ok(())
     }
     #[test]
