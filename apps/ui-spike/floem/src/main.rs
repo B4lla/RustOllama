@@ -821,6 +821,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)),
         copy_diff,
         label(move ||model.with(Model::diff_file_status)),
+        label(move ||model.with(Model::diff_hunk_status)),
         label(move ||model.with(Model::diff_status)),
     )).style(move |s|if model.with(|m|m.display().panel==Panel::Changes){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let chat_search = v_stack((
@@ -955,7 +956,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)
     }else{s.hide()});
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row.clone(), m.chat_mode(),visual,m.chat_token(),if row.chat.is_some(){m.chat_pick(row.index)}else{None})}).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();{let pick=if row.chat.is_some(){m.chat_pick(row.index)}else{None};(row,m.chat_mode(),visual,m.chat_token(),pick)}}).collect::<Vec<_>>() }),
         |entry| entry.clone(),
         move |(row, mode,visual,chat_token,chat_pick)| {
             if let Some(v)=visual {

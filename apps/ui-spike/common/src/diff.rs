@@ -51,6 +51,10 @@ impl DiffFile {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DiffCopyToken { pub generation: u64, pub start: usize }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum DiffCopyScope { File(usize), Hunk(usize) }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct DiffSectionToken { pub page:DiffCopyToken,pub scope:DiffCopyScope }
 
 struct IndexedLine { bytes: Range<usize>, line: DiffLine }
 
@@ -238,6 +242,40 @@ impl Diff {
         if row >= self.rows.len() { return None; }
         self.files.partition_point(|f| f.start <= row).checked_sub(1)
     }
+    fn copy_rows(&self,start:usize,end:usize)->Option<&str>{
+        if start>=end||end>self.rows.len(){return None;}
+        let first=self.rows.get(start)?.bytes.start;
+        let end=self.rows.get(end).map_or(self.text.len(),|r|r.bytes.start);
+        self.text.get(first..end)
+    }
+    pub fn copy_file(&self,index:usize)->Option<&str>{
+        let file=self.files.get(index)?;
+        self.copy_rows(file.start,file.end)
+    }
+    /// Return the hunk covering a physical row, or the first hunk of that
+    /// same file on the accepted page when the row is a file header.
+    pub fn hunk_for(&self,row:usize,page:usize)->Option<usize>{
+        let file=self.files.get(self.file_at(row)?)?;
+        let i=self.hunks.partition_point(|&h|h<=row);
+        if let Some(h)=i.checked_sub(1).and_then(|i|self.hunks.get(i)).copied().filter(|&h|h>=file.start){
+            return Some(h);
+        }
+        self.hunks.get(i).copied().filter(|&h|h<file.end&&h>=page&&h<page.saturating_add(PAGE_SIZE))
+    }
+    pub fn hunk_ordinal(&self,start:usize)->Option<(usize,usize)>{
+        let file=self.files.get(self.file_at(start)?)?;
+        let first=self.hunks.partition_point(|&h|h<file.start);
+        let i=self.hunks.binary_search(&start).ok()?;
+        Some((i.checked_sub(first)?+1,file.summary.hunks))
+    }
+    /// Original hunk bytes only, including any newline markers, without
+    /// inventing file headers or a standalone applicable patch.
+    pub fn copy_hunk(&self,start:usize)->Option<&str>{
+        let i=self.hunks.binary_search(&start).ok()?;
+        let file=self.files.get(self.file_at(start)?)?;
+        let end=self.hunks.get(i+1).copied().unwrap_or(file.end).min(file.end);
+        self.copy_rows(start,end)
+    }
     /// Exact physical page bytes including the last row's original ending.
     pub fn copy_page(&self, start: usize) -> Option<&str> {
         let first = self.rows.get(start)?.bytes.start;
@@ -320,6 +358,27 @@ mod tests {
             "@@ -1 +1 @@\n-a\n+b\n--- a/z\n+++ b/z\n",
         ] { assert!(Diff::parse(patch(body)).is_err(), "{body:?}"); }
         assert!(Diff::parse("not a diff\n".into()).is_err());
+    }
+    #[test]
+    fn file_and_hunk_copy_preserve_boundaries_preamble_and_missing_final_newline()->io::Result<()>{
+        let h1="@@ -1 +1 @@\r\n-a\r\n+b\r\n";
+        let h2="@@ -5 +5 @@\r\n-c\r\n+d\r\n\\ No newline at end of file\r\n";
+        let pre="diff --git a/x b/x\r\nindex aa..bb 100644\r\n--- a/x\r\n+++ b/x\r\n";
+        let other="--- a/y\n+++ /dev/null\n@@ -1 +0,0 @@\n-z";
+        let first=format!("{pre}{h1}{h2}");
+        let d=Diff::parse(format!("{first}{other}"))?;
+        assert_eq!(d.copy_file(0),Some(first.as_str()));
+        assert_eq!(d.copy_file(1),Some(other));
+        assert_eq!(d.copy_file(2),None);
+        assert_eq!(d.hunk_for(0,0),Some(4));
+        assert_eq!(d.copy_hunk(4),Some(h1));
+        assert_eq!(d.copy_hunk(7),Some(h2));
+        assert_eq!(d.hunk_ordinal(7),Some((2,2)));
+        let last=d.files[1].start+2;
+        assert_eq!(d.hunk_for(d.files[1].start,0),Some(last));
+        assert_eq!(d.copy_hunk(last),Some("@@ -1 +0,0 @@\n-z"));
+        assert_eq!(d.copy_hunk(last+1),None);
+        Ok(())
     }
     #[test]
     fn multi_file_git_and_plain_headers_reset_line_ranges_and_track_summaries() -> io::Result<()> {

@@ -900,6 +900,7 @@ impl Render for Shell {
             .child(terminal_toolbar)
             .child(self.model.diff_status())
             .child(self.model.diff_file_status())
+            .child(self.model.diff_hunk_status())
             .child(panes)
             .child(composer);
         let details = div().flex().flex_col().gap(px(SPACE)).w(px(f32::from(plan.context_width))).flex_none().p(px(PADDING))

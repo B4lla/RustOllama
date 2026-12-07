@@ -14,7 +14,7 @@ use editor::{Content, Loaded, Tabs};
 mod presentation;
 pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS};
 mod diff;
-pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump, DiffMode, DiffFile, DiffCopyToken, MAX_DIFF_FILES};
+pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump, DiffMode, DiffFile, DiffCopyToken, DiffCopyScope,DiffSectionToken, MAX_DIFF_FILES};
 mod diff_review;
 pub use diff_review::{DiffCell, DiffPair};
 use diff::Diff;
@@ -974,7 +974,7 @@ impl Model {
         }
         self.display = result.display;
         if self.display.panel == Panel::Terminal && self.display.error.is_some(){self.clear_terminal_state();}
-        if self.display.panel == Panel::Chat && self.display.error.is_some() { self.clear_chat_review(); }
+        if self.display.panel == Panel::Chat && self.display.error.is_some() { self.chat_selection.reset();self.clear_chat_review(); }
         self.rebuild_diff_view();
         self.rebuild_terminal_view();
         true
@@ -994,6 +994,9 @@ impl Model {
             else { return false; };
         page.loading = false;
         page.error = Some(io::ErrorKind::Other.to_string());
+        let panel=page.panel;
+        if panel==Panel::Terminal{self.clear_terminal_state();}
+        if panel==Panel::Chat{self.chat_selection.reset();self.clear_chat_review();}
         true
     }
     fn loading_source(source: Source, start: usize) -> Display {
@@ -1145,7 +1148,11 @@ impl Model {
         self.display = Display::empty(panel, start);
         match self.reads.enqueue(self.root.clone(), start, store) {
             Ok(()) => self.display.loading = true,
-            Err(error) => self.display.error = Some(error.kind().to_string()),
+            Err(error) => {
+                self.display.error = Some(error.kind().to_string());
+                if panel==Panel::Terminal{self.clear_terminal_state();}
+                if panel==Panel::Chat{self.chat_selection.reset();self.clear_chat_review();}
+            }
         }
         self.rebuild_split();
     }
@@ -1714,7 +1721,6 @@ impl Model {
         self.chat_review_failed = false;
     }
     fn clear_chat_review(&mut self) {
-        self.chat_selection.reset();
         self.invalidate_chat_search();
         self.chat_scope = ChatScope::All;
         self.chat_draft.clear();
@@ -1890,6 +1896,28 @@ impl Model {
             .and_then(|row| diff.file_at(row))
             .or_else(|| diff.file_at(self.display.start))
     }
+    pub fn diff_hunk(&self)->Option<usize>{
+        let token=self.diff_copy_token()?;
+        let row=self.diff_focus.filter(|&row|row>=token.start&&row<token.start.saturating_add(PAGE_SIZE)).unwrap_or(token.start);
+        self.diff.as_ref()?.hunk_for(row,token.start)
+    }
+    pub fn diff_section_token(&self,hunk:bool)->Option<DiffSectionToken>{
+        let page=self.diff_copy_token()?;
+        let scope=if hunk{DiffCopyScope::Hunk(self.diff_hunk()?)}else{DiffCopyScope::File(self.diff_file_index()?)};
+        Some(DiffSectionToken{page,scope})
+    }
+    pub fn diff_copy_section(&self,token:DiffSectionToken)->Option<String>{
+        if self.diff_section_token(matches!(token.scope,DiffCopyScope::Hunk(_)))!=Some(token){return None;}
+        let diff=self.diff.as_ref()?;
+        match token.scope{
+            DiffCopyScope::File(index)=>diff.copy_file(index),
+            DiffCopyScope::Hunk(start)=>diff.copy_hunk(start),
+        }.map(str::to_owned)
+    }
+    pub fn diff_hunk_status(&self)->String{
+        let Some((ordinal,count))=self.diff_hunk().and_then(|h|self.diff.as_ref()?.hunk_ordinal(h))else{return String::new();};
+        format!("{} {ordinal}/{count}",self.text(Text::DiffHunk))
+    }
     pub fn diff_file_count(&self) -> usize {
         if self.diff_copy_token().is_none() { 0 } else { self.diff.as_ref().map_or(0, |d| d.files.len()) }
     }
@@ -1989,9 +2017,17 @@ impl Model {
             Panel::Chat=>self.chat_selection_copy_token().map(|token|CopySpec{
                 id:"chat-copy-selected",label:Text::ChatCopySelection,token:ReviewCopy::Chat(token)
             }).into_iter().collect(),
-            Panel::Changes=>self.diff_copy_token().map(|token|CopySpec{
-                id:"diff-copy-page",label:Text::DiffCopyPage,token:ReviewCopy::Diff(token)
-            }).into_iter().collect(),
+            Panel::Changes=>{
+                let mut specs=self.diff_copy_token().map(|token|CopySpec{
+                    id:"diff-copy-page",label:Text::DiffCopyPage,token:ReviewCopy::Diff(token)
+                }).into_iter().collect::<Vec<_>>();
+                for (id,label,hunk) in [("diff-copy-file",Text::DiffCopyFile,false),("diff-copy-hunk",Text::DiffCopyHunk,true)]{
+                    if let Some(token)=self.diff_section_token(hunk){
+                        specs.push(CopySpec{id,label,token:ReviewCopy::DiffSection(token)});
+                    }
+                }
+                specs
+            },
             Panel::Terminal=>[("terminal-copy-page",Text::TerminalCopyPage,false),
                 ("terminal-copy-selection",Text::TerminalCopySelection,true)].into_iter().filter_map(|(id,label,selection)|
                     self.terminal_copy_token(selection).map(|token|CopySpec{id,label,token:ReviewCopy::Terminal(token)})).collect(),
@@ -2001,6 +2037,7 @@ impl Model {
     pub fn review_copy(&self,token:ReviewCopy)->Option<String>{
         match token{
             ReviewCopy::Diff(token)=>self.diff_copy_page(token),
+            ReviewCopy::DiffSection(token)=>self.diff_copy_section(token),
             ReviewCopy::Terminal(token)=>self.terminal_copy(token),
             ReviewCopy::Chat(token)=>self.chat_copy_selected(token),
         }
@@ -2985,7 +3022,7 @@ impl Model {
         if panel!=Panel::Context || refresh {self.composer.dismiss_context_preview();}
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
         if panel==Panel::Studio && (refresh || self.display.panel!=Panel::Studio) { self.studio.reset_view(); }
-        if panel != Panel::Chat || refresh { self.clear_chat_review(); self.composer.dismiss_transient(); }
+        if panel != Panel::Chat || refresh { self.chat_selection.reset();self.clear_chat_review(); self.composer.dismiss_transient(); }
         else if start!=self.display.start {self.chat_selection.reset();}
         self.diff_view = None;
         self.terminal_view = None;
@@ -3052,7 +3089,7 @@ impl Model {
                 // Only an error kind is exposed; avoid leaking local paths.
                 page.error = Some(format!("{}", error.kind()));
                 if panel == Panel::Terminal { self.terminal_index = None; }
-                if panel == Panel::Chat { self.clear_chat_review(); }
+                if panel == Panel::Chat { self.chat_selection.reset();self.clear_chat_review(); }
                 if panel == Panel::Source { page.source_name = Some(self.source.name()); }
                 page
             }
@@ -5332,6 +5369,8 @@ mod tests {
         assert!(m.chat_key(token,Key::Enter));
         finish_fixture_read(&mut m)?;
         assert!(m.chat_copy_selected(copy).is_some());
+        assert!(m.chat_key(token,Key::Escape));
+        assert!(m.chat_copy_selected(copy).is_some());
         assert!(m.dispatch(Action::Next));
         assert!(m.chat_selection_copy_token().is_none());
         finish_fixture_read(&mut m)?;
@@ -5630,6 +5669,62 @@ mod tests {
         assert!(model.dispatch(Action::CloseTab(first.tab)));
         assert!(model.split_display().is_none() && model.split_axis().is_none());
         assert_eq!(model.tabs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn diff_section_tokens_follow_focused_file_and_hunk_not_presentation()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let a="--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n@@ -5 +5 @@\n-c\n+d\n";
+        let b="--- a/y\n+++ b/y\n@@ -1 +1 @@\n-e\n+f";
+        fs::write(root.join("changes.diff"),format!("{a}{b}"))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        let file=m.diff_section_token(false).ok_or_else(||invalid("file"))?;
+        let hunk=m.diff_section_token(true).ok_or_else(||invalid("hunk"))?;
+        assert_eq!(m.review_copy(ReviewCopy::DiffSection(file)).as_deref(),Some(a));
+        assert_eq!(m.diff_copy_section(hunk).as_deref(),Some("@@ -1 +1 @@\n-a\n+b\n"));
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert!(m.dispatch(m.diff_context_action(true).ok_or_else(||invalid("fold"))?));
+        assert_eq!(m.diff_copy_section(file).as_deref(),Some(a));
+        assert!(m.dispatch(m.diff_action(DiffJump::NextHunk).ok_or_else(||invalid("first hunk"))?));
+        assert!(m.dispatch(m.diff_action(DiffJump::NextHunk).ok_or_else(||invalid("next hunk"))?));
+        assert!(m.diff_copy_section(hunk).is_none());
+        let next=m.diff_section_token(true).ok_or_else(||invalid("next hunk"))?;
+        assert_eq!(m.diff_copy_section(next).as_deref(),Some("@@ -5 +5 @@\n-c\n+d\n"));
+        assert!(m.diff_hunk_status().contains("2/2"));
+        assert!(m.dispatch(m.diff_file_step(true).ok_or_else(||invalid("next file"))?));
+        assert!(m.diff_copy_section(file).is_none());
+        assert!(m.diff_copy_section(next).is_none());
+        let other=m.diff_section_token(false).ok_or_else(||invalid("other file"))?;
+        assert_eq!(m.diff_copy_section(other).as_deref(),Some(b));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.diff_copy_section(other).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_range_worker_start_failure_clears_selection()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),"line\n".repeat(201))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        finish_fixture_read(&mut m)?;
+        assert!(m.dispatch(m.terminal_action(TerminalCommand::SelectPage).ok_or_else(||invalid("select"))?));
+        assert!(m.dispatch(m.terminal_action(TerminalCommand::ToggleRange).ok_or_else(||invalid("range"))?));
+        assert!(m.dispatch(Action::Next));
+        let work=m.take_read().ok_or_else(||invalid("worker"))?;
+        assert!(m.read_start_failed(work.generation()));
+        drop(work);
+        assert!(m.display.error.is_some());
+        assert!(!m.terminal_range_mode());
+        assert!(m.terminal_bounds().is_none());
+        assert!(m.review_copy_controls().is_empty());
         Ok(())
     }
 

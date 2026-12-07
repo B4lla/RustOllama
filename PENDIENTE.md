@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: copia exacta de diff de archivo completo y fragmento hunk con tokens de foco/página/generación; mantiene CRLF, preámbulo soportado y marcador final; ordinal hunk. Separa reset búsqueda chat/selección y limpia rango terminal por fallo de worker; tres tests escritos y uno reforzado, no ejecutados.
+- [ ] **Residual de copia diff:** validar portapapeles máximo y foco/scroll en ambos candidatos; hunk copiado es fragmento, no parche autorizado ni aplicación real.
+
 - [x] F00a UI: selección explícita de mensajes visibles, seleccionar página/limpiar, copia JSONL canónica con ID/rol/texto original, tokens por generación/página/revisión, controles nativos en chat renderizado y raw virtual; conserva selección en búsqueda misma página, limpia al cambiar página/refrescar/salir. Dos tests escritos, uno reforzado, no ejecutados.
 - [ ] **Residual de chat:** validar teclado/portapapeles, scroll, ancho provisional de cabecera raw y rendimiento; selección de caracteres y entre páginas, backend de producto y Markdown completo siguen pendientes.
 
