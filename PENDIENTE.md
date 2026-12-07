@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: vigésimo panel Navegador, hasta 4 tabs offline con historial 8, navegación/refresh/cierre y separación web/preview, inspección de descriptores, diez políticas web y revisión revocable sin autoridad. Diez tests escritos, no ejecutados.
+- [ ] **Residual de navegador:** F11/F11b/F05/F09 y F00a abiertos; host WebView2 aislado lazy, perfiles, IPC sin bridge privilegiado, preview autenticado, egress/DNS/SSRF/redirects, permisos y contenido reales, automatización y pruebas Windows. No motor web, red, DOM, credenciales ni navegación real.
+
 - [x] F00a UI: decimonoveno panel Proveedores; cuentas sintéticas por proveedor, 13 capacidades de tres estados con soporte real desconocido, cuotas/coste A2 separados, borrador modelo/esfuerzo exactos de ejemplo, hilo nuevo/traspaso con inspección de ámbito y revisión revocable. Diez tests escritos, no ejecutados.
 - [ ] **Residual de proveedores:** F12/F12a/F12b/F13/F14 y F00a abiertos; autenticación oficial permitida, aislamiento/vault, negociación versionada, modelos/esfuerzos/usage reales, enforcement A2, binding/reanudación/traspaso autorizado y aceptación. No sesiones, transferencia ni ejecución.
 

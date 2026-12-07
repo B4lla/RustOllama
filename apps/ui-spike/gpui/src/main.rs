@@ -453,7 +453,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 let weak=entity.clone();
                 item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
                     .on_key_down(move |event:&KeyDownEvent,_,cx| {
-                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Models{..}|Action::Jobs{..}|Action::Cluster{..}|Action::Performance{..}|Action::Security{..}|Action::Providers{..}|Action::Audit{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Models{..}|Action::Jobs{..}|Action::Cluster{..}|Action::Performance{..}|Action::Security{..}|Action::Providers{..}|Action::Browser{..}|Action::Audit{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
                             let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
                             cx.stop_propagation();
                         }
@@ -565,6 +565,10 @@ impl Render for Shell {
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
                     .on_key_down(cx.listener(Self::editor_key)));
             }
+        }
+        let mut browser_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (id,label,action,selected) in self.model.browser_controls() {
+            browser_toolbar=browser_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Browser)),action.is_some(),selected,palette,cx));
         }
         let mut providers_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for (id,label,action,selected) in self.model.provider_controls() {
@@ -918,6 +922,7 @@ impl Render for Shell {
             .child(performance_toolbar)
             .child(security_toolbar)
             .child(providers_toolbar)
+            .child(browser_toolbar)
             .child(audit_toolbar)
             .child(tabs)
             .child(edits)

@@ -50,6 +50,9 @@ mod cluster_view;
 mod performance_view;
 mod security_view;
 mod providers_view;
+mod browser_view;
+pub use browser_view::{BrowserView,BrowserTabId,PageExample,WebPolicyKind,BrowserCommand};
+use browser_view::BrowserState;
 pub use providers_view::{ProvidersView,ProviderExample,AccountExample,CapabilityExample,ProviderModelExample,ProviderEffortExample,SessionKind,ProviderCommand};
 use providers_view::ProvidersState;
 pub use security_view::{SecurityView,PermissionKind,IdentityKind,RecoveryExample,ReviewCheck,SecurityCommand};
@@ -132,10 +135,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library, Audit, Models, Jobs, Cluster, Performance, Security, Providers }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library, Audit, Models, Jobs, Cluster, Performance, Security, Providers, Browser }
 
-pub const PANELS: [Panel; 19] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library, Panel::Audit, Panel::Models, Panel::Jobs, Panel::Cluster, Panel::Performance, Panel::Security, Panel::Providers,
+pub const PANELS: [Panel; 20] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library, Panel::Audit, Panel::Models, Panel::Jobs, Panel::Cluster, Panel::Performance, Panel::Security, Panel::Providers, Panel::Browser,
 ];
 
 impl Panel {
@@ -159,6 +162,7 @@ impl Panel {
             Self::Performance => "Performance",
             Self::Security => "Security",
             Self::Providers => "Providers",
+            Self::Browser => "Browser",
             Self::Audit => "Audit",
         }
     }
@@ -183,6 +187,7 @@ impl Panel {
             Self::Performance => "Synthetic benchmark comparison, memory budgets and diagnostics.",
             Self::Security => "Policy, identity and offline recovery review.",
             Self::Providers => "Offline accounts, capabilities and session routing preview.",
+            Self::Browser => "Offline browser tabs, local preview and web permission review.",
             Self::Audit => "Synthetic read-only run timeline and diagnostics.",
         }
     }
@@ -219,6 +224,7 @@ pub enum Action {
     Performance {revision:u64,command:PerformanceCommand},
     Security {revision:u64,command:SecurityCommand},
     Providers {revision:u64,command:ProviderCommand},
+    Browser {revision:u64,command:BrowserCommand},
     Audit {revision:u64,command:AuditCommand},
     Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
@@ -328,6 +334,7 @@ pub struct Model {
     performance:PerformanceState,
     security:SecurityState,
     providers:ProvidersState,
+    browser:BrowserState,
     audit:AuditState,
     visual_lines:Vec<VisualLine>,
     terminal_index: Option<TerminalIndex>,
@@ -375,7 +382,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -556,7 +563,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -604,7 +611,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library|Panel::Audit|Panel::Models|Panel::Jobs|Panel::Cluster|Panel::Performance|Panel::Security|Panel::Providers) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library|Panel::Audit|Panel::Models|Panel::Jobs|Panel::Cluster|Panel::Performance|Panel::Security|Panel::Providers|Panel::Browser) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -624,7 +631,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -966,6 +973,22 @@ impl Model {
     }
     fn observe_library_change(&mut self) {
         if self.display.panel==Panel::Library {let _=self.library.advance();self.rebuild_library();}
+    }
+    pub fn browser_action(&self,command:BrowserCommand)->Option<Action> {
+        if self.display.panel!=Panel::Browser || self.display.loading || self.display.error.is_some(){return None;}
+        self.browser.allowed(command).then_some(Action::Browser{revision:self.browser.revision,command})
+    }
+    pub fn browser_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Browser{return Vec::new();}
+        self.browser.controls().into_iter().map(|(id,label,command,selected)|(id,label,self.browser_action(command),selected)).collect()
+    }
+    fn rebuild_browser(&mut self) {
+        if self.display.panel!=Panel::Browser{return;}
+        let rows=self.browser.lines(self.locale()).into_iter().enumerate().map(|(index,line)|Row{index,text:line.0,action:line.1.and_then(|command|self.browser_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_browser_change(&mut self) {
+        if self.display.panel==Panel::Browser {self.browser.enter();self.rebuild_browser();}
     }
     pub fn provider_action(&self,command:ProviderCommand)->Option<Action> {
         if self.display.panel!=Panel::Providers || self.display.loading || self.display.error.is_some(){return None;}
@@ -2008,6 +2031,10 @@ impl Model {
                 if !self.audit.apply(command,locale){return false;}
                 self.rebuild_audit();return true;
             }
+            Action::Browser {revision,command}=>{
+                if self.browser_action(command)!=Some(Action::Browser{revision,command}) || !self.browser.apply(command){return false;}
+                self.rebuild_browser();return true;
+            }
             Action::Providers {revision,command}=>{
                 if self.provider_action(command)!=Some(Action::Providers{revision,command}) || !self.providers.apply(command){return false;}
                 self.rebuild_providers();return true;
@@ -2118,13 +2145,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -2229,6 +2256,8 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel==Panel::Audit && (refresh || self.display.panel!=Panel::Audit){self.audit.enter();}
+        if panel==Panel::Browser && (refresh || self.display.panel!=Panel::Browser) {self.browser.enter();}
+        if panel!=Panel::Browser {self.browser.dismiss_review();}
         if panel==Panel::Providers && (refresh || self.display.panel!=Panel::Providers) {self.providers.enter();}
         if panel!=Panel::Providers {self.providers.dismiss_preview();}
         if panel==Panel::Security && (refresh || self.display.panel!=Panel::Security) {self.security.enter();}
@@ -2335,11 +2364,12 @@ impl Model {
         self.rebuild_performance();
         self.rebuild_security();
         self.rebuild_providers();
+        self.rebuild_browser();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library | Panel::Audit | Panel::Models | Panel::Jobs | Panel::Cluster | Panel::Performance | Panel::Security | Panel::Providers => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library | Panel::Audit | Panel::Models | Panel::Jobs | Panel::Cluster | Panel::Performance | Panel::Security | Panel::Providers | Panel::Browser => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -3471,6 +3501,35 @@ mod tests {
         assert!(m.display.rows.iter().any(|r|r.text.contains("event-08")));
         assert!(!m.display.rows.iter().any(|r|r.text.contains("event-01")));
         assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn browser_panel_review_is_local_and_revision_guarded() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Browser)));assert!(!m.read_ready());
+        for command in [BrowserCommand::OpenWeb,BrowserCommand::Navigate(PageExample::WebArticle),BrowserCommand::View(BrowserView::Inspect),BrowserCommand::Review] {
+            let action=m.browser_action(command).ok_or_else(||invalid("browser control"))?;
+            assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        }
+        assert!(m.browser.reviewed());assert_eq!(m.session_snapshot().panel,Panel::Overview);
+        let child=m.fork_window()?;assert!(!child.browser.reviewed());assert_eq!(child.browser.tab_count(),0);
+        assert!(m.dispatch(Action::Refresh));assert!(!m.browser.reviewed());assert_eq!(m.browser.tab_count(),1);
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn browser_panel_localization_and_navigation_invalidate_controls() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Browser)));
+        let old=m.browser_action(BrowserCommand::OpenWeb).ok_or_else(||invalid("browser open"))?;
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));assert!(!m.dispatch(old));
+        assert!(m.display.rows.iter().any(|row|row.text.contains("sintéticos")));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.browser_action(BrowserCommand::OpenWeb).is_none());
         Ok(())
     }
     #[test]
