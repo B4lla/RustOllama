@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: revisión de metadatos Git sin hunks para cambios de modo y rename/copy de similitud 100%, con clasificación tipada, nombres EN/ES, navegación por archivos, copia original y proyección plana en ambas vistas. Cinco pruebas escritas, no ejecutadas.
+- [ ] **Residual de diff Git:** validar el subconjunto y la geometría/clipboard de ambos candidatos; paths entrecomillados o con espacios, rename/copy con cambios, combinaciones de metadatos, binarios, archivos vacíos y alineación/plegado global siguen pendientes. No se verifica identidad Git ni se aplica nada; F08a/F00a abiertos.
+
 - [x] F00a UI: ampliar lexer acotado a prefijos de literales byte/C/raw, identificadores raw y fracciones/exponentes/radix sin confundir rangos; deduplicar cortes de grapheme y fusionar spans de estado idéntico sin cruzar caret. Tres tests escritos, no ejecutados.
 - [ ] **Residual de lexer:** validar fixtures, resaltado y geometría nativa; AST/LSP, validación semántica y rendimiento medido pendientes.
 

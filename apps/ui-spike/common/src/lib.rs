@@ -14,7 +14,7 @@ use editor::{Content, Loaded, Tabs};
 mod presentation;
 pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS};
 mod diff;
-pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump, DiffMode, DiffFile, DiffCopyToken, DiffCopyScope,DiffSectionToken, MAX_DIFF_FILES};
+pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump, DiffMode, DiffFile, DiffFileKind, DiffCopyToken, DiffCopyScope,DiffSectionToken, MAX_DIFF_FILES};
 mod diff_review;
 pub use diff_review::{DiffCell, DiffPair};
 use diff::Diff;

@@ -57,8 +57,24 @@ impl Model {
     pub fn diff_file_status(&self) -> String {
         let Some(index) = self.diff_file_index() else { return String::new(); };
         let Some(file) = self.diff.as_ref().and_then(|d| d.files.get(index)) else { return String::new(); };
+        let description = match file.kind {
+            DiffFileKind::Text => file.name().to_owned(),
+            kind => {
+                let label = match (self.locale(), kind) {
+                    (Locale::Es, DiffFileKind::ModeOnly) => "Solo modo",
+                    (Locale::Es, DiffFileKind::RenameOnly) => "Renombrado sin cambios",
+                    (Locale::Es, DiffFileKind::CopyOnly) => "Copia sin cambios",
+                    (_, DiffFileKind::ModeOnly) => "Mode only",
+                    (_, DiffFileKind::RenameOnly) => "Rename without edits",
+                    (_, DiffFileKind::CopyOnly) => "Copy without edits",
+                    (_, DiffFileKind::Text) => "",
+                };
+                if kind == DiffFileKind::ModeOnly { format!("{} · {label}", file.name()) }
+                else { format!("{} → {} · {label}", file.old, file.new) }
+            }
+        };
         format!("{} {}/{} · {} · +{} / −{} · {} {}", self.text(Text::DiffFiles), index+1,
-            self.diff_file_count(), file.name(), file.summary.added, file.summary.removed,
+            self.diff_file_count(), description, file.summary.added, file.summary.removed,
             file.summary.hunks, self.text(Text::Hunks))
     }
     pub fn primary_focus_row(&self)->Option<usize>{

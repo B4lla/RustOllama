@@ -213,6 +213,17 @@ mod tests {
     }
 
     #[test]
+    fn metadata_headers_remain_flat_in_paired_and_folded_views() -> io::Result<()> {
+        let raw = "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n";
+        let d = Diff::parse(raw.into())?;
+        let (page, _) = d.page(0)?;
+        assert_eq!(project(&page), page);
+        assert_eq!(fold_context(&page, Locale::Es), page);
+        assert_eq!(d.copy_file(0), Some(raw));
+        Ok(())
+    }
+
+    #[test]
     fn projection_is_page_local_and_never_uses_an_off_page_partner() -> io::Result<()> {
         let text = format!("--- a/x\n+++ b/x\n@@ -1,97 +1,97 @@\n{}{}", "-x\n".repeat(97), "+y\n".repeat(97));
         let d = Diff::parse(text)?;
