@@ -111,7 +111,7 @@ impl ReadRequest {
                     let mut text = String::new();
                     file.take(MAX_FILE_BYTES+1).read_to_string(&mut text)?;
                     check_cancel(cancel)?;
-                    *diff = Some(Diff::parse(text)?);
+                    *diff = Some(Diff::parse_cancel(text, cancel)?);
                 }
                 diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(self.start)
             }

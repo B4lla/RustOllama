@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
@@ -8,11 +8,12 @@ use gpui::{relative, size, WindowBounds};
 struct PaneList {
     state: ListState,
     landing: PageLanding,
+    diff_focus: Option<usize>,
     page: Option<(Panel, usize, Option<String>, Arc<Vec<ai_ui_spike_common::Row>>, ChatMode, Locale)>,
 }
 impl PaneList {
-    fn new() -> Self { Self { state: ListState::new(0, ListAlignment::Top, px(120.)), landing: PageLanding::default(), page: None } }
-    fn prepare(&mut self, page: &Display, mode: ChatMode, locale: Locale) {
+    fn new() -> Self { Self { state: ListState::new(0, ListAlignment::Top, px(120.)), landing: PageLanding::default(), diff_focus: None, page: None } }
+    fn prepare(&mut self, page: &Display, mode: ChatMode, locale: Locale, focus: Option<usize>) {
         let same_location = self.page.as_ref().is_some_and(|(panel,start,name,_,_,_)|
             *panel == page.panel && *start == page.start && *name == page.source_name);
         let unchanged = self.page.as_ref().is_some_and(|(_,_,_,rows,old_mode,old_locale)|
@@ -22,9 +23,15 @@ impl PaneList {
         if let Some(landing) = self.landing.observe(Some(page)) {
             self.state.scroll_to(ListOffset { item_ix: if landing == Landing::Bottom { page.rows.len() } else { 0 }, offset_in_item: px(0.) });
         }
+        if let Some(index) = focus.filter(|&i| i < page.rows.len()) {
+            if !unchanged || self.diff_focus != focus {
+                self.state.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+            }
+        }
+        self.diff_focus = focus;
         self.page = Some((page.panel, page.start, page.source_name.clone(), Arc::clone(&page.rows), mode, locale));
     }
-    fn clear(&mut self) { let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
+    fn clear(&mut self) { self.diff_focus = None; let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
 }
 
 struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
@@ -301,12 +308,34 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
     line
 }
 
+fn diff_cell(cell: Option<&DiffCell>, palette: Palette) -> impl IntoElement + use<> {
+    let (bg, fg) = match cell.map(|c| c.kind) {
+        Some(DiffKind::Added) => (palette.added_bg, palette.added),
+        Some(DiffKind::Removed) => (palette.removed_bg, palette.removed),
+        _ => (palette.surface, palette.text),
+    };
+    let mut node = div().flex().flex_1().min_w_0().gap(px(SPACE_SMALL)).p(px(SPACE_SMALL))
+        .bg(rgb(bg)).text_color(rgb(fg)).border_1().border_color(rgb(palette.border));
+    if let Some(c) = cell {
+        node = node.child(div().flex_none().w(px(52.)).text_color(rgb(palette.muted)).child(c.line.to_string()))
+            .child(div().min_w_0().flex().flex_wrap().children(c.segments().into_iter().filter(|(s,_)| !s.is_empty()).map(|(s, changed)| {
+                let item = div().child(s.to_owned());
+                if changed { item.font_weight(FontWeight::BOLD) } else { item }
+            })));
+    }
+    node
+}
+
 fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
-    entity: WeakEntity<Shell>) -> impl IntoElement + use<> {
-    state.prepare(page, mode, locale);
+    entity: WeakEntity<Shell>, focus: Option<usize>) -> impl IntoElement + use<> {
+    state.prepare(page, mode, locale, focus);
     let rows = Arc::clone(&page.rows);
     let content = list(state.state.clone(), move |index, _, _| {
         let Some(row) = rows.get(index) else { return div().into_any_element(); };
+        if let Some(pair) = &row.diff_pair {
+            return div().id(("fixture-pair", row.index)).flex().min_w_0()
+                .child(diff_cell(pair.old.as_ref(), palette)).child(diff_cell(pair.new.as_ref(), palette)).into_any_element();
+        }
         let (bg, fg) = match row.diff.map(|d| d.kind) {
             Some(DiffKind::Added) => (palette.added_bg, palette.added),
             Some(DiffKind::Removed) => (palette.removed_bg, palette.removed),
@@ -314,7 +343,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
             _ => (palette.surface, palette.text),
         };
         let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
-            .border_color(rgb(palette.border)).bg(rgb(bg)).text_color(rgb(fg));
+            .border_color(rgb(if focus == Some(index) { palette.accent } else { palette.border })).bg(rgb(bg)).text_color(rgb(fg));
         let item = if let Some(code) = &row.code {
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
@@ -450,6 +479,26 @@ impl Render for Shell {
         }
         let mut diff_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Changes {
+            for (id, label, mode) in [("diff-unified", Text::DiffUnified, DiffMode::Unified),
+                ("diff-paired", Text::DiffSideBySide, DiffMode::SideBySide)] {
+                diff_toolbar = diff_toolbar.child(control(id, locale.text(label), Action::SetDiffMode(mode),
+                    !page.loading && page.error.is_none(), self.model.diff_mode() == mode, palette, cx));
+            }
+            for (id,label,forward) in [("diff-prev-file", Text::DiffPreviousFile, false),
+                ("diff-next-file", Text::DiffNextFile, true)] {
+                if let Some(action) = self.model.diff_file_step(forward) {
+                    diff_toolbar = diff_toolbar.child(control(id, locale.text(label), action, true, false, palette, cx));
+                }
+            }
+            if let Some(token) = self.model.diff_copy_token() {
+                diff_toolbar = diff_toolbar.child(div().id("diff-copy-page").tab_index(0).cursor_pointer()
+                    .p(px(SPACE_SMALL)).bg(rgb(palette.control)).child(locale.text(Text::DiffCopyPage))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(text) = this.model.diff_copy_page(token) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    })));
+            }
             for (id, label, command) in [
                 ("prev-block", Text::PrevBlock, DiffJump::PreviousBlock),
                 ("next-block", Text::NextBlock, DiffJump::NextBlock),
@@ -464,7 +513,13 @@ impl Render for Shell {
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if plan.split_axis == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(page.status_for(locale)).child(page_view(page, "primary-page", &mut self.primary, palette, self.model.chat_mode(), locale, cx.entity().downgrade()));
+            .child(page.status_for(locale));
+        let primary = if panel == Panel::Changes && self.model.diff_mode() == DiffMode::SideBySide && !page.loading && page.error.is_none() {
+            primary.child(div().flex().child(div().flex_1().child(locale.text(Text::DiffBefore)))
+                .child(div().flex_1().child(locale.text(Text::DiffAfter))))
+        } else { primary };
+        let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
+            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -481,7 +536,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade())));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None)));
         } else {
             self.secondary.clear();
         }
@@ -519,6 +574,7 @@ impl Render for Shell {
             .child(split_toolbar)
             .child(diff_toolbar)
             .child(self.model.diff_status())
+            .child(self.model.diff_file_status())
             .child(panes);
         let details = div().flex().flex_col().gap(px(SPACE)).w(px(f32::from(plan.context_width))).flex_none().p(px(PADDING))
             .child(locale.text(Text::Context))

@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -122,6 +122,7 @@ impl VirtualVector<ai_ui_spike_common::Row> for VirtualRows {
 // a laboratory contract to validate at real DPI and font settings.
 fn fixed_rows(model: &Model) -> bool {
     matches!(model.display().panel, Panel::Explorer | Panel::Terminal | Panel::Changes)
+        && !(model.display().panel == Panel::Changes && model.diff_mode() == DiffMode::SideBySide)
         && !model.display().rows.is_empty()
         && model.display().rows.iter().all(|r| r.text.chars().count() <= 100
             && r.text.chars().all(|c| (c.is_ascii() && !c.is_control()) || matches!(c, '▸' | '▾')))
@@ -149,7 +150,7 @@ impl VirtualVector<SizedRow> for SizedRows {
     }
 }
 fn pane(model: &Model, secondary: bool) -> Option<&Display> {
-    if secondary { model.split_display() } else { Some(model.display()) }
+    if secondary { model.split_display() } else { Some(model.presentation_display()) }
 }
 fn sized_width(model: &Model, secondary: bool) -> Option<u32> {
     virtual_page_width(pane(model, secondary)?, model.chat_mode())
@@ -178,6 +179,7 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
         Action::Next => !m.display().can_next(),
         Action::OpenLargeSource => !m.can_open_large_source(),
         Action::SaveSession => !m.session_enabled(),
+        Action::SetDiffMode(_) => m.display().panel != Panel::Changes || m.display().loading || m.display().error.is_some(),
         Action::Layout(command) => m.layout_action(command).is_none(),
         _ => false,
     })).style(move |s| {
@@ -186,6 +188,7 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
             Action::SetTheme(theme) => m.preferences().theme == theme,
             Action::SetLocale(locale) => m.locale() == locale,
             Action::SetChatMode(mode) => m.chat_mode() == mode,
+            Action::SetDiffMode(mode) => m.diff_mode() == mode,
             Action::Layout(LayoutCommand::ToggleTools) => m.layout_tools_visible(),
             _ => false,
         }));
@@ -193,6 +196,31 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
             .border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64)
             .focus_visible(|s| s.border_color(color(p.accent)))
             .disabled(|s| s.color(color(p.disabled)))
+    })
+}
+
+fn diff_cell(cell: Option<DiffCell>, model: RwSignal<Model>) -> impl IntoView {
+    let kind = cell.as_ref().map(|c| c.kind);
+    let line = cell.as_ref().map_or_else(String::new, |c| c.line.to_string());
+    let segments = cell.as_ref().map(|c| c.segments().into_iter()
+        .filter(|(s,_)| !s.is_empty()).map(|(s,changed)| (s.to_owned(), changed)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    h_stack((
+        label(move || line.clone()).style(move |s| s.width(52.).flex_shrink(0.)
+            .color(color(model.with(|m| m.palette().muted)))),
+        dyn_stack(move || segments.iter().cloned().enumerate().collect::<Vec<_>>(),
+            |(i,_)| *i, move |(_, (text,changed))| {
+                label(move || text.clone()).style(move |s| if changed { s.font_bold() } else { s })
+            }).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).min_width(0.).flex_grow(1.)),
+    )).style(move |s| {
+        let p = model.with(|m| m.palette());
+        let (bg,fg) = match kind {
+            Some(DiffKind::Added) => (p.added_bg,p.added),
+            Some(DiffKind::Removed) => (p.removed_bg,p.removed),
+            _ => (p.surface,p.text),
+        };
+        s.flex_basis(0.).flex_grow(1.).min_width(0.).padding(SPACE_SMALL as f64)
+            .background(color(bg)).color(color(fg)).border(1.).border_color(color(p.border))
     })
 }
 
@@ -595,7 +623,25 @@ fn shell(mut model: Model) -> impl IntoView {
         search_button(Text::SwapPanes, |m| m.split_action(SplitCommand::Swap), ui),
         search_button(Text::CloseSplit, |m| m.split_action(SplitCommand::Close), ui),
     )).style(|s| s.column_gap(SPACE_SMALL as f64));
+    let copy_diff = dyn_stack(
+        move || model.with(|m| m.diff_copy_token().into_iter().collect::<Vec<_>>()),
+        |token| *token,
+        move |token| button(label(move || model.with(|m| m.text(Text::DiffCopyPage))))
+            .keyboard_navigable().action(move || {
+                if let Some(text) = model.with(|m| m.diff_copy_page(token)) {
+                    let _ = Clipboard::set_contents(text);
+                }
+            }),
+    );
     let diff_toolbar = v_stack((
+        h_stack((
+            control(Text::DiffUnified, Action::SetDiffMode(DiffMode::Unified), ui),
+            control(Text::DiffSideBySide, Action::SetDiffMode(DiffMode::SideBySide), ui),
+            search_button(Text::DiffPreviousFile, |m| m.diff_file_step(false), ui),
+            search_button(Text::DiffNextFile, |m| m.diff_file_step(true), ui),
+            copy_diff,
+        )).style(|s| s.column_gap(SPACE_SMALL as f64).flex_wrap(FlexWrap::Wrap)),
+        label(move || model.with(Model::diff_file_status)),
         h_stack((
             search_button(Text::PrevBlock, |m| m.diff_action(DiffJump::PreviousBlock), ui),
             search_button(Text::NextBlock, |m| m.diff_action(DiffJump::NextBlock), ui),
@@ -614,10 +660,12 @@ fn shell(mut model: Model) -> impl IntoView {
         if model.with(|m| m.display().panel == Panel::Chat) { s.column_gap(SPACE_SMALL as f64) } else { s.hide() }
     });
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
         move |(row, mode)| {
-            if let Some(code) = row.code {
+            if let Some(pair) = row.diff_pair {
+                h_stack((diff_cell(pair.old, model), diff_cell(pair.new, model))).style(|s| s.width_full().min_width(0.)).into_any()
+            } else if let Some(code) = row.code {
                 code_line(code, row.fold_action, row.action, ui, false).into_any()
             } else if let Some(action) = row.action {
                 button(row.text).action(move || {
@@ -642,6 +690,7 @@ fn shell(mut model: Model) -> impl IntoView {
                 }).into_any()
             } else {
                 let kind = row.diff.map(|d| d.kind);
+                let index = row.index;
                 label(move || row.text.clone()).style(move |s| {
                     let p = model.with(|m| m.palette());
                     let (bg, fg) = match kind {
@@ -650,7 +699,9 @@ fn shell(mut model: Model) -> impl IntoView {
                         Some(DiffKind::Hunk | DiffKind::Header | DiffKind::Marker) => (p.control, p.muted),
                         _ => (p.surface, p.text),
                     };
-                    s.padding(SPACE as f64).background(color(bg)).color(color(fg))
+                    let focused = model.with(|m| m.diff_focus_row().and_then(|i| m.presentation_display().rows.get(i)).is_some_and(|r| r.index == index));
+                    let s = s.padding(SPACE as f64).background(color(bg)).color(color(fg));
+                    if focused { s.border(1.).border_color(color(p.accent)) } else { s }
                 }).into_any()
             }
         },
@@ -662,6 +713,7 @@ fn shell(mut model: Model) -> impl IntoView {
         |row| row.clone(),
         move |row| {
             let kind = row.diff.map(|d| d.kind);
+            let index = row.index;
             let terminal = row.terminal;
             let text = row.text;
             let action = row.action;
@@ -689,8 +741,10 @@ fn shell(mut model: Model) -> impl IntoView {
                         Some(DiffKind::Header | DiffKind::Hunk | DiffKind::Marker) => (p.control, p.muted),
                         _ => (p.surface, p.text),
                     };
-                    s.height(32.).min_height(32.).max_height(32.).padding(SPACE_SMALL as f64)
-                        .background(color(bg)).color(color(fg))
+                    let focused = model.with(|m| m.diff_focus_row().and_then(|i| m.presentation_display().rows.get(i)).is_some_and(|r| r.index == index));
+                    let s = s.height(32.).min_height(32.).max_height(32.).padding(SPACE_SMALL as f64)
+                        .background(color(bg)).color(color(fg));
+                    if focused { s.border(1.).border_color(color(p.accent)) } else { s }
                 }).into_any()
             }
         },
@@ -726,8 +780,14 @@ fn shell(mut model: Model) -> impl IntoView {
         let s = s.flex_basis(0.).flex_grow(f32::from(100-plan.primary_share)).min_width(0.).min_height(0.).padding(SPACE as f64);
         if plan.split_axis.is_none() { s.hide() } else { s }
     });
+    let diff_headings = h_stack((
+        label(move || model.with(|m| m.text(Text::DiffBefore))).style(|s| s.flex_basis(0.).flex_grow(1.)),
+        label(move || model.with(|m| m.text(Text::DiffAfter))).style(|s| s.flex_basis(0.).flex_grow(1.)),
+    )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes && m.diff_mode() == DiffMode::SideBySide
+        && !m.display().loading && m.display().error.is_none()) { s.width_full() } else { s.hide() });
     let primary = v_stack((
         label(move || model.with(|m| m.display().status_for(m.locale()))),
+        diff_headings,
         scroll(v_stack((fixed, sized_stack(ui, false), rows)).style(|s| s.width_full().flex_col().row_gap(0.)))
             .scroll_to(landing_target(model, false)).scroll_style(|s| s.shrink_to_fit())
             .style(|s| s.flex_grow(1.).min_height(0.).width_full()),

@@ -88,6 +88,7 @@ pub enum Text {
     Hunks,
     ChangeBlocks,
     DiffColumns,
+    DiffUnified, DiffSideBySide, DiffFiles, DiffPreviousFile, DiffNextFile, DiffCopyPage, DiffBefore, DiffAfter,
     PrevBlock,
     NextBlock,
     PrevHunk,
@@ -96,6 +97,22 @@ pub enum Text {
 impl Text {
     pub const fn get(self, locale: Locale) -> &'static str {
         match (self, locale) {
+            (Self::DiffUnified, Locale::En) => "Unified",
+            (Self::DiffUnified, Locale::Es) => "Unificado",
+            (Self::DiffSideBySide, Locale::En) => "Side by side",
+            (Self::DiffSideBySide, Locale::Es) => "Lado a lado",
+            (Self::DiffFiles, Locale::En) => "Files",
+            (Self::DiffFiles, Locale::Es) => "Archivos",
+            (Self::DiffPreviousFile, Locale::En) => "Previous file",
+            (Self::DiffPreviousFile, Locale::Es) => "Archivo anterior",
+            (Self::DiffNextFile, Locale::En) => "Next file",
+            (Self::DiffNextFile, Locale::Es) => "Archivo siguiente",
+            (Self::DiffCopyPage, Locale::En) => "Copy original page",
+            (Self::DiffCopyPage, Locale::Es) => "Copiar página original",
+            (Self::DiffBefore, Locale::En) => "Before",
+            (Self::DiffBefore, Locale::Es) => "Antes",
+            (Self::DiffAfter, Locale::En) => "After",
+            (Self::DiffAfter, Locale::Es) => "Después",
             (Self::LoadingPage, Locale::En) => "Loading fixture page…",
             (Self::LoadingPage, Locale::Es) => "Cargando página de prueba…",
             (Self::FoldedLines, Locale::En) => "hidden lines",
@@ -431,7 +448,7 @@ mod tests {
     }
     #[test]
     fn catalog_has_nonempty_strings_in_both_languages() {
-        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::LayoutTools, Text::ToggleNavigation, Text::ToggleContext, Text::NavNarrower, Text::NavWider, Text::ContextNarrower, Text::ContextWider, Text::PrimarySmaller, Text::PrimaryLarger, Text::ResetLayout, Text::Navigation, Text::PrimaryPane, Text::NewWindow, Text::WindowFailed, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::FoldedLines, Text::LexicalLimited, Text::LoadingPage, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ChatCopy, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
+        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::LayoutTools, Text::ToggleNavigation, Text::ToggleContext, Text::NavNarrower, Text::NavWider, Text::ContextNarrower, Text::ContextWider, Text::PrimarySmaller, Text::PrimaryLarger, Text::ResetLayout, Text::Navigation, Text::PrimaryPane, Text::NewWindow, Text::WindowFailed, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::FoldedLines, Text::LexicalLimited, Text::LoadingPage, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ChatCopy, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::DiffUnified, Text::DiffSideBySide, Text::DiffFiles, Text::DiffPreviousFile, Text::DiffNextFile, Text::DiffCopyPage, Text::DiffBefore, Text::DiffAfter, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
             assert!(!key.get(Locale::En).is_empty());
             assert!(!key.get(Locale::Es).is_empty());
         }

@@ -13,7 +13,9 @@ use editor::{Content, Loaded, Tabs};
 mod presentation;
 pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS};
 mod diff;
-pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump};
+pub use diff::{DiffKind, DiffLine, DiffSummary, DiffJump, DiffMode, DiffFile, DiffCopyToken, MAX_DIFF_FILES};
+mod diff_review;
+pub use diff_review::{DiffCell, DiffPair};
 use diff::Diff;
 mod code_view;
 pub use code_view::{CodeKind, CodeLine, CodeSpan};
@@ -133,6 +135,8 @@ pub enum Action {
     SetChatMode(ChatMode),
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
+    SetDiffMode(DiffMode),
+    FocusDiffFile { generation: u64, start: usize, from: usize, to: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -141,6 +145,7 @@ pub struct Row {
     pub text: String,
     pub action: Option<Action>,
     pub diff: Option<DiffLine>,
+    pub diff_pair: Option<DiffPair>,
     pub terminal: Option<Vec<TerminalSpan>>,
     pub chat: Option<ChatMessage>,
     pub code: Option<CodeLine>,
@@ -206,6 +211,9 @@ pub struct Model {
     preferences: Preferences,
     diff: Option<Diff>,
     diff_generation: u64,
+    diff_mode: DiffMode,
+    diff_view: Option<Display>,
+    diff_focus: Option<usize>,
     chat: Option<ChatIndex>,
     chat_generation: u64,
     chat_mode: ChatMode,
@@ -246,10 +254,22 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    /// A derived page for native rendering only; original rows and page offsets remain authoritative.
+    pub fn presentation_display(&self) -> &Display { self.diff_view.as_ref().unwrap_or(&self.display) }
+    pub fn diff_mode(&self) -> DiffMode { self.diff_mode }
+    fn rebuild_diff_view(&mut self) {
+        self.diff_view = None;
+        if self.display.panel == Panel::Changes && !self.display.loading && self.display.error.is_none()
+            && self.diff_mode == DiffMode::SideBySide {
+            let mut view = self.display.clone();
+            view.rows = std::sync::Arc::new(diff_review::project(&self.display.rows));
+            self.diff_view = Some(view);
+        }
+    }
 
     pub fn layout_prefs(&self) -> LayoutPrefs { self.layout }
     pub fn layout_tools_visible(&self) -> bool { self.layout_tools }
@@ -414,6 +434,7 @@ impl Model {
             }
         }
         self.display = result.display;
+        self.rebuild_diff_view();
         true
     }
     /// Allows the native adapter to recover if spawning a worker fails.
@@ -598,8 +619,49 @@ impl Model {
         self.chat = Some(ChatIndex::build(regular_file(&self.root.join("messages.jsonl"), MAX_FILE_BYTES)?)?);
         Ok(())
     }
+    pub fn diff_copy_token(&self) -> Option<DiffCopyToken> {
+        if self.display.panel != Panel::Changes || self.display.loading || self.display.error.is_some() { return None; }
+        self.diff.as_ref()?.copy_page(self.display.start)?;
+        Some(DiffCopyToken { generation: self.diff_generation, start: self.display.start })
+    }
+    pub fn diff_copy_page(&self, token: DiffCopyToken) -> Option<String> {
+        if self.diff_copy_token() != Some(token) { return None; }
+        self.diff.as_ref()?.copy_page(token.start).map(str::to_owned)
+    }
+    pub fn diff_file_index(&self) -> Option<usize> {
+        self.diff_copy_token()?;
+        let diff = self.diff.as_ref()?;
+        self.diff_focus.filter(|&i| diff.files.get(i).is_some_and(|f|
+            f.start >= self.display.start && f.start < self.display.start + PAGE_SIZE))
+            .or_else(|| diff.file_at(self.display.start))
+    }
+    pub fn diff_file_count(&self) -> usize {
+        if self.diff_copy_token().is_none() { 0 } else { self.diff.as_ref().map_or(0, |d| d.files.len()) }
+    }
+    pub fn diff_file_action(&self, to: usize) -> Option<Action> {
+        let from = self.diff_file_index()?;
+        if from == to || to >= self.diff_file_count() { return None; }
+        Some(Action::FocusDiffFile { generation: self.diff_generation, start: self.display.start, from, to })
+    }
+    pub fn diff_file_step(&self, forward: bool) -> Option<Action> {
+        let from = self.diff_file_index()?;
+        self.diff_file_action(if forward { from.checked_add(1)? } else { from.checked_sub(1)? })
+    }
+    pub fn diff_file_status(&self) -> String {
+        let Some(index) = self.diff_file_index() else { return String::new(); };
+        let Some(file) = self.diff.as_ref().and_then(|d| d.files.get(index)) else { return String::new(); };
+        format!("{} {}/{} · {} · +{} / −{} · {} {}", self.text(Text::DiffFiles), index+1,
+            self.diff_file_count(), file.name(), file.summary.added, file.summary.removed,
+            file.summary.hunks, self.text(Text::Hunks))
+    }
+    pub fn diff_focus_row(&self) -> Option<usize> {
+        let index = self.diff_focus?;
+        if self.diff_file_index() != Some(index) { return None; }
+        let start = self.diff.as_ref()?.files.get(index)?.start;
+        self.presentation_display().rows.iter().position(|r| r.index == start)
+    }
     pub fn diff_action(&self, command: DiffJump) -> Option<Action> {
-        if self.display.panel != Panel::Changes || self.display.error.is_some() { return None; }
+        if self.display.panel != Panel::Changes || self.display.loading || self.display.error.is_some() { return None; }
         self.diff.as_ref()?.target(self.display.start, command)?;
         Some(Action::JumpDiff { generation: self.diff_generation, start: self.display.start, command })
     }
@@ -607,9 +669,9 @@ impl Model {
         if self.display.panel != Panel::Changes || self.display.error.is_some() { return String::new(); }
         self.diff.as_ref().map_or_else(String::new, |d| {
             let s = d.summary;
-            format!("+{} / −{} · {} {} · {} {} · {}",
-                s.added, s.removed, s.hunks, self.text(Text::Hunks),
-                s.blocks, self.text(Text::ChangeBlocks), self.text(Text::DiffColumns))
+            format!("+{} / −{} · {} {} · {} {} · {} {}",
+                s.added, s.removed, d.files.len(), self.text(Text::DiffFiles), s.hunks, self.text(Text::Hunks),
+                s.blocks, self.text(Text::ChangeBlocks))
         })
     }
     fn reload_diff(&mut self) -> io::Result<()> {
@@ -1054,6 +1116,20 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::SetDiffMode(mode) if self.display.panel == Panel::Changes && !self.display.loading
+                && self.display.error.is_none() => {
+                if self.diff_mode == mode { return false; }
+                self.diff_mode = mode;
+                self.rebuild_diff_view();
+                return true;
+            }
+            Action::FocusDiffFile { generation, start, from, to } => {
+                if self.diff_file_action(to) != Some(Action::FocusDiffFile { generation, start, from, to }) { return false; }
+                let Some(target) = self.diff.as_ref().and_then(|d| d.files.get(to)).map(|f| f.start/PAGE_SIZE*PAGE_SIZE) else { return false; };
+                self.diff_focus = Some(to);
+                if target == self.display.start { return true; }
+                (Panel::Changes, target)
+            }
             Action::SaveSession => return self.save_session(),
             Action::Layout(command) => return self.apply_layout(command),
             Action::NewWindow => return false, // effect belongs to the native adapter
@@ -1177,11 +1253,14 @@ impl Model {
             _ => return false,
         };
         self.notice = None;
+        if !matches!(action, Action::FocusDiffFile { .. }) { self.diff_focus = None; }
         self.update_display(panel, start, action == Action::Refresh);
         true
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        self.diff_view = None;
+        if panel != Panel::Changes || refresh { self.diff_focus = None; }
         if panel == Panel::Explorer { self.explorer_start = start; }
         if panel != Panel::Source {
             self.source_indexes.clear();
@@ -1241,6 +1320,7 @@ impl Model {
         if panel == Panel::Source {
             if let Some(tab) = self.tabs.get_mut(self.source) { tab.start = start; }
         }
+        self.rebuild_diff_view();
         self.rebuild_split();
     }
 
@@ -1425,7 +1505,7 @@ fn read_page_cancel(mut reader: impl BufRead, start: usize, max_rows: usize,
 }
 
 fn plain_row(index: usize, text: String) -> io::Result<Row> {
-    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, terminal: None, chat: None, code: None, fold_action: None })
+    Ok(Row { index, text: format!("{:05}  {text}", index + 1), action: None, diff: None, diff_pair: None, terminal: None, chat: None, code: None, fold_action: None })
 }
 
 fn message_row(index: usize, line: String) -> io::Result<Row> {
@@ -1437,14 +1517,14 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
         .ok_or_else(|| invalid("unknown message role"))?;
     let text = data["text"].as_str().ok_or_else(|| invalid("missing message text"))?;
     let chat = ChatMessage::new(if role == "user" { ChatRole::User } else { ChatRole::Assistant }, text)?;
-    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, terminal: None, chat: Some(chat), code: None, fold_action: None })
+    Ok(Row { index, text: format!("{role} · {}\n{text}", index + 1), action: None, diff: None, diff_pair: None, terminal: None, chat: Some(chat), code: None, fold_action: None })
 }
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
     let mut spans = terminal::parse(&line)?;
     spans.insert(0, TerminalSpan { text: format!("{:05}  ", index + 1), color: TerminalColor::Default });
     let text = spans.iter().map(|span| span.text.as_str()).collect::<String>();
-    Ok(Row { index, text, action: None, diff: None, terminal: Some(spans), chat: None, code: None, fold_action: None })
+    Ok(Row { index, text, action: None, diff: None, diff_pair: None, terminal: Some(spans), chat: None, code: None, fold_action: None })
 }
 
 /// Construct paths only from bounded numeric fixture IDs, never row labels.
@@ -1484,14 +1564,14 @@ fn explorer_page(root: &Path, expanded: &[bool; FOLDER_COUNT], start: usize) -> 
             if offset == 0 {
                 rows.push(Row { index,
                     text: format!("{} dir-{folder:03}", if open { "▾" } else { "▸" }),
-                    action: Some(Action::ToggleFolder(folder)), diff: None, terminal: None, chat: None, code: None, fold_action: None });
+                    action: Some(Action::ToggleFolder(folder)), diff: None, diff_pair: None, terminal: None, chat: None, code: None, fold_action: None });
             } else {
                 let file = offset - 1;
                 let name = format!("file-{file:03}.rs");
                 let metadata = fs::symlink_metadata(path.join(&name))?;
                 if !metadata.file_type().is_file() { return Err(invalid("invalid explorer fixture entry")); }
                 rows.push(Row { index, text: format!("    {name} · {} B", metadata.len()),
-                    action: Some(Action::OpenFile { folder, file }), diff: None, terminal: None, chat: None, code: None, fold_action: None });
+                    action: Some(Action::OpenFile { folder, file }), diff: None, diff_pair: None, terminal: None, chat: None, code: None, fold_action: None });
             }
         }
         cursor = next;
@@ -2523,6 +2603,79 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn diff_mode_projection_keeps_physical_page_and_guarded_copy() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let text = "--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-old\r\n+new";
+        fs::write(root.join("changes.diff"), text)?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        let token = m.diff_copy_token().ok_or_else(|| invalid("copy token"))?;
+        let raw = std::sync::Arc::clone(&m.display().rows);
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert!(std::sync::Arc::ptr_eq(&raw, &m.display().rows));
+        assert_eq!(m.presentation_display().rows.len(), 4);
+        assert_eq!(m.diff_copy_page(token).as_deref(), Some(text));
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::Unified)));
+        assert!(std::sync::Arc::ptr_eq(&raw, &m.presentation_display().rows));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.diff_copy_page(token).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.diff_copy_token().is_none());
+        assert!(!m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        Ok(())
+    }
+    #[test]
+    fn file_focus_navigates_same_page_and_rejects_stale_events() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1,100 +1,100 @@\n{}-c\n+d\n--- a/z\n+++ b/z\n@@ -1 +1 @@\n-e\n+f\n", " x\n".repeat(99));
+        fs::write(root.join("changes.diff"), patch)?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        assert_eq!(m.diff_file_count(), 3);
+        let next = m.diff_file_step(true).ok_or_else(|| invalid("next"))?;
+        assert!(m.dispatch(next));
+        assert_eq!(m.diff_file_index(), Some(1));
+        assert_eq!(m.display().start, 0);
+        assert_eq!(m.diff_focus_row(), Some(5));
+        assert!(!m.dispatch(next));
+        let next = m.diff_file_step(true).ok_or_else(|| invalid("next"))?;
+        assert!(m.dispatch(next));
+        assert_eq!(m.display().start, 100);
+        assert_eq!(m.diff_file_index(), Some(2));
+        assert!(m.diff_file_status().contains("b/z"));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.dispatch(next));
+        Ok(())
+    }
+    #[test]
+    fn background_diff_projection_and_copy_follow_accepted_generation() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("changes.diff"), "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        assert!(m.diff_copy_token().is_none());
+        let request = m.take_read().ok_or_else(|| invalid("request"))?;
+        assert!(m.complete_read(request.run()));
+        let token = m.diff_copy_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert_eq!(m.presentation_display().rows.len(), 4);
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.presentation_display().rows.is_empty());
+        assert!(m.diff_copy_page(token).is_none());
+        let request = m.take_read().ok_or_else(|| invalid("request"))?;
+        assert!(m.complete_read(request.run()));
+        assert_eq!(m.presentation_display().rows.len(), 4);
+        assert!(m.diff_copy_page(token).is_none());
+        Ok(())
+    }
     #[test]
     fn diff_snapshot_refresh_and_stale_jump() -> io::Result<()> {
         let temp = tempfile::tempdir()?;

@@ -1,8 +1,10 @@
-//! Single-file unified diff snapshot for the synthetic UI lab, never applies patches.
+//! Bounded multi-file unified diff snapshot for the synthetic UI lab; never applies patches.
 use super::{invalid, MAX_FILE_BYTES, MAX_LINE_BYTES, PAGE_SIZE, DIFF_LINES};
-use std::{io, ops::Range};
+use std::{io, ops::Range, sync::atomic::AtomicBool};
+use crate::chat_index::check_cancel;
 
-const MAX_ROWS: usize = DIFF_LINES + 3;
+pub const MAX_DIFF_FILES: usize = 64;
+const MAX_ROWS: usize = DIFF_LINES + MAX_DIFF_FILES * 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffKind { Header, Hunk, Context, Added, Removed, Marker }
@@ -14,6 +16,10 @@ pub struct DiffLine {
     pub new: Option<usize>,
 }
 impl DiffLine {
+    pub fn body(self, formatted: &str) -> Option<&str> {
+        let prefix = self.format("");
+        formatted.strip_prefix(&prefix)
+    }
     pub fn format(self, text: &str) -> String {
         let old = self.old.map_or_else(String::new, |n| n.to_string());
         let new = self.new.map_or_else(String::new, |n| n.to_string());
@@ -30,6 +36,22 @@ pub struct DiffSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffJump { PreviousBlock, NextBlock, PreviousHunk, NextHunk }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DiffMode { #[default] Unified, SideBySide }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFile {
+    pub old: String,
+    pub new: String,
+    pub start: usize,
+    pub end: usize,
+    pub summary: DiffSummary,
+}
+impl DiffFile {
+    pub fn name(&self) -> &str { if self.new == "/dev/null" { &self.old } else { &self.new } }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiffCopyToken { pub generation: u64, pub start: usize }
+
 struct IndexedLine { bytes: Range<usize>, line: DiffLine }
 
 pub(crate) struct Diff {
@@ -37,6 +59,7 @@ pub(crate) struct Diff {
     rows: Vec<IndexedLine>,
     blocks: Vec<usize>,
     hunks: Vec<usize>,
+    pub files: Vec<DiffFile>,
     pub summary: DiffSummary,
 }
 
@@ -89,17 +112,23 @@ fn hunk_header(s: &str) -> io::Result<Hunk> {
 impl Diff {
     /// Immutable snapshot: retain raw UTF-8 once and compact metadata, render
     /// only one page. No assumptions about the filesystem after acquisition.
-    pub fn parse(text: String) -> io::Result<Self> {
+    pub fn parse(text: String) -> io::Result<Self> { Self::parse_cancel(text, None) }
+    pub fn parse_cancel(text: String, cancel: Option<&AtomicBool>) -> io::Result<Self> {
         if text.len() as u64 > MAX_FILE_BYTES { return Err(invalid("diff too large")); }
         let mut rows = Vec::new();
         let mut blocks = Vec::new();
         let mut hunks = Vec::new();
+        let mut files: Vec<DiffFile> = Vec::new();
         let mut summary = DiffSummary::default();
         let mut current: Option<Hunk> = None;
+        let mut pending_old: Option<(String, usize)> = None;
+        let mut preamble: Option<usize> = None;
+        let mut metadata_count = 0usize;
         let mut in_change = false;
         let mut marker_allowed = false;
         let mut offset = 0;
         for raw in text.split_inclusive('\n') {
+            check_cancel(cancel)?;
             if rows.len() >= MAX_ROWS || raw.len() > MAX_LINE_BYTES { return Err(invalid("diff row limit")); }
             let start = offset;
             offset += raw.len();
@@ -107,17 +136,53 @@ impl Diff {
             let line = line.strip_suffix('\r').unwrap_or(line);
             if line.chars().any(|c| c.is_control() && c != '\t') { return Err(invalid("diff control character")); }
             let i = rows.len();
-            let meta = if i < 2 {
-                let prefix = if i == 0 { "--- " } else { "+++ " };
-                if !line.strip_prefix(prefix).is_some_and(|s| !s.is_empty()) {
-                    return Err(invalid("missing file header"));
+            let header = DiffLine { kind: DiffKind::Header, old: None, new: None };
+            let boundary = current.as_ref().is_some_and(Hunk::done) || (files.is_empty() && current.is_none());
+            let meta = if let Some((old, file_start)) = pending_old.take() {
+                let new = line.strip_prefix("+++ ").filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("missing new file header"))?;
+                if old == "/dev/null" && new == "/dev/null" { return Err(invalid("invalid null file pair")); }
+                files.push(DiffFile { old, new: new.to_owned(), start: file_start, end: 0, summary: DiffSummary::default() });
+                preamble = None;
+                header
+            } else if line.starts_with("diff --git ") && boundary && preamble.is_none() {
+                if line.len() <= "diff --git ".len() || files.len() >= MAX_DIFF_FILES {
+                    return Err(invalid("diff file limit or empty preamble"));
                 }
-                DiffLine { kind: DiffKind::Header, old: None, new: None }
+                if let Some(file) = files.last_mut() { file.end = i; }
+                current = None;
+                preamble = Some(i);
+                metadata_count = 0;
+                in_change = false;
+                marker_allowed = false;
+                header
+            } else if line.starts_with("--- ") && (boundary || preamble.is_some()) {
+                if files.len() >= MAX_DIFF_FILES { return Err(invalid("diff file limit")); }
+                let old = line.strip_prefix("--- ").filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("missing old file header"))?;
+                if preamble.is_none() {
+                    if let Some(file) = files.last_mut() { file.end = i; }
+                }
+                pending_old = Some((old.to_owned(), preamble.unwrap_or(i)));
+                current = None;
+                in_change = false;
+                marker_allowed = false;
+                header
+            } else if preamble.is_some() {
+                // A narrow Git textual preamble subset. Never interpret these
+                // fields as paths or authorize a filesystem operation.
+                if metadata_count >= 5 || !["index ", "new file mode ", "deleted file mode ",
+                    "old mode ", "new mode "].iter().any(|prefix| line.strip_prefix(prefix).is_some_and(|s| !s.is_empty())) {
+                    return Err(invalid("unsupported git diff metadata"));
+                }
+                metadata_count += 1;
+                header
             } else if line.starts_with("@@ ") {
+                let file = files.last_mut().ok_or_else(|| invalid("missing file header"))?;
                 if current.as_ref().is_some_and(|h| !h.done()) { return Err(invalid("incomplete hunk")); }
                 let next = hunk_header(line)?;
-                // Nonzero ranges cannot overlap the preceding consumed ranges.
-                // Zero-count ranges use the unified diff anchor convention.
+                // Nonzero ranges cannot overlap the preceding consumed ranges
+                // of this file; zero-count anchors are kept separate.
                 if let Some(prev) = &current {
                     let old_begin = next.old.checked_add(usize::from(next.old_left == 0)).ok_or_else(|| invalid("range overflow"))?;
                     let new_begin = next.new.checked_add(usize::from(next.new_left == 0)).ok_or_else(|| invalid("range overflow"))?;
@@ -126,6 +191,7 @@ impl Diff {
                 current = Some(next);
                 hunks.push(i);
                 summary.hunks += 1;
+                file.summary.hunks += 1;
                 in_change = false;
                 marker_allowed = false;
                 DiffLine { kind: DiffKind::Hunk, old: None, new: None }
@@ -134,6 +200,7 @@ impl Diff {
                 marker_allowed = false;
                 DiffLine { kind: DiffKind::Marker, old: None, new: None }
             } else {
+                let file = files.last_mut().ok_or_else(|| invalid("missing file header"))?;
                 let hunk = current.as_mut().ok_or_else(|| invalid("missing hunk"))?;
                 let kind = match line.as_bytes().first() {
                     Some(b' ') => DiffKind::Context,
@@ -143,22 +210,39 @@ impl Diff {
                 };
                 let meta = hunk.take(kind)?;
                 let changed = matches!(kind, DiffKind::Added | DiffKind::Removed);
-                if changed && !in_change { blocks.push(i); summary.blocks += 1; }
+                if changed && !in_change { blocks.push(i); summary.blocks += 1; file.summary.blocks += 1; }
                 in_change = changed;
                 marker_allowed = true;
                 match kind {
-                    DiffKind::Added => summary.added += 1,
-                    DiffKind::Removed => summary.removed += 1,
+                    DiffKind::Added => { summary.added += 1; file.summary.added += 1; }
+                    DiffKind::Removed => { summary.removed += 1; file.summary.removed += 1; }
                     _ => {}
                 }
                 meta
             };
             rows.push(IndexedLine { bytes: start..start + line.len(), line: meta });
         }
-        if rows.len() < 3 || !current.as_ref().is_some_and(Hunk::done) {
+        check_cancel(cancel)?;
+        if pending_old.is_some() || preamble.is_some() || !current.as_ref().is_some_and(Hunk::done) {
             return Err(invalid("truncated diff"));
         }
-        Ok(Self { text, rows, blocks, hunks, summary })
+        let file = files.last_mut().ok_or_else(|| invalid("missing diff file"))?;
+        file.end = rows.len();
+        if files.iter().any(|f| f.summary.hunks == 0 || f.end <= f.start) {
+            return Err(invalid("file without complete textual hunk"));
+        }
+        Ok(Self { text, rows, blocks, hunks, files, summary })
+    }
+
+    pub fn file_at(&self, row: usize) -> Option<usize> {
+        if row >= self.rows.len() { return None; }
+        self.files.partition_point(|f| f.start <= row).checked_sub(1)
+    }
+    /// Exact physical page bytes including the last row's original ending.
+    pub fn copy_page(&self, start: usize) -> Option<&str> {
+        let first = self.rows.get(start)?.bytes.start;
+        let end = self.rows.get(start.saturating_add(PAGE_SIZE)).map_or(self.text.len(), |r| r.bytes.start);
+        self.text.get(first..end)
     }
 
     pub fn page(&self, start: usize) -> io::Result<(Vec<super::Row>, bool)> {
@@ -166,7 +250,7 @@ impl Diff {
         let end = (start + PAGE_SIZE).min(self.rows.len());
         let rows = self.rows[start..end].iter().enumerate().map(|(i, row)| super::Row {
             index: start+i, text: row.line.format(&self.text[row.bytes.clone()]),
-            action: None, diff: Some(row.line), terminal: None, chat: None, code: None, fold_action: None,
+            action: None, diff: Some(row.line), diff_pair: None, terminal: None, chat: None, code: None, fold_action: None,
         }).collect();
         Ok((rows, end < self.rows.len()))
     }
@@ -225,6 +309,54 @@ mod tests {
             "@@ -1 +1 @@\n-a\n+b\n--- a/z\n+++ b/z\n",
         ] { assert!(Diff::parse(patch(body)).is_err(), "{body:?}"); }
         assert!(Diff::parse("not a diff\n".into()).is_err());
+    }
+    #[test]
+    fn multi_file_git_and_plain_headers_reset_line_ranges_and_track_summaries() -> io::Result<()> {
+        let text = "diff --git a/x b/x\r\nindex 0123..4567 100644\r\n--- a/x\r\n+++ b/x\r\n@@ -9 +9 @@\r\n-a\r\n+b\r\n--- a/y\n+++ /dev/null\n@@ -1 +0,0 @@\n-z";
+        let d = Diff::parse(text.into())?;
+        assert_eq!(d.files.len(), 2);
+        assert_eq!(d.files[0].start, 0);
+        assert_eq!(d.files[0].end, 7);
+        assert_eq!(d.files[1].name(), "a/y");
+        assert_eq!(d.files[1].summary.removed, 1);
+        assert_eq!(d.summary, DiffSummary { added: 1, removed: 2, hunks: 2, blocks: 2 });
+        assert_eq!(d.file_at(6), Some(0));
+        assert_eq!(d.file_at(7), Some(1));
+        assert_eq!(d.file_at(11), None);
+        assert_eq!(d.copy_page(0), Some(text));
+        let (rows, _) = d.page(0)?;
+        assert_eq!(rows[10].diff.and_then(|m| m.old), Some(1));
+        Ok(())
+    }
+    #[test]
+    fn header_like_removed_content_is_not_a_file_boundary_inside_hunk() -> io::Result<()> {
+        let d = Diff::parse(patch("@@ -1,2 +1,2 @@\n--- literal\n+++ literal\n a\n"))?;
+        assert_eq!(d.files.len(), 1);
+        assert_eq!(d.summary.removed, 1);
+        assert_eq!(d.summary.added, 1);
+        Ok(())
+    }
+    #[test]
+    fn incomplete_file_metadata_binary_and_file_budget_fail_closed() {
+        for text in [
+            "--- a/x\n+++ b/x\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/x b/x\nBinary files a/x and b/x differ\n",
+            "--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n",
+            "diff --git a/x b/x\nindex a..b\n",
+        ] { assert!(Diff::parse(text.into()).is_err(), "{text:?}"); }
+        assert!(Diff::parse(patch("@@ -1 +1 @@\n-a\n+b\n").repeat(MAX_DIFF_FILES+1)).is_err());
+    }
+    #[test]
+    fn cancelled_parse_is_not_published_and_copy_preserves_page_boundaries() -> io::Result<()> {
+        let cancel = AtomicBool::new(true);
+        assert!(Diff::parse_cancel(patch("@@ -1 +1 @@\n-a\n+b\n"), Some(&cancel)).is_err());
+        let text = patch(&format!("@@ -1,100 +1,100 @@\r\n{}-last\r\n+last", " x\r\n".repeat(99)));
+        let d = Diff::parse(text.clone())?;
+        let first = d.copy_page(0).ok_or_else(|| invalid("page"))?;
+        let second = d.copy_page(PAGE_SIZE).ok_or_else(|| invalid("page"))?;
+        assert_eq!(format!("{first}{second}"), text);
+        assert!(d.copy_page(200).is_none());
+        Ok(())
     }
     #[test]
     fn page_navigation_and_real_fixture_size() -> io::Result<()> {
