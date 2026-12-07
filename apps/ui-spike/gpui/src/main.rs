@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
@@ -433,7 +433,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 })))
         } else { item.child(row.text.clone()) };
         let item = if row.code.is_none() {
-            if let Some(action) = row.action { item.cursor_pointer().on_click(row_click(entity.clone(), action, false)) }
+            if let Some(action) = row.action { item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false)) }
             else { item }
         } else { item };
         item.into_any_element()
@@ -463,6 +463,44 @@ impl Render for Shell {
             .child(control("refresh", locale.text(Text::Refresh), Action::Refresh, true, false, palette, cx))
             .child(control("large-source", locale.text(Text::LargeFixture), Action::OpenLargeSource,
                 self.model.can_open_large_source(), false, palette, cx));
+        let mut settings_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if panel==Panel::Settings {
+            let mut sections=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for (id,section) in [("settings-appearance",SettingsSection::Appearance),("settings-models",SettingsSection::Models),
+                ("settings-providers",SettingsSection::Providers),("settings-connectors",SettingsSection::Connectors),
+                ("settings-privacy",SettingsSection::Privacy),("settings-lifecycle",SettingsSection::Lifecycle)] {
+                let action=self.model.settings_action(SettingsCommand::Section(section));
+                sections=sections.child(control(id,locale.text(section.label()),action.unwrap_or(Action::Select(Panel::Settings)),
+                    action.is_some(),self.model.settings_section()==section,palette,cx));
+            }
+            settings_toolbar=settings_toolbar.child(sections);
+            if let Some(action)=self.model.settings_action(SettingsCommand::Back) {
+                settings_toolbar=settings_toolbar.child(control("settings-back",locale.text(Text::SettingsBack),action,true,false,palette,cx));
+            }
+            if self.model.settings_section()==SettingsSection::Appearance {
+                let mut options=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+                for (id,label,command,selected) in [
+                    ("settings-light",Text::Light,SettingsCommand::Theme(Theme::Light),prefs.theme==Theme::Light),
+                    ("settings-dark",Text::Dark,SettingsCommand::Theme(Theme::Dark),prefs.theme==Theme::Dark),
+                    ("settings-en",Text::English,SettingsCommand::Locale(Locale::En),prefs.locale==Locale::En),
+                    ("settings-es",Text::Spanish,SettingsCommand::Locale(Locale::Es),prefs.locale==Locale::Es),
+                ] {
+                    let action=self.model.settings_action(command);
+                    options=options.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Settings)),action.is_some(),selected,palette,cx));
+                }
+                for (id,label,command) in [
+                    ("settings-nav",Text::ToggleNavigation,LayoutCommand::ToggleNavigation),("settings-context",Text::ToggleContext,LayoutCommand::ToggleContext),
+                    ("settings-nav-less",Text::NavNarrower,LayoutCommand::NavNarrower),("settings-nav-more",Text::NavWider,LayoutCommand::NavWider),
+                    ("settings-context-less",Text::ContextNarrower,LayoutCommand::ContextNarrower),("settings-context-more",Text::ContextWider,LayoutCommand::ContextWider),
+                    ("settings-reset",Text::ResetLayout,LayoutCommand::Reset),
+                ] {
+                    if let Some(action)=self.model.settings_action(SettingsCommand::Layout(command)) {
+                        options=options.child(control(id,locale.text(label),action,true,false,palette,cx));
+                    }
+                }
+                settings_toolbar=settings_toolbar.child(options);
+            }
+        }
         let mut chat_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Chat {
             for (id, label, mode) in [
@@ -702,6 +740,7 @@ impl Render for Shell {
             .child(div().text_xl().child(page.heading_for(locale)))
             .child(toolbar)
             .child(chat_toolbar)
+            .child(settings_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)

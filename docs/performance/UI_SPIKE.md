@@ -15,6 +15,7 @@
 | Chat | 10k persistidos, 100 visibles, scroll/selección/copiar, Markdown, búsqueda por rol, borrador multilínea, foco independiente, portapapeles/undo y preparación local sin envío; texto multilingüe/IME |
 | Editor/explorer | 10k archivos reales, 2 MiB fuente, 5k líneas diff, resize y scroll; lazy tree y viewport |
 | Terminal | 10k líneas ANSI, scrollback acotado, output streaming, resize y cancelación real PTY |
+| Ajustes y catálogo | Navegación por seis secciones, inspección/back, cambio tema/idioma/layout, checkpoint compatible; comprobar que no inicia discovery, OAuth ni operaciones externas |
 | Accesibilidad | Teclado, lectores/UI Automation, DPI 100/150 %, múltiples ventanas y focos |
 | Carga simultánea | Mismo backend/prompt cuando esté validado; medir input-to-frame p95 y decode headless vs UI |
 

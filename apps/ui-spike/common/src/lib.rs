@@ -38,6 +38,9 @@ pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, 
 mod chat_index;
 mod chat_review;
 mod composer;
+mod settings;
+pub use settings::{SettingsSection, SettingsCommand, CatalogEntry, CatalogStatus};
+use settings::Settings;
 pub use composer::{Route, ContextRef, ComposerToken, ComposeCommand, MAX_DRAFT_BYTES};
 use composer::Composer;
 pub use chat_review::{ChatScope, ChatToken, ChatCommand};
@@ -94,10 +97,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings }
 
-pub const PANELS: [Panel; 6] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal,
+pub const PANELS: [Panel; 7] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings,
 ];
 
 impl Panel {
@@ -109,6 +112,7 @@ impl Panel {
             Self::Source => "Source",
             Self::Changes => "Changes",
             Self::Terminal => "Terminal",
+            Self::Settings => "Settings",
         }
     }
 
@@ -120,6 +124,7 @@ impl Panel {
             Self::Source => "Fixture source tabs; memory-only edits, no save.",
             Self::Changes => "Unified diff source; no patch application.",
             Self::Terminal => "Recorded ANSI fixture; no PTY or command execution.",
+            Self::Settings => "Local presentation settings and disconnected catalog.",
         }
     }
 }
@@ -142,6 +147,7 @@ pub enum Action {
     SetLocale(Locale), SetTheme(Theme), SaveSession,
     Layout(LayoutCommand), NewWindow,
     SetChatMode(ChatMode),
+    Settings { revision: u64, command: SettingsCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
@@ -236,6 +242,7 @@ pub struct Model {
     chat_review_generation: u64,
     chat_review_failed: bool,
     composer: Composer,
+    settings: Settings,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
@@ -281,7 +288,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -462,6 +469,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
+        self.observe_settings_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -509,6 +517,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
+            else if self.display.panel==Panel::Settings { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -527,6 +536,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
+        self.observe_settings_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -774,6 +784,66 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn settings_section(&self) -> SettingsSection { self.settings.section }
+    pub fn settings_detail(&self) -> Option<CatalogEntry> { self.settings.detail }
+    pub fn settings_action(&self, command: SettingsCommand) -> Option<Action> {
+        if self.display.panel!=Panel::Settings || self.display.loading || self.display.error.is_some()
+            || self.settings.revision==u64::MAX { return None; }
+        let appearance=self.settings.section==SettingsSection::Appearance && self.settings.detail.is_none();
+        let enabled=match command {
+            SettingsCommand::Theme(theme)=>appearance && self.preferences.theme!=theme,
+            SettingsCommand::Locale(locale)=>appearance && self.preferences.locale!=locale,
+            SettingsCommand::Layout(command)=>appearance && matches!(command,LayoutCommand::ToggleNavigation|LayoutCommand::ToggleContext|
+                LayoutCommand::NavNarrower|LayoutCommand::NavWider|LayoutCommand::ContextNarrower|LayoutCommand::ContextWider|LayoutCommand::Reset)
+                && self.layout.adjusted(command)!=self.layout,
+            _=>self.settings.navigation_allowed(command),
+        };
+        enabled.then_some(Action::Settings { revision:self.settings.revision,command })
+    }
+    fn apply_settings(&mut self, revision: u64, command: SettingsCommand) -> bool {
+        if self.settings_action(command)!=Some(Action::Settings { revision,command }) { return false; }
+        match command {
+            SettingsCommand::Theme(theme)=>{ if !self.settings.advance() { return false; } self.preferences.theme=theme; }
+            SettingsCommand::Locale(locale)=>{ if !self.settings.advance() { return false; } self.preferences.locale=locale; }
+            SettingsCommand::Layout(command)=>{ if !self.settings.advance() { return false; } self.layout=self.layout.adjusted(command); }
+            _=>if !self.settings.navigate(command) { return false; },
+        }
+        self.rebuild_settings();
+        true
+    }
+    fn rebuild_settings(&mut self) {
+        if self.display.panel!=Panel::Settings { return; }
+        let mut rows=Vec::new();
+        let mut add=|text:String,action:Option<Action>| {
+            rows.push(Row { index:rows.len(),text,action,diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None });
+        };
+        let section=self.settings.section;
+        if let Some(entry)=self.settings.detail {
+            add(format!("{} · {}",self.text(entry.title()),self.text(entry.status().label())),None);
+            add(self.text(entry.detail()).into(),None);
+            add(format!("{}: {}",self.text(Text::SettingsGate),entry.gate()),None);
+            add(self.text(Text::SettingsNoAuthority).into(),None);
+        } else if section==SettingsSection::Appearance {
+            add(format!("{}: {}",self.text(Text::SettingsTheme),self.text(if self.preferences.theme==Theme::Light {Text::Light} else {Text::Dark})),None);
+            add(format!("{}: {}",self.text(Text::SettingsLanguage),self.text(if self.preferences.locale==Locale::En {Text::English} else {Text::Spanish})),None);
+            add(self.layout_status(),None);
+            add(self.text(Text::SettingsAppearanceDetail).into(),None);
+            add(self.session_status().into(),None);
+        } else {
+            add(self.text(Text::SettingsCatalogNotice).into(),None);
+            for &entry in section.entries() {
+                let action=self.settings_action(SettingsCommand::Inspect(entry));
+                add(format!("{} · {}",self.text(entry.title()),self.text(entry.status().label())),action);
+            }
+        }
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_settings_change(&mut self) {
+        if self.display.panel==Panel::Settings {
+            let _=self.settings.advance();
+            self.rebuild_settings();
+        }
     }
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
     pub fn composer_token(&self) -> Option<ComposerToken> {
@@ -1426,6 +1496,7 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::Settings { revision,command } => return self.apply_settings(revision,command),
             Action::Compose { token,command } => return self.apply_compose(token,command),
             Action::Terminal { token,command } => return self.apply_terminal(token,command),
             Action::SetTerminalRecording(recording) if self.display.panel == Panel::Terminal && recording != self.terminal_recording => {
@@ -1471,11 +1542,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
+                self.observe_settings_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
+                self.observe_settings_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -1579,6 +1652,7 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
         if panel != Panel::Chat || refresh { self.clear_chat_review(); self.composer.dismiss_transient(); }
         self.diff_view = None;
         self.terminal_view = None;
@@ -1651,11 +1725,12 @@ impl Model {
         self.rebuild_diff_view();
         self.rebuild_terminal_view();
         self.rebuild_split();
+        self.rebuild_settings();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview => (Vec::new(), false),
+            Panel::Overview | Panel::Settings => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -2749,6 +2824,84 @@ mod tests {
         assert!(m.dispatch(Action::OpenLargeSource));
         assert!(m.source_token().is_none());
         assert!(!m.keyboard_input(token, Key::Insert("wrong")));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_catalog_never_reads_fixtures_and_rejects_stale_actions() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Settings)));
+        assert!(!m.read_ready());
+        let action=m.settings_action(SettingsCommand::Section(SettingsSection::Connectors)).ok_or_else(||invalid("section"))?;
+        assert!(m.dispatch(action));
+        assert!(!m.dispatch(action));
+        assert_eq!(m.display.rows.len(),6);
+        let inspect=m.settings_action(SettingsCommand::Inspect(CatalogEntry::Stripe)).ok_or_else(||invalid("entry"))?;
+        assert!(m.dispatch(inspect));
+        assert_eq!(m.settings_detail(),Some(CatalogEntry::Stripe));
+        assert!(m.display.rows.iter().all(|r|r.action.is_none()));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.settings_detail().is_none());
+        assert!(!m.dispatch(inspect));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.settings_action(SettingsCommand::Back).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Settings)));
+        assert!(!m.dispatch(action));
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_appearance_updates_live_and_checkpoints_keep_old_schema() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("fixture");
+        let session=temp.path().join("session");
+        fs::create_dir(&root)?;
+        fs::create_dir(&session)?;
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.clone())?;
+        m.attach_session(&session)?;
+        assert!(m.dispatch(Action::Select(Panel::Settings)));
+        let dark=m.settings_action(SettingsCommand::Theme(Theme::Dark)).ok_or_else(||invalid("theme"))?;
+        assert!(m.dispatch(dark));
+        assert_eq!(m.preferences().theme,Theme::Dark);
+        assert!(!m.dispatch(dark));
+        let spanish=m.settings_action(SettingsCommand::Locale(Locale::Es)).ok_or_else(||invalid("locale"))?;
+        assert!(m.dispatch(spanish));
+        assert!(m.display.rows[0].text.contains("Oscuro"));
+        let layout=m.settings_action(SettingsCommand::Layout(LayoutCommand::ToggleContext)).ok_or_else(||invalid("layout"))?;
+        assert!(m.dispatch(layout));
+        assert!(!m.layout.context_visible);
+        assert!(m.dispatch(Action::SaveSession));
+        let mut restored=Model::new(root)?;
+        restored.attach_session(&session)?;
+        assert_eq!(restored.display.panel,Panel::Overview);
+        assert_eq!(restored.preferences(),m.preferences());
+        assert_eq!(restored.layout,m.layout);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_policy_is_read_only_and_windows_are_independent() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        fs::write(temp.path().join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(temp.path().to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Settings)));
+        let privacy=m.settings_action(SettingsCommand::Section(SettingsSection::Privacy)).ok_or_else(||invalid("section"))?;
+        assert!(m.dispatch(privacy));
+        assert!(m.settings_action(SettingsCommand::Theme(Theme::Dark)).is_none());
+        assert!(m.settings_action(SettingsCommand::Inspect(CatalogEntry::Vercel)).is_none());
+        let budget=m.settings_action(SettingsCommand::Inspect(CatalogEntry::ApiBudget)).ok_or_else(||invalid("budget"))?;
+        assert!(m.dispatch(budget));
+        assert!(m.display.rows.iter().any(|r|r.text.contains("0 EUR")));
+        let child=m.fork_window()?;
+        assert_eq!(child.display.panel,Panel::Overview);
+        assert_eq!(child.settings_section(),SettingsSection::Appearance);
+        assert!(child.settings_detail().is_none());
         Ok(())
     }
 

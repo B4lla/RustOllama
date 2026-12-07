@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, ajustes/catálogo sin ejecución:** séptimo panel nativo, seis secciones y 19 entradas tipadas, detalles de modelos/proveedores/conectores/políticas sin conexión, apariencia real por ventana, guard de revisión y checkpoints v2 compatibles. 6 tests escritos, 168 acumulados sin ejecutar; sin inventario operativo, autenticación ni permisos. Ver `apps/ui-spike/README.md`.
+
 - **F00a UI, compositor sin ejecución:** borrador por ventana, edición multilínea acotada, selección/clipboard y undo/redo, rutas de inferencia sin conexión, referencias sintéticas y preparación exclusivamente local, confirmación de borrado y bloqueo de checkpoint. GPUI/Floem, 7 tests escritos, 162 acumulados sin ejecutar; sin envío, archivos adjuntos reales ni catálogo operativo. Ver `apps/ui-spike/README.md`.
 
 - **F00a UI, duodécimo incremento sin ejecución:** páginas compartidas Arc, cola de lectura latest-only con generación/cancelación y adaptadores GPUI/Floem para chat, diff, terminal y explorer; índice directo de terminal y virtualización GPUI más listas fijas Floem. Siete tests comunes escritos. Sin mediciones, virtualización variable Floem ni I/O de source/split asíncrona.

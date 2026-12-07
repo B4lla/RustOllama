@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -608,6 +608,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::Source, Action::Select(Panel::Source), ui),
         control(Text::Changes, Action::Select(Panel::Changes), ui),
         control(Text::Terminal, Action::Select(Panel::Terminal), ui),
+        control(Text::Settings, Action::Select(Panel::Settings), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
         let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
@@ -842,6 +843,38 @@ fn shell(mut model: Model) -> impl IntoView {
             let p=model.with(|m|m.palette());s.flex_shrink(0.).min_width(0.).padding(SPACE as f64).row_gap(SPACE_SMALL as f64).border(1.).border_color(color(p.border))
         } else { s.hide() }
     });
+    let settings_sections=dyn_stack(
+        move ||model.with(|m|SettingsSection::ALL.into_iter().map(|section|
+            (section,m.settings_section()==section,m.settings_action(SettingsCommand::Section(section)))).collect::<Vec<_>>()),
+        |entry|*entry,
+        move |(section,selected,action)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "} else {""},m.text(section.label())))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move || { if let Some(action)=action { ui.dispatch(action); } })
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected} else {p.control})).color(color(p.text))}),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let settings_options=dyn_stack(
+        move ||model.with(|m| {
+            let mut options=Vec::new();
+            if m.settings_section()==SettingsSection::Appearance {
+                for (name,command,selected) in [
+                    (Text::Light,SettingsCommand::Theme(Theme::Light),m.preferences().theme==Theme::Light),
+                    (Text::Dark,SettingsCommand::Theme(Theme::Dark),m.preferences().theme==Theme::Dark),
+                    (Text::English,SettingsCommand::Locale(Locale::En),m.locale()==Locale::En),
+                    (Text::Spanish,SettingsCommand::Locale(Locale::Es),m.locale()==Locale::Es),
+                ] { options.push((name,m.settings_action(command),selected)); }
+                for (_,name,command) in LAYOUT_CONTROLS {
+                    if let Some(action)=m.settings_action(SettingsCommand::Layout(command)) { options.push((name,Some(action),false)); }
+                }
+            }
+            if let Some(action)=m.settings_action(SettingsCommand::Back) { options.push((Text::SettingsBack,Some(action),false)); }
+            options
+        }),
+        |entry|*entry,
+        move |(name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "} else {""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move || { if let Some(action)=action { ui.dispatch(action); } })
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected} else {p.control})).color(color(p.text))}),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let settings_toolbar=v_stack((settings_sections,settings_options)).style(move |s|
+        if model.with(|m|m.display().panel==Panel::Settings) { s.row_gap(SPACE_SMALL as f64) } else { s.hide() });
     let rows = dyn_stack(
         move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
@@ -851,7 +884,7 @@ fn shell(mut model: Model) -> impl IntoView {
             } else if let Some(code) = row.code {
                 code_line(code, row.fold_action, row.action, ui, false).into_any()
             } else if let Some(action) = row.action.filter(|_| row.terminal.is_none()) {
-                button(row.text).action(move || {
+                button(row.text).keyboard_navigable().action(move || {
                     ui.dispatch(action);
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
             } else if let Some(message) = row.chat {
@@ -966,6 +999,7 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         toolbar,
         chat_toolbar,
+        settings_toolbar,
         tabs,
         edit_toolbar,
         keyboard_editor,
