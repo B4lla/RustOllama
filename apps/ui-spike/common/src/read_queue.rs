@@ -3,7 +3,7 @@ use std::{io::{self, Read}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Orde
 use crate::{chat_index::{ChatIndex, check_cancel}, diff::Diff, Display, Panel, Row,
     FOLDER_COUNT, MAX_FILE_BYTES, MESSAGE_COUNT, TERMINAL_LINES, explorer_page, invalid,
     message_row, terminal_row, regular_file, Source, SourceToken, Loaded,
-    read_source_fixture, source_disk_page, source_error};
+    read_source_fixture, source_error, source_index::{SourceIndex, indexed_page}};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SourceWork {
@@ -11,7 +11,7 @@ pub(crate) enum SourceWork {
     Page { source: Source, token: SourceToken, split: Option<u64> },
 }
 impl SourceWork {
-    fn source(self) -> Source {
+    pub(crate) fn source(self) -> Source {
         match self { Self::Load { source, .. } | Self::Page { source, .. } => source }
     }
 }
@@ -21,13 +21,13 @@ pub(crate) enum ReadStore {
     Changes(Option<Diff>),
     Terminal(Option<ChatIndex>),
     Explorer([bool; FOLDER_COUNT]),
-    Source(SourceWork),
+    Source(SourceWork, Option<Arc<SourceIndex>>),
 }
 impl ReadStore {
     pub(crate) fn panel(&self) -> Panel {
         match self { Self::Chat(_) => Panel::Chat, Self::Changes(_) => Panel::Changes,
             Self::Terminal(_) => Panel::Terminal, Self::Explorer(_) => Panel::Explorer,
-            Self::Source(_) => Panel::Source }
+            Self::Source(..) => Panel::Source }
     }
 }
 
@@ -48,7 +48,7 @@ pub struct ReadCompletion {
 impl ReadRequest {
     pub fn generation(&self) -> u64 { self.generation }
     pub fn run(mut self) -> ReadCompletion {
-        if let ReadStore::Source(task) = &self.store {
+        if let ReadStore::Source(task, index) = &mut self.store {
             let task = *task;
             let source = task.source();
             let cancel = Some(self.cancel.as_ref());
@@ -56,7 +56,7 @@ impl ReadRequest {
                 SourceWork::Load { .. } => {
                     let observed = check_cancel(cancel).and_then(|()| read_source_fixture(&self.root, source));
                     let page = if matches!(&observed, Ok(Loaded::Paged)) {
-                        source_disk_page(&self.root, source, 0, cancel)
+                        indexed_page(&self.root, source, 0, cancel, index)
                             .unwrap_or_else(|e| source_error(source, 0, e))
                     } else {
                         let mut page = Display::empty(Panel::Source, 0);
@@ -66,7 +66,7 @@ impl ReadRequest {
                     (Some(observed), page)
                 }
                 SourceWork::Page { .. } => {
-                    let page = source_disk_page(&self.root, source, self.start, cancel)
+                    let page = indexed_page(&self.root, source, self.start, cancel, index)
                         .unwrap_or_else(|e| source_error(source, self.start, e));
                     (None, page)
                 }
@@ -116,7 +116,7 @@ impl ReadRequest {
                 diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(self.start)
             }
             ReadStore::Explorer(expanded) => explorer_page(&self.root, expanded, self.start),
-            ReadStore::Source(_) => Err(invalid("source request must use source worker")),
+            ReadStore::Source(..) => Err(invalid("source request must use source worker")),
         }?;
         check_cancel(cancel)?;
         Ok(result)

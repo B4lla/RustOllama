@@ -22,6 +22,8 @@ pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
 mod chat_index;
+mod source_index;
+use source_index::SourceIndex;
 mod read_queue;
 pub use read_queue::{ReadRequest, ReadCompletion};
 use read_queue::{ReadQueue, ReadStore, SourceWork};
@@ -193,6 +195,7 @@ pub struct Model {
     chat_generation: u64,
     chat_mode: ChatMode,
     terminal_index: Option<ChatIndex>,
+    source_indexes: Vec<(Source, std::sync::Arc<SourceIndex>)>,
     background_reads: bool,
     reads: ReadQueue,
 }
@@ -218,7 +221,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, background_reads: false, reads: ReadQueue::default() })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default() })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -229,8 +232,8 @@ impl Model {
     pub fn take_read(&mut self) -> Option<ReadRequest> { self.reads.take() }
     pub fn complete_read(&mut self, result: ReadCompletion) -> bool {
         if !self.reads.complete(&result) { return false; }
-        if let ReadStore::Source(work) = &result.store {
-            return self.complete_source(*work, result.display, result.loaded);
+        if let ReadStore::Source(work, index) = &result.store {
+            return self.complete_source(*work, result.display, result.loaded, index.clone());
         }
         if !self.display.loading || self.display.panel != result.display.panel
             || self.display.start != result.display.start { return false; }
@@ -241,7 +244,7 @@ impl Model {
                 ReadStore::Changes(diff) => self.diff = diff,
                 ReadStore::Terminal(index) => self.terminal_index = index,
                 ReadStore::Explorer(_) => {},
-                ReadStore::Source(_) => return false,
+                ReadStore::Source(..) => return false,
             }
         }
         self.display = result.display;
@@ -263,8 +266,19 @@ impl Model {
         page.loading = true;
         page
     }
+    // Two indexes at most, shared with the single running worker by Arc.
+    // Move the most recently accepted source to the back of the cache.
+    fn remember_source_index(&mut self, source: Source, index: std::sync::Arc<SourceIndex>) {
+        self.source_indexes.retain(|(key, _)| *key != source);
+        if self.source_indexes.len() == 2 { self.source_indexes.remove(0); }
+        self.source_indexes.push((source, index));
+    }
     fn enqueue_source(&mut self, work: SourceWork, start: usize, mut page: Display) -> Display {
-        if let Err(error) = self.reads.enqueue(self.root.clone(), start, ReadStore::Source(work)) {
+        let index = if matches!(work, SourceWork::Page { .. }) {
+            self.source_indexes.iter().find(|(source, _)| *source == work.source())
+                .map(|(_, index)| std::sync::Arc::clone(index))
+        } else { None };
+        if let Err(error) = self.reads.enqueue(self.root.clone(), start, ReadStore::Source(work, index)) {
             page.loading = false;
             page.error = Some(error.kind().to_string());
         }
@@ -275,6 +289,7 @@ impl Model {
         self.chat = None;
         self.diff = None;
         self.terminal_index = None;
+        if refresh { self.source_indexes.clear(); }
         let source = self.source;
         let tab = self.tabs.get(source);
         let work = if refresh || tab.is_none() {
@@ -294,7 +309,7 @@ impl Model {
         self.rebuild_split();
     }
     fn complete_source(&mut self, work: SourceWork, page: Display,
-        loaded: Option<io::Result<Loaded>>) -> bool {
+        loaded: Option<io::Result<Loaded>>, index: Option<std::sync::Arc<SourceIndex>>) -> bool {
         if self.display.panel != Panel::Source { return false; }
         match work {
             SourceWork::Page { source, token, split: Some(generation) } => {
@@ -303,6 +318,9 @@ impl Model {
                     || split.start != page.start
                     || self.tabs.get(source).map(|t| t.token()) != Some(token)
                     || !self.split_page.as_ref().is_some_and(|p| p.loading) { return false; }
+                if page.error.is_none() {
+                    if let Some(index) = index { self.remember_source_index(source, index); }
+                }
                 self.split_page = Some(page);
                 return true;
             }
@@ -333,6 +351,10 @@ impl Model {
                 };
                 if let Some(tab) = self.tabs.get_mut(source) { tab.start = self.display.start; }
             }
+        }
+        if self.display.error.is_none()
+            && self.tabs.get(work.source()).is_some_and(|t| matches!(&t.content, Content::Paged)) {
+            if let Some(index) = index { self.remember_source_index(work.source(), index); }
         }
         self.rebuild_split();
         true
@@ -865,6 +887,12 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel == Panel::Explorer { self.explorer_start = start; }
+        if panel != Panel::Source {
+            self.source_indexes.clear();
+        } else {
+            let tabs = &self.tabs;
+            self.source_indexes.retain(|(source, _)| tabs.get(*source).is_some());
+        }
         if self.background_reads && panel == Panel::Source {
             self.update_source_background(start, refresh);
             return;
@@ -1305,6 +1333,61 @@ mod tests {
         assert!(m.dispatch(Action::Select(Panel::Overview)));
         assert!(!m.complete_read(stale.run()));
         assert_eq!(m.display().panel, Panel::Overview);
+        Ok(())
+    }
+
+    #[test]
+    fn background_source_index_reuses_offsets_and_refresh_invalidates_them() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("large.rs"), "source\n".repeat(202))?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Source)));
+        finish_fixture_read(&mut m)?;
+        let old = std::sync::Arc::clone(&m.source_indexes[0].1);
+        assert!(m.dispatch(Action::Next));
+        finish_fixture_read(&mut m)?;
+        assert!(std::sync::Arc::ptr_eq(&old, &m.source_indexes[0].1));
+        fs::write(root.join("large.rs"), "changed\n".repeat(202))?;
+        assert!(m.dispatch(Action::Next));
+        finish_fixture_read(&mut m)?;
+        assert!(m.display().error.is_some());
+        assert!(m.display().rows.is_empty());
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.source_indexes.is_empty());
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display().start, 0);
+        assert!(m.display().error.is_none());
+        assert!(!std::sync::Arc::ptr_eq(&old, &m.source_indexes[0].1));
+        assert!(m.display().rows[0].text.ends_with("changed"));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.source_indexes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn background_split_and_primary_share_index_without_retaining_hidden_cache() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("large.rs"), "source\n".repeat(202))?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Source)));
+        finish_fixture_read(&mut m)?;
+        let first = std::sync::Arc::clone(&m.source_indexes[0].1);
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        finish_fixture_read(&mut m)?;
+        assert!(split_cmd(&mut m, SplitCommand::Next)?);
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.source_indexes.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first, &m.source_indexes[0].1));
+        assert_eq!(m.split_display().map(|p| p.start), Some(100));
+        assert_eq!(m.display().start, 0);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.source_indexes.is_empty());
         Ok(())
     }
 
