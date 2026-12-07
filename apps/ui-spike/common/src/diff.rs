@@ -40,7 +40,7 @@ pub enum DiffJump { PreviousBlock, NextBlock, PreviousHunk, NextHunk }
 pub enum DiffMode { #[default] Unified, SideBySide }
 /// Classification of the supported review syntax, not a verified Git object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DiffFileKind { Text, ModeOnly, RenameOnly, CopyOnly }
+pub enum DiffFileKind { Text, ModeOnly, RenameOnly, CopyOnly, RenameText, CopyText, EmptyAdded, EmptyDeleted, Binary }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffFile {
@@ -50,6 +50,9 @@ pub struct DiffFile {
     pub start: usize,
     pub end: usize,
     pub summary: DiffSummary,
+}
+impl DiffFileKind {
+    fn has_text(self) -> bool { matches!(self, Self::Text | Self::RenameText | Self::CopyText) }
 }
 impl DiffFile {
     pub fn name(&self) -> &str { if self.new == "/dev/null" { &self.old } else { &self.new } }
@@ -118,16 +121,62 @@ fn hunk_header(s: &str) -> io::Result<Hunk> {
     Ok(Hunk { old, new, old_left, new_left })
 }
 
-// Standalone metadata is accepted only for an unambiguous, bounded Git
-// subset. Paths are inert display labels; they are never opened or resolved.
-fn git_labels(header: &str) -> io::Result<(&str, &str)> {
-    let labels = header.strip_prefix("diff --git ").ok_or_else(|| invalid("missing git header"))?;
-    let (old, new) = labels.split_once(' ').ok_or_else(|| invalid("missing git path pair"))?;
-    let valid = |path: &str, prefix: &str| path.strip_prefix(prefix).is_some_and(|name|
-        !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
-        && name.split('/').all(|part| !matches!(part, "" | "." | "..")));
-    if !valid(old, "a/") || !valid(new, "b/") { return Err(invalid("unsupported standalone git path")); }
-    Ok((old, new))
+// Paths are inert UTF-8 labels, never filesystem paths. Git C-quoted
+// labels are decoded for display/comparison; clipboard remains raw.
+fn label(raw: &str) -> io::Result<String> {
+    let value = if raw.starts_with('"') {
+        let body = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| invalid("unclosed quoted git path"))?;
+        let mut bytes = Vec::with_capacity(body.len());
+        let mut iter = body.bytes();
+        while let Some(b) = iter.next() {
+            match b {
+                b'"' => return Err(invalid("unexpected quote in git path")),
+                b'\\' => match iter.next() {
+                    Some(b'\\') => bytes.push(b'\\'),
+                    Some(b'"') => bytes.push(b'"'),
+                    Some(a @ b'0'..=b'3') => {
+                        let b = iter.next().filter(|b| matches!(b, b'0'..=b'7')).ok_or_else(|| invalid("invalid octal path escape"))?;
+                        let c = iter.next().filter(|b| matches!(b, b'0'..=b'7')).ok_or_else(|| invalid("invalid octal path escape"))?;
+                        bytes.push((a-b'0')*64+(b-b'0')*8+(c-b'0'));
+                    }
+                    _ => return Err(invalid("unsupported git path escape")),
+                },
+                _ => bytes.push(b),
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| invalid("non UTF-8 git path"))?
+    } else {
+        if raw.contains('"') || raw.contains('\\') { return Err(invalid("unquoted git path escape")); }
+        raw.to_owned()
+    };
+    if value.is_empty() || value.chars().any(|c| c.is_control())
+        || value.contains('\\') || value.split('/').any(|p| matches!(p, "." | "..")) {
+        return Err(invalid("unsafe or empty display label"));
+    }
+    Ok(value)
+}
+fn relative(label: &str, prefix: &str) -> bool {
+    label.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.split('/').all(|part| !part.is_empty()))
+}
+fn git_labels(header: &str, expected: Option<(&str, &str)>) -> io::Result<(String,String)> {
+    let body = header.strip_prefix("diff --git ").ok_or_else(|| invalid("missing git header"))?;
+    let mut result = None;
+    // Unquoted Git paths can contain spaces. Only candidates whose second
+    // path begins with b/ (or its quoted form) are considered. Independent
+    // headers or metadata disambiguate; never choose an arbitrary split.
+    for (i, _) in body.match_indices(' ') {
+        let (left, right) = (&body[..i], &body[i+1..]);
+        if !right.starts_with("b/") && !right.starts_with('"') { continue; }
+        let (Ok(old), Ok(new)) = (label(left), label(right)) else { continue; };
+        if !relative(&old, "a/") || !relative(&new, "b/") { continue; }
+        if let Some((a,b)) = expected {
+            if old != a || new != b { continue; }
+        }
+        if result.is_some() { return Err(invalid("ambiguous git path pair")); }
+        result = Some((old,new));
+    }
+    result.ok_or_else(|| invalid("missing or inconsistent git path pair"))
 }
 fn git_mode(line: &str, prefix: &str) -> io::Result<u32> {
     let mode = line.strip_prefix(prefix).ok_or_else(|| invalid("missing git mode"))?;
@@ -136,28 +185,122 @@ fn git_mode(line: &str, prefix: &str) -> io::Result<u32> {
     }
     u32::from_str_radix(mode, 8).map_err(|_| invalid("invalid git mode"))
 }
+fn git_index(line: &str) -> io::Result<(&str,&str)> {
+    let value = line.strip_prefix("index ").ok_or_else(|| invalid("missing git index"))?;
+    let (hashes, mode) = value.split_once(' ').map_or((value,None), |(h,m)| (h,Some(m)));
+    if let Some(mode) = mode {
+        if !matches!(mode, "100644" | "100755" | "120000" | "160000") { return Err(invalid("invalid index mode")); }
+    }
+    let (a,b) = hashes.split_once("..").ok_or_else(|| invalid("missing index pair"))?;
+    if a.len() != b.len() || !(2..=64).contains(&a.len()) || !a.bytes().chain(b.bytes()).all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("invalid git index pair"));
+    }
+    Ok((a,b))
+}
+fn move_metadata(lines: &[&str]) -> io::Result<(bool,usize,String,String)> {
+    let [similarity, from, to] = lines else { return Err(invalid("incomplete move metadata")); };
+    let percent = similarity.strip_prefix("similarity index ").and_then(|s|s.strip_suffix('%'))
+        .ok_or_else(||invalid("missing similarity"))?;
+    let percent = number(percent)?;
+    if percent > 100 { return Err(invalid("similarity outside range")); }
+    let (copy, old, new) = if let (Some(a),Some(b)) = (from.strip_prefix("rename from "),to.strip_prefix("rename to ")) {
+        (false,label(a)?,label(b)?)
+    } else if let (Some(a),Some(b)) = (from.strip_prefix("copy from "),to.strip_prefix("copy to ")) {
+        (true,label(a)?,label(b)?)
+    } else { return Err(invalid("inconsistent move metadata")); };
+    if old == new || old.starts_with('/') || new.starts_with('/') || old.split('/').chain(new.split('/')).any(str::is_empty) {
+        return Err(invalid("invalid move labels"));
+    }
+    Ok((copy,percent,format!("a/{old}"),format!("b/{new}")))
+}
+fn text_label(raw: &str) -> io::Result<String> {
+    // Git uses a trailing tab on some space-containing patch headers.
+    label(raw.strip_suffix('\t').unwrap_or(raw))
+}
+fn textual_file(lines: &[&str], old: String, new: String, start: usize) -> io::Result<DiffFile> {
+    let mut kind = DiffFileKind::Text;
+    let (old,new) = if let Some((header,metadata)) = lines.split_first() {
+        let old = text_label(&old)?;
+        let new = text_label(&new)?;
+        if metadata.iter().any(|line| standalone_marker(line)) {
+            let (move_lines,index) = metadata.split_last().ok_or_else(||invalid("missing move index"))?;
+            git_index(move_lines)?;
+            let (copy,percent,a,b) = move_metadata(index)?;
+            if percent == 100 || old != a || new != b { return Err(invalid("inconsistent textual move")); }
+            git_labels(header,Some((&a,&b)))?;
+            kind = if copy { DiffFileKind::CopyText } else { DiffFileKind::RenameText };
+        } else {
+            // Preserve ordinary textual metadata compatibility; validate the
+            // independently supplied path labels against the Git header.
+            let a = if old == "/dev/null" { format!("a/{}",new.strip_prefix("b/").ok_or_else(||invalid("new path prefix"))?) } else { old.clone() };
+            let b = if new == "/dev/null" { format!("b/{}",old.strip_prefix("a/").ok_or_else(||invalid("old path prefix"))?) } else { new.clone() };
+            git_labels(header,Some((&a,&b)))?;
+        }
+        (old,new)
+    } else { (old,new) };
+    Ok(DiffFile { kind, old, new, start, end: 0, summary: DiffSummary::default() })
+}
 fn standalone_file(lines: &[&str], start: usize, end: usize) -> io::Result<DiffFile> {
     let (header, metadata) = lines.split_first().ok_or_else(|| invalid("empty git preamble"))?;
-    let (old, new) = git_labels(header)?;
-    let old_name = old.strip_prefix("a/").ok_or_else(|| invalid("old path prefix"))?;
-    let new_name = new.strip_prefix("b/").ok_or_else(|| invalid("new path prefix"))?;
-    let kind = match metadata {
-        [a, b] if old_name == new_name => {
-            if git_mode(a, "old mode ")? == git_mode(b, "new mode ")? {
-                return Err(invalid("unchanged git mode"));
+    let (kind,old,new) = match metadata {
+        [a,b] if a.starts_with("old mode ") => {
+            let (old,new) = git_labels(header,None)?;
+            if old.strip_prefix("a/") != new.strip_prefix("b/") || git_mode(a,"old mode ")? == git_mode(b,"new mode ")? {
+                return Err(invalid("inconsistent mode change"));
             }
-            DiffFileKind::ModeOnly
+            (DiffFileKind::ModeOnly,old,new)
         }
-        ["similarity index 100%", from, to] if old_name != new_name => {
-            if from.strip_prefix("rename from ") == Some(old_name) && to.strip_prefix("rename to ") == Some(new_name) {
-                DiffFileKind::RenameOnly
-            } else if from.strip_prefix("copy from ") == Some(old_name) && to.strip_prefix("copy to ") == Some(new_name) {
-                DiffFileKind::CopyOnly
-            } else { return Err(invalid("inconsistent standalone path metadata")); }
+        [similarity,_,_] if similarity.starts_with("similarity index ") => {
+            let (copy,percent,old,new) = move_metadata(metadata)?;
+            if percent != 100 { return Err(invalid("standalone move requires 100% similarity")); }
+            git_labels(header,Some((&old,&new)))?;
+            (if copy {DiffFileKind::CopyOnly} else {DiffFileKind::RenameOnly},old,new)
+        }
+        [mode,index] if mode.starts_with("new file mode ") || mode.starts_with("deleted file mode ") => {
+            let added = mode.starts_with("new file mode ");
+            let mode = git_mode(mode,if added {"new file mode "} else {"deleted file mode "})?;
+            if !matches!(mode,0o100644 | 0o100755) { return Err(invalid("unsupported empty file mode")); }
+            let (a,b) = git_index(index)?;
+            let (zero,empty) = if added {(a,b)} else {(b,a)};
+            // Recognize only the canonical SHA-1 empty blob abbreviation,
+            // never infer emptiness from the absence of hunks alone.
+            if !zero.bytes().all(|b|b==b'0') || empty.len()<7
+                || !"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".starts_with(empty) {
+                return Err(invalid("unrecognized empty blob metadata"));
+            }
+            let (old,new) = git_labels(header,None)?;
+            if old.strip_prefix("a/") != new.strip_prefix("b/") { return Err(invalid("inconsistent empty file paths")); }
+            if added {(DiffFileKind::EmptyAdded,"/dev/null".into(),new)}
+            else {(DiffFileKind::EmptyDeleted,old,"/dev/null".into())}
+        }
+        [.., notice] if notice.starts_with("Binary files ") => {
+            let prefix = &metadata[..metadata.len()-1];
+            let (old,new) = git_labels(header,None)?;
+            let (a,b) = match prefix {
+                [index] => { git_index(index)?; (old,new) }
+                [mode,index] if mode.starts_with("new file mode ") => {
+                    git_mode(mode,"new file mode ")?; git_index(index)?;
+                    ("/dev/null".into(),new)
+                }
+                [mode,index] if mode.starts_with("deleted file mode ") => {
+                    git_mode(mode,"deleted file mode ")?; git_index(index)?;
+                    (old,"/dev/null".into())
+                }
+                _ => return Err(invalid("unsupported binary metadata")),
+            };
+            let body = notice.strip_prefix("Binary files ").and_then(|s|s.strip_suffix(" differ"))
+                .ok_or_else(||invalid("invalid binary notice"))?;
+            let mut matches = 0;
+            for (i,_) in body.match_indices(" and ") {
+                if label(&body[..i]).ok().as_deref()==Some(a.as_str())
+                    && label(&body[i+5..]).ok().as_deref()==Some(b.as_str()) { matches += 1; }
+            }
+            if matches != 1 { return Err(invalid("inconsistent binary paths")); }
+            (DiffFileKind::Binary,a,b)
         }
         _ => return Err(invalid("unsupported or incomplete standalone git metadata")),
     };
-    Ok(DiffFile { kind, old: old.to_owned(), new: new.to_owned(), start, end, summary: DiffSummary::default() })
+    Ok(DiffFile { kind, old, new, start, end, summary: DiffSummary::default() })
 }
 fn standalone_marker(line: &str) -> bool {
     ["similarity index ", "rename from ", "rename to ", "copy from ", "copy to "]
@@ -206,7 +349,7 @@ impl Diff {
                 let new = line.strip_prefix("+++ ").filter(|s| !s.is_empty())
                     .ok_or_else(|| invalid("missing new file header"))?;
                 if old == "/dev/null" && new == "/dev/null" { return Err(invalid("invalid null file pair")); }
-                files.push(DiffFile { kind: DiffFileKind::Text, old, new: new.to_owned(), start: file_start, end: 0, summary: DiffSummary::default() });
+                files.push(textual_file(&preamble_lines, old, new.to_owned(), file_start)?);
                 preamble = None;
                 preamble_lines.clear();
                 header
@@ -224,8 +367,8 @@ impl Diff {
                 header
             } else if line.starts_with("--- ") && (boundary || preamble.is_some()) {
                 if files.len() >= MAX_DIFF_FILES { return Err(invalid("diff file limit")); }
-                if preamble_lines.iter().any(|line| standalone_marker(line)) {
-                    return Err(invalid("rename or copy with textual edits is unsupported"));
+                if preamble_lines.iter().any(|line| line.starts_with("Binary files ")) {
+                    return Err(invalid("binary notice cannot introduce a textual hunk"));
                 }
                 let old = line.strip_prefix("--- ").filter(|s| !s.is_empty())
                     .ok_or_else(|| invalid("missing old file header"))?;
@@ -242,7 +385,7 @@ impl Diff {
                 // fields as paths or authorize a filesystem operation.
                 if preamble_lines.len() >= 6 || !["index ", "new file mode ", "deleted file mode ",
                     "old mode ", "new mode ", "similarity index ", "rename from ", "rename to ",
-                    "copy from ", "copy to "].iter().any(|prefix| line.strip_prefix(prefix).is_some_and(|s| !s.is_empty())) {
+                    "copy from ", "copy to ", "Binary files "].iter().any(|prefix| line.strip_prefix(prefix).is_some_and(|s| !s.is_empty())) {
                     return Err(invalid("unsupported git diff metadata"));
                 }
                 preamble_lines.push(line);
@@ -301,7 +444,7 @@ impl Diff {
         }
         let file = files.last_mut().ok_or_else(|| invalid("missing diff file"))?;
         file.end = rows.len();
-        if files.iter().any(|f| (f.kind == DiffFileKind::Text && f.summary.hunks == 0) || f.end <= f.start) {
+        if files.iter().any(|f| (f.kind.has_text() && f.summary.hunks == 0) || f.end <= f.start) {
             return Err(invalid("file without complete textual hunk"));
         }
         Ok(Self { text, rows, blocks, hunks, files, summary })
@@ -347,13 +490,14 @@ impl Diff {
     }
     /// Exact physical page bytes including the last row's original ending.
     pub fn copy_page(&self, start: usize) -> Option<&str> {
+        if start % PAGE_SIZE != 0 { return None; }
         let first = self.rows.get(start)?.bytes.start;
         let end = self.rows.get(start.saturating_add(PAGE_SIZE)).map_or(self.text.len(), |r| r.bytes.start);
         self.text.get(first..end)
     }
 
     pub fn page(&self, start: usize) -> io::Result<(Vec<super::Row>, bool)> {
-        if start >= self.rows.len() { return Err(invalid("diff page outside snapshot")); }
+        if start % PAGE_SIZE != 0 || start >= self.rows.len() { return Err(invalid("diff page outside snapshot")); }
         let end = (start + PAGE_SIZE).min(self.rows.len());
         let rows = self.rows[start..end].iter().enumerate().map(|(i, row)| super::Row {
             index: start+i, text: row.line.format(&self.text[row.bytes.clone()]),
@@ -579,6 +723,80 @@ mod tests {
         assert_eq!(d.files[0].kind, DiffFileKind::Text);
         assert_eq!(d.copy_file(0), Some(raw.as_str()));
         Ok(())
+    }
+
+    #[test]
+    fn git_labels_accept_spaces_and_octal_utf8_only_with_consistent_headers() -> io::Result<()> {
+        let mode = "diff --git a/a b/file b/a b/file\nold mode 100644\nnew mode 100755\n";
+        assert!(Diff::parse(mode.into()).is_err()); // ambiguous delimiter
+        let text = "diff --git a/old file b/new file\nsimilarity index 80%\nrename from old file\nrename to new file\nindex aa..bb 100644\n--- a/old file\t\n+++ b/new file\t\n@@ -1 +1 @@\n-a\n+b\n";
+        let d = Diff::parse(text.into())?;
+        assert_eq!(d.files[0].kind, DiffFileKind::RenameText);
+        assert_eq!(d.files[0].old,"a/old file");
+        assert_eq!(d.files[0].new,"b/new file");
+        assert_eq!(d.copy_file(0),Some(text));
+        let raw = "diff --git \"a/\\303\\251\" \"b/new name\"\nsimilarity index 100%\ncopy from \"\\303\\251\"\ncopy to new name\n";
+        let d=Diff::parse(raw.into())?;
+        assert_eq!(d.files[0].kind,DiffFileKind::CopyOnly);
+        assert_eq!(d.files[0].old,"a/é");
+        assert_eq!(d.copy_file(0),Some(raw));
+        for raw in ["\"a/\\000\"", "\"a/\\377\"", "\"a/\\400\"", "\"a/\\n\"", "\"a/../x\""] {
+            assert!(label(raw).is_err(),"{raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn textual_copy_requires_consistent_move_metadata_and_real_hunks() -> io::Result<()> {
+        let pre="diff --git a/x b/y\nsimilarity index 90%\ncopy from x\ncopy to y\nindex aa..bb\n--- a/x\n+++ b/y\n";
+        let h="@@ -1 +1 @@\n-old\n+new\n";
+        let raw=format!("{pre}{h}");
+        let d=Diff::parse(raw.clone())?;
+        assert_eq!(d.files[0].kind,DiffFileKind::CopyText);
+        assert_eq!(d.summary,DiffSummary{added:1,removed:1,hunks:1,blocks:1});
+        assert_eq!(d.copy_hunk(7),Some(h));
+        assert_eq!(d.copy_file(0),Some(raw.as_str()));
+        assert!(Diff::parse(pre.into()).is_err());
+        assert!(Diff::parse(raw.replace("copy to y","copy to z")).is_err());
+        assert!(Diff::parse(raw.replace("index aa..bb","index aa..zz")).is_err());
+        assert!(Diff::parse(raw.replace("90%","101%")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_sha1_records_and_binary_notices_are_inert_and_exact() -> io::Result<()> {
+        let added="diff --git a/a b/a\nnew file mode 100644\nindex 0000000..e69de29\n";
+        let removed="diff --git a/b b/b\ndeleted file mode 100755\nindex e69de29..0000000\n";
+        let binary="diff --git a/c b/c\nindex aa..bb 100644\nBinary files a/c and b/c differ\n";
+        let created="diff --git a/d b/d\nnew file mode 100644\nindex 0000000..abcdef0\nBinary files /dev/null and b/d differ\n";
+        let raw=format!("{added}{removed}{binary}{created}");
+        let d=Diff::parse(raw.clone())?;
+        assert_eq!(d.files.iter().map(|f| f.kind).collect::<Vec<_>>(),
+            vec![DiffFileKind::EmptyAdded,DiffFileKind::EmptyDeleted,DiffFileKind::Binary,DiffFileKind::Binary]);
+        assert_eq!(d.files[0].old,"/dev/null");
+        assert_eq!(d.files[1].new,"/dev/null");
+        assert_eq!(d.files[3].old,"/dev/null");
+        assert_eq!(d.summary,DiffSummary::default());
+        for (i,section) in [added,removed,binary,created].into_iter().enumerate() {
+            assert_eq!(d.copy_file(i),Some(section));
+            assert_eq!(d.hunk_for(d.files[i].start,0),None);
+        }
+        assert_eq!(d.copy_page(0),Some(raw.as_str()));
+        assert!(d.page(1).is_err());
+        assert!(d.copy_page(1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_empty_and_binary_forms_are_not_treated_as_text_or_empty() {
+        for raw in [
+            "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..abcdef0\n",
+            "diff --git a/x b/x\nnew file mode 100644\nindex 00..e6\n",
+            "diff --git a/x b/y\nnew file mode 100644\nindex 0000000..e69de29\n",
+            "diff --git a/x b/x\nindex aa..bb\nBinary files a/y and b/x differ\n",
+            "diff --git a/x b/x\nindex aa..bb\nGIT binary patch\nliteral 5\nabc\n",
+            "diff --git a/x b/x\nindex aa..bb\nBinary files a/x and b/x differ\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        ] { assert!(Diff::parse(raw.into()).is_err(),"{raw}"); }
     }
 
     #[test]

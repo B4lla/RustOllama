@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: ampliar revisión Git a rename/copy textual con similitud inferior al 100%, paths con espacios y C-quoted UTF-8 desambiguados por cabeceras, altas/bajas vacías SHA-1 y avisos binarios con metadatos comprobados. Etiquetas EN/ES, copia original, navegación y páginas físicas alineadas. Cinco pruebas escritas, no ejecutadas.
+- [ ] **Cierre residual del visor:** parches binarios codificados (no se decodifican), SHA-256 de blob vacío, combinaciones complejas de metadatos, paths no UTF-8 y alineación/plegado global; validación nativa, integración Git real y aplicación autorizada F08a. No se afirma verificación de objetos ni cierre F00a.
+
 - [x] F00a UI: revisión de metadatos Git sin hunks para cambios de modo y rename/copy de similitud 100%, con clasificación tipada, nombres EN/ES, navegación por archivos, copia original y proyección plana en ambas vistas. Cinco pruebas escritas, no ejecutadas.
 - [ ] **Residual de diff Git:** validar el subconjunto y la geometría/clipboard de ambos candidatos; paths entrecomillados o con espacios, rename/copy con cambios, combinaciones de metadatos, binarios, archivos vacíos y alineación/plegado global siguen pendientes. No se verifica identidad Git ni se aplica nada; F08a/F00a abiertos.
 

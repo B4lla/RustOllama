@@ -67,9 +67,19 @@ impl Model {
                     (_, DiffFileKind::ModeOnly) => "Mode only",
                     (_, DiffFileKind::RenameOnly) => "Rename without edits",
                     (_, DiffFileKind::CopyOnly) => "Copy without edits",
+                    (Locale::Es, DiffFileKind::RenameText) => "Renombrado con cambios",
+                    (Locale::Es, DiffFileKind::CopyText) => "Copia con cambios",
+                    (Locale::Es, DiffFileKind::EmptyAdded) => "Archivo vacío creado",
+                    (Locale::Es, DiffFileKind::EmptyDeleted) => "Archivo vacío eliminado",
+                    (Locale::Es, DiffFileKind::Binary) => "Binario · contenido no disponible",
+                    (_, DiffFileKind::RenameText) => "Rename with edits",
+                    (_, DiffFileKind::CopyText) => "Copy with edits",
+                    (_, DiffFileKind::EmptyAdded) => "Empty file added",
+                    (_, DiffFileKind::EmptyDeleted) => "Empty file deleted",
+                    (_, DiffFileKind::Binary) => "Binary · content unavailable",
                     (_, DiffFileKind::Text) => "",
                 };
-                if kind == DiffFileKind::ModeOnly { format!("{} · {label}", file.name()) }
+                if matches!(kind, DiffFileKind::ModeOnly | DiffFileKind::EmptyAdded | DiffFileKind::EmptyDeleted | DiffFileKind::Binary) { format!("{} · {label}", file.name()) }
                 else { format!("{} → {} · {label}", file.old, file.new) }
             }
         };

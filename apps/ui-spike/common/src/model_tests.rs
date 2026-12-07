@@ -2555,6 +2555,32 @@
         Ok(())
     }
     #[test]
+    fn mixed_diff_file_navigation_keeps_hunk_copy_scoped_and_localized() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let binary="diff --git a/a b/a\nindex aa..bb\nBinary files a/a and b/a differ\n";
+        let moved="diff --git a/x b/y\nsimilarity index 90%\nrename from x\nrename to y\nindex aa..bb\n--- a/x\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n";
+        fs::write(root.join("changes.diff"),format!("{binary}{moved}"))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        assert!(m.diff_file_status().contains("Binary"));
+        assert!(m.diff_section_token(true).is_none());
+        let old=m.diff_section_token(false).ok_or_else(||invalid("file token"))?;
+        assert_eq!(m.diff_copy_section(old).as_deref(),Some(binary));
+        assert!(m.dispatch(m.diff_file_step(true).ok_or_else(||invalid("next file"))?));
+        assert!(m.diff_file_status().contains("Rename with edits"));
+        assert!(m.diff_copy_section(old).is_none());
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));
+        assert!(m.diff_file_status().contains("Renombrado con cambios"));
+        let h=m.diff_section_token(true).ok_or_else(||invalid("hunk token"))?;
+        assert_eq!(m.diff_copy_section(h).as_deref(),Some("@@ -1 +1 @@\n-a\n+b\n"));
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert_eq!(m.diff_copy_section(h).as_deref(),Some("@@ -1 +1 @@\n-a\n+b\n"));
+        Ok(())
+    }
+
+    #[test]
     fn background_diff_projection_and_copy_follow_accepted_generation() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
