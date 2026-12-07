@@ -1,8 +1,9 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
-use ai_ui_spike_common::{SourceToken, InputMode};
+use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
+use gpui::{relative, size, WindowBounds};
 
 struct PaneList {
     state: ListState,
@@ -31,6 +32,21 @@ struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secon
 impl Shell {
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
         self.native_token = None;
+        if action == Action::NewWindow {
+            self.model.composition_cancel();
+            self.model.pointer_end();
+            match self.model.fork_window() {
+                Ok(child) => {
+                    let opened = cx.open_window(window_options(&child, cx), move |window, cx|
+                        cx.new(|cx| make_shell(child, window, cx)));
+                    if opened.is_err() { self.model.report_window_failure(); }
+                    else { self.model.clear_window_notice(); }
+                }
+                Err(_) => self.model.report_window_failure(),
+            }
+            cx.notify();
+            return true;
+        }
         let changed = self.model.dispatch(action);
         if changed { self.pump_read(cx); cx.notify(); }
         changed
@@ -139,7 +155,9 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
         .bg(rgb(if selected { palette.selected } else { palette.control }))
         .text_color(rgb(if enabled { palette.text } else { palette.disabled })).child(label);
     if enabled {
-        button.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+        button.tab_index(0).border_1().border_color(rgb(palette.control))
+            .in_focus(move |s| s.border_color(rgb(palette.accent)))
+            .cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
             let _ = this.dispatch(action, cx);
         }))
     } else { button }
@@ -316,17 +334,22 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        self.model.observe_viewport(f64::from(viewport.width / px(1.)), f64::from(viewport.height / px(1.)));
+        let plan = self.model.layout_plan();
         let locale = self.model.locale();
         let palette = self.model.palette();
         let prefs = self.model.preferences();
         let page = self.model.display();
         let panel = page.panel;
-        let nav = div().flex().flex_col().gap(px(SPACE_SMALL)).w(px(NAV_WIDTH)).p(px(SPACE))
+        let nav = div().flex().gap(px(SPACE_SMALL)).p(px(SPACE))
             .child(locale.text(Text::Workbench))
             .children(PANELS.into_iter().map(|p| control(p.label(), locale.panel(p),
                 Action::Select(p), true, panel == p, palette, cx)));
-        let toolbar = div().flex().gap(px(SPACE)).items_center()
+        let nav = if plan.top_navigation { nav.flex_row().flex_wrap().w_full().flex_none() }
+            else { nav.flex_col().w(px(f32::from(plan.nav_width))).flex_none() };
+        let toolbar = div().flex().gap(px(SPACE)).items_center().flex_wrap()
             .child(control("previous", locale.text(Text::Previous), Action::Previous, page.can_previous(), false, palette, cx))
             .child(control("next", locale.text(Text::Next), Action::Next, page.can_next(), false, palette, cx))
             .child(control("refresh", locale.text(Text::Refresh), Action::Refresh, true, false, palette, cx))
@@ -358,7 +381,7 @@ impl Render for Shell {
                 }
             }).w_full().h(px(1.));
             keyboard_editor = keyboard_editor.child(div().id("keyboard-editor")
-                .track_focus(&self.editor_focus).p(px(SPACE)).rounded(px(CONTROL_RADIUS))
+                .track_focus(&self.editor_focus).tab_index(0).p(px(SPACE)).rounded(px(CONTROL_RADIUS))
                 .border_1().border_color(rgb(palette.border))
                 .bg(rgb(palette.control))
                 .child(locale.text(Text::KeyboardEditor))
@@ -439,9 +462,10 @@ impl Render for Shell {
             }
         }
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
-        if self.model.split_axis() == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
+        if plan.split_axis == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
             .child(page.status_for(locale)).child(page_view(page, "primary-page", &mut self.primary, palette, self.model.chat_mode(), locale, cx.entity().downgrade()));
+        let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
             let mut controls = div().flex().gap(px(SPACE_SMALL));
@@ -453,7 +477,7 @@ impl Render for Shell {
                     controls = controls.child(control(id, label, action, true, false, palette, cx));
                 }
             }
-            panes = panes.child(div().flex().flex_col().flex_1().min_h_0().min_w_0()
+            panes = panes.child(div().flex().flex_col().flex_1().flex_basis(relative(f32::from(100-plan.primary_share)/100.)).min_h_0().min_w_0()
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
@@ -467,7 +491,19 @@ impl Render for Shell {
             .child(control("en", locale.text(Text::English), Action::SetLocale(Locale::En), true, prefs.locale == Locale::En, palette, cx))
             .child(control("es", locale.text(Text::Spanish), Action::SetLocale(Locale::Es), true, prefs.locale == Locale::Es, palette, cx))
             .child(control("save-session", locale.text(Text::SaveSession), Action::SaveSession, self.model.session_enabled(), false, palette, cx))
-            .child(self.model.session_status());
+            .child(self.model.session_status())
+            .child(control("layout-tools", locale.text(Text::LayoutTools), Action::Layout(LayoutCommand::ToggleTools),
+                true, self.model.layout_tools_visible(), palette, cx))
+            .child(control("new-window", locale.text(Text::NewWindow), Action::NewWindow, true, false, palette, cx))
+            .child(self.model.window_notice());
+        let mut layout_tools = div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        if self.model.layout_tools_visible() {
+            layout_tools = layout_tools.child(self.model.layout_status());
+            for (id, label, command) in LAYOUT_CONTROLS {
+                let enabled = self.model.layout_action(command).is_some();
+                layout_tools = layout_tools.child(control(id, locale.text(label), Action::Layout(command), enabled, false, palette, cx));
+            }
+        }
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap(px(SPACE)).p(px(PADDING))
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
@@ -484,24 +520,51 @@ impl Render for Shell {
             .child(diff_toolbar)
             .child(self.model.diff_status())
             .child(panes);
-        let details = div().flex().flex_col().gap(px(SPACE)).w(px(CONTEXT_WIDTH)).p(px(PADDING))
+        let details = div().flex().flex_col().gap(px(SPACE)).w(px(f32::from(plan.context_width))).flex_none().p(px(PADDING))
             .child(locale.text(Text::Context))
             .child(locale.description(panel))
             .child(format!("{}: {}", locale.text(Text::Retained), page.rows.len()))
             .child(locale.text(Text::NotMeasured))
             .child(locale.text(Text::NoProduct));
-        div().flex().flex_col().size_full().bg(rgb(palette.canvas)).text_color(rgb(palette.text))
+        let mut body = div().flex().flex_1().min_w_0().min_h_0().child(content);
+        if plan.context_width != 0 { body = body.child(details); }
+        let workspace = div().flex().flex_1().min_h_0().min_w_0().child(nav).child(body);
+        let workspace = if plan.top_navigation { workspace.flex_col() } else { workspace.flex_row() };
+        div().id("workbench-root").tab_group().flex().flex_col().size_full().bg(rgb(palette.canvas)).text_color(rgb(palette.text))
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                let k = &event.keystroke;
+                if k.key == "tab" && !k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt {
+                    if k.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+                    cx.stop_propagation();
+                }
+            }))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| { this.model.pointer_end(); }))
             .capture_any_mouse_up(cx.listener(|this, _, _, _| { this.model.pointer_end(); }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
                 if event.pressed_button != Some(MouseButton::Left) { this.model.pointer_end(); }
             }))
             .child(div().p(px(PADDING)).border_b_1().border_color(rgb(palette.border))
-                .child(locale.text(Text::GpuiTitle)).child(settings))
-            .child(div().flex().flex_1().min_h_0().child(nav).child(content).child(details))
+                .child(locale.text(Text::GpuiTitle)).child(settings).child(layout_tools))
+            .child(workspace)
             .child(div().p(px(SPACE)).border_t_1().border_color(rgb(palette.border))
                 .child(if panel == Panel::Terminal { locale.text(Text::TerminalOnly) } else { locale.text(Text::Offline) }))
     }
+}
+
+fn window_options(model: &Model, cx: &App) -> WindowOptions {
+    let bounds = model.window_size().map(|s| WindowBounds::Windowed(
+        Bounds::centered(None, size(px(f32::from(s.width)), px(f32::from(s.height))), cx)));
+    WindowOptions { window_bounds: bounds, ..Default::default() }
+}
+fn make_shell(model: Model, window: &mut Window, cx: &mut Context<Shell>) -> Shell {
+    cx.observe_window_activation(window, |this: &mut Shell, window, cx| {
+        if !window.is_window_active() { this.cancel_native_input(cx); }
+    }).detach();
+    let editor_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+    cx.on_blur(&editor_focus, window, |this: &mut Shell, _, cx| this.cancel_native_input(cx)).detach();
+    let mut shell = Shell { model, editor_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
+    shell.pump_read(cx);
+    shell
 }
 
 fn main() -> io::Result<()> {
@@ -513,16 +576,8 @@ fn main() -> io::Result<()> {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() { cx.quit(); }
         }).detach();
-        match cx.open_window(WindowOptions::default(), move |window, cx| cx.new(|cx| {
-            cx.observe_window_activation(window, |this: &mut Shell, window, cx| {
-                if !window.is_window_active() { this.cancel_native_input(cx); }
-            }).detach();
-            let editor_focus = cx.focus_handle();
-            cx.on_blur(&editor_focus, window, |this: &mut Shell, _, cx| this.cancel_native_input(cx)).detach();
-            let mut shell = Shell { model, editor_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
-            shell.pump_read(cx);
-            shell
-        })) {
+        let options = window_options(&model, cx);
+        match cx.open_window(options, move |window, cx| cx.new(|cx| make_shell(model, window, cx))) {
             Ok(_) => cx.activate(true),
             Err(error) => {
                 eprintln!("GPUI window creation failed: {error}");

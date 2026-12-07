@@ -23,6 +23,9 @@ mod composition;
 mod native_text;
 pub use native_text::{NativeText, utf16_to_byte, byte_to_utf16, utf16_range, byte_range};
 mod session;
+mod layout;
+pub use layout::{LayoutPrefs, LayoutPlan, LayoutCommand, WindowSize, LAYOUT_CONTROLS, MAX_WINDOWS};
+use layout::WindowLease;
 use session::{Session, SessionStore, TabState, SplitState};
 pub use composition::{Composition, MAX_PREEDIT_BYTES};
 mod pointer;
@@ -126,6 +129,7 @@ pub enum Action {
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme), SaveSession,
+    Layout(LayoutCommand), NewWindow,
     SetChatMode(ChatMode),
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
@@ -213,6 +217,12 @@ pub struct Model {
     composition: Option<Composition>,
     session: Option<SessionStore>,
     session_status: Text,
+    layout: LayoutPrefs,
+    layout_tools: bool,
+    viewport_width: u16,
+    window_size: Option<WindowSize>,
+    windows: WindowLease,
+    window_notice: Option<Text>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,11 +246,59 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
 
+    pub fn layout_prefs(&self) -> LayoutPrefs { self.layout }
+    pub fn layout_tools_visible(&self) -> bool { self.layout_tools }
+    pub fn layout_plan(&self) -> LayoutPlan {
+        self.layout.plan(self.viewport_width, self.split_axis().filter(|_| self.split_page.is_some()))
+    }
+    pub fn layout_status(&self) -> String {
+        format!("{} {} · {} {} · {} {}%", self.text(Text::Navigation), self.layout.nav_width,
+            self.text(Text::Context), self.layout.context_width, self.text(Text::PrimaryPane), self.layout.primary_share)
+    }
+    pub fn layout_action(&self, command: LayoutCommand) -> Option<Action> {
+        if command == LayoutCommand::ToggleTools { return Some(Action::Layout(command)); }
+        if matches!(command, LayoutCommand::PrimarySmaller | LayoutCommand::PrimaryLarger)
+            && self.split_axis().is_none() { return None; }
+        (self.layout.adjusted(command) != self.layout).then_some(Action::Layout(command))
+    }
+    fn apply_layout(&mut self, command: LayoutCommand) -> bool {
+        if self.layout_action(command).is_none() { return false; }
+        if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
+        else { self.layout = self.layout.adjusted(command); }
+        true
+    }
+    /// Ignore transient zero/invalid geometry. Resize only presentation state,
+    /// never read pages or change buffers. Window bounds are saved explicitly.
+    pub fn observe_viewport(&mut self, width: f64, height: f64) -> bool {
+        let Some((actual, size)) = WindowSize::observed(width, height) else { return false; };
+        let changed = self.viewport_width != actual || self.window_size != Some(size);
+        self.viewport_width = actual;
+        self.window_size = Some(size);
+        changed
+    }
+    pub fn window_size(&self) -> Option<WindowSize> { self.window_size }
+    pub fn window_count(&self) -> usize { self.windows.count() }
+    pub fn window_notice(&self) -> &'static str { self.window_notice.map_or("", |key| self.text(key)) }
+    pub fn can_new_window(&self) -> bool { self.window_count() < MAX_WINDOWS }
+    /// Create an isolated model only on explicit UI request. No dirty content
+    /// or checkpoint writer follows the new window.
+    pub fn fork_window(&self) -> io::Result<Self> {
+        let lease = self.windows.acquire().ok_or_else(|| io::Error::other("window budget exhausted"))?;
+        let mut child = Self::new(self.root.clone())?;
+        child.windows = lease;
+        child.preferences = self.preferences;
+        child.layout = self.layout;
+        child.chat_mode = self.chat_mode;
+        child.enable_background_reads();
+        Ok(child)
+    }
+    pub fn report_window_failure(&mut self) { self.window_notice = Some(Text::WindowFailed); }
+    pub fn clear_window_notice(&mut self) { self.window_notice = None; }
     pub fn session_enabled(&self) -> bool { self.session.is_some() }
     pub fn session_status(&self) -> &'static str { self.text(self.session_status) }
     fn session_page(&self, source: Source, start: usize) -> usize {
@@ -260,7 +318,7 @@ impl Model {
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
             else { self.display.panel };
-        Session { preferences: self.preferences, chat_mode: self.chat_mode, panel,
+        Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
             explorer_start: self.explorer_start, tabs, active, split }
     }
@@ -290,6 +348,9 @@ impl Model {
         self.session_status = Text::SessionReady;
         let Some(state) = state else { return Ok(()); };
         self.preferences = state.preferences;
+        self.layout = state.layout;
+        self.window_size = state.window;
+        if let Some(size) = state.window { self.viewport_width = size.width; }
         self.chat_mode = state.chat_mode;
         for folder in state.expanded { self.expanded[folder] = true; }
         let tree_count = FOLDER_COUNT + self.expanded.iter().filter(|&&open| open).count()*FILES_PER_FOLDER;
@@ -994,6 +1055,8 @@ impl Model {
         self.composition_cancel();
         let (panel, start) = match action {
             Action::SaveSession => return self.save_session(),
+            Action::Layout(command) => return self.apply_layout(command),
+            Action::NewWindow => return false, // effect belongs to the native adapter
             Action::SetChatMode(mode) if self.display.panel == Panel::Chat => {
                 if self.chat_mode == mode { return false; }
                 self.chat_mode = mode;
@@ -1767,12 +1830,66 @@ mod tests {
     }
 
     #[test]
+    fn layout_resize_preserves_visible_page_and_split_identity() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        assert!(m.dispatch(Action::Next));
+        let rows = std::sync::Arc::clone(&m.display().rows);
+        let token = m.source_token();
+        let secondary = m.split_display().map(|p| p.start);
+        assert!(m.observe_viewport(500., 700.));
+        assert_eq!(m.layout_plan().split_axis, Some(SplitAxis::Stacked));
+        assert_eq!(m.split_axis(), Some(SplitAxis::SideBySide));
+        assert!(m.dispatch(Action::Layout(LayoutCommand::PrimaryLarger)));
+        assert_eq!(m.layout_plan().primary_share, 55);
+        assert!(std::sync::Arc::ptr_eq(&rows, &m.display().rows));
+        assert_eq!(m.source_token(), token);
+        assert_eq!(m.split_display().map(|p| p.start), secondary);
+        assert!(m.observe_viewport(1600., 900.));
+        assert_eq!(m.layout_plan().split_axis, Some(SplitAxis::SideBySide));
+        assert!(!m.observe_viewport(1600., 900.));
+        Ok(())
+    }
+
+    #[test]
+    fn forked_window_inherits_only_preferences_and_owns_independent_state() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let dir = tempfile::tempdir()?;
+        m.session = Some(SessionStore::new(dir.path(), &m.root)?);
+        assert!(m.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(m.dispatch(Action::Layout(LayoutCommand::ToggleContext)));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.keyboard_input(token, Key::Insert("private draft")));
+        let child = m.fork_window()?;
+        assert_eq!(child.display().panel, Panel::Overview);
+        assert!(child.tabs().is_empty());
+        assert!(!child.session_enabled());
+        assert_eq!(child.preferences(), m.preferences());
+        assert_eq!(child.layout_prefs(), m.layout_prefs());
+        assert_eq!(m.window_count(), 2);
+        let child2 = child.fork_window()?;
+        let child3 = m.fork_window()?;
+        assert!(!m.can_new_window());
+        assert!(m.fork_window().is_err());
+        drop(child2);
+        assert!(child.can_new_window());
+        drop(child3);
+        drop(child);
+        assert_eq!(m.window_count(), 1);
+        assert!(m.tabs()[0].dirty);
+        Ok(())
+    }
+
+    #[test]
     fn explicit_session_restores_clean_tabs_preferences_and_split() -> io::Result<()> {
         let (temp, mut m) = split_fixture()?;
         let dir = tempfile::tempdir()?;
         m.session = Some(SessionStore::new(dir.path(), &m.root)?);
         assert!(m.dispatch(Action::SetLocale(Locale::Es)));
         assert!(m.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(m.dispatch(Action::Layout(LayoutCommand::NavWider)));
+        assert!(m.dispatch(Action::Layout(LayoutCommand::ToggleContext)));
+        assert!(m.observe_viewport(1300., 780.));
         assert!(m.dispatch(Action::Next));
         assert!(m.dispatch(Action::SetSplit(SplitAxis::Stacked)));
         assert!(m.dispatch(Action::Select(Panel::Explorer)));
@@ -1783,6 +1900,8 @@ mod tests {
         let mut restored = Model::new(temp.path().to_path_buf())?;
         restored.attach_session(dir.path())?;
         assert_eq!(restored.session_snapshot(), original);
+        assert_eq!(restored.layout_prefs(), m.layout_prefs());
+        assert_eq!(restored.window_size(), Some(WindowSize { width: 1300, height: 780 }));
         assert_eq!(restored.session_status, Text::SessionRestored);
         assert_eq!(restored.tabs().len(), 2);
         assert_eq!(restored.split_axis(), Some(SplitAxis::Stacked));

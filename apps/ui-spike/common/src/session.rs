@@ -1,6 +1,6 @@
 //! Explicit opt-in local UI checkpoints, not project storage or recovery.
 //! No path, source contents, query, clipboard, history or credentials are encoded.
-use crate::{ChatMode, Locale, Panel, Preferences, Source, SplitAxis, Theme,
+use crate::{ChatMode, Locale, Panel, Preferences, Source, SplitAxis, Theme, LayoutPrefs, WindowSize,
     FILES_PER_FOLDER, FOLDER_COUNT, MAX_SOURCE_LINES, MAX_TABS, MAX_TREE_ROWS, PAGE_SIZE,
     invalid, regular_dir, regular_file};
 use serde_json::{Value, json};
@@ -16,6 +16,8 @@ pub(crate) struct SplitState { pub axis: SplitAxis, pub source: Source, pub star
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Session {
     pub preferences: Preferences,
+    pub layout: LayoutPrefs,
+    pub window: Option<WindowSize>,
     pub chat_mode: ChatMode,
     pub panel: Panel,
     pub expanded: Vec<usize>,
@@ -52,7 +54,9 @@ fn source(value: &Value) -> io::Result<Source> {
 impl Session {
     fn encode(&self) -> io::Result<Vec<u8>> {
         let value = json!({
-            "version": 1,
+            "version": 2,
+            "layout": [self.layout.nav_width, self.layout.context_width, self.layout.primary_share, self.layout.context_visible, self.layout.top_navigation],
+            "window": self.window.map(|w| [w.width,w.height]),
             "theme": if self.preferences.theme == Theme::Dark { "dark" } else { "light" },
             "locale": if self.preferences.locale == Locale::Es { "es" } else { "en" },
             "chat": if self.chat_mode == ChatMode::Source { "source" } else { "rendered" },
@@ -78,8 +82,29 @@ impl Session {
         const KEYS: [&str; 10] = ["version","theme","locale","chat","panel","expanded",
             "explorer_start","tabs","active","split"];
         let obj = v.as_object().ok_or_else(|| invalid("invalid session object"))?;
-        if obj.len() != KEYS.len() || !KEYS.iter().all(|k| obj.contains_key(*k))
-            || v["version"].as_u64() != Some(1) { return Err(invalid("unsupported session schema")); }
+        let version = v["version"].as_u64().ok_or_else(|| invalid("unsupported session schema"))?;
+        let (layout, window) = match version {
+            1 if obj.len() == KEYS.len() && KEYS.iter().all(|k| obj.contains_key(*k)) => (LayoutPrefs::default(), None),
+            2 if obj.len() == KEYS.len()+2 && KEYS.iter().all(|k| obj.contains_key(*k))
+                && obj.contains_key("layout") && obj.contains_key("window") => {
+                let p = tuple(&v["layout"], 5)?;
+                let nav = number(&p[0], usize::from(u16::MAX)+1)? as u16;
+                let context = number(&p[1], usize::from(u16::MAX)+1)? as u16;
+                let share = number(&p[2], usize::from(u8::MAX)+1)? as u8;
+                let visible = p[3].as_bool().ok_or_else(|| invalid("invalid context visibility"))?;
+                let top = p[4].as_bool().ok_or_else(|| invalid("invalid navigation visibility"))?;
+                let layout = LayoutPrefs::new(nav, context, share, visible, top)
+                    .ok_or_else(|| invalid("invalid session layout"))?;
+                let window = if v["window"].is_null() { None } else {
+                    let p = tuple(&v["window"], 2)?;
+                    let width = number(&p[0], usize::from(u16::MAX)+1)? as u16;
+                    let height = number(&p[1], usize::from(u16::MAX)+1)? as u16;
+                    Some(WindowSize::new(width, height).ok_or_else(|| invalid("invalid session window size"))?)
+                };
+                (layout, window)
+            }
+            _ => return Err(invalid("unsupported session schema")),
+        };
         let theme = match v["theme"].as_str() {
             Some("dark") => Theme::Dark, Some("light") => Theme::Light,
             _ => return Err(invalid("invalid session theme")),
@@ -128,7 +153,7 @@ impl Session {
             if !tabs.iter().any(|t| t.source == source) { return Err(invalid("missing session split tab")); }
             Some(SplitState { axis, source, start: page(&parts[2], MAX_SOURCE_LINES)? })
         };
-        Ok(Self { preferences: Preferences { locale, theme }, chat_mode, panel,
+        Ok(Self { preferences: Preferences { locale, theme }, layout, window, chat_mode, panel,
             expanded, explorer_start, tabs, active, split })
     }
 }
@@ -188,6 +213,7 @@ mod tests {
     fn state() -> Session {
         let src = Source::File { folder: 0, file: 1 };
         Session { preferences: Preferences { locale: Locale::Es, theme: Theme::Dark },
+            layout: LayoutPrefs::default().adjusted(crate::LayoutCommand::NavWider), window: WindowSize::new(1200,800),
             chat_mode: ChatMode::Source, panel: Panel::Source, expanded: vec![0, 3], explorer_start: 100,
             tabs: vec![TabState { source: src, start: 100 }, TabState { source: Source::Large, start: 0 }],
             active: Some(src), split: Some(SplitState { axis: SplitAxis::Stacked, source: Source::Large, start: 0 }) }
@@ -208,7 +234,7 @@ mod tests {
         let data = state().encode()?;
         let base: Value = serde_json::from_slice(&data)?;
         for (key, value) in [
-            ("version", json!(2)), ("theme", json!("bad")), ("expanded", json!([1,1])),
+            ("version", json!(3)), ("theme", json!("bad")), ("expanded", json!([1,1])),
             ("tabs", json!([["large",0],["large",0]])), ("active", json!([0,2])),
             ("split", json!(["stacked",[0,3],0])), ("explorer_start", json!(1)),
             ("tabs", json!([[[FOLDER_COUNT,0],0]])), ("extra", json!(true)),
@@ -218,6 +244,35 @@ mod tests {
             assert!(Session::decode(&serde_json::to_vec(&bad)?).is_err(), "{key}");
         }
         assert!(Session::decode(&vec![b' '; MAX_BYTES as usize+1]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn v1_checkpoint_migrates_to_defaults_and_v2_rejects_bad_dimensions() -> io::Result<()> {
+        let current = state();
+        let mut legacy: Value = serde_json::from_slice(&current.encode()?)?;
+        let obj = legacy.as_object_mut().ok_or_else(|| invalid("object"))?;
+        obj.insert("version".into(), json!(1));
+        obj.remove("layout");
+        obj.remove("window");
+        let migrated = Session::decode(&serde_json::to_vec(&legacy)?)?;
+        assert_eq!(migrated.layout, LayoutPrefs::default());
+        assert_eq!(migrated.window, None);
+        assert_eq!(migrated.tabs, current.tabs);
+        assert_eq!(migrated.split, current.split);
+        let roundtrip = Session::decode(&migrated.encode()?)?;
+        assert_eq!(roundtrip, migrated);
+        let base: Value = serde_json::from_slice(&current.encode()?)?;
+        for (key, value) in [
+            ("layout", json!([0,205,50,true,false])),
+            ("layout", json!([150,205,99,true,false])),
+            ("layout", json!([150,205,50,1,false])),
+            ("window", json!([0,800])), ("window", json!([9000,800])),
+            ("window", json!([1200,-1])), ("window", json!([1200,800,0])),
+        ] {
+            let mut bad = base.clone();
+            bad[key] = value;
+            assert!(Session::decode(&serde_json::to_vec(&bad)?).is_err(), "{key}");
+        }
         Ok(())
     }
     #[test]

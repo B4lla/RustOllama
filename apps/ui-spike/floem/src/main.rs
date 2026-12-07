@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -13,6 +13,8 @@ use floem::{
 use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
 use floem::{ViewId, view::View};
 use floem::kurbo::Point;
+use floem::style::FlexWrap;
+use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -22,6 +24,17 @@ struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Opt
 impl ReadUi {
     fn dispatch(self, action: Action) {
         self.ime_stop();
+        if action == Action::NewWindow {
+            let child = self.model.with(Model::fork_window);
+            match child {
+                Ok(child) => {
+                    self.model.update(|m| m.clear_window_notice());
+                    floem::window::new_window(move |_| shell(child), None);
+                }
+                Err(_) => self.model.update(|m| m.report_window_failure()),
+            }
+            return;
+        }
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
     }
@@ -160,11 +173,12 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
     let model = ui.model;
     button(label(move || model.with(|m| m.text(name)))).action(move || {
         ui.dispatch(action);
-    }).disabled(move || model.with(|m| match action {
+    }).keyboard_navigable().disabled(move || model.with(|m| match action {
         Action::Previous => !m.display().can_previous(),
         Action::Next => !m.display().can_next(),
         Action::OpenLargeSource => !m.can_open_large_source(),
         Action::SaveSession => !m.session_enabled(),
+        Action::Layout(command) => m.layout_action(command).is_none(),
         _ => false,
     })).style(move |s| {
         let (p, selected) = model.with(|m| (m.palette(), match action {
@@ -172,10 +186,12 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
             Action::SetTheme(theme) => m.preferences().theme == theme,
             Action::SetLocale(locale) => m.locale() == locale,
             Action::SetChatMode(mode) => m.chat_mode() == mode,
+            Action::Layout(LayoutCommand::ToggleTools) => m.layout_tools_visible(),
             _ => false,
         }));
         s.background(color(if selected { p.selected } else { p.control })).color(color(p.text))
             .border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64)
+            .focus_visible(|s| s.border_color(color(p.accent)))
             .disabled(|s| s.color(color(p.disabled)))
     })
 }
@@ -489,13 +505,18 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::Source, Action::Select(Panel::Source), ui),
         control(Text::Changes, Action::Select(Panel::Changes), ui),
         control(Text::Terminal, Action::Select(Panel::Terminal), ui),
-    )).style(|s| s.width(NAV_WIDTH as f64).padding(SPACE as f64).row_gap(SPACE_SMALL as f64));
+    )).style(move |s| {
+        let plan = model.with(Model::layout_plan);
+        let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
+        if plan.top_navigation { s.flex_row().flex_wrap(FlexWrap::Wrap).width_full() }
+        else { s.flex_col().width(f64::from(plan.nav_width)) }
+    });
     let toolbar = h_stack((
         control(Text::Previous, Action::Previous, ui),
         control(Text::Next, Action::Next, ui),
         control(Text::Refresh, Action::Refresh, ui),
         control(Text::LargeFixture, Action::OpenLargeSource, ui),
-    )).style(|s| s.column_gap(SPACE as f64));
+    )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE as f64).row_gap(SPACE_SMALL as f64));
     let tabs = dyn_stack(
         move || model.with(|m| if m.display().panel == Panel::Source { m.tabs() } else { Vec::new() }),
         |tab| tab.clone(),
@@ -701,18 +722,19 @@ fn shell(mut model: Model) -> impl IntoView {
             .scroll_to(landing_target(model, true)).scroll_style(|s| s.shrink_to_fit())
             .style(|s| s.flex_grow(1.).min_height(0.).width_full()),
     )).style(move |s| {
-        let s = s.flex_grow(1.).min_width(0.).min_height(0.).padding(SPACE as f64);
-        if model.with(|m| m.split_axis().is_none()) { s.hide() } else { s }
+        let plan = model.with(Model::layout_plan);
+        let s = s.flex_basis(0.).flex_grow(f32::from(100-plan.primary_share)).min_width(0.).min_height(0.).padding(SPACE as f64);
+        if plan.split_axis.is_none() { s.hide() } else { s }
     });
     let primary = v_stack((
         label(move || model.with(|m| m.display().status_for(m.locale()))),
         scroll(v_stack((fixed, sized_stack(ui, false), rows)).style(|s| s.width_full().flex_col().row_gap(0.)))
             .scroll_to(landing_target(model, false)).scroll_style(|s| s.shrink_to_fit())
             .style(|s| s.flex_grow(1.).min_height(0.).width_full()),
-    )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.));
+    )).style(move |s| s.flex_basis(0.).flex_grow(f32::from(model.with(|m| m.layout_plan().primary_share))).min_width(0.).min_height(0.));
     let panes = h_stack((primary, secondary)).style(move |s| {
         let s = s.flex_grow(1.).min_width(0.).min_height(0.).width_full().row_gap(SPACE as f64).column_gap(SPACE as f64);
-        if model.with(|m| m.split_axis()) == Some(SplitAxis::Stacked) { s.flex_col() }
+        if model.with(|m| m.layout_plan().split_axis) == Some(SplitAxis::Stacked) { s.flex_col() }
         else { s.flex_row() }
     });
     let content = v_stack((
@@ -738,7 +760,25 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| format!("{}: {}", m.text(Text::Retained), m.display().rows.len()))),
         label(move || model.with(|m| m.text(Text::NotMeasured))),
         label(move || model.with(|m| m.text(Text::NoProduct))),
-    )).style(|s| s.width(CONTEXT_WIDTH as f64).padding(PADDING as f64).row_gap(SPACE as f64));
+    )).style(move |s| {
+        let width = model.with(|m| m.layout_plan().context_width);
+        let s = s.width(f64::from(width)).flex_shrink(0.).padding(PADDING as f64).row_gap(SPACE as f64);
+        if width == 0 { s.hide() } else { s }
+    });
+    let layout_tools = dyn_stack(
+        move || model.with(|m| if m.layout_tools_visible() { LAYOUT_CONTROLS.to_vec() } else { Vec::new() }),
+        |(id, _, _)| *id,
+        move |(_, name, command)| control(name, Action::Layout(command), ui),
+    ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
+    let layout_summary = label(move || model.with(Model::layout_status)).style(move |s| {
+        if model.with(Model::layout_tools_visible) { s } else { s.hide() }
+    });
+    let body = h_stack((content, details)).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.));
+    let workspace = h_stack((nav, body)).style(move |s| {
+        let s = s.flex_grow(1.).min_height(0.).width_full();
+        if model.with(|m| m.layout_plan().top_navigation) { s.flex_col() } else { s.flex_row() }
+    });
+    let last_viewport = Rc::new(std::cell::Cell::new(None::<(u64,u64)>));
     v_stack((
         h_stack((
             label(move || model.with(|m| m.text(Text::FloemTitle))),
@@ -748,12 +788,26 @@ fn shell(mut model: Model) -> impl IntoView {
             control(Text::Spanish, Action::SetLocale(Locale::Es), ui),
             control(Text::SaveSession, Action::SaveSession, ui),
             label(move || model.with(|m| m.session_status())),
-        )).style(|s| s.padding(PADDING as f64).column_gap(SPACE_SMALL as f64)),
-        h_stack((nav, content, details)).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+            control(Text::LayoutTools, Action::Layout(LayoutCommand::ToggleTools), ui),
+            control(Text::NewWindow, Action::NewWindow, ui),
+            label(move || model.with(Model::window_notice)),
+        )).style(|s| s.padding(PADDING as f64).flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64)),
+        layout_summary,
+        layout_tools,
+        workspace,
         label(move || model.with(|m| m.text(if m.display().panel == Panel::Terminal {
             Text::TerminalOnly
         } else { Text::Offline }))).style(|s| s.padding(SPACE as f64)),
-    )).on_event(EventListener::PointerDown, move |_| { ui.pointer_end(); EventPropagation::Continue })
+    )).on_resize(move |rect| {
+        let width = rect.width(); let height = rect.height();
+        // Do not update the reactive model for repeated layout notifications.
+        if width.is_finite() && height.is_finite() && width >= 1. && height >= 1. {
+            let rounded = (width.round() as u64, height.round() as u64);
+            if last_viewport.replace(Some(rounded)) != Some(rounded) {
+                model.update(|m| { m.observe_viewport(width, height); });
+            }
+        }
+    }).on_event(EventListener::PointerDown, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerUp, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerLeave, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::WindowLostFocus, move |_| { ui.pointer_end(); ui.ime_stop(); EventPropagation::Continue })
@@ -765,6 +819,7 @@ fn shell(mut model: Model) -> impl IntoView {
 
 fn main() -> io::Result<()> {
     let model = model_from_args()?;
-    floem::launch(move || shell(model));
+    let config = model.window_size().map(|s| floem::window::WindowConfig::default().size((f64::from(s.width), f64::from(s.height))));
+    floem::Application::new().window(move |_| shell(model), config).run();
     Ok(())
 }

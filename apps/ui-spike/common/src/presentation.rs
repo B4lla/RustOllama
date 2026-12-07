@@ -52,6 +52,7 @@ pub enum Text {
     English,
     Spanish,
     CloseTab,
+    LayoutTools, ToggleNavigation, ToggleContext, NavNarrower, NavWider, ContextNarrower, ContextWider, PrimarySmaller, PrimaryLarger, ResetLayout, Navigation, PrimaryPane, NewWindow, WindowFailed,
     SaveSession, SessionDisabled, SessionReady, SessionRestored, SessionPartial,
     SessionSaved, SessionDirty, SessionBusy, SessionFull, SessionFailed,
     OverviewHelp,
@@ -221,6 +222,34 @@ impl Text {
             (Self::English, Locale::Es) => "Inglés",
             (Self::Spanish, Locale::En) => "Spanish",
             (Self::Spanish, Locale::Es) => "Español",
+            (Self::LayoutTools, Locale::En) => "Layout",
+            (Self::LayoutTools, Locale::Es) => "Diseño",
+            (Self::ToggleNavigation, Locale::En) => "Toggle navigation",
+            (Self::ToggleNavigation, Locale::Es) => "Cambiar navegación",
+            (Self::ToggleContext, Locale::En) => "Toggle context",
+            (Self::ToggleContext, Locale::Es) => "Mostrar/ocultar contexto",
+            (Self::NavNarrower, Locale::En) => "Navigation −",
+            (Self::NavNarrower, Locale::Es) => "Navegación −",
+            (Self::NavWider, Locale::En) => "Navigation +",
+            (Self::NavWider, Locale::Es) => "Navegación +",
+            (Self::ContextNarrower, Locale::En) => "Context −",
+            (Self::ContextNarrower, Locale::Es) => "Contexto −",
+            (Self::ContextWider, Locale::En) => "Context +",
+            (Self::ContextWider, Locale::Es) => "Contexto +",
+            (Self::PrimarySmaller, Locale::En) => "Primary −",
+            (Self::PrimarySmaller, Locale::Es) => "Principal −",
+            (Self::PrimaryLarger, Locale::En) => "Primary +",
+            (Self::PrimaryLarger, Locale::Es) => "Principal +",
+            (Self::ResetLayout, Locale::En) => "Reset layout",
+            (Self::ResetLayout, Locale::Es) => "Restablecer diseño",
+            (Self::Navigation, Locale::En) => "Navigation",
+            (Self::Navigation, Locale::Es) => "Navegación",
+            (Self::PrimaryPane, Locale::En) => "Primary",
+            (Self::PrimaryPane, Locale::Es) => "Principal",
+            (Self::NewWindow, Locale::En) => "New window",
+            (Self::NewWindow, Locale::Es) => "Nueva ventana",
+            (Self::WindowFailed, Locale::En) => "Cannot open another window",
+            (Self::WindowFailed, Locale::Es) => "No se pudo abrir otra ventana",
             (Self::SaveSession, Locale::En) => "Save layout",
             (Self::SaveSession, Locale::Es) => "Guardar diseño",
             (Self::SessionDisabled, Locale::En) => "Session storage off",
@@ -402,7 +431,7 @@ mod tests {
     }
     #[test]
     fn catalog_has_nonempty_strings_in_both_languages() {
-        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::FoldedLines, Text::LexicalLimited, Text::LoadingPage, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ChatCopy, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
+        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::LayoutTools, Text::ToggleNavigation, Text::ToggleContext, Text::NavNarrower, Text::NavWider, Text::ContextNarrower, Text::ContextWider, Text::PrimarySmaller, Text::PrimaryLarger, Text::ResetLayout, Text::Navigation, Text::PrimaryPane, Text::NewWindow, Text::WindowFailed, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::FoldedLines, Text::LexicalLimited, Text::LoadingPage, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ChatCopy, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
             assert!(!key.get(Locale::En).is_empty());
             assert!(!key.get(Locale::Es).is_empty());
         }
