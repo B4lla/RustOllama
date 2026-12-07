@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -10,7 +10,8 @@ use floem::{
     views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack, virtual_stack, VirtualDirection, VirtualItemSize, VirtualVector},
     text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight},
 };
-use std::{io, sync::Arc, ops::Range};
+use std::{cell::RefCell, io, sync::Arc, ops::Range};
+use floem::kurbo::Point;
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -62,6 +63,44 @@ fn fixed_rows(model: &Model) -> bool {
 fn fixed_width(model: &Model) -> f64 {
     let count = model.display().rows.iter().map(|r| r.text.chars().count()).max().unwrap_or(0);
     (count as f64 * 12. + 32.).max(200.)
+}
+
+// The page Arc is shared. Only the items requested by VirtualStack are
+// cloned, with the same explicit geometry used by the row renderer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SizedRow { row: Row, geometry: RowGeometry }
+struct SizedRows { rows: Arc<Vec<Row>>, panel: Panel, mode: ChatMode }
+impl VirtualVector<SizedRow> for SizedRows {
+    fn total_len(&self) -> usize { self.rows.len() }
+    fn slice(&mut self, range: Range<usize>) -> impl Iterator<Item = SizedRow> {
+        let start = range.start.min(self.rows.len());
+        let end = range.end.min(self.rows.len()).max(start);
+        let panel = self.panel;
+        let mode = self.mode;
+        self.rows[start..end].iter().filter_map(move |row| {
+            row_geometry(row, panel, mode).map(|geometry| SizedRow { row: row.clone(), geometry })
+        })
+    }
+}
+fn pane(model: &Model, secondary: bool) -> Option<&Display> {
+    if secondary { model.split_display() } else { Some(model.display()) }
+}
+fn sized_width(model: &Model, secondary: bool) -> Option<u32> {
+    virtual_page_width(pane(model, secondary)?, model.chat_mode())
+}
+fn sized_rows(model: &Model, secondary: bool) -> SizedRows {
+    let page = pane(model, secondary);
+    let mode = model.chat_mode();
+    let rows = page.filter(|p| virtual_page_width(p, mode).is_some())
+        .map_or_else(|| Arc::new(Vec::new()), |p| Arc::clone(&p.rows));
+    SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode }
+}
+fn landing_target(model: RwSignal<Model>, secondary: bool) -> impl Fn() -> Option<Point> {
+    let tracker = RefCell::new(PageLanding::default());
+    move || {
+        let landing = model.with(|m| tracker.borrow_mut().observe(pane(m, secondary)));
+        landing.map(|landing| Point::new(0., if landing == Landing::Bottom { 1_000_000_000. } else { 0. }))
+    }
 }
 
 fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
@@ -184,7 +223,7 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
     )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
 }
 
-fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: ReadUi) -> impl IntoView {
+fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: ReadUi, unwrapped: bool) -> impl IntoView {
     let model = ui.model;
     let number = format!("{:05}", code.number);
     let toggle = match (code.fold_end, code.collapsed) {
@@ -215,7 +254,8 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
                 let style_span = span.clone();
                 label(move || span.text.clone()).style(move |s| {
                     let (fg,bg) = style_span.colors(model.with(|m| m.palette()));
-                    s.color(color(fg)).background(color(bg))
+                    let s = s.color(color(fg)).background(color(bg));
+                    if unwrapped { s.text_clip() } else { s }
                 })
             },
         ).style(|s| s.flex_row().min_width(0.)),
@@ -224,6 +264,65 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
         label(move || model.with(|m| m.text(Text::LexicalLimited)))
             .style(move |s| if limited { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
     )).style(|s| s.column_gap(SPACE_SMALL as f64).padding(SPACE_SMALL as f64))
+}
+
+fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi) -> impl IntoView {
+    let model = ui.model;
+    let role = message.role;
+    let expected = message.source.clone();
+    let lines: Vec<String> = raw_lines(&message.source).map(str::to_owned).collect();
+    v_stack((
+        h_stack((
+            label(move || model.with(|m| format!("{} · {}", role.label(m.locale()), index+1)))
+                .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
+            button(label(move || model.with(|m| m.text(Text::ChatCopy)))).action(move || {
+                if let Some(text) = model.with(|m| m.chat_copy(index, &expected)) {
+                    let _ = Clipboard::set_contents(text);
+                }
+            }).style(move |s| {
+                let p = model.with(|m| m.palette());
+                s.background(color(p.control)).color(color(p.text)).padding(SPACE_SMALL as f64)
+                    .border_radius(CONTROL_RADIUS as f64)
+            }),
+        )).style(|s| s.height(RAW_HEADER_HEIGHT as f64).min_height(RAW_HEADER_HEIGHT as f64)
+            .max_height(RAW_HEADER_HEIGHT as f64).items_center().column_gap(SPACE as f64)),
+        dyn_stack(
+            move || lines.iter().cloned().enumerate().collect::<Vec<_>>(),
+            |(i, _)| *i,
+            move |(_, line)| label(move || line.clone()).style(|s| {
+                s.height(RAW_LINE_HEIGHT as f64).min_height(RAW_LINE_HEIGHT as f64)
+                    .max_height(RAW_LINE_HEIGHT as f64).text_clip()
+            }),
+        ).style(|s| s.flex_col().width_full().row_gap(0.)),
+    )).style(|s| s.flex_col().width_full().padding(RAW_PADDING as f64).row_gap(0.))
+}
+
+fn sized_stack(ui: ReadUi, secondary: bool) -> impl IntoView {
+    let model = ui.model;
+    virtual_stack(
+        VirtualDirection::Vertical,
+        VirtualItemSize::Fn(Box::new(|item: &SizedRow| f64::from(item.geometry.height))),
+        move || model.with(|m| sized_rows(m, secondary)),
+        |item| item.clone(),
+        move |item| {
+            let row = item.row;
+            let height = f64::from(item.geometry.height);
+            let body = if let Some(code) = row.code {
+                code_line(code, if secondary { None } else { row.fold_action },
+                    if secondary { None } else { row.action }, ui, true).into_any()
+            } else if let Some(message) = row.chat {
+                raw_chat_row(message, row.index, ui).into_any()
+            } else {
+                label(move || row.text.clone()).style(|s| s.padding(SPACE_SMALL as f64).text_clip()).into_any()
+            };
+            v_stack((body,)).style(move |s| s.height(height).min_height(height).max_height(height)
+                .width_full().row_gap(0.))
+        },
+    ).style(move |s| {
+        if let Some(width) = model.with(|m| sized_width(m, secondary)) {
+            s.flex_col().width_full().min_width(f64::from(width)).font_size(14.).row_gap(0.)
+        } else { s.hide() }
+    })
 }
 
 fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
@@ -385,11 +484,11 @@ fn shell(mut model: Model) -> impl IntoView {
         if model.with(|m| m.display().panel == Panel::Chat) { s.column_gap(SPACE_SMALL as f64) } else { s.hide() }
     });
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) { Vec::new() } else { m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
         move |(row, mode)| {
             if let Some(code) = row.code {
-                code_line(code, row.fold_action, row.action, ui).into_any()
+                code_line(code, row.fold_action, row.action, ui, false).into_any()
             } else if let Some(action) = row.action {
                 button(row.text).action(move || {
                     ui.dispatch(action);
@@ -471,11 +570,11 @@ fn shell(mut model: Model) -> impl IntoView {
         } else { s.hide() }
     });
     let secondary_rows = dyn_stack(
-        move || model.with(|m| m.split_display().map_or_else(Vec::new, |p| p.rows.as_ref().clone())),
+        move || model.with(|m| if sized_width(m, true).is_some() { Vec::new() } else { m.split_display().map_or_else(Vec::new, |p| p.rows.as_ref().clone()) }),
         |row| row.clone(),
         move |row| {
             if let Some(code) = row.code {
-                code_line(code, None, None, ui).into_any()
+                code_line(code, None, None, ui, false).into_any()
             } else {
                 label(move || row.text.clone()).style(|s| s.padding(SPACE as f64)).into_any()
             }
@@ -489,14 +588,18 @@ fn shell(mut model: Model) -> impl IntoView {
             search_button(Text::Next, |m| m.split_action(SplitCommand::Next), ui),
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.status_for(m.locale())))),
-        scroll(secondary_rows).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+        scroll(v_stack((sized_stack(ui, true), secondary_rows)).style(|s| s.width_full().row_gap(0.)))
+            .scroll_to(landing_target(model, true)).scroll_style(|s| s.shrink_to_fit())
+            .style(|s| s.flex_grow(1.).min_height(0.).width_full()),
     )).style(move |s| {
         let s = s.flex_grow(1.).min_width(0.).min_height(0.).padding(SPACE as f64);
         if model.with(|m| m.split_axis().is_none()) { s.hide() } else { s }
     });
     let primary = v_stack((
         label(move || model.with(|m| m.display().status_for(m.locale()))),
-        scroll(v_stack((fixed, rows)).style(|s| s.width_full().flex_col())).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
+        scroll(v_stack((fixed, sized_stack(ui, false), rows)).style(|s| s.width_full().flex_col().row_gap(0.)))
+            .scroll_to(landing_target(model, false)).scroll_style(|s| s.shrink_to_fit())
+            .style(|s| s.flex_grow(1.).min_height(0.).width_full()),
     )).style(|s| s.flex_grow(1.).min_width(0.).min_height(0.));
     let panes = h_stack((primary, secondary)).style(move |s| {
         let s = s.flex_grow(1.).min_width(0.).min_height(0.).width_full().row_gap(SPACE as f64).column_gap(SPACE as f64);

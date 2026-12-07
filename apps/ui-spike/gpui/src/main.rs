@@ -1,14 +1,15 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args};
-use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, WeakEntity, ClickEvent, list};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing};
+use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list};
 use std::{cell::Cell, io, rc::Rc, sync::Arc};
 
 struct PaneList {
     state: ListState,
+    landing: PageLanding,
     page: Option<(Panel, usize, Option<String>, Arc<Vec<ai_ui_spike_common::Row>>, ChatMode, Locale)>,
 }
 impl PaneList {
-    fn new() -> Self { Self { state: ListState::new(0, ListAlignment::Top, px(120.)), page: None } }
+    fn new() -> Self { Self { state: ListState::new(0, ListAlignment::Top, px(120.)), landing: PageLanding::default(), page: None } }
     fn prepare(&mut self, page: &Display, mode: ChatMode, locale: Locale) {
         let same_location = self.page.as_ref().is_some_and(|(panel,start,name,_,_,_)|
             *panel == page.panel && *start == page.start && *name == page.source_name);
@@ -16,9 +17,12 @@ impl PaneList {
             Arc::ptr_eq(rows, &page.rows) && *old_mode == mode && *old_locale == locale);
         if !same_location { self.state.reset(page.rows.len()); }
         else if !unchanged { self.state.splice(0..self.state.item_count(), page.rows.len()); }
+        if let Some(landing) = self.landing.observe(Some(page)) {
+            self.state.scroll_to(ListOffset { item_ix: if landing == Landing::Bottom { page.rows.len() } else { 0 }, offset_in_item: px(0.) });
+        }
         self.page = Some((page.panel, page.start, page.source_name.clone(), Arc::clone(&page.rows), mode, locale));
     }
-    fn clear(&mut self) { if self.page.take().is_some() { self.state.reset(0); } }
+    fn clear(&mut self) { let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
 }
 
 struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secondary: PaneList }

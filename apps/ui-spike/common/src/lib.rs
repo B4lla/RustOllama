@@ -23,6 +23,8 @@ mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
 mod chat_index;
 mod source_index;
+mod viewport;
+pub use viewport::{RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, SOURCE_ROW_HEIGHT, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING};
 use source_index::SourceIndex;
 mod read_queue;
 pub use read_queue::{ReadRequest, ReadCompletion};
