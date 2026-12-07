@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: ampliar lexer acotado a prefijos de literales byte/C/raw, identificadores raw y fracciones/exponentes/radix sin confundir rangos; deduplicar cortes de grapheme y fusionar spans de estado idéntico sin cruzar caret. Tres tests escritos, no ejecutados.
+- [ ] **Residual de lexer:** validar fixtures, resaltado y geometría nativa; AST/LSP, validación semántica y rendimiento medido pendientes.
+
 - [x] F00a UI: índice compacto de offsets de línea para buffers editables, acceso directo por página, omitir filas plegadas antes de asignación, conteo y posición de línea indexados; reconstrucción en cambios/undo/redo/discard. Dos tests escritos, no ejecutados.
 - [ ] **Residual de rendimiento:** medir coste de reconstrucción, memoria (hasta ~256 KiB de offsets por buffer) y latencia de render; validar CRLF y líneas vacías en ambos candidatos.
 

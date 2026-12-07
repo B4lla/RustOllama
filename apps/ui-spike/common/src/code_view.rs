@@ -61,6 +61,43 @@ fn keyword(s: &str) -> bool {
 fn ident(c: char) -> bool { c == '_' || c.is_alphanumeric() }
 fn char_at(s: &str, at: usize) -> Option<char> { s.get(at..)?.chars().next() }
 
+/// Recognize bounded raw string openers, including byte and C-string prefixes.
+/// The original token range includes the prefix and all matching hash markers.
+fn raw_prefix(bytes:&[u8])->Option<(usize,usize)>{
+    let prefix=usize::from(matches!(bytes.first(),Some(b'b'|b'c')));
+    let (length,hashes)=raw_start(bytes.get(prefix..)?)?;
+    Some((prefix+length,hashes))
+}
+fn digit_run(bytes:&[u8],mut at:usize,radix:u32)->usize{
+    while let Some(&b)=bytes.get(at){
+        if b!=b'_'&&!(b as char).is_digit(radix){break;}
+        at+=1;
+    }
+    at
+}
+/// Numeric decoration only. Do not consume range operators or field access;
+/// do not claim that a suffix or a partial literal is valid Rust.
+fn number_end(bytes:&[u8],start:usize)->usize{
+    let radix=if bytes.get(start)==Some(&b'0'){
+        match bytes.get(start+1){Some(b'x')=>16,Some(b'o')=>8,Some(b'b')=>2,_=>10}
+    }else{10};
+    let mut at=if radix==10{digit_run(bytes,start,10)}else{digit_run(bytes,start+2,radix)};
+    if radix==10{
+        if bytes.get(at)==Some(&b'.')&&bytes.get(at+1).is_some_and(u8::is_ascii_digit){
+            at=digit_run(bytes,at+1,10);
+        }
+        if matches!(bytes.get(at),Some(b'e'|b'E')){
+            let mut first=at+1;
+            if matches!(bytes.get(first),Some(b'+'|b'-')){first+=1;}
+            if bytes.get(first).is_some_and(u8::is_ascii_digit){
+                at=digit_run(bytes,first,10);
+            }
+        }
+    }
+    while bytes.get(at).is_some_and(|b|b.is_ascii_alphanumeric()||*b==b'_'){at+=1;}
+    at
+}
+
 impl Syntax {
     pub(crate) fn build(text: &str) -> Self {
         Self::scan(text).unwrap_or_else(|| Self { limited: true, ..Self::default() })
@@ -90,12 +127,25 @@ impl Syntax {
                 }
                 if depth != 0 { return None; }
                 kind = CodeKind::Comment;
-            } else if c == 'r' && raw_start(&bytes[i..]).is_some() {
-                let (prefix, hashes) = raw_start(&bytes[i..])?;
-                i += prefix;
-                let end = format!("\"{}", "#".repeat(hashes));
-                i += text[i..].find(&end)? + end.len();
-                kind = CodeKind::String;
+            } else if let Some((prefix,hashes))=raw_prefix(&bytes[i..]){
+                i+=prefix;
+                let end=format!("\"{}","#".repeat(hashes));
+                i+=text[i..].find(&end)?+end.len();
+                kind=CodeKind::String;
+            } else if matches!(c,'b'|'c')&&bytes.get(i+1)==Some(&b'"'){
+                i=quoted_end(text,i+1,'"')?;
+                kind=CodeKind::String;
+            } else if c=='b'&&bytes.get(i+1)==Some(&b'\''){
+                i=quoted_end(text,i+1,'\'')?;
+                kind=CodeKind::String;
+            } else if c=='r'&&bytes[i..].starts_with(b"r#")&&char_at(text,i+2).is_some_and(|ch|ident(ch)&&!ch.is_numeric()){
+                // Raw identifiers are deliberately plain, even if the body
+                // is a reserved keyword (r#type, r#match).
+                i+=2;
+                while let Some(ch)=char_at(text,i){
+                    if !ident(ch){break;}
+                    i+=ch.len_utf8();
+                }
             } else if c == '"' {
                 i = quoted_end(text, i, '"')?;
                 kind = CodeKind::String;
@@ -111,12 +161,8 @@ impl Syntax {
                     else { i += 1; }
                 } else { i += 1; }
             } else if c.is_ascii_digit() {
-                i += 1;
-                while let Some(ch) = char_at(text, i) {
-                    if !ch.is_ascii_alphanumeric() && ch != '_' { break; }
-                    i += ch.len_utf8();
-                }
-                kind = CodeKind::Number;
+                i=number_end(bytes,i);
+                kind=CodeKind::Number;
             } else if ident(c) {
                 i += c.len_utf8();
                 while let Some(ch) = char_at(text, i) {
@@ -202,13 +248,17 @@ impl Syntax {
         if let Some(r) = &range { cuts.extend([r.start.clamp(start,end), r.end.clamp(start,end)]); }
         for r in matches { cuts.extend([r.start.clamp(start,end), r.end.clamp(start,end)]); }
         if let Some(h) = caret { cuts.push(h); }
+        // Remove duplicate boundaries before grapheme lookup (selection,
+        // matches and lexical tokens often share endpoints).
+        cuts.sort_unstable();
+        cuts.dedup();
         // Do not shape half of a grapheme in different toolkit spans.
         // Partial search/lexical boundaries remain exact in the model; the
         // visual cluster takes the conservative style covering its start.
         for cut in &mut cuts { *cut = start + crate::unicode::floor(value, *cut-start); }
         cuts.sort_unstable();
         cuts.dedup();
-        let mut spans = Vec::new();
+        let mut spans:Vec<CodeSpan> = Vec::new();
         let caret_span = || CodeSpan { text: "│".into(), kind: CodeKind::Plain, selected: false, matched: false, caret: true };
         let mut token_index = 0;
         let mut match_index = 0;
@@ -221,7 +271,11 @@ impl Syntax {
             let selected = range.as_ref().is_some_and(|r| r.start <= a && b <= r.end);
             let matched = matches.get(match_index).is_some_and(|r| r.start <= a && b <= r.end);
             if let Some(s) = value.get(a-start..b-start) {
-                spans.push(CodeSpan { text: s.to_owned(), kind, selected, matched, caret: false });
+                // A caret is a distinct fragment and never merged away.
+                if let Some(last)=spans.last_mut().filter(|last|
+                    !last.caret&&last.kind==kind&&last.selected==selected&&last.matched==matched){
+                    last.text.push_str(s);
+                }else{spans.push(CodeSpan{text:s.to_owned(),kind,selected,matched,caret:false});}
             }
         }
         if caret == Some(end) { spans.push(caret_span()); }
@@ -248,6 +302,39 @@ fn quoted_end(text: &str, at: usize, quote: char) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prefixed_literals_and_raw_identifiers_do_not_create_false_folds(){
+        let text="fn x() {\n let r#type = br#\"a\" } { b\"#;\n let z = cr#\"c\" { d\"#;\n let x = b'{' ; let y = c\"}\";\n}\n";
+        let s=Syntax::build(text);
+        assert!(!s.limited);
+        assert_eq!(s.fold(1),Some(Fold{start:1,end:4}));
+        let strings=s.tokens.iter().filter(|t|t.kind==CodeKind::String).map(|t|&text[t.bytes.clone()]).collect::<Vec<_>>();
+        assert_eq!(strings,vec!["br#\"a\" } { b\"#","cr#\"c\" { d\"#","b'{'","c\"}\""]);
+        assert!(!s.tokens.iter().any(|t|t.kind==CodeKind::Keyword&&&text[t.bytes.clone()]=="type"));
+        assert!(Syntax::build("br#\"unterminated").limited);
+    }
+    #[test]
+    fn numbers_include_fraction_exponent_and_suffix_without_eating_operators(){
+        let text="0xff_u8 0b1010 0o17 1.25e-3f64 1..=2 3.field 4E+2 42usize 5.0";
+        let s=Syntax::build(text);
+        let numbers=s.tokens.iter().filter(|t|t.kind==CodeKind::Number).map(|t|&text[t.bytes.clone()]).collect::<Vec<_>>();
+        assert_eq!(numbers,vec!["0xff_u8","0b1010","0o17","1.25e-3f64","1","2","3","4E+2","42usize","5.0"]);
+        let line=s.line(1,0,text,None,&[],&[]);
+        assert_eq!(line.spans.iter().map(|s|s.text.as_str()).collect::<String>(),text);
+    }
+    #[test]
+    fn adjacent_same_style_fragments_merge_but_never_cross_caret_or_selection(){
+        let text="abcd";
+        let s=Syntax::build(text);
+        let line=s.line(1,0,text,None,&[0..1,1..2,2..3,3..4],&[]);
+        assert_eq!(line.spans.len(),1);
+        assert_eq!(line.spans[0].text,text);
+        assert!(line.spans[0].matched);
+        let line=s.line(1,0,text,Some(Selection{anchor:1,head:3}),&[0..1,1..2,2..3,3..4],&[]);
+        assert_eq!(line.spans.iter().filter(|s|!s.caret).map(|s|s.text.as_str()).collect::<String>(),text);
+        assert_eq!(line.spans.iter().filter(|s|s.caret).count(),1);
+        assert!(line.spans.iter().any(|s|s.selected&&s.matched&&s.text=="bc"));
+    }
     #[test]
     fn lexical_ranges_preserve_text_and_ignore_braces_in_strings_and_comments() {
         let text = "fn main() {\n  let n = 42; /* { */\n  let x = r#\"}\"#;\n}\n";
