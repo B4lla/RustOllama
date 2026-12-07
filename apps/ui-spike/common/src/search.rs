@@ -1,5 +1,6 @@
 //! Bounded literal search over a single buffer revision.
 use super::{EditError, Locale, Text};
+use std::sync::atomic::AtomicBool;
 
 pub const MAX_QUERY_BYTES: usize = 256;
 pub const MAX_MATCHES: usize = 1024;
@@ -31,21 +32,33 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    pub fn new(text: &str, query: &str, generation: u64) -> Result<Self, EditError> {
+    pub(crate) fn validate_query(query: &str) -> Result<(), EditError> {
         if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.chars().any(char::is_control) {
             return Err(EditError::InvalidQuery);
         }
+        Ok(())
+    }
+    pub fn new(text: &str, query: &str, generation: u64) -> Result<Self, EditError> {
+        Self::new_cancel(text, query, generation, None)
+    }
+    pub fn new_cancel(text: &str, query: &str, generation: u64, cancel: Option<&AtomicBool>) -> Result<Self, EditError> {
+        Self::validate_query(query)?;
+        let check = || crate::chat_index::check_cancel(cancel).map_err(|_| EditError::Stale);
+        check()?;
         let mut matches = Vec::new();
         let mut total = 0;
         for (index, line) in text.split_terminator('\n').enumerate() {
+            check()?;
             let line = line.strip_suffix('\r').unwrap_or(line);
             for (start, value) in line.match_indices(query) {
+                check()?;
                 total += 1;
                 if matches.len() < MAX_MATCHES {
                     matches.push(Match { line: index + 1, start, end: start + value.len() });
                 }
             }
         }
+        check()?;
         Ok(Self { query: query.to_owned(), generation, matches, total, selected: 0 })
     }
     pub fn current(&self) -> Option<Match> { self.matches.get(self.selected).copied() }
@@ -89,6 +102,12 @@ mod tests {
         assert_eq!(line_count("a\n\n"), 2);
         assert_eq!(line_count(""), 0);
         Ok(())
+    }
+    #[test]
+    fn cancelled_search_returns_no_result_even_for_empty_text() {
+        let flag = AtomicBool::new(true);
+        assert!(matches!(Search::new_cancel("", "x", 1, Some(&flag)), Err(EditError::Stale)));
+        assert!(matches!(Search::new_cancel("x\nx", "x", 1, Some(&flag)), Err(EditError::Stale)));
     }
     #[test]
     fn reject_invalid_queries() {

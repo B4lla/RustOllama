@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
 
@@ -94,7 +95,7 @@ pub use viewport::{RowGeometry, row_geometry, virtual_page_width, raw_lines, Pag
 use source_index::SourceIndex;
 mod read_queue;
 pub use read_queue::{ReadRequest, ReadCompletion};
-use read_queue::{ReadQueue, ReadStore, SourceWork};
+use read_queue::{ReadQueue, ReadStore, SourceWork, HistoryKey, HistoryWork, HistoryResult};
 use std::sync::atomic::AtomicBool;
 use chat_index::ChatIndex;
 mod terminal;
@@ -321,7 +322,7 @@ pub struct Model {
     // Physical row, not a file ordinal or projected row index.
     diff_focus: Option<usize>,
     diff_context_collapsed: bool,
-    chat: Option<ChatIndex>,
+    chat: Option<Arc<ChatIndex>>,
     chat_generation: u64,
     chat_mode: ChatMode,
     chat_review: Option<ChatReview>,
@@ -345,12 +346,14 @@ pub struct Model {
     browser:BrowserState,
     audit:AuditState,
     visual_lines:Vec<VisualLine>,
-    terminal_index: Option<TerminalIndex>,
+    terminal_index: Option<Arc<TerminalIndex>>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
     terminal_view: Option<Display>,
     terminal_search: Option<search::Search>,
     terminal_search_generation: u64,
+    terminal_search_failed: bool,
+    history_pending: Option<HistoryKey>,
     terminal_draft: String,
     terminal_selection: Option<(usize,usize)>,
     terminal_extend: bool,
@@ -390,7 +393,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -411,7 +414,7 @@ impl Model {
     }
     fn clear_terminal_state(&mut self) {
         self.terminal_view = None;
-        self.terminal_search = None;
+        self.clear_terminal_search();
         self.terminal_draft.clear();
         self.terminal_selection = None;
         self.terminal_extend = false;
@@ -440,13 +443,20 @@ impl Model {
     }
     pub fn terminal_status(&self) -> String {
         if self.terminal_token().is_none() { return String::new(); }
-        let count = self.terminal_index.as_ref().map_or(0,TerminalIndex::count);
+        let count = self.terminal_index.as_deref().map_or(0,TerminalIndex::count);
         let selected = self.terminal_bounds().map_or(0,|(a,b)| b-a+1);
         format!("{}: {count} · {}: {selected}", self.text(Text::Rows),self.text(Text::TerminalSelected))
     }
     pub fn terminal_draft(&self) -> &str { &self.terminal_draft }
     pub fn terminal_search_status(&self) -> String {
+        if matches!(self.history_pending, Some(HistoryKey::Terminal(..))) { return self.text(Text::HistorySearching).into(); }
+        if self.terminal_search_failed { return self.text(Text::ChatSearchFailed).into(); }
         self.terminal_search.as_ref().map_or_else(String::new,|s| s.status_for(self.locale()))
+    }
+    fn clear_terminal_search(&mut self) {
+        if matches!(self.history_pending, Some(HistoryKey::Terminal(..))) { self.cancel_history_search(); }
+        self.terminal_search = None;
+        self.terminal_search_failed = false;
     }
     pub fn terminal_focus_row(&self) -> Option<usize> {
         self.terminal_token()?;
@@ -473,7 +483,8 @@ impl Model {
             TerminalCommand::Last => token.start != index.last_start(),
             TerminalCommand::ClearSelection => self.terminal_selection.is_some(),
             TerminalCommand::ToggleRange => !self.display.rows.is_empty(),
-            TerminalCommand::ClearSearch => self.terminal_search.is_some() || !self.terminal_draft.is_empty(),
+            TerminalCommand::ClearSearch => self.terminal_search.is_some() || self.terminal_search_failed ||
+                matches!(self.history_pending, Some(HistoryKey::Terminal(..))) || !self.terminal_draft.is_empty(),
             TerminalCommand::Step { search,selected,forward:_ } => self.terminal_search.as_ref().is_some_and(|s|
                 s.generation == search && s.selected == selected && s.matches.len()>1),
             TerminalCommand::Row { index,.. } => self.display.rows.iter().any(|r| r.index == index)
@@ -485,20 +496,37 @@ impl Model {
         let s = self.terminal_search.as_ref()?;
         self.terminal_action(TerminalCommand::Step { search:s.generation,selected:s.selected,forward })
     }
-    /// Search is explicit, case-sensitive, bounded, and operates only on the
-    /// already indexed plain recording; it never starts a filesystem read.
+    /// Explicit bounded literal search. Native mode uses the shared worker;
+    /// the visible recording and selection remain usable while it runs.
     pub fn terminal_find(&mut self, token: TerminalToken, query: &str) -> Result<(), EditError> {
         if self.terminal_token() != Some(token) { return Err(EditError::Stale); }
+        search::Search::validate_query(query)?;
         let generation = self.terminal_search_generation.checked_add(1).ok_or(EditError::Limit)?;
-        let s = search::Search::new(self.terminal_index.as_ref().ok_or(EditError::Missing)?.plain(),query,generation)?;
-        let target = s.current().map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE);
+        let index = Arc::clone(self.terminal_index.as_ref().ok_or(EditError::Missing)?);
+        self.clear_terminal_search();
         self.terminal_search_generation = generation;
         self.terminal_draft = query.to_owned();
-        self.terminal_search = Some(s);
+        if self.background_reads {
+            let key = HistoryKey::Terminal(token, generation);
+            let work = HistoryWork::Terminal { token, revision: generation, index, query: query.to_owned() };
+            if self.reads.enqueue(self.root.clone(), token.start, ReadStore::History(work)).is_err() {
+                self.terminal_search_failed = true;
+                self.rebuild_terminal_view();
+                return Err(EditError::Limit);
+            }
+            self.history_pending = Some(key);
+            self.rebuild_terminal_view();
+        } else {
+            self.accept_terminal_search(search::Search::new(index.plain(),query,generation)?);
+        }
+        Ok(())
+    }
+    fn accept_terminal_search(&mut self, result: search::Search) {
+        let target = result.current().map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE);
+        self.terminal_search = Some(result);
         if let Some(start) = target.filter(|&start| start != self.display.start) {
             self.update_display(Panel::Terminal,start,false);
         } else { self.rebuild_terminal_view(); }
-        Ok(())
     }
     pub fn terminal_key(&mut self, token: TerminalToken, key: Key<'_>) -> bool {
         if self.terminal_token() != Some(token) { return false; }
@@ -506,18 +534,22 @@ impl Model {
             Key::Insert(value) | Key::Paste(value) => {
                 if value.chars().any(char::is_control) || self.terminal_draft.len().saturating_add(value.len()) > MAX_QUERY_BYTES { return false; }
                 self.terminal_draft.push_str(value);
+                self.clear_terminal_search();
+                self.rebuild_terminal_view();
             }
             Key::Backspace => {
                 if self.terminal_draft.is_empty() { return false; }
                 let start = unicode::previous(&self.terminal_draft,self.terminal_draft.len());
                 self.terminal_draft.truncate(start);
+                self.clear_terminal_search();
+                self.rebuild_terminal_view();
             }
             Key::Enter => {
                 let query = self.terminal_draft.clone();
-                if query.is_empty() { self.terminal_search = None; self.rebuild_terminal_view(); }
-                else { return self.terminal_find(token,&query).is_ok(); }
+                if query.is_empty() { self.clear_terminal_search(); self.rebuild_terminal_view(); }
+                else { let _ = self.terminal_find(token,&query); }
             }
-            Key::Escape => { self.terminal_draft.clear(); self.terminal_search = None; self.rebuild_terminal_view(); }
+            Key::Escape => { self.terminal_draft.clear(); self.clear_terminal_search(); self.rebuild_terminal_view(); }
             _ => return false,
         }
         true
@@ -526,10 +558,10 @@ impl Model {
         if self.terminal_action(command) != Some(Action::Terminal { token,command }) { return false; }
         let target = match command {
             TerminalCommand::First => Some(0),
-            TerminalCommand::Last => self.terminal_index.as_ref().map(TerminalIndex::last_start),
+            TerminalCommand::Last => self.terminal_index.as_deref().map(TerminalIndex::last_start),
             TerminalCommand::ClearSelection => { self.terminal_selection = None; None }
             TerminalCommand::ToggleRange => { self.terminal_extend = !self.terminal_extend; None }
-            TerminalCommand::ClearSearch => { self.terminal_search = None; self.terminal_draft.clear(); None }
+            TerminalCommand::ClearSearch => { self.clear_terminal_search(); self.terminal_draft.clear(); None }
             TerminalCommand::Step { forward,.. } => self.terminal_search.as_mut().and_then(|s| s.step(forward))
                 .map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE),
             TerminalCommand::Row { index,.. } => {
@@ -709,8 +741,32 @@ impl Model {
     pub fn enable_background_reads(&mut self) { self.background_reads = true; }
     pub fn read_ready(&self) -> bool { self.reads.ready() }
     pub fn take_read(&mut self) -> Option<ReadRequest> { self.reads.take() }
-    pub fn complete_read(&mut self, result: ReadCompletion) -> bool {
+    fn cancel_history_search(&mut self) {
+        if self.history_pending.take().is_some() { self.reads.cancel(); }
+    }
+    fn complete_history(&mut self, key: HistoryKey, outcome: HistoryResult) -> bool {
+        if self.history_pending != Some(key) { return false; }
+        self.history_pending = None;
+        match (key, outcome) {
+            (HistoryKey::Chat(token, revision), HistoryResult::Chat(result))
+                if self.chat_token() == Some(token) && self.chat_review_generation == revision => {
+                self.accept_chat_review(result);
+            }
+            (HistoryKey::Terminal(token, revision), HistoryResult::Terminal(result))
+                if self.terminal_token() == Some(token) && self.terminal_search_generation == revision => {
+                match result {
+                    Ok(search) => self.accept_terminal_search(search),
+                    Err(_) => { self.terminal_search_failed = true; self.rebuild_terminal_view(); }
+                }
+            }
+            // Clear pending state even if the request no longer fits.
+            _ => {}
+        }
+        true
+    }
+    pub fn complete_read(&mut self, mut result: ReadCompletion) -> bool {
         if !self.reads.complete(&result) { return false; }
+        if let Some((key, outcome)) = result.history.take() { return self.complete_history(key, outcome); }
         if let ReadStore::Source(work, index) = &result.store {
             return self.complete_source(*work, result.display, result.loaded, index.clone());
         }
@@ -723,7 +779,7 @@ impl Model {
                 ReadStore::Changes(diff) => self.diff = diff,
                 ReadStore::Terminal(_,index) => self.terminal_index = index,
                 ReadStore::Explorer(_) => {},
-                ReadStore::Source(..) => return false,
+                ReadStore::Source(..) | ReadStore::History(..) => return false,
             }
         }
         self.display = result.display;
@@ -735,6 +791,13 @@ impl Model {
     /// Allows the native adapter to recover if spawning a worker fails.
     pub fn read_start_failed(&mut self, generation: u64) -> bool {
         if !self.reads.finish(generation) { return false; }
+        if let Some(key) = self.history_pending.take() {
+            match key {
+                HistoryKey::Chat(..) => self.chat_review_failed = true,
+                HistoryKey::Terminal(..) => { self.terminal_search_failed = true; self.rebuild_terminal_view(); }
+            }
+            return true;
+        }
         let page = if self.display.loading { &mut self.display }
             else if let Some(page) = self.split_page.as_mut().filter(|p| p.loading) { page }
             else { return false; };
@@ -1454,15 +1517,20 @@ impl Model {
         self.chat.as_ref()?;
         Some(ChatToken { generation:self.chat_generation,start:self.display.start })
     }
-    fn clear_chat_review(&mut self) {
+    fn invalidate_chat_search(&mut self) {
+        if matches!(self.history_pending, Some(HistoryKey::Chat(..))) { self.cancel_history_search(); }
         self.chat_review = None;
         self.chat_review_failed = false;
+    }
+    fn clear_chat_review(&mut self) {
+        self.invalidate_chat_search();
         self.chat_scope = ChatScope::All;
         self.chat_draft.clear();
     }
     pub fn chat_scope(&self) -> ChatScope { self.chat_scope }
     pub fn chat_draft(&self) -> &str { &self.chat_draft }
     pub fn chat_review_status(&self) -> String {
+        if matches!(self.history_pending, Some(HistoryKey::Chat(..))) { return self.text(Text::HistorySearching).into(); }
         if self.chat_review_failed { return self.text(Text::ChatSearchFailed).into(); }
         self.chat_review.as_ref().map_or_else(String::new,|r| r.status(self.locale()))
     }
@@ -1482,7 +1550,8 @@ impl Model {
         let token = self.chat_token()?;
         let enabled = match command {
             ChatCommand::Scope(scope) => scope != self.chat_scope,
-            ChatCommand::Clear => self.chat_review.is_some() || self.chat_review_failed || !self.chat_draft.is_empty() || self.chat_scope != ChatScope::All,
+            ChatCommand::Clear => self.chat_review.is_some() || self.chat_review_failed ||
+                matches!(self.history_pending, Some(HistoryKey::Chat(..))) || !self.chat_draft.is_empty() || self.chat_scope != ChatScope::All,
             ChatCommand::Step { generation,selected,.. } => self.chat_review.as_ref().is_some_and(|r|
                 r.generation==generation && r.selected==selected && r.ids.len()>1),
         };
@@ -1497,8 +1566,7 @@ impl Model {
         match command {
             ChatCommand::Scope(scope) => {
                 self.chat_scope = scope;
-                self.chat_review = None;
-                self.chat_review_failed = false;
+                self.invalidate_chat_search();
             }
             ChatCommand::Clear => self.clear_chat_review(),
             ChatCommand::Step { forward,.. } => {
@@ -1516,40 +1584,50 @@ impl Model {
             Key::Insert(value) | Key::Paste(value) => {
                 if value.chars().any(char::is_control) || self.chat_draft.len().saturating_add(value.len()) > MAX_QUERY_BYTES { return false; }
                 self.chat_draft.push_str(value);
-                self.chat_review = None;
-                self.chat_review_failed = false;
+                self.invalidate_chat_search();
             }
             Key::Backspace => {
                 if self.chat_draft.is_empty() { return false; }
                 let start = unicode::previous(&self.chat_draft,self.chat_draft.len());
                 self.chat_draft.truncate(start);
-                self.chat_review = None;
-                self.chat_review_failed = false;
+                self.invalidate_chat_search();
             }
             Key::Escape => self.clear_chat_review(),
             Key::Enter => {
-                self.chat_review = None;
-                self.chat_review_failed = false;
+                self.invalidate_chat_search();
                 if self.chat_draft.is_empty() && self.chat_scope == ChatScope::All { return true; }
                 let Some(generation) = self.chat_review_generation.checked_add(1) else {
                     self.chat_review_failed = true; return true;
                 };
                 self.chat_review_generation = generation;
-                let Some(index) = self.chat.as_ref() else { return false; };
-                match ChatReview::scan(index,&self.chat_draft,self.chat_scope,generation) {
-                    Ok(review) => {
-                        let target = review.current().map(|id| id/PAGE_SIZE*PAGE_SIZE);
-                        self.chat_review = Some(review);
-                        if let Some(start) = target.filter(|&s| s != self.display.start) {
-                            self.update_display(Panel::Chat,start,false);
-                        }
-                    }
-                    Err(_) => self.chat_review_failed = true,
+                let Some(index) = self.chat.as_ref().cloned() else { return false; };
+                if self.background_reads {
+                    let key = HistoryKey::Chat(token, generation);
+                    let work = HistoryWork::Chat { token, revision: generation, index,
+                        query: self.chat_draft.clone(), scope: self.chat_scope };
+                    if self.reads.enqueue(self.root.clone(), token.start, ReadStore::History(work)).is_ok() {
+                        self.history_pending = Some(key);
+                    } else { self.chat_review_failed = true; }
+                } else {
+                    let result = ChatReview::scan(&index,&self.chat_draft,self.chat_scope,generation);
+                    self.accept_chat_review(result);
                 }
             }
             _ => return false,
         }
         true
+    }
+    fn accept_chat_review(&mut self, result: io::Result<ChatReview>) {
+        match result {
+            Ok(review) => {
+                let target = review.current().map(|id| id/PAGE_SIZE*PAGE_SIZE);
+                self.chat_review = Some(review);
+                if let Some(start) = target.filter(|&s| s != self.display.start) {
+                    self.update_display(Panel::Chat,start,false);
+                }
+            }
+            Err(_) => self.chat_review_failed = true,
+        }
     }
     /// Clipboard payload only for a currently visible, unchanged fixture row.
     /// No clipboard access or effects in the shared model.
@@ -1573,7 +1651,7 @@ impl Model {
     fn reload_chat(&mut self) -> io::Result<()> {
         self.chat = None;
         self.chat_generation = self.chat_generation.checked_add(1).ok_or_else(|| invalid("chat generation exhausted"))?;
-        self.chat = Some(ChatIndex::build(regular_file(&self.root.join("messages.jsonl"), MAX_FILE_BYTES)?)?);
+        self.chat = Some(Arc::new(ChatIndex::build(regular_file(&self.root.join("messages.jsonl"), MAX_FILE_BYTES)?)?));
         Ok(())
     }
     pub fn diff_copy_token(&self) -> Option<DiffCopyToken> {
@@ -2206,7 +2284,7 @@ impl Model {
             Action::ChatReview { token,command } => return self.apply_chat_review(token,command),
             Action::ChatEdge { generation, start, last } => {
                 if self.chat_edge_action(last) != Some(action) || generation != self.chat_generation || start != self.display.start { return false; }
-                let target = if last { self.chat.as_ref().map_or(0, ChatIndex::last_start) } else { 0 };
+                let target = if last { self.chat.as_deref().map_or(0, ChatIndex::last_start) } else { 0 };
                 (Panel::Chat, target)
             }
             Action::JumpDiff { to, command, .. } => {
@@ -2330,6 +2408,9 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        // Any physical page change or refresh supersedes a pending search.
+        // Accepted results clear their pending key before requesting a page.
+        self.cancel_history_search();
         if panel==Panel::Audit && (refresh || self.display.panel!=Panel::Audit){self.audit.enter();}
         if panel==Panel::Browser && (refresh || self.display.panel!=Panel::Browser) {self.browser.enter();}
         if panel!=Panel::Browser {self.browser.dismiss_review();}
@@ -2405,7 +2486,7 @@ impl Model {
                     .and_then(|generation| {
                         self.terminal_generation = generation;
                         TerminalIndex::load(&self.root,self.terminal_recording,None)
-                    }).map(|index| self.terminal_index = Some(index))
+                    }).map(|index| self.terminal_index = Some(Arc::new(index)))
             } else { Ok(()) }
         } else { self.diff = None; Ok(()) };
         if panel == Panel::Source && refresh {
@@ -2790,6 +2871,8 @@ mod tests {
         assert_eq!(m.terminal_draft(),"");
         assert!(m.terminal_key(token,Key::Insert("test")));
         assert!(m.terminal_key(token,Key::Enter));
+        assert_eq!(m.terminal_search_status(),m.text(Text::HistorySearching));
+        finish_fixture_read(&mut m)?;
         assert!(m.terminal_search_status().contains("1 / 1"));
         assert!(m.dispatch(Action::Refresh));
         assert!(!m.terminal_key(token,Key::Insert("late")));
@@ -4211,6 +4294,152 @@ mod tests {
         assert!(m.dispatch(Action::SaveSession));
         assert_eq!(m.session_status(),m.text(Text::ComposeSessionBlocked));
         assert_eq!(fs::read_dir(session)?.count(),0);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_background_search_replaces_running_query_without_hiding_page() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let mut file = File::create(root.join("messages.jsonl"))?;
+        use std::io::Write;
+        for i in 0..201 {
+            let text = if i == 200 { "new" } else { "old" };
+            writeln!(file,r#"{{"id":{i},"role":"user","text":"{text}"}}"#)?;
+        }
+        drop(file);
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        finish_fixture_read(&mut m)?;
+        let token = m.chat_token().ok_or_else(|| invalid("token"))?;
+        let rows = Arc::clone(&m.display().rows);
+        assert!(m.chat_key(token,Key::Insert("old")));
+        assert!(m.chat_key(token,Key::Enter));
+        let stale = m.take_read().ok_or_else(|| invalid("search"))?;
+        assert_eq!(m.chat_review_status(),m.text(Text::HistorySearching));
+        assert!(Arc::ptr_eq(&rows,&m.display().rows));
+        assert_eq!(m.chat_token(),Some(token));
+        assert!(m.chat_key(token,Key::Escape));
+        assert!(m.chat_key(token,Key::Insert("new")));
+        assert!(m.chat_key(token,Key::Enter));
+        assert!(m.take_read().is_none());
+        assert!(!m.complete_read(stale.run()));
+        finish_fixture_read(&mut m)?;
+        assert!(m.display().loading);
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display().start,200);
+        assert_eq!(m.chat_match_marker(200),"▸ ");
+        assert!(!m.read_ready());
+        Ok(())
+    }
+
+    #[test]
+    fn chat_background_scope_page_refresh_and_worker_failure_are_isolated() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        use std::io::Write;
+        let mut file = File::create(root.join("messages.jsonl"))?;
+        for i in 0..101 { writeln!(file,r#"{{"id":{i},"role":"assistant","text":"hello"}}"#)?; }
+        drop(file);
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        finish_fixture_read(&mut m)?;
+        let token = m.chat_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.chat_key(token,Key::Insert("hello")));
+        assert!(m.chat_key(token,Key::Enter));
+        let work = m.take_read().ok_or_else(|| invalid("worker"))?;
+        let scope = m.chat_review_action(ChatCommand::Scope(ChatScope::Assistant)).ok_or_else(|| invalid("scope"))?;
+        assert!(m.dispatch(scope));
+        assert!(!m.complete_read(work.run()));
+        assert!(m.chat_key(token,Key::Enter));
+        let work = m.take_read().ok_or_else(|| invalid("worker"))?;
+        assert!(m.read_start_failed(work.generation()));
+        drop(work);
+        assert_eq!(m.chat_review_status(),m.text(Text::ChatSearchFailed));
+        assert!(m.display().error.is_none());
+        assert_eq!(m.chat_token(),Some(token));
+        assert!(m.chat_key(token,Key::Enter));
+        let stale = m.take_read().ok_or_else(|| invalid("worker"))?;
+        assert!(m.dispatch(Action::Next));
+        assert!(!m.complete_read(stale.run()));
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display().start,100);
+        assert!(m.chat_review_status().is_empty());
+        assert!(m.dispatch(Action::Refresh));
+        finish_fixture_read(&mut m)?;
+        assert!(m.chat_draft().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_background_search_keeps_selection_until_page_changes_and_rejects_old_recording() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),format!("{}needle\nneedle", "line\n".repeat(100)))?;
+        fs::write(root.join("terminal-build.ansi"),"build\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        finish_fixture_read(&mut m)?;
+        let token = m.terminal_token().ok_or_else(|| invalid("token"))?;
+        let row = m.presentation_display().rows[0].action.ok_or_else(|| invalid("row"))?;
+        assert!(m.dispatch(row));
+        let copy = m.terminal_copy_token(true).ok_or_else(|| invalid("copy"))?;
+        m.terminal_find(token,"needle").map_err(|_| invalid("search"))?;
+        assert_eq!(m.terminal_search_status(),m.text(Text::HistorySearching));
+        assert_eq!(m.terminal_copy(copy).as_deref(),Some("line\n"));
+        assert!(!m.display().loading);
+        finish_fixture_read(&mut m)?;
+        assert!(m.display().loading);
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display().start,100);
+        assert_eq!(m.terminal_focus_row(),Some(0));
+        assert!(m.terminal_copy(copy).is_none());
+        let next = m.terminal_step(true).ok_or_else(|| invalid("next"))?;
+        assert!(m.dispatch(next));
+        assert_eq!(m.terminal_focus_row(),Some(1));
+        let token = m.terminal_token().ok_or_else(|| invalid("token"))?;
+        m.terminal_find(token,"needle").map_err(|_| invalid("search"))?;
+        let stale = m.take_read().ok_or_else(|| invalid("worker"))?;
+        assert!(m.dispatch(Action::SetTerminalRecording(TerminalRecording::Build)));
+        assert!(!m.complete_read(stale.run()));
+        finish_fixture_read(&mut m)?;
+        assert!(m.terminal_search_status().is_empty());
+        assert!(m.display().rows[0].text.contains("build"));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_background_cancel_and_start_failure_preserve_visible_recording() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),"first\nsecond\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        finish_fixture_read(&mut m)?;
+        let token = m.terminal_token().ok_or_else(|| invalid("token"))?;
+        m.terminal_find(token,"first").map_err(|_| invalid("search"))?;
+        let stale = m.take_read().ok_or_else(|| invalid("worker"))?;
+        assert!(m.terminal_key(token,Key::Backspace));
+        assert!(!m.complete_read(stale.run()));
+        assert!(m.terminal_search_status().is_empty());
+        assert!(m.terminal_step(true).is_none());
+        m.terminal_find(token,"second").map_err(|_| invalid("search"))?;
+        let job = m.take_read().ok_or_else(|| invalid("worker"))?;
+        assert!(m.read_start_failed(job.generation()));
+        drop(job);
+        assert_eq!(m.terminal_search_status(),m.text(Text::ChatSearchFailed));
+        assert_eq!(m.terminal_token(),Some(token));
+        assert!(m.display().error.is_none());
+        assert!(m.terminal_key(token,Key::Escape));
+        assert!(m.terminal_search_status().is_empty());
         Ok(())
     }
 

@@ -4,7 +4,36 @@ use crate::{chat_index::{ChatIndex, check_cancel}, diff::Diff, Display, Panel, R
     FOLDER_COUNT, MAX_FILE_BYTES, MESSAGE_COUNT, explorer_page, invalid,
     message_row, regular_file, Source, SourceToken, Loaded,
     terminal_index::{TerminalIndex, TerminalRecording},
-    read_source_fixture, source_error, source_index::{SourceIndex, indexed_page}};
+    read_source_fixture, source_error, source_index::{SourceIndex, indexed_page},
+    ChatToken, ChatScope, TerminalToken, EditError, chat_review::ChatReview, search::Search};
+
+// A search holds an immutable reference to the accepted index and never moves
+// it out of the visible model. All file reads still share the single queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryKey {
+    Chat(ChatToken, u64),
+    Terminal(TerminalToken, u64),
+}
+pub(crate) enum HistoryWork {
+    Chat { token: ChatToken, revision: u64, index: Arc<ChatIndex>, query: String, scope: ChatScope },
+    Terminal { token: TerminalToken, revision: u64, index: Arc<TerminalIndex>, query: String },
+}
+pub(crate) enum HistoryResult {
+    Chat(io::Result<ChatReview>),
+    Terminal(Result<Search, EditError>),
+}
+impl HistoryWork {
+    fn run(&self, cancel: &AtomicBool) -> (HistoryKey, HistoryResult) {
+        match self {
+            Self::Chat { token, revision, index, query, scope } => (
+                HistoryKey::Chat(*token, *revision),
+                HistoryResult::Chat(ChatReview::scan_cancel(index, query, *scope, *revision, Some(cancel)))),
+            Self::Terminal { token, revision, index, query } => (
+                HistoryKey::Terminal(*token, *revision),
+                HistoryResult::Terminal(Search::new_cancel(index.plain(), query, *revision, Some(cancel)))),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum SourceWork {
@@ -18,9 +47,10 @@ impl SourceWork {
 }
 
 pub(crate) enum ReadStore {
-    Chat(Option<ChatIndex>),
+    Chat(Option<Arc<ChatIndex>>),
     Changes(Option<Diff>),
-    Terminal(TerminalRecording, Option<TerminalIndex>),
+    Terminal(TerminalRecording, Option<Arc<TerminalIndex>>),
+    History(HistoryWork),
     Explorer([bool; FOLDER_COUNT]),
     Source(SourceWork, Option<Arc<SourceIndex>>),
 }
@@ -28,7 +58,9 @@ impl ReadStore {
     pub(crate) fn panel(&self) -> Panel {
         match self { Self::Chat(_) => Panel::Chat, Self::Changes(_) => Panel::Changes,
             Self::Terminal(..) => Panel::Terminal, Self::Explorer(_) => Panel::Explorer,
-            Self::Source(..) => Panel::Source }
+            Self::Source(..) => Panel::Source,
+            Self::History(HistoryWork::Chat { .. }) => Panel::Chat,
+            Self::History(HistoryWork::Terminal { .. }) => Panel::Terminal }
     }
 }
 
@@ -44,11 +76,18 @@ pub struct ReadCompletion {
     pub(crate) store: ReadStore,
     pub(crate) display: Display,
     pub(crate) loaded: Option<io::Result<Loaded>>,
+    pub(crate) history: Option<(HistoryKey, HistoryResult)>,
 }
 
 impl ReadRequest {
     pub fn generation(&self) -> u64 { self.generation }
     pub fn run(mut self) -> ReadCompletion {
+        if let ReadStore::History(work) = &self.store {
+            let history = work.run(self.cancel.as_ref());
+            let display = Display::empty(self.store.panel(), self.start);
+            return ReadCompletion { generation: self.generation, store: self.store, display,
+                loaded: None, history: Some(history) };
+        }
         if let ReadStore::Source(task, index) = &mut self.store {
             let task = *task;
             let source = task.source();
@@ -72,7 +111,7 @@ impl ReadRequest {
                     (None, page)
                 }
             };
-            return ReadCompletion { generation: self.generation, store: self.store, display, loaded };
+            return ReadCompletion { generation: self.generation, store: self.store, display, loaded, history: None };
         }
         let panel = self.store.panel();
         let start = self.start;
@@ -88,7 +127,7 @@ impl ReadRequest {
                 page
             }
         };
-        ReadCompletion { generation: self.generation, store: self.store, display, loaded: None }
+        ReadCompletion { generation: self.generation, store: self.store, display, loaded: None, history: None }
     }
     fn read(&mut self) -> io::Result<(Vec<Row>, bool)> {
         let cancel = Some(self.cancel.as_ref());
@@ -96,13 +135,13 @@ impl ReadRequest {
         let result = match &mut self.store {
             ReadStore::Chat(index) => {
                 if index.is_none() {
-                    *index = Some(ChatIndex::build_for(regular_file(&self.root.join("messages.jsonl"), MAX_FILE_BYTES)?, MESSAGE_COUNT, cancel)?);
+                    *index = Some(Arc::new(ChatIndex::build_for(regular_file(&self.root.join("messages.jsonl"), MAX_FILE_BYTES)?, MESSAGE_COUNT, cancel)?));
                 }
                 index.as_ref().ok_or_else(|| invalid("chat index unavailable"))?.page_for(self.start, message_row, cancel)
             }
             ReadStore::Terminal(recording,index) => {
                 if index.is_none() {
-                    *index = Some(TerminalIndex::load(&self.root,*recording,cancel)?);
+                    *index = Some(Arc::new(TerminalIndex::load(&self.root,*recording,cancel)?));
                 }
                 index.as_ref().ok_or_else(|| invalid("terminal index unavailable"))?.page(self.start,cancel)
             }
@@ -117,7 +156,7 @@ impl ReadRequest {
                 diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(self.start)
             }
             ReadStore::Explorer(expanded) => explorer_page(&self.root, expanded, self.start),
-            ReadStore::Source(..) => Err(invalid("source request must use source worker")),
+            ReadStore::Source(..) | ReadStore::History(..) => Err(invalid("request must use dedicated worker")),
         }?;
         check_cancel(cancel)?;
         Ok(result)

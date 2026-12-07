@@ -1,7 +1,7 @@
 //! Bounded message-level review of the trusted fixture history.
 //! Search retains IDs only; the original pages remain the source of truth.
-use crate::{chat_index::ChatIndex, ChatRole, Text, Locale, MAX_MATCHES, MAX_QUERY_BYTES, PAGE_SIZE};
-use std::io;
+use crate::{chat_index::{ChatIndex, check_cancel}, message_row, ChatRole, Text, Locale, MAX_MATCHES, MAX_QUERY_BYTES, PAGE_SIZE};
+use std::{io, sync::atomic::AtomicBool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChatScope { #[default] All, User, Assistant }
@@ -27,16 +27,22 @@ pub(crate) struct ChatReview {
 }
 impl ChatReview {
     pub fn scan(index: &ChatIndex, query: &str, scope: ChatScope, generation: u64) -> io::Result<Self> {
+        Self::scan_cancel(index, query, scope, generation, None)
+    }
+    pub fn scan_cancel(index: &ChatIndex, query: &str, scope: ChatScope, generation: u64,
+        cancel: Option<&AtomicBool>) -> io::Result<Self> {
+        check_cancel(cancel)?;
         if query.len() > MAX_QUERY_BYTES || query.chars().any(char::is_control) ||
             (query.is_empty() && scope == ChatScope::All) {
             return Err(crate::invalid("invalid chat search"));
         }
         let mut result = Self { generation, selected: 0, ids: Vec::new(), total: 0 };
         // At most one page of decoded rows is retained during the scan.
-        // page() checks the index stamp before/after each read.
+        // The indexed page checks the stamp and cancellation per physical row.
         for start in (0..index.count()).step_by(PAGE_SIZE) {
-            let (rows, _) = index.page(start)?;
+            let (rows, _) = index.page_for(start, message_row, cancel)?;
             for row in rows {
+                check_cancel(cancel)?;
                 let message = row.chat.ok_or_else(|| crate::invalid("missing indexed message"))?;
                 if scope.accepts(message.role) && message.source.contains(query) {
                     result.total += 1;
@@ -45,7 +51,8 @@ impl ChatReview {
             }
         }
         // Also check the stamp for an empty fixture.
-        if index.count() == 0 { let _ = index.page(0)?; }
+        if index.count() == 0 { let _ = index.page_for(0, message_row, cancel)?; }
+        check_cancel(cancel)?;
         Ok(result)
     }
     pub fn current(&self) -> Option<usize> { self.ids.get(self.selected).copied() }
@@ -83,6 +90,20 @@ mod tests {
         assert!(ChatReview::scan(&index,"",ChatScope::All,4).is_err());
         Ok(())
     }
+    #[test]
+    fn cancelled_scan_never_returns_partial_or_empty_success() -> io::Result<()> {
+        let cancelled = AtomicBool::new(true);
+        let empty = ChatIndex::build(tempfile::tempfile()?)?;
+        assert_eq!(ChatReview::scan_cancel(&empty, "x", ChatScope::All, 1, Some(&cancelled))
+            .err().map(|e| e.kind()), Some(io::ErrorKind::Interrupted));
+        let mut file = tempfile::tempfile()?;
+        writeln!(file,r#"{{"id":0,"role":"user","text":"x"}}"#)?;
+        let index = ChatIndex::build(file)?;
+        assert_eq!(ChatReview::scan_cancel(&index, "x", ChatScope::All, 2, Some(&cancelled))
+            .err().map(|e| e.kind()), Some(io::ErrorKind::Interrupted));
+        Ok(())
+    }
+
     #[test]
     fn truncation_is_explicit_and_malformed_offpage_rejects_all() -> io::Result<()> {
         let mut file = tempfile::tempfile()?;
