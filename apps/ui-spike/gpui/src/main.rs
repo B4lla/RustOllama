@@ -386,7 +386,9 @@ impl Render for Shell {
             .child(control("light", locale.text(Text::Light), Action::SetTheme(Theme::Light), true, prefs.theme == Theme::Light, palette, cx))
             .child(control("dark", locale.text(Text::Dark), Action::SetTheme(Theme::Dark), true, prefs.theme == Theme::Dark, palette, cx))
             .child(control("en", locale.text(Text::English), Action::SetLocale(Locale::En), true, prefs.locale == Locale::En, palette, cx))
-            .child(control("es", locale.text(Text::Spanish), Action::SetLocale(Locale::Es), true, prefs.locale == Locale::Es, palette, cx));
+            .child(control("es", locale.text(Text::Spanish), Action::SetLocale(Locale::Es), true, prefs.locale == Locale::Es, palette, cx))
+            .child(control("save-session", locale.text(Text::SaveSession), Action::SaveSession, self.model.session_enabled(), false, palette, cx))
+            .child(self.model.session_status());
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap(px(SPACE)).p(px(PADDING))
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
@@ -436,7 +438,9 @@ fn main() -> io::Result<()> {
             cx.observe_window_activation(window, |this: &mut Shell, window, _| {
                 if !window.is_window_active() { this.model.pointer_end(); }
             }).detach();
-            Shell { model, editor_focus: cx.focus_handle(), primary: PaneList::new(), secondary: PaneList::new() }
+            let mut shell = Shell { model, editor_focus: cx.focus_handle(), primary: PaneList::new(), secondary: PaneList::new() };
+            shell.pump_read(cx);
+            shell
         })) {
             Ok(_) => cx.activate(true),
             Err(error) => {

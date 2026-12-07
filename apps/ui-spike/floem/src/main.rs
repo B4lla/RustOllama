@@ -164,6 +164,7 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
         Action::Previous => !m.display().can_previous(),
         Action::Next => !m.display().can_next(),
         Action::OpenLargeSource => !m.can_open_large_source(),
+        Action::SaveSession => !m.session_enabled(),
         _ => false,
     })).style(move |s| {
         let (p, selected) = model.with(|m| (m.palette(), match action {
@@ -479,6 +480,7 @@ fn shell(mut model: Model) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
     let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
+    ui.pump();
     let nav = v_stack((
         label(move || model.with(|m| m.text(Text::Workbench))),
         control(Text::Overview, Action::Select(Panel::Overview), ui),
@@ -744,6 +746,8 @@ fn shell(mut model: Model) -> impl IntoView {
             control(Text::Dark, Action::SetTheme(Theme::Dark), ui),
             control(Text::English, Action::SetLocale(Locale::En), ui),
             control(Text::Spanish, Action::SetLocale(Locale::Es), ui),
+            control(Text::SaveSession, Action::SaveSession, ui),
+            label(move || model.with(|m| m.session_status())),
         )).style(|s| s.padding(PADDING as f64).column_gap(SPACE_SMALL as f64)),
         h_stack((nav, content, details)).style(|s| s.flex_grow(1.).min_height(0.).width_full()),
         label(move || model.with(|m| m.text(if m.display().panel == Panel::Terminal {

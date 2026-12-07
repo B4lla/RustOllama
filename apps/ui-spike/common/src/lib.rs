@@ -20,6 +20,8 @@ pub use code_view::{CodeKind, CodeLine, CodeSpan};
 mod input;
 mod unicode;
 mod composition;
+mod session;
+use session::{Session, SessionStore, TabState, SplitState};
 pub use composition::{Composition, MAX_PREEDIT_BYTES};
 mod pointer;
 pub use pointer::{PointerSelection, SpanHit, span_hits, display_spans};
@@ -121,7 +123,7 @@ pub enum Action {
     ToggleFold { token: SourceToken, line: usize, collapsed: bool },
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
-    SetLocale(Locale), SetTheme(Theme),
+    SetLocale(Locale), SetTheme(Theme), SaveSession,
     SetChatMode(ChatMode),
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
@@ -207,6 +209,8 @@ pub struct Model {
     reads: ReadQueue,
     pointer_drag: Option<pointer::PointerDrag>,
     composition: Option<Composition>,
+    session: Option<SessionStore>,
+    session_status: Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,10 +234,100 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+
+    pub fn session_enabled(&self) -> bool { self.session.is_some() }
+    pub fn session_status(&self) -> &'static str { self.text(self.session_status) }
+    fn session_page(&self, source: Source, start: usize) -> usize {
+        self.tabs.get(source).and_then(|tab| tab.lines())
+            .map_or(0, |count| start.min(count.saturating_sub(1)/PAGE_SIZE*PAGE_SIZE))
+    }
+    fn session_snapshot(&self) -> Session {
+        let tabs = self.tabs().into_iter().filter_map(|view| {
+            let source = self.tabs.source_for(view.id)?;
+            let tab = self.tabs.get(source)?;
+            Some(TabState { source, start: self.session_page(source, tab.start) })
+        }).collect::<Vec<_>>();
+        let active = self.tabs.get(self.source).map(|t| t.source);
+        let split = self.split.as_ref().and_then(|s| {
+            let source = self.tabs.source_for(s.tab)?;
+            Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
+        });
+        let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
+            else { self.display.panel };
+        Session { preferences: self.preferences, chat_mode: self.chat_mode, panel,
+            expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
+            explorer_start: self.explorer_start, tabs, active, split }
+    }
+    fn save_session(&mut self) -> bool {
+        let Some(store) = self.session.as_ref() else { return false; };
+        self.session_status = if self.tabs().iter().any(|tab| tab.dirty) { Text::SessionDirty }
+            else if self.display.loading || self.display.error.is_some()
+                || self.split_page.as_ref().is_some_and(|p| p.loading || p.error.is_some()) { Text::SessionBusy }
+            else {
+                match store.save(&self.session_snapshot()) {
+                    Ok(true) => Text::SessionSaved,
+                    Ok(false) => Text::SessionFull,
+                    Err(_) => Text::SessionFailed,
+                }
+            };
+        true
+    }
+    /// Startup only: validate the bounded checkpoint before applying anything.
+    /// Reopen existing clean fixture tabs using numeric identities, not paths.
+    fn attach_session(&mut self, dir: &Path) -> io::Result<()> {
+        if self.session.is_some() || !self.tabs().is_empty() || self.display.panel != Panel::Overview {
+            return Err(invalid("session can only attach to a fresh model"));
+        }
+        let store = SessionStore::new(dir, &self.root)?;
+        let state = store.load()?;
+        self.session = Some(store);
+        self.session_status = Text::SessionReady;
+        let Some(state) = state else { return Ok(()); };
+        self.preferences = state.preferences;
+        self.chat_mode = state.chat_mode;
+        for folder in state.expanded { self.expanded[folder] = true; }
+        let tree_count = FOLDER_COUNT + self.expanded.iter().filter(|&&open| open).count()*FILES_PER_FOLDER;
+        self.explorer_start = state.explorer_start.min((tree_count-1)/PAGE_SIZE*PAGE_SIZE);
+        let mut partial = false;
+        for entry in state.tabs {
+            if read_source_fixture(&self.root, entry.source).ok()
+                .and_then(|loaded| self.tabs.open(entry.source, loaded).ok()).is_none() {
+                partial = true;
+                continue;
+            }
+            let start = self.session_page(entry.source, entry.start);
+            if let Some(tab) = self.tabs.get_mut(entry.source) { tab.start = start; }
+            partial |= start != entry.start;
+        }
+        let active = state.active.filter(|&src| self.tabs.get(src).is_some());
+        if active != state.active { partial = true; }
+        self.source = active.or_else(|| self.tabs().first().and_then(|t| self.tabs.source_for(t.id)))
+            .unwrap_or(Source::Large);
+        if let Some(split) = state.split {
+            if let Some(tab) = self.tabs.get(split.source) {
+                let start = self.session_page(split.source, split.start);
+                partial |= start != split.start;
+                self.split_generation = 1;
+                self.split = Some(Split { axis: split.axis, tab: tab.id, start, generation: 1,
+                    observed_revision: tab.revision });
+            } else { partial = true; }
+        }
+        let panel = if state.panel == Panel::Source && self.tabs.get(self.source).is_none() {
+            partial = true; Panel::Explorer
+        } else { state.panel };
+        let start = match panel {
+            Panel::Explorer => self.explorer_start,
+            Panel::Source => self.tabs.get(self.source).map_or(0, |t| t.start),
+            _ => 0,
+        };
+        self.session_status = if partial { Text::SessionPartial } else { Text::SessionRestored };
+        self.update_display(panel, start, false);
+        Ok(())
+    }
     /// Native adapters opt in before the first navigation; synchronous tests
     /// and existing consumers retain the same dispatch semantics by default.
     pub fn enable_background_reads(&mut self) { self.background_reads = true; }
@@ -857,6 +951,7 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::SaveSession => return self.save_session(),
             Action::SetChatMode(mode) if self.display.panel == Panel::Chat => {
                 if self.chat_mode == mode { return false; }
                 self.chat_mode = mode;
@@ -1119,9 +1214,20 @@ impl Model {
 /// Require an explicit directory argument. Do not silently use a real project.
 pub fn model_from_args() -> io::Result<Model> {
     let mut args = std::env::args_os().skip(1);
-    let root = args.next().ok_or_else(|| invalid("usage: <binary> <generated-fixture-directory>"))?;
-    if args.next().is_some() { return Err(invalid("expected one fixture directory")); }
-    Model::new(PathBuf::from(root))
+    let root = args.next().ok_or_else(|| invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory>]"))?;
+    let session_dir = match args.next() {
+        None => None,
+        Some(flag) if flag == "--session-dir" => Some(PathBuf::from(args.next()
+            .ok_or_else(|| invalid("missing session directory"))?)),
+        Some(_) => return Err(invalid("unknown argument")),
+    };
+    if args.next().is_some() { return Err(invalid("unexpected extra argument")); }
+    let mut model = Model::new(PathBuf::from(root))?;
+    if let Some(dir) = session_dir {
+        model.enable_background_reads();
+        model.attach_session(&dir)?;
+    }
+    Ok(model)
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -1615,6 +1721,94 @@ mod tests {
         assert!(code.spans.iter().any(|s| s.selected && s.matched && s.text == "let"));
         assert!(m.keyboard_input(token, Key::Insert("const")));
         assert!(!m.dispatch(fold));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_session_restores_clean_tabs_preferences_and_split() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let dir = tempfile::tempdir()?;
+        m.session = Some(SessionStore::new(dir.path(), &m.root)?);
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));
+        assert!(m.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(m.dispatch(Action::Next));
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::Stacked)));
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 1 }));
+        let original = m.session_snapshot();
+        assert!(m.dispatch(Action::SaveSession));
+        assert_eq!(m.session_status, Text::SessionSaved);
+        let mut restored = Model::new(temp.path().to_path_buf())?;
+        restored.attach_session(dir.path())?;
+        assert_eq!(restored.session_snapshot(), original);
+        assert_eq!(restored.session_status, Text::SessionRestored);
+        assert_eq!(restored.tabs().len(), 2);
+        assert_eq!(restored.split_axis(), Some(SplitAxis::Stacked));
+        assert_eq!(restored.split_display().map(|p| p.start), Some(PAGE_SIZE));
+        assert!(restored.tabs().iter().all(|t| !t.dirty));
+        Ok(())
+    }
+
+    #[test]
+    fn session_does_not_save_dirty_or_loading_state() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let dir = tempfile::tempdir()?;
+        m.session = Some(SessionStore::new(dir.path(), &m.root)?);
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.keyboard_input(token, Key::Insert("unsaved secret")));
+        assert!(m.dispatch(Action::SaveSession));
+        assert_eq!(m.session_status, Text::SessionDirty);
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.keyboard_input(token, Key::Undo));
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.display.loading);
+        assert!(m.dispatch(Action::SaveSession));
+        assert_eq!(m.session_status, Text::SessionBusy);
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+        assert!(fs::read_to_string(temp.path().join("tree/dir-000/file-000.rs"))?.starts_with("fixture 0"));
+        Ok(())
+    }
+
+    #[test]
+    fn session_missing_tab_and_shrunken_source_restore_safely() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let dir = tempfile::tempdir()?;
+        m.session = Some(SessionStore::new(dir.path(), &m.root)?);
+        assert!(m.dispatch(Action::Next));
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 1 }));
+        assert!(m.dispatch(Action::SaveSession));
+        assert_eq!(m.session_status, Text::SessionSaved);
+        fs::remove_file(temp.path().join("tree/dir-000/file-001.rs"))?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "short")?;
+        let mut restored = Model::new(temp.path().to_path_buf())?;
+        restored.attach_session(dir.path())?;
+        assert_eq!(restored.session_status, Text::SessionPartial);
+        assert_eq!(restored.tabs().len(), 1);
+        assert_eq!(restored.display().start, 0);
+        assert_eq!(restored.split_display().map(|p| p.start), Some(0));
+        assert!(restored.display().rows[0].text.contains("short"));
+        Ok(())
+    }
+
+    #[test]
+    fn session_background_startup_queues_non_source_panel() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let dir = tempfile::tempdir()?;
+        m.session = Some(SessionStore::new(dir.path(), &m.root)?);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::SaveSession));
+        let mut restored = Model::new(temp.path().to_path_buf())?;
+        restored.enable_background_reads();
+        restored.attach_session(dir.path())?;
+        assert_eq!(restored.display().panel, Panel::Explorer);
+        assert!(restored.display().loading);
+        let request = restored.take_read().ok_or_else(|| invalid("missing startup request"))?;
+        assert!(restored.complete_read(request.run()));
+        assert!(!restored.display().loading);
         Ok(())
     }
 
