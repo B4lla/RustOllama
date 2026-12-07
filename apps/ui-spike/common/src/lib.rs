@@ -44,6 +44,9 @@ mod context_plan;
 mod visual;
 mod agents_view;
 mod library;
+mod audit_view;
+pub use audit_view::{AuditRun,AuditKind,AuditCommand,AuditToken};
+use audit_view::AuditState;
 pub use library::{LibraryView,LibraryFilter,LibraryDetail,LibraryCommand,LibraryToken,Project,Conversation};
 use library::LibraryState;
 pub use agents_view::{AgentView,AgentFilter,AgentCommand,TaskId,TaskState};
@@ -111,10 +114,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library, Audit }
 
-pub const PANELS: [Panel; 12] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library,
+pub const PANELS: [Panel; 13] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library, Panel::Audit,
 ];
 
 impl Panel {
@@ -132,6 +135,7 @@ impl Panel {
             Self::Visual => "Visual",
             Self::Agents => "Agents",
             Self::Library => "Library",
+            Self::Audit => "Audit",
         }
     }
 
@@ -149,6 +153,7 @@ impl Panel {
             Self::Visual => "Validated native visual response fixtures.",
             Self::Agents => "Synthetic task tree, dependencies and approval inspection.",
             Self::Library => "Fixture project catalog, conversation metadata and panel navigation.",
+            Self::Audit => "Synthetic read-only run timeline and diagnostics.",
         }
     }
 }
@@ -178,6 +183,7 @@ pub enum Action {
     OpenVisual(ComposerToken),
     Agents {revision:u64,command:AgentCommand},
     Library {revision:u64,command:LibraryCommand},
+    Audit {revision:u64,command:AuditCommand},
     Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
@@ -280,6 +286,7 @@ pub struct Model {
     visual:VisualState,
     agents:AgentState,
     library:LibraryState,
+    audit:AuditState,
     visual_lines:Vec<VisualLine>,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
@@ -326,7 +333,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -507,7 +514,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -555,7 +562,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library|Panel::Audit) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -575,7 +582,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -823,6 +830,55 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn audit_action(&self,command:AuditCommand)->Option<Action>{
+        if self.display.panel!=Panel::Audit || self.display.loading || self.display.error.is_some(){return None;}
+        self.audit.allowed(command,self.locale()).then_some(Action::Audit{revision:self.audit.revision,command})
+    }
+    pub fn audit_token(&self)->Option<AuditToken>{
+        if self.display.panel!=Panel::Audit || self.display.loading || self.display.error.is_some(){return None;}
+        self.audit.token()
+    }
+    pub fn audit_query(&self)->&str{self.audit.query()}
+    pub fn audit_key(&mut self,token:AuditToken,key:Key<'_>)->bool{
+        if self.audit_token()!=Some(token) || !self.audit.key(token,key){return false;}
+        self.rebuild_audit();true
+    }
+    pub fn audit_copy_token(&self)->Option<AuditToken>{
+        if self.display.panel!=Panel::Audit || self.display.loading || self.display.error.is_some(){return None;}
+        let token=AuditToken{revision:self.audit.revision};
+        self.audit.export(token,self.locale()).map(|_|token)
+    }
+    pub fn audit_export(&self,token:AuditToken)->Option<String>{
+        if self.audit_copy_token()!=Some(token){return None;}
+        self.audit.export(token,self.locale())
+    }
+    pub fn audit_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)>{
+        if self.display.panel!=Panel::Audit{return Vec::new();}
+        let mut controls=Vec::new();
+        let mut add=|id,label,command,selected|controls.push((id,label,self.audit_action(command),selected));
+        if self.audit.detail.is_some(){add("audit-back",Text::SettingsBack,AuditCommand::Back,false);}
+        else{
+            add("audit-all-runs",Text::AuditAllRuns,AuditCommand::Run(None),self.audit.run.is_none());
+            for run in [AuditRun::Review,AuditRun::Checks]{add(run.id(),run.label(),AuditCommand::Run(Some(run)),self.audit.run==Some(run));}
+            add("audit-all-kinds",Text::AuditAllKinds,AuditCommand::Kind(None),self.audit.kind.is_none());
+            for kind in AuditKind::ALL{add(kind.id(),kind.label(),AuditCommand::Kind(Some(kind)),self.audit.kind==Some(kind));}
+            add("audit-attention",Text::AgentAttention,AuditCommand::Attention,self.audit.attention);
+            add("audit-reverse",Text::AuditReverse,AuditCommand::Reverse,self.audit.reverse);
+            add("audit-prev",Text::Previous,AuditCommand::Previous,false);
+            add("audit-next",Text::Next,AuditCommand::Next,false);
+            add("audit-clear",Text::ClearFind,AuditCommand::ClearQuery,false);
+        }
+        controls
+    }
+    fn rebuild_audit(&mut self){
+        if self.display.panel!=Panel::Audit{return;}
+        let rows=self.audit.lines(self.locale()).into_iter().enumerate().map(|(index,line)|Row{index,text:line.text,
+            action:line.command.and_then(|command|self.audit_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_audit_change(&mut self){
+        if self.display.panel==Panel::Audit{self.audit.locale_changed();self.rebuild_audit();}
     }
     pub fn library_action(&self,command:LibraryCommand)->Option<Action> {
         if self.display.panel!=Panel::Library || self.display.loading || self.display.error.is_some(){return None;}
@@ -1808,6 +1864,12 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::Audit {revision,command}=>{
+                if self.audit_action(command)!=Some(Action::Audit{revision,command}){return false;}
+                let locale=self.locale();
+                if !self.audit.apply(command,locale){return false;}
+                self.rebuild_audit();return true;
+            }
             Action::Library {revision,command}=>{
                 if self.library_action(command)!=Some(Action::Library{revision,command}) {return false;}
                 let locale=self.locale();
@@ -1894,13 +1956,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -2004,6 +2066,7 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel==Panel::Audit && (refresh || self.display.panel!=Panel::Audit){self.audit.enter();}
         if panel==Panel::Library && (refresh || self.display.panel!=Panel::Library) {self.library.enter();}
         if panel==Panel::Agents && (refresh || self.display.panel!=Panel::Agents) {self.agents.enter();}
         if panel!=Panel::Agents {self.agents.dismiss_review();}
@@ -2091,11 +2154,12 @@ impl Model {
         self.rebuild_visual();
         self.rebuild_agents();
         self.rebuild_library();
+        self.rebuild_audit();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library | Panel::Audit => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -3192,6 +3256,43 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn audit_revision_guards_and_copy_scope_are_window_local()->io::Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Audit)));assert!(!m.read_ready());
+        let old=m.audit_copy_token().ok_or_else(||invalid("copy"))?;
+        let next=m.audit_action(AuditCommand::Next).ok_or_else(||invalid("page"))?;
+        assert!(m.dispatch(next));assert!(!m.dispatch(next));assert!(m.audit_export(old).is_none());
+        let inspect=m.audit_action(AuditCommand::Inspect(7)).ok_or_else(||invalid("detail"))?;
+        assert!(m.dispatch(inspect));
+        let copy=m.audit_copy_token().ok_or_else(||invalid("copy"))?;
+        let out=m.audit_export(copy).ok_or_else(||invalid("export"))?;
+        assert!(out.contains("event-07"));assert!(!out.contains("event-08"));
+        let child=m.fork_window()?;assert!(child.audit.detail.is_none());
+        assert_eq!(m.session_snapshot().panel,Panel::Overview);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.audit_export(copy).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Audit)));assert!(!m.dispatch(inspect));
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn audit_locale_and_query_rebuild_projection_without_io()->io::Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Audit)));
+        let tok=m.audit_token().ok_or_else(||invalid("query"))?;
+        assert!(m.audit_key(tok,Key::Insert("sample-checks")));
+        assert!(!m.audit_key(tok,Key::Backspace));
+        let action=m.audit_action(AuditCommand::Inspect(8)).ok_or_else(||invalid("inspect"))?;
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));assert!(!m.dispatch(action));
+        assert!(m.display.rows.iter().any(|r|r.text.contains("event-08")));
+        assert!(!m.display.rows.iter().any(|r|r.text.contains("event-01")));
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
     #[test]
     fn library_navigation_opens_only_existing_fixture_and_keeps_draft() -> io::Result<()> {
         let temp=tempfile::tempdir()?;let root=temp.path();

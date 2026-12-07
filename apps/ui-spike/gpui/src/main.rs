@@ -93,6 +93,14 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token)=self.model.audit_token(){
+            let handled=match key{
+                Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.audit_key(token,Key::Paste(&text))),
+                _=>self.model.audit_key(token,key),
+            };
+            if handled{cx.stop_propagation();cx.notify();}
+            return;
+        }
         if let Some(token)=self.model.library_token() {
             let handled=match key {
                 Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.library_key(token,Key::Paste(&text))),
@@ -445,7 +453,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 let weak=entity.clone();
                 item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
                     .on_key_down(move |event:&KeyDownEvent,_,cx| {
-                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Audit{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
                             let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
                             cx.stop_propagation();
                         }
@@ -516,6 +524,31 @@ impl Render for Shell {
                     }
                 }
                 settings_toolbar=settings_toolbar.child(options);
+            }
+        }
+        let mut audit_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if panel==Panel::Audit{
+            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for(id,label,action,selected) in self.model.audit_controls(){
+                controls=controls.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Audit)),action.is_some(),selected,palette,cx));
+            }
+            if let Some(token)=self.model.audit_copy_token(){
+                controls=controls.child(div().id("audit-copy").tab_index(0).cursor_pointer().p(px(SPACE_SMALL))
+                    .border_1().border_color(rgb(palette.border)).child(locale.text(Text::AuditCopy))
+                    .on_click(cx.listener(move |this,_,_,cx|{if let Some(text)=this.model.audit_export(token){cx.write_to_clipboard(ClipboardItem::new_string(text));}}))
+                    .on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx|{
+                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                            if let Some(text)=this.model.audit_export(token){cx.write_to_clipboard(ClipboardItem::new_string(text));cx.stop_propagation();}
+                        }
+                    })));
+            }
+            audit_toolbar=audit_toolbar.child(controls);
+            if self.model.audit_token().is_some(){
+                audit_toolbar=audit_toolbar.child(div().id("audit-query").track_focus(&self.editor_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
+                    .child(locale.text(Text::AuditSearch)).child(format!("{}│",self.model.audit_query()))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                    .on_key_down(cx.listener(Self::editor_key)));
             }
         }
         let mut library_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
@@ -855,6 +888,7 @@ impl Render for Shell {
             .child(visual_toolbar)
             .child(agent_toolbar)
             .child(library_toolbar)
+            .child(audit_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)
