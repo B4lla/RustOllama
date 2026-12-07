@@ -37,6 +37,9 @@ mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
 mod chat_index;
 mod chat_review;
+mod composer;
+pub use composer::{Route, ContextRef, ComposerToken, ComposeCommand, MAX_DRAFT_BYTES};
+use composer::Composer;
 pub use chat_review::{ChatScope, ChatToken, ChatCommand};
 use chat_review::ChatReview;
 mod source_index;
@@ -139,6 +142,7 @@ pub enum Action {
     SetLocale(Locale), SetTheme(Theme), SaveSession,
     Layout(LayoutCommand), NewWindow,
     SetChatMode(ChatMode),
+    Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
@@ -231,6 +235,7 @@ pub struct Model {
     chat_draft: String,
     chat_review_generation: u64,
     chat_review_failed: bool,
+    composer: Composer,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
@@ -276,7 +281,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -511,7 +516,8 @@ impl Model {
     }
     fn save_session(&mut self) -> bool {
         let Some(store) = self.session.as_ref() else { return false; };
-        self.session_status = if self.tabs().iter().any(|tab| tab.dirty) { Text::SessionDirty }
+        self.session_status = if self.composer.has_draft() { Text::ComposeSessionBlocked }
+            else if self.tabs().iter().any(|tab| tab.dirty) { Text::SessionDirty }
             else if self.display.loading || self.display.error.is_some()
                 || self.split_page.as_ref().is_some_and(|p| p.loading || p.error.is_some()) { Text::SessionBusy }
             else {
@@ -770,6 +776,32 @@ impl Model {
         self.rebuild_split();
     }
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
+    pub fn composer_token(&self) -> Option<ComposerToken> {
+        self.chat_token()?;
+        Some(ComposerToken { chat_generation:self.chat_generation,revision:self.composer.revision() })
+    }
+    pub fn compose_route(&self) -> Route { self.composer.route() }
+    pub fn compose_has_context(&self, item: ContextRef) -> bool { self.composer.has_context(item) }
+    pub fn compose_prepared(&self) -> bool { self.composer.prepared() }
+    pub fn compose_confirming(&self) -> bool { self.composer.confirming() }
+    pub fn compose_excerpt(&self) -> String { self.composer.excerpt() }
+    pub fn compose_status(&self) -> String { self.composer.status(self.locale()) }
+    pub fn compose_selected_text(&self, token: ComposerToken) -> Option<String> {
+        if self.composer_token()!=Some(token) { return None; }
+        self.composer.selected_text().map(str::to_owned)
+    }
+    pub fn compose_action(&self, command: ComposeCommand) -> Option<Action> {
+        let token=self.composer_token()?;
+        self.composer.enabled(command).then_some(Action::Compose { token,command })
+    }
+    pub fn compose_key(&mut self, token: ComposerToken, key: Key<'_>) -> bool {
+        if self.composer_token()!=Some(token) { return false; }
+        self.composer.key(key)
+    }
+    fn apply_compose(&mut self, token: ComposerToken, command: ComposeCommand) -> bool {
+        if self.compose_action(command)!=Some(Action::Compose { token,command }) { return false; }
+        self.composer.apply(command)
+    }
     pub fn chat_token(&self) -> Option<ChatToken> {
         if self.display.panel != Panel::Chat || self.display.loading || self.display.error.is_some() { return None; }
         self.chat.as_ref()?;
@@ -1394,6 +1426,7 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::Compose { token,command } => return self.apply_compose(token,command),
             Action::Terminal { token,command } => return self.apply_terminal(token,command),
             Action::SetTerminalRecording(recording) if self.display.panel == Panel::Terminal && recording != self.terminal_recording => {
                 self.terminal_recording = recording;
@@ -1546,7 +1579,7 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
-        if panel != Panel::Chat || refresh { self.clear_chat_review(); }
+        if panel != Panel::Chat || refresh { self.clear_chat_review(); self.composer.dismiss_transient(); }
         self.diff_view = None;
         self.terminal_view = None;
         if panel != Panel::Terminal || refresh { self.clear_terminal_state(); }
@@ -2716,6 +2749,57 @@ mod tests {
         assert!(m.dispatch(Action::OpenLargeSource));
         assert!(m.source_token().is_none());
         assert!(!m.keyboard_input(token, Key::Insert("wrong")));
+        Ok(())
+    }
+
+    #[test]
+    fn composer_draft_is_window_local_and_survives_panel_navigation() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.composer_token().is_none());
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(|| invalid("composer token"))?;
+        assert!(m.compose_key(token,Key::Insert("private draft")));
+        assert!(!m.compose_key(token,Key::Insert("stale")));
+        let route=m.compose_action(ComposeCommand::Route(Route::Local)).ok_or_else(|| invalid("route"))?;
+        assert!(m.dispatch(route));
+        let prepare=m.compose_action(ComposeCommand::Prepare).ok_or_else(|| invalid("prepare"))?;
+        assert!(m.dispatch(prepare));
+        assert!(m.compose_prepared());
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.composer_token().is_none());
+        assert!(!m.dispatch(prepare));
+        let child=m.fork_window()?;
+        assert!(!child.composer.has_draft());
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.compose_excerpt().contains("private draft"));
+        assert!(!m.compose_prepared());
+        assert!(!m.dispatch(route));
+        assert_eq!(m.display().rows.len(),1);
+        assert_eq!(m.display().rows[0].chat.as_ref().map(|c|c.source.as_str()),Some("fixture"));
+        Ok(())
+    }
+
+    #[test]
+    fn composer_checkpoint_never_serializes_draft() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("fixture");
+        let session=temp.path().join("session");
+        fs::create_dir(&root)?;
+        fs::create_dir(&session)?;
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"")?;
+        let mut m=Model::new(root)?;
+        m.attach_session(&session)?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(|| invalid("composer token"))?;
+        assert!(m.compose_key(token,Key::Insert("not persisted")));
+        assert!(m.dispatch(Action::SaveSession));
+        assert_eq!(m.session_status(),m.text(Text::ComposeSessionBlocked));
+        assert_eq!(fs::read_dir(session)?.count(),0);
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
@@ -34,7 +34,7 @@ impl PaneList {
     fn clear(&mut self) { self.diff_focus = None; let _ = self.landing.observe(None); if self.page.take().is_some() { self.state.reset(0); } }
 }
 
-struct Shell { model: Model, editor_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
+struct Shell { model: Model, editor_focus: FocusHandle, composer_focus: FocusHandle, primary: PaneList, secondary: PaneList, native_token: Option<SourceToken> }
 
 impl Shell {
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
@@ -69,6 +69,25 @@ impl Shell {
                 if changed { cx.notify(); }
             });
         }).detach();
+    }
+    fn composer_key(&mut self,event: &KeyDownEvent,window: &mut Window,cx: &mut Context<Self>) {
+        if !self.composer_focus.is_focused(window) || !window.is_window_active() { return; }
+        let Some(token)=self.model.composer_token() else { return; };
+        let k=&event.keystroke;
+        let m=k.modifiers;
+        let Some(key)=keyboard(&k.key,k.key_char.as_deref(),m.shift,m.control||m.platform,m.alt) else { return; };
+        let handled=match key {
+            Key::Copy|Key::Cut => {
+                if let Some(text)=self.model.compose_selected_text(token) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if key==Key::Cut { self.model.compose_key(token,Key::Cut) } else { true }
+                } else { false }
+            }
+            Key::PasteRequest => cx.read_from_clipboard().and_then(|item|item.text())
+                .is_some_and(|text|self.model.compose_key(token,Key::Paste(&text))),
+            _ => self.model.compose_key(token,key),
+        };
+        if handled { cx.stop_propagation(); cx.notify(); }
     }
     fn editor_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
@@ -149,7 +168,42 @@ impl EntityInputHandler for Shell {
         window: &mut Window, cx: &mut Context<Self>) {
         let Some(token) = self.focused_input(window) else { return; };
         if self.model.native_replace(token, range, text).is_ok() {
-            self.native_token = self.model.source_token().filter(|t| t.tab == token.tab);
+            let mut composer=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if self.model.composer_token().is_some() {
+            let mut routes=div().flex().flex_wrap().gap(px(SPACE_SMALL))
+                .child(locale.text(Text::ComposeRoute));
+            for (id,route) in [("compose-none",Route::Unselected),("compose-local",Route::Local),
+                ("compose-codex",Route::Codex),("compose-claude",Route::Claude)] {
+                let action=self.model.compose_action(ComposeCommand::Route(route));
+                routes=routes.child(control(id,locale.text(route.label()),action.unwrap_or(Action::Select(Panel::Chat)),
+                    action.is_some(),self.model.compose_route()==route,palette,cx));
+            }
+            let mut refs=div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(locale.text(Text::ComposeContext));
+            for (id,item) in [("compose-source",ContextRef::Source),("compose-changes",ContextRef::Changes),("compose-terminal",ContextRef::Terminal)] {
+                let action=self.model.compose_action(ComposeCommand::ToggleContext(item));
+                refs=refs.child(control(id,locale.text(item.label()),action.unwrap_or(Action::Select(Panel::Chat)),
+                    action.is_some(),self.model.compose_has_context(item),palette,cx));
+            }
+            let mut commands=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for (id,label,command) in [("compose-undo",Text::Undo,ComposeCommand::Undo),("compose-redo",Text::Redo,ComposeCommand::Redo),
+                ("compose-prepare",Text::ComposePrepare,ComposeCommand::Prepare),("compose-back",Text::ComposeBack,ComposeCommand::BackToDraft),
+                ("compose-clear",Text::ComposeClear,ComposeCommand::RequestClear),("compose-confirm",Text::ComposeConfirm,ComposeCommand::ConfirmClear),
+                ("compose-cancel",Text::ComposeCancel,ComposeCommand::CancelClear)] {
+                if let Some(action)=self.model.compose_action(command) {
+                    commands=commands.child(control(id,locale.text(label),action,true,false,palette,cx));
+                }
+            }
+            composer=composer.border_1().border_color(rgb(palette.border)).rounded(px(CONTROL_RADIUS)).p(px(SPACE))
+                .child(locale.text(Text::ComposeTitle))
+                .child(div().id("chat-composer").track_focus(&self.composer_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).bg(rgb(palette.control)).border_1().border_color(rgb(palette.border))
+                    .child(div().child(self.model.compose_excerpt()))
+                    .child(div().text_color(rgb(palette.muted)).child(locale.text(Text::ComposeHint)))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.composer_focus)))
+                    .on_key_down(cx.listener(Self::composer_key)))
+                .child(routes).child(refs).child(commands).child(self.model.compose_status());
+        }
+        self.native_token = self.model.source_token().filter(|t| t.tab == token.tab);
             self.pump_read(cx);
             cx.notify();
         }
@@ -660,7 +714,8 @@ impl Render for Shell {
             .child(terminal_toolbar)
             .child(self.model.diff_status())
             .child(self.model.diff_file_status())
-            .child(panes);
+            .child(panes)
+            .child(composer);
         let details = div().flex().flex_col().gap(px(SPACE)).w(px(f32::from(plan.context_width))).flex_none().p(px(PADDING))
             .child(locale.text(Text::Context))
             .child(locale.description(panel))
@@ -703,7 +758,8 @@ fn make_shell(model: Model, window: &mut Window, cx: &mut Context<Shell>) -> She
     }).detach();
     let editor_focus = cx.focus_handle().tab_index(0).tab_stop(true);
     cx.on_blur(&editor_focus, window, |this: &mut Shell, _, cx| this.cancel_native_input(cx)).detach();
-    let mut shell = Shell { model, editor_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
+    let composer_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+    let mut shell = Shell { model, editor_focus, composer_focus, primary: PaneList::new(), secondary: PaneList::new(), native_token: None };
     shell.pump_read(cx);
     shell
 }

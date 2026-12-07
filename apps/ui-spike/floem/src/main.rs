@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -499,7 +499,7 @@ fn sized_stack(ui: ReadUi, secondary: bool) -> impl IntoView {
     })
 }
 
-fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
+fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
     let model = ui.model;
     let Event::KeyDown(event) = event else { return EventPropagation::Continue; };
     let (name, text) = match &event.key.logical_key {
@@ -522,6 +522,25 @@ fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
     let Some(key) = keyboard(name, text, modifiers.contains(Modifiers::SHIFT),
         modifiers.intersects(Modifiers::CONTROL | Modifiers::META),
         modifiers.intersects(Modifiers::ALT | Modifiers::ALTGR)) else { return EventPropagation::Continue; };
+    if composer {
+        let Some(token)=model.with(Model::composer_token) else { return EventPropagation::Continue; };
+        let mut handled=false;
+        match key {
+            EditorKey::Copy|EditorKey::Cut => {
+                if let Some(text)=model.with(|m|m.compose_selected_text(token)) {
+                    if Clipboard::set_contents(text).is_ok() {
+                        if key==EditorKey::Cut { model.update(|m|handled=m.compose_key(token,EditorKey::Cut)); }
+                        else { handled=true; }
+                    }
+                }
+            }
+            EditorKey::PasteRequest => {
+                if let Ok(text)=Clipboard::get_contents() { model.update(|m|handled=m.compose_key(token,EditorKey::Paste(&text))); }
+            }
+            _ => model.update(|m|handled=m.compose_key(token,key)),
+        }
+        return if handled { EventPropagation::Stop } else { EventPropagation::Continue };
+    }
     if let Some(token) = model.with(|m| m.chat_token()) {
         let mut handled = false;
         match key {
@@ -643,7 +662,7 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| m.input_status())),
         label(move || model.with(|m| m.text(Text::KeyboardHint))),
     )).keyboard_navigable()
-        .on_event(EventListener::KeyDown, move |event| editor_event(event, ui))
+        .on_event(EventListener::KeyDown, move |event| editor_event(event, ui, false))
         .on_event(EventListener::FocusGained, move |_| { ui.ime_start(); EventPropagation::Continue })
         .on_event(EventListener::FocusLost, move |_| { ui.ime_stop(); EventPropagation::Continue })
         .on_event(EventListener::ImeDisabled, move |_| { ui.ime_stop(); EventPropagation::Continue })
@@ -697,7 +716,7 @@ fn shell(mut model: Model) -> impl IntoView {
     let terminal_search = v_stack((
         label(move || model.with(|m| m.text(Text::TerminalSearchHint))),
         label(move || model.with(|m| format!("{}│",m.terminal_draft()))),
-    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui))
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui,false))
         .style(move |s| {
             let p = model.with(|m| m.palette());
             if model.with(|m| m.terminal_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
@@ -753,7 +772,7 @@ fn shell(mut model: Model) -> impl IntoView {
     let chat_search = v_stack((
         label(move || model.with(|m| m.text(Text::ChatSearchHint))),
         label(move || model.with(|m| format!("{}│",m.chat_draft()))),
-    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui))
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui,false))
         .style(move |s| {
             let p = model.with(|m| m.palette());
             if model.with(|m| m.chat_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
@@ -779,6 +798,50 @@ fn shell(mut model: Model) -> impl IntoView {
         chat_search,
         label(move || model.with(Model::chat_review_status)),
     )).style(move |s| if model.with(|m| m.display().panel == Panel::Chat) { s } else { s.hide() });
+    let compose_controls=dyn_stack(
+        move || model.with(|m| [ComposeCommand::Undo,ComposeCommand::Redo,ComposeCommand::Prepare,ComposeCommand::BackToDraft,
+            ComposeCommand::RequestClear,ComposeCommand::ConfirmClear,ComposeCommand::CancelClear].into_iter()
+            .filter_map(|command|m.compose_action(command).map(|action|(command,action))).collect::<Vec<_>>()),
+        |entry| *entry,
+        move |(command,action)| {
+            let name=match command {
+                ComposeCommand::Undo=>Text::Undo,ComposeCommand::Redo=>Text::Redo,ComposeCommand::Prepare=>Text::ComposePrepare,
+                ComposeCommand::BackToDraft=>Text::ComposeBack,ComposeCommand::RequestClear=>Text::ComposeClear,
+                ComposeCommand::ConfirmClear=>Text::ComposeConfirm,_=>Text::ComposeCancel,
+            };
+            control(name,action,ui)
+        },
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let compose_routes=dyn_stack(
+        move || model.with(|m| [Route::Unselected,Route::Local,Route::Codex,Route::Claude].into_iter()
+            .map(|route|(route,m.compose_route()==route,m.compose_action(ComposeCommand::Route(route)))).collect::<Vec<_>>()),
+        |entry|*entry,
+        move |(route,selected,action)| button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "} else {""},m.text(route.label())))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move || { if let Some(action)=action { ui.dispatch(action); } })
+            .style(move |s| { let p=model.with(|m|m.palette()); s.background(color(if selected {p.selected} else {p.control})).color(color(p.text)) }),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let compose_refs=dyn_stack(
+        move || model.with(|m|ContextRef::ALL.into_iter().map(|item|(item,m.compose_has_context(item),m.compose_action(ComposeCommand::ToggleContext(item)))).collect::<Vec<_>>()),
+        |entry|*entry,
+        move |(item,selected,action)| button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "} else {""},m.text(item.label())))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move || { if let Some(action)=action { ui.dispatch(action); } })
+            .style(move |s| { let p=model.with(|m|m.palette()); s.background(color(if selected {p.selected} else {p.control})).color(color(p.text)) }),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let composer=v_stack((
+        label(move ||model.with(|m|m.text(Text::ComposeTitle))),
+        v_stack((
+            label(move ||model.with(Model::compose_excerpt)).style(|s|s.width_full().min_width(0.).text_clip()),
+            label(move ||model.with(|m|m.text(Text::ComposeHint))),
+        )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,true))
+            .style(move |s|{let p=model.with(|m|m.palette());s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))}),
+        label(move ||model.with(|m|m.text(Text::ComposeRoute))),compose_routes,
+        label(move ||model.with(|m|m.text(Text::ComposeContext))),compose_refs,
+        compose_controls,label(move ||model.with(Model::compose_status)),
+    )).style(move |s| {
+        if model.with(|m|m.composer_token().is_some()) {
+            let p=model.with(|m|m.palette());s.flex_shrink(0.).min_width(0.).padding(SPACE as f64).row_gap(SPACE_SMALL as f64).border(1.).border_color(color(p.border))
+        } else { s.hide() }
+    });
     let rows = dyn_stack(
         move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
@@ -913,6 +976,7 @@ fn shell(mut model: Model) -> impl IntoView {
         diff_toolbar,
         terminal_toolbar,
         panes,
+        composer,
     )).style(move |s| {
         let p = model.with(|m| m.palette());
         s.flex_grow(1.).min_width(0.).min_height(0.).padding(PADDING as f64).row_gap(SPACE as f64).background(color(p.surface))
