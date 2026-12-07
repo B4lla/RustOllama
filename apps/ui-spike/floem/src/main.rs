@@ -14,7 +14,7 @@ use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
 use floem::{ViewId, view::View};
 use floem::kurbo::Point;
 use floem::style::FlexWrap;
-use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut};
+use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -173,35 +173,53 @@ fn landing_target(model: RwSignal<Model>, secondary: bool) -> impl Fn() -> Optio
     }
 }
 
-fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
-    let model = ui.model;
-    button(label(move || model.with(|m| m.text(name)))).action(move || {
-        ui.dispatch(action);
-    }).keyboard_navigable().disabled(move || model.with(|m| match action {
-        Action::Previous => !m.display().can_previous(),
-        Action::Next => !m.display().can_next(),
-        Action::OpenLargeSource => !m.can_open_large_source(),
-        Action::SaveSession => !m.session_enabled(),
-        Action::SetDiffMode(_) => m.display().panel != Panel::Changes || m.display().loading || m.display().error.is_some(),
-        Action::Layout(command) => m.layout_action(command).is_none(),
-        _ => false,
-    })).style(move |s| {
-        let (p, selected) = model.with(|m| (m.palette(), match action {
-            Action::Select(panel) => m.display().panel == panel,
-            Action::OpenNavigation => m.library_navigation_active(),
-            Action::SetTheme(theme) => m.preferences().theme == theme,
-            Action::SetLocale(locale) => m.locale() == locale,
-            Action::SetChatMode(mode) => m.chat_mode() == mode,
-            Action::SetDiffMode(mode) => m.diff_mode() == mode,
-            Action::SetTerminalRecording(recording) => m.terminal_recording() == recording,
-            Action::Layout(LayoutCommand::ToggleTools) => m.layout_tools_visible(),
-            _ => false,
-        }));
-        s.background(color(if selected { p.selected } else { p.control })).color(color(p.text))
-            .border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64)
-            .focus_visible(|s| s.border_color(color(p.accent)))
-            .disabled(|s| s.color(color(p.disabled)))
-    })
+fn static_control_state(m:&Model,action:Action)->ControlState{
+    let enabled=match action{
+        Action::Previous=>m.display().can_previous(),
+        Action::Next=>m.display().can_next(),
+        Action::OpenLargeSource=>m.can_open_large_source(),
+        Action::SaveSession=>m.session_enabled(),
+        Action::SetDiffMode(_)=>m.display().panel==Panel::Changes&&!m.display().loading&&m.display().error.is_none(),
+        Action::Layout(command)=>m.layout_action(command).is_some(),
+        _=>true,
+    };
+    let selected=match action{
+        Action::Select(panel)=>m.display().panel==panel,
+        Action::OpenNavigation=>m.library_navigation_active(),
+        Action::SetTheme(theme)=>m.preferences().theme==theme,
+        Action::SetLocale(locale)=>m.locale()==locale,
+        Action::SetChatMode(mode)=>m.chat_mode()==mode,
+        Action::SetDiffMode(mode)=>m.diff_mode()==mode,
+        Action::SetTerminalRecording(recording)=>m.terminal_recording()==recording,
+        Action::Layout(LayoutCommand::ToggleTools)=>m.layout_tools_visible(),
+        _=>false,
+    };
+    ControlState::new(enabled,selected)
+}
+
+fn control_surface(s:floem::style::Style,p:Palette,state:ControlState)->floem::style::Style{
+    let v=state.visual(p);
+    s.background(color(v.background)).color(color(v.foreground))
+        .border(f64::from(CONTROL_BORDER)).border_color(color(v.border))
+        .border_radius(CONTROL_RADIUS as f64).padding(CONTROL_PADDING as f64)
+        .focus_visible(move |s|s.border_color(color(v.focus_border)))
+        .disabled(move |s|s.background(color(v.background)).color(color(v.foreground)).border_color(color(v.border)))
+}
+
+fn control(name:Text,action:Action,ui:ReadUi)->impl IntoView{
+    let model=ui.model;
+    button(label(move ||model.with(|m|static_control_state(m,action).caption(m.text(name)))))
+        .keyboard_navigable().disabled(move ||model.with(|m|!static_control_state(m,action).enabled))
+        .action(move ||ui.dispatch(action))
+        .style(move |s|model.with(|m|control_surface(s,m.palette(),static_control_state(m,action))))
+}
+
+fn optional_control(spec:ControlSpec,ui:ReadUi)->impl IntoView{
+    let model=ui.model;
+    button(label(move ||model.with(|m|spec.caption(m.locale()))))
+        .keyboard_navigable().disabled(move ||spec.action.is_none())
+        .action(move ||{if let Some(action)=spec.action{ui.dispatch(action);}})
+        .style(move |s|model.with(|m|control_surface(s,m.palette(),spec.state())))
 }
 
 fn terminal_spans(spans: Vec<TerminalSpan>, action: Option<Action>, ui: ReadUi, fixed: bool) -> impl IntoView {
@@ -644,15 +662,13 @@ fn shell(mut model: Model) -> impl IntoView {
     ui.pump();
     let groups=dyn_stack(
         move ||model.with(Model::navigation_groups),|entry|*entry,
-        move |(group,active)|button(label(move ||model.with(|m|m.text(group.label()))))
-            .keyboard_navigable().disabled(move ||active).action(move ||ui.dispatch(Action::Select(group.landing())))
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if active{p.selected}else{p.control})).color(color(p.text)).border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).focus_visible(|s|s.border_color(color(p.accent)))}),
+        move |(group,active)|optional_control(ControlSpec{id:group.id(),label:group.label(),action:(!active).then_some(Action::Select(group.landing())),selected:active},ui),
     ).style(move |s|{let s=s.row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64);if model.with(Model::layout_plan).top_navigation{s.flex_row().flex_wrap(FlexWrap::Wrap)}else{s.flex_col()}});
     let destinations=dyn_stack(
         move ||model.with(Model::navigation_panels),|entry|*entry,
-        move |(panel,active)|button(label(move ||model.with(|m|m.locale().panel(panel))))
-            .keyboard_navigable().disabled(move ||active).action(move ||ui.dispatch(Action::Select(panel)))
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if active{p.selected}else{p.control})).color(color(p.text)).border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).focus_visible(|s|s.border_color(color(p.accent)))}),
+        move |(panel,active)|button(label(move ||model.with(|m|ControlState::new(!active,active).caption(m.locale().panel(panel)))))
+            .keyboard_navigable().disabled(move ||active).action(move ||{if !active{ui.dispatch(Action::Select(panel));}})
+            .style(move |s|model.with(|m|control_surface(s,m.palette(),ControlState::new(!active,active)))),
     ).style(move |s|{let s=s.row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64);if model.with(Model::layout_plan).top_navigation{s.flex_row().flex_wrap(FlexWrap::Wrap)}else{s.flex_col()}});
     let nav=v_stack((
         control(Text::NavQuick,Action::OpenNavigation,ui),
@@ -898,9 +914,7 @@ fn shell(mut model: Model) -> impl IntoView {
         move ||model.with(|m|SettingsSection::ALL.into_iter().map(|section|
             (section,m.settings_section()==section,m.settings_action(SettingsCommand::Section(section)))).collect::<Vec<_>>()),
         |entry|*entry,
-        move |(section,selected,action)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "} else {""},m.text(section.label())))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move || { if let Some(action)=action { ui.dispatch(action); } })
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected} else {p.control})).color(color(p.text))}),
+        move |(section,selected,action)|optional_control(ControlSpec{id:"settings-section",label:section.label(),action,selected},ui),
     ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let settings_options=dyn_stack(
         move ||model.with(|m| {
@@ -920,19 +934,10 @@ fn shell(mut model: Model) -> impl IntoView {
             options
         }),
         |entry|*entry,
-        move |(name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "} else {""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move || { if let Some(action)=action { ui.dispatch(action); } })
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected} else {p.control})).color(color(p.text))}),
+        move |(name,action,selected)|optional_control(ControlSpec{id:"settings-option",label:name,action,selected},ui),
     ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let settings_toolbar=v_stack((settings_sections,settings_options)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Settings) { s.row_gap(SPACE_SMALL as f64) } else { s.hide() });
-    let studio_controls=dyn_stack(
-        move ||model.with(Model::studio_controls),
-        |entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let skill_editor=v_stack((
         label(move ||model.with(Model::studio_excerpt)).style(|s|s.width_full().min_width(0.).text_clip()),
         label(move ||model.with(|m|m.text(Text::ComposeHint))),
@@ -944,20 +949,8 @@ fn shell(mut model: Model) -> impl IntoView {
         .keyboard_navigable().disabled(move ||model.with(|m|m.studio_token().and_then(|token|m.studio_portable(token)).is_none()))
         .action(move ||{if let Some(text)=model.with(|m|m.studio_token().and_then(|token|m.studio_portable(token))) {let _=Clipboard::set_contents(text);}})
         .style(move |s|if model.with(|m|m.studio_token().is_some()){s}else{s.hide()});
-    let studio_toolbar=v_stack((studio_controls,skill_editor,skill_copy)).style(move |s|
+    let studio_toolbar=v_stack((skill_editor,skill_copy)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Studio){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let context_toolbar=dyn_stack(
-        move ||model.with(Model::context_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Context){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let audit_controls=dyn_stack(
-        move ||model.with(Model::audit_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let audit_query=v_stack((label(move ||model.with(|m|m.text(Text::AuditSearch))),
         label(move ||model.with(|m|format!("{}│",m.audit_query())))))
         .keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
@@ -967,14 +960,8 @@ fn shell(mut model: Model) -> impl IntoView {
     let audit_copy=button(label(move ||model.with(|m|m.text(Text::AuditCopy))))
         .keyboard_navigable().disabled(move ||model.with(|m|m.audit_copy_token().is_none()))
         .action(move ||{if let Some(text)=model.with(|m|m.audit_copy_token().and_then(|token|m.audit_export(token))){let _=Clipboard::set_contents(text);}});
-    let audit_toolbar=v_stack((audit_controls,audit_query,audit_copy)).style(move |s|
+    let audit_toolbar=v_stack((audit_query,audit_copy)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Audit){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let library_controls=dyn_stack(
-        move ||model.with(Model::library_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let library_query=v_stack((label(move ||model.with(|m|m.text(if m.library_navigation_active(){Text::NavSearchHint}else{Text::LibrarySearch}))),
         label(move ||model.with(|m|format!("{}│",m.library_query())))))
         .keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
@@ -982,62 +969,13 @@ fn shell(mut model: Model) -> impl IntoView {
             let p=model.with(|m|m.palette());s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
         }else{s.hide()});
     ui.navigation_focus.update(|id|*id=Some(library_query.id()));
-    let library_toolbar=v_stack((library_controls,library_query)).style(move |s|
-        if model.with(|m|m.display().panel==Panel::Library){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let browser_toolbar=dyn_stack(
-        move ||model.with(Model::browser_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Browser){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let providers_toolbar=dyn_stack(
-        move ||model.with(Model::provider_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Providers){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let security_toolbar=dyn_stack(
-        move ||model.with(Model::security_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Security){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let performance_toolbar=dyn_stack(
-        move ||model.with(Model::performance_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Performance){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let cluster_toolbar=dyn_stack(
-        move ||model.with(Model::cluster_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Cluster){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let jobs_toolbar=dyn_stack(
-        move ||model.with(Model::job_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Jobs){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let models_toolbar=dyn_stack(
-        move ||model.with(Model::model_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Models){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let agent_toolbar=dyn_stack(
-        move ||model.with(Model::agent_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Agents){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
-    let visual_toolbar=dyn_stack(
-        move ||model.with(Model::visual_controls),|entry|*entry,
-        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
-            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
-            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
-    ).style(move |s|if model.with(|m|m.display().panel==Panel::Visual){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let library_toolbar=library_query;
+    let panel_controls=dyn_stack(
+        move ||model.with(Model::active_panel_controls),|spec|*spec,
+        move |spec|optional_control(spec,ui),
+    ).style(move |s|if model.with(Model::has_active_panel_controls){
+        s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)
+    }else{s.hide()});
     let rows = dyn_stack(
         move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row, m.chat_mode(),visual)}).collect::<Vec<_>>() }),
         |entry| entry.clone(),
@@ -1186,18 +1124,9 @@ fn shell(mut model: Model) -> impl IntoView {
         toolbar,
         chat_toolbar,
         settings_toolbar,
+        panel_controls,
         studio_toolbar,
-        context_toolbar,
-        visual_toolbar,
-        agent_toolbar,
         library_toolbar,
-        models_toolbar,
-        jobs_toolbar,
-        cluster_toolbar,
-        performance_toolbar,
-        security_toolbar,
-        providers_toolbar,
-        browser_toolbar,
         audit_toolbar,
         tabs,
         edit_toolbar,

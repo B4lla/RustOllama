@@ -52,6 +52,9 @@ mod security_view;
 mod providers_view;
 mod browser_view;
 mod navigation;
+mod controls;
+pub use controls::{ControlSpec,ControlState,ControlVisual,CONTROL_PADDING,CONTROL_BORDER,CONTROL_GAP};
+use controls::RawPanelControl;
 pub use navigation::{NavGroup,has_page_controls,has_large_fixture_control,quick_navigation_shortcut};
 pub use browser_view::{BrowserView,BrowserTabId,PageExample,WebPolicyKind,BrowserCommand};
 use browser_view::BrowserState;
@@ -930,6 +933,30 @@ impl Model {
     }
     fn observe_audit_change(&mut self){
         if self.display.panel==Panel::Audit{self.audit.locale_changed();self.rebuild_audit();}
+    }
+    // The active-panel toolbar is derived from exactly one existing producer.
+    // Specialized editors, queries and clipboard actions stay in their adapters.
+    fn panel_control_source(panel:Panel)->Option<fn(&Model)->Vec<RawPanelControl>>{
+        Some(match panel{
+            Panel::Studio=>Self::studio_controls,
+            Panel::Context=>Self::context_controls,
+            Panel::Visual=>Self::visual_controls,
+            Panel::Agents=>Self::agent_controls,
+            Panel::Library=>Self::library_controls,
+            Panel::Audit=>Self::audit_controls,
+            Panel::Models=>Self::model_controls,
+            Panel::Jobs=>Self::job_controls,
+            Panel::Cluster=>Self::cluster_controls,
+            Panel::Performance=>Self::performance_controls,
+            Panel::Security=>Self::security_controls,
+            Panel::Providers=>Self::provider_controls,
+            Panel::Browser=>Self::browser_controls,
+            _=>return None,
+        })
+    }
+    pub fn has_active_panel_controls(&self)->bool{Self::panel_control_source(self.display.panel).is_some()}
+    pub fn active_panel_controls(&self)->Vec<ControlSpec>{
+        Self::panel_control_source(self.display.panel).map(|source|source(self).into_iter().map(ControlSpec::from).collect()).unwrap_or_default()
     }
     pub fn navigation_group(&self)->NavGroup {NavGroup::for_panel(self.display.panel)}
     pub fn navigation_groups(&self)->Vec<(NavGroup,bool)> {NavGroup::ALL.into_iter().map(|g|(g,g==self.navigation_group())).collect()}
@@ -3722,6 +3749,43 @@ mod tests {
         assert!(m.display.rows.iter().any(|row|row.text.contains("sintéticas")));
         assert!(m.dispatch(Action::Select(Panel::Overview)));
         assert!(m.model_action(ModelCommand::Review).is_none());
+        Ok(())
+    }
+    #[test]
+    fn active_toolbar_projects_exactly_one_existing_panel() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(!m.has_active_panel_controls());assert!(m.active_panel_controls().is_empty());
+        let panels=[Panel::Studio,Panel::Context,Panel::Visual,Panel::Agents,Panel::Library,Panel::Audit,Panel::Models,Panel::Jobs,Panel::Cluster,Panel::Performance,Panel::Security,Panel::Providers,Panel::Browser];
+        for panel in panels{
+            assert!(m.dispatch(Action::Select(panel)));assert!(m.has_active_panel_controls());
+            let source=Model::panel_control_source(panel).ok_or_else(||invalid("panel control source"))?;
+            let actual=m.active_panel_controls();
+            assert_eq!(actual,source(&m).into_iter().map(ControlSpec::from).collect::<Vec<_>>());
+            assert!(!actual.is_empty());assert!(!m.read_ready());
+            let mut ids=std::collections::HashSet::new();
+            for spec in actual{assert!(ids.insert(spec.id));assert_eq!(spec.state().enabled,spec.action.is_some());}
+        }
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.active_panel_controls().is_empty());
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn active_toolbar_preserves_revision_and_disabled_semantics() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Browser)));
+        let controls=m.active_panel_controls();
+        let pages=controls.iter().find(|c|c.id=="browser-pages").ok_or_else(||invalid("pages"))?;
+        assert!(pages.selected);assert!(pages.action.is_none());
+        let open=controls.iter().find(|c|c.id=="browser-open-web").and_then(|c|c.action).ok_or_else(||invalid("open"))?;
+        assert!(m.dispatch(Action::Refresh));assert!(!m.dispatch(open));
+        let fresh=m.active_panel_controls().iter().find(|c|c.id=="browser-open-web").and_then(|c|c.action).ok_or_else(||invalid("fresh open"))?;
+        assert!(m.dispatch(fresh));assert!(!m.dispatch(fresh));
+        assert!(m.dispatch(Action::Select(Panel::Security)));assert!(!m.dispatch(fresh));
+        assert!(m.active_panel_controls().iter().all(|c|!c.id.starts_with("browser-")));
         Ok(())
     }
     #[test]

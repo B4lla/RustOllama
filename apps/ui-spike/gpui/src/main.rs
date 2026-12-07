@@ -2,7 +2,7 @@
 use ai_ui_spike_common::{VisualLine,VisualMark,Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
-use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut};
+use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlState, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 use gpui::{relative, size, WindowBounds};
 
 struct PaneList {
@@ -230,21 +230,29 @@ impl EntityInputHandler for Shell {
 
 fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
     selected: bool, palette: Palette, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
-    let button = div().id(id).px(px(PADDING)).py(px(SPACE_SMALL)).rounded(px(CONTROL_RADIUS))
-        .bg(rgb(if selected { palette.selected } else { palette.control }))
-        .text_color(rgb(if enabled { palette.text } else { palette.disabled })).child(label);
-    if enabled {
-        button.tab_index(0).border_1().border_color(rgb(palette.control))
-            .in_focus(move |s| s.border_color(rgb(palette.accent)))
-            .cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-            if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
-        })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx| {
-            if matches!(event.keystroke.key.as_str(),"enter"|"space") {
+    optional_control(id,label,enabled.then_some(action),selected,palette,cx)
+}
+
+fn optional_control(id:&'static str,label:&'static str,action:Option<Action>,
+    selected:bool,palette:Palette,cx:&mut Context<Shell>)->impl IntoElement + use<> {
+    let state=ControlState::new(action.is_some(),selected);
+    let visual=state.visual(palette);
+    let button=div().id(id).p(px(CONTROL_PADDING)).rounded(px(CONTROL_RADIUS))
+        .border_1().border_color(rgb(visual.border))
+        .bg(rgb(visual.background)).text_color(rgb(visual.foreground)).child(state.caption(label));
+    // GPUI's border_1 is the one-logical-pixel border shared with Floem.
+    debug_assert_eq!(CONTROL_BORDER,1.);
+    if let Some(action)=action{
+        button.tab_index(0).in_focus(move |s|s.border_color(rgb(visual.focus_border)))
+            .cursor_pointer().on_click(cx.listener(move |this,_,window,cx|{
                 if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
-                cx.stop_propagation();
-            }
-        }))
-    } else { button }
+            })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx|{
+                if matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                    if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+                    cx.stop_propagation();
+                }
+            }))
+    }else{button}
 }
 
 fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
@@ -541,9 +549,6 @@ impl Render for Shell {
         let mut audit_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel==Panel::Audit{
             let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-            for(id,label,action,selected) in self.model.audit_controls(){
-                controls=controls.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Audit)),action.is_some(),selected,palette,cx));
-            }
             if let Some(token)=self.model.audit_copy_token(){
                 controls=controls.child(div().id("audit-copy").tab_index(0).cursor_pointer().p(px(SPACE_SMALL))
                     .border_1().border_color(rgb(palette.border)).child(locale.text(Text::AuditCopy))
@@ -565,11 +570,6 @@ impl Render for Shell {
         }
         let mut library_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel==Panel::Library {
-            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-            for (id,label,action,selected) in self.model.library_controls() {
-                controls=controls.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Library)),action.is_some(),selected,palette,cx));
-            }
-            library_toolbar=library_toolbar.child(controls);
             if self.model.library_token().is_some() {
                 library_toolbar=library_toolbar.child(div().id("library-query").track_focus(&self.editor_focus).tab_index(0)
                     .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
@@ -578,55 +578,11 @@ impl Render for Shell {
                     .on_key_down(cx.listener(Self::editor_key)));
             }
         }
-        let mut browser_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.browser_controls() {
-            browser_toolbar=browser_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Browser)),action.is_some(),selected,palette,cx));
-        }
-        let mut providers_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.provider_controls() {
-            providers_toolbar=providers_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Providers)),action.is_some(),selected,palette,cx));
-        }
-        let mut security_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.security_controls() {
-            security_toolbar=security_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Security)),action.is_some(),selected,palette,cx));
-        }
-        let mut performance_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.performance_controls() {
-            performance_toolbar=performance_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Performance)),action.is_some(),selected,palette,cx));
-        }
-        let mut cluster_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.cluster_controls() {
-            cluster_toolbar=cluster_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Cluster)),action.is_some(),selected,palette,cx));
-        }
-        let mut jobs_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.job_controls() {
-            jobs_toolbar=jobs_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Jobs)),action.is_some(),selected,palette,cx));
-        }
-        let mut models_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.model_controls() {
-            models_toolbar=models_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Models)),action.is_some(),selected,palette,cx));
-        }
-        let mut agent_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.agent_controls() {
-            agent_toolbar=agent_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Agents)),action.is_some(),selected,palette,cx));
-        }
-        let mut visual_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        for (id,label,action,selected) in self.model.visual_controls() {
-            visual_toolbar=visual_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Visual)),action.is_some(),selected,palette,cx));
-        }
-        let mut context_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-        if panel==Panel::Context {
-            for (id,label,action,selected) in self.model.context_controls() {
-                context_toolbar=context_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Context)),action.is_some(),selected,palette,cx));
-            }
-        }
+        let panel_controls=div().flex().flex_wrap().gap(px(CONTROL_GAP))
+            .children(self.model.active_panel_controls().into_iter().map(|spec|
+                optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx)));
         let mut studio_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel==Panel::Studio {
-            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-            for (id,label,action,selected) in self.model.studio_controls() {
-                controls=controls.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Studio)),action.is_some(),selected,palette,cx));
-            }
-            studio_toolbar=studio_toolbar.child(controls);
             if let Some(token)=self.model.studio_token() {
                 studio_toolbar=studio_toolbar.child(div().id("skill-body-editor").track_focus(&self.editor_focus).tab_index(0)
                     .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
@@ -923,19 +879,10 @@ impl Render for Shell {
             .child(toolbar)
             .child(chat_toolbar)
             .child(settings_toolbar)
-            .child(studio_toolbar)
-            .child(context_toolbar)
-            .child(visual_toolbar)
-            .child(agent_toolbar)
-            .child(library_toolbar)
-            .child(models_toolbar)
-            .child(jobs_toolbar)
-            .child(cluster_toolbar)
-            .child(performance_toolbar)
-            .child(security_toolbar)
-            .child(providers_toolbar)
-            .child(browser_toolbar)
-            .child(audit_toolbar)
+            .children(self.model.has_active_panel_controls().then_some(panel_controls))
+            .children((panel==Panel::Studio).then_some(studio_toolbar))
+            .children((panel==Panel::Library).then_some(library_toolbar))
+            .children((panel==Panel::Audit).then_some(audit_toolbar))
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)
