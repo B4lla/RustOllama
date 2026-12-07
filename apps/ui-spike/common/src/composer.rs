@@ -3,6 +3,7 @@
 use crate::{Key, Locale, Selection, Text, unicode};
 use std::ops::Range;
 use crate::studio::{StudioItem, Exposure, RequestedToolset};
+use crate::context_plan::{ContextPlan, ContextCommand, CompactPolicy};
 
 pub const MAX_DRAFT_BYTES: usize = 4096;
 const MAX_DRAFT_LINES: usize = 32;
@@ -26,7 +27,7 @@ impl ContextRef {
         match self { Self::Source => Text::ComposeSource, Self::Changes => Text::ComposeChanges,
             Self::Terminal => Text::ComposeTerminal }
     }
-    fn bit(self) -> u8 { match self { Self::Source=>1,Self::Changes=>2,Self::Terminal=>4 } }
+    pub(crate) fn bit(self) -> u8 { match self { Self::Source=>1,Self::Changes=>2,Self::Terminal=>4 } }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ComposerToken { pub chat_generation: u64, pub revision: u64 }
@@ -44,6 +45,7 @@ pub(crate) struct Composer {
     redo: Vec<Draft>,
     route: Route,
     context: u8,
+    context_plan: ContextPlan,
     toolset: RequestedToolset,
     revision: u64,
     prepared: bool,
@@ -56,10 +58,26 @@ impl Composer {
     pub(crate) fn body_text(&self)->&str { &self.draft.text }
     pub fn exposure(&self,item:StudioItem)->Exposure { self.toolset.mode(item) }
     pub fn toolset_status(&self,locale:Locale)->String { self.toolset.status(locale) }
+    pub fn context_policy(&self)->CompactPolicy {self.context_plan.policy}
+    pub fn context_pinned(&self,item:ContextRef)->bool {self.context_plan.pins & item.bit()!=0}
+    pub fn context_preview(&self)->Option<u8> {self.context_plan.preview}
+    pub fn context_count(&self)->u32 {self.context.count_ones()}
+    pub fn context_eligible(&self)->u8 {self.context_plan.eligible(self.context)}
+    pub fn context_can(&self,command:ContextCommand)->bool {
+        self.revision!=u64::MAX && !self.confirm_clear && self.context_plan.allowed(self.context,self.route!=Route::Unselected,command)
+    }
+    pub fn context_apply(&mut self,command:ContextCommand)->bool {
+        if !self.context_can(command) || !self.advance() {return false;}
+        if !self.context_plan.apply(&mut self.context,self.route!=Route::Unselected,command) {return false;}
+        self.prepared=false;true
+    }
+    pub fn dismiss_context_preview(&mut self) {
+        if self.context_plan.preview.take().is_some() {let _=self.advance();}
+    }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn route(&self) -> Route { self.route }
     pub fn has_context(&self, item: ContextRef) -> bool { self.context & item.bit()!=0 }
-    pub fn has_draft(&self) -> bool { !self.draft.text.is_empty() || self.context!=0 || self.route!=Route::Unselected || self.toolset.any() }
+    pub fn has_draft(&self) -> bool { !self.draft.text.is_empty() || self.context!=0 || self.route!=Route::Unselected || self.toolset.any() || self.context_plan.has_options() }
     pub fn prepared(&self) -> bool { self.prepared }
     pub fn confirming(&self) -> bool { self.confirm_clear }
     fn advance(&mut self) -> bool {
@@ -67,7 +85,7 @@ impl Composer {
         self.revision=next;
         true
     }
-    fn invalidate(&mut self) { self.prepared=false; self.confirm_clear=false; }
+    fn invalidate(&mut self) { self.prepared=false; self.confirm_clear=false; self.context_plan.invalidate(self.context); }
     pub fn dismiss_transient(&mut self) {
         if self.prepared || self.confirm_clear {
             // Exhaustion fails closed for future commands, even after dismissal.
@@ -80,7 +98,7 @@ impl Composer {
         if self.confirm_clear { return matches!(command,ComposeCommand::ConfirmClear|ComposeCommand::CancelClear); }
         match command {
             ComposeCommand::Route(route) => route!=self.route,
-            ComposeCommand::ToggleContext(_) => true,
+            ComposeCommand::ToggleContext(item) => self.context_plan.pins & item.bit()==0,
             ComposeCommand::Exposure(item,mode) => self.exposure(item)!=mode,
             ComposeCommand::Prepare => !self.prepared && self.route!=Route::Unselected && !self.draft.text.trim().is_empty(),
             ComposeCommand::BackToDraft => self.prepared,
@@ -109,9 +127,9 @@ impl Composer {
             ComposeCommand::CancelClear => self.confirm_clear=false,
             ComposeCommand::ConfirmClear => {
                 self.draft=Draft::default(); self.undo.clear(); self.redo.clear();
-                self.route=Route::Unselected; self.context=0; self.toolset=RequestedToolset::default(); self.invalidate();
+                self.route=Route::Unselected; self.context=0; self.context_plan=ContextPlan::default(); self.toolset=RequestedToolset::default(); self.invalidate();
             }
-            ComposeCommand::Route(route) => { self.route=route; self.invalidate(); }
+            ComposeCommand::Route(route) => { self.route=route; self.context_plan.policy=CompactPolicy::NativeDefault; self.invalidate(); }
             ComposeCommand::ToggleContext(item) => { self.context^=item.bit(); self.invalidate(); }
             ComposeCommand::Exposure(item,mode) => { self.toolset.set(item,mode); self.invalidate(); }
             ComposeCommand::Undo => { self.restore(true); self.invalidate(); }

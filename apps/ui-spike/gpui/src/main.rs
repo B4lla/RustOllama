@@ -183,44 +183,7 @@ impl EntityInputHandler for Shell {
         window: &mut Window, cx: &mut Context<Self>) {
         let Some(token) = self.focused_input(window) else { return; };
         if self.model.native_replace(token, range, text).is_ok() {
-            let mut composer=div().flex().flex_col().gap(px(SPACE_SMALL));
-        if self.model.composer_token().is_some() {
-            let mut routes=div().flex().flex_wrap().gap(px(SPACE_SMALL))
-                .child(locale.text(Text::ComposeRoute));
-            for (id,route) in [("compose-none",Route::Unselected),("compose-local",Route::Local),
-                ("compose-codex",Route::Codex),("compose-claude",Route::Claude)] {
-                let action=self.model.compose_action(ComposeCommand::Route(route));
-                routes=routes.child(control(id,locale.text(route.label()),action.unwrap_or(Action::Select(Panel::Chat)),
-                    action.is_some(),self.model.compose_route()==route,palette,cx));
-            }
-            let mut refs=div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(locale.text(Text::ComposeContext));
-            for (id,item) in [("compose-source",ContextRef::Source),("compose-changes",ContextRef::Changes),("compose-terminal",ContextRef::Terminal)] {
-                let action=self.model.compose_action(ComposeCommand::ToggleContext(item));
-                refs=refs.child(control(id,locale.text(item.label()),action.unwrap_or(Action::Select(Panel::Chat)),
-                    action.is_some(),self.model.compose_has_context(item),palette,cx));
-            }
-            let mut commands=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-            for (id,label,command) in [("compose-undo",Text::Undo,ComposeCommand::Undo),("compose-redo",Text::Redo,ComposeCommand::Redo),
-                ("compose-prepare",Text::ComposePrepare,ComposeCommand::Prepare),("compose-back",Text::ComposeBack,ComposeCommand::BackToDraft),
-                ("compose-clear",Text::ComposeClear,ComposeCommand::RequestClear),("compose-confirm",Text::ComposeConfirm,ComposeCommand::ConfirmClear),
-                ("compose-cancel",Text::ComposeCancel,ComposeCommand::CancelClear)] {
-                if let Some(action)=self.model.compose_action(command) {
-                    commands=commands.child(control(id,locale.text(label),action,true,false,palette,cx));
-                }
-            }
-            composer=composer.border_1().border_color(rgb(palette.border)).rounded(px(CONTROL_RADIUS)).p(px(SPACE))
-                .child(locale.text(Text::ComposeTitle))
-                .child(div().id("chat-composer").track_focus(&self.composer_focus).tab_index(0)
-                    .p(px(SPACE_SMALL)).bg(rgb(palette.control)).border_1().border_color(rgb(palette.border))
-                    .child(div().child(self.model.compose_excerpt()))
-                    .child(div().text_color(rgb(palette.muted)).child(locale.text(Text::ComposeHint)))
-                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.composer_focus)))
-                    .on_key_down(cx.listener(Self::composer_key)))
-                .child(routes).child(refs).child(commands)
-                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(control("compose-toolset",locale.text(Text::StudioEditToolset),self.model.open_toolset_action().unwrap_or(Action::Select(Panel::Studio)),self.model.open_toolset_action().is_some(),false,palette,cx)).child(self.model.toolset_status()))
-                .child(self.model.compose_status());
-        }
-        self.native_token = self.model.source_token().filter(|t| t.tab == token.tab);
+            self.native_token = self.model.source_token().filter(|t| t.tab == token.tab);
             self.pump_read(cx);
             cx.notify();
         }
@@ -518,6 +481,12 @@ impl Render for Shell {
                 settings_toolbar=settings_toolbar.child(options);
             }
         }
+        let mut context_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        if panel==Panel::Context {
+            for (id,label,action,selected) in self.model.context_controls() {
+                context_toolbar=context_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Context)),action.is_some(),selected,palette,cx));
+            }
+        }
         let mut studio_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel==Panel::Studio {
             let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
@@ -572,6 +541,46 @@ impl Render for Shell {
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_| window.focus(&this.editor_focus)))
                     .on_key_down(cx.listener(Self::editor_key)));
             }
+        }
+        let mut composer=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if self.model.composer_token().is_some() {
+            let mut routes=div().flex().flex_wrap().gap(px(SPACE_SMALL))
+                .child(locale.text(Text::ComposeRoute));
+            for (id,route) in [("compose-none",Route::Unselected),("compose-local",Route::Local),
+                ("compose-codex",Route::Codex),("compose-claude",Route::Claude)] {
+                let action=self.model.compose_action(ComposeCommand::Route(route));
+                routes=routes.child(control(id,locale.text(route.label()),action.unwrap_or(Action::Select(Panel::Chat)),
+                    action.is_some(),self.model.compose_route()==route,palette,cx));
+            }
+            let mut refs=div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(locale.text(Text::ComposeContext));
+            for (id,item) in [("compose-source",ContextRef::Source),("compose-changes",ContextRef::Changes),("compose-terminal",ContextRef::Terminal)] {
+                let action=self.model.compose_action(ComposeCommand::ToggleContext(item));
+                refs=refs.child(control(id,locale.text(item.label()),action.unwrap_or(Action::Select(Panel::Chat)),
+                    action.is_some(),self.model.compose_has_context(item),palette,cx));
+            }
+            let mut commands=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for (id,label,command) in [("compose-undo",Text::Undo,ComposeCommand::Undo),("compose-redo",Text::Redo,ComposeCommand::Redo),
+                ("compose-prepare",Text::ComposePrepare,ComposeCommand::Prepare),("compose-back",Text::ComposeBack,ComposeCommand::BackToDraft),
+                ("compose-clear",Text::ComposeClear,ComposeCommand::RequestClear),("compose-confirm",Text::ComposeConfirm,ComposeCommand::ConfirmClear),
+                ("compose-cancel",Text::ComposeCancel,ComposeCommand::CancelClear)] {
+                if let Some(action)=self.model.compose_action(command) {
+                    commands=commands.child(control(id,locale.text(label),action,true,false,palette,cx));
+                }
+            }
+            composer=composer.border_1().border_color(rgb(palette.border)).rounded(px(CONTROL_RADIUS)).p(px(SPACE))
+                .child(locale.text(Text::ComposeTitle))
+                .child(div().id("chat-composer").track_focus(&self.composer_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).bg(rgb(palette.control)).border_1().border_color(rgb(palette.border))
+                    .child(div().child(self.model.compose_excerpt()))
+                    .child(div().text_color(rgb(palette.muted)).child(locale.text(Text::ComposeHint)))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.composer_focus)))
+                    .on_key_down(cx.listener(Self::composer_key)))
+                .child(routes).child(refs).child(commands)
+                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(control("compose-toolset",locale.text(Text::StudioEditToolset),self.model.open_toolset_action().unwrap_or(Action::Select(Panel::Studio)),self.model.open_toolset_action().is_some(),false,palette,cx)).child(self.model.toolset_status()))
+                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL))
+                    .child(control("compose-context-plan",locale.text(Text::ContextOpen),self.model.open_context_action().unwrap_or(Action::Select(Panel::Context)),self.model.open_context_action().is_some(),false,palette,cx))
+                    .child(self.model.context_summary()))
+                .child(self.model.compose_status());
         }
         self.native_token = self.model.source_token().filter(|_| self.model.input_mode() == Some(InputMode::Edit));
         let mut keyboard_editor = div().flex().flex_col().gap(px(SPACE_SMALL));
@@ -781,6 +790,7 @@ impl Render for Shell {
             .child(chat_toolbar)
             .child(settings_toolbar)
             .child(studio_toolbar)
+            .child(context_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)

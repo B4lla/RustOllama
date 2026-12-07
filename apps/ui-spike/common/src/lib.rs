@@ -40,6 +40,8 @@ mod chat_review;
 mod composer;
 mod settings;
 mod studio;
+mod context_plan;
+pub use context_plan::{ContextCommand, ContextToken, CompactPolicy};
 pub use studio::{StudioSection,StudioItem,Exposure,StudioCommand,StudioToken};
 use studio::Studio;
 pub use settings::{SettingsSection, SettingsCommand, CatalogEntry, CatalogStatus};
@@ -100,10 +102,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context }
 
-pub const PANELS: [Panel; 8] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio,
+pub const PANELS: [Panel; 9] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context,
 ];
 
 impl Panel {
@@ -117,6 +119,7 @@ impl Panel {
             Self::Terminal => "Terminal",
             Self::Settings => "Settings",
             Self::Studio => "Studio",
+            Self::Context => "Context",
         }
     }
 
@@ -130,6 +133,7 @@ impl Panel {
             Self::Terminal => "Recorded ANSI fixture; no PTY or command execution.",
             Self::Settings => "Local presentation settings and disconnected catalog.",
             Self::Studio => "Fixture skills, disconnected marketplace and requested toolset.",
+            Self::Context => "Draft-only context selection and requested compaction policy.",
         }
     }
 }
@@ -155,6 +159,8 @@ pub enum Action {
     Settings { revision: u64, command: SettingsCommand },
     Studio { revision: u64, command: StudioCommand },
     OpenToolset(ComposerToken),
+    OpenContext(ComposerToken),
+    Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
@@ -251,6 +257,7 @@ pub struct Model {
     composer: Composer,
     settings: Settings,
     studio: Studio,
+    context_generation:u64,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
@@ -296,7 +303,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -477,7 +484,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -525,7 +532,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -545,7 +552,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -793,6 +800,77 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn open_context_action(&self)->Option<Action> {
+        let token=self.composer_token()?;
+        (!self.composer.confirming() && self.context_generation!=u64::MAX).then_some(Action::OpenContext(token))
+    }
+    pub fn context_token(&self)->Option<ContextToken> {
+        if self.display.panel!=Panel::Context || self.display.loading || self.display.error.is_some() || self.context_generation==u64::MAX {return None;}
+        Some(ContextToken {generation:self.context_generation,revision:self.composer.revision()})
+    }
+    pub fn context_action(&self,command:ContextCommand)->Option<Action> {
+        let token=self.context_token()?;
+        self.composer.context_can(command).then_some(Action::Context {token,command})
+    }
+    pub fn context_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Context {return Vec::new();}
+        let mut result=Vec::new();
+        let mut add=|id,label,command,selected|result.push((id,label,self.context_action(command),selected));
+        for (id,pin_id,item,pin_label) in [
+            ("context-source","context-pin-source",ContextRef::Source,Text::ContextPinSource),
+            ("context-changes","context-pin-changes",ContextRef::Changes,Text::ContextPinChanges),
+            ("context-terminal","context-pin-terminal",ContextRef::Terminal,Text::ContextPinTerminal),
+        ] {
+            add(id,item.label(),ContextCommand::ToggleReference(item),self.composer.has_context(item));
+            add(pin_id,pin_label,ContextCommand::TogglePin(item),self.composer.context_pinned(item));
+        }
+        for policy in CompactPolicy::ALL {add(policy.id(),policy.label(),ContextCommand::Policy(policy),self.composer.context_policy()==policy);}
+        for (id,label,command) in [
+            ("context-preview",Text::ContextPreview,ContextCommand::Preview),("context-apply",Text::ContextApply,ContextCommand::Apply),
+            ("context-cancel",Text::ComposeCancel,ContextCommand::Cancel),("context-undo",Text::ContextUndo,ContextCommand::Undo),
+        ] {
+            if self.context_action(command).is_some() {add(id,label,command,false);}
+        }
+        result
+    }
+    pub fn context_summary(&self)->String {
+        format!("{}: {} {} · {}: {} · {}: {}",self.text(Text::ComposeTitle),self.composer.body_text().len(),self.text(Text::Bytes),
+            self.text(Text::ContextReferences),self.composer.context_count(),self.text(Text::ContextTokens),self.text(Text::ContextUnknown))
+    }
+    fn rebuild_context(&mut self) {
+        if self.display.panel!=Panel::Context {return;}
+        let mut rows=Vec::new();
+        let mut add=|text:String|rows.push(Row {index:rows.len(),text,action:None,diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None});
+        add(self.text(Text::ContextNotice).into());
+        add(format!("{}: {}",self.text(Text::ComposeRoute),self.text(self.composer.route().label())));
+        add(self.context_summary());
+        add(format!("{} · {}",self.text(Text::ContextProtected),self.text(Text::ContextUnknown)));
+        add(format!("{} · {}",self.text(Text::ContextHistory),self.text(Text::ContextUnknown)));
+        for item in ContextRef::ALL {
+            let state=if self.composer.context_pinned(item){Text::ContextPinned}else if self.composer.has_context(item){Text::ContextIncluded}else{Text::ContextExcluded};
+            add(format!("{} · {} · {}: {}",self.text(item.label()),self.text(state),self.text(Text::ContextTokens),self.text(Text::ContextUnknown)));
+        }
+        add(self.toolset_status());
+        add(format!("{} · {}: {}",self.text(Text::ContextMemory),self.text(Text::ContextTokens),self.text(Text::ContextUnknown)));
+        add(format!("{} / {} / {}: {}",self.text(Text::ContextWindow),self.text(Text::ContextReserve),self.text(Text::ContextUsage),self.text(Text::ContextUnknown)));
+        add(format!("{}: {} · {}: {}",self.text(Text::ContextRequestedPolicy),self.text(self.composer.context_policy().label()),self.text(Text::ContextAppliedPolicy),self.text(Text::ContextUnknown)));
+        add(self.text(Text::ContextThresholdWarning).into());
+        if let Some(remove)=self.composer.context_preview() {
+            add(format!("{}: {} → {}",self.text(Text::ContextReferences),self.composer.context_count(),self.composer.context_count()-remove.count_ones()));
+            for item in ContextRef::ALL {if remove & item.bit()!=0 {add(format!("{}: {}",self.text(Text::ContextWillExclude),self.text(item.label())));}}
+            add(self.text(Text::ContextPreviewWarning).into());
+        } else {
+            add(format!("{}: {}",self.text(Text::ContextEligible),self.composer.context_eligible().count_ones()));
+        }
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_context_change(&mut self) {
+        if self.display.panel==Panel::Context {
+            self.composer.dismiss_context_preview();
+            self.context_generation=self.context_generation.saturating_add(1);
+            self.rebuild_context();
+        }
     }
     pub fn open_toolset_action(&self)->Option<Action> {
         let token=self.composer_token()?;
@@ -1594,6 +1672,15 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::OpenContext(token) => {
+                if self.open_context_action()!=Some(Action::OpenContext(token)) {return false;}
+                self.update_display(Panel::Context,0,false);return true;
+            }
+            Action::Context {token,command} => {
+                if self.context_action(command)!=Some(Action::Context {token,command}) {return false;}
+                if !self.composer.context_apply(command) {return false;}
+                self.rebuild_context();return true;
+            }
             Action::OpenToolset(token) => {
                 if self.open_toolset_action()!=Some(Action::OpenToolset(token)) {return false;}
                 self.update_display(Panel::Studio,0,false);
@@ -1647,13 +1734,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -1757,6 +1844,8 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel==Panel::Context && (refresh || self.display.panel!=Panel::Context) {self.context_generation=self.context_generation.saturating_add(1);}
+        if panel!=Panel::Context || refresh {self.composer.dismiss_context_preview();}
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
         if panel==Panel::Studio && (refresh || self.display.panel!=Panel::Studio) { self.studio.reset_view(); }
         if panel != Panel::Chat || refresh { self.clear_chat_review(); self.composer.dismiss_transient(); }
@@ -1833,11 +1922,12 @@ impl Model {
         self.rebuild_split();
         self.rebuild_settings();
         self.rebuild_studio();
+        self.rebuild_context();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -2934,6 +3024,64 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn context_preview_and_rollback_preserve_chat_history_and_pins() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let original="{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n";
+        fs::write(root.join("messages.jsonl"),original)?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("hola")));
+        let action=m.open_context_action().ok_or_else(||invalid("shortcut"))?;
+        assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        for command in [ContextCommand::ToggleReference(ContextRef::Source),ContextCommand::ToggleReference(ContextRef::Changes),
+            ContextCommand::TogglePin(ContextRef::Source),ContextCommand::Preview,ContextCommand::Apply] {
+            let action=m.context_action(command).ok_or_else(||invalid("context"))?;
+            assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        }
+        assert!(m.compose_has_context(ContextRef::Source));assert!(!m.compose_has_context(ContextRef::Changes));
+        let undo=m.context_action(ContextCommand::Undo).ok_or_else(||invalid("undo"))?;
+        assert!(m.dispatch(undo));assert!(m.compose_has_context(ContextRef::Changes));
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.compose_action(ComposeCommand::ToggleContext(ContextRef::Source)).is_none());
+        assert_eq!(m.display.rows.len(),1);
+        assert_eq!(fs::read_to_string(root.join("messages.jsonl"))?,original);
+        assert!(m.compose_excerpt().contains("hola"));
+        Ok(())
+    }
+    #[test]
+    fn context_policy_is_unverified_and_reset_on_route_change_or_clear() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Context)));
+        assert!(m.context_action(ContextCommand::Policy(CompactPolicy::Absolute400k)).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let route=m.compose_action(ComposeCommand::Route(Route::Local)).ok_or_else(||invalid("route"))?;
+        assert!(m.dispatch(route));assert!(m.dispatch(Action::Select(Panel::Context)));
+        let policy=m.context_action(ContextCommand::Policy(CompactPolicy::Absolute400k)).ok_or_else(||invalid("policy"))?;
+        assert!(m.dispatch(policy));
+        assert!(m.display.rows.iter().any(|r|r.text.contains("400,000")));
+        assert!(m.display.rows.iter().any(|r|r.text.contains(m.text(Text::ContextAppliedPolicy)) && r.text.contains(m.text(Text::ContextUnknown))));
+        let add=m.context_action(ContextCommand::ToggleReference(ContextRef::Terminal)).ok_or_else(||invalid("ref"))?;
+        assert!(m.dispatch(add));let preview=m.context_action(ContextCommand::Preview).ok_or_else(||invalid("preview"))?;
+        assert!(m.dispatch(preview));
+        let apply=m.context_action(ContextCommand::Apply).ok_or_else(||invalid("apply"))?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));assert!(m.dispatch(Action::Select(Panel::Context)));
+        assert!(!m.dispatch(apply));assert!(m.compose_has_context(ContextRef::Terminal));
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let route=m.compose_action(ComposeCommand::Route(Route::Codex)).ok_or_else(||invalid("route"))?;
+        assert!(m.dispatch(route));assert_eq!(m.composer.context_policy(),CompactPolicy::NativeDefault);
+        let child=m.fork_window()?;assert_eq!(child.composer.context_count(),0);
+        for command in [ComposeCommand::RequestClear,ComposeCommand::ConfirmClear] {
+            let action=m.compose_action(command).ok_or_else(||invalid("clear"))?;assert!(m.dispatch(action));
+        }
+        assert_eq!(m.composer.context_count(),0);
+        Ok(())
+    }
     #[test]
     fn studio_draft_isolated_from_chat_and_checkpoint() -> io::Result<()> {
         let temp=tempfile::tempdir()?;

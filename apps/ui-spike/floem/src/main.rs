@@ -628,6 +628,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::Terminal, Action::Select(Panel::Terminal), ui),
         control(Text::Settings, Action::Select(Panel::Settings), ui),
         control(Text::Studio, Action::Select(Panel::Studio), ui),
+        control(Text::ContextPanel, Action::Select(Panel::Context), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
         let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
@@ -857,6 +858,8 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move ||model.with(|m|m.text(Text::ComposeRoute))),compose_routes,
         label(move ||model.with(|m|m.text(Text::ComposeContext))),compose_refs,
         compose_controls,h_stack((search_button(Text::StudioEditToolset,Model::open_toolset_action,ui),label(move ||model.with(Model::toolset_status))))
+            .style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
+        h_stack((search_button(Text::ContextOpen,Model::open_context_action,ui),label(move ||model.with(Model::context_summary))))
             .style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),label(move ||model.with(Model::compose_status)),
     )).style(move |s| {
         if model.with(|m|m.composer_token().is_some()) {
@@ -915,6 +918,12 @@ fn shell(mut model: Model) -> impl IntoView {
         .style(move |s|if model.with(|m|m.studio_token().is_some()){s}else{s.hide()});
     let studio_toolbar=v_stack((studio_controls,skill_editor,skill_copy)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Studio){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let context_toolbar=dyn_stack(
+        move ||model.with(Model::context_controls),|entry|*entry,
+        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
+    ).style(move |s|if model.with(|m|m.display().panel==Panel::Context){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
     let rows = dyn_stack(
         move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
@@ -1041,6 +1050,7 @@ fn shell(mut model: Model) -> impl IntoView {
         chat_toolbar,
         settings_toolbar,
         studio_toolbar,
+        context_toolbar,
         tabs,
         edit_toolbar,
         keyboard_editor,
