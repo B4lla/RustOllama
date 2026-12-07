@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
@@ -74,6 +74,15 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token) = self.model.chat_token() {
+            let handled = match key {
+                Key::PasteRequest => cx.read_from_clipboard().and_then(|item| item.text())
+                    .is_some_and(|text| self.model.chat_key(token,Key::Paste(&text))),
+                _ => self.model.chat_key(token,key),
+            };
+            if handled { self.pump_read(cx); cx.stop_propagation(); cx.notify(); }
+            return;
+        }
         if let Some(token) = self.model.terminal_token() {
             let handled = match key {
                 Key::PasteRequest => cx.read_from_clipboard().and_then(|item| item.text())
@@ -215,7 +224,7 @@ fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
     node.child(StyledText::new(text).with_highlights(highlights)).into_any_element()
 }
 
-fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>) -> impl IntoElement + use<> {
+fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str) -> impl IntoElement + use<> {
     let expected = message.source.clone();
     let copy = div().id(("chat-copy-original", index)).px(px(SPACE_SMALL))
         .rounded(px(CONTROL_RADIUS)).bg(rgb(palette.control)).cursor_pointer()
@@ -229,7 +238,7 @@ fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Loc
     let mut card = div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL))
         .child(div().flex().items_center().gap(px(SPACE))
             .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
-                .child(format!("{} · {}", message.role.label(locale), index+1)))
+                .child(format!("{marker}{} · {}", message.role.label(locale), index+1)))
             .child(copy));
     match (&message.markdown, mode) {
         (Markdown::Rendered(blocks), ChatMode::Rendered) => card.children(blocks.iter().map(|b| markdown_block(b, palette))),
@@ -336,7 +345,7 @@ fn diff_cell(cell: Option<&DiffCell>, palette: Palette) -> impl IntoElement + us
 }
 
 fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
-    entity: WeakEntity<Shell>, focus: Option<usize>) -> impl IntoElement + use<> {
+    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>) -> impl IntoElement + use<> {
     state.prepare(page, mode, locale, focus);
     let rows = Arc::clone(&page.rows);
     let content = list(state.state.clone(), move |index, _, _| {
@@ -358,7 +367,8 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
         let item = if let Some(code) = &row.code {
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
-            item.child(chat_message(message, row.index, mode, locale, palette, entity.clone()))
+            item.child(chat_message(message, row.index, mode, locale, palette, entity.clone(),
+                markers.get(index).copied().unwrap_or("")))
         } else if let Some(spans) = &row.terminal {
             let marker = if marked { "▸" } else if matched { "•" } else { " " };
             item.child(div().flex().child(div().w(px(12.)).text_color(rgb(palette.accent)).child(marker))
@@ -411,7 +421,26 @@ impl Render for Shell {
                 let action = self.model.chat_edge_action(last);
                 chat_toolbar = chat_toolbar.child(control(id, locale.text(label), action.unwrap_or(Action::Select(Panel::Chat)), action.is_some(), false, palette, cx));
             }
-            chat_toolbar = chat_toolbar.child(self.model.chat_status());
+            for (id,scope) in [("chat-all",ChatScope::All),("chat-user",ChatScope::User),("chat-assistant",ChatScope::Assistant)] {
+                let action = self.model.chat_review_action(ChatCommand::Scope(scope));
+                chat_toolbar = chat_toolbar.child(control(id,locale.text(scope.label()),action.unwrap_or(Action::Select(Panel::Chat)),
+                    action.is_some(),self.model.chat_scope()==scope,palette,cx));
+            }
+            for (id,label,action) in [
+                ("chat-prev-match",Text::PreviousMatch,self.model.chat_review_step(false)),
+                ("chat-next-match",Text::NextMatch,self.model.chat_review_step(true)),
+                ("chat-clear",Text::ClearFind,self.model.chat_review_action(ChatCommand::Clear)),
+            ] {
+                if let Some(action) = action { chat_toolbar = chat_toolbar.child(control(id,locale.text(label),action,true,false,palette,cx)); }
+            }
+            chat_toolbar = chat_toolbar.child(self.model.chat_status()).child(self.model.chat_review_status());
+            if self.model.chat_token().is_some() {
+                chat_toolbar = chat_toolbar.child(div().id("chat-search").track_focus(&self.editor_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
+                    .child(locale.text(Text::ChatSearchHint)).child(format!("{}│",self.model.chat_draft()))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_| window.focus(&this.editor_focus)))
+                    .on_key_down(cx.listener(Self::editor_key)));
+            }
         }
         self.native_token = self.model.source_token().filter(|_| self.model.input_mode() == Some(InputMode::Edit));
         let mut keyboard_editor = div().flex().flex_col().gap(px(SPACE_SMALL));
@@ -573,7 +602,8 @@ impl Render for Shell {
                 .child(div().flex_1().child(locale.text(Text::DiffAfter))))
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
-            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row())));
+            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row()).or_else(|| self.model.chat_focus_row()),
+            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -590,7 +620,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None)));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new())));
         } else {
             self.secondary.clear();
         }

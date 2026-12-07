@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -328,7 +328,7 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
     let raw = blocks.is_none();
     v_stack((
         h_stack((
-            label(move || model.with(|m| format!("{} · {}", role.label(m.locale()), index+1)))
+            label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), index+1)))
                 .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
             button(label(move || model.with(|m| m.text(Text::ChatCopy)))).action(move || {
                 if let Some(text) = model.with(|m| m.chat_copy(index, &expected)) {
@@ -447,7 +447,7 @@ fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi) -> impl IntoView
     let lines: Vec<String> = raw_lines(&message.source).map(str::to_owned).collect();
     v_stack((
         h_stack((
-            label(move || model.with(|m| format!("{} · {}", role.label(m.locale()), index+1)))
+            label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), index+1)))
                 .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
             button(label(move || model.with(|m| m.text(Text::ChatCopy)))).action(move || {
                 if let Some(text) = model.with(|m| m.chat_copy(index, &expected)) {
@@ -522,6 +522,19 @@ fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
     let Some(key) = keyboard(name, text, modifiers.contains(Modifiers::SHIFT),
         modifiers.intersects(Modifiers::CONTROL | Modifiers::META),
         modifiers.intersects(Modifiers::ALT | Modifiers::ALTGR)) else { return EventPropagation::Continue; };
+    if let Some(token) = model.with(|m| m.chat_token()) {
+        let mut handled = false;
+        match key {
+            EditorKey::PasteRequest => {
+                if let Ok(text) = Clipboard::get_contents() {
+                    model.update(|m| handled = m.chat_key(token,EditorKey::Paste(&text)));
+                }
+            }
+            _ => model.update(|m| handled = m.chat_key(token,key)),
+        }
+        if handled { ui.pump(); return EventPropagation::Stop; }
+        return EventPropagation::Continue;
+    }
     if let Some(token) = model.with(|m| m.terminal_token()) {
         let mut handled = false;
         match key {
@@ -737,15 +750,35 @@ fn shell(mut model: Model) -> impl IntoView {
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.diff_status())),
     )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes) { s } else { s.hide() });
-    let chat_toolbar = h_stack((
-        control(Text::ChatRendered, Action::SetChatMode(ChatMode::Rendered), ui),
-        control(Text::ChatSource, Action::SetChatMode(ChatMode::Source), ui),
-        search_button(Text::ChatFirst, |m| m.chat_edge_action(false), ui),
-        search_button(Text::ChatLast, |m| m.chat_edge_action(true), ui),
-        label(move || model.with(|m| m.chat_status())),
-    )).style(move |s| {
-        if model.with(|m| m.display().panel == Panel::Chat) { s.column_gap(SPACE_SMALL as f64) } else { s.hide() }
-    });
+    let chat_search = v_stack((
+        label(move || model.with(|m| m.text(Text::ChatSearchHint))),
+        label(move || model.with(|m| format!("{}│",m.chat_draft()))),
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui))
+        .style(move |s| {
+            let p = model.with(|m| m.palette());
+            if model.with(|m| m.chat_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
+            else { s.hide() }
+        });
+    let chat_toolbar = v_stack((
+        h_stack((
+            control(Text::ChatRendered, Action::SetChatMode(ChatMode::Rendered), ui),
+            control(Text::ChatSource, Action::SetChatMode(ChatMode::Source), ui),
+            search_button(Text::ChatFirst, |m| m.chat_edge_action(false), ui),
+            search_button(Text::ChatLast, |m| m.chat_edge_action(true), ui),
+            label(move || model.with(|m| m.chat_status())),
+        )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
+        h_stack((
+            search_button(Text::ChatAll, |m| m.chat_review_action(ChatCommand::Scope(ChatScope::All)), ui),
+            search_button(Text::ChatUser, |m| m.chat_review_action(ChatCommand::Scope(ChatScope::User)), ui),
+            search_button(Text::ChatAssistant, |m| m.chat_review_action(ChatCommand::Scope(ChatScope::Assistant)), ui),
+            label(move || model.with(|m| m.text(m.chat_scope().label()))),
+            search_button(Text::PreviousMatch, |m| m.chat_review_step(false), ui),
+            search_button(Text::NextMatch, |m| m.chat_review_step(true), ui),
+            search_button(Text::ClearFind, |m| m.chat_review_action(ChatCommand::Clear), ui),
+        )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
+        chat_search,
+        label(move || model.with(Model::chat_review_status)),
+    )).style(move |s| if model.with(|m| m.display().panel == Panel::Chat) { s } else { s.hide() });
     let rows = dyn_stack(
         move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),

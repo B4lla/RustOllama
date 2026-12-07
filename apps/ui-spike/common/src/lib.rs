@@ -36,6 +36,9 @@ pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
 mod chat_index;
+mod chat_review;
+pub use chat_review::{ChatScope, ChatToken, ChatCommand};
+use chat_review::ChatReview;
 mod source_index;
 mod viewport;
 pub use viewport::{RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, SOURCE_ROW_HEIGHT, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING};
@@ -136,6 +139,7 @@ pub enum Action {
     SetLocale(Locale), SetTheme(Theme), SaveSession,
     Layout(LayoutCommand), NewWindow,
     SetChatMode(ChatMode),
+    ChatReview { token: ChatToken, command: ChatCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
     SetDiffMode(DiffMode),
@@ -222,6 +226,11 @@ pub struct Model {
     chat: Option<ChatIndex>,
     chat_generation: u64,
     chat_mode: ChatMode,
+    chat_review: Option<ChatReview>,
+    chat_scope: ChatScope,
+    chat_draft: String,
+    chat_review_generation: u64,
+    chat_review_failed: bool,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
@@ -267,7 +276,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -592,6 +601,7 @@ impl Model {
             }
         }
         self.display = result.display;
+        if self.display.panel == Panel::Chat && self.display.error.is_some() { self.clear_chat_review(); }
         self.rebuild_diff_view();
         self.rebuild_terminal_view();
         true
@@ -760,6 +770,108 @@ impl Model {
         self.rebuild_split();
     }
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
+    pub fn chat_token(&self) -> Option<ChatToken> {
+        if self.display.panel != Panel::Chat || self.display.loading || self.display.error.is_some() { return None; }
+        self.chat.as_ref()?;
+        Some(ChatToken { generation:self.chat_generation,start:self.display.start })
+    }
+    fn clear_chat_review(&mut self) {
+        self.chat_review = None;
+        self.chat_review_failed = false;
+        self.chat_scope = ChatScope::All;
+        self.chat_draft.clear();
+    }
+    pub fn chat_scope(&self) -> ChatScope { self.chat_scope }
+    pub fn chat_draft(&self) -> &str { &self.chat_draft }
+    pub fn chat_review_status(&self) -> String {
+        if self.chat_review_failed { return self.text(Text::ChatSearchFailed).into(); }
+        self.chat_review.as_ref().map_or_else(String::new,|r| r.status(self.locale()))
+    }
+    pub fn chat_match_marker(&self, index: usize) -> &'static str {
+        if self.chat_token().is_none() { return ""; }
+        self.chat_review.as_ref().map_or("",|r| {
+            if r.current()==Some(index) { "▸ " }
+            else if r.ids.binary_search(&index).is_ok() { "• " } else { "" }
+        })
+    }
+    pub fn chat_focus_row(&self) -> Option<usize> {
+        self.chat_token()?;
+        let id = self.chat_review.as_ref()?.current()?;
+        self.display.rows.iter().position(|row| row.index==id)
+    }
+    pub fn chat_review_action(&self, command: ChatCommand) -> Option<Action> {
+        let token = self.chat_token()?;
+        let enabled = match command {
+            ChatCommand::Scope(scope) => scope != self.chat_scope,
+            ChatCommand::Clear => self.chat_review.is_some() || self.chat_review_failed || !self.chat_draft.is_empty() || self.chat_scope != ChatScope::All,
+            ChatCommand::Step { generation,selected,.. } => self.chat_review.as_ref().is_some_and(|r|
+                r.generation==generation && r.selected==selected && r.ids.len()>1),
+        };
+        enabled.then_some(Action::ChatReview { token,command })
+    }
+    pub fn chat_review_step(&self, forward: bool) -> Option<Action> {
+        let r = self.chat_review.as_ref()?;
+        self.chat_review_action(ChatCommand::Step { generation:r.generation,selected:r.selected,forward })
+    }
+    fn apply_chat_review(&mut self, token: ChatToken, command: ChatCommand) -> bool {
+        if self.chat_review_action(command) != Some(Action::ChatReview { token,command }) { return false; }
+        match command {
+            ChatCommand::Scope(scope) => {
+                self.chat_scope = scope;
+                self.chat_review = None;
+                self.chat_review_failed = false;
+            }
+            ChatCommand::Clear => self.clear_chat_review(),
+            ChatCommand::Step { forward,.. } => {
+                if let Some(id) = self.chat_review.as_mut().and_then(|r| r.step(forward)) {
+                    let start = id/PAGE_SIZE*PAGE_SIZE;
+                    if start != self.display.start { self.update_display(Panel::Chat,start,false); }
+                }
+            }
+        }
+        true
+    }
+    pub fn chat_key(&mut self, token: ChatToken, key: Key<'_>) -> bool {
+        if self.chat_token() != Some(token) { return false; }
+        match key {
+            Key::Insert(value) | Key::Paste(value) => {
+                if value.chars().any(char::is_control) || self.chat_draft.len().saturating_add(value.len()) > MAX_QUERY_BYTES { return false; }
+                self.chat_draft.push_str(value);
+                self.chat_review = None;
+                self.chat_review_failed = false;
+            }
+            Key::Backspace => {
+                if self.chat_draft.is_empty() { return false; }
+                let start = unicode::previous(&self.chat_draft,self.chat_draft.len());
+                self.chat_draft.truncate(start);
+                self.chat_review = None;
+                self.chat_review_failed = false;
+            }
+            Key::Escape => self.clear_chat_review(),
+            Key::Enter => {
+                self.chat_review = None;
+                self.chat_review_failed = false;
+                if self.chat_draft.is_empty() && self.chat_scope == ChatScope::All { return true; }
+                let Some(generation) = self.chat_review_generation.checked_add(1) else {
+                    self.chat_review_failed = true; return true;
+                };
+                self.chat_review_generation = generation;
+                let Some(index) = self.chat.as_ref() else { return false; };
+                match ChatReview::scan(index,&self.chat_draft,self.chat_scope,generation) {
+                    Ok(review) => {
+                        let target = review.current().map(|id| id/PAGE_SIZE*PAGE_SIZE);
+                        self.chat_review = Some(review);
+                        if let Some(start) = target.filter(|&s| s != self.display.start) {
+                            self.update_display(Panel::Chat,start,false);
+                        }
+                    }
+                    Err(_) => self.chat_review_failed = true,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
     /// Clipboard payload only for a currently visible, unchanged fixture row.
     /// No clipboard access or effects in the shared model.
     pub fn chat_copy(&self, index: usize, expected: &str) -> Option<String> {
@@ -1312,6 +1424,7 @@ impl Model {
                 self.chat_mode = mode;
                 return true;
             }
+            Action::ChatReview { token,command } => return self.apply_chat_review(token,command),
             Action::ChatEdge { generation, start, last } => {
                 if self.chat_edge_action(last) != Some(action) || generation != self.chat_generation || start != self.display.start { return false; }
                 let target = if last { self.chat.as_ref().map_or(0, ChatIndex::last_start) } else { 0 };
@@ -1433,6 +1546,7 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel != Panel::Chat || refresh { self.clear_chat_review(); }
         self.diff_view = None;
         self.terminal_view = None;
         if panel != Panel::Terminal || refresh { self.clear_terminal_state(); }
@@ -1493,6 +1607,7 @@ impl Model {
                 // Only an error kind is exposed; avoid leaking local paths.
                 page.error = Some(format!("{}", error.kind()));
                 if panel == Panel::Terminal { self.terminal_index = None; }
+                if panel == Panel::Chat { self.clear_chat_review(); }
                 if panel == Panel::Source { page.source_name = Some(self.source.name()); }
                 page
             }
@@ -2601,6 +2716,61 @@ mod tests {
         assert!(m.dispatch(Action::OpenLargeSource));
         assert!(m.source_token().is_none());
         assert!(!m.keyboard_input(token, Key::Insert("wrong")));
+        Ok(())
+    }
+
+    #[test]
+    fn chat_review_crosses_pages_and_rejects_stale_actions() -> io::Result<()> {
+        use std::io::Write;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let mut file = File::create(root.join("messages.jsonl"))?;
+        for i in 0..201 {
+            let text = if i==0 || i==200 { "needle" } else { "other" };
+            writeln!(file,r#"{{"id":{i},"role":"user","text":"{text}"}}"#)?;
+        }
+        drop(file);
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token = m.chat_token().ok_or_else(|| invalid("chat token"))?;
+        assert!(m.chat_key(token,Key::Insert("needle")));
+        assert!(m.chat_key(token,Key::Enter));
+        assert_eq!(m.chat_focus_row(),Some(0));
+        let next = m.chat_review_step(true).ok_or_else(|| invalid("next result"))?;
+        assert!(m.dispatch(next));
+        assert_eq!(m.display.start,200);
+        assert_eq!(m.chat_match_marker(200),"▸ ");
+        assert!(!m.dispatch(next));
+        assert!(!m.chat_key(token,Key::Escape));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.chat_review.is_none());
+        assert!(!m.dispatch(next));
+        Ok(())
+    }
+
+    #[test]
+    fn chat_review_scope_and_draft_invalidate_results() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"), "{\"id\":0,\"role\":\"assistant\",\"text\":\"yes\"}\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token = m.chat_token().ok_or_else(|| invalid("chat token"))?;
+        let scope = m.chat_review_action(ChatCommand::Scope(ChatScope::Assistant)).ok_or_else(|| invalid("scope"))?;
+        assert!(m.dispatch(scope));
+        assert!(!m.dispatch(scope));
+        assert!(m.chat_key(token,Key::Enter));
+        assert_eq!(m.chat_match_marker(0),"▸ ");
+        assert!(!m.chat_key(token,Key::Paste("\n")));
+        assert!(m.chat_key(token,Key::Insert("no")));
+        assert_eq!(m.chat_match_marker(0),"");
+        assert!(m.chat_key(token,Key::Enter));
+        assert_eq!(m.chat_focus_row(),None);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert_eq!(m.chat_scope(),ChatScope::All);
+        assert!(m.chat_draft().is_empty());
         Ok(())
     }
 

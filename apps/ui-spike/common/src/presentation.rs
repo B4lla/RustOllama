@@ -58,7 +58,7 @@ pub enum Text {
     OverviewHelp,
     ChatHelp,
     CursorByte, SelectedBytes, KeyboardEditor, KeyboardHint, FoldedLines, LexicalLimited, LoadingPage,
-    ChatUser, ChatAssistant, ChatRendered, ChatSource, ChatFirst, ChatLast, ChatTotal, ChatFallback, ChatCopy,
+    ChatUser, ChatAssistant, ChatRendered, ChatSource, ChatFirst, ChatLast, ChatTotal, ChatFallback, ChatCopy, ChatAll, ChatMatching, ChatLimited, ChatSearchHint, ChatSearchFailed,
     ExplorerHelp,
     SourceHelp,
     ChangesHelp,
@@ -164,6 +164,16 @@ impl Text {
             (Self::ChatLast, Locale::Es) => "Última página",
             (Self::ChatTotal, Locale::En) => "Messages",
             (Self::ChatTotal, Locale::Es) => "Mensajes",
+            (Self::ChatAll, Locale::En) => "All roles",
+            (Self::ChatAll, Locale::Es) => "Todos los roles",
+            (Self::ChatMatching, Locale::En) => "Matching messages",
+            (Self::ChatMatching, Locale::Es) => "Mensajes coincidentes",
+            (Self::ChatLimited, Locale::En) => "Navigation limited",
+            (Self::ChatLimited, Locale::Es) => "Navegación limitada",
+            (Self::ChatSearchHint, Locale::En) => "Find messages · Enter to search · Esc to clear",
+            (Self::ChatSearchHint, Locale::Es) => "Buscar mensajes · Intro para buscar · Esc para limpiar",
+            (Self::ChatSearchFailed, Locale::En) => "Search unavailable · refresh fixture",
+            (Self::ChatSearchFailed, Locale::Es) => "Búsqueda no disponible · actualiza los datos",
             (Self::ChatCopy, Locale::En) => "Copy original",
             (Self::ChatCopy, Locale::Es) => "Copiar original",
             (Self::ChatFallback, Locale::En) => "Source shown: unsupported or oversized formatting",
@@ -471,7 +481,7 @@ mod tests {
     }
     #[test]
     fn catalog_has_nonempty_strings_in_both_languages() {
-        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::LayoutTools, Text::ToggleNavigation, Text::ToggleContext, Text::NavNarrower, Text::NavWider, Text::ContextNarrower, Text::ContextWider, Text::PrimarySmaller, Text::PrimaryLarger, Text::ResetLayout, Text::Navigation, Text::PrimaryPane, Text::NewWindow, Text::WindowFailed, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::FoldedLines, Text::LexicalLimited, Text::LoadingPage, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ChatCopy, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::DiffUnified, Text::DiffSideBySide, Text::DiffFiles, Text::DiffPreviousFile, Text::DiffNextFile, Text::DiffCopyPage, Text::DiffBefore, Text::DiffAfter, Text::TerminalMain, Text::TerminalBuild, Text::TerminalTest, Text::TerminalFirst, Text::TerminalLast, Text::TerminalRange, Text::TerminalSelected, Text::TerminalClearSelection, Text::TerminalCopyPage, Text::TerminalCopySelection, Text::TerminalSearchHint, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
+        for key in [Text::Overview, Text::Chat, Text::Explorer, Text::Source, Text::Changes, Text::Terminal, Text::Workbench, Text::Previous, Text::Next, Text::Refresh, Text::LargeFixture, Text::Comment, Text::Undo, Text::Redo, Text::Discard, Text::FindFixture, Text::FindEdit, Text::FindConst, Text::PreviousMatch, Text::NextMatch, Text::ClearFind, Text::FirstLine, Text::LastLine, Text::SideBySide, Text::Stacked, Text::PinActive, Text::SwapPanes, Text::CloseSplit, Text::PinnedPreview, Text::Context, Text::NotMeasured, Text::NoProduct, Text::TerminalOnly, Text::Offline, Text::GpuiTitle, Text::FloemTitle, Text::Light, Text::Dark, Text::English, Text::Spanish, Text::CloseTab, Text::LayoutTools, Text::ToggleNavigation, Text::ToggleContext, Text::NavNarrower, Text::NavWider, Text::ContextNarrower, Text::ContextWider, Text::PrimarySmaller, Text::PrimaryLarger, Text::ResetLayout, Text::Navigation, Text::PrimaryPane, Text::NewWindow, Text::WindowFailed, Text::OverviewHelp, Text::ChatHelp, Text::CursorByte, Text::SelectedBytes, Text::KeyboardEditor, Text::KeyboardHint, Text::FoldedLines, Text::LexicalLimited, Text::LoadingPage, Text::ChatUser, Text::ChatAssistant, Text::ChatRendered, Text::ChatSource, Text::ChatFirst, Text::ChatLast, Text::ChatTotal, Text::ChatFallback, Text::ChatCopy, Text::ChatAll, Text::ChatMatching, Text::ChatLimited, Text::ChatSearchHint, Text::ChatSearchFailed, Text::ExplorerHelp, Text::SourceHelp, Text::ChangesHelp, Text::TerminalHelp, Text::Idle, Text::Empty, Text::More, Text::End, Text::Rows, Text::Retained, Text::Unavailable, Text::Modified, Text::Unmodified, Text::LargeReadOnly, Text::Unsupported, Text::External, Text::NotLoaded, Text::DirtyClose, Text::TabLimit, Text::EditRejected, Text::Find, Text::NoMatches, Text::Line, Text::Bytes, Text::SelectedLine, Text::FirstNavigable, Text::Hunks, Text::ChangeBlocks, Text::DiffColumns, Text::DiffUnified, Text::DiffSideBySide, Text::DiffFiles, Text::DiffPreviousFile, Text::DiffNextFile, Text::DiffCopyPage, Text::DiffBefore, Text::DiffAfter, Text::TerminalMain, Text::TerminalBuild, Text::TerminalTest, Text::TerminalFirst, Text::TerminalLast, Text::TerminalRange, Text::TerminalSelected, Text::TerminalClearSelection, Text::TerminalCopyPage, Text::TerminalCopySelection, Text::TerminalSearchHint, Text::PrevBlock, Text::NextBlock, Text::PrevHunk, Text::NextHunk] {
             assert!(!key.get(Locale::En).is_empty());
             assert!(!key.get(Locale::Es).is_empty());
         }
