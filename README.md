@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, biblioteca sin ejecución:** duodécimo panel de proyectos/conversaciones/navegación, búsqueda acotada, favoritos/filtros, acceso al único fixture existente y metadatos aislados. Decoder v1/v2 limita paneles históricos. 7 tests escritos, 200 acumulados sin ejecutar; sin DB ni cambio real de raíz. Ver `apps/ui-spike/README.md`.
+
 - **F00a UI, agentes sin ejecución:** undécimo panel, árbol/DAG de 8 tareas sintéticas, filtros, dependencias, inspección de 3 ubicaciones y aprobación de ejemplo solo como revisión sin grant. 7 tests escritos, 193 acumulados sin ejecutar; sin scheduler ni telemetría real. Ver `apps/ui-spike/README.md`.
 
 - **F00a UI, respuestas visuales V6 sin ejecución:** décimo panel, parser de fixtures acotado, flujo lineal, barras/tabla ordenable, métrica, pregunta confirmable y checklist nativos, fallback textual. 8 tests escritos, 186 acumulados sin ejecutar; sin integración de modelos ni persistencia. Ver `apps/ui-spike/README.md`.

@@ -117,7 +117,8 @@ impl Session {
             Some("source") => ChatMode::Source, Some("rendered") => ChatMode::Rendered,
             _ => return Err(invalid("invalid session chat mode")),
         };
-        let panel = crate::PANELS.into_iter().find(|p| Some(p.label()) == v["panel"].as_str())
+        let panel = [Panel::Overview,Panel::Chat,Panel::Explorer,Panel::Source,Panel::Changes,Panel::Terminal]
+            .into_iter().find(|p| Some(p.label()) == v["panel"].as_str())
             .ok_or_else(|| invalid("invalid session panel"))?;
         let folders = v["expanded"].as_array().filter(|a| a.len() <= FOLDER_COUNT)
             .ok_or_else(|| invalid("invalid session folders"))?;

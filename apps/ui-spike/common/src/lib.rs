@@ -43,6 +43,9 @@ mod studio;
 mod context_plan;
 mod visual;
 mod agents_view;
+mod library;
+pub use library::{LibraryView,LibraryFilter,LibraryDetail,LibraryCommand,LibraryToken,Project,Conversation};
+use library::LibraryState;
 pub use agents_view::{AgentView,AgentFilter,AgentCommand,TaskId,TaskState};
 use agents_view::AgentState;
 pub use visual::{VisualSample, VisualCommand, VisualSort, VisualLine, VisualMark, QuestionState};
@@ -108,10 +111,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library }
 
-pub const PANELS: [Panel; 11] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents,
+pub const PANELS: [Panel; 12] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library,
 ];
 
 impl Panel {
@@ -128,6 +131,7 @@ impl Panel {
             Self::Context => "Context",
             Self::Visual => "Visual",
             Self::Agents => "Agents",
+            Self::Library => "Library",
         }
     }
 
@@ -144,6 +148,7 @@ impl Panel {
             Self::Context => "Draft-only context selection and requested compaction policy.",
             Self::Visual => "Validated native visual response fixtures.",
             Self::Agents => "Synthetic task tree, dependencies and approval inspection.",
+            Self::Library => "Fixture project catalog, conversation metadata and panel navigation.",
         }
     }
 }
@@ -172,6 +177,7 @@ pub enum Action {
     OpenContext(ComposerToken),
     OpenVisual(ComposerToken),
     Agents {revision:u64,command:AgentCommand},
+    Library {revision:u64,command:LibraryCommand},
     Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
@@ -273,6 +279,7 @@ pub struct Model {
     context_generation:u64,
     visual:VisualState,
     agents:AgentState,
+    library:LibraryState,
     visual_lines:Vec<VisualLine>,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
@@ -319,7 +326,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -500,7 +507,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -548,7 +555,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -568,7 +575,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -816,6 +823,51 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn library_action(&self,command:LibraryCommand)->Option<Action> {
+        if self.display.panel!=Panel::Library || self.display.loading || self.display.error.is_some(){return None;}
+        self.library.allowed(command,self.locale()).then_some(Action::Library{revision:self.library.revision,command})
+    }
+    pub fn library_token(&self)->Option<LibraryToken> {
+        if self.display.panel!=Panel::Library || self.display.loading || self.display.error.is_some(){return None;}
+        self.library.token()
+    }
+    pub fn library_query(&self)->&str {self.library.query()}
+    pub fn library_key(&mut self,token:LibraryToken,key:Key<'_>)->bool {
+        if self.library_token()!=Some(token) || !self.library.key(token,key){return false;}
+        self.rebuild_library();true
+    }
+    pub fn library_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Library{return Vec::new();}
+        let mut controls=Vec::new();
+        let mut add=|id,label,command,selected|controls.push((id,label,self.library_action(command),selected));
+        for view in LibraryView::ALL {add(view.id(),view.label(),LibraryCommand::View(view),self.library.view==view);}
+        if let Some(detail)=self.library.detail {
+            add("library-back",Text::SettingsBack,LibraryCommand::Back,false);
+            add("library-favorite",Text::LibraryFavorite,LibraryCommand::Favorite,self.library.favorite(detail));
+        } else {
+            add("library-clear",Text::ClearFind,LibraryCommand::ClearQuery,false);
+            if self.library.view!=LibraryView::Navigation {
+                for filter in LibraryFilter::ALL {
+                    if filter==LibraryFilter::Archived && self.library.view!=LibraryView::History {continue;}
+                    add(filter.id(),filter.label(),LibraryCommand::Filter(filter),self.library.filter==filter);
+                }
+            }
+            if self.library.view==LibraryView::History {
+                add("library-all-projects",Text::LibraryAllProjects,LibraryCommand::ProjectScope(None),self.library.scope.is_none());
+                for project in Project::ALL {add(project.id(),project.label(),LibraryCommand::ProjectScope(Some(project)),self.library.scope==Some(project));}
+            }
+        }
+        controls
+    }
+    fn rebuild_library(&mut self) {
+        if self.display.panel!=Panel::Library{return;}
+        let rows=self.library.lines(self.locale()).into_iter().enumerate().map(|(index,line)|Row{index,text:line.text,
+            action:line.command.and_then(|command|self.library_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_library_change(&mut self) {
+        if self.display.panel==Panel::Library {let _=self.library.advance();self.rebuild_library();}
     }
     pub fn agent_action(&self,command:AgentCommand)->Option<Action> {
         if self.display.panel!=Panel::Agents || self.display.loading || self.display.error.is_some(){return None;}
@@ -1756,6 +1808,16 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::Library {revision,command}=>{
+                if self.library_action(command)!=Some(Action::Library{revision,command}) {return false;}
+                let locale=self.locale();
+                if !self.library.apply(command,locale){return false;}
+                if let LibraryCommand::Open(panel)=command {
+                    // Same fixture root and existing navigation semantics; no project switch.
+                    return self.dispatch(Action::Select(panel));
+                }
+                self.rebuild_library();return true;
+            }
             Action::Agents {revision,command}=>{
                 if self.agent_action(command)!=Some(Action::Agents{revision,command}) {return false;}
                 if !self.agents.apply(command){return false;}
@@ -1832,13 +1894,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -1942,6 +2004,7 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel==Panel::Library && (refresh || self.display.panel!=Panel::Library) {self.library.enter();}
         if panel==Panel::Agents && (refresh || self.display.panel!=Panel::Agents) {self.agents.enter();}
         if panel!=Panel::Agents {self.agents.dismiss_review();}
         if panel==Panel::Visual && (refresh || self.display.panel!=Panel::Visual) {self.visual.enter();}
@@ -2027,11 +2090,12 @@ impl Model {
         self.rebuild_context();
         self.rebuild_visual();
         self.rebuild_agents();
+        self.rebuild_library();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -3128,6 +3192,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn library_navigation_opens_only_existing_fixture_and_keeps_draft() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let original="{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n";
+        fs::write(root.join("messages.jsonl"),original)?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("draft")));
+        assert!(m.dispatch(Action::Select(Panel::Library)));
+        for command in [LibraryCommand::View(LibraryView::History),LibraryCommand::Inspect(LibraryDetail::Conversation(Conversation::Review))] {
+            let action=m.library_action(command).ok_or_else(||invalid("library"))?;assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        }
+        assert!(m.library_action(LibraryCommand::Open(Panel::Chat)).is_none());
+        let back=m.library_action(LibraryCommand::Back).ok_or_else(||invalid("back"))?;assert!(m.dispatch(back));
+        let inspect=m.library_action(LibraryCommand::Inspect(LibraryDetail::Conversation(Conversation::Fixture))).ok_or_else(||invalid("inspect"))?;
+        assert!(m.dispatch(inspect));
+        let open=m.library_action(LibraryCommand::Open(Panel::Chat)).ok_or_else(||invalid("open"))?;
+        assert!(m.dispatch(open));assert!(!m.dispatch(open));
+        assert_eq!(m.display.panel,Panel::Chat);assert!(m.compose_excerpt().contains("draft"));
+        assert_eq!(fs::read_to_string(root.join("messages.jsonl"))?,original);
+        Ok(())
+    }
+    #[test]
+    fn library_query_favorites_and_actions_are_window_local() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Library)));assert!(!m.read_ready());
+        let token=m.library_token().ok_or_else(||invalid("query"))?;
+        assert!(m.library_key(token,Key::Insert("design")));assert!(!m.library_key(token,Key::Insert("stale")));
+        let inspect=m.library_action(LibraryCommand::Inspect(LibraryDetail::Project(Project::Design))).ok_or_else(||invalid("inspect"))?;
+        assert!(m.dispatch(inspect));let favorite=m.library_action(LibraryCommand::Favorite).ok_or_else(||invalid("favorite"))?;
+        assert!(m.dispatch(favorite));assert!(!m.dispatch(favorite));
+        let child=m.fork_window()?;assert!(!child.library.favorite(LibraryDetail::Project(Project::Design)));assert!(child.library.query().is_empty());
+        assert_eq!(m.session_snapshot().panel,Panel::Overview);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.dispatch(Action::Select(Panel::Library)));
+        assert!(!m.dispatch(inspect));assert!(m.library.favorite(LibraryDetail::Project(Project::Design)));
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
     #[test]
     fn agent_view_rejects_stale_actions_and_never_grants_permissions() -> io::Result<()> {
         let temp=tempfile::tempdir()?;let root=temp.path();

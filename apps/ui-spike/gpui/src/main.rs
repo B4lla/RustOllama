@@ -93,6 +93,14 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token)=self.model.library_token() {
+            let handled=match key {
+                Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.library_key(token,Key::Paste(&text))),
+                _=>self.model.library_key(token,key),
+            };
+            if handled {cx.stop_propagation();cx.notify();}
+            return;
+        }
         if let Some(token)=self.model.studio_token() {
             let handled=match key {
                 Key::Copy|Key::Cut=> {
@@ -437,7 +445,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 let weak=entity.clone();
                 item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
                     .on_key_down(move |event:&KeyDownEvent,_,cx| {
-                        if matches!(action,Action::Visual{..}|Action::Agents{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
                             let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
                             cx.stop_propagation();
                         }
@@ -508,6 +516,21 @@ impl Render for Shell {
                     }
                 }
                 settings_toolbar=settings_toolbar.child(options);
+            }
+        }
+        let mut library_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if panel==Panel::Library {
+            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for (id,label,action,selected) in self.model.library_controls() {
+                controls=controls.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Library)),action.is_some(),selected,palette,cx));
+            }
+            library_toolbar=library_toolbar.child(controls);
+            if self.model.library_token().is_some() {
+                library_toolbar=library_toolbar.child(div().id("library-query").track_focus(&self.editor_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
+                    .child(locale.text(Text::LibrarySearch)).child(format!("{}│",self.model.library_query()))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                    .on_key_down(cx.listener(Self::editor_key)));
             }
         }
         let mut agent_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
@@ -831,6 +854,7 @@ impl Render for Shell {
             .child(context_toolbar)
             .child(visual_toolbar)
             .child(agent_toolbar)
+            .child(library_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)

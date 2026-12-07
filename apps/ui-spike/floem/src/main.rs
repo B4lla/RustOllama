@@ -541,6 +541,14 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         }
         return if handled { EventPropagation::Stop } else { EventPropagation::Continue };
     }
+    if let Some(token)=model.with(Model::library_token) {
+        let mut handled=false;
+        match key {
+            EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.library_key(token,EditorKey::Paste(&text)));},
+            _=>model.update(|m|handled=m.library_key(token,key)),
+        }
+        return if handled {EventPropagation::Stop}else{EventPropagation::Continue};
+    }
     if let Some(token)=model.with(Model::studio_token) {
         let mut handled=false;
         match key {
@@ -631,6 +639,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::ContextPanel, Action::Select(Panel::Context), ui),
         control(Text::VisualPanel, Action::Select(Panel::Visual), ui),
         control(Text::AgentPanel, Action::Select(Panel::Agents), ui),
+        control(Text::LibraryPanel, Action::Select(Panel::Library), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
         let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
@@ -926,6 +935,20 @@ fn shell(mut model: Model) -> impl IntoView {
             .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
             .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
     ).style(move |s|if model.with(|m|m.display().panel==Panel::Context){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let library_controls=dyn_stack(
+        move ||model.with(Model::library_controls),|entry|*entry,
+        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let library_query=v_stack((label(move ||model.with(|m|m.text(Text::LibrarySearch))),
+        label(move ||model.with(|m|format!("{}│",m.library_query())))))
+        .keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
+        .style(move |s|if model.with(|m|m.library_token().is_some()){
+            let p=model.with(|m|m.palette());s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
+        }else{s.hide()});
+    let library_toolbar=v_stack((library_controls,library_query)).style(move |s|
+        if model.with(|m|m.display().panel==Panel::Library){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let agent_toolbar=dyn_stack(
         move ||model.with(Model::agent_controls),|entry|*entry,
         move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
@@ -1090,6 +1113,7 @@ fn shell(mut model: Model) -> impl IntoView {
         context_toolbar,
         visual_toolbar,
         agent_toolbar,
+        library_toolbar,
         tabs,
         edit_toolbar,
         keyboard_editor,
