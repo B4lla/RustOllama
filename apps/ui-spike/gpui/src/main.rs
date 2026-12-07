@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, span_hits};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list};
 use std::{cell::Cell, io, rc::Rc, sync::Arc};
 
@@ -162,9 +162,30 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
         toggle = toggle.cursor_pointer().on_click(row_click(entity.clone(), action, true));
     }
     let gutter = div().flex().child(number).child(toggle);
-    let mut content = div().flex().min_w_0().children(code.spans.iter().map(|s| {
+    let mut content = div().flex().min_w_0().children(code.spans.iter().zip(span_hits(&code.spans)).enumerate().map(|(i, (s, hit))| {
         let (fg,bg) = s.colors(palette);
-        div().text_color(rgb(fg)).bg(rgb(bg)).child(s.text.clone())
+        let text = s.text.clone();
+        let styled = StyledText::new(text.clone());
+        let layout = styled.layout().clone();
+        let node = div().id(("code-span", i)).text_color(rgb(fg)).bg(rgb(bg)).child(styled);
+        if let Some(Action::GoToLine { token, line }) = select {
+            let entity = entity.clone();
+            node.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                let m = event.modifiers;
+                if m.control || m.platform || m.alt { return; }
+                let index = match layout.index_for_position(event.position) { Ok(i) | Err(i) => i };
+                let Some(byte) = hit.offset(&text, index) else { return; };
+                let mode = PointerSelection::from_click(m.shift, event.click_count);
+                let _ = entity.update(cx, |this, cx| {
+                    if this.model.pointer_select(token, line, byte, mode) {
+                        this.pump_read(cx);
+                        window.focus(&this.editor_focus);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                });
+            })
+        } else { node }
     }));
     if code.collapsed {
         content = content.child(div().text_color(rgb(palette.muted)).child(format!(" … {} {}", code.folded_count(), locale.text(Text::FoldedLines))));

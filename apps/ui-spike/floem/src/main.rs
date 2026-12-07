@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, span_hits, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -10,18 +10,30 @@ use floem::{
     views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack, virtual_stack, VirtualDirection, VirtualItemSize, VirtualVector},
     text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight},
 };
-use std::{cell::RefCell, io, sync::Arc, ops::Range};
+use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
+use floem::{ViewId, view::View};
 use floem::kurbo::Point;
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 #[derive(Clone, Copy)]
-struct ReadUi { model: RwSignal<Model>, scope: Scope }
+struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Option<ViewId>> }
 impl ReadUi {
     fn dispatch(self, action: Action) {
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
+    }
+    fn pointer(self, select: Action, hit: SpanHit, displayed: &str, index: usize, mode: PointerSelection) -> bool {
+        let Action::GoToLine { token, line } = select else { return false; };
+        let Some(byte) = hit.offset(displayed, index) else { return false; };
+        let mut handled = false;
+        self.model.update(|m| handled = m.pointer_select(token, line, byte, mode));
+        if handled {
+            self.pump();
+            if let Some(id) = self.editor_focus.with(|id| *id) { id.request_focus(); }
+        }
+        handled
     }
     fn pump(self) {
         if !self.model.with(|m| m.read_ready()) { return; }
@@ -223,6 +235,45 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
     )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
 }
 
+// Use the very same shaped layout supplied to RichText for hit testing.
+// Interactive spans are unwrapped, have no padding, and do not flex-shrink.
+fn pointer_span(span: CodeSpan, hit: SpanHit, select: Option<Action>, ui: ReadUi, unwrapped: bool) -> impl IntoView {
+    let model = ui.model;
+    if select.is_none() || span.text.chars().any(char::is_control) || span.text.is_empty() {
+        let style_span = span.clone();
+        return label(move || span.text.clone()).style(move |s| {
+            let (fg,bg) = style_span.colors(model.with(|m| m.palette()));
+            let s = s.color(color(fg)).background(color(bg));
+            if unwrapped { s.text_clip() } else { s }
+        }).into_any();
+    }
+    let text = span.text.clone();
+    let rendered = Rc::new(RefCell::new(None::<TextLayout>));
+    let measured = Rc::clone(&rendered);
+    let style_span = span.clone();
+    rich_text(move || {
+        let (fg,_) = span.colors(model.with(|m| m.palette()));
+        let mut layout = TextLayout::new();
+        layout.set_text(&span.text, AttrsList::new(Attrs::new().color(color(fg)).font_size(14.)));
+        *measured.borrow_mut() = Some(layout.clone());
+        layout
+    }).style(move |s| {
+        let (_,bg) = style_span.colors(model.with(|m| m.palette()));
+        s.padding(0.).flex_shrink(0.).text_clip().background(color(bg))
+    }).on_event(EventListener::PointerDown, move |event| {
+        let Event::PointerDown(event) = event else { return EventPropagation::Continue; };
+        if !event.button.is_primary() || event.modifiers.intersects(Modifiers::CONTROL | Modifiers::META | Modifiers::ALT | Modifiers::ALTGR) {
+            return EventPropagation::Continue;
+        }
+        let Some(action) = select else { return EventPropagation::Continue; };
+        let index = rendered.borrow().as_ref().map(|layout| layout.hit_point(event.pos).index);
+        let Some(index) = index else { return EventPropagation::Continue; };
+        if ui.pointer(action, hit, &text, index, PointerSelection::from_click(event.modifiers.contains(Modifiers::SHIFT), usize::from(event.count))) {
+            EventPropagation::Stop
+        } else { EventPropagation::Continue }
+    }).into_any()
+}
+
 fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: ReadUi, unwrapped: bool) -> impl IntoView {
     let model = ui.model;
     let number = format!("{:05}", code.number);
@@ -234,6 +285,7 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
     let count = code.folded_count();
     let limited = code.lexical_limited;
     let spans = code.spans;
+    let hits: Vec<_> = span_hits(&spans).collect();
     h_stack((
         button(number).action(move || {
             if let Some(action) = select { ui.dispatch(action); }
@@ -248,16 +300,9 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
             s.width(20.).color(color(p.muted)).background(color(p.surface))
         }),
         dyn_stack(
-            move || spans.iter().cloned().enumerate().collect::<Vec<_>>(),
+            move || spans.iter().cloned().zip(hits.iter().copied()).enumerate().collect::<Vec<_>>(),
             |(i, _)| *i,
-            move |(_, span)| {
-                let style_span = span.clone();
-                label(move || span.text.clone()).style(move |s| {
-                    let (fg,bg) = style_span.colors(model.with(|m| m.palette()));
-                    let s = s.color(color(fg)).background(color(bg));
-                    if unwrapped { s.text_clip() } else { s }
-                })
-            },
+            move |(_, (span, hit))| pointer_span(span, hit, select, ui, unwrapped),
         ).style(|s| s.flex_row().min_width(0.)),
         label(move || model.with(|m| format!("… {count} {}", m.text(Text::FoldedLines))))
             .style(move |s| if collapsed { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
@@ -377,7 +422,7 @@ fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
 fn shell(mut model: Model) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
-    let ui = ReadUi { model, scope: Scope::current() };
+    let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None) };
     let nav = v_stack((
         label(move || model.with(|m| m.text(Text::Workbench))),
         control(Text::Overview, Action::Select(Panel::Overview), ui),
@@ -443,6 +488,7 @@ fn shell(mut model: Model) -> impl IntoView {
                     .border_radius(CONTROL_RADIUS as f64).border(1.).border_color(color(p.border))
             } else { s.hide() }
         });
+    ui.editor_focus.update(|id| *id = Some(keyboard_editor.id()));
     let find_toolbar = v_stack((
         h_stack((
             search_button(Text::FindFixture, |m| m.find_action(FixtureQuery::Fixture), ui),

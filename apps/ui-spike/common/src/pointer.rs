@@ -1,0 +1,118 @@
+//! Map native text hit tests to real buffer bytes, never synthetic caret bytes.
+use crate::{CodeSpan, Selection};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerSelection { Caret, Extend, Word, Line }
+impl PointerSelection {
+    pub fn from_click(shift: bool, count: usize) -> Self {
+        if shift { Self::Extend } else if count >= 3 { Self::Line }
+        else if count == 2 { Self::Word } else { Self::Caret }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanHit { pub start: usize, pub len: usize, pub synthetic: bool }
+impl SpanHit {
+    /// The toolkit reports a byte index into its shaped text. Reject invalid
+    /// boundaries rather than approximating an offset inside a UTF-8 scalar.
+    pub fn offset(self, displayed: &str, index: usize) -> Option<usize> {
+        if displayed.len() != self.len || index > self.len || !displayed.is_char_boundary(index) {
+            return None;
+        }
+        self.start.checked_add(if self.synthetic { 0 } else { index })
+    }
+}
+pub fn span_hits(spans: &[CodeSpan]) -> impl Iterator<Item = SpanHit> + '_ {
+    let mut start = 0usize;
+    spans.iter().map(move |span| {
+        let hit = SpanHit { start, len: span.text.len(), synthetic: span.caret };
+        if !span.caret { start += span.text.len(); }
+        hit
+    })
+}
+fn class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 }
+}
+fn word(line: &str, at: usize) -> std::ops::Range<usize> {
+    if line.is_empty() { return 0..0; }
+    let at = if at == line.len() { line.char_indices().next_back().map_or(0, |(i,_)| i) } else { at };
+    let Some(c) = line[at..].chars().next() else { return at..at; };
+    let kind = class(c);
+    let mut start = at;
+    let base = at + c.len_utf8();
+    let mut end = base;
+    if kind != 0 {
+        for (i,c) in line[..at].char_indices().rev() {
+            if class(c) != kind { break; }
+            start = i;
+        }
+        for (i,c) in line[base..].char_indices() {
+            if class(c) != kind { break; }
+            end = base + i + c.len_utf8();
+        }
+    }
+    start..end
+}
+
+/// Physical line-relative byte to a validated document selection. CRLF is
+/// excluded from line hits; extension can include it between physical lines.
+pub(crate) fn selection_at(text: &str, current: Selection, line: usize, byte: usize,
+    mode: PointerSelection) -> Option<Selection> {
+    let start = crate::input::line_start(text, line)?;
+    let raw_end = text[start..].find('\n').map_or(text.len(), |i| start+i);
+    let end = if raw_end > start && text.as_bytes()[raw_end-1] == b'\r' { raw_end-1 } else { raw_end };
+    let content = &text[start..end];
+    if byte > content.len() || !content.is_char_boundary(byte) || !current.valid(text) { return None; }
+    let pos = start.checked_add(byte)?;
+    Some(match mode {
+        PointerSelection::Caret => Selection::collapsed(pos),
+        PointerSelection::Extend => Selection { anchor: current.anchor, head: pos },
+        PointerSelection::Word => {
+            let r = word(content, byte);
+            Selection { anchor: start+r.start, head: start+r.end }
+        }
+        PointerSelection::Line => Selection { anchor: start, head: end },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CodeKind;
+    fn span(text: &str, caret: bool) -> CodeSpan {
+        CodeSpan { text: text.into(), kind: CodeKind::Plain, selected: false, matched: false, caret }
+    }
+    #[test]
+    fn synthetic_caret_does_not_shift_following_utf8_bytes() {
+        let spans = [span("é", false), span("│", true), span("日本", false)];
+        let hits: Vec<_> = span_hits(&spans).collect();
+        assert_eq!(hits[0].offset("é", 2), Some(2));
+        assert_eq!(hits[0].offset("é", 1), None);
+        assert_eq!(hits[1].offset("│", 3), Some(2));
+        assert_eq!(hits[2].offset("日本", 3), Some(5));
+        assert_eq!(hits[2].offset("日本", 7), None);
+    }
+    #[test]
+    fn word_line_and_extend_preserve_crlf_and_unicode() {
+        let text = "é_名 + x\r\n次 行\n";
+        let initial = Selection::default();
+        let word = selection_at(text, initial, 1, 2, PointerSelection::Word).unwrap();
+        assert_eq!(&text[word.range()], "é_名");
+        let punct = selection_at(text, initial, 1, 7, PointerSelection::Word).unwrap();
+        assert_eq!(&text[punct.range()], "+");
+        let line = selection_at(text, initial, 1, 0, PointerSelection::Line).unwrap();
+        assert_eq!(&text[line.range()], "é_名 + x");
+        let extend = selection_at(text, word, 2, 3, PointerSelection::Extend).unwrap();
+        assert_eq!(&text[extend.range()], "é_名 + x\r\n次");
+        assert!(selection_at(text, initial, 1, 1, PointerSelection::Caret).is_none());
+        assert!(selection_at(text, initial, 1, 100, PointerSelection::Caret).is_none());
+    }
+    #[test]
+    fn empty_lines_and_click_modifiers_are_deterministic() {
+        assert_eq!(selection_at("\n", Selection::default(), 1, 0, PointerSelection::Word), Some(Selection::default()));
+        assert_eq!(PointerSelection::from_click(false, 1), PointerSelection::Caret);
+        assert_eq!(PointerSelection::from_click(false, 2), PointerSelection::Word);
+        assert_eq!(PointerSelection::from_click(false, 3), PointerSelection::Line);
+        assert_eq!(PointerSelection::from_click(true, 3), PointerSelection::Extend);
+    }
+}

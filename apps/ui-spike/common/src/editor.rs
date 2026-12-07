@@ -189,6 +189,16 @@ impl Tab {
         self.collapsed.push(line);
         true
     }
+    pub fn pointer_select(&mut self, token: SourceToken, line: usize, byte: usize,
+        mode: crate::PointerSelection) -> bool {
+        if self.token() != token || self.input.mode != crate::InputMode::Edit { return false; }
+        let Content::Text(buffer) = &self.content else { return false; };
+        let Some(selection) = crate::pointer::selection_at(buffer.text(), self.selection, line, byte, mode) else { return false; };
+        self.selection = selection;
+        self.selected_line = Some(line);
+        self.reveal(line);
+        true
+    }
     pub fn selection_text(&self) -> Option<&str> {
         let Content::Text(buffer) = &self.content else { return None; };
         let r = self.selection.range();

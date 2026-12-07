@@ -18,6 +18,8 @@ use diff::Diff;
 mod code_view;
 pub use code_view::{CodeKind, CodeLine, CodeSpan};
 mod input;
+mod pointer;
+pub use pointer::{PointerSelection, SpanHit, span_hits};
 pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
@@ -622,6 +624,20 @@ impl Model {
     pub fn selected_text(&self, token: SourceToken) -> Option<String> {
         if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit) { return None; }
         self.tabs.get(self.source)?.selection_text().map(str::to_owned)
+    }
+    /// Only the currently visible primary editor may accept a pointer hit.
+    /// No text mutation, revision change or draft cancellation occurs.
+    pub fn pointer_select(&mut self, token: SourceToken, line: usize, byte: usize,
+        mode: PointerSelection) -> bool {
+        if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit)
+            || !self.display.rows.iter().any(|row| row.action == Some(Action::GoToLine { token, line })) {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
+        if !tab.pointer_select(token, line, byte, mode) { return false; }
+        self.notice = None;
+        self.update_display(Panel::Source, self.display.start, false);
+        true
     }
     pub fn keyboard_input(&mut self, token: SourceToken, key: Key<'_>) -> bool {
         if self.source_token() != Some(token) { return false; }
@@ -1513,6 +1529,50 @@ mod tests {
         assert!(code.spans.iter().any(|s| s.selected && s.matched && s.text == "let"));
         assert!(m.keyboard_input(token, Key::Insert("const")));
         assert!(!m.dispatch(fold));
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_selection_visible_utf8_and_revision_guards() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture_tree(root)?;
+        fs::write(root.join("tree/dir-000/file-000.rs"), "é alpha\r\n日本語 beta\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::ToggleFolder(0)));
+        assert!(m.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        let token = m.source_token().ok_or_else(|| invalid("missing source token"))?;
+        assert!(!m.pointer_select(token, 1, 1, PointerSelection::Caret));
+        assert!(m.pointer_select(token, 1, 3, PointerSelection::Word));
+        assert_eq!(m.selected_text(token).as_deref(), Some("alpha"));
+        assert!(m.pointer_select(token, 2, 3, PointerSelection::Extend));
+        assert_eq!(m.selected_text(token).as_deref(), Some("alpha\r\n日"));
+        assert_eq!(m.source_token(), Some(token));
+        assert!(!m.tabs()[0].dirty);
+        assert!(m.keyboard_input(token, Key::Insert("x")));
+        assert!(!m.pointer_select(token, 1, 0, PointerSelection::Caret));
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_selection_rejects_drafts_hidden_lines_and_read_only_views() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let root = temp.path();
+        fs::write(root.join("tree/dir-000/file-000.rs"), "fn main() {\n    x;\n}\n")?;
+        fs::write(root.join("large.rs"), "read only\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("missing source token"))?;
+        assert!(m.keyboard_input(token, Key::Find));
+        assert!(!m.pointer_select(token, 1, 0, PointerSelection::Caret));
+        assert!(m.keyboard_input(token, Key::Escape));
+        let fold = m.display().rows[0].fold_action.ok_or_else(|| invalid("missing fold"))?;
+        assert!(m.dispatch(fold));
+        assert!(!m.pointer_select(token, 2, 0, PointerSelection::Caret));
+        assert!(m.dispatch(Action::OpenLargeSource));
+        assert!(!m.pointer_select(token, 1, 0, PointerSelection::Caret));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(!m.pointer_select(token, 1, 0, PointerSelection::Caret));
         Ok(())
     }
 
