@@ -611,6 +611,11 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
     }
     if let Some(token)=model.with(Model::library_token) {
+        if key==EditorKey::Escape{
+            if let Some(action)=model.with(|m|m.library_escape_action(token)){
+                ui.dispatch(action);return EventPropagation::Stop;
+            }
+        }
         if key==EditorKey::Enter {
             if let Some(action)=model.with(|m|m.library_enter_action(token)){ui.dispatch(action);return EventPropagation::Stop;}
             return EventPropagation::Continue;

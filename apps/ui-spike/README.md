@@ -276,6 +276,10 @@ Settings now includes a seventh section for checkpoints. An explicit Inspect act
 
 GPUI and Floem use common typed settings section and appearance controls, including chat rendering preference, preferred split share and reset of theme/locale/layout/chat mode to defaults. Reset is immediate and window-local, not a document discard, permission change or automatic save. Child windows still inherit only permitted preferences and no writer. Four new common tests written (330 accumulated including one Unix-only), Unix symlink test reinforced; none executed. Real keyboard/layout and startup validation remain pending.
 
+## Keyboard selection and return in quick navigation
+
+The fixed bilingual panel catalog supports explicit Up/Down and Home/End selection, without wrapping or automatic selection. Enter opens only the explicitly selected result or a unique nonempty query; ambiguous unselected and empty unselected searches never navigate. Query changes or leaving the catalog invalidate the selection; the selected physical row is marked and GPUI uses its existing row-focus landing. Floem retains natural-layout landing and textual selection; no claim of exact scroll for that path. Esc first clears query and selection; a subsequent Esc on the empty unselected catalog returns to the previous panel when opened via quick navigation from another panel. The explicit Return control uses the same revision-bound action. Normal panel navigation semantics apply, preserving existing dirty tabs/drafts but not promising restoration of transient search/cache/scroll state. Switching to another library view or leaving Library clears the return target. No arbitrary commands, product changes or new dependency. Three new common tests written (333 accumulated including one Unix-only), none executed. Real toolkit keyboard propagation, focus and screen-reader accessibility remain pending.
+
 ## Candidate pins, not product approval
 
 | Candidate | Direct crate | Published source metadata | License declared |

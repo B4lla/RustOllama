@@ -2,7 +2,7 @@
 
 **Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
 
-Incremento F00a UI: 330 tests del modelo común y dos tests de incrementos del generador escritos, no ejecutados (4 nuevos de catálogo, arranque por slot y reset de apariencia; test Unix reforzado; uno acumulado específico Unix). Los dos candidatos nativos tampoco se han compilado ni arrancado. Metadatos de publicaciones y licencias directas revisados; lockfiles, MSRV, auditoría transitiva y aceptación Windows/Linux pendientes. Ver `apps/ui-spike/README.md`.
+Incremento F00a UI: 333 tests del modelo común y dos tests de incrementos del generador escritos, no ejecutados (7 nuevos de sesiones/apariencia y navegación por teclado; test Unix reforzado; uno acumulado específico Unix). Los dos candidatos nativos tampoco se han compilado ni arrancado. Metadatos de publicaciones y licencias directas revisados; lockfiles, MSRV, auditoría transitiva y aceptación Windows/Linux pendientes. Ver `apps/ui-spike/README.md`.
 
 | Bloque | Evidencia actual |
 |---|---|

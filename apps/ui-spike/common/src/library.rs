@@ -1,7 +1,7 @@
 //! Window-local catalog navigation over fixed synthetic descriptors.
 //! Exactly one workspace and one chat are backed by the existing fixture root.
 //! No new root, filesystem search, session creation, rename, delete, or database.
-use crate::{Key,Locale,Panel,Text,unicode};
+use crate::{Key,Motion,Locale,Panel,Text,unicode};
 const MAX_QUERY:usize=128;
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub enum Project {Workbench,Design,Research}
@@ -57,16 +57,37 @@ pub(crate) struct LibraryState {
     pub detail:Option<LibraryDetail>,
     pub revision:u64,
     query:String,
+    selected:Option<Panel>,
     project_favorites:u8,
     chat_favorites:u8,
 }
 impl LibraryState {
     pub fn advance(&mut self)->bool {let Some(next)=self.revision.checked_add(1) else{return false;};self.revision=next;true}
-    pub fn enter(&mut self) {let _=self.advance();}
+    pub fn enter(&mut self) {let _=self.advance();self.selected=None;}
     pub fn query(&self)->&str {&self.query}
     pub fn open_navigation(&mut self)->bool {
         if !self.advance(){return false;}
-        self.view=LibraryView::Navigation;self.detail=None;self.filter=LibraryFilter::All;self.scope=None;self.query.clear();true
+        self.view=LibraryView::Navigation;self.detail=None;self.filter=LibraryFilter::All;self.scope=None;self.query.clear();self.selected=None;true
+    }
+    pub fn selected_panel(&self,locale:Locale)->Option<Panel>{
+        if self.view!=LibraryView::Navigation||self.detail.is_some(){return None;}
+        self.selected.filter(|&p|self.can_open(p,locale))
+    }
+    fn move_selection(&mut self,motion:Motion)->bool{
+        if self.view!=LibraryView::Navigation||self.detail.is_some(){return false;}
+        // Panel matching is bilingual and independent of the current locale.
+        let results=crate::PANELS.into_iter().filter(|&p|self.can_open(p,Locale::En)).collect::<Vec<_>>();
+        let current=self.selected.and_then(|p|results.iter().position(|&r|r==p));
+        let next=match motion{
+            Motion::Down=>current.map_or(Some(0),|i|i.checked_add(1)),
+            Motion::Up=>match current{Some(i)=>i.checked_sub(1),None=>results.len().checked_sub(1)},
+            Motion::Home=>Some(0),
+            Motion::End=>results.len().checked_sub(1),
+            _=>None,
+        }.and_then(|i|results.get(i).copied());
+        let Some(next)=next else{return false;};
+        if self.selected==Some(next){return false;}
+        self.selected=Some(next);true
     }
     pub fn unique_panel(&self,locale:Locale)->Option<Panel>{
         if self.view!=LibraryView::Navigation||self.detail.is_some()||self.query.trim().is_empty(){return None;}
@@ -81,13 +102,17 @@ impl LibraryState {
         match key {
             Key::Insert(s)|Key::Paste(s)=>{
                 if s.is_empty() || s.chars().any(char::is_control) || self.query.len().saturating_add(s.len())>MAX_QUERY {return false;}
-                self.query.push_str(s);
+                self.query.push_str(s);self.selected=None;
             }
             Key::Backspace=>{
                 if self.query.is_empty(){return false;}
-                self.query.truncate(unicode::previous(&self.query,self.query.len()));
+                self.query.truncate(unicode::previous(&self.query,self.query.len()));self.selected=None;
             }
-            Key::Escape=>{if self.query.is_empty(){return false;}self.query.clear();}
+            Key::Escape=>{
+                if self.query.is_empty()&&self.selected.is_none(){return false;}
+                self.query.clear();self.selected=None;
+            }
+            Key::Move(motion,false)=>if !self.move_selection(motion){return false;},
             _=>return false,
         }
         self.advance()
@@ -129,14 +154,14 @@ impl LibraryState {
             LibraryCommand::Inspect(LibraryDetail::Project(p))=>self.view==LibraryView::Projects && self.detail.is_none() && self.project_visible(p,locale),
             LibraryCommand::Inspect(LibraryDetail::Conversation(c))=>self.view==LibraryView::History && self.detail.is_none() && self.chat_visible(c,locale),
             LibraryCommand::Favorite|LibraryCommand::Back=>self.detail.is_some(),
-            LibraryCommand::ClearQuery=>self.detail.is_none() && !self.query.is_empty(),
+            LibraryCommand::ClearQuery=>self.detail.is_none() && (!self.query.is_empty()||self.selected.is_some()),
             LibraryCommand::Open(panel)=>self.can_open(panel,locale),
         }
     }
     pub fn apply(&mut self,command:LibraryCommand,locale:Locale)->bool {
         if !self.allowed(command,locale) || !self.advance() {return false;}
         match command {
-            LibraryCommand::View(view)=>{self.view=view;self.detail=None;self.filter=LibraryFilter::All;self.scope=None;self.query.clear();}
+            LibraryCommand::View(view)=>{self.view=view;self.detail=None;self.filter=LibraryFilter::All;self.scope=None;self.query.clear();self.selected=None;}
             LibraryCommand::Filter(filter)=>self.filter=filter,
             LibraryCommand::ProjectScope(scope)=>self.scope=scope,
             LibraryCommand::Inspect(detail)=>self.detail=Some(detail),
@@ -145,7 +170,7 @@ impl LibraryState {
                 Some(LibraryDetail::Conversation(c))=>self.chat_favorites^=c.bit(),None=>return false,
             },
             LibraryCommand::Back=>self.detail=None,
-            LibraryCommand::ClearQuery=>self.query.clear(),
+            LibraryCommand::ClearQuery=>{self.query.clear();self.selected=None;},
             LibraryCommand::Open(_)=>{}, // Model dispatch alone handles existing panel navigation.
         }
         true
@@ -188,7 +213,10 @@ impl LibraryState {
                     }
                 },
                 LibraryView::Navigation=>for panel in crate::PANELS {
-                    if self.can_open(panel,locale) {lines.push(LibraryLine::action(format!("{} · {} · {}",locale.text(crate::NavGroup::for_panel(panel).label()),locale.panel(panel),locale.description(panel)),LibraryCommand::Open(panel)));}
+                    if self.can_open(panel,locale) {
+                        let marker=if self.selected_panel(locale)==Some(panel){"▸ "}else{""};
+                        lines.push(LibraryLine::action(format!("{marker}{} · {} · {}",locale.text(crate::NavGroup::for_panel(panel).label()),locale.panel(panel),locale.description(panel)),LibraryCommand::Open(panel)));
+                    }
                 },
             }
             let count=lines.len()-start;
@@ -241,6 +269,33 @@ mod tests {
         assert!(!s.key(token,Key::Backspace));assert!(s.project_visible(Project::Design,l));
         let token=s.token().expect("query");assert!(s.key(token,Key::Backspace));assert_eq!(s.query(),"diseñ");
         assert!(s.apply(LibraryCommand::ClearQuery,l));
+    }
+    #[test]
+    fn navigation_cursor_is_explicit_bounded_and_invalidated_by_query(){
+        let mut s=LibraryState::default();let locale=Locale::En;
+        assert!(s.open_navigation());
+        let token=s.token().expect("query");
+        assert!(s.key(token,Key::Move(Motion::Down,false)));
+        assert_eq!(s.selected_panel(locale),Some(Panel::Overview));
+        assert!(!s.key(token,Key::Move(Motion::Down,false)));
+        let token=s.token().expect("query");
+        assert!(!s.key(token,Key::Move(Motion::Up,false)));
+        assert!(s.key(token,Key::Move(Motion::End,false)));
+        assert_eq!(s.selected_panel(locale),Some(Panel::Browser));
+        let token=s.token().expect("query");
+        assert!(!s.key(token,Key::Move(Motion::Down,false)));
+        assert!(s.key(token,Key::Insert("runtime")));
+        assert!(s.selected_panel(locale).is_none());
+        assert!(s.unique_panel(locale).is_none());
+        let token=s.token().expect("query");
+        assert!(s.key(token,Key::Move(Motion::Down,false)));
+        assert!(s.selected_panel(locale).is_some_and(|p|crate::NavGroup::Runtime.panels().contains(&p)));
+        let token=s.token().expect("query");
+        assert!(s.key(token,Key::Escape));
+        assert!(s.query().is_empty()&&s.selected_panel(locale).is_none());
+        assert!(s.apply(LibraryCommand::View(LibraryView::Projects),locale));
+        let token=s.token().expect("query");
+        assert!(!s.key(token,Key::Move(Motion::Down,false)));
     }
     #[test]
     fn navigation_is_filtered_and_cannot_reenter_itself() {

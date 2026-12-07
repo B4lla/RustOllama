@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: navegación rápida por flechas/Inicio/Fin con selección explícita y sin wrap, Intro sólo selección o resultado único, Esc limpia y vuelve al panel previo, botón de retorno con revisión; conserva tabs dirty y marca foco. Tres tests escritos, no ejecutados.
+- [ ] **Residual de accesibilidad:** validar teclado/foco/scroll natural Floem y lector de pantalla; retorno no es restauración de caché, consulta ni scroll transitorio.
+
 - [x] F00a UI: historial de checkpoints explícito en Ajustes, listado de slots válidos/inválidos, preview de metadatos sin aplicar, selección al arrancar `--session-slot 0..31`, esquema v1/v2 intacto y sin sobrescribir; proyección común de ajustes, modo chat, proporción split y reset local de apariencia. Cuatro tests escritos y uno reforzado, no ejecutados.
 - [ ] **Residual de sesiones:** validar arranque con slots antiguos y corruptos, teclado, latencia de inspección síncrona y directorio confiable; sin recuperación de documentos, restauración en caliente, rotación automática, sincronización entre ventanas ni permisos de producto.
 

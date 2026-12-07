@@ -126,6 +126,12 @@ impl Shell {
             return;
         }
         if let Some(token)=self.model.library_token() {
+            if key==Key::Escape{
+                if let Some(action)=self.model.library_escape_action(token){
+                    if self.dispatch(action,cx){cx.stop_propagation();}
+                    return;
+                }
+            }
             if key==Key::Enter {
                 if let Some(action)=self.model.library_enter_action(token){if self.dispatch(action,cx){cx.stop_propagation();}}
                 return;
