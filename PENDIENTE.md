@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: cierre de desarrollo de la proyección global diff de laboratorio: índice de parejas y contexto sobre snapshot completo, cada pareja se presenta una sola vez en su página física de origen, marcador localizado de continuación y plegado de bordes globales con marcador por página. Copias y navegación siguen físicas. SHA-256 de blob vacío, modo+move, validación de metadatos textuales y framing binario opaco. Seis tests escritos y uno adaptado, sin ejecución.
+- [ ] **Residual de aceptación/integración diff:** compilar y validar los contratos y scroll/clipboard GPUI/Floem; no se decodifican ni verifican parches binarios, no hay soporte general de metadatos combinados, paths no UTF-8, ni asociación semántica de líneas. Integración Git real y aplicación autorizada F08a pendientes. F00a sigue abierto.
+
 - [x] F00a UI: ampliar revisión Git a rename/copy textual con similitud inferior al 100%, paths con espacios y C-quoted UTF-8 desambiguados por cabeceras, altas/bajas vacías SHA-1 y avisos binarios con metadatos comprobados. Etiquetas EN/ES, copia original, navegación y páginas físicas alineadas. Cinco pruebas escritas, no ejecutadas.
 - [ ] **Cierre residual del visor:** parches binarios codificados (no se decodifican), SHA-256 de blob vacío, combinaciones complejas de metadatos, paths no UTF-8 y alineación/plegado global; validación nativa, integración Git real y aplicación autorizada F08a. No se afirma verificación de objetos ni cierre F00a.
 

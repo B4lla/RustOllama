@@ -8,14 +8,9 @@ impl Model {
         if self.display.panel == Panel::Changes && !self.display.loading && self.display.error.is_none()
             && (self.diff_mode == DiffMode::SideBySide || self.diff_context_collapsed) {
             let mut view = self.display.clone();
-            let rows = if self.diff_context_collapsed {
-                diff_review::fold_context(&self.display.rows, self.locale())
-            } else {
-                self.display.rows.as_ref().clone()
-            };
-            view.rows = std::sync::Arc::new(if self.diff_mode == DiffMode::SideBySide {
-                diff_review::project(&rows)
-            } else { rows });
+            let Some(diff)=self.diff.as_ref() else {return;};
+            view.rows=std::sync::Arc::new(diff.review_page(self.display.start,
+                self.diff_mode==DiffMode::SideBySide,self.diff_context_collapsed,self.locale()));
             self.diff_view = Some(view);
         }
     }

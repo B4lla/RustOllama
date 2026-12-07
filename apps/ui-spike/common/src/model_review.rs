@@ -77,9 +77,11 @@ impl Model {
                     (_, DiffFileKind::EmptyAdded) => "Empty file added",
                     (_, DiffFileKind::EmptyDeleted) => "Empty file deleted",
                     (_, DiffFileKind::Binary) => "Binary · content unavailable",
+                    (Locale::Es, DiffFileKind::BinaryPatch) => "Parche binario · contenido no verificado",
+                    (_, DiffFileKind::BinaryPatch) => "Binary patch · unverified content",
                     (_, DiffFileKind::Text) => "",
                 };
-                if matches!(kind, DiffFileKind::ModeOnly | DiffFileKind::EmptyAdded | DiffFileKind::EmptyDeleted | DiffFileKind::Binary) { format!("{} · {label}", file.name()) }
+                if matches!(kind, DiffFileKind::ModeOnly | DiffFileKind::EmptyAdded | DiffFileKind::EmptyDeleted | DiffFileKind::Binary | DiffFileKind::BinaryPatch) { format!("{} · {label}", file.name()) }
                 else { format!("{} → {} · {label}", file.old, file.new) }
             }
         };

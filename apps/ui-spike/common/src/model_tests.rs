@@ -2665,12 +2665,38 @@
         assert!(!m.dispatch(jump));
         finish_fixture_read(&mut m)?;
         assert_eq!(m.display().start, PAGE_SIZE);
-        assert_eq!(m.diff_focus_row(), Some(5));
+        assert_eq!(m.diff_focus_row(), Some(4));
         assert!(m.diff_context_collapsed());
         assert!(!m.dispatch(collapse));
         assert!(m.dispatch(Action::Select(Panel::Overview)));
         assert!(m.diff_focus_row().is_none());
         assert!(!m.diff_context_collapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn global_pair_review_page_navigation_copy_and_refresh_keep_physical_authority() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let raw=format!("--- a/x\n+++ b/x\n@@ -1,97 +1,97 @@\n{}{}", "-old\n".repeat(97),"+new\n".repeat(97));
+        fs::write(root.join("changes.diff"),&raw)?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Changes)));
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert_eq!(m.presentation_display().rows.len(),100);
+        let first=m.diff_copy_token().ok_or_else(||invalid("first page token"))?;
+        assert!(m.dispatch(Action::Next));
+        assert_eq!(m.display().start,100);
+        assert_eq!(m.presentation_display().rows.len(),1);
+        assert!(m.presentation_display().rows[0].text.contains("earlier pages"));
+        assert!(m.diff_copy_page(first).is_none());
+        let second=m.diff_copy_token().ok_or_else(||invalid("second page token"))?;
+        assert_eq!(m.diff_copy_page(second).as_deref(),Some("+new\n".repeat(97).as_str()));
+        assert!(m.dispatch(Action::SetDiffMode(DiffMode::Unified)));
+        assert_eq!(m.presentation_display().rows.len(),97);
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.diff_copy_page(second).is_none());
         Ok(())
     }
 

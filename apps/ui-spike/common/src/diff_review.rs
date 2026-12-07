@@ -1,6 +1,8 @@
-//! Page-local, read-only comparison projection. Raw physical rows remain the
+//! Read-only comparison projection helpers. Raw physical rows remain the
 //! sole navigation and clipboard source of truth.
-use crate::{DiffKind, Locale, Row, Text};
+use crate::{DiffKind, Row};
+#[cfg(test)]
+use crate::{Locale,Text};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -56,6 +58,15 @@ fn make_pair(mut old: Option<DiffCell>, mut new: Option<DiffCell>) -> DiffPair {
     }
     DiffPair { old, new }
 }
+pub(crate) fn context_pair(row:&Row)->Row {
+    paired_row(row,make_pair(cell(row,true),cell(row,false)))
+}
+pub(crate) fn change_pair(base:&Row,old:Option<&Row>,new:Option<&Row>)->Row {
+    paired_row(base,make_pair(old.and_then(|r|cell(r,true)),new.and_then(|r|cell(r,false))))
+}
+pub(crate) fn review_marker(mut row:Row,text:String)->Row {
+    row.text=text;row.diff=None;row.diff_pair=None;row.action=None;row.fold_action=None;row
+}
 fn paired_row(base: &Row, pair: DiffPair) -> Row {
     let mut row = base.clone();
     row.diff_pair = Some(pair);
@@ -64,6 +75,7 @@ fn paired_row(base: &Row, pair: DiffPair) -> Row {
 /// Keep three context lines at each edge of a long physical run and
 /// replace its middle with one explicitly non-diff, read-only marker.
 /// Never fold headers, markers, changes or rows from a neighboring page.
+#[cfg(test)]
 pub(crate) fn fold_context(rows: &[Row], locale: Locale) -> Vec<Row> {
     const EDGE: usize = 3;
     let mut out = Vec::with_capacity(rows.len());
@@ -97,6 +109,7 @@ pub(crate) fn fold_context(rows: &[Row], locale: Locale) -> Vec<Row> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn project(rows: &[Row]) -> Vec<Row> {
     let mut out = Vec::with_capacity(rows.len());
     let mut i = 0;
