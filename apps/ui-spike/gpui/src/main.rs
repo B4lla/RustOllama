@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, span_hits};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list};
 use std::{cell::Cell, io, rc::Rc, sync::Arc};
 
@@ -162,7 +162,7 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
         toggle = toggle.cursor_pointer().on_click(row_click(entity.clone(), action, true));
     }
     let gutter = div().flex().child(number).child(toggle);
-    let mut content = div().flex().min_w_0().children(code.spans.iter().zip(span_hits(&code.spans)).enumerate().map(|(i, (s, hit))| {
+    let mut content = div().flex().min_w_0().children(display_spans(&code.spans).into_iter().enumerate().map(|(i, (s, hit))| {
         let (fg,bg) = s.colors(palette);
         let text = s.text.clone();
         let styled = StyledText::new(text.clone());

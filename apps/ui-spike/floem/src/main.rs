@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, span_hits, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -18,9 +18,10 @@ fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 #[derive(Clone, Copy)]
-struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Option<ViewId>> }
+struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
 impl ReadUi {
     fn dispatch(self, action: Action) {
+        self.ime_stop();
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
     }
@@ -29,6 +30,7 @@ impl ReadUi {
         let Some(byte) = hit.offset(displayed, index) else { return false; };
         let mut handled = false;
         if mode.is_none() && !self.model.with(Model::pointer_active) { return false; }
+        if mode.is_some() { self.ime_stop(); }
         self.model.update(|m| handled = match mode {
             Some(mode) => m.pointer_begin(token, line, byte, mode),
             None => m.pointer_move(token, line, byte),
@@ -37,9 +39,39 @@ impl ReadUi {
             self.pump();
             if mode.is_some() {
                 if let Some(id) = self.editor_focus.with(|id| *id) { id.request_focus(); }
+                self.ime_start();
             }
         }
         handled
+    }
+    fn ime_start(self) {
+        let token = self.model.with(|m| (m.input_mode() == Some(ai_ui_spike_common::InputMode::Edit)).then(|| m.source_token()).flatten());
+        self.ime_token.update(|v| *v = token);
+        floem::action::set_ime_allowed(token.is_some());
+    }
+    fn ime_stop(self) {
+        self.ime_token.update(|v| *v = None);
+        if self.model.with(|m| m.composition().is_some()) {
+            self.model.update(|m| { m.composition_cancel(); });
+        }
+        floem::action::set_ime_allowed(false);
+    }
+    fn ime_event(self, event: &Event) -> EventPropagation {
+        let Some(token) = self.ime_token.with(|v| *v) else { return EventPropagation::Continue; };
+        let mut handled = false;
+        match event {
+            Event::ImePreedit { text, cursor } => {
+                self.model.update(|m| handled = m.composition_update(token, text, *cursor).is_ok());
+            }
+            Event::ImeCommit(text) => {
+                self.model.update(|m| handled = m.composition_commit(token, text).is_ok());
+                // Bind a subsequent composition to the new revision only
+                // after this focused session's commit was accepted.
+                if handled { self.ime_start(); }
+            }
+            _ => return EventPropagation::Continue,
+        }
+        if handled { self.pump(); EventPropagation::Stop } else { EventPropagation::Continue }
     }
     fn pointer_end(self) {
         if self.model.with(Model::pointer_active) { self.model.update(|m| { m.pointer_end(); }); }
@@ -307,8 +339,7 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
     let collapsed = code.collapsed;
     let count = code.folded_count();
     let limited = code.lexical_limited;
-    let spans = code.spans;
-    let hits: Vec<_> = span_hits(&spans).collect();
+    let spans = display_spans(&code.spans);
     h_stack((
         button(number).action(move || {
             if let Some(action) = select { ui.dispatch(action); }
@@ -323,7 +354,7 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
             s.width(20.).color(color(p.muted)).background(color(p.surface))
         }),
         dyn_stack(
-            move || spans.iter().cloned().zip(hits.iter().copied()).enumerate().collect::<Vec<_>>(),
+            move || spans.iter().cloned().enumerate().collect::<Vec<_>>(),
             |(i, _)| *i,
             move |(_, (span, hit))| pointer_span(span, hit, select, ui, unwrapped),
         ).style(|s| s.flex_row().min_width(0.)),
@@ -441,13 +472,13 @@ fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
             handled
         }
     };
-    if handled { ui.pump(); EventPropagation::Stop } else { EventPropagation::Continue }
+    if handled { ui.pump(); ui.ime_start(); EventPropagation::Stop } else { EventPropagation::Continue }
 }
 
 fn shell(mut model: Model) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
-    let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None) };
+    let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
     let nav = v_stack((
         label(move || model.with(|m| m.text(Text::Workbench))),
         control(Text::Overview, Action::Select(Panel::Overview), ui),
@@ -506,6 +537,11 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| m.text(Text::KeyboardHint))),
     )).keyboard_navigable()
         .on_event(EventListener::KeyDown, move |event| editor_event(event, ui))
+        .on_event(EventListener::FocusGained, move |_| { ui.ime_start(); EventPropagation::Continue })
+        .on_event(EventListener::FocusLost, move |_| { ui.ime_stop(); EventPropagation::Continue })
+        .on_event(EventListener::ImeDisabled, move |_| { ui.ime_stop(); EventPropagation::Continue })
+        .on_event(EventListener::ImePreedit, move |event| ui.ime_event(event))
+        .on_event(EventListener::ImeCommit, move |event| ui.ime_event(event))
         .style(move |s| {
             let p = model.with(|m| m.palette());
             if model.with(|m| m.source_token().is_some()) {
@@ -716,7 +752,7 @@ fn shell(mut model: Model) -> impl IntoView {
     )).on_event(EventListener::PointerDown, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerUp, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerLeave, move |_| { ui.pointer_end(); EventPropagation::Continue })
-        .on_event(EventListener::WindowLostFocus, move |_| { ui.pointer_end(); EventPropagation::Continue })
+        .on_event(EventListener::WindowLostFocus, move |_| { ui.pointer_end(); ui.ime_stop(); EventPropagation::Continue })
         .style(move |s| {
         let p = model.with(|m| m.palette());
         s.width_full().height_full().background(color(p.canvas)).color(color(p.text))

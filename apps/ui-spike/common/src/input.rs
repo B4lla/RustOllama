@@ -67,17 +67,14 @@ impl Selection {
     pub fn deletion(self, text: &str, backwards: bool) -> Range<usize> {
         let range = self.range();
         if !range.is_empty() { return range; }
+        if !crate::unicode::boundary(text, self.head) {
+            return crate::unicode::floor(text, self.head)..crate::unicode::ceil(text, self.head);
+        }
         if backwards { previous(text, self.head)..self.head } else { self.head..next(text, self.head) }
     }
 }
-fn previous(text: &str, at: usize) -> usize {
-    if text[..at].ends_with("\r\n") { return at-2; }
-    text[..at].char_indices().next_back().map_or(0, |(i,_)| i)
-}
-fn next(text: &str, at: usize) -> usize {
-    if text[at..].starts_with("\r\n") { return at+2; }
-    at + text[at..].chars().next().map_or(0, char::len_utf8)
-}
+fn previous(text: &str, at: usize) -> usize { crate::unicode::previous(text, at) }
+fn next(text: &str, at: usize) -> usize { crate::unicode::next(text, at) }
 fn start_of(text: &str, at: usize) -> usize { text[..at].rfind('\n').map_or(0, |i| i+1) }
 fn end_of(text: &str, at: usize) -> usize {
     let end = text[at..].find('\n').map_or(text.len(), |i| at+i);
@@ -85,7 +82,7 @@ fn end_of(text: &str, at: usize) -> usize {
 }
 fn at_column(text: &str, start: usize, column: usize) -> usize {
     let end = end_of(text, start);
-    text[start..end].char_indices().nth(column).map_or(end, |(i,_)| start+i)
+    start + crate::unicode::at_column(&text[start..end], column)
 }
 fn word_left(text: &str, at: usize) -> usize {
     let mut pos = at;
@@ -127,7 +124,7 @@ fn target(text: &str, at: usize, motion: Motion) -> usize {
 }
 fn target_with_column(text: &str, at: usize, motion: Motion, preferred: Option<usize>) -> usize {
     let start = start_of(text, at);
-    let column = preferred.unwrap_or_else(|| text[start..at].chars().count());
+    let column = preferred.unwrap_or_else(|| crate::unicode::column(&text[start..at]));
     match motion {
         Motion::Left => previous(text, at), Motion::Right => next(text, at),
         Motion::Home => start, Motion::End => end_of(text, at),
@@ -145,11 +142,11 @@ fn target_with_column(text: &str, at: usize, motion: Motion, preferred: Option<u
         _ => at,
     }
 }
-/// Retain the original scalar column through repeated vertical movement.
+/// Retain the original grapheme column through repeated vertical movement.
 pub(crate) fn vertical_move(selection: Selection, text: &str, motion: Motion,
     extend: bool, column: &mut Option<usize>) -> Selection {
     let start = start_of(text, selection.head);
-    let preferred = *column.get_or_insert_with(|| text[start..selection.head].chars().count());
+    let preferred = *column.get_or_insert_with(|| crate::unicode::column(&text[start..selection.head]));
     let head = target_with_column(text, selection.head, motion, Some(preferred));
     Selection { anchor: if extend { selection.anchor } else { head }, head }
 }
@@ -158,9 +155,9 @@ pub(crate) fn line_start(text: &str, line: usize) -> Option<usize> {
     if line == 1 { return Some(0); }
     text.match_indices('\n').nth(line-2).map(|(i,_)| i+1)
 }
+pub(crate) fn editor_line_count(text: &str) -> usize { text.bytes().filter(|&b| b == b'\n').count()+1 }
 pub(crate) fn page_line(text: &str, head: usize) -> usize {
-    let actual = text[..head].bytes().filter(|&b| b == b'\n').count()+1;
-    actual.min(crate::search::line_count(text).max(1))
+    text[..head].bytes().filter(|&b| b == b'\n').count()+1
 }
 pub(crate) fn cursor_line(text: &str, selection: Selection) -> String {
     let at = selection.head;
@@ -244,6 +241,17 @@ mod tests {
         assert_eq!(Selection::collapsed(5).moved(t, Motion::Left, false).head, 3);
     }
     #[test]
+    fn grapheme_navigation_and_deletion_keep_combined_emoji_intact() {
+        let text = "e\u{301}👩‍💻🇪🇸";
+        let a = Selection::collapsed(0).moved(text, Motion::Right, false);
+        assert_eq!(a.head, 3);
+        let b = a.moved(text, Motion::Right, false);
+        assert_eq!(&text[a.head..b.head], "👩‍💻");
+        assert_eq!(&text[b.deletion(text, true)], "👩‍💻");
+        assert_eq!(&text[Selection::collapsed(1).deletion(text, false)], "e\u{301}");
+        assert_eq!(b.moved(text, Motion::Right, false).head, text.len());
+    }
+    #[test]
     fn reversed_selection_and_collapse() {
         let s = Selection::collapsed(4).moved("abcd", Motion::Left, true);
         assert_eq!(s.range(), 3..4);
@@ -256,7 +264,7 @@ mod tests {
         let s = Selection::collapsed(2).moved(t, Motion::Down, false);
         assert_eq!(s.head, 6);
         assert_eq!(s.moved(t, Motion::Down, false).head, 7);
-        assert_eq!(page_line(t, 7), 2);
+        assert_eq!(page_line(t, 7), 3);
         assert_eq!(cursor_line(t, Selection::collapsed(7)), "│");
         assert_eq!(line_start(t, 2), Some(4));
     }

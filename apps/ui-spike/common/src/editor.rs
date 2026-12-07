@@ -1,5 +1,5 @@
 //! Memory-only, bounded text buffers for the native UI fixture. No save API.
-use super::{Source, MAX_LINE_BYTES, search::{Search, SourceToken, line_count}};
+use super::{Source, MAX_LINE_BYTES, search::{Search, SourceToken}};
 use std::ops::Range;
 use crate::input::{self, Selection, Key, Input};
 use crate::code_view::Syntax;
@@ -136,7 +136,7 @@ pub(crate) struct Tab {
 impl Tab {
     pub fn token(&self) -> SourceToken { SourceToken { tab: self.id, revision: self.revision } }
     pub fn lines(&self) -> Option<usize> {
-        match &self.content { Content::Text(b) => Some(line_count(b.text())), _ => None }
+        match &self.content { Content::Text(b) => Some(input::editor_line_count(b.text())), _ => None }
     }
     pub fn find(&mut self, token: SourceToken, query: &str) -> Result<Option<usize>, EditError> {
         if self.token() != token { return Err(EditError::Stale); }
@@ -284,6 +284,11 @@ impl Tab {
             _ => return Err(EditError::InvalidQuery),
         }
         let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
+        // Keyboard-generated collapsed carets must not land inside a newly
+        // combined grapheme after insertion or deletion.
+        if self.selection.range().is_empty() {
+            self.selection = Selection::collapsed(crate::unicode::ceil(buffer.text(), self.selection.head));
+        }
         let line = input::page_line(buffer.text(), self.selection.head);
         self.selected_line = Some(line);
         self.reveal_selection();

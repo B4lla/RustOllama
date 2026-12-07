@@ -165,7 +165,8 @@ impl Syntax {
         matches: &[Range<usize>], collapsed: &[usize]) -> CodeLine {
         let end = start+value.len();
         let range = selection.map(Selection::range);
-        let caret = selection.map(|s| s.head).filter(|&h| start <= h && h <= end);
+        let caret = selection.map(|s| s.head).filter(|&h| start <= h && h <= end)
+            .map(|h| start + crate::unicode::floor(value, h-start));
         let mut cuts = vec![start, end];
         let first = self.tokens.partition_point(|t| t.bytes.end <= start);
         let tokens = &self.tokens[first..];
@@ -175,6 +176,10 @@ impl Syntax {
         if let Some(r) = &range { cuts.extend([r.start.clamp(start,end), r.end.clamp(start,end)]); }
         for r in matches { cuts.extend([r.start.clamp(start,end), r.end.clamp(start,end)]); }
         if let Some(h) = caret { cuts.push(h); }
+        // Do not shape half of a grapheme in different toolkit spans.
+        // Partial search/lexical boundaries remain exact in the model; the
+        // visual cluster takes the conservative style covering its start.
+        for cut in &mut cuts { *cut = start + crate::unicode::floor(value, *cut-start); }
         cuts.sort_unstable();
         cuts.dedup();
         let mut spans = Vec::new();
@@ -225,6 +230,15 @@ mod tests {
         let line = s.line(1, 0, "fn main() {", None, &[], &[]);
         assert_eq!(line.spans[0].kind, CodeKind::Keyword);
         assert_eq!(line.spans.iter().map(|s| s.text.as_str()).collect::<String>(), "fn main() {");
+    }
+    #[test]
+    fn decoration_never_splits_a_grapheme_at_search_boundary() {
+        let text = "e\u{301}x";
+        let syntax = Syntax::build(text);
+        let line = syntax.line(1, 0, text, Some(Selection::collapsed(1)), &[0..1], &[]);
+        let spans = line.spans.iter().filter(|s| !s.caret).map(|s| s.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(spans.concat(), text);
+        assert!(spans.iter().all(|s| *s != "e" && *s != "\u{301}"));
     }
     #[test]
     fn incomplete_or_excessive_lexical_state_is_safe() {

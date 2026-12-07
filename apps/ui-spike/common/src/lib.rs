@@ -18,8 +18,11 @@ use diff::Diff;
 mod code_view;
 pub use code_view::{CodeKind, CodeLine, CodeSpan};
 mod input;
+mod unicode;
+mod composition;
+pub use composition::{Composition, MAX_PREEDIT_BYTES};
 mod pointer;
-pub use pointer::{PointerSelection, SpanHit, span_hits};
+pub use pointer::{PointerSelection, SpanHit, span_hits, display_spans};
 pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
 pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan};
@@ -203,6 +206,7 @@ pub struct Model {
     background_reads: bool,
     reads: ReadQueue,
     pointer_drag: Option<pointer::PointerDrag>,
+    composition: Option<Composition>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +230,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -618,8 +622,14 @@ impl Model {
         match tab.input.mode {
             InputMode::Find => format!("{}: {}│", self.text(Text::Find), tab.input.draft),
             InputMode::Line => format!("{}: {}│", self.text(Text::Line), tab.input.draft),
-            InputMode::Edit => tab.cursor_status().map_or_else(String::new, |(head, size, line)|
-                format!("{} {head} · {} {size}\n{line}", self.text(Text::CursorByte), self.text(Text::SelectedBytes))),
+            InputMode::Edit => tab.cursor_status().map_or_else(String::new, |(head, size, line)| {
+                let mut status = format!("{} {head} · {} {size}\n{line}", self.text(Text::CursorByte), self.text(Text::SelectedBytes));
+                if let Some(c) = self.composition().filter(|c| !c.text.is_empty()) {
+                    status.push_str("\nIME: ");
+                    status.push_str(&c.text);
+                }
+                status
+            }),
         }
     }
     pub fn selected_text(&self, token: SourceToken) -> Option<String> {
@@ -631,6 +641,7 @@ impl Model {
     pub fn pointer_select(&mut self, token: SourceToken, line: usize, byte: usize,
         mode: PointerSelection) -> bool {
         self.pointer_end();
+        self.composition_cancel();
         if !self.pointer_hit_visible(token, line) {
             return false;
         }
@@ -663,9 +674,43 @@ impl Model {
         true
     }
     pub fn pointer_end(&mut self) -> bool { self.pointer_drag.take().is_some() }
+    pub fn composition(&self) -> Option<&Composition> {
+        self.composition.as_ref().filter(|c| self.source_token() == Some(c.token)
+            && self.input_mode() == Some(InputMode::Edit))
+    }
+    pub fn composition_cancel(&mut self) -> bool { self.composition.take().is_some() }
+    pub fn composition_update(&mut self, token: SourceToken, text: &str,
+        cursor: Option<(usize, usize)>) -> Result<(), EditError> {
+        if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit) {
+            return Err(EditError::Stale);
+        }
+        let tab = self.tabs.get(self.source).ok_or(EditError::Missing)?;
+        let selection = tab.selection;
+        let mut next = self.composition().cloned().unwrap_or(Composition {
+            token, original: selection, text: String::new(), cursor: None,
+        });
+        if next.token != token || next.original != selection { return Err(EditError::Stale); }
+        next.update(text, cursor)?;
+        self.pointer_end();
+        self.composition = Some(next);
+        Ok(())
+    }
+    pub fn composition_commit(&mut self, token: SourceToken, text: &str) -> Result<bool, EditError> {
+        let Some(composition) = self.composition.take() else { return Err(EditError::Stale); };
+        if composition.token != token || self.source_token() != Some(token)
+            || self.input_mode() != Some(InputMode::Edit)
+            || self.tabs.get(self.source).map(|t| t.selection) != Some(composition.original) {
+            return Err(EditError::Stale);
+        }
+        // An empty commit is cancellation, not deletion of selected text.
+        if text.is_empty() { return Ok(false); }
+        if text.len() > MAX_PREEDIT_BYTES || text.chars().any(char::is_control) { return Err(EditError::InvalidQuery); }
+        self.apply_keyboard(token, Key::Insert(text))
+    }
     pub fn keyboard_input(&mut self, token: SourceToken, key: Key<'_>) -> bool {
         if self.source_token() != Some(token) { return false; }
         self.pointer_end();
+        self.composition_cancel();
         match self.apply_keyboard(token, key) {
             Ok(handled) => { self.notice = None; handled }
             Err(error) => { self.notice = Some(Notice::EditRejected(error)); true }
@@ -732,6 +777,7 @@ impl Model {
     /// also expose keyboard entry through the focused laboratory editor.
     pub fn find_text(&mut self, token: SourceToken, query: &str) -> Result<(), EditError> {
         self.pointer_end();
+        self.composition_cancel();
         if self.source_token() != Some(token) { return Err(EditError::Stale); }
         let tab = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
         let line = tab.find(token, query)?;
@@ -742,6 +788,7 @@ impl Model {
     }
     pub fn goto_line(&mut self, token: SourceToken, line: usize) -> Result<(), EditError> {
         self.pointer_end();
+        self.composition_cancel();
         if self.source_token() != Some(token) { return Err(EditError::Stale); }
         self.tabs.get_mut(self.source).ok_or(EditError::Missing)?.goto(token, line)?;
         self.notice = None;
@@ -787,6 +834,7 @@ impl Model {
     pub fn replace_editor_text(&mut self, tab: u64, revision: u64,
         range: std::ops::Range<usize>, text: &str) -> Result<bool, EditError> {
         self.pointer_end();
+        self.composition_cancel();
         if self.display.panel != Panel::Source || self.display.loading { return Err(EditError::Stale); }
         let active = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
         if active.id != tab { return Err(EditError::Stale); }
@@ -807,6 +855,7 @@ impl Model {
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
         self.pointer_end();
+        self.composition_cancel();
         let (panel, start) = match action {
             Action::SetChatMode(mode) if self.display.panel == Panel::Chat => {
                 if self.chat_mode == mode { return false; }
@@ -1012,7 +1061,15 @@ impl Model {
     fn source_page(&self, source: Source, start: usize, interactive: bool) -> io::Result<Display> {
         let tab = self.tabs.get(source).ok_or_else(|| invalid("missing source tab"))?;
         let (mut rows, has_more) = match &tab.content {
-            Content::Text(buffer) => read_page(std::io::Cursor::new(buffer.text().as_bytes()), start, MAX_SOURCE_LINES, plain_row)?,
+            Content::Text(buffer) => {
+                let text = buffer.text();
+                let count = input::editor_line_count(text);
+                if start >= count { return Err(invalid("editor page outside buffer")); }
+                let rows = text.split('\n').enumerate().skip(start).take(PAGE_SIZE)
+                    .map(|(index, line)| plain_row(index, line.strip_suffix('\r').unwrap_or(line).to_owned()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                (rows, start + PAGE_SIZE < count)
+            },
             Content::Unsupported => (Vec::new(), false),
             Content::Paged => return source_disk_page(&self.root, source, start, None),
         };
@@ -1549,10 +1606,10 @@ mod tests {
         let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
         let fold = m.display().rows[0].fold_action.ok_or_else(|| invalid("missing fold"))?;
         assert!(m.dispatch(fold));
-        assert_eq!(m.display().rows.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0,3]);
+        assert_eq!(m.display().rows.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0,3,4]);
         assert!(!m.dispatch(fold));
         m.goto_line(token, 2).map_err(|_| invalid("goto failed"))?;
-        assert_eq!(m.display().rows.len(), 4);
+        assert_eq!(m.display().rows.len(), 5);
         m.find_text(token, "let").map_err(|_| invalid("find failed"))?;
         let code = m.display().rows[1].code.as_ref().ok_or_else(|| invalid("missing code"))?;
         assert!(code.spans.iter().any(|s| s.selected && s.matched && s.text == "let"));
@@ -1561,6 +1618,78 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn empty_buffer_and_final_newline_have_real_editable_rows() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let path = temp.path().join("tree/dir-000/file-000.rs");
+        fs::write(&path, "")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_eq!(m.display().rows.len(), 1);
+        assert!(m.pointer_select(token, 1, 0, PointerSelection::Caret));
+        assert!(m.keyboard_input(token, Key::Enter));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_eq!(m.display().rows.len(), 2);
+        assert!(m.display().rows[1].code.as_ref().is_some_and(|c| c.active));
+        assert!(m.keyboard_input(token, Key::Insert("日")));
+        assert!(m.display().rows[1].text.contains("日"));
+        assert_eq!(fs::read_to_string(path)?, "");
+        Ok(())
+    }
+    #[test]
+    fn trailing_empty_line_at_page_boundary_is_reachable() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "x\n".repeat(PAGE_SIZE))?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.dispatch(Action::Next));
+        assert_eq!(m.display().rows.len(), 1);
+        assert_eq!(m.display().rows[0].index, PAGE_SIZE);
+        assert!(!m.display().has_more);
+        assert!(m.pointer_select(token, PAGE_SIZE+1, 0, PointerSelection::Caret));
+        assert!(m.keyboard_input(token, Key::Backspace));
+        assert_eq!(m.display().start, 0);
+        assert!(!m.display().has_more);
+        Ok(())
+    }
+    #[test]
+    fn composition_preview_commit_and_undo_are_transactional() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        let path = temp.path().join("tree/dir-000/file-000.rs");
+        fs::write(&path, "abc\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.pointer_select(token, 1, 1, PointerSelection::Caret));
+        assert_eq!(m.composition_update(token, "に", Some((0,3))), Ok(()));
+        assert_eq!(m.composition_update(token, "日本", Some((3,6))), Ok(()));
+        assert!(m.input_status().contains("IME: 日本"));
+        assert_eq!(m.source_token(), Some(token));
+        assert!(!m.tabs()[0].dirty);
+        assert_eq!(m.composition_update(token, "", None), Ok(()));
+        assert_eq!(m.composition_commit(token, "日本"), Ok(true));
+        let revised = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert_ne!(token, revised);
+        assert!(m.display().rows[0].text.contains("a日本bc"));
+        assert!(m.composition().is_none());
+        assert!(m.keyboard_input(revised, Key::Undo));
+        assert!(!m.tabs()[0].dirty);
+        assert_eq!(fs::read_to_string(path)?, "abc\n");
+        Ok(())
+    }
+    #[test]
+    fn composition_cancels_on_navigation_and_rejects_late_commits() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let token = m.source_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.composition_update(token, "日", None).is_ok());
+        assert!(m.dispatch(Action::Next));
+        assert_eq!(m.composition_commit(token, "日"), Err(EditError::Stale));
+        assert!(m.composition_update(token, "語", None).is_ok());
+        assert!(m.keyboard_input(token, Key::Escape));
+        assert!(m.composition().is_none());
+        assert_eq!(m.composition_commit(token, "語"), Err(EditError::Stale));
+        assert!(!m.tabs()[0].dirty);
+        Ok(())
+    }
     #[test]
     fn pointer_drag_crosses_rows_and_reverses_without_text_mutation() -> io::Result<()> {
         let (temp, mut m) = split_fixture()?;
@@ -1604,12 +1733,12 @@ mod tests {
         let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
         let fold = m.display().rows[1].fold_action.ok_or_else(|| invalid("missing fold"))?;
         assert!(m.dispatch(fold));
-        assert_eq!(m.display().rows.len(), 4);
+        assert_eq!(m.display().rows.len(), 5);
         assert!(m.pointer_begin(token, 1, 0, PointerSelection::Caret));
         assert!(!m.pointer_move(token, 3, 1));
         assert!(m.pointer_move(token, 5, 5));
         assert_eq!(m.selected_text(token).as_deref(), Some("before\nfn x() {\n  a;\n}\nafter"));
-        assert_eq!(m.display().rows.len(), 5);
+        assert_eq!(m.display().rows.len(), 6);
         Ok(())
     }
     #[test]
@@ -2077,7 +2206,8 @@ mod tests {
         assert!(!model.dispatch(old_clear));
         model.goto_line(token, 201).map_err(|_| invalid("goto"))?;
         assert_eq!(model.display().start, 200);
-        assert_eq!(model.goto_line(token, 203), Err(EditError::InvalidRange));
+        model.goto_line(token, 203).map_err(|_| invalid("trailing line"))?;
+        assert_eq!(model.goto_line(token, 204), Err(EditError::InvalidRange));
         let edit = model.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
         assert!(model.dispatch(edit));
         assert!(model.search_status().is_empty());
