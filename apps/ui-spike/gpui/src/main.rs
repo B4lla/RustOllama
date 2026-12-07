@@ -4,7 +4,7 @@ use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlState, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 use gpui::{relative, size, WindowBounds};
-use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,ChatCodeToken,ControlSpec,tab_navigation_shortcut};
+use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,ChatCodeToken,ControlSpec,CellAlign,InlineSpan,tab_navigation_shortcut};
 
 struct PaneList {
     state: ListState,
@@ -293,30 +293,34 @@ fn review_copy_control(spec:CopySpec,locale:Locale,palette:Palette,cx:&mut Conte
             }
         }))
 }
-fn markdown_block(block:&Block,palette:Palette,copy:Option<(ChatCodeToken,WeakEntity<Shell>,Locale)>)->impl IntoElement + use<> {
-    if block.is_table_row() {
-        let header = block.kind == BlockKind::TableHeader;
-        return div().flex().min_w_0().bg(rgb(if header { palette.control } else { palette.surface }))
-            .children(block.spans.iter().map(|cell| {
-                let mut node = div().flex_1().min_w_0().p(px(SPACE_SMALL))
-                    .border_1().border_color(rgb(palette.border)).child(cell.text.clone());
-                if header { node = node.font_weight(FontWeight::BOLD); }
-                node
-            })).into_any_element();
-    }
-    let mut text = String::new();
-    let mut highlights = Vec::new();
-    for span in &block.spans {
-        let start = text.len();
+fn markdown_text(spans:&[InlineSpan],kind:BlockKind,palette:Palette)->StyledText{
+    let mut text=String::new();
+    let mut highlights=Vec::new();
+    for span in spans{
+        let start=text.len();
         text.push_str(&span.text);
-        let style = match span.kind {
-            InlineKind::Plain => continue,
-            InlineKind::Strong => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
-            InlineKind::Emphasis => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
-            InlineKind::Code if block.kind != BlockKind::Code => HighlightStyle { color: Some(rgb(palette.accent).into()), ..Default::default() },
-            InlineKind::Code => continue,
+        let style=match span.kind{
+            InlineKind::Plain=>continue,
+            InlineKind::Strong=>HighlightStyle{font_weight:Some(FontWeight::BOLD),..Default::default()},
+            InlineKind::Emphasis=>HighlightStyle{font_style:Some(FontStyle::Italic),..Default::default()},
+            InlineKind::Code if kind!=BlockKind::Code=>HighlightStyle{color:Some(rgb(palette.accent).into()),..Default::default()},
+            InlineKind::Code=>continue,
         };
-        if start != text.len() { highlights.push((start..text.len(), style)); }
+        if start!=text.len(){highlights.push((start..text.len(),style));}
+    }
+    StyledText::new(text).with_highlights(highlights)
+}
+fn markdown_block(block:&Block,palette:Palette,copy:Option<(ChatCodeToken,WeakEntity<Shell>,Locale)>)->impl IntoElement + use<> {
+    if block.is_table_row(){
+        let header=block.kind==BlockKind::TableHeader;
+        return div().flex().min_w_0().bg(rgb(if header{palette.control}else{palette.surface}))
+            .children(block.table_cells().map(|(align,spans)|{
+                let mut node=div().flex_1().min_w_0().p(px(SPACE_SMALL))
+                    .border_1().border_color(rgb(palette.border));
+                node=match align{CellAlign::Left=>node.text_left(),CellAlign::Center=>node.text_center(),CellAlign::Right=>node.text_right()};
+                if header{node=node.font_weight(FontWeight::BOLD);}
+                node.child(markdown_text(spans,block.kind,palette))
+            })).into_any_element();
     }
     let mut node = div().min_w_0().flex().flex_col().text_size(px(block.font_size()));
     if matches!(block.kind, BlockKind::Heading(_)) { node = node.font_weight(FontWeight::BOLD); }
@@ -347,7 +351,7 @@ fn markdown_block(block:&Block,palette:Palette,copy:Option<(ChatCodeToken,WeakEn
         node=node.child(header);
     }
     if block.kind == BlockKind::Blank { return node.h(px(SPACE)).into_any_element(); }
-    node.child(StyledText::new(text).with_highlights(highlights)).into_any_element()
+    node.child(markdown_text(&block.spans,block.kind,palette)).into_any_element()
 }
 
 fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>,pick:Option<ControlSpec>) -> impl IntoElement + use<> {

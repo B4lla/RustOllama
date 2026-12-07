@@ -16,7 +16,7 @@ use floem::kurbo::Point;
 use floem::style::FlexWrap;
 use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP, CloseScope};
 use floem::window::WindowId;
-use ai_ui_spike_common::{CopySpec,ChatToken,ChatCodeToken,ReviewCopy,tab_navigation_shortcut,flat_page_width,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT};
+use ai_ui_spike_common::{CopySpec,ChatToken,ChatCodeToken,ReviewCopy,CellAlign,InlineSpan,tab_navigation_shortcut,flat_page_width,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -304,53 +304,55 @@ fn diff_cell(cell: Option<DiffCell>, model: RwSignal<Model>) -> impl IntoView {
     })
 }
 
+fn markdown_layout(spans:&[InlineSpan],kind:BlockKind,p:Palette,size:f32)->TextLayout{
+    let fg=if kind==BlockKind::Quote{p.muted}else{p.text};
+    let mut base=Attrs::new().color(color(fg)).font_size(size);
+    if matches!(kind,BlockKind::Heading(_)|BlockKind::TableHeader){base=base.weight(Weight::BOLD);}
+    let mut attrs=AttrsList::new(base);
+    let mut text=String::new();
+    for span in spans{
+        let start=text.len();
+        text.push_str(&span.text);
+        let style=match span.kind{
+            InlineKind::Plain=>base,
+            InlineKind::Strong=>base.weight(Weight::BOLD),
+            InlineKind::Emphasis=>base.style(FontStyle::Italic),
+            InlineKind::Code if kind!=BlockKind::Code=>base.color(color(p.accent)),
+            InlineKind::Code=>base,
+        };
+        if start!=text.len(){attrs.add_span(start..text.len(),style);}
+    }
+    let mut layout=TextLayout::new();
+    layout.set_text(&text,attrs);
+    layout
+}
 fn markdown_block(block:Block,ui:ReadUi,copy:Option<ChatCodeToken>)->impl IntoView{
     let model=ui.model;
     let kind=block.kind;
-    if block.is_table_row() {
-        let header = kind == BlockKind::TableHeader;
-        let cells = block.spans;
+    if block.is_table_row(){
+        let header=kind==BlockKind::TableHeader;
+        let cells=block.table_cells().map(|(align,spans)|(align,spans.to_vec())).collect::<Vec<_>>();
         return dyn_stack(
-            move || cells.iter().cloned().enumerate().collect::<Vec<_>>(),
-            |(i, _)| *i,
-            move |(_, cell)| {
-                label(move || cell.text.clone()).style(move |s| {
-                    let p = model.with(|m| m.palette());
-                    let s = s.width(0.).min_width(0.).flex_grow(1.).padding(SPACE_SMALL as f64)
-                        .color(color(p.text)).border(1.).border_color(color(p.border));
-                    if header { s.font_bold() } else { s }
-                })
+            move ||cells.iter().cloned().enumerate().collect::<Vec<_>>(),
+            |(i,_)|*i,
+            move |(_, (align,spans))|{
+                h_stack((rich_text(move ||markdown_layout(&spans,kind,model.with(Model::palette),14.))
+                    .style(|s|s.min_width(0.).flex_shrink(1.)),))
+                    .style(move |s|{
+                        let p=model.with(Model::palette);
+                        let s=s.width(0.).min_width(0.).flex_grow(1.).padding(SPACE_SMALL as f64)
+                            .color(color(p.text)).border(1.).border_color(color(p.border));
+                        match align{CellAlign::Left=>s.justify_start(),CellAlign::Center=>s.justify_center(),CellAlign::Right=>s.justify_end()}
+                    })
             },
-        ).style(move |s| {
-            let p = model.with(|m| m.palette());
-            s.flex_row().width_full().min_width(0.)
-                .background(color(if header { p.control } else { p.surface }))
+        ).style(move |s|{
+            let p=model.with(Model::palette);
+            s.flex_row().width_full().min_width(0.).background(color(if header{p.control}else{p.surface}))
         }).into_any();
     }
-    let language = block.language.clone();
-    let rich = rich_text(move || {
-        let p = model.with(|m| m.palette());
-        let fg = if kind == BlockKind::Quote { p.muted } else { p.text };
-        let mut base = Attrs::new().color(color(fg)).font_size(block.font_size());
-        if matches!(kind, BlockKind::Heading(_)) { base = base.weight(Weight::BOLD); }
-        let mut attrs = AttrsList::new(base);
-        let mut text = String::new();
-        for span in &block.spans {
-            let start = text.len();
-            text.push_str(&span.text);
-            let style = match span.kind {
-                InlineKind::Plain => base,
-                InlineKind::Strong => base.weight(Weight::BOLD),
-                InlineKind::Emphasis => base.style(FontStyle::Italic),
-                InlineKind::Code if kind != BlockKind::Code => base.color(color(p.accent)),
-                InlineKind::Code => base,
-            };
-            if start != text.len() { attrs.add_span(start..text.len(), style); }
-        }
-        let mut layout = TextLayout::new();
-        layout.set_text(&text, attrs);
-        layout
-    }).style(|s| s.min_width(0.).width_full());
+    let language=block.language.clone();
+    let rich=rich_text(move ||markdown_layout(&block.spans,kind,model.with(Model::palette),block.font_size()))
+        .style(|s|s.min_width(0.).width_full());
     v_stack((
         h_stack((
             label(move ||language.clone().unwrap_or_default()).style(move |s|s.color(color(model.with(|m|m.palette().muted)))),

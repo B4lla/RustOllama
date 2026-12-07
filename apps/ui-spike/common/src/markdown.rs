@@ -38,8 +38,18 @@ pub struct Block {
     pub kind: BlockKind,
     pub language: Option<String>,
     pub spans: Vec<InlineSpan>,
+    // Table cell spans live in the same budgeted vector. Ranges preserve
+    // cell boundaries even when adjacent cells have identical styles.
+    cells:Vec<TableCell>,
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum CellAlign{Left,Center,Right}
+#[derive(Debug,Clone,PartialEq,Eq,Hash)]
+struct TableCell{align:CellAlign,spans:std::ops::Range<usize>}
 impl Block {
+    pub fn table_cells(&self)->impl Iterator<Item=(CellAlign,&[InlineSpan])>{
+        self.cells.iter().filter_map(|cell|self.spans.get(cell.spans.clone()).map(|spans|(cell.align,spans)))
+    }
     pub fn code_text(&self)->Option<&str>{
         if self.kind!=BlockKind::Code{return None;}
         match self.spans.as_slice(){
@@ -140,7 +150,7 @@ fn nested_line(line:&str)->Option<Block>{
             let mut spans=Vec::new();
             push(&mut spans,InlineKind::Plain,&line[..indent]);
             for span in block.spans{push(&mut spans,span.kind,&span.text);}
-            return Some(Block{kind:block.kind,language:None,spans});
+            return Some(Block{kind:block.kind,language:None,spans,cells:Vec::new()});
         }
     }
     let mut body=line;
@@ -150,15 +160,18 @@ fn nested_line(line:&str)->Option<Block>{
         if depth>MAX_QUOTE_DEPTH{return None;}
     }
     if depth>1{
-        return Some(Block{kind:BlockKind::Quote,language:None,spans:inline(body,&"│ ".repeat(depth))});
+        return Some(Block{kind:BlockKind::Quote,language:None,spans:inline(body,&"│ ".repeat(depth)),cells:Vec::new()});
     }
     None
 }
 fn block_line(line:&str)->Block{
     if let Some(block)=nested_line(line){return block;}
     // An unsupported deep quote must not silently lose its first marker.
-    if line.starts_with("> > > > > "){
-        return Block{kind:BlockKind::Paragraph,language:None,
+    let indent=line.bytes().take_while(|&b|b==b' ').count();
+    let unsupported_list=indent>0&&matches!(flat_line(&line[indent..]).kind,
+        BlockKind::Unordered|BlockKind::Ordered|BlockKind::Task(_));
+    if line.starts_with("> > > > > ")||unsupported_list{
+        return Block{kind:BlockKind::Paragraph,language:None,cells:Vec::new(),
             spans:vec![InlineSpan{kind:InlineKind::Plain,text:line.to_owned()}]};
     }
     flat_line(line)
@@ -181,11 +194,11 @@ fn flat_line(line: &str) -> Block {
         !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit())) {
         (BlockKind::Ordered, &line[..number.len()+2], body)
     } else { (BlockKind::Paragraph, "", line) };
-    Block { kind, language: None, spans: inline(body, prefix) }
+    Block { kind, language: None, spans: inline(body, prefix),cells:Vec::new() }
 }
 
-// Intentionally small table grammar: outer pipes, plain cells, no escape or
-// alignment processing. An unsupported recognized table falls back as a whole.
+// Intentionally small table grammar: outer pipes and bounded inert inline
+// formatting. Escaped pipes, HTML, links and malformed widths remain fallback.
 fn cells(line: &str) -> Option<Vec<&str>> {
     let body = line.trim().strip_prefix('|')?.strip_suffix('|')?;
     Some(body.split('|').map(str::trim).collect())
@@ -196,13 +209,33 @@ fn separator(line: &str) -> bool {
         middle.len() >= 3 && middle.bytes().all(|b| b == b'-')
     }))
 }
-fn table_row(line: &str, columns: usize, kind: BlockKind) -> Option<Block> {
-    let parts = cells(line)?;
-    if parts.len() != columns || parts.iter().any(|cell| {
-        cell.len() > MAX_CELL_BYTES || cell.contains(['\\', '\t', '<', '[', '*', '\u{60}'])
-    }) { return None; }
-    Some(Block { kind, language: None, spans: parts.into_iter()
-        .map(|cell| InlineSpan { kind: InlineKind::Plain, text: cell.to_owned() }).collect() })
+fn alignment(cell:&str)->Option<CellAlign>{
+    let left=cell.starts_with(':');
+    let right=cell.ends_with(':');
+    let body=if left{cell.strip_prefix(':')?}else{cell};
+    let body=if right{body.strip_suffix(':')?}else{body};
+    if body.len()<3||!body.bytes().all(|b|b==b'-'){return None;}
+    Some(match (left,right){
+        (true,true)=>CellAlign::Center,
+        (false,true)=>CellAlign::Right,
+        _=>CellAlign::Left,
+    })
+}
+fn table_row(line:&str,alignments:&[CellAlign],kind:BlockKind)->Option<Block>{
+    let parts=cells(line)?;
+    if parts.len()!=alignments.len()||parts.iter().any(|cell|
+        cell.len()>MAX_CELL_BYTES||cell.contains(['\\','\t','<','['])){return None;}
+    let mut spans=Vec::new();
+    let mut cells=Vec::with_capacity(parts.len());
+    for (part,&align) in parts.into_iter().zip(alignments){
+        let start=spans.len();
+        let mut cell=inline(part,"");
+        if cell.is_empty(){cell.push(InlineSpan{kind:InlineKind::Plain,text:String::new()});}
+        spans.extend(cell);
+        if spans.len()>MAX_SPANS{return None;}
+        cells.push(TableCell{align,spans:start..spans.len()});
+    }
+    Some(Block{kind,language:None,spans,cells})
 }
 
 // Fences use the same marker for open/close; shorter internal runs are
@@ -224,10 +257,10 @@ fn parse(source: &str) -> Option<Vec<Block>> {
     while let Some(line) = lines.next() {
         if cells(line).is_some() && lines.peek().is_some_and(|next| separator(next)) {
             let divider = cells(lines.next()?)?;
-            let columns = divider.len();
-            if !(2..=MAX_TABLE_COLUMNS).contains(&columns)
-                || divider.iter().any(|part| part.contains(':')) { return None; }
-            let header = table_row(line, columns, BlockKind::TableHeader)?;
+            let columns=divider.len();
+            if !(2..=MAX_TABLE_COLUMNS).contains(&columns){return None;}
+            let alignments=divider.into_iter().map(alignment).collect::<Option<Vec<_>>>()?;
+            let header=table_row(line,&alignments,BlockKind::TableHeader)?;
             total_spans += header.spans.len();
             if total_spans > MAX_SPANS { return None; }
             blocks.push(header);
@@ -235,7 +268,7 @@ fn parse(source: &str) -> Option<Vec<Block>> {
             while lines.peek().is_some_and(|next| cells(next).is_some()) {
                 rows += 1;
                 if rows > MAX_TABLE_ROWS { return None; }
-                let row = table_row(lines.next()?, columns, BlockKind::TableRow)?;
+                let row=table_row(lines.next()?,&alignments,BlockKind::TableRow)?;
                 total_spans += row.spans.len();
                 if total_spans > MAX_SPANS { return None; }
                 blocks.push(row);
@@ -252,7 +285,7 @@ fn parse(source: &str) -> Option<Vec<Block>> {
                 if let Some(s)=lines.next(){code.push(s);}
             }
             if !lines.next().is_some_and(|s|closes_fence(s,marker,count)){return None;}
-            Block{kind:BlockKind::Code,language:(!info.is_empty()).then(||info.to_owned()),
+            Block{kind:BlockKind::Code,language:(!info.is_empty()).then(||info.to_owned()),cells:Vec::new(),
                 spans:vec![InlineSpan{kind:InlineKind::Code,text:code.join("\n")}]}
         }else{block_line(line)};
         total_spans += block.spans.len();
@@ -274,7 +307,7 @@ mod tests {
     fn text(block: &Block) -> String { block.spans.iter().map(|s| s.text.as_str()).collect() }
     #[test]
     fn nested_list_and_quote_rendering_is_bounded_and_inert()->io::Result<()>{
-        let source="- parent\n  - **child**\n    2. ordered\n      - [x] done\n> > 日本語\n> > > > > deep\n              - literal\n   - odd";
+        let source="- parent\n  - **child**\n    2. ordered\n      - [x] done\n> > 日本語\n> > > > > deep\n              - **literal**\n   - *odd*";
         let blocks=rendered(source)?;
         assert_eq!(text(&blocks[0]),"• parent");
         assert_eq!(text(&blocks[1]),"  • child");
@@ -284,8 +317,8 @@ mod tests {
         assert_eq!(text(&blocks[3]),"      ☑ done");
         assert_eq!(text(&blocks[4]),"│ │ 日本語");
         assert_eq!(text(&blocks[5]),"> > > > > deep");
-        assert_eq!(text(&blocks[6]),"              - literal");
-        assert_eq!(text(&blocks[7]),"   - odd");
+        assert_eq!(text(&blocks[6]),"              - **literal**");
+        assert_eq!(text(&blocks[7]),"   - *odd*");
         Ok(())
     }
     #[test]
@@ -367,13 +400,42 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn table_alignment_and_inline_spans_keep_independent_cell_boundaries()->io::Result<()>{
+        let source="| **Name** | Center | Number |\n| :--- | :---: | ---: |\n| a **b** | *日本語* | `42` |\n| | same | same |";
+        let blocks=rendered(source)?;
+        let header=blocks[0].table_cells().collect::<Vec<_>>();
+        let row=blocks[1].table_cells().collect::<Vec<_>>();
+        let last=blocks[2].table_cells().collect::<Vec<_>>();
+        assert_eq!(header.iter().map(|(a,_)|*a).collect::<Vec<_>>(),vec![CellAlign::Left,CellAlign::Center,CellAlign::Right]);
+        assert_eq!(header[0].1[0].kind,InlineKind::Strong);
+        assert_eq!(row[0].1.iter().map(|s|s.text.as_str()).collect::<String>(),"a b");
+        assert_eq!(row[0].1[1].kind,InlineKind::Strong);
+        assert_eq!(row[1].1[0].kind,InlineKind::Emphasis);
+        assert_eq!(row[2].1[0].kind,InlineKind::Code);
+        assert_eq!(last[0].1[0].text,"");
+        assert_eq!(last[1].1[0].text,"same");
+        assert_eq!(last[2].1[0].text,"same");
+        assert_eq!(last[1].0,CellAlign::Center);
+        assert_eq!(last[2].0,CellAlign::Right);
+        Ok(())
+    }
+    #[test]
+    fn table_formatting_consumes_the_global_span_budget_and_preserves_source()->io::Result<()>{
+        let body=format!("| {} | {} |", "**x** ".repeat(20),"*y* ".repeat(20));
+        let source=format!("| A | B |\n| --- | --- |\n{body}\n{body}\n{body}");
+        let msg=ChatMessage::new(ChatRole::Assistant,&source)?;
+        assert_eq!(msg.markdown,Markdown::SourceOnly);
+        assert_eq!(msg.source,source);
+        Ok(())
+    }
+    #[test]
     fn unsupported_tables_preserve_original_instead_of_losing_cells() -> io::Result<()> {
         let long = format!("| A | B |\n| --- | --- |\n| {} | b |", "x".repeat(MAX_CELL_BYTES+1));
         let many = format!("| A | B |\n| --- | --- |\n{}", "| a | b |\n".repeat(MAX_TABLE_ROWS+1));
         for source in ["| A | B |\n| --- | --- |\n| a |",
-            "| A | B |\n| :--- | ---: |\n| a | b |",
+            "| A | B |\n| ::--- | ---: |\n| a | b |",
             "| A | B |\n| --- | --- |\n| a\\|b | c |",
-            "| A | B |\n| --- | --- |\n| **a** | b |", &long, &many] {
+            "| A | B |\n| --- | --- |\n| [a](https://example.test) | b |", &long, &many] {
             let msg = ChatMessage::new(ChatRole::Assistant, source)?;
             assert_eq!(msg.markdown, Markdown::SourceOnly);
             assert_eq!(msg.source, source);

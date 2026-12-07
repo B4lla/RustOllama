@@ -35,7 +35,7 @@ mod pointer;
 pub use pointer::{PointerSelection, SpanHit, span_hits, display_spans};
 pub use input::{InputMode, Key, Motion, Selection, keyboard};
 mod markdown;
-pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan,ChatCodeToken};
+pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, InlineKind, InlineSpan,ChatCodeToken,CellAlign};
 mod chat_index;
 mod chat_review;
 mod composer;

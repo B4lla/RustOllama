@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: tablas Markdown acotadas con rangos de spans por celda, negrita/cursiva/código inline, alineación izquierda/centro/derecha, celdas vacías y presupuesto global; fallback por delimitadores/anchos/escape/markup no admitido. Dos tests escritos y anteriores adaptados, no ejecutados.
+- [ ] **Residual de tablas:** validar wrapping/contraste/DPI y alineación de líneas múltiples Floem (flex alinea vista, no cada línea); AST completo y pipes escapados pendientes.
+
 - [x] F00a UI: Markdown acotado con listas/tareas indentadas, citas anidadas, fences de tildes/backticks de longitud variable y fallback literal; copiar bloque de código con token página/generación/mensaje/ordinal en GPUI/Floem. Tres tests escritos, no ejecutados.
 - [ ] **Residual de Markdown:** validar geometría, accesibilidad y clipboard; cuerpo de bloque copia LF normalizado y no ejecuta nada; tablas con alineación/celdas inline, AST CommonMark/GFM completo y resaltado de código siguen pendientes.
 
