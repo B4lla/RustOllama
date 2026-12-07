@@ -894,32 +894,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             let p=model.with(|m|m.palette());s.flex_shrink(0.).min_width(0.).padding(SPACE as f64).row_gap(SPACE_SMALL as f64).border(1.).border_color(color(p.border))
         } else { s.hide() }
     });
-    let settings_sections=dyn_stack(
-        move ||model.with(|m|SettingsSection::ALL.into_iter().map(|section|
-            (section,m.settings_section()==section,m.settings_action(SettingsCommand::Section(section)))).collect::<Vec<_>>()),
-        |entry|*entry,
-        move |(section,selected,action)|optional_control(ControlSpec{id:"settings-section",label:section.label(),action,selected},ui),
-    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
-    let settings_options=dyn_stack(
-        move ||model.with(|m| {
-            let mut options=Vec::new();
-            if m.settings_section()==SettingsSection::Appearance {
-                for (name,command,selected) in [
-                    (Text::Light,SettingsCommand::Theme(Theme::Light),m.preferences().theme==Theme::Light),
-                    (Text::Dark,SettingsCommand::Theme(Theme::Dark),m.preferences().theme==Theme::Dark),
-                    (Text::English,SettingsCommand::Locale(Locale::En),m.locale()==Locale::En),
-                    (Text::Spanish,SettingsCommand::Locale(Locale::Es),m.locale()==Locale::Es),
-                ] { options.push((name,m.settings_action(command),selected)); }
-                for (_,name,command) in LAYOUT_CONTROLS {
-                    if let Some(action)=m.settings_action(SettingsCommand::Layout(command)) { options.push((name,Some(action),false)); }
-                }
-            }
-            if let Some(action)=m.settings_action(SettingsCommand::Back) { options.push((Text::SettingsBack,Some(action),false)); }
-            options
-        }),
-        |entry|*entry,
-        move |(name,action,selected)|optional_control(ControlSpec{id:"settings-option",label:name,action,selected},ui),
-    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let settings_sections=dyn_stack(move ||model.with(Model::settings_sections),|spec|*spec,
+        move |spec|optional_control(spec,ui)).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let settings_options=dyn_stack(move ||model.with(Model::settings_controls),|spec|*spec,
+        move |spec|optional_control(spec,ui)).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let settings_toolbar=v_stack((settings_sections,settings_options)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Settings) { s.row_gap(SPACE_SMALL as f64) } else { s.hide() });
     let skill_editor=v_stack((

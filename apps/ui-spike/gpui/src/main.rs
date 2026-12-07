@@ -606,41 +606,11 @@ impl Render for Shell {
         }
         if has_large_fixture_control(panel){toolbar=toolbar.child(control("large-source",locale.text(Text::LargeFixture),Action::OpenLargeSource,self.model.can_open_large_source(),false,palette,cx));}
         let mut settings_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
-        if panel==Panel::Settings {
-            let mut sections=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-            for (id,section) in [("settings-appearance",SettingsSection::Appearance),("settings-models",SettingsSection::Models),
-                ("settings-providers",SettingsSection::Providers),("settings-connectors",SettingsSection::Connectors),
-                ("settings-privacy",SettingsSection::Privacy),("settings-lifecycle",SettingsSection::Lifecycle)] {
-                let action=self.model.settings_action(SettingsCommand::Section(section));
-                sections=sections.child(control(id,locale.text(section.label()),action.unwrap_or(Action::Select(Panel::Settings)),
-                    action.is_some(),self.model.settings_section()==section,palette,cx));
-            }
-            settings_toolbar=settings_toolbar.child(sections);
-            if let Some(action)=self.model.settings_action(SettingsCommand::Back) {
-                settings_toolbar=settings_toolbar.child(control("settings-back",locale.text(Text::SettingsBack),action,true,false,palette,cx));
-            }
-            if self.model.settings_section()==SettingsSection::Appearance {
-                let mut options=div().flex().flex_wrap().gap(px(SPACE_SMALL));
-                for (id,label,command,selected) in [
-                    ("settings-light",Text::Light,SettingsCommand::Theme(Theme::Light),prefs.theme==Theme::Light),
-                    ("settings-dark",Text::Dark,SettingsCommand::Theme(Theme::Dark),prefs.theme==Theme::Dark),
-                    ("settings-en",Text::English,SettingsCommand::Locale(Locale::En),prefs.locale==Locale::En),
-                    ("settings-es",Text::Spanish,SettingsCommand::Locale(Locale::Es),prefs.locale==Locale::Es),
-                ] {
-                    let action=self.model.settings_action(command);
-                    options=options.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Settings)),action.is_some(),selected,palette,cx));
-                }
-                for (id,label,command) in [
-                    ("settings-nav",Text::ToggleNavigation,LayoutCommand::ToggleNavigation),("settings-context",Text::ToggleContext,LayoutCommand::ToggleContext),
-                    ("settings-nav-less",Text::NavNarrower,LayoutCommand::NavNarrower),("settings-nav-more",Text::NavWider,LayoutCommand::NavWider),
-                    ("settings-context-less",Text::ContextNarrower,LayoutCommand::ContextNarrower),("settings-context-more",Text::ContextWider,LayoutCommand::ContextWider),
-                    ("settings-reset",Text::ResetLayout,LayoutCommand::Reset),
-                ] {
-                    if let Some(action)=self.model.settings_action(SettingsCommand::Layout(command)) {
-                        options=options.child(control(id,locale.text(label),action,true,false,palette,cx));
-                    }
-                }
-                settings_toolbar=settings_toolbar.child(options);
+        if panel==Panel::Settings{
+            for specs in [self.model.settings_sections(),self.model.settings_controls()]{
+                let mut row=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+                for spec in specs{row=row.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));}
+                settings_toolbar=settings_toolbar.child(row);
             }
         }
         let mut audit_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));

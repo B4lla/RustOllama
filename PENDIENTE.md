@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: historial de checkpoints explícito en Ajustes, listado de slots válidos/inválidos, preview de metadatos sin aplicar, selección al arrancar `--session-slot 0..31`, esquema v1/v2 intacto y sin sobrescribir; proyección común de ajustes, modo chat, proporción split y reset local de apariencia. Cuatro tests escritos y uno reforzado, no ejecutados.
+- [ ] **Residual de sesiones:** validar arranque con slots antiguos y corruptos, teclado, latencia de inspección síncrona y directorio confiable; sin recuperación de documentos, restauración en caliente, rotación automática, sincronización entre ventanas ni permisos de producto.
+
 - [x] F00a UI: tablas Markdown acotadas con rangos de spans por celda, negrita/cursiva/código inline, alineación izquierda/centro/derecha, celdas vacías y presupuesto global; fallback por delimitadores/anchos/escape/markup no admitido. Dos tests escritos y anteriores adaptados, no ejecutados.
 - [ ] **Residual de tablas:** validar wrapping/contraste/DPI y alineación de líneas múltiples Floem (flex alinea vista, no cada línea); AST completo y pipes escapados pendientes.
 

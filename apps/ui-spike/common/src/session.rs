@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 
 const MAX_BYTES: u64 = 8192;
-const SLOTS: usize = 32;
+pub(crate) const SLOTS: usize = 32;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct Checkpoint { pub slot:u8, pub state:Option<Session> }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TabState { pub source: Source, pub start: usize }
@@ -187,11 +190,32 @@ impl SessionStore {
         }
         Ok(latest)
     }
+    pub fn load_slot(&self,slot:u8)->io::Result<Session>{
+        regular_dir(&self.dir)?;
+        if usize::from(slot)>=SLOTS{return Err(invalid("session slot outside bounds"));}
+        let mut bytes=Vec::new();
+        regular_file(&self.path(usize::from(slot)),MAX_BYTES)?.take(MAX_BYTES+1).read_to_end(&mut bytes)?;
+        Session::decode(&bytes)
+    }
     pub fn load(&self) -> io::Result<Option<Session>> {
         let Some(slot) = self.latest()? else { return Ok(None); };
-        let mut bytes = Vec::new();
-        regular_file(&self.path(slot), MAX_BYTES)?.take(MAX_BYTES+1).read_to_end(&mut bytes)?;
-        Session::decode(&bytes).map(Some)
+        self.load_slot(slot as u8).map(Some)
+    }
+    /// Explicit read-only inspection. Broken slots are reported, not silently
+    /// substituted, and never read through a nonregular file or symlink.
+    pub fn catalog(&self)->io::Result<Vec<Checkpoint>>{
+        regular_dir(&self.dir)?;
+        let mut entries=Vec::new();
+        for slot in (0..SLOTS).rev(){
+            let state=match fs::symlink_metadata(self.path(slot)){
+                Ok(m) if m.file_type().is_file()&&m.len()<=MAX_BYTES=>self.load_slot(slot as u8).ok(),
+                Ok(_)=>None,
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>continue,
+                Err(_)=>None,
+            };
+            entries.push(Checkpoint{slot:slot as u8,state});
+        }
+        Ok(entries)
     }
     pub fn save(&self, state: &Session) -> io::Result<bool> {
         let bytes = state.encode()?;
@@ -294,6 +318,35 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn catalog_reports_invalid_slots_and_explicit_restore_does_not_replace_latest()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("fixtures");fs::create_dir(&root)?;
+        let dir=temp.path().join("state");fs::create_dir(&dir)?;
+        let store=SessionStore::new(&dir,&root)?;
+        assert!(store.catalog()?.is_empty());
+        let first=state();
+        assert!(store.save(&first)?);
+        let mut second=first.clone();second.preferences.theme=Theme::Light;
+        assert!(store.save(&second)?);
+        fs::write(store.path(2),b"{")?;
+        fs::create_dir(store.path(3))?;
+        fs::write(store.path(4),vec![b'x';MAX_BYTES as usize+1])?;
+        fs::write(dir.join("unrelated.json"),b"ignored")?;
+        let catalog=store.catalog()?;
+        assert_eq!(catalog.iter().map(|e|e.slot).collect::<Vec<_>>(),vec![4,3,2,1,0]);
+        assert!(catalog[..3].iter().all(|e|e.state.is_none()));
+        assert_eq!(catalog[3].state.as_ref(),Some(&second));
+        assert_eq!(catalog[4].state.as_ref(),Some(&first));
+        assert_eq!(store.load_slot(0)?,first);
+        assert!(store.load_slot(2).is_err());
+        assert!(store.load_slot(5).is_err());
+        assert!(store.load_slot(32).is_err());
+        assert!(store.load().is_err());
+        assert!(store.save(&second).is_err());
+        assert_eq!(fs::read(store.path(2))?,b"{");
+        Ok(())
+    }
+    #[test]
     fn malformed_latest_is_not_silently_overwritten_or_ignored() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("fixtures"); fs::create_dir(&root)?;
@@ -330,6 +383,8 @@ mod tests {
         let store = SessionStore::new(&dir, &root)?;
         std::os::unix::fs::symlink(&target, store.path(0))?;
         assert!(store.load().is_err());
+        assert!(store.load_slot(0).is_err());
+        assert_eq!(store.catalog()?,vec![Checkpoint{slot:0,state:None}]);
         assert!(store.save(&state()).is_err());
         assert_eq!(fs::read(target)?, b"untouched");
         Ok(())

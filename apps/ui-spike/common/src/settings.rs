@@ -1,20 +1,24 @@
 //! Native settings/catalog projection. No discovery, credentials, connection,
 //! runtime, filesystem changes or permission grants are possible here.
-use crate::{LayoutCommand, Locale, Theme, Text};
+use crate::{LayoutCommand, Locale, Theme, Text,ChatMode,session::Checkpoint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SettingsSection { #[default] Appearance, Models, Providers, Connectors, Privacy, Lifecycle }
+pub enum SettingsSection { #[default] Appearance, Models, Providers, Connectors, Privacy, Lifecycle, Sessions }
 impl SettingsSection {
-    pub const ALL: [Self;6] = [Self::Appearance,Self::Models,Self::Providers,Self::Connectors,Self::Privacy,Self::Lifecycle];
+    pub const ALL: [Self;7] = [Self::Appearance,Self::Models,Self::Providers,Self::Connectors,Self::Privacy,Self::Lifecycle,Self::Sessions];
+    pub fn id(self)->&'static str{match self{
+        Self::Appearance=>"settings-appearance",Self::Models=>"settings-models",Self::Providers=>"settings-providers",
+        Self::Connectors=>"settings-connectors",Self::Privacy=>"settings-privacy",Self::Lifecycle=>"settings-lifecycle",Self::Sessions=>"settings-sessions",
+    }}
     pub fn label(self) -> Text {
         match self { Self::Appearance=>Text::SettingsAppearance,Self::Models=>Text::SettingsModels,
             Self::Providers=>Text::SettingsProviders,Self::Connectors=>Text::SettingsConnectors,
-            Self::Privacy=>Text::SettingsPrivacy,Self::Lifecycle=>Text::SettingsLifecycle }
+            Self::Privacy=>Text::SettingsPrivacy,Self::Lifecycle=>Text::SettingsLifecycle,Self::Sessions=>Text::SettingsSessions }
     }
     pub fn entries(self) -> &'static [CatalogEntry] {
         use CatalogEntry::*;
         match self {
-            Self::Appearance=>&[],
+            Self::Appearance|Self::Sessions=>&[],
             Self::Models=>&[LocalLibrary,GgufImport,OllamaCatalog,HuggingFace],
             Self::Providers=>&[LocalInference,Codex,Claude],
             Self::Connectors=>&[Vercel,Stripe,Neon,Clerk,Supabase],
@@ -85,13 +89,17 @@ impl CatalogEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsCommand {
     Section(SettingsSection), Inspect(CatalogEntry), Back,
-    Theme(Theme), Locale(Locale), Layout(LayoutCommand),
+    Theme(Theme), Locale(Locale), Layout(LayoutCommand), ChatMode(ChatMode), ResetAppearance,
+    ScanSessions, PreviewSession(u8),
 }
 #[derive(Default)]
 pub(crate) struct Settings {
     pub section: SettingsSection,
     pub detail: Option<CatalogEntry>,
     pub revision: u64,
+    pub checkpoints:Option<Vec<Checkpoint>>,
+    pub checkpoint_failed:bool,
+    pub checkpoint_preview:Option<u8>,
 }
 impl Settings {
     pub fn advance(&mut self) -> bool {
@@ -99,26 +107,30 @@ impl Settings {
         self.revision=next;
         true
     }
+    pub fn clear_checkpoints(&mut self){
+        self.checkpoints=None;self.checkpoint_failed=false;self.checkpoint_preview=None;
+    }
     pub fn reset_view(&mut self) {
         let _=self.advance();
         self.section=SettingsSection::Appearance;
         self.detail=None;
+        self.clear_checkpoints();
     }
     pub fn navigation_allowed(&self, command: SettingsCommand) -> bool {
         if self.revision==u64::MAX { return false; }
         match command {
-            SettingsCommand::Section(section)=>section!=self.section || self.detail.is_some(),
+            SettingsCommand::Section(section)=>section!=self.section || self.detail.is_some() || self.checkpoint_preview.is_some(),
             SettingsCommand::Inspect(entry)=>self.detail.is_none() && self.section.entries().contains(&entry),
-            SettingsCommand::Back=>self.detail.is_some(),
+            SettingsCommand::Back=>self.detail.is_some()||self.checkpoint_preview.is_some(),
             _=>false,
         }
     }
     pub fn navigate(&mut self, command: SettingsCommand) -> bool {
         if !self.navigation_allowed(command) || !self.advance() { return false; }
         match command {
-            SettingsCommand::Section(section)=>{ self.section=section; self.detail=None; }
+            SettingsCommand::Section(section)=>{ self.section=section; self.detail=None; self.clear_checkpoints(); }
             SettingsCommand::Inspect(entry)=>self.detail=Some(entry),
-            SettingsCommand::Back=>self.detail=None,
+            SettingsCommand::Back=>{self.detail=None;self.checkpoint_preview=None;},
             _=>return false,
         }
         true

@@ -868,17 +868,21 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
+        self.settings.clear_checkpoints();
         self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
     /// Reopen existing clean fixture tabs using numeric identities, not paths.
-    fn attach_session(&mut self, dir: &Path) -> io::Result<()> {
+    fn attach_session(&mut self,dir:&Path)->io::Result<()>{
+        self.attach_session_slot(dir,None)
+    }
+    fn attach_session_slot(&mut self, dir: &Path,slot:Option<u8>) -> io::Result<()> {
         if self.session.is_some() || !self.tabs().is_empty() || self.display.panel != Panel::Overview {
             return Err(invalid("session can only attach to a fresh model"));
         }
         let store = SessionStore::new(dir, &self.root)?;
-        let state = store.load()?;
+        let state=match slot{Some(slot)=>Some(store.load_slot(slot)?),None=>store.load()?};
         self.session = Some(store);
         self.session_status = Text::SessionReady;
         let Some(state) = state else { return Ok(()); };
@@ -890,7 +894,7 @@ impl Model {
         for folder in state.expanded { self.expanded[folder] = true; }
         let tree_count = FOLDER_COUNT + self.expanded.iter().filter(|&&open| open).count()*FILES_PER_FOLDER;
         self.explorer_start = state.explorer_start.min((tree_count-1)/PAGE_SIZE*PAGE_SIZE);
-        let mut partial = false;
+        let mut partial = self.explorer_start!=state.explorer_start;
         for entry in state.tabs {
             if read_source_fixture(&self.root, entry.source).ok()
                 .and_then(|loaded| self.tabs.open(entry.source, loaded).ok()).is_none() {
@@ -1629,11 +1633,17 @@ impl Model {
         if self.display.panel!=Panel::Settings || self.display.loading || self.display.error.is_some()
             || self.settings.revision==u64::MAX { return None; }
         let appearance=self.settings.section==SettingsSection::Appearance && self.settings.detail.is_none();
+        let sessions=self.settings.section==SettingsSection::Sessions;
         let enabled=match command {
+            SettingsCommand::ChatMode(mode)=>appearance&&self.chat_mode!=mode,
+            SettingsCommand::ResetAppearance=>appearance&&(self.preferences!=Preferences::default()||self.layout!=LayoutPrefs::default()||self.chat_mode!=ChatMode::default()),
+            SettingsCommand::ScanSessions=>sessions&&self.session.is_some(),
+            SettingsCommand::PreviewSession(slot)=>sessions&&self.settings.checkpoint_preview.is_none()&&
+                self.settings.checkpoints.as_ref().is_some_and(|entries|entries.iter().any(|e|e.slot==slot&&e.state.is_some())),
             SettingsCommand::Theme(theme)=>appearance && self.preferences.theme!=theme,
             SettingsCommand::Locale(locale)=>appearance && self.preferences.locale!=locale,
             SettingsCommand::Layout(command)=>appearance && matches!(command,LayoutCommand::ToggleNavigation|LayoutCommand::ToggleContext|
-                LayoutCommand::NavNarrower|LayoutCommand::NavWider|LayoutCommand::ContextNarrower|LayoutCommand::ContextWider|LayoutCommand::Reset)
+                LayoutCommand::NavNarrower|LayoutCommand::NavWider|LayoutCommand::ContextNarrower|LayoutCommand::ContextWider|LayoutCommand::PrimarySmaller|LayoutCommand::PrimaryLarger|LayoutCommand::Reset)
                 && self.layout.adjusted(command)!=self.layout,
             _=>self.settings.navigation_allowed(command),
         };
@@ -1642,6 +1652,24 @@ impl Model {
     fn apply_settings(&mut self, revision: u64, command: SettingsCommand) -> bool {
         if self.settings_action(command)!=Some(Action::Settings { revision,command }) { return false; }
         match command {
+            SettingsCommand::ChatMode(mode)=>{if !self.settings.advance(){return false;}self.chat_mode=mode;}
+            SettingsCommand::ResetAppearance=>{
+                if !self.settings.advance(){return false;}
+                self.preferences=Preferences::default();self.layout=LayoutPrefs::default();self.chat_mode=ChatMode::default();
+            }
+            SettingsCommand::ScanSessions=>{
+                if !self.settings.advance(){return false;}
+                let Some(store)=self.session.as_ref()else{return false;};
+                self.settings.clear_checkpoints();
+                match store.catalog(){
+                    Ok(entries)=>self.settings.checkpoints=Some(entries),
+                    Err(_)=>self.settings.checkpoint_failed=true,
+                }
+            }
+            SettingsCommand::PreviewSession(slot)=>{
+                if !self.settings.advance(){return false;}
+                self.settings.checkpoint_preview=Some(slot);
+            }
             SettingsCommand::Theme(theme)=>{ if !self.settings.advance() { return false; } self.preferences.theme=theme; }
             SettingsCommand::Locale(locale)=>{ if !self.settings.advance() { return false; } self.preferences.locale=locale; }
             SettingsCommand::Layout(command)=>{ if !self.settings.advance() { return false; } self.layout=self.layout.adjusted(command); }
@@ -1649,6 +1677,35 @@ impl Model {
         }
         self.rebuild_settings();
         true
+    }
+    pub fn settings_sections(&self)->Vec<ControlSpec>{
+        if self.display.panel!=Panel::Settings{return Vec::new();}
+        SettingsSection::ALL.into_iter().map(|section|ControlSpec{
+            id:section.id(),label:section.label(),action:self.settings_action(SettingsCommand::Section(section)),
+            selected:self.settings.section==section
+        }).collect()
+    }
+    pub fn settings_controls(&self)->Vec<ControlSpec>{
+        if self.display.panel!=Panel::Settings{return Vec::new();}
+        let mut raw:Vec<RawPanelControl>=Vec::new();
+        if self.settings.section==SettingsSection::Appearance{
+            for (id,label,command,selected) in [
+                ("settings-light",Text::Light,SettingsCommand::Theme(Theme::Light),self.preferences.theme==Theme::Light),
+                ("settings-dark",Text::Dark,SettingsCommand::Theme(Theme::Dark),self.preferences.theme==Theme::Dark),
+                ("settings-en",Text::English,SettingsCommand::Locale(Locale::En),self.locale()==Locale::En),
+                ("settings-es",Text::Spanish,SettingsCommand::Locale(Locale::Es),self.locale()==Locale::Es),
+                ("settings-rendered",Text::ChatRendered,SettingsCommand::ChatMode(ChatMode::Rendered),self.chat_mode==ChatMode::Rendered),
+                ("settings-source",Text::ChatSource,SettingsCommand::ChatMode(ChatMode::Source),self.chat_mode==ChatMode::Source),
+            ]{raw.push((id,label,self.settings_action(command),selected));}
+            for (id,label,command) in LAYOUT_CONTROLS{
+                raw.push((id,label,self.settings_action(SettingsCommand::Layout(command)),false));
+            }
+            raw.push(("settings-reset-appearance",Text::SettingsResetAppearance,self.settings_action(SettingsCommand::ResetAppearance),false));
+        }else if self.settings.section==SettingsSection::Sessions{
+            raw.push(("settings-scan-checkpoints",Text::SessionScan,self.settings_action(SettingsCommand::ScanSessions),false));
+        }
+        if let Some(action)=self.settings_action(SettingsCommand::Back){raw.push(("settings-back",Text::SettingsBack,Some(action),false));}
+        raw.into_iter().map(ControlSpec::from).collect()
     }
     fn rebuild_settings(&mut self) {
         if self.display.panel!=Panel::Settings { return; }
@@ -1662,6 +1719,33 @@ impl Model {
             add(self.text(entry.detail()).into(),None);
             add(format!("{}: {}",self.text(Text::SettingsGate),entry.gate()),None);
             add(self.text(Text::SettingsNoAuthority).into(),None);
+        } else if section==SettingsSection::Sessions{
+            add(self.text(Text::SessionHistoryNotice).into(),None);
+            add(self.session_status().into(),None);
+            if self.session.is_none(){add(self.text(Text::SessionDisabled).into(),None);}
+            else if self.settings.checkpoint_failed{add(self.text(Text::SessionScanFailed).into(),None);}
+            else if let Some(entries)=self.settings.checkpoints.as_ref(){
+                if let Some(slot)=self.settings.checkpoint_preview{
+                    if let Some(state)=entries.iter().find(|e|e.slot==slot).and_then(|e|e.state.as_ref()){
+                        add(format!("{} {slot:02}",self.text(Text::SessionSlot)),None);
+                        add(format!("{}: {}",self.text(Text::SettingsTheme),self.text(if state.preferences.theme==Theme::Dark{Text::Dark}else{Text::Light})),None);
+                        add(format!("{}: {}",self.text(Text::SettingsLanguage),self.text(if state.preferences.locale==Locale::Es{Text::Spanish}else{Text::English})),None);
+                        add(format!("{} · {}",self.locale().panel(state.panel),self.text(if state.chat_mode==ChatMode::Source{Text::ChatSource}else{Text::ChatRendered})),None);
+                        add(format!("{}: {} · {}: {}",self.text(Text::SessionTabs),state.tabs.len(),self.text(Text::ExplorerFolders),state.expanded.len()),None);
+                        if let Some(w)=state.window{add(format!("{} × {}",w.width,w.height),None);}
+                        add(format!("--session-slot {slot}"),None);
+                    }
+                }else if entries.is_empty(){add(self.text(Text::SessionNoCheckpoints).into(),None);}
+                else{
+                    for entry in entries{
+                        let text=match &entry.state{
+                            Some(state)=>format!("{} {:02} · {} · {}: {}",self.text(Text::SessionSlot),entry.slot,self.locale().panel(state.panel),self.text(Text::SessionTabs),state.tabs.len()),
+                            None=>format!("{} {:02} · {}",self.text(Text::SessionSlot),entry.slot,self.text(Text::SessionInvalid)),
+                        };
+                        add(text,self.settings_action(SettingsCommand::PreviewSession(entry.slot)));
+                    }
+                }
+            }else{add(self.text(Text::SessionScanHint).into(),None);}
         } else if section==SettingsSection::Appearance {
             add(format!("{}: {}",self.text(Text::SettingsTheme),self.text(if self.preferences.theme==Theme::Light {Text::Light} else {Text::Dark})),None);
             add(format!("{}: {}",self.text(Text::SettingsLanguage),self.text(if self.preferences.locale==Locale::En {Text::English} else {Text::Spanish})),None);
@@ -3053,6 +3137,7 @@ impl Model {
         if panel==Panel::Context && (refresh || self.display.panel!=Panel::Context) {self.context_generation=self.context_generation.saturating_add(1);}
         if panel!=Panel::Context || refresh {self.composer.dismiss_context_preview();}
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
+        if panel!=Panel::Settings&&self.display.panel==Panel::Settings{self.settings.clear_checkpoints();}
         if panel==Panel::Studio && (refresh || self.display.panel!=Panel::Studio) { self.studio.reset_view(); }
         if panel != Panel::Chat || refresh { self.chat_selection.reset();self.clear_chat_review(); self.composer.dismiss_transient(); }
         else if start!=self.display.start {self.chat_selection.reset();}
@@ -3228,20 +3313,33 @@ impl Model {
 }
 
 /// Require an explicit directory argument. Do not silently use a real project.
-pub fn model_from_args() -> io::Result<Model> {
-    let mut args = std::env::args_os().skip(1);
-    let root = args.next().ok_or_else(|| invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory>]"))?;
-    let session_dir = match args.next() {
-        None => None,
-        Some(flag) if flag == "--session-dir" => Some(PathBuf::from(args.next()
-            .ok_or_else(|| invalid("missing session directory"))?)),
-        Some(_) => return Err(invalid("unknown argument")),
+fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]]"))?);
+    let dir=match args.next(){
+        None=>None,
+        Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
+        Some(_)=>return Err(invalid("unknown argument")),
     };
-    if args.next().is_some() { return Err(invalid("unexpected extra argument")); }
-    let mut model = Model::new(PathBuf::from(root))?;
-    if let Some(dir) = session_dir {
+    let slot=match args.next(){
+        None=>None,
+        Some(flag) if flag=="--session-slot"&&dir.is_some()=>{
+            let value=args.next().ok_or_else(||invalid("missing session slot"))?;
+            let value=value.to_str().filter(|v|!v.is_empty()&&v.len()<=2&&v.bytes().all(|b|b.is_ascii_digit()))
+                .and_then(|v|v.parse::<u8>().ok()).filter(|&v|usize::from(v)<session::SLOTS)
+                .ok_or_else(||invalid("invalid session slot"))?;
+            Some(value)
+        }
+        Some(_)=>return Err(invalid("unknown argument")),
+    };
+    if args.next().is_some(){return Err(invalid("unexpected extra argument"));}
+    Ok((root,dir,slot))
+}
+pub fn model_from_args() -> io::Result<Model> {
+    let (root,dir,slot)=parse_model_args(std::env::args_os().skip(1))?;
+    let mut model=Model::new(root)?;
+    if let Some(dir)=dir{
         model.enable_background_reads();
-        model.attach_session(&dir)?;
+        model.attach_session_slot(&dir,slot)?;
     }
     Ok(model)
 }
@@ -5001,6 +5099,83 @@ mod tests {
         assert!(m.dispatch(Action::Select(Panel::Settings)));
         assert!(!m.dispatch(action));
         assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_slot_argument_is_bounded_and_requires_session_directory(){
+        let parse=|args:&[&str]|parse_model_args(args.iter().map(|s|std::ffi::OsString::from(*s)));
+        assert!(parse(&["fixtures"]).is_ok());
+        assert_eq!(parse(&["fixtures","--session-dir","state","--session-slot","00"]).ok().map(|v|v.2),Some(Some(0)));
+        assert_eq!(parse(&["fixtures","--session-dir","state","--session-slot","31"]).ok().map(|v|v.2),Some(Some(31)));
+        for args in [
+            vec!["fixtures","--session-slot","0"],
+            vec!["fixtures","--session-dir","state","--session-slot","32"],
+            vec!["fixtures","--session-dir","state","--session-slot","-1"],
+            vec!["fixtures","--session-dir","state","--session-slot","+1"],
+            vec!["fixtures","--session-dir","state","--session-slot"],
+            vec!["fixtures","--session-dir","state","--session-slot","1","extra"],
+        ]{assert!(parse(&args).is_err());}
+    }
+    #[test]
+    fn settings_checkpoint_catalog_is_explicit_read_only_and_older_startup_is_opt_in()->io::Result<()>{
+        let (temp,mut m)=split_fixture()?;
+        let dir=tempfile::tempdir()?;
+        m.session=Some(SessionStore::new(dir.path(),&m.root)?);
+        assert!(m.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(m.dispatch(Action::SaveSession));
+        assert!(m.dispatch(Action::SetTheme(Theme::Light)));
+        assert!(m.dispatch(Action::SaveSession));
+        fs::write(dir.path().join("rust-ai-ui-session-02.json"),b"{")?;
+        assert!(m.dispatch(Action::Select(Panel::Settings)));
+        let section=m.settings_action(SettingsCommand::Section(SettingsSection::Sessions)).ok_or_else(||invalid("section"))?;
+        assert!(m.dispatch(section));
+        assert!(m.settings.checkpoints.is_none());
+        let scan=m.settings_action(SettingsCommand::ScanSessions).ok_or_else(||invalid("scan"))?;
+        assert!(m.dispatch(scan));
+        assert!(!m.dispatch(scan));
+        assert_eq!(m.settings.checkpoints.as_ref().map(Vec::len),Some(3));
+        assert!(m.settings_action(SettingsCommand::PreviewSession(2)).is_none());
+        let preview=m.settings_action(SettingsCommand::PreviewSession(0)).ok_or_else(||invalid("preview"))?;
+        assert!(m.dispatch(preview));
+        assert_eq!(m.preferences.theme,Theme::Light);
+        assert!(m.display.rows.iter().any(|r|r.text=="--session-slot 0"));
+        let back=m.settings_action(SettingsCommand::Back).ok_or_else(||invalid("back"))?;
+        assert!(m.dispatch(back));
+        assert!(!m.dispatch(preview));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.settings.checkpoints.is_none());
+        assert_eq!(fs::read(dir.path().join("rust-ai-ui-session-02.json"))?,b"{");
+        let mut restored=Model::new(temp.path().to_path_buf())?;
+        assert!(restored.attach_session(dir.path()).is_err());
+        restored.attach_session_slot(dir.path(),Some(0))?;
+        assert_eq!(restored.preferences.theme,Theme::Dark);
+        assert!(restored.dispatch(Action::SaveSession));
+        assert_eq!(restored.session_status,Text::SessionFailed);
+        Ok(())
+    }
+    #[test]
+    fn appearance_reset_is_window_local_and_preserves_dirty_tabs()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let edit=m.editor_action(EditCommand::Comment).ok_or_else(||invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        assert!(m.dispatch(Action::SetTheme(Theme::Dark)));
+        assert!(m.dispatch(Action::Select(Panel::Settings)));
+        let chat=m.settings_action(SettingsCommand::ChatMode(ChatMode::Source)).ok_or_else(||invalid("chat"))?;
+        assert!(m.dispatch(chat));
+        let layout=m.settings_action(SettingsCommand::Layout(LayoutCommand::PrimaryLarger)).ok_or_else(||invalid("layout"))?;
+        assert!(m.dispatch(layout));
+        let child=m.fork_window()?;
+        assert_eq!(child.chat_mode(),ChatMode::Source);
+        let reset=m.settings_action(SettingsCommand::ResetAppearance).ok_or_else(||invalid("reset"))?;
+        assert!(m.dispatch(reset));
+        assert!(!m.dispatch(reset));
+        assert_eq!(m.preferences,Preferences::default());
+        assert_eq!(m.chat_mode(),ChatMode::default());
+        assert_eq!(m.layout,LayoutPrefs::default());
+        assert_eq!(child.chat_mode(),ChatMode::Source);
+        assert!(m.tabs().iter().any(|t|t.dirty));
+        assert!(child.tabs().is_empty()&&!child.session_enabled());
         Ok(())
     }
 
