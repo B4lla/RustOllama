@@ -55,6 +55,9 @@ impl ReadUi {
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
             if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
         }
+        if matches!(action,Action::EditorInput{..}) && self.model.with(|m|m.input_mode().is_some()){
+            if let Some(id)=self.editor_focus.with(|id|*id){id.request_focus();}
+        }
     }
     fn pointer(self, select: Action, hit: SpanHit, displayed: &str, index: usize, mode: Option<PointerSelection>) -> bool {
         let Action::GoToLine { token, line } = select else { return false; };
@@ -733,29 +736,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             )).style(|s| s.column_gap(SPACE_SMALL as f64))
         },
     ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap));
-    let tab_batch = dyn_stack(
-        move ||model.with(|m|{
-            let mut controls=m.tab_controls();
-            if let Some(action)=m.reveal_source_action(){
-                controls.push(ControlSpec{id:"reveal-source",label:Text::RevealSource,action:Some(action),selected:false});
-            }
-            controls
-        }),|spec|*spec,
-        move |spec|optional_control(spec,ui),
-    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
-    let edit_button = |name: Text, command| button(label(move || model.with(|m| m.text(name)))).action(move || {
-        if let Some(action) = model.with(|m| m.editor_action(command)) { ui.dispatch(action); }
-    }).disabled(move || model.with(|m| m.editor_action(command).is_none())).style(move |s| {
-        let p = model.with(|m| m.palette());
-        s.background(color(p.control)).color(color(p.text)).border_color(color(p.border))
-            .border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).disabled(|s| s.color(color(p.disabled)))
-    });
-    let edit_toolbar = h_stack((
-        edit_button(Text::Comment, EditCommand::Comment),
-        edit_button(Text::Undo, EditCommand::Undo),
-        edit_button(Text::Redo, EditCommand::Redo),
-        edit_button(Text::Discard, EditCommand::Discard),
-    )).style(|s| s.column_gap(SPACE_SMALL as f64));
+    let tab_batch=dyn_stack(move ||model.with(Model::tab_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+        .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
+    let edit_toolbar=dyn_stack(move ||model.with(Model::editor_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+        .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     fn search_button(name: Text, action: fn(&Model) -> Option<Action>, ui: ReadUi) -> impl IntoView {
         let model = ui.model;
         button(label(move || model.with(|m| m.text(name)))).action(move || {
@@ -785,28 +769,13 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             } else { s.hide() }
         });
     ui.editor_focus.update(|id| *id = Some(keyboard_editor.id()));
-    let find_toolbar = v_stack((
-        h_stack((
-            search_button(Text::FindFixture, |m| m.find_action(FixtureQuery::Fixture), ui),
-            search_button(Text::FindEdit, |m| m.find_action(FixtureQuery::Comment), ui),
-            search_button(Text::FindConst, |m| m.find_action(FixtureQuery::Const), ui),
-            search_button(Text::ClearFind, Model::clear_find_action, ui),
-        )).style(|s| s.column_gap(SPACE_SMALL as f64)),
-        h_stack((
-            search_button(Text::PreviousMatch, |m| m.match_action(false), ui),
-            search_button(Text::NextMatch, |m| m.match_action(true), ui),
-            search_button(Text::FirstLine, |m| m.edge_line_action(false), ui),
-            search_button(Text::LastLine, |m| m.edge_line_action(true), ui),
-        )).style(|s| s.column_gap(SPACE_SMALL as f64)),
-        label(move || model.with(|m| m.search_status_for(m.locale()))),
-    )).style(|s| s.row_gap(SPACE_SMALL as f64));
-    let split_toolbar = h_stack((
-        search_button(Text::SideBySide, |m| m.split_axis_action(SplitAxis::SideBySide), ui),
-        search_button(Text::Stacked, |m| m.split_axis_action(SplitAxis::Stacked), ui),
-        search_button(Text::PinActive, |m| m.split_action(SplitCommand::PinActive), ui),
-        search_button(Text::SwapPanes, |m| m.split_action(SplitCommand::Swap), ui),
-        search_button(Text::CloseSplit, |m| m.split_action(SplitCommand::Close), ui),
-    )).style(|s| s.column_gap(SPACE_SMALL as f64));
+    let find_toolbar=v_stack((
+        dyn_stack(move ||model.with(Model::editor_search_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+            .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64)),
+        label(move ||model.with(|m|m.search_status_for(m.locale()))),
+    )).style(move |s|if model.with(|m|m.source_token().is_some()){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let split_toolbar=dyn_stack(move ||model.with(Model::editor_split_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+        .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let copy_terminal = dyn_stack(
         move || model.with(|m| [false,true].into_iter().filter_map(|selection| m.terminal_copy_token(selection)
             .map(|token| (selection,token))).collect::<Vec<_>>()),

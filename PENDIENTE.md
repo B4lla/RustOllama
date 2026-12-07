@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: plegado léxico de código entre páginas, saltar páginas completamente ocultas, normalizar swap con preview raw, revelar por búsqueda/línea/selección y plegar/desplegar todo con revisión exacta y protección de selección. Controles compartidos de edición/búsqueda/split/reveal, acceso explícito a búsqueda e ir a línea. Cuatro tests escritos y uno adaptado, no ejecutados.
+- [ ] **Residual de editor:** validar scroll/foco/IME, plegado real, contraste y layout de ambos candidatos; lexer/AST completo, persistencia de documentos, accesibilidad y rendimiento siguen pendientes. F00a abierto.
+
 - [x] F00a UI: búsqueda explícita por ruta lógica de fixture, filtros todos/carpetas/archivos, primera/última página, resultados con identidad y revisión, vuelta al resultado sin perder buffer dirty y revelar archivo activo en árbol. Cola de lectura verifica sólo página visible, cancelación por fila; consultas y filtros no persistidos. Cuatro tests escritos, no ejecutados.
 - [ ] **Residual de explorador:** validar teclado/IME/foco y latencia, rutas no existentes y navegación en ambos candidatos. El recuento es de candidatos lógicos, no inventario real; proyecto arbitrario, búsqueda por contenido, fuzzy, watchers y permisos siguen bloqueados por integración de producto.
 
@@ -113,7 +116,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] **Validación y residual de rendimiento:** probar 207 tests comunes, entrega de completions, cierre de ventanas, scroll, medidas/layout y DPI. Pendiente virtualización de alturas variables en Floem (chat/editor), scroll continuo entre páginas, cancelación de I/O bloqueante, métricas y comparación real. Altura de 32 px y overdraw 120 px son valores de laboratorio.
 
 - [x] F00a UI: decoración léxica de buffers pequeños, selección/búsqueda inline y cursor textual, gutters físicos, plegado intrapágina con invalidación por revisión, sangría multi-línea y conservación de prefijo/CRLF al insertar salto. Ambos candidatos escritos; siete tests comunes no ejecutados.
-- [ ] **Validación y residual de decoración:** ejecutar 207 tests comunes y comprobar estilos, foco, Unicode, espacios y plegado en GPUI/Floem. Pendiente lexer/AST completo, folds entre páginas, posición gráfica, ratón, IME, virtualización real y persistencia. Sangría de cuatro espacios es provisional.
+- [ ] **Validación y residual de decoración:** ejecutar 207 tests comunes y comprobar estilos, foco, Unicode, espacios y plegado en GPUI/Floem. Pendiente lexer/AST completo, validación de folds entre páginas, posición gráfica, ratón, IME, virtualización real y persistencia. Sangría de cuatro espacios es provisional.
 
 - [x] F00a UI: editor por teclado con selección UTF-8, movimientos y edición por revisión, portapapeles explícito, undo/redo, búsqueda libre y salto a línea con drafts acotados, preview de cursor y estados EN/ES. Siete tests comunes escritos; no ejecutados.
 - [ ] **Validación y residual del editor nativo:** probar 207 tests comunes y ambos adapters; foco, atajos, Unicode/CRLF, portapapeles y navegación. Pendiente IME/composición, selección y cursor gráficos por layout, ratón, graphemes, indentación, highlighting, persistencia, virtualización y accesibilidad. No hay guardado.

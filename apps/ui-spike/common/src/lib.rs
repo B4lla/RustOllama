@@ -238,6 +238,8 @@ pub enum Action {
     ClearFind { token: SourceToken, generation: u64 },
     GoToLine { token: SourceToken, line: usize },
     ToggleFold { token: SourceToken, line: usize, collapsed: bool },
+    SetAllFolds { token:SourceToken, generation:u64, collapse:bool },
+    EditorInput { token:SourceToken, find:bool },
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme), SaveSession,
@@ -1005,7 +1007,7 @@ impl Model {
         // Only in-memory/unsupported tabs can reach this branch.
         self.display = self.source_page(source, start, true)
             .unwrap_or_else(|e| source_error(source, start, e));
-        if let Some(tab) = self.tabs.get_mut(source) { tab.start = start; }
+        if let Some(tab) = self.tabs.get_mut(source) { tab.start = self.display.start; }
         self.rebuild_split();
     }
     fn complete_source(&mut self, work: SourceWork, page: Display,
@@ -2041,6 +2043,7 @@ impl Model {
             ("tab-right",Text::TabMoveRight,self.tab_navigation_action(true,true),false).into(),
             ("close-others",Text::CloseOthers,active.and_then(|id|self.close_request_action(CloseScope::Others(id))),false).into(),
             ("close-all-tabs",Text::CloseAllTabs,self.close_request_action(CloseScope::AllTabs),false).into(),
+            ("reveal-source",Text::RevealSource,self.reveal_source_action(),false).into(),
         ]
     }
     pub fn editor_notice(&self) -> String { self.notice.map_or_else(String::new, |notice| notice.render(Locale::En)) }
@@ -2271,6 +2274,57 @@ impl Model {
         self.notice = None;
         self.update_display(Panel::Source, (line - 1) / PAGE_SIZE * PAGE_SIZE, false);
         Ok(())
+    }
+    pub fn fold_batch_action(&self,collapse:bool)->Option<Action>{
+        let token=self.source_token()?;
+        let tab=self.tabs.get(self.source)?;
+        tab.planned_folds(collapse)?;
+        Some(Action::SetAllFolds{token,generation:tab.fold_generation,collapse})
+    }
+    pub fn editor_input_action(&self,find:bool)->Option<Action>{
+        let token=self.source_token()?;
+        let wanted=if find{InputMode::Find}else{InputMode::Line};
+        (self.input_mode()!=Some(wanted)).then_some(Action::EditorInput{token,find})
+    }
+    pub fn editor_controls(&self)->Vec<ControlSpec>{
+        if self.display.panel!=Panel::Source || self.tabs.get(self.source).is_none(){return Vec::new();}
+        let mode=self.input_mode();
+        let raw:Vec<RawPanelControl>=vec![
+            ("comment",Text::Comment,self.editor_action(EditCommand::Comment),false),
+            ("undo",Text::Undo,self.editor_action(EditCommand::Undo),false),
+            ("redo",Text::Redo,self.editor_action(EditCommand::Redo),false),
+            ("discard",Text::Discard,self.editor_action(EditCommand::Discard),false),
+            ("fold-all",Text::FoldAll,self.fold_batch_action(true),false),
+            ("unfold-all",Text::UnfoldAll,self.fold_batch_action(false),false),
+            ("find-input",Text::Find,self.editor_input_action(true),mode==Some(InputMode::Find)),
+            ("line-input",Text::GoToLine,self.editor_input_action(false),mode==Some(InputMode::Line)),
+        ];
+        raw.into_iter().map(ControlSpec::from).collect()
+    }
+    pub fn editor_search_controls(&self)->Vec<ControlSpec>{
+        if self.source_token().is_none(){return Vec::new();}
+        let raw:Vec<RawPanelControl>=vec![
+            ("find-fixture",Text::FindFixture,self.find_action(FixtureQuery::Fixture),false),
+            ("find-comment",Text::FindEdit,self.find_action(FixtureQuery::Comment),false),
+            ("find-const",Text::FindConst,self.find_action(FixtureQuery::Const),false),
+            ("previous-match",Text::PreviousMatch,self.match_action(false),false),
+            ("next-match",Text::NextMatch,self.match_action(true),false),
+            ("clear-find",Text::ClearFind,self.clear_find_action(),false),
+            ("first-line",Text::FirstLine,self.edge_line_action(false),false),
+            ("last-line",Text::LastLine,self.edge_line_action(true),false),
+        ];
+        raw.into_iter().map(ControlSpec::from).collect()
+    }
+    pub fn editor_split_controls(&self)->Vec<ControlSpec>{
+        if self.display.panel!=Panel::Source||self.tabs.get(self.source).is_none(){return Vec::new();}
+        let raw:Vec<RawPanelControl>=vec![
+            ("split-side",Text::SideBySide,self.split_axis_action(SplitAxis::SideBySide),self.split_axis()==Some(SplitAxis::SideBySide)),
+            ("split-stack",Text::Stacked,self.split_axis_action(SplitAxis::Stacked),self.split_axis()==Some(SplitAxis::Stacked)),
+            ("split-pin",Text::PinActive,self.split_action(SplitCommand::PinActive),false),
+            ("split-swap",Text::SwapPanes,self.split_action(SplitCommand::Swap),false),
+            ("split-close",Text::CloseSplit,self.split_action(SplitCommand::Close),false),
+        ];
+        raw.into_iter().map(ControlSpec::from).collect()
     }
     pub fn editor_action(&self, command: EditCommand) -> Option<Action> {
         if self.display.panel != Panel::Source || self.display.loading { return None; }
@@ -2590,6 +2644,16 @@ impl Model {
             Action::Split { generation, command } => return self.apply_split(generation, command),
             Action::Find { token, query } => return self.find_text(token, query.text()).is_ok(),
             Action::GoToLine { token, line } => return self.goto_line(token, line).is_ok(),
+            Action::EditorInput { token,find }=>{
+                if self.editor_input_action(find)!=Some(action){return false;}
+                return self.keyboard_input(token,if find{Key::Find}else{Key::Line});
+            }
+            Action::SetAllFolds { collapse,.. }=>{
+                if self.fold_batch_action(collapse)!=Some(action){return false;}
+                let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
+                if !tab.set_all_folds(collapse){return false;}
+                (Panel::Source,self.display.start)
+            }
             Action::ToggleFold { token, line, collapsed } => {
                 if self.source_token() != Some(token) || !self.display.rows.iter().any(|r| r.fold_action == Some(action)) { return false; }
                 let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
@@ -2723,10 +2787,18 @@ impl Model {
                 (Panel::Source, self.tabs.get(self.source).map_or(0, |t| t.start))
             }
             Action::Select(_) => return false,
-            Action::Previous if self.display.can_previous() =>
-                (self.display.panel, self.display.start.saturating_sub(PAGE_SIZE)),
-            Action::Next if self.display.can_next() =>
-                (self.display.panel, self.display.start + PAGE_SIZE),
+            Action::Previous if self.display.can_previous() => {
+                let start=if self.display.panel==Panel::Source && self.source_token().is_some(){
+                    let Some(page)=self.tabs.get(self.source).and_then(|t|t.adjacent_visible_page(self.display.start,false))else{return false;};page
+                }else{self.display.start.saturating_sub(PAGE_SIZE)};
+                (self.display.panel,start)
+            }
+            Action::Next if self.display.can_next() => {
+                let start=if self.display.panel==Panel::Source && self.source_token().is_some(){
+                    let Some(page)=self.tabs.get(self.source).and_then(|t|t.adjacent_visible_page(self.display.start,true))else{return false;};page
+                }else{self.display.start+PAGE_SIZE};
+                (self.display.panel,start)
+            }
             Action::Refresh => (self.display.panel, self.display.start),
             _ => return false,
         };
@@ -2842,7 +2914,7 @@ impl Model {
             }
         };
         if panel == Panel::Source {
-            if let Some(tab) = self.tabs.get_mut(self.source) { tab.start = start; }
+            if let Some(tab) = self.tabs.get_mut(self.source) { tab.start = self.display.start; }
         }
         self.rebuild_diff_view();
         self.rebuild_terminal_view();
@@ -2882,6 +2954,9 @@ impl Model {
     /// Its own page is read-only and carries no primary editor row actions.
     fn source_page(&self, source: Source, start: usize, interactive: bool) -> io::Result<Display> {
         let tab = self.tabs.get(source).ok_or_else(|| invalid("missing source tab"))?;
+        // A pinned raw page can be swapped into a folded primary. If it is
+        // wholly hidden, land at the nearest previous visible physical page.
+        let start=if interactive && tab.lines().is_some(){tab.visible_page(start)}else{start};
         let (mut rows, has_more) = match &tab.content {
             Content::Text(buffer) => {
                 let text = buffer.text();
@@ -2890,7 +2965,8 @@ impl Model {
                 let rows = text.split('\n').enumerate().skip(start).take(PAGE_SIZE)
                     .map(|(index, line)| plain_row(index, line.strip_suffix('\r').unwrap_or(line).to_owned()))
                     .collect::<io::Result<Vec<_>>>()?;
-                (rows, start + PAGE_SIZE < count)
+                let more=if interactive{tab.adjacent_visible_page(start,true).is_some()}else{start+PAGE_SIZE<count};
+                (rows,more)
             },
             Content::Unsupported => (Vec::new(), false),
             Content::Paged => return source_disk_page(&self.root, source, start, None),
@@ -3495,6 +3571,82 @@ mod tests {
         assert!(m.complete_read(job.run()));
         assert_eq!(m.display().rows[0].index, 100);
         assert!(!m.display().has_more);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_page_folds_skip_hidden_pages_and_reveal_on_navigation()->io::Result<()>{
+        let (temp,mut m)=split_fixture()?;
+        let text=format!("fn main() {{\n{} }}\nend\n","    x;\n".repeat(350));
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"),&text)?;
+        assert!(m.dispatch(Action::Refresh));
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        let fold=m.display.rows[0].fold_action.ok_or_else(||invalid("fold"))?;
+        assert!(m.dispatch(fold));
+        assert_eq!(m.display.rows.len(),1);
+        assert!(m.display.can_next());
+        assert!(m.dispatch(Action::Next));
+        assert_eq!(m.display.start,300);
+        assert_eq!(m.display.rows[0].index,351);
+        assert!(!m.display.can_next());
+        assert!(m.dispatch(Action::Previous));
+        assert_eq!(m.display.start,0);
+        assert!(!m.display.can_previous());
+        m.goto_line(token,201).map_err(|_|invalid("goto"))?;
+        assert_eq!(m.display.start,200);
+        assert_eq!(m.display.rows[0].index,200);
+        assert!(m.tabs().iter().all(|t|!t.dirty));
+        assert_eq!(m.source_token(),Some(token));
+        assert_eq!(fs::read_to_string(temp.path().join("tree/dir-000/file-000.rs"))?,text);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_fold_skips_selection_and_rejects_stale_actions()->io::Result<()>{
+        let (temp,mut m)=split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"),"{\na\n}\n{\nb\n}\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        m.goto_line(token,2).map_err(|_|invalid("goto"))?;
+        let batch=m.fold_batch_action(true).ok_or_else(||invalid("batch"))?;
+        assert!(m.dispatch(batch));
+        assert!(!m.dispatch(batch));
+        assert_eq!(m.display.rows.iter().map(|r|r.index).collect::<Vec<_>>(),vec![0,1,2,3,5,6]);
+        let expand=m.fold_batch_action(false).ok_or_else(||invalid("expand"))?;
+        m.goto_line(token,5).map_err(|_|invalid("goto"))?;
+        assert!(!m.dispatch(expand));
+        assert!(m.fold_batch_action(false).is_none());
+        assert_eq!(m.display.rows.len(),7);
+        let find=m.editor_input_action(true).ok_or_else(||invalid("find input"))?;
+        assert!(m.dispatch(find));
+        assert_eq!(m.input_mode(),Some(InputMode::Find));
+        assert!(!m.dispatch(find));
+        assert!(m.keyboard_input(token,Key::Escape));
+        assert!(m.editor_controls().iter().any(|c|c.label==Text::GoToLine&&c.action.is_some()));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.editor_controls().is_empty());
+        assert!(m.editor_search_controls().is_empty());
+        assert!(m.editor_split_controls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn folded_primary_swap_from_raw_hidden_page_lands_on_visible_anchor()->io::Result<()>{
+        let (temp,mut m)=split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"),format!("{{\n{} }}\n","x\n".repeat(350)))?;
+        assert!(m.dispatch(Action::Refresh));
+        let fold=m.display.rows[0].fold_action.ok_or_else(||invalid("fold"))?;
+        assert!(m.dispatch(fold));
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        let next=m.split_action(SplitCommand::Next).ok_or_else(||invalid("next split"))?;
+        assert!(m.dispatch(next));
+        assert_eq!(m.split_display().map(|p|p.start),Some(100));
+        assert_eq!(m.split_display().map(|p|p.rows.len()),Some(100));
+        let swap=m.split_action(SplitCommand::Swap).ok_or_else(||invalid("swap"))?;
+        assert!(m.dispatch(swap));
+        assert_eq!(m.display.start,0);
+        assert_eq!(m.display.rows.len(),1);
+        assert_eq!(m.tabs.get(m.source).map(|t|t.start),Some(0));
         Ok(())
     }
 

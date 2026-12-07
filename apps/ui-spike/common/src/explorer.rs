@@ -27,8 +27,8 @@ impl ExplorerPlan {
         let folded=query.to_ascii_lowercase();
         let terms=folded.split_whitespace().collect::<Vec<_>>();
         let mut nodes=Vec::new();
-        // Precompute file-name matches once, then test unmatched path terms
-        // against the folder name. No filesystem operation occurs here.
+        // Precompute the bounded file names once, then match the path terms
+        // against the numeric fixture namespace. No filesystem operation occurs here.
         let names=(0..FILES_PER_FOLDER).map(|n|format!("file-{n:03}.rs")).collect::<Vec<_>>();
         for folder in 0..FOLDER_COUNT {
             let name=format!("dir-{folder:03}");

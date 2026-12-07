@@ -132,6 +132,7 @@ pub(crate) struct Tab {
     pub input: Input,
     pub syntax: Syntax,
     pub collapsed: Vec<usize>,
+    pub fold_generation:u64,
 }
 impl Tab {
     pub fn token(&self) -> SourceToken { SourceToken { tab: self.id, revision: self.revision } }
@@ -174,15 +175,52 @@ impl Tab {
         self.preferred_column = None;
         self.input.reset();
         self.collapsed.clear();
+        // Content revision also changes, independently invalidating old actions.
+        self.fold_generation=0;
     }
     fn rebuild_syntax(&mut self) {
         self.syntax = match &self.content { Content::Text(b) => Syntax::build(b.text()), _ => Syntax::default() };
     }
-    pub fn reveal(&mut self, line: usize) { self.syntax.reveal(&mut self.collapsed, line); }
+    fn bump_folds(&mut self){self.fold_generation=self.fold_generation.saturating_add(1);}
+    pub fn reveal(&mut self, line: usize) {
+        let before=self.collapsed.len();
+        self.syntax.reveal(&mut self.collapsed,line);
+        if self.collapsed.len()!=before{self.bump_folds();}
+    }
+    pub fn adjacent_visible_page(&self,start:usize,forward:bool)->Option<usize>{
+        self.syntax.adjacent_page(&self.collapsed,start,self.lines()?,forward)
+    }
+    pub fn visible_page(&self,start:usize)->usize{
+        let Some(count)=self.lines()else{return start;};
+        let start=start.min(count.saturating_sub(1)/crate::PAGE_SIZE*crate::PAGE_SIZE);
+        if self.syntax.page_has_visible(&self.collapsed,start,count){start}
+        else{self.adjacent_visible_page(start,false).unwrap_or(0)}
+    }
+    pub fn planned_folds(&self,collapse:bool)->Option<Vec<usize>>{
+        if self.fold_generation==u64::MAX{return None;}
+        let Content::Text(buffer)=&self.content else{return None;};
+        let mut next=Vec::new();
+        if collapse{
+            let range=self.selection.range();
+            let first=input::page_line(buffer.text(),range.start);
+            let last=input::page_line(buffer.text(),range.end);
+            next=self.syntax.folds().iter().filter(|f|!(first<=f.end&&last>f.start))
+                .map(|f|f.start).collect();
+        }
+        let mut current=self.collapsed.clone();
+        current.sort_unstable();
+        (next!=current).then_some(next)
+    }
+    pub fn set_all_folds(&mut self,collapse:bool)->bool{
+        let Some(next)=self.planned_folds(collapse)else{return false;};
+        self.collapsed=next;
+        self.bump_folds();
+        true
+    }
     pub fn toggle_fold(&mut self, line: usize, expected: bool) -> bool {
         let Some(fold) = self.syntax.fold(line) else { return false; };
-        if self.collapsed.contains(&line) != expected { return false; }
-        if expected { self.collapsed.retain(|&s| s != line); return true; }
+        if self.fold_generation==u64::MAX || self.collapsed.contains(&line) != expected { return false; }
+        if expected { self.collapsed.retain(|&s| s != line); self.bump_folds(); return true; }
         // Do not conceal an active caret or selection. The row can be
         // collapsed after moving the selection outside the fold body.
         let Content::Text(buffer) = &self.content else { return false; };
@@ -191,6 +229,7 @@ impl Tab {
         let b = input::page_line(buffer.text(), r.end);
         if a <= fold.end && b > fold.start { return false; }
         self.collapsed.push(line);
+        self.bump_folds();
         true
     }
     pub fn pointer_select(&mut self, token: SourceToken, line: usize, byte: usize,
@@ -222,7 +261,9 @@ impl Tab {
         let first = input::page_line(buffer.text(), range.start);
         let last = input::page_line(buffer.text(), range.end);
         let syntax = &self.syntax;
-        self.collapsed.retain(|&line| !syntax.fold(line).is_some_and(|fold| first < fold.end && last > fold.start));
+        let before=self.collapsed.len();
+        self.collapsed.retain(|&line| !syntax.fold(line).is_some_and(|fold| first <= fold.end && last > fold.start));
+        if self.collapsed.len()!=before{self.bump_folds();}
     }
     pub fn selection_text(&self) -> Option<&str> {
         let Content::Text(buffer) = &self.content else { return None; };
@@ -382,7 +423,7 @@ impl Tabs {
         if !self.can_open(source) { return Err(EditError::Limit); }
         self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
         let syntax = match &loaded { Loaded::Text(text) => Syntax::build(text), _ => Syntax::default() };
-        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new() });
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new(), fold_generation:0 });
         Ok(())
     }
     pub fn adjacent(&self, id: u64, forward: bool) -> Option<u64> {

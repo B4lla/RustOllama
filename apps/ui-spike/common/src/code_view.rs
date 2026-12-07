@@ -130,9 +130,9 @@ impl Syntax {
                     stack.push(line);
                 } else if c == '}' {
                     let open = stack.pop()?;
-                    // A fold never crosses a physical page boundary. Keep
-                    // the outer closing line visible and collapse only its body.
-                    if line > open+1 && (open-1)/PAGE_SIZE == (line-1)/PAGE_SIZE {
+                    // Keep the outer closing line visible and collapse only its
+                    // body. Physical page navigation skips wholly hidden pages.
+                    if line > open+1 {
                         if out.folds.len() == MAX_FOLDS { return None; }
                         out.folds.push(Fold { start: open, end: line-1 });
                     }
@@ -154,6 +154,32 @@ impl Syntax {
 
     pub(crate) fn fold(&self, line: usize) -> Option<Fold> {
         self.folds.binary_search_by_key(&line, |f| f.start).ok().map(|i| self.folds[i])
+    }
+    pub(crate) fn folds(&self)->&[Fold]{&self.folds}
+    /// Return the furthest end of any collapsed body covering a physical line.
+    fn covered_end(&self,collapsed:&[usize],line:usize)->Option<usize>{
+        collapsed.iter().filter_map(|&s|self.fold(s))
+            .filter(|f|f.start<line&&line<=f.end).map(|f|f.end).max()
+    }
+    pub(crate) fn page_has_visible(&self,collapsed:&[usize],start:usize,count:usize)->bool{
+        if start>=count{return false;}
+        let end=start.saturating_add(PAGE_SIZE).min(count);
+        let mut line=start+1;
+        while line<=end{
+            match self.covered_end(collapsed,line){
+                Some(hidden)=>line=hidden.saturating_add(1),
+                None=>return true,
+            }
+        }
+        false
+    }
+    pub(crate) fn adjacent_page(&self,collapsed:&[usize],start:usize,count:usize,forward:bool)->Option<usize>{
+        let mut page=start;
+        loop {
+            page=if forward{page.checked_add(PAGE_SIZE)?}else{page.checked_sub(PAGE_SIZE)?};
+            if page>=count{return None;}
+            if self.page_has_visible(collapsed,page,count){return Some(page);}
+        }
     }
     pub(crate) fn hiding(&self, collapsed: &[usize], line: usize) -> bool {
         collapsed.iter().any(|&s| self.fold(s).is_some_and(|f| f.start < line && line <= f.end))
@@ -256,6 +282,18 @@ mod tests {
         assert_eq!(line.spans.iter().filter(|s| !s.caret).map(|s| s.text.as_str()).collect::<String>(), text);
     }
     #[test]
+    fn wholly_hidden_pages_are_skipped_in_both_directions(){
+        let text=format!("{{\n{}\n}}\nend", "x\n".repeat(350));
+        let s=Syntax::build(&text);
+        assert!(s.page_has_visible(&[1],0,354));
+        assert!(!s.page_has_visible(&[1],100,354));
+        assert!(!s.page_has_visible(&[1],200,354));
+        assert!(s.page_has_visible(&[1],300,354));
+        assert_eq!(s.adjacent_page(&[1],0,354,true),Some(300));
+        assert_eq!(s.adjacent_page(&[1],300,354,false),Some(0));
+        assert_eq!(s.adjacent_page(&[1],300,354,true),None);
+    }
+    #[test]
     fn nested_and_cross_page_folds_and_reveal() {
         let s = Syntax::build("{\n{\n x\n}\n}\n");
         assert!(s.hiding(&[1,2], 3));
@@ -263,6 +301,9 @@ mod tests {
         s.reveal(&mut collapsed, 3);
         assert!(collapsed.is_empty());
         let cross = format!("{}{{\nx\n}}\n", "\n".repeat(PAGE_SIZE-1));
-        assert!(Syntax::build(&cross).fold(PAGE_SIZE).is_none());
+        let cross=Syntax::build(&cross);
+        assert_eq!(cross.fold(PAGE_SIZE),Some(Fold{start:PAGE_SIZE,end:PAGE_SIZE+1}));
+        assert!(cross.hiding(&[PAGE_SIZE],PAGE_SIZE+1));
+        assert!(!cross.hiding(&[PAGE_SIZE],PAGE_SIZE+2));
     }
 }

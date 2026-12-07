@@ -269,10 +269,10 @@ fn optional_control(id:&'static str,label:&'static str,action:Option<Action>,
     if let Some(action)=action{
         button.tab_index(0).in_focus(move |s|s.border_color(rgb(visual.focus_border)))
             .cursor_pointer().on_click(cx.listener(move |this,_,window,cx|{
-                if this.dispatch_control(action,window,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+                if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..})){window.focus(&this.editor_focus);}
             })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx|{
                 if matches!(event.keystroke.key.as_str(),"enter"|"space"){
-                    if this.dispatch_control(action,window,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+                    if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..})){window.focus(&this.editor_focus);}
                     cx.stop_propagation();
                 }
             }))
@@ -755,45 +755,17 @@ impl Render for Shell {
         for spec in self.model.tab_controls() {
             tab_controls = tab_controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
         }
-        if let Some(action)=self.model.reveal_source_action(){
-            tab_controls=tab_controls.child(control("reveal-source",locale.text(Text::RevealSource),action,true,false,palette,cx));
+        let mut edits=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for spec in self.model.editor_controls(){
+            edits=edits.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
         }
-        let mut edits = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
-        for (id, label, command) in [
-            ("comment", locale.text(Text::Comment), EditCommand::Comment),
-            ("undo", locale.text(Text::Undo), EditCommand::Undo), ("redo", locale.text(Text::Redo), EditCommand::Redo),
-            ("discard", locale.text(Text::Discard), EditCommand::Discard),
-        ] {
-            if let Some(action) = self.model.editor_action(command) {
-                edits = edits.child(control(id, label, action, true, false, palette, cx));
-            }
+        let mut search=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for spec in self.model.editor_search_controls(){
+            search=search.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
         }
-        let mut search = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
-        for (id, label, action) in [
-            ("find-fixture", locale.text(Text::FindFixture), self.model.find_action(FixtureQuery::Fixture)),
-            ("find-comment", locale.text(Text::FindEdit), self.model.find_action(FixtureQuery::Comment)),
-            ("find-const", locale.text(Text::FindConst), self.model.find_action(FixtureQuery::Const)),
-            ("previous-match", locale.text(Text::PreviousMatch), self.model.match_action(false)),
-            ("next-match", locale.text(Text::NextMatch), self.model.match_action(true)),
-            ("clear-find", locale.text(Text::ClearFind), self.model.clear_find_action()),
-            ("first-line", locale.text(Text::FirstLine), self.model.edge_line_action(false)),
-            ("last-line", locale.text(Text::LastLine), self.model.edge_line_action(true)),
-        ] {
-            if let Some(action) = action {
-                search = search.child(control(id, label, action, true, false, palette, cx));
-            }
-        }
-        let mut split_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
-        for (id, label, action) in [
-            ("split-side", locale.text(Text::SideBySide), self.model.split_axis_action(SplitAxis::SideBySide)),
-            ("split-stack", locale.text(Text::Stacked), self.model.split_axis_action(SplitAxis::Stacked)),
-            ("split-pin", locale.text(Text::PinActive), self.model.split_action(SplitCommand::PinActive)),
-            ("split-swap", locale.text(Text::SwapPanes), self.model.split_action(SplitCommand::Swap)),
-            ("split-close", locale.text(Text::CloseSplit), self.model.split_action(SplitCommand::Close)),
-        ] {
-            if let Some(action) = action {
-                split_toolbar = split_toolbar.child(control(id, label, action, true, false, palette, cx));
-            }
+        let mut split_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for spec in self.model.editor_split_controls(){
+            split_toolbar=split_toolbar.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
         }
         let mut terminal_toolbar = div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel == Panel::Terminal {
