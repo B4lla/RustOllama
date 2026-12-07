@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: decimonoveno panel Proveedores; cuentas sintéticas por proveedor, 13 capacidades de tres estados con soporte real desconocido, cuotas/coste A2 separados, borrador modelo/esfuerzo exactos de ejemplo, hilo nuevo/traspaso con inspección de ámbito y revisión revocable. Diez tests escritos, no ejecutados.
+- [ ] **Residual de proveedores:** F12/F12a/F12b/F13/F14 y F00a abiertos; autenticación oficial permitida, aislamiento/vault, negociación versionada, modelos/esfuerzos/usage reales, enforcement A2, binding/reanudación/traspaso autorizado y aceptación. No sesiones, transferencia ni ejecución.
+
 - [x] F00a UI: decimoctavo panel Seguridad, cinco permisos y cuatro categorías de identidad con detalle de requisitos y estado desconocido, escenarios backup/restore/borrado con bloqueos explícitos, revisión local de tres elementos y política A2/A3/A4/D17 sin aplicar. Diez tests escritos, no ejecutados.
 - [ ] **Residual de seguridad:** F01/F05/F10/F12 y F00a abiertos; identidad y ACL reales, autenticación IPC, broker/grants/revocación, vault, backups cifrados, restore y tombstones, GC/retención, auditoría y aceptación. Ninguna revisión concede permisos ni ejecuta operaciones.
 
