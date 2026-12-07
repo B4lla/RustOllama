@@ -630,6 +630,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::Studio, Action::Select(Panel::Studio), ui),
         control(Text::ContextPanel, Action::Select(Panel::Context), ui),
         control(Text::VisualPanel, Action::Select(Panel::Visual), ui),
+        control(Text::AgentPanel, Action::Select(Panel::Agents), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
         let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
@@ -925,6 +926,12 @@ fn shell(mut model: Model) -> impl IntoView {
             .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
             .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
     ).style(move |s|if model.with(|m|m.display().panel==Panel::Context){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let agent_toolbar=dyn_stack(
+        move ||model.with(Model::agent_controls),|entry|*entry,
+        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
+    ).style(move |s|if model.with(|m|m.display().panel==Panel::Agents){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
     let visual_toolbar=dyn_stack(
         move ||model.with(Model::visual_controls),|entry|*entry,
         move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
@@ -1082,6 +1089,7 @@ fn shell(mut model: Model) -> impl IntoView {
         studio_toolbar,
         context_toolbar,
         visual_toolbar,
+        agent_toolbar,
         tabs,
         edit_toolbar,
         keyboard_editor,

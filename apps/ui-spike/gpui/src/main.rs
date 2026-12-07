@@ -437,7 +437,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 let weak=entity.clone();
                 item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
                     .on_key_down(move |event:&KeyDownEvent,_,cx| {
-                        if matches!(action,Action::Visual{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                        if matches!(action,Action::Visual{..}|Action::Agents{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
                             let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
                             cx.stop_propagation();
                         }
@@ -509,6 +509,10 @@ impl Render for Shell {
                 }
                 settings_toolbar=settings_toolbar.child(options);
             }
+        }
+        let mut agent_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (id,label,action,selected) in self.model.agent_controls() {
+            agent_toolbar=agent_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Agents)),action.is_some(),selected,palette,cx));
         }
         let mut visual_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for (id,label,action,selected) in self.model.visual_controls() {
@@ -826,6 +830,7 @@ impl Render for Shell {
             .child(studio_toolbar)
             .child(context_toolbar)
             .child(visual_toolbar)
+            .child(agent_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)

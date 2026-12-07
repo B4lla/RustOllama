@@ -42,6 +42,9 @@ mod settings;
 mod studio;
 mod context_plan;
 mod visual;
+mod agents_view;
+pub use agents_view::{AgentView,AgentFilter,AgentCommand,TaskId,TaskState};
+use agents_view::AgentState;
 pub use visual::{VisualSample, VisualCommand, VisualSort, VisualLine, VisualMark, QuestionState};
 use visual::VisualState;
 pub use context_plan::{ContextCommand, ContextToken, CompactPolicy};
@@ -105,10 +108,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents }
 
-pub const PANELS: [Panel; 10] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual,
+pub const PANELS: [Panel; 11] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents,
 ];
 
 impl Panel {
@@ -124,6 +127,7 @@ impl Panel {
             Self::Studio => "Studio",
             Self::Context => "Context",
             Self::Visual => "Visual",
+            Self::Agents => "Agents",
         }
     }
 
@@ -139,6 +143,7 @@ impl Panel {
             Self::Studio => "Fixture skills, disconnected marketplace and requested toolset.",
             Self::Context => "Draft-only context selection and requested compaction policy.",
             Self::Visual => "Validated native visual response fixtures.",
+            Self::Agents => "Synthetic task tree, dependencies and approval inspection.",
         }
     }
 }
@@ -166,6 +171,7 @@ pub enum Action {
     OpenToolset(ComposerToken),
     OpenContext(ComposerToken),
     OpenVisual(ComposerToken),
+    Agents {revision:u64,command:AgentCommand},
     Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
@@ -266,6 +272,7 @@ pub struct Model {
     studio: Studio,
     context_generation:u64,
     visual:VisualState,
+    agents:AgentState,
     visual_lines:Vec<VisualLine>,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
@@ -312,7 +319,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -493,7 +500,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -541,7 +548,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -561,7 +568,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -809,6 +816,36 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn agent_action(&self,command:AgentCommand)->Option<Action> {
+        if self.display.panel!=Panel::Agents || self.display.loading || self.display.error.is_some(){return None;}
+        self.agents.allowed(command).then_some(Action::Agents{revision:self.agents.revision,command})
+    }
+    pub fn agent_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Agents {return Vec::new();}
+        let mut controls=Vec::new();
+        let mut add=|id,label,command,selected|controls.push((id,label,self.agent_action(command),selected));
+        for view in AgentView::ALL {add(view.id(),view.label(),AgentCommand::View(view),self.agents.view==view);}
+        match self.agents.view {
+            AgentView::Tasks if self.agents.detail.is_none()=>{
+                for filter in AgentFilter::ALL {add(filter.id(),filter.label(),AgentCommand::Filter(filter),self.agents.filter==filter);}
+                add("agent-expand",Text::AgentExpand,AgentCommand::ExpandAll,false);
+                add("agent-collapse",Text::AgentCollapse,AgentCommand::CollapseAll,false);
+            }
+            AgentView::Tasks=>add("agent-back",Text::SettingsBack,AgentCommand::Back,false),
+            AgentView::Approvals if !self.agents.reviewed()=>add("agent-confirm-review",Text::AgentConfirmReview,AgentCommand::ConfirmReview,false),
+            _=>{}
+        }
+        controls
+    }
+    fn rebuild_agents(&mut self) {
+        if self.display.panel!=Panel::Agents {return;}
+        let rows=self.agents.lines(self.locale()).into_iter().enumerate().map(|(index,line)|Row {index,text:line.text,
+            action:line.command.and_then(|command|self.agent_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_agents_change(&mut self) {
+        if self.display.panel==Panel::Agents {let _=self.agents.advance();self.rebuild_agents();}
     }
     pub fn open_visual_action(&self)->Option<Action> {
         let token=self.composer_token()?;
@@ -1719,6 +1756,11 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::Agents {revision,command}=>{
+                if self.agent_action(command)!=Some(Action::Agents{revision,command}) {return false;}
+                if !self.agents.apply(command){return false;}
+                self.rebuild_agents();return true;
+            }
             Action::OpenVisual(token) => {
                 if self.open_visual_action()!=Some(Action::OpenVisual(token)) {return false;}
                 self.update_display(Panel::Visual,0,false);return true;
@@ -1790,13 +1832,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -1900,6 +1942,8 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
+        if panel==Panel::Agents && (refresh || self.display.panel!=Panel::Agents) {self.agents.enter();}
+        if panel!=Panel::Agents {self.agents.dismiss_review();}
         if panel==Panel::Visual && (refresh || self.display.panel!=Panel::Visual) {self.visual.enter();}
         if panel!=Panel::Visual {self.visual_lines.clear();}
         if panel==Panel::Context && (refresh || self.display.panel!=Panel::Context) {self.context_generation=self.context_generation.saturating_add(1);}
@@ -1982,11 +2026,12 @@ impl Model {
         self.rebuild_studio();
         self.rebuild_context();
         self.rebuild_visual();
+        self.rebuild_agents();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -3083,6 +3128,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn agent_view_rejects_stale_actions_and_never_grants_permissions() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Agents)));assert!(!m.read_ready());
+        let open=m.agent_action(AgentCommand::View(AgentView::Approvals)).ok_or_else(||invalid("view"))?;
+        assert!(m.dispatch(open));assert!(!m.dispatch(open));
+        for i in 0..3 {
+            let action=m.agent_action(AgentCommand::ToggleReview(i)).ok_or_else(||invalid("review"))?;
+            assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        }
+        let stale=m.agent_action(AgentCommand::ConfirmReview).ok_or_else(||invalid("confirm"))?;
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.dispatch(Action::Select(Panel::Agents)));
+        assert!(!m.dispatch(stale));assert!(m.agent_action(AgentCommand::ConfirmReview).is_none());
+        for i in 0..3 {let action=m.agent_action(AgentCommand::ToggleReview(i)).ok_or_else(||invalid("review"))?;assert!(m.dispatch(action));}
+        let confirm=m.agent_action(AgentCommand::ConfirmReview).ok_or_else(||invalid("confirm"))?;
+        assert!(m.dispatch(confirm));assert!(!m.dispatch(confirm));assert!(m.agents.reviewed());
+        assert_eq!(TaskId::Implement.state(),TaskState::WaitingApproval);
+        let child=m.fork_window()?;assert!(!child.agents.reviewed());
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn agent_resource_projection_has_no_actions_or_measured_values() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Agents)));
+        let filter=m.agent_action(AgentCommand::Filter(AgentFilter::Attention)).ok_or_else(||invalid("filter"))?;
+        assert!(m.dispatch(filter));assert!(m.agent_action(AgentCommand::Inspect(TaskId::Explore)).is_none());
+        let action=m.agent_action(AgentCommand::View(AgentView::Resources)).ok_or_else(||invalid("view"))?;
+        assert!(m.dispatch(action));assert!(m.display.rows.iter().all(|r|r.action.is_none()));
+        assert!(m.display.rows.iter().any(|r|r.text.contains("VRAM") && r.text.contains("Unknown")));
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));
+        assert!(m.display.rows.iter().any(|r|r.text.contains("VRAM") && r.text.contains("Desconocido")));
+        Ok(())
+    }
     #[test]
     fn visual_controls_are_revision_bound_and_answers_are_window_local() -> io::Result<()> {
         let temp=tempfile::tempdir()?;let root=temp.path();
