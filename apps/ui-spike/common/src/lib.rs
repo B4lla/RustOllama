@@ -51,6 +51,8 @@ mod performance_view;
 mod security_view;
 mod providers_view;
 mod browser_view;
+mod navigation;
+pub use navigation::{NavGroup,has_page_controls,has_large_fixture_control,quick_navigation_shortcut};
 pub use browser_view::{BrowserView,BrowserTabId,PageExample,WebPolicyKind,BrowserCommand};
 use browser_view::BrowserState;
 pub use providers_view::{ProvidersView,ProviderExample,AccountExample,CapabilityExample,ProviderModelExample,ProviderEffortExample,SessionKind,ProviderCommand};
@@ -195,7 +197,7 @@ impl Panel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
-    Select(Panel), Previous, Next, Refresh,
+    Select(Panel), OpenNavigation, Previous, Next, Refresh,
     ToggleFolder(usize),
     OpenFile { folder: usize, file: usize },
     OpenLargeSource,
@@ -928,6 +930,15 @@ impl Model {
     }
     fn observe_audit_change(&mut self){
         if self.display.panel==Panel::Audit{self.audit.locale_changed();self.rebuild_audit();}
+    }
+    pub fn navigation_group(&self)->NavGroup {NavGroup::for_panel(self.display.panel)}
+    pub fn navigation_groups(&self)->Vec<(NavGroup,bool)> {NavGroup::ALL.into_iter().map(|g|(g,g==self.navigation_group())).collect()}
+    pub fn navigation_panels(&self)->Vec<(Panel,bool)> {self.navigation_group().panels().iter().map(|&p|(p,p==self.display.panel)).collect()}
+    pub fn library_navigation_active(&self)->bool {self.display.panel==Panel::Library&&self.library.view==LibraryView::Navigation&&self.library.detail.is_none()}
+    pub fn library_enter_action(&self,token:LibraryToken)->Option<Action>{
+        if self.library_token()!=Some(token)||!self.library_navigation_active()||self.library.query().trim().is_empty(){return None;}
+        let panel=self.library.unique_panel(self.locale())?;
+        self.library_action(LibraryCommand::Open(panel))
     }
     pub fn library_action(&self,command:LibraryCommand)->Option<Action> {
         if self.display.panel!=Panel::Library || self.display.loading || self.display.error.is_some(){return None;}
@@ -2025,6 +2036,13 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::OpenNavigation=>{
+                // Explicit new search, preserving project/conversation favorites.
+                if !self.library.open_navigation(){return false;}
+                if self.display.panel==Panel::Library {self.rebuild_library();}
+                else {self.update_display(Panel::Library,0,false);}
+                return true;
+            }
             Action::Audit {revision,command}=>{
                 if self.audit_action(command)!=Some(Action::Audit{revision,command}){return false;}
                 let locale=self.locale();
@@ -3704,6 +3722,41 @@ mod tests {
         assert!(m.display.rows.iter().any(|row|row.text.contains("sintéticas")));
         assert!(m.dispatch(Action::Select(Panel::Overview)));
         assert!(m.model_action(ModelCommand::Review).is_none());
+        Ok(())
+    }
+    #[test]
+    fn quick_navigation_resets_search_and_opens_only_unique_result() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Browser)));assert_eq!(m.navigation_group(),NavGroup::Code);
+        assert!(m.dispatch(Action::OpenNavigation));assert!(m.library_navigation_active());assert!(!m.read_ready());
+        assert_eq!(m.navigation_group(),NavGroup::Home);
+        let token=m.library_token().ok_or_else(||invalid("navigation token"))?;
+        assert!(m.library_enter_action(token).is_none());
+        assert!(m.library_key(token,Key::Insert("codex cuenta")));
+        assert!(m.library_enter_action(token).is_none());
+        let next=m.library_token().ok_or_else(||invalid("navigation token"))?;
+        let action=m.library_enter_action(next).ok_or_else(||invalid("unique navigation"))?;
+        assert!(m.dispatch(action));assert!(!m.dispatch(action));assert_eq!(m.display.panel,Panel::Providers);
+        assert_eq!(m.navigation_group(),NavGroup::Runtime);
+        assert!(m.dispatch(Action::OpenNavigation));assert!(m.library_query().is_empty());
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn quick_navigation_does_not_open_ambiguous_search() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::OpenNavigation));
+        let token=m.library_token().ok_or_else(||invalid("navigation token"))?;
+        assert!(m.library_key(token,Key::Insert("runtime")));
+        let token=m.library_token().ok_or_else(||invalid("navigation token"))?;
+        assert!(m.library_enter_action(token).is_none());
+        assert!(m.dispatch(Action::OpenNavigation));assert!(m.library_query().is_empty());
+        assert!(m.library_enter_action(token).is_none());
+        assert!(m.navigation_panels().iter().any(|(p,selected)|*p==Panel::Library&&*selected));
         Ok(())
     }
     #[test]

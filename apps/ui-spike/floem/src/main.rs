@@ -14,13 +14,13 @@ use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
 use floem::{ViewId, view::View};
 use floem::kurbo::Point;
 use floem::style::FlexWrap;
-use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS};
+use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 #[derive(Clone, Copy)]
-struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
+struct ReadUi { model: RwSignal<Model>, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
 impl ReadUi {
     fn dispatch(self, action: Action) {
         self.ime_stop();
@@ -37,6 +37,9 @@ impl ReadUi {
         }
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
+        if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
+            if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
+        }
     }
     fn pointer(self, select: Action, hit: SpanHit, displayed: &str, index: usize, mode: Option<PointerSelection>) -> bool {
         let Action::GoToLine { token, line } = select else { return false; };
@@ -185,6 +188,7 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
     })).style(move |s| {
         let (p, selected) = model.with(|m| (m.palette(), match action {
             Action::Select(panel) => m.display().panel == panel,
+            Action::OpenNavigation => m.library_navigation_active(),
             Action::SetTheme(theme) => m.preferences().theme == theme,
             Action::SetLocale(locale) => m.locale() == locale,
             Action::SetChatMode(mode) => m.chat_mode() == mode,
@@ -550,6 +554,10 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
     }
     if let Some(token)=model.with(Model::library_token) {
+        if key==EditorKey::Enter {
+            if let Some(action)=model.with(|m|m.library_enter_action(token)){ui.dispatch(action);return EventPropagation::Stop;}
+            return EventPropagation::Continue;
+        }
         let mut handled=false;
         match key {
             EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.library_key(token,EditorKey::Paste(&text)));},
@@ -632,42 +640,35 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
 fn shell(mut model: Model) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
-    let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
+    let ui = ReadUi { model, scope: Scope::current(), editor_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
     ui.pump();
-    let nav = v_stack((
-        label(move || model.with(|m| m.text(Text::Workbench))),
-        control(Text::Overview, Action::Select(Panel::Overview), ui),
-        control(Text::Chat, Action::Select(Panel::Chat), ui),
-        control(Text::Explorer, Action::Select(Panel::Explorer), ui),
-        control(Text::Source, Action::Select(Panel::Source), ui),
-        control(Text::Changes, Action::Select(Panel::Changes), ui),
-        control(Text::Terminal, Action::Select(Panel::Terminal), ui),
-        control(Text::Settings, Action::Select(Panel::Settings), ui),
-        control(Text::Studio, Action::Select(Panel::Studio), ui),
-        control(Text::ContextPanel, Action::Select(Panel::Context), ui),
-        control(Text::VisualPanel, Action::Select(Panel::Visual), ui),
-        control(Text::AgentPanel, Action::Select(Panel::Agents), ui),
-        control(Text::LibraryPanel, Action::Select(Panel::Library), ui),
-        control(Text::ModelsPanel, Action::Select(Panel::Models), ui),
-        control(Text::JobsPanel, Action::Select(Panel::Jobs), ui),
-        control(Text::ClusterPanel, Action::Select(Panel::Cluster), ui),
-        control(Text::PerfPanel, Action::Select(Panel::Performance), ui),
-        control(Text::SecurityPanel, Action::Select(Panel::Security), ui),
-        control(Text::ProvidersPanel, Action::Select(Panel::Providers), ui),
-        control(Text::BrowserPanel, Action::Select(Panel::Browser), ui),
-        control(Text::AuditPanel, Action::Select(Panel::Audit), ui),
-    )).style(move |s| {
-        let plan = model.with(Model::layout_plan);
-        let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
-        if plan.top_navigation { s.flex_row().flex_wrap(FlexWrap::Wrap).width_full() }
-        else { s.flex_col().width(f64::from(plan.nav_width)) }
+    let groups=dyn_stack(
+        move ||model.with(Model::navigation_groups),|entry|*entry,
+        move |(group,active)|button(label(move ||model.with(|m|m.text(group.label()))))
+            .keyboard_navigable().disabled(move ||active).action(move ||ui.dispatch(Action::Select(group.landing())))
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if active{p.selected}else{p.control})).color(color(p.text)).border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).focus_visible(|s|s.border_color(color(p.accent)))}),
+    ).style(move |s|{let s=s.row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64);if model.with(Model::layout_plan).top_navigation{s.flex_row().flex_wrap(FlexWrap::Wrap)}else{s.flex_col()}});
+    let destinations=dyn_stack(
+        move ||model.with(Model::navigation_panels),|entry|*entry,
+        move |(panel,active)|button(label(move ||model.with(|m|m.locale().panel(panel))))
+            .keyboard_navigable().disabled(move ||active).action(move ||ui.dispatch(Action::Select(panel)))
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if active{p.selected}else{p.control})).color(color(p.text)).border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64).focus_visible(|s|s.border_color(color(p.accent)))}),
+    ).style(move |s|{let s=s.row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64);if model.with(Model::layout_plan).top_navigation{s.flex_row().flex_wrap(FlexWrap::Wrap)}else{s.flex_col()}});
+    let nav=v_stack((
+        control(Text::NavQuick,Action::OpenNavigation,ui),
+        groups,destinations,
+    )).style(move |s|{
+        let plan=model.with(Model::layout_plan);
+        let s=s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).flex_shrink(0.).flex_col();
+        if plan.top_navigation{s.width_full()}else{s.width(f64::from(plan.nav_width))}
     });
-    let toolbar = h_stack((
-        control(Text::Previous, Action::Previous, ui),
-        control(Text::Next, Action::Next, ui),
-        control(Text::Refresh, Action::Refresh, ui),
-        control(Text::LargeFixture, Action::OpenLargeSource, ui),
-    )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE as f64).row_gap(SPACE_SMALL as f64));
+    let toolbar=h_stack((
+        control(Text::Refresh,Action::Refresh,ui),
+        h_stack((control(Text::Previous,Action::Previous,ui),control(Text::Next,Action::Next,ui)))
+            .style(move |s|if model.with(|m|has_page_controls(m.display().panel)){s.column_gap(SPACE_SMALL as f64)}else{s.hide()}),
+        control(Text::LargeFixture,Action::OpenLargeSource,ui)
+            .style(move |s|if model.with(|m|has_large_fixture_control(m.display().panel)){s}else{s.hide()}),
+    )).style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let tabs = dyn_stack(
         move || model.with(|m| if m.display().panel == Panel::Source { m.tabs() } else { Vec::new() }),
         |tab| tab.clone(),
@@ -974,12 +975,13 @@ fn shell(mut model: Model) -> impl IntoView {
             .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
             .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
     ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
-    let library_query=v_stack((label(move ||model.with(|m|m.text(Text::LibrarySearch))),
+    let library_query=v_stack((label(move ||model.with(|m|m.text(if m.library_navigation_active(){Text::NavSearchHint}else{Text::LibrarySearch}))),
         label(move ||model.with(|m|format!("{}│",m.library_query())))))
         .keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
         .style(move |s|if model.with(|m|m.library_token().is_some()){
             let p=model.with(|m|m.palette());s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
         }else{s.hide()});
+    ui.navigation_focus.update(|id|*id=Some(library_query.id()));
     let library_toolbar=v_stack((library_controls,library_query)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Library){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let browser_toolbar=dyn_stack(
@@ -1265,6 +1267,13 @@ fn shell(mut model: Model) -> impl IntoView {
                 model.update(|m| { m.observe_viewport(width, height); });
             }
         }
+    }).on_event(EventListener::KeyDown,move |event|{
+        let Event::KeyDown(event)=event else{return EventPropagation::Continue;};
+        let Key::Character(name)=&event.key.logical_key else{return EventPropagation::Continue;};
+        let m=event.modifiers;
+        if quick_navigation_shortcut(name.as_str(),m.intersects(Modifiers::CONTROL|Modifiers::META),m.contains(Modifiers::SHIFT),m.intersects(Modifiers::ALT|Modifiers::ALTGR)){
+            ui.dispatch(Action::OpenNavigation);EventPropagation::Stop
+        }else{EventPropagation::Continue}
     }).on_event(EventListener::PointerDown, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerUp, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerLeave, move |_| { ui.pointer_end(); EventPropagation::Continue })

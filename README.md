@@ -6,6 +6,7 @@
 
 - **F00a UI, auditoría sin ejecución:** decimotercer panel, timeline sintético de 12 eventos/2 runs, filtros/búsqueda/paginación, detalle y copia de metadatos acotada. 7 tests escritos, 207 acumulados sin ejecutar; sin registro persistente ni telemetría real. Ver `apps/ui-spike/README.md`.
 
+- **F00a UI, navegación compacta sin ejecución:** 20 paneles en 5 grupos, búsqueda bilingüe/alias y Ctrl/Cmd+K a Biblioteca, Enter solo resultado único y controles contextuales. 6 tests escritos, 278 acumulados no ejecutados. Sin nuevo panel ni dependencias. Ver `apps/ui-spike/README.md`.
 - **F00a UI, navegador sin ejecución:** veinte paneles acumulados; tabs e historial acotados, navegación y preview de descriptores, inspección y revisión de políticas web. 10 tests escritos, 272 acumulados no ejecutados. Sin motor web, red ni permisos. Ver `apps/ui-spike/README.md`.
 - **F00a UI, proveedores sin ejecución:** diecinueve paneles acumulados; cuentas y capacidades sintéticas, cuotas/coste A2 desconocidos, modelo/esfuerzo de ejemplo y borrador de hilo/traspaso offline. 10 tests escritos, 262 acumulados no ejecutados. Sin login, sesiones ni transferencia. Ver `apps/ui-spike/README.md`.
 - **F00a UI, seguridad sin ejecución:** dieciocho paneles acumulados; permisos e identidades sin autoridad, referencias A2/A3/A4/D17 y revisión offline de recuperación con bloqueos persistentes. 10 tests escritos, 252 acumulados no ejecutados. Sin credenciales, backup, restore ni borrado real. Ver `apps/ui-spike/README.md`.

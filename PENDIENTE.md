@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: navegación compacta compartida de los 20 paneles en 5 grupos, destinos del grupo activo y acceso rápido Ctrl/Cmd+K a búsqueda bilingüe con alias; Enter solo resultado único, toolbar contextual. Seis tests escritos, no ejecutados.
+- [ ] **Residual de navegación:** compilar candidatos y verificar foco, propagación Ctrl/Cmd+K, accesibilidad, overflow en ventanas pequeñas/DPI, navegación por teclado y aceptación visual; F00a/ADR-001 abiertos. Grupos y destinos iniciales provisionales.
+
 - [x] F00a UI: vigésimo panel Navegador, hasta 4 tabs offline con historial 8, navegación/refresh/cierre y separación web/preview, inspección de descriptores, diez políticas web y revisión revocable sin autoridad. Diez tests escritos, no ejecutados.
 - [ ] **Residual de navegador:** F11/F11b/F05/F09 y F00a abiertos; host WebView2 aislado lazy, perfiles, IPC sin bridge privilegiado, preview autenticado, egress/DNS/SSRF/redirects, permisos y contenido reales, automatización y pruebas Windows. No motor web, red, DOM, credenciales ni navegación real.
 

@@ -64,6 +64,15 @@ impl LibraryState {
     pub fn advance(&mut self)->bool {let Some(next)=self.revision.checked_add(1) else{return false;};self.revision=next;true}
     pub fn enter(&mut self) {let _=self.advance();}
     pub fn query(&self)->&str {&self.query}
+    pub fn open_navigation(&mut self)->bool {
+        if !self.advance(){return false;}
+        self.view=LibraryView::Navigation;self.detail=None;self.filter=LibraryFilter::All;self.scope=None;self.query.clear();true
+    }
+    pub fn unique_panel(&self,locale:Locale)->Option<Panel>{
+        if self.view!=LibraryView::Navigation||self.detail.is_some()||self.query.trim().is_empty(){return None;}
+        let mut matches=crate::PANELS.into_iter().filter(|&p|self.can_open(p,locale));
+        let first=matches.next()?;matches.next().is_none().then_some(first)
+    }
     pub fn token(&self)->Option<LibraryToken> {
         (self.revision!=u64::MAX && self.detail.is_none()).then_some(LibraryToken{revision:self.revision})
     }
@@ -104,11 +113,11 @@ impl LibraryState {
         }
     }
     fn navigable(panel:Panel)->bool {panel!=Panel::Library}
-    pub fn can_open(&self,panel:Panel,locale:Locale)->bool {
+    pub fn can_open(&self,panel:Panel,_locale:Locale)->bool {
         match self.detail {
             Some(LibraryDetail::Project(p))=>p.available() && matches!(panel,Panel::Explorer|Panel::Changes|Panel::Terminal|Panel::Chat),
             Some(LibraryDetail::Conversation(c))=>c.available() && panel==Panel::Chat,
-            None=>self.view==LibraryView::Navigation && Self::navigable(panel) && self.matches_query(panel.label(),locale.panel(panel)),
+            None=>self.view==LibraryView::Navigation && Self::navigable(panel) && crate::navigation::matches_panel(panel,&self.query),
         }
     }
     pub fn allowed(&self,command:LibraryCommand,locale:Locale)->bool {
@@ -179,7 +188,7 @@ impl LibraryState {
                     }
                 },
                 LibraryView::Navigation=>for panel in crate::PANELS {
-                    if self.can_open(panel,locale) {lines.push(LibraryLine::action(format!("{} · {}",locale.panel(panel),locale.description(panel)),LibraryCommand::Open(panel)));}
+                    if self.can_open(panel,locale) {lines.push(LibraryLine::action(format!("{} · {} · {}",locale.text(crate::NavGroup::for_panel(panel).label()),locale.panel(panel),locale.description(panel)),LibraryCommand::Open(panel)));}
                 },
             }
             let count=lines.len()-start;

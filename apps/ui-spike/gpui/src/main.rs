@@ -1,8 +1,8 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{VisualLine,VisualMark,Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{VisualLine,VisualMark,Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
-use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
+use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut};
 use gpui::{relative, size, WindowBounds};
 
 struct PaneList {
@@ -102,6 +102,10 @@ impl Shell {
             return;
         }
         if let Some(token)=self.model.library_token() {
+            if key==Key::Enter {
+                if let Some(action)=self.model.library_enter_action(token){if self.dispatch(action,cx){cx.stop_propagation();}}
+                return;
+            }
             let handled=match key {
                 Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.library_key(token,Key::Paste(&text))),
                 _=>self.model.library_key(token,key),
@@ -232,11 +236,12 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
     if enabled {
         button.tab_index(0).border_1().border_color(rgb(palette.control))
             .in_focus(move |s| s.border_color(rgb(palette.accent)))
-            .cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-            let _ = this.dispatch(action, cx);
-        })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx| {
+            .cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+            if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+        })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx| {
             if matches!(event.keystroke.key.as_str(),"enter"|"space") {
-                let _=this.dispatch(action,cx);cx.stop_propagation();
+                if this.dispatch(action,cx)&&action==Action::OpenNavigation{window.focus(&this.editor_focus);}
+                cx.stop_propagation();
             }
         }))
     } else { button }
@@ -476,18 +481,25 @@ impl Render for Shell {
         let prefs = self.model.preferences();
         let page = self.model.display();
         let panel = page.panel;
-        let nav = div().flex().gap(px(SPACE_SMALL)).p(px(SPACE))
-            .child(locale.text(Text::Workbench))
-            .children(PANELS.into_iter().map(|p| control(p.label(), locale.panel(p),
-                Action::Select(p), true, panel == p, palette, cx)));
-        let nav = if plan.top_navigation { nav.flex_row().flex_wrap().w_full().flex_none() }
-            else { nav.flex_col().w(px(f32::from(plan.nav_width))).flex_none() };
-        let toolbar = div().flex().gap(px(SPACE)).items_center().flex_wrap()
-            .child(control("previous", locale.text(Text::Previous), Action::Previous, page.can_previous(), false, palette, cx))
-            .child(control("next", locale.text(Text::Next), Action::Next, page.can_next(), false, palette, cx))
-            .child(control("refresh", locale.text(Text::Refresh), Action::Refresh, true, false, palette, cx))
-            .child(control("large-source", locale.text(Text::LargeFixture), Action::OpenLargeSource,
-                self.model.can_open_large_source(), false, palette, cx));
+        let groups=div().flex().gap(px(SPACE_SMALL))
+            .children(self.model.navigation_groups().into_iter().map(|(g,active)|
+                control(g.id(),locale.text(g.label()),Action::Select(g.landing()),!active,active,palette,cx)));
+        let groups=if plan.top_navigation{groups.flex_row().flex_wrap()}else{groups.flex_col()};
+        let destinations=div().flex().gap(px(SPACE_SMALL))
+            .children(self.model.navigation_panels().into_iter().map(|(p,active)|
+                control(p.label(),locale.panel(p),Action::Select(p),!active,active,palette,cx)));
+        let destinations=if plan.top_navigation{destinations.flex_row().flex_wrap()}else{destinations.flex_col()};
+        let nav=div().flex().flex_col().gap(px(SPACE_SMALL)).p(px(SPACE))
+            .child(control("nav-quick",locale.text(Text::NavQuick),Action::OpenNavigation,true,self.model.library_navigation_active(),palette,cx))
+            .child(groups).child(div().h(px(1.)).bg(rgb(palette.border))).child(destinations);
+        let nav=if plan.top_navigation{nav.w_full().flex_none()}else{nav.w(px(f32::from(plan.nav_width))).flex_none()};
+        let mut toolbar = div().flex().gap(px(SPACE_SMALL)).items_center().flex_wrap()
+            .child(control("refresh",locale.text(Text::Refresh),Action::Refresh,true,false,palette,cx));
+        if has_page_controls(panel){
+            toolbar=toolbar.child(control("previous",locale.text(Text::Previous),Action::Previous,page.can_previous(),false,palette,cx))
+                .child(control("next",locale.text(Text::Next),Action::Next,page.can_next(),false,palette,cx));
+        }
+        if has_large_fixture_control(panel){toolbar=toolbar.child(control("large-source",locale.text(Text::LargeFixture),Action::OpenLargeSource,self.model.can_open_large_source(),false,palette,cx));}
         let mut settings_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel==Panel::Settings {
             let mut sections=div().flex().flex_wrap().gap(px(SPACE_SMALL));
@@ -561,7 +573,7 @@ impl Render for Shell {
             if self.model.library_token().is_some() {
                 library_toolbar=library_toolbar.child(div().id("library-query").track_focus(&self.editor_focus).tab_index(0)
                     .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
-                    .child(locale.text(Text::LibrarySearch)).child(format!("{}│",self.model.library_query()))
+                    .child(locale.text(if self.model.library_navigation_active(){Text::NavSearchHint}else{Text::LibrarySearch})).child(format!("{}│",self.model.library_query()))
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
                     .on_key_down(cx.listener(Self::editor_key)));
             }
@@ -949,8 +961,12 @@ impl Render for Shell {
         let workspace = div().flex().flex_1().min_h_0().min_w_0().child(nav).child(body);
         let workspace = if plan.top_navigation { workspace.flex_col() } else { workspace.flex_row() };
         div().id("workbench-root").tab_group().flex().flex_col().size_full().bg(rgb(palette.canvas)).text_color(rgb(palette.text))
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
+                if quick_navigation_shortcut(&k.key,k.modifiers.control||k.modifiers.platform,k.modifiers.shift,k.modifiers.alt) {
+                    if this.dispatch(Action::OpenNavigation,cx){window.focus(&this.editor_focus);}
+                    cx.stop_propagation();return;
+                }
                 if k.key == "tab" && !k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt {
                     if k.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
                     cx.stop_propagation();
