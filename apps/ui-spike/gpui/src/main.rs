@@ -453,7 +453,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
                 let weak=entity.clone();
                 item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
                     .on_key_down(move |event:&KeyDownEvent,_,cx| {
-                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Audit{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Models{..}|Action::Audit{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
                             let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
                             cx.stop_propagation();
                         }
@@ -565,6 +565,10 @@ impl Render for Shell {
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
                     .on_key_down(cx.listener(Self::editor_key)));
             }
+        }
+        let mut models_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (id,label,action,selected) in self.model.model_controls() {
+            models_toolbar=models_toolbar.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Models)),action.is_some(),selected,palette,cx));
         }
         let mut agent_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for (id,label,action,selected) in self.model.agent_controls() {
@@ -888,6 +892,7 @@ impl Render for Shell {
             .child(visual_toolbar)
             .child(agent_toolbar)
             .child(library_toolbar)
+            .child(models_toolbar)
             .child(audit_toolbar)
             .child(tabs)
             .child(edits)

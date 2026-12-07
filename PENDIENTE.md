@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: panel de modelos con cuatro fichas sintéticas, filtro de archivo único/dividido, comparación de hasta dos y diferencia exacta de tamaños de ejemplo, solicitud offline de backend y contexto, revisión local revocable, EN/ES y guards de revisión. Siete tests escritos, no ejecutados.
+- [ ] **Residual de modelos:** catálogo GGUF real, manifests, integridad/licencias, importación/descarga/GC, autorización, presupuesto RAM/VRAM/KV y capacidades reales, ejecución/cancelación y aceptación UI. F02/F03 y F00a abiertos; no se carga ni instala nada.
+
 - [x] F00a UI: decimotercer panel de auditoría con 12 eventos sintéticos/2 ejecuciones, secuencia/correlación validada, filtros por run/categoría/atención, búsqueda y paginación, detalle y copia acotada de metadatos sin datos reales. Siete tests escritos, no ejecutados.
 - [ ] **Residual de auditoría:** event store real, identidad/orden/deduplicación/reconciliación, redacción y retención, paginación persistente, tiempos/métricas, exportaciones autorizadas, diagnósticos reales y aceptación UI. F01c/F25c abiertos; no replay ni reparación.
 
