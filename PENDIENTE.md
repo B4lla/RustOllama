@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: decimoctavo panel Seguridad, cinco permisos y cuatro categorías de identidad con detalle de requisitos y estado desconocido, escenarios backup/restore/borrado con bloqueos explícitos, revisión local de tres elementos y política A2/A3/A4/D17 sin aplicar. Diez tests escritos, no ejecutados.
+- [ ] **Residual de seguridad:** F01/F05/F10/F12 y F00a abiertos; identidad y ACL reales, autenticación IPC, broker/grants/revocación, vault, backups cifrados, restore y tombstones, GC/retención, auditoría y aceptación. Ninguna revisión concede permisos ni ejecuta operaciones.
+
 - [x] F00a UI: decimoséptimo panel Rendimiento, 7 registros sintéticos, comparación por clave/cache/fase y exclusiones explícitas, presupuesto por pool separado con aritmética comprobada y márgenes/déficit, borrador local/distribuido, diagnóstico sin atribución causal y revisión offline. Diez tests escritos, no ejecutados.
 - [ ] **Residual de rendimiento:** F02a/F20/F21/F21a y F00a abiertos; collector confiable, benchmarks repetidos/medidos, claves/evidencia de calidad, ranking/admisión/leases reales, telemetría y diagnóstico causal, integración daemon/runtime y aceptación UI. No mediciones ni reservas reales.
 
