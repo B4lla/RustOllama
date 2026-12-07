@@ -730,12 +730,9 @@ impl Render for Shell {
                         }))));
             }
         }
-        if panel == Panel::Source {
-            let active = self.model.tabs().into_iter().find(|tab| tab.active).map(|tab| tab.id);
-            let others = active.and_then(|id|self.model.close_request_action(CloseScope::Others(id)));
-            tabs = tabs.child(optional_control("close-others",locale.text(Text::CloseOthers),others,false,palette,cx))
-                .child(optional_control("close-all-tabs",locale.text(Text::CloseAllTabs),
-                    self.model.close_request_action(CloseScope::AllTabs),false,palette,cx));
+        let mut tab_controls = div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for spec in self.model.tab_controls() {
+            tab_controls = tab_controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
         }
         let mut edits = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         for (id, label, command) in [
@@ -896,11 +893,12 @@ impl Render for Shell {
             .child(self.model.window_notice());
         let mut close_review = div().flex().flex_col().gap(px(SPACE_SMALL));
         if self.model.close_review_scope().is_some() {
+            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for spec in self.model.close_review_controls() {
+                controls=controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
+            }
             close_review = close_review.child(self.model.close_review_summary())
-                .child(self.model.close_review_tabs().join(" · "))
-                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL))
-                    .child(optional_control("close-cancel",locale.text(Text::CloseCancel),self.model.close_cancel_action(),false,palette,cx))
-                    .child(optional_control("close-confirm",locale.text(Text::CloseConfirm),self.model.close_confirm_action(),false,palette,cx)));
+                .child(self.model.close_review_tabs().join(" · ")).child(controls);
         }
         let mut layout_tools = div().flex().flex_wrap().gap(px(SPACE_SMALL));
         if self.model.layout_tools_visible() {
@@ -921,6 +919,7 @@ impl Render for Shell {
             .children((panel==Panel::Library).then_some(library_toolbar))
             .children((panel==Panel::Audit).then_some(audit_toolbar))
             .child(tabs)
+            .child(tab_controls)
             .child(edits)
             .child(keyboard_editor)
             .child(search)

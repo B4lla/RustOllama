@@ -385,6 +385,19 @@ impl Tabs {
         self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new() });
         Ok(())
     }
+    pub fn adjacent(&self, id: u64, forward: bool) -> Option<u64> {
+        let i = self.entries.iter().position(|tab|tab.id==id)?;
+        let j = if forward { i.checked_add(1)? } else { i.checked_sub(1)? };
+        self.entries.get(j).map(|tab|tab.id)
+    }
+    /// Reordering does not recreate a tab or change its content revision.
+    pub fn move_adjacent(&mut self, id:u64, neighbor:u64, forward:bool) -> bool {
+        if self.adjacent(id,forward)!=Some(neighbor) { return false; }
+        let Some(i)=self.entries.iter().position(|tab|tab.id==id) else {return false;};
+        let Some(j)=self.entries.iter().position(|tab|tab.id==neighbor) else {return false;};
+        self.entries.swap(i,j);
+        true
+    }
     /// Exact current identities and revisions; no buffer text is copied.
     pub fn revisions(&self) -> Vec<(SourceToken, bool)> {
         self.entries.iter().map(|tab| (tab.token(), tab.dirty())).collect()

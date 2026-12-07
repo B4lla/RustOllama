@@ -222,6 +222,8 @@ pub enum Action {
     OpenLargeSource,
     SelectTab(u64), CloseTab(u64),
     RequestClose(CloseScope), ConfirmClose(u64), CancelClose(u64),
+    StepTab { from:u64, to:u64, forward:bool },
+    MoveTab { id:u64, neighbor:u64, forward:bool },
     Edit { tab: u64, revision: u64, command: EditCommand },
     Find { token: SourceToken, query: FixtureQuery },
     MatchStep { token: SourceToken, generation: u64, selected: usize, forward: bool },
@@ -706,6 +708,13 @@ impl Model {
         false
     }
     pub fn close_review_scope(&self) -> Option<CloseScope> { self.close_review.as_ref().map(|r| r.scope) }
+    pub fn close_review_controls(&self) -> Vec<ControlSpec> {
+        if self.close_review.is_none() { return Vec::new(); }
+        vec![
+            ("close-cancel",Text::CloseCancel,self.close_cancel_action(),false).into(),
+            ("close-confirm",Text::CloseConfirm,self.close_confirm_action(),false).into(),
+        ]
+    }
     pub fn close_cancel_action(&self) -> Option<Action> {
         Some(Action::CancelClose(self.close_review.as_ref()?.id))
     }
@@ -2003,6 +2012,25 @@ impl Model {
         });
     }
     pub fn tabs(&self) -> Vec<TabView> { self.tabs.views(self.source) }
+    pub fn tab_navigation_action(&self, forward:bool, reorder:bool) -> Option<Action> {
+        if self.display.panel!=Panel::Source || self.display.loading { return None; }
+        let id=self.tabs.get(self.source)?.id;
+        let neighbor=self.tabs.adjacent(id,forward)?;
+        Some(if reorder { Action::MoveTab{id,neighbor,forward} }
+             else { Action::StepTab{from:id,to:neighbor,forward} })
+    }
+    pub fn tab_controls(&self) -> Vec<ControlSpec> {
+        if self.display.panel!=Panel::Source || self.tabs.get(self.source).is_none() {return Vec::new();}
+        let active=self.tabs.get(self.source).map(|t|t.id);
+        vec![
+            ("tab-prev",Text::TabPrevious,self.tab_navigation_action(false,false),false).into(),
+            ("tab-next",Text::TabNext,self.tab_navigation_action(true,false),false).into(),
+            ("tab-left",Text::TabMoveLeft,self.tab_navigation_action(false,true),false).into(),
+            ("tab-right",Text::TabMoveRight,self.tab_navigation_action(true,true),false).into(),
+            ("close-others",Text::CloseOthers,active.and_then(|id|self.close_request_action(CloseScope::Others(id))),false).into(),
+            ("close-all-tabs",Text::CloseAllTabs,self.close_request_action(CloseScope::AllTabs),false).into(),
+        ]
+    }
     pub fn editor_notice(&self) -> String { self.notice.map_or_else(String::new, |notice| notice.render(Locale::En)) }
     pub fn source_token(&self) -> Option<SourceToken> {
         if self.display.panel != Panel::Source || self.display.error.is_some() || self.display.loading { return None; }
@@ -2476,6 +2504,17 @@ impl Model {
             }
             Action::Select(panel) if panel != self.display.panel =>
                 (panel, if panel == Panel::Explorer { self.explorer_start } else if panel == Panel::Source { self.tabs.get(self.source).map_or(0, |t| t.start) } else { 0 }),
+            Action::StepTab { to,forward,.. } => {
+                if self.tab_navigation_action(forward,false)!=Some(action) {return false;}
+                let Some(source)=self.tabs.source_for(to) else {return false;};
+                self.source=source;
+                (Panel::Source,self.tabs.get(source).map_or(0,|t|t.start))
+            }
+            Action::MoveTab { id,neighbor,forward } => {
+                if self.tab_navigation_action(forward,true)!=Some(action) || !self.tabs.move_adjacent(id,neighbor,forward) {return false;}
+                self.close_review=None;
+                return true;
+            }
             Action::SelectTab(id) if self.display.panel == Panel::Source => {
                 let Some(source) = self.tabs.source_for(id) else { return false; };
                 self.source = source;
@@ -2556,6 +2595,12 @@ impl Model {
         // Any physical page change or refresh supersedes a pending search.
         // Accepted results clear their pending key before requesting a page.
         self.cancel_history_search();
+        // A review cannot revive after navigating away and back to the same
+        // panel/active tab. Content revisions independently guard direct edits.
+        let active=self.tabs.get(self.source).map(|t|t.id);
+        if self.close_review.as_ref().is_some_and(|r|r.snapshot.panel!=panel || r.snapshot.active!=active) {
+            self.close_review=None;
+        }
         if panel==Panel::Audit && (refresh || self.display.panel!=Panel::Audit){self.audit.enter();}
         if panel==Panel::Browser && (refresh || self.display.panel!=Panel::Browser) {self.browser.enter();}
         if panel!=Panel::Browser {self.browser.dismiss_review();}
@@ -5224,6 +5269,9 @@ mod tests {
         let confirm = m.close_confirm_action().ok_or_else(|| invalid("confirm"))?;
         assert!(m.dispatch(Action::Select(Panel::Overview)));
         assert!(!m.dispatch(confirm));
+        assert!(m.dispatch(Action::Select(Panel::Source)));
+        assert!(m.close_review_scope().is_none());
+        assert!(!m.dispatch(confirm));
         assert!(m.tabs()[0].dirty);
         Ok(())
     }
@@ -5256,7 +5304,8 @@ mod tests {
 
     #[test]
     fn window_close_requires_explicit_review_for_hidden_editor_and_chat_drafts() -> io::Result<()> {
-        let (_temp, mut m) = split_fixture()?;
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
         let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("edit"))?;
         assert!(m.dispatch(edit));
         assert!(m.dispatch(Action::Select(Panel::Chat)));
@@ -5279,6 +5328,62 @@ mod tests {
         assert!(m.tabs()[0].dirty); // native effect, not a destructive model mutation
         let mut child = m.fork_window()?;
         assert!(child.request_window_close());
+        Ok(())
+    }
+
+    #[test]
+    fn tab_order_and_navigation_preserve_dirty_buffer_split_and_revision() -> io::Result<()> {
+        let (_temp, mut m)=split_fixture()?;
+        let first=m.tabs()[0].id;
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::OpenFile{folder:0,file:1}));
+        let second=m.tabs()[1].id;
+        let edit=m.editor_action(EditCommand::Comment).ok_or_else(||invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        let rows=Arc::clone(&m.display().rows);
+        let move_left=m.tab_navigation_action(false,true).ok_or_else(||invalid("move"))?;
+        assert!(m.dispatch(Action::RequestClose(CloseScope::AllTabs)));
+        let old=m.close_confirm_action().ok_or_else(||invalid("review"))?;
+        assert!(m.dispatch(move_left));
+        assert_eq!(m.tabs().iter().map(|t|t.id).collect::<Vec<_>>(),vec![second,first]);
+        assert_eq!(m.source_token(),Some(token));
+        assert!(Arc::ptr_eq(&rows,&m.display().rows));
+        assert!(!m.dispatch(move_left));
+        assert!(!m.dispatch(old));
+        assert!(m.tabs()[0].dirty && m.tabs()[0].active);
+        let next=m.tab_navigation_action(true,false).ok_or_else(||invalid("next"))?;
+        assert!(m.dispatch(next));
+        assert_eq!(m.source_token().map(|t|t.tab),Some(first));
+        assert!(!m.dispatch(next));
+        let previous=m.tab_navigation_action(false,false).ok_or_else(||invalid("previous"))?;
+        assert!(m.dispatch(previous));
+        assert_eq!(m.source_token(),Some(token));
+        assert!(m.split_axis().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_skill_drafts_require_window_review_and_cancel_preserves_them() -> io::Result<()> {
+        let (_temp, mut m)=split_fixture()?;
+        assert!(m.dispatch(Action::Select(Panel::Studio)));
+        let inspect=m.studio_action(StudioCommand::Inspect(StudioItem::Review)).ok_or_else(||invalid("inspect"))?;
+        assert!(m.dispatch(inspect));
+        let token=m.studio_token().ok_or_else(||invalid("token"))?;
+        assert!(m.studio_key(token,Key::Insert("extra")));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(!m.request_window_close());
+        assert!(m.close_review_summary().contains(m.text(Text::CloseSkillDrafts)));
+        let Some(Action::ConfirmClose(id))=m.close_confirm_action() else {return Err(invalid("review"));};
+        let cancel=m.close_cancel_action().ok_or_else(||invalid("cancel"))?;
+        assert!(m.dispatch(cancel));
+        assert!(m.studio.any_dirty());
+        assert!(!m.confirm_window_close(id));
+        assert!(!m.request_window_close());
+        let Some(Action::ConfirmClose(next))=m.close_confirm_action() else {return Err(invalid("review"));};
+        assert_ne!(id,next);
+        assert!(m.confirm_window_close(next));
         Ok(())
     }
 

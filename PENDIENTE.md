@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: navegación anterior/siguiente y reordenación adyacente de pestañas mediante proyección tipada común; conserva revisión, buffer dirty, split y página. Revisión de cierre invalidada al cambiar panel/activo/orden, controles de confirmación ligados al ID mostrado en ambos candidatos; dos tests nuevos y dos tests anteriores corregidos/reforzados, no ejecutados.
+- [ ] **Residual de pestañas:** validar foco, wrapping y desplazamiento real, atajos nativos y reordenación visual; drag/drop, transferencia entre ventanas, persistencia de documentos y recovery siguen abiertos.
+
 - [x] F00a UI: revisión destructiva compartida para cerrar pestaña dirty, otras/todas y descartar buffer activo; lista de afectados, revisiones exactas, confirmación de un uso, cancelación, cierre por lote atómico y reconciliación de selección/split. Cierre explícito de ventana considera pestañas, borrador chat y skills; callback de veto GPUI escrito; Floem sólo cierre interno protegido con aviso. Cinco tests escritos, no ejecutados.
 - [ ] **Residual de cierre:** validar callback GPUI real, controles/teclado/DPI y liberación de ventana. Floem 0.2.0 no ofrece veto de CloseRequested en API publicada; cierre del sistema sigue sin protección, resolver en ADR-001 antes de uso real. Sin guardado, recuperación de cambios, IME pendiente ni garantías ante terminación de proceso. F00a abierto.
 

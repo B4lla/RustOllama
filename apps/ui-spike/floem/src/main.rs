@@ -714,20 +714,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             )).style(|s| s.column_gap(SPACE_SMALL as f64))
         },
     ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap));
-    let tab_batch = h_stack((
-        button(label(move ||model.with(|m|m.text(Text::CloseOthers))))
-            .keyboard_navigable().disabled(move ||model.with(|m|m.tabs().len()<2 || m.display().panel!=Panel::Source))
-            .action(move || {
-                let action = model.with(|m|m.tabs().into_iter().find(|t|t.active)
-                    .and_then(|t|m.close_request_action(CloseScope::Others(t.id))));
-                if let Some(action)=action {ui.dispatch(action);}
-            }),
-        button(label(move ||model.with(|m|m.text(Text::CloseAllTabs))))
-            .keyboard_navigable().disabled(move ||model.with(|m|m.close_request_action(CloseScope::AllTabs).is_none()))
-            .action(move || {
-                if let Some(action)=model.with(|m|m.close_request_action(CloseScope::AllTabs)){ui.dispatch(action);}
-            }),
-    )).style(move |s|if model.with(|m|m.display().panel==Panel::Source){s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let tab_batch = dyn_stack(
+        move ||model.with(Model::tab_controls),|spec|*spec,
+        move |spec|optional_control(spec,ui),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let edit_button = |name: Text, command| button(label(move || model.with(|m| m.text(name)))).action(move || {
         if let Some(action) = model.with(|m| m.editor_action(command)) { ui.dispatch(action); }
     }).disabled(move || model.with(|m| m.editor_action(command).is_none())).style(move |s| {
@@ -1218,10 +1208,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         v_stack((
             label(move ||model.with(Model::close_review_summary)),
             label(move ||model.with(|m|m.close_review_tabs().join(" · "))),
-            h_stack((
-                search_button(Text::CloseCancel,Model::close_cancel_action,ui),
-                search_button(Text::CloseConfirm,Model::close_confirm_action,ui),
-            )).style(|s|s.column_gap(SPACE_SMALL as f64)),
+            dyn_stack(
+                move ||model.with(Model::close_review_controls),|spec|*spec,
+                move |spec|optional_control(spec,ui),
+            ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
         )).style(move |s|if model.with(|m|m.close_review_scope().is_some()){s.padding(SPACE_SMALL as f64)}else{s.hide()}),
         layout_summary,
         layout_tools,
