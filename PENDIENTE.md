@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: separación del modelo común en diez módulos privados por responsabilidad y archivo de pruebas independiente; conserva ownership, dispatch, rutas de tests y API prevista; comparación estática de cuerpos, no ejecución.
+- [ ] **Residual de arquitectura:** compilar y validar resolución de nombres, visibilidad, pruebas y API; separar ownership en subestados sólo cuando haya evidencia y necesidad, sin duplicar autoridades.
+
 - [x] F00a UI: navegación rápida por flechas/Inicio/Fin con selección explícita y sin wrap, Intro sólo selección o resultado único, Esc limpia y vuelve al panel previo, botón de retorno con revisión; conserva tabs dirty y marca foco. Tres tests escritos, no ejecutados.
 - [ ] **Residual de accesibilidad:** validar teclado/foco/scroll natural Floem y lector de pantalla; retorno no es restauración de caché, consulta ni scroll transitorio.
 
