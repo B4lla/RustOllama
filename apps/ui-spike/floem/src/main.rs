@@ -16,7 +16,7 @@ use floem::kurbo::Point;
 use floem::style::FlexWrap;
 use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP, CloseScope};
 use floem::window::WindowId;
-use ai_ui_spike_common::{CopySpec,ChatToken,tab_navigation_shortcut};
+use ai_ui_spike_common::{CopySpec,ChatToken,tab_navigation_shortcut,flat_page_width,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -142,17 +142,8 @@ impl VirtualVector<ai_ui_spike_common::Row> for VirtualRows {
 }
 // Short, flat fixture rows have an explicit fixed-height layout. This is
 // a laboratory contract to validate at real DPI and font settings.
-fn fixed_rows(model: &Model) -> bool {
-    matches!(model.display().panel, Panel::Explorer | Panel::Terminal | Panel::Changes)
-        && !(model.display().panel == Panel::Changes && model.diff_mode() == DiffMode::SideBySide)
-        && !model.display().rows.is_empty()
-        && model.display().rows.iter().all(|r| r.text.chars().count() <= 100
-            && r.text.chars().all(|c| (c.is_ascii() && !c.is_control()) || matches!(c, '▸' | '▾')))
-}
-fn fixed_width(model: &Model) -> f64 {
-    let count = model.display().rows.iter().map(|r| r.text.chars().count()).max().unwrap_or(0);
-    (count as f64 * 12. + 32.).max(200.)
-}
+fn fixed_rows(model:&Model)->bool{flat_page_width(model.presentation_display()).is_some()}
+fn fixed_width(model:&Model)->f64{f64::from(flat_page_width(model.presentation_display()).unwrap_or(200))}
 
 // The page Arc is shared. Only the items requested by VirtualStack are
 // cloned, with the same explicit geometry used by the row renderer.
@@ -190,10 +181,15 @@ fn sized_rows(model: &Model, secondary: bool) -> SizedRows {
     SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode,chat_token,chat_picks }
 }
 fn landing_target(model: RwSignal<Model>, secondary: bool) -> impl Fn() -> Option<Point> {
-    let tracker = RefCell::new(PageLanding::default());
+    let tracker=RefCell::new(ViewportLanding::default());
     move || {
-        let landing = model.with(|m| tracker.borrow_mut().observe(pane(m, secondary)));
-        landing.map(|landing| Point::new(0., if landing == Landing::Bottom { 1_000_000_000. } else { 0. }))
+        let intent=model.with(|m|tracker.borrow_mut().observe(pane(m,secondary),m.chat_mode(),
+            if secondary{None}else{m.primary_focus_row()}));
+        intent.map(|intent|Point::new(0.,match intent{
+            ScrollIntent::Top=>0.,
+            ScrollIntent::Bottom=>1_000_000_000.,
+            ScrollIntent::Offset(y)=>f64::from(y),
+        }))
     }
 }
 
@@ -277,7 +273,8 @@ fn terminal_spans(spans: Vec<TerminalSpan>, action: Option<Action>, ui: ReadUi, 
     }).style(move |s| {
         let p = model.with(|m| m.palette());
         let s = s.flex_row().background(color(p.surface));
-        let s = if fixed { s.height(32.).min_height(32.).max_height(32.) } else { s.padding(SPACE as f64) };
+        let h=f64::from(FLAT_ROW_HEIGHT);
+        let s = if fixed { s.height(h).min_height(h).max_height(h) } else { s.padding(SPACE as f64) };
         if selected || matched { s.border(1.).border_color(color(p.accent)) } else { s }
     })
 }
@@ -983,7 +980,12 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
                 return v_stack((view,)).style(|s|s.padding(SPACE as f64).width_full()).into_any();
             }
             if let Some(pair) = row.diff_pair {
-                h_stack((diff_cell(pair.old, model), diff_cell(pair.new, model))).style(|s| s.width_full().min_width(0.)).into_any()
+                let index=row.index;
+                h_stack((diff_cell(pair.old, model), diff_cell(pair.new, model))).style(move |s|{
+                    let p=model.with(Model::palette);
+                    let focused=model.with(|m|m.diff_focus_row().and_then(|i|m.presentation_display().rows.get(i)).is_some_and(|r|r.index==index));
+                    s.width_full().min_width(0.).border(1.).border_color(color(if focused{p.accent}else{p.border}))
+                }).into_any()
             } else if let Some(code) = row.code {
                 code_line(code, row.fold_action, row.action, ui, false).into_any()
             } else if let Some(action) = row.action.filter(|_| row.terminal.is_none()) {
@@ -1014,7 +1016,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(|s| s.flex_col().width_full());
     let fixed = virtual_stack(
         VirtualDirection::Vertical,
-        VirtualItemSize::Fixed(Box::new(|| 32.)),
+        VirtualItemSize::Fixed(Box::new(|| f64::from(FLAT_ROW_HEIGHT))),
         move || model.with(|m| VirtualRows { rows: if fixed_rows(m) { Arc::clone(&m.presentation_display().rows) } else { Arc::new(Vec::new()) } }),
         |row| row.clone(),
         move |row| {
@@ -1025,10 +1027,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             let action = row.action;
             let spans = terminal.unwrap_or_default();
             if action.is_some() && spans.is_empty() {
-                button(text).action(move || { if let Some(action) = action { ui.dispatch(action); } })
+                button(text).keyboard_navigable().action(move || { if let Some(action) = action { ui.dispatch(action); } })
                     .style(move |s| {
                         let p = model.with(|m| m.palette());
-                        s.height(32.).min_height(32.).max_height(32.).padding(SPACE_SMALL as f64)
+                        s.height(f64::from(FLAT_ROW_HEIGHT)).min_height(f64::from(FLAT_ROW_HEIGHT)).max_height(f64::from(FLAT_ROW_HEIGHT)).padding(SPACE_SMALL as f64)
                             .background(color(p.surface)).color(color(p.text))
                     }).into_any()
             } else if !spans.is_empty() {
@@ -1043,7 +1045,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
                         _ => (p.surface, p.text),
                     };
                     let focused = model.with(|m| m.diff_focus_row().and_then(|i| m.presentation_display().rows.get(i)).is_some_and(|r| r.index == index));
-                    let s = s.height(32.).min_height(32.).max_height(32.).padding(SPACE_SMALL as f64)
+                    let s = s.height(f64::from(FLAT_ROW_HEIGHT)).min_height(f64::from(FLAT_ROW_HEIGHT)).max_height(f64::from(FLAT_ROW_HEIGHT)).padding(SPACE_SMALL as f64)
                         .background(color(bg)).color(color(fg));
                     if focused { s.border(1.).border_color(color(p.accent)) } else { s }
                 }).into_any()

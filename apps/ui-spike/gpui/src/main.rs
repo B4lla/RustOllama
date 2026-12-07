@@ -486,6 +486,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
         let Some(row) = rows.get(index) else { return div().into_any_element(); };
         if let Some(pair) = &row.diff_pair {
             return div().id(("fixture-pair", row.index)).flex().min_w_0()
+                .border_b_1().border_color(rgb(if focus==Some(index){palette.accent}else{palette.border}))
                 .child(diff_cell(pair.old.as_ref(), palette)).child(diff_cell(pair.new.as_ref(), palette)).into_any_element();
         }
         let (bg, fg) = match row.diff.map(|d| d.kind) {
@@ -824,7 +825,7 @@ impl Render for Shell {
                 .child(div().flex_1().child(locale.text(Text::DiffAfter))))
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
-            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row()).or_else(|| self.model.chat_focus_row()),
+            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.primary_focus_row(),
             page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.chat_token(),
             page.rows.iter().map(|r|if r.chat.is_some(){self.model.chat_pick(r.index)}else{None}).collect()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };

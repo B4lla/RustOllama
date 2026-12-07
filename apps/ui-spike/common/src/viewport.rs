@@ -3,6 +3,7 @@
 use crate::{ChatMode, Display, Panel, Row, PAGE_SIZE};
 
 pub const SOURCE_ROW_HEIGHT: u32 = 36;
+pub const FLAT_ROW_HEIGHT:u32=32;
 pub const RAW_HEADER_HEIGHT: u32 = 36;
 pub const RAW_LINE_HEIGHT: u32 = 24;
 pub const RAW_PADDING: u32 = 8;
@@ -72,6 +73,69 @@ pub fn virtual_page_width(page: &Display, mode: ChatMode) -> Option<u32> {
     })
 }
 
+/// Fixed geometry is valid only for the actual projected rows, not their
+/// unprojected physical page. In particular a paired diff or localized
+/// folded marker may require the natural-layout fallback.
+pub fn flat_page_width(page:&Display)->Option<u32>{
+    if page.loading||page.error.is_some()||page.rows.is_empty()||page.rows.len()>PAGE_SIZE
+        || !matches!(page.panel,Panel::Explorer|Panel::Terminal|Panel::Changes){return None;}
+    let mut width=0usize;
+    for row in page.rows.iter(){
+        if row.diff_pair.is_some()||row.code.is_some()||row.chat.is_some(){return None;}
+        if !row.text.chars().all(|c|(c.is_ascii()&&!c.is_control())||matches!(c,'▸'|'▾')){return None;}
+        let count=row.text.chars().count();
+        if count>100{return None;}
+        width=width.max(count);
+    }
+    Some((width as u32*12+48).max(200))
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ViewportGeometry{Flat{width:u32},Sized{width:u32},Natural}
+impl ViewportGeometry{
+    pub fn for_page(page:&Display,mode:ChatMode)->Self{
+        if let Some(width)=flat_page_width(page){Self::Flat{width}}
+        else if let Some(width)=virtual_page_width(page,mode){Self::Sized{width}}
+        else{Self::Natural}
+    }
+    /// Exact logical offset for the explicit laboratory geometry, never an
+    /// estimate for naturally wrapped text. Row index is projected, not physical.
+    pub fn offset(self,page:&Display,mode:ChatMode,index:usize)->Option<u32>{
+        if index>=page.rows.len(){return None;}
+        match self{
+            Self::Flat{..}=>u32::try_from(index).ok()?.checked_mul(FLAT_ROW_HEIGHT),
+            Self::Sized{..}=>page.rows[..index].iter().try_fold(0u32,|offset,row|
+                offset.checked_add(row_geometry(row,page.panel,mode)?.height)),
+            Self::Natural=>None,
+        }
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ScrollIntent{Top,Bottom,Offset(u32)}
+#[derive(Default)]
+pub struct ViewportLanding{
+    page:PageLanding,
+    // Focus identity includes the accepted physical row, not just its ordinal.
+    focus:Option<(Panel,Option<String>,usize,usize,usize,u32)>,
+}
+impl ViewportLanding{
+    pub fn observe(&mut self,page:Option<&Display>,mode:ChatMode,focus:Option<usize>)->Option<ScrollIntent>{
+        let landing=self.page.observe(page);
+        let Some(p)=page.filter(|p|!p.loading&&p.error.is_none()&&!p.rows.is_empty())else{
+            self.focus=None;
+            return None;
+        };
+        let target=focus.and_then(|i|{
+            let row=p.rows.get(i)?;
+            let y=ViewportGeometry::for_page(p,mode).offset(p,mode,i)?;
+            Some((p.panel,p.source_name.clone(),p.start,row.index,i,y))
+        });
+        if target!=self.focus||landing.is_some(){
+            self.focus=target;
+            if let Some((_,_,_,_,_,y))=&self.focus{return Some(ScrollIntent::Offset(*y));}
+        }
+        landing.map(|l|match l{Landing::Top=>ScrollIntent::Top,Landing::Bottom=>ScrollIntent::Bottom})
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landing { Top, Bottom }
 
@@ -152,6 +216,52 @@ mod tests {
         assert!(row_geometry(&row, Panel::Chat, ChatMode::Rendered).is_none());
         row.chat = Some(ChatMessage::new(ChatRole::User, "a\tb")?);
         assert!(row_geometry(&row, Panel::Chat, ChatMode::Source).is_none());
+        Ok(())
+    }
+    #[test]
+    fn flat_geometry_uses_projected_rows_and_rejects_wrapping_or_paired_data()->io::Result<()>{
+        let mut p=page(Panel::Changes,0)?;
+        p.rows=Arc::new(vec![plain_row(0," short".into())?,plain_row(9,"+changed".into())?]);
+        let g=ViewportGeometry::for_page(&p,ChatMode::Rendered);
+        assert!(matches!(g,ViewportGeometry::Flat{..}));
+        assert_eq!(g.offset(&p,ChatMode::Rendered,1),Some(FLAT_ROW_HEIGHT));
+        let mut rows=p.rows.as_ref().clone();
+        rows[0].text="… hidden context".into();
+        p.rows=Arc::new(rows);
+        assert_eq!(ViewportGeometry::for_page(&p,ChatMode::Rendered),ViewportGeometry::Natural);
+        assert!(flat_page_width(&p).is_none());
+        Ok(())
+    }
+    #[test]
+    fn focus_offsets_override_page_landing_without_reissuing_on_unrelated_updates()->io::Result<()>{
+        let mut p=page(Panel::Terminal,0)?;
+        p.rows=Arc::new((0..4).map(|i|plain_row(i,format!("line {i}"))).collect::<io::Result<Vec<_>>>()?);
+        let mut tracker=ViewportLanding::default();
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,Some(2)),Some(ScrollIntent::Offset(64)));
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,Some(2)),None);
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,Some(3)),Some(ScrollIntent::Offset(96)));
+        p.loading=true;
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,Some(3)),None);
+        p.loading=false;
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,Some(3)),Some(ScrollIntent::Offset(96)));
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,None),None);
+        assert_eq!(tracker.observe(None,ChatMode::Rendered,None),None);
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,None),Some(ScrollIntent::Top));
+        Ok(())
+    }
+    #[test]
+    fn sized_chat_focus_sums_prior_variable_heights_and_natural_falls_back()->io::Result<()>{
+        let mut p=page(Panel::Chat,0)?;
+        let mut a=plain_row(0,"a".into())?;
+        a.chat=Some(ChatMessage::new(ChatRole::User,"a\nb")?);
+        let mut b=plain_row(1,"b".into())?;
+        b.chat=Some(ChatMessage::new(ChatRole::Assistant,"b")?);
+        p.rows=Arc::new(vec![a,b]);
+        let mut tracker=ViewportLanding::default();
+        let y=RAW_HEADER_HEIGHT+2*RAW_LINE_HEIGHT+2*RAW_PADDING;
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Source,Some(1)),Some(ScrollIntent::Offset(y)));
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Rendered,Some(1)),None);
+        assert_eq!(tracker.observe(Some(&p),ChatMode::Source,Some(1)),Some(ScrollIntent::Offset(y)));
         Ok(())
     }
     #[test]

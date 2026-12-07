@@ -94,7 +94,7 @@ pub use chat_review::{ChatScope, ChatToken, ChatCommand,ChatSelectionToken,ChatS
 use chat_review::{ChatReview,ChatSelection};
 mod source_index;
 mod viewport;
-pub use viewport::{RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, SOURCE_ROW_HEIGHT, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING};
+pub use viewport::{RowGeometry,row_geometry,virtual_page_width,flat_page_width,ViewportGeometry,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT,raw_lines,PageLanding,Landing,SOURCE_ROW_HEIGHT,RAW_HEADER_HEIGHT,RAW_LINE_HEIGHT,RAW_PADDING};
 use source_index::SourceIndex;
 mod read_queue;
 pub use read_queue::{ReadRequest, ReadCompletion};
@@ -1936,6 +1936,21 @@ impl Model {
         format!("{} {}/{} · {} · +{} / −{} · {} {}", self.text(Text::DiffFiles), index+1,
             self.diff_file_count(), file.name(), file.summary.added, file.summary.removed,
             file.summary.hunks, self.text(Text::Hunks))
+    }
+    pub fn primary_focus_row(&self)->Option<usize>{
+        match self.display.panel{
+            Panel::Chat=>self.chat_focus_row(),
+            Panel::Changes=>self.diff_focus_row(),
+            Panel::Terminal=>self.terminal_focus_row(),
+            Panel::Source=>{
+                self.source_token()?;
+                // Explicit goto/find sets selected_line. Otherwise do not
+                // force scroll merely because ordinary typing moves a caret.
+                let line=self.tabs.get(self.source)?.selected_line?.checked_sub(1)?;
+                self.display.rows.iter().position(|r|r.index==line)
+            }
+            _=>None,
+        }
     }
     pub fn diff_focus_row(&self) -> Option<usize> {
         self.diff_copy_token()?;

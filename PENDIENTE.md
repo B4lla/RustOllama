@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: geometría común de filas planas sobre proyección real, landing por foco físico/proyectado y offsets lógicos de filas fijas/variables explícitas, sin repetir scroll en estado igual; foco primario común y marcado de diff pareado; navegación teclado filas fijas. Tres tests escritos, no ejecutados.
+- [ ] **Residual de viewport:** verificar entrega de offsets Floem y GPUI, DPI, wrapping, scroll natural enriquecido, continuidad entre páginas y métricas; no afirmar scroll exacto en layout natural.
+
 - [x] F00a UI: copia exacta de diff de archivo completo y fragmento hunk con tokens de foco/página/generación; mantiene CRLF, preámbulo soportado y marcador final; ordinal hunk. Separa reset búsqueda chat/selección y limpia rango terminal por fallo de worker; tres tests escritos y uno reforzado, no ejecutados.
 - [ ] **Residual de copia diff:** validar portapapeles máximo y foco/scroll en ambos candidatos; hunk copiado es fragmento, no parche autorizado ni aplicación real.
 
