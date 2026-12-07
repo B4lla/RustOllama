@@ -242,6 +242,14 @@ Small editable Rust fixtures now retain lexical brace folds spanning physical pa
 
 The two toolkits now share typed editor, search, split and reveal-source control projections with stable IDs, current optional actions and selected state. Find and go-to-line open the existing bounded draft input explicitly; toolkit adapters request editor focus. Floem no longer computes edit/search/split actions from potentially newer model state in the displayed primary controls. Secondary paging, native keyboard/IME widgets and row renderers are unchanged. Four new common tests written (309 accumulated including one Unix-only), one existing cross-page test adapted; none executed. Real focus, scroll, layout, code lexer/AST, selection behavior and performance remain acceptance gates. No dependencies or save/recovery/product effects.
 
+## Shared history-review controls and cross-page terminal range
+
+Chat, terminal and Changes use ordered typed toolbar projections with identical labels, availability, selection marks and compact control styling in both native toolkits. Clipboard controls carry accepted page/selection tokens; adapters alone access the clipboard on explicit activation. GPUI copy controls accept Enter/Space; Floem copy buttons are keyboard navigable. Chat card copying (including the sized raw-message path) checks the captured chat generation and page as well as exact original message text. No formatted Markdown or ANSI escapes are substituted for source.
+
+Terminal range mode explicitly retains its anchor across physical pages of the same accepted recording. Selecting a visible endpoint extends the contiguous original plain-text range; Select page replaces the range with the visible physical page. Without range mode, paging clears selection as before. Refresh, recording change, panel exit and failed page delivery clear selection; a selection action carries its revision and a selected-copy token carries that same revision, rejecting old actions even if the numeric bounds recur. Clipboard text is bounded by the existing 4 MiB recording limit, with original line endings and no escape sequences. Status shows the physical one-based inclusive range. Unchanged terminal draft projections reuse the existing Arc-backed rendered page rather than cloning rows. Tab navigation supports Ctrl/Cmd+PageUp/PageDown and adds Shift for adjacent reordering, only on Source, using existing model actions. No keyboard shortcut triggers process execution or bypasses dirty-close review.
+
+Four new common tests written (313 accumulated including one Unix-only), none executed. Native keyboard propagation, toolkit focus/scroll, clipboard behavior, maximum selection copy and allocation latency need real acceptance. No new dependencies, product PTY/chat/Git integration or framework decision.
+
 ## Candidate pins, not product approval
 
 | Candidate | Direct crate | Published source metadata | License declared |

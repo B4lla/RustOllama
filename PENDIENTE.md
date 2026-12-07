@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: proyecciones tipadas comunes de chat/terminal/diff, copy de página/selección con token, chat copy con generación también en raw virtual, rango terminal explícito entre páginas, seleccionar página, revisión de selección y reutilización de proyección sin cambios. Ctrl/Cmd+PageUp/Down y Shift para ordenar pestañas; cuatro tests escritos, no ejecutados.
+- [ ] **Residual de revisión nativa:** validar atajos, foco, portapapeles, scroll, selección terminal entre páginas y latencia de copia máxima; sin selección por caracteres, PTY real ni métricas. F00a abierto.
+
 - [x] F00a UI: plegado léxico de código entre páginas, saltar páginas completamente ocultas, normalizar swap con preview raw, revelar por búsqueda/línea/selección y plegar/desplegar todo con revisión exacta y protección de selección. Controles compartidos de edición/búsqueda/split/reveal, acceso explícito a búsqueda e ir a línea. Cuatro tests escritos y uno adaptado, no ejecutados.
 - [ ] **Residual de editor:** validar scroll/foco/IME, plegado real, contraste y layout de ambos candidatos; lexer/AST completo, persistencia de documentos, accesibilidad y rendimiento siguen pendientes. F00a abierto.
 

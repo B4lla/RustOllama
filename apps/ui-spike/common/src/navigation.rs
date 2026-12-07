@@ -25,6 +25,14 @@ impl NavGroup {
 pub fn has_page_controls(panel:Panel)->bool{matches!(panel,Panel::Explorer|Panel::Source|Panel::Chat|Panel::Changes|Panel::Terminal)}
 pub fn has_large_fixture_control(panel:Panel)->bool{matches!(panel,Panel::Explorer|Panel::Source)}
 pub fn quick_navigation_shortcut(name:&str,primary:bool,shift:bool,alt:bool)->bool{primary&&!shift&&!alt&&name.eq_ignore_ascii_case("k")}
+/// Ctrl/Cmd+PageUp/Down switches tabs; Shift additionally reorders.
+/// These combinations are not text motions in the shared editor keyboard map.
+pub fn tab_navigation_shortcut(name:&str,primary:bool,shift:bool,alt:bool)->Option<(bool,bool)>{
+    if !primary||alt{return None;}
+    if name.eq_ignore_ascii_case("pageup"){Some((false,shift))}
+    else if name.eq_ignore_ascii_case("pagedown"){Some((true,shift))}
+    else{None}
+}
 fn folded(input:&str)->String{
     input.chars().flat_map(char::to_lowercase).map(|c|match c{'á'|'à'|'ä'=>'a','é'|'è'|'ë'=>'e','í'|'ì'|'ï'=>'i','ó'|'ò'|'ö'=>'o','ú'|'ù'|'ü'=>'u',other=>other}).collect()
 }
@@ -91,4 +99,13 @@ mod tests{
         assert!(!quick_navigation_shortcut("k",true,false,true));
         assert!(!quick_navigation_shortcut("f",true,false,false));
     }
+    #[test]
+    fn tab_shortcuts_do_not_capture_plain_page_motions_or_alt(){
+        assert_eq!(tab_navigation_shortcut("PageUp",true,false,false),Some((false,false)));
+        assert_eq!(tab_navigation_shortcut("pagedown",true,true,false),Some((true,true)));
+        assert_eq!(tab_navigation_shortcut("pageup",false,false,false),None);
+        assert_eq!(tab_navigation_shortcut("pagedown",true,false,true),None);
+        assert_eq!(tab_navigation_shortcut("tab",true,true,false),None);
+    }
+
 }

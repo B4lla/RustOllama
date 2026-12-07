@@ -4,7 +4,7 @@ use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlState, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 use gpui::{relative, size, WindowBounds};
-use ai_ui_spike_common::CloseScope;
+use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,tab_navigation_shortcut};
 
 struct PaneList {
     state: ListState,
@@ -279,6 +279,20 @@ fn optional_control(id:&'static str,label:&'static str,action:Option<Action>,
     }else{button}
 }
 
+fn review_copy_control(spec:CopySpec,locale:Locale,palette:Palette,cx:&mut Context<Shell>)->impl IntoElement + use<>{
+    let token=spec.token;
+    div().id(spec.id).tab_index(0).p(px(CONTROL_PADDING)).rounded(px(CONTROL_RADIUS))
+        .border_1().border_color(rgb(palette.border)).in_focus(move |s|s.border_color(rgb(palette.accent)))
+        .bg(rgb(palette.control)).text_color(rgb(palette.text)).cursor_pointer().child(locale.text(spec.label))
+        .on_click(cx.listener(move |this,_,_,cx|{
+            if let Some(text)=this.model.review_copy(token){cx.write_to_clipboard(ClipboardItem::new_string(text));}
+        })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx|{
+            if matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                if let Some(text)=this.model.review_copy(token){cx.write_to_clipboard(ClipboardItem::new_string(text));}
+                cx.stop_propagation();
+            }
+        }))
+}
 fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
     if block.is_table_row() {
         let header = block.kind == BlockKind::TableHeader;
@@ -315,16 +329,28 @@ fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
     node.child(StyledText::new(text).with_highlights(highlights)).into_any_element()
 }
 
-fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str) -> impl IntoElement + use<> {
+fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>) -> impl IntoElement + use<> {
     let expected = message.source.clone();
-    let copy = div().id(("chat-copy-original", index)).px(px(SPACE_SMALL))
-        .rounded(px(CONTROL_RADIUS)).bg(rgb(palette.control)).cursor_pointer()
+    let keyboard_entity=entity.clone();
+    let keyboard_expected=expected.clone();
+    let copy = div().id(("chat-copy-original",index)).tab_index(0).p(px(CONTROL_PADDING))
+        .border_1().border_color(rgb(palette.border)).rounded(px(CONTROL_RADIUS))
+        .in_focus(move |s|s.border_color(rgb(palette.accent))).bg(rgb(palette.control)).cursor_pointer()
         .child(locale.text(Text::ChatCopy)).on_click(move |_, _, cx| {
             let _ = entity.update(cx, |this, cx| {
-                if let Some(text) = this.model.chat_copy(index, &expected) {
+                if let Some(text)=token.and_then(|t|this.model.chat_copy_at(t,index,&expected)){
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             });
+        }).on_key_down(move |event:&KeyDownEvent,_,cx|{
+            if matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                let _=keyboard_entity.update(cx,|this,cx|{
+                    if let Some(text)=token.and_then(|t|this.model.chat_copy_at(t,index,&keyboard_expected)){
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                });
+                cx.stop_propagation();
+            }
         });
     let mut card = div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL))
         .child(div().flex().items_center().gap(px(SPACE))
@@ -436,7 +462,7 @@ fn diff_cell(cell: Option<&DiffCell>, palette: Palette) -> impl IntoElement + us
 }
 
 fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
-    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>) -> impl IntoElement + use<> {
+    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>, chat_token:Option<ChatToken>) -> impl IntoElement + use<> {
     state.prepare(page, mode, locale, focus);
     let rows = Arc::clone(&page.rows);
     let content = list(state.state.clone(), move |index, _, _| {
@@ -475,7 +501,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
             item.child(chat_message(message, row.index, mode, locale, palette, entity.clone(),
-                markers.get(index).copied().unwrap_or("")))
+                markers.get(index).copied().unwrap_or(""),chat_token))
         } else if let Some(spans) = &row.terminal {
             let marker = if marked { "▸" } else if matched { "•" } else { " " };
             item.child(div().flex().child(div().w(px(12.)).text_color(rgb(palette.accent)).child(marker))
@@ -637,27 +663,8 @@ impl Render for Shell {
         }
         let mut chat_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Chat {
-            for (id, label, mode) in [
-                ("chat-rendered", Text::ChatRendered, ChatMode::Rendered),
-                ("chat-source", Text::ChatSource, ChatMode::Source),
-            ] {
-                chat_toolbar = chat_toolbar.child(control(id, locale.text(label), Action::SetChatMode(mode), true, self.model.chat_mode() == mode, palette, cx));
-            }
-            for (id, label, last) in [("chat-first", Text::ChatFirst, false), ("chat-last", Text::ChatLast, true)] {
-                let action = self.model.chat_edge_action(last);
-                chat_toolbar = chat_toolbar.child(control(id, locale.text(label), action.unwrap_or(Action::Select(Panel::Chat)), action.is_some(), false, palette, cx));
-            }
-            for (id,scope) in [("chat-all",ChatScope::All),("chat-user",ChatScope::User),("chat-assistant",ChatScope::Assistant)] {
-                let action = self.model.chat_review_action(ChatCommand::Scope(scope));
-                chat_toolbar = chat_toolbar.child(control(id,locale.text(scope.label()),action.unwrap_or(Action::Select(Panel::Chat)),
-                    action.is_some(),self.model.chat_scope()==scope,palette,cx));
-            }
-            for (id,label,action) in [
-                ("chat-prev-match",Text::PreviousMatch,self.model.chat_review_step(false)),
-                ("chat-next-match",Text::NextMatch,self.model.chat_review_step(true)),
-                ("chat-clear",Text::ClearFind,self.model.chat_review_action(ChatCommand::Clear)),
-            ] {
-                if let Some(action) = action { chat_toolbar = chat_toolbar.child(control(id,locale.text(label),action,true,false,palette,cx)); }
+            for spec in self.model.chat_controls(){
+                chat_toolbar=chat_toolbar.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
             }
             chat_toolbar = chat_toolbar.child(self.model.chat_status()).child(self.model.chat_review_status());
             if self.model.chat_token().is_some() {
@@ -770,33 +777,10 @@ impl Render for Shell {
         let mut terminal_toolbar = div().flex().flex_col().gap(px(SPACE_SMALL));
         if panel == Panel::Terminal {
             let mut controls = div().flex().flex_wrap().gap(px(SPACE_SMALL));
-            for (id,label,recording) in [("terminal-main",Text::TerminalMain,TerminalRecording::Main),
-                ("terminal-build",Text::TerminalBuild,TerminalRecording::Build),("terminal-test",Text::TerminalTest,TerminalRecording::Test)] {
-                controls = controls.child(control(id,locale.text(label),Action::SetTerminalRecording(recording),true,
-                    self.model.terminal_recording()==recording,palette,cx));
+            for spec in self.model.terminal_controls(){
+                controls=controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
             }
-            for (id,label,command) in [("terminal-first",Text::TerminalFirst,TerminalCommand::First),
-                ("terminal-last",Text::TerminalLast,TerminalCommand::Last),("terminal-range",Text::TerminalRange,TerminalCommand::ToggleRange),
-                ("terminal-clear-range",Text::TerminalClearSelection,TerminalCommand::ClearSelection),
-                ("terminal-clear-search",Text::ClearFind,TerminalCommand::ClearSearch)] {
-                if let Some(action) = self.model.terminal_action(command) {
-                    controls = controls.child(control(id,locale.text(label),action,true,
-                        command == TerminalCommand::ToggleRange && self.model.terminal_range_mode(),palette,cx));
-                }
-            }
-            for (id,label,forward) in [("terminal-prev-match",Text::PreviousMatch,false),("terminal-next-match",Text::NextMatch,true)] {
-                if let Some(action) = self.model.terminal_step(forward) {
-                    controls = controls.child(control(id,locale.text(label),action,true,false,palette,cx));
-                }
-            }
-            for (id,label,selection) in [("terminal-copy-page",Text::TerminalCopyPage,false),("terminal-copy-selection",Text::TerminalCopySelection,true)] {
-                if let Some(token) = self.model.terminal_copy_token(selection) {
-                    controls = controls.child(div().id(id).tab_index(0).cursor_pointer().p(px(SPACE_SMALL)).bg(rgb(palette.control))
-                        .child(locale.text(label)).on_click(cx.listener(move |this,_,_,cx| {
-                            if let Some(text) = this.model.terminal_copy(token) { cx.write_to_clipboard(ClipboardItem::new_string(text)); }
-                        })));
-                }
-            }
+            for spec in self.model.review_copy_controls(){controls=controls.child(review_copy_control(spec,locale,palette,cx));}
             terminal_toolbar = terminal_toolbar.child(controls).child(self.model.terminal_status()).child(self.model.terminal_search_status());
             if self.model.terminal_token().is_some() {
                 terminal_toolbar = terminal_toolbar.child(div().id("terminal-search").track_focus(&self.editor_focus).tab_index(0)
@@ -808,41 +792,10 @@ impl Render for Shell {
         }
         let mut diff_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Changes {
-            for (id, label, mode) in [("diff-unified", Text::DiffUnified, DiffMode::Unified),
-                ("diff-paired", Text::DiffSideBySide, DiffMode::SideBySide)] {
-                diff_toolbar = diff_toolbar.child(control(id, locale.text(label), Action::SetDiffMode(mode),
-                    !page.loading && page.error.is_none(), self.model.diff_mode() == mode, palette, cx));
+            for spec in self.model.diff_controls(){
+                diff_toolbar=diff_toolbar.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
             }
-            let collapsed = self.model.diff_context_collapsed();
-            if let Some(action) = self.model.diff_context_action(!collapsed) {
-                let label = if collapsed { Text::DiffExpandContext } else { Text::DiffCollapseContext };
-                diff_toolbar = diff_toolbar.child(control("diff-context", locale.text(label), action, true, collapsed, palette, cx));
-            }
-            for (id,label,forward) in [("diff-prev-file", Text::DiffPreviousFile, false),
-                ("diff-next-file", Text::DiffNextFile, true)] {
-                if let Some(action) = self.model.diff_file_step(forward) {
-                    diff_toolbar = diff_toolbar.child(control(id, locale.text(label), action, true, false, palette, cx));
-                }
-            }
-            if let Some(token) = self.model.diff_copy_token() {
-                diff_toolbar = diff_toolbar.child(div().id("diff-copy-page").tab_index(0).cursor_pointer()
-                    .p(px(SPACE_SMALL)).bg(rgb(palette.control)).child(locale.text(Text::DiffCopyPage))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(text) = this.model.diff_copy_page(token) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                    })));
-            }
-            for (id, label, command) in [
-                ("prev-block", Text::PrevBlock, DiffJump::PreviousBlock),
-                ("next-block", Text::NextBlock, DiffJump::NextBlock),
-                ("prev-hunk", Text::PrevHunk, DiffJump::PreviousHunk),
-                ("next-hunk", Text::NextHunk, DiffJump::NextHunk),
-            ] {
-                if let Some(action) = self.model.diff_action(command) {
-                    diff_toolbar = diff_toolbar.child(control(id, locale.text(label), action, true, false, palette, cx));
-                }
-            }
+            for spec in self.model.review_copy_controls(){diff_toolbar=diff_toolbar.child(review_copy_control(spec,locale,palette,cx));}
         }
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if plan.split_axis == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
@@ -854,7 +807,7 @@ impl Render for Shell {
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
             palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row()).or_else(|| self.model.chat_focus_row()),
-            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec()));
+            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.chat_token()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -871,7 +824,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new())));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new(),None)));
         } else {
             self.secondary.clear();
         }
@@ -946,6 +899,12 @@ impl Render for Shell {
                 if quick_navigation_shortcut(&k.key,k.modifiers.control||k.modifiers.platform,k.modifiers.shift,k.modifiers.alt) {
                     if this.dispatch(Action::OpenNavigation,cx){window.focus(&this.editor_focus);}
                     cx.stop_propagation();return;
+                }
+                if let Some((forward,reorder))=tab_navigation_shortcut(&k.key,k.modifiers.control||k.modifiers.platform,k.modifiers.shift,k.modifiers.alt){
+                    if this.model.display().panel==Panel::Source{
+                        if let Some(action)=this.model.tab_navigation_action(forward,reorder){this.dispatch(action,cx);}
+                        cx.stop_propagation();return;
+                    }
                 }
                 if k.key == "tab" && !k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt {
                     if k.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }

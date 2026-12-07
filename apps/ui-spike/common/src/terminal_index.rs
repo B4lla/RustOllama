@@ -13,11 +13,15 @@ impl TerminalRecording {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalToken { pub generation: u64, pub start: usize, pub recording: TerminalRecording }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TerminalCopyToken { pub page: TerminalToken, pub selection: Option<(usize,usize)> }
+pub struct TerminalCopyToken {
+    pub page: TerminalToken,
+    pub selection: Option<(usize,usize)>,
+    pub selection_revision: Option<u64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TerminalCommand {
-    First, Last, ClearSelection, ToggleRange, ClearSearch,
+    First, Last, ClearSelection, ToggleRange, SelectPage, ClearSearch,
     Step { search: u64, selected: usize, forward: bool },
     Row { index: usize, selected: bool, matched: bool },
 }

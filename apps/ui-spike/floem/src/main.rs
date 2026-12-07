@@ -16,6 +16,7 @@ use floem::kurbo::Point;
 use floem::style::FlexWrap;
 use ai_ui_spike_common::{LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlSpec, ControlState, Palette, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP, CloseScope};
 use floem::window::WindowId;
+use ai_ui_spike_common::{CopySpec,ChatToken,tab_navigation_shortcut};
 
 fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -156,8 +157,8 @@ fn fixed_width(model: &Model) -> f64 {
 // The page Arc is shared. Only the items requested by VirtualStack are
 // cloned, with the same explicit geometry used by the row renderer.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct SizedRow { row: Row, geometry: RowGeometry }
-struct SizedRows { rows: Arc<Vec<Row>>, panel: Panel, mode: ChatMode }
+struct SizedRow { row: Row, geometry: RowGeometry, chat_token:Option<ChatToken> }
+struct SizedRows { rows: Arc<Vec<Row>>, panel: Panel, mode: ChatMode, chat_token:Option<ChatToken> }
 impl VirtualVector<SizedRow> for SizedRows {
     fn total_len(&self) -> usize { self.rows.len() }
     fn slice(&mut self, range: Range<usize>) -> impl Iterator<Item = SizedRow> {
@@ -165,8 +166,9 @@ impl VirtualVector<SizedRow> for SizedRows {
         let end = range.end.min(self.rows.len()).max(start);
         let panel = self.panel;
         let mode = self.mode;
+        let chat_token=self.chat_token;
         self.rows[start..end].iter().filter_map(move |row| {
-            row_geometry(row, panel, mode).map(|geometry| SizedRow { row: row.clone(), geometry })
+            row_geometry(row, panel, mode).map(|geometry| SizedRow { row: row.clone(), geometry,chat_token })
         })
     }
 }
@@ -181,7 +183,8 @@ fn sized_rows(model: &Model, secondary: bool) -> SizedRows {
     let mode = model.chat_mode();
     let rows = page.filter(|p| virtual_page_width(p, mode).is_some())
         .map_or_else(|| Arc::new(Vec::new()), |p| Arc::clone(&p.rows));
-    SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode }
+    SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode,
+        chat_token:if secondary{None}else{model.chat_token()} }
 }
 fn landing_target(model: RwSignal<Model>, secondary: bool) -> impl Fn() -> Option<Point> {
     let tracker = RefCell::new(PageLanding::default());
@@ -240,6 +243,13 @@ fn optional_control(spec:ControlSpec,ui:ReadUi)->impl IntoView{
         .style(move |s|model.with(|m|control_surface(s,m.palette(),spec.state())))
 }
 
+fn review_copy_control(spec:CopySpec,ui:ReadUi)->impl IntoView{
+    let model=ui.model;
+    button(label(move ||model.with(|m|m.text(spec.label))))
+        .keyboard_navigable().action(move ||{
+            if let Some(text)=model.with(|m|m.review_copy(spec.token)){let _=Clipboard::set_contents(text);}
+        }).style(move |s|model.with(|m|control_surface(s,m.palette(),ControlState::new(true,false))))
+}
 fn terminal_spans(spans: Vec<TerminalSpan>, action: Option<Action>, ui: ReadUi, fixed: bool) -> impl IntoView {
     let model = ui.model;
     let selected = matches!(action,Some(Action::Terminal { command:TerminalCommand::Row { selected:true,.. },.. }));
@@ -357,7 +367,7 @@ fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
     }).into_any()
 }
 
-fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSignal<Model>) -> impl IntoView {
+fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSignal<Model>,token:Option<ChatToken>) -> impl IntoView {
     let role = message.role;
     let expected = message.source.clone();
     let fallback = matches!(&message.markdown, Markdown::SourceOnly) && mode == ChatMode::Rendered;
@@ -370,8 +380,8 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
         h_stack((
             label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), index+1)))
                 .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
-            button(label(move || model.with(|m| m.text(Text::ChatCopy)))).action(move || {
-                if let Some(text) = model.with(|m| m.chat_copy(index, &expected)) {
+            button(label(move || model.with(|m| m.text(Text::ChatCopy)))).keyboard_navigable().action(move || {
+                if let Some(text) = model.with(|m|token.and_then(|t|m.chat_copy_at(t,index,&expected))) {
                     let _ = Clipboard::set_contents(text);
                 }
             }).style(move |s| {
@@ -480,7 +490,7 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
     )).style(|s| s.column_gap(SPACE_SMALL as f64).padding(SPACE_SMALL as f64))
 }
 
-fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi) -> impl IntoView {
+fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi, token:Option<ChatToken>) -> impl IntoView {
     let model = ui.model;
     let role = message.role;
     let expected = message.source.clone();
@@ -489,8 +499,8 @@ fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi) -> impl IntoView
         h_stack((
             label(move || model.with(|m| format!("{}{} · {}", m.chat_match_marker(index), role.label(m.locale()), index+1)))
                 .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
-            button(label(move || model.with(|m| m.text(Text::ChatCopy)))).action(move || {
-                if let Some(text) = model.with(|m| m.chat_copy(index, &expected)) {
+            button(label(move || model.with(|m| m.text(Text::ChatCopy)))).keyboard_navigable().action(move || {
+                if let Some(text) = model.with(|m|token.and_then(|t|m.chat_copy_at(t,index,&expected))) {
                     let _ = Clipboard::set_contents(text);
                 }
             }).style(move |s| {
@@ -525,7 +535,7 @@ fn sized_stack(ui: ReadUi, secondary: bool) -> impl IntoView {
                 code_line(code, if secondary { None } else { row.fold_action },
                     if secondary { None } else { row.action }, ui, true).into_any()
             } else if let Some(message) = row.chat {
-                raw_chat_row(message, row.index, ui).into_any()
+                raw_chat_row(message, row.index, ui,item.chat_token).into_any()
             } else {
                 label(move || row.text.clone()).style(|s| s.padding(SPACE_SMALL as f64).text_clip()).into_any()
             };
@@ -776,21 +786,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     )).style(move |s|if model.with(|m|m.source_token().is_some()){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let split_toolbar=dyn_stack(move ||model.with(Model::editor_split_controls),|spec|*spec,move |spec|optional_control(spec,ui))
         .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
-    let copy_terminal = dyn_stack(
-        move || model.with(|m| [false,true].into_iter().filter_map(|selection| m.terminal_copy_token(selection)
-            .map(|token| (selection,token))).collect::<Vec<_>>()),
-        |entry| *entry,
-        move |(selection,token)| button(label(move || model.with(|m| m.text(if selection { Text::TerminalCopySelection } else { Text::TerminalCopyPage }))))
-            .keyboard_navigable().action(move || {
-                if let Some(text) = model.with(|m| m.terminal_copy(token)) { let _ = Clipboard::set_contents(text); }
-            }),
-    );
-    let range = dyn_stack(
-        move || model.with(|m| m.terminal_action(TerminalCommand::ToggleRange).map(|a| (a,m.terminal_range_mode())).into_iter().collect::<Vec<_>>()),
-        |entry| *entry,
-        move |(action,selected)| button(label(move || model.with(|m| format!("{}{}",if selected { "✓ " } else { "" },m.text(Text::TerminalRange)))))
-            .keyboard_navigable().action(move || ui.dispatch(action)),
-    );
+    let copy_terminal=dyn_stack(
+        move ||model.with(|m|if m.display().panel==Panel::Terminal{m.review_copy_controls()}else{Vec::new()}),
+        |spec|*spec,move |spec|review_copy_control(spec,ui),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64));
     let terminal_search = v_stack((
         label(move || model.with(|m| m.text(Text::TerminalSearchHint))),
         label(move || model.with(|m| format!("{}│",m.terminal_draft()))),
@@ -800,55 +799,24 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             if model.with(|m| m.terminal_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
             else { s.hide() }
         });
-    let terminal_toolbar = v_stack((
-        h_stack((
-            control(Text::TerminalMain,Action::SetTerminalRecording(TerminalRecording::Main),ui),
-            control(Text::TerminalBuild,Action::SetTerminalRecording(TerminalRecording::Build),ui),
-            control(Text::TerminalTest,Action::SetTerminalRecording(TerminalRecording::Test),ui),
-            search_button(Text::TerminalFirst,|m| m.terminal_action(TerminalCommand::First),ui),
-            search_button(Text::TerminalLast,|m| m.terminal_action(TerminalCommand::Last),ui),
-            range,
-            search_button(Text::TerminalClearSelection,|m| m.terminal_action(TerminalCommand::ClearSelection),ui),
-            copy_terminal,
-        )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
-        terminal_search,
-        h_stack((
-            search_button(Text::PreviousMatch,|m| m.terminal_step(false),ui),
-            search_button(Text::NextMatch,|m| m.terminal_step(true),ui),
-            search_button(Text::ClearFind,|m| m.terminal_action(TerminalCommand::ClearSearch),ui),
-        )).style(|s| s.column_gap(SPACE_SMALL as f64)),
-        label(move || model.with(Model::terminal_status)),
-        label(move || model.with(Model::terminal_search_status)),
-    )).style(move |s| if model.with(|m| m.display().panel == Panel::Terminal) { s } else { s.hide() });
-    let copy_diff = dyn_stack(
-        move || model.with(|m| m.diff_copy_token().into_iter().collect::<Vec<_>>()),
-        |token| *token,
-        move |token| button(label(move || model.with(|m| m.text(Text::DiffCopyPage))))
-            .keyboard_navigable().action(move || {
-                if let Some(text) = model.with(|m| m.diff_copy_page(token)) {
-                    let _ = Clipboard::set_contents(text);
-                }
-            }),
+    let terminal_toolbar=v_stack((
+        dyn_stack(move ||model.with(Model::terminal_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+            .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)),
+        copy_terminal,terminal_search,
+        label(move ||model.with(Model::terminal_status)),
+        label(move ||model.with(Model::terminal_search_status)),
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Terminal){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let copy_diff=dyn_stack(
+        move ||model.with(|m|if m.display().panel==Panel::Changes{m.review_copy_controls()}else{Vec::new()}),
+        |spec|*spec,move |spec|review_copy_control(spec,ui),
     );
-    let diff_toolbar = v_stack((
-        h_stack((
-            control(Text::DiffUnified, Action::SetDiffMode(DiffMode::Unified), ui),
-            control(Text::DiffSideBySide, Action::SetDiffMode(DiffMode::SideBySide), ui),
-            search_button(Text::DiffCollapseContext, |m| m.diff_context_action(true), ui),
-            search_button(Text::DiffExpandContext, |m| m.diff_context_action(false), ui),
-            search_button(Text::DiffPreviousFile, |m| m.diff_file_step(false), ui),
-            search_button(Text::DiffNextFile, |m| m.diff_file_step(true), ui),
-            copy_diff,
-        )).style(|s| s.column_gap(SPACE_SMALL as f64).flex_wrap(FlexWrap::Wrap)),
-        label(move || model.with(Model::diff_file_status)),
-        h_stack((
-            search_button(Text::PrevBlock, |m| m.diff_action(DiffJump::PreviousBlock), ui),
-            search_button(Text::NextBlock, |m| m.diff_action(DiffJump::NextBlock), ui),
-            search_button(Text::PrevHunk, |m| m.diff_action(DiffJump::PreviousHunk), ui),
-            search_button(Text::NextHunk, |m| m.diff_action(DiffJump::NextHunk), ui),
-        )).style(|s| s.column_gap(SPACE_SMALL as f64).flex_wrap(FlexWrap::Wrap)),
-        label(move || model.with(|m| m.diff_status())),
-    )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes) { s } else { s.hide() });
+    let diff_toolbar=v_stack((
+        dyn_stack(move ||model.with(Model::diff_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+            .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)),
+        copy_diff,
+        label(move ||model.with(Model::diff_file_status)),
+        label(move ||model.with(Model::diff_status)),
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Changes){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let chat_search = v_stack((
         label(move || model.with(|m| m.text(Text::ChatSearchHint))),
         label(move || model.with(|m| format!("{}│",m.chat_draft()))),
@@ -858,26 +826,12 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             if model.with(|m| m.chat_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
             else { s.hide() }
         });
-    let chat_toolbar = v_stack((
-        h_stack((
-            control(Text::ChatRendered, Action::SetChatMode(ChatMode::Rendered), ui),
-            control(Text::ChatSource, Action::SetChatMode(ChatMode::Source), ui),
-            search_button(Text::ChatFirst, |m| m.chat_edge_action(false), ui),
-            search_button(Text::ChatLast, |m| m.chat_edge_action(true), ui),
-            label(move || model.with(|m| m.chat_status())),
-        )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
-        h_stack((
-            search_button(Text::ChatAll, |m| m.chat_review_action(ChatCommand::Scope(ChatScope::All)), ui),
-            search_button(Text::ChatUser, |m| m.chat_review_action(ChatCommand::Scope(ChatScope::User)), ui),
-            search_button(Text::ChatAssistant, |m| m.chat_review_action(ChatCommand::Scope(ChatScope::Assistant)), ui),
-            label(move || model.with(|m| m.text(m.chat_scope().label()))),
-            search_button(Text::PreviousMatch, |m| m.chat_review_step(false), ui),
-            search_button(Text::NextMatch, |m| m.chat_review_step(true), ui),
-            search_button(Text::ClearFind, |m| m.chat_review_action(ChatCommand::Clear), ui),
-        )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
-        chat_search,
-        label(move || model.with(Model::chat_review_status)),
-    )).style(move |s| if model.with(|m| m.display().panel == Panel::Chat) { s } else { s.hide() });
+    let chat_toolbar=v_stack((
+        dyn_stack(move ||model.with(Model::chat_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+            .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)),
+        label(move ||model.with(Model::chat_status)),
+        chat_search,label(move ||model.with(Model::chat_review_status)),
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Chat){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let compose_controls=dyn_stack(
         move || model.with(|m| [ComposeCommand::Undo,ComposeCommand::Redo,ComposeCommand::Prepare,ComposeCommand::BackToDraft,
             ComposeCommand::RequestClear,ComposeCommand::ConfirmClear,ComposeCommand::CancelClear].into_iter()
@@ -992,9 +946,9 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)
     }else{s.hide()});
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row, m.chat_mode(),visual)}).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row, m.chat_mode(),visual,m.chat_token())}).collect::<Vec<_>>() }),
         |entry| entry.clone(),
-        move |(row, mode,visual)| {
+        move |(row, mode,visual,chat_token)| {
             if let Some(v)=visual {
                 let view=match v.mark {
                     VisualMark::Node=>label(move ||v.label.clone()).style(move |s|{let p=model.with(|m|m.palette());s.padding(SPACE as f64).background(color(p.control)).border(1.).border_color(color(p.accent))}).into_any(),
@@ -1027,7 +981,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
                     ui.dispatch(action);
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
             } else if let Some(message) = row.chat {
-                chat_message(message, row.index, mode, model).into_any()
+                chat_message(message, row.index, mode, model,chat_token).into_any()
             } else if let Some(spans) = row.terminal {
                 terminal_spans(spans,row.action,ui,false).into_any()
             } else {
@@ -1225,11 +1179,26 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         }
     }).on_event(EventListener::KeyDown,move |event|{
         let Event::KeyDown(event)=event else{return EventPropagation::Continue;};
-        let Key::Character(name)=&event.key.logical_key else{return EventPropagation::Continue;};
+        let name=match &event.key.logical_key{
+            Key::Character(name)=>name.as_str(),
+            Key::Named(NamedKey::PageUp)=>"pageup",
+            Key::Named(NamedKey::PageDown)=>"pagedown",
+            _=>return EventPropagation::Continue,
+        };
         let m=event.modifiers;
-        if quick_navigation_shortcut(name.as_str(),m.intersects(Modifiers::CONTROL|Modifiers::META),m.contains(Modifiers::SHIFT),m.intersects(Modifiers::ALT|Modifiers::ALTGR)){
-            ui.dispatch(Action::OpenNavigation);EventPropagation::Stop
-        }else{EventPropagation::Continue}
+        let primary=m.intersects(Modifiers::CONTROL|Modifiers::META);
+        let shift=m.contains(Modifiers::SHIFT);
+        let alt=m.intersects(Modifiers::ALT|Modifiers::ALTGR);
+        if quick_navigation_shortcut(name,primary,shift,alt){
+            ui.dispatch(Action::OpenNavigation);return EventPropagation::Stop;
+        }
+        if let Some((forward,reorder))=tab_navigation_shortcut(name,primary,shift,alt){
+            if model.with(|m|m.display().panel==Panel::Source){
+                if let Some(action)=model.with(|m|m.tab_navigation_action(forward,reorder)){ui.dispatch(action);}
+                return EventPropagation::Stop;
+            }
+        }
+        EventPropagation::Continue
     }).on_event(EventListener::PointerDown, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerUp, move |_| { ui.pointer_end(); EventPropagation::Continue })
         .on_event(EventListener::PointerLeave, move |_| { ui.pointer_end(); EventPropagation::Continue })
