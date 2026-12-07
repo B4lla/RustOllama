@@ -157,8 +157,8 @@ fn fixed_width(model: &Model) -> f64 {
 // The page Arc is shared. Only the items requested by VirtualStack are
 // cloned, with the same explicit geometry used by the row renderer.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct SizedRow { row: Row, geometry: RowGeometry, chat_token:Option<ChatToken> }
-struct SizedRows { rows: Arc<Vec<Row>>, panel: Panel, mode: ChatMode, chat_token:Option<ChatToken> }
+struct SizedRow { row: Row, geometry: RowGeometry, chat_token:Option<ChatToken>,chat_pick:Option<ControlSpec> }
+struct SizedRows { rows: Arc<Vec<Row>>, panel: Panel, mode: ChatMode, chat_token:Option<ChatToken>,chat_picks:Vec<Option<ControlSpec>> }
 impl VirtualVector<SizedRow> for SizedRows {
     fn total_len(&self) -> usize { self.rows.len() }
     fn slice(&mut self, range: Range<usize>) -> impl Iterator<Item = SizedRow> {
@@ -167,8 +167,10 @@ impl VirtualVector<SizedRow> for SizedRows {
         let panel = self.panel;
         let mode = self.mode;
         let chat_token=self.chat_token;
-        self.rows[start..end].iter().filter_map(move |row| {
-            row_geometry(row, panel, mode).map(|geometry| SizedRow { row: row.clone(), geometry,chat_token })
+        let picks=&self.chat_picks;
+        self.rows[start..end].iter().enumerate().filter_map(move |(i,row)| {
+            row_geometry(row, panel, mode).map(|geometry| SizedRow { row: row.clone(), geometry,chat_token,
+                chat_pick:picks.get(start+i).copied().flatten() })
         })
     }
 }
@@ -183,8 +185,9 @@ fn sized_rows(model: &Model, secondary: bool) -> SizedRows {
     let mode = model.chat_mode();
     let rows = page.filter(|p| virtual_page_width(p, mode).is_some())
         .map_or_else(|| Arc::new(Vec::new()), |p| Arc::clone(&p.rows));
-    SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode,
-        chat_token:if secondary{None}else{model.chat_token()} }
+    let chat_token=if secondary{None}else{model.chat_token()};
+    let chat_picks=if chat_token.is_some(){rows.iter().map(|r|model.chat_pick(r.index)).collect()}else{Vec::new()};
+    SizedRows { rows, panel: page.map_or(Panel::Overview, |p| p.panel), mode,chat_token,chat_picks }
 }
 fn landing_target(model: RwSignal<Model>, secondary: bool) -> impl Fn() -> Option<Point> {
     let tracker = RefCell::new(PageLanding::default());
@@ -367,7 +370,8 @@ fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
     }).into_any()
 }
 
-fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSignal<Model>,token:Option<ChatToken>) -> impl IntoView {
+fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, ui:ReadUi,token:Option<ChatToken>,pick:Option<ControlSpec>) -> impl IntoView {
+    let model=ui.model;
     let role = message.role;
     let expected = message.source.clone();
     let fallback = matches!(&message.markdown, Markdown::SourceOnly) && mode == ChatMode::Rendered;
@@ -389,6 +393,7 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
                 s.background(color(p.control)).color(color(p.text)).padding(SPACE_SMALL as f64)
                     .border_radius(CONTROL_RADIUS as f64)
             }),
+            dyn_stack(move ||pick.into_iter().collect::<Vec<_>>(),|spec|*spec,move |spec|optional_control(spec,ui)),
         )).style(|s| s.flex_row().column_gap(SPACE as f64)),
         label(move || model.with(|m| m.text(Text::ChatFallback)))
             .style(move |s| if fallback { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
@@ -490,7 +495,7 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: R
     )).style(|s| s.column_gap(SPACE_SMALL as f64).padding(SPACE_SMALL as f64))
 }
 
-fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi, token:Option<ChatToken>) -> impl IntoView {
+fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi, token:Option<ChatToken>,pick:Option<ControlSpec>) -> impl IntoView {
     let model = ui.model;
     let role = message.role;
     let expected = message.source.clone();
@@ -508,6 +513,7 @@ fn raw_chat_row(message: ChatMessage, index: usize, ui: ReadUi, token:Option<Cha
                 s.background(color(p.control)).color(color(p.text)).padding(SPACE_SMALL as f64)
                     .border_radius(CONTROL_RADIUS as f64)
             }),
+            dyn_stack(move ||pick.into_iter().collect::<Vec<_>>(),|spec|*spec,move |spec|optional_control(spec,ui)),
         )).style(|s| s.height(RAW_HEADER_HEIGHT as f64).min_height(RAW_HEADER_HEIGHT as f64)
             .max_height(RAW_HEADER_HEIGHT as f64).items_center().column_gap(SPACE as f64)),
         dyn_stack(
@@ -535,7 +541,7 @@ fn sized_stack(ui: ReadUi, secondary: bool) -> impl IntoView {
                 code_line(code, if secondary { None } else { row.fold_action },
                     if secondary { None } else { row.action }, ui, true).into_any()
             } else if let Some(message) = row.chat {
-                raw_chat_row(message, row.index, ui,item.chat_token).into_any()
+                raw_chat_row(message, row.index, ui,item.chat_token,item.chat_pick).into_any()
             } else {
                 label(move || row.text.clone()).style(|s| s.padding(SPACE_SMALL as f64).text_clip()).into_any()
             };
@@ -829,7 +835,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let chat_toolbar=v_stack((
         dyn_stack(move ||model.with(Model::chat_controls),|spec|*spec,move |spec|optional_control(spec,ui))
             .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)),
+        dyn_stack(move ||model.with(|m|if m.display().panel==Panel::Chat{m.review_copy_controls()}else{Vec::new()}),
+            |spec|*spec,move |spec|review_copy_control(spec,ui)),
         label(move ||model.with(Model::chat_status)),
+        label(move ||model.with(Model::chat_selection_status)),
         chat_search,label(move ||model.with(Model::chat_review_status)),
     )).style(move |s|if model.with(|m|m.display().panel==Panel::Chat){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let compose_controls=dyn_stack(
@@ -946,9 +955,9 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64).row_gap(CONTROL_GAP as f64)
     }else{s.hide()});
     let rows = dyn_stack(
-        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row, m.chat_mode(),visual,m.chat_token())}).collect::<Vec<_>>() }),
+        move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| {let visual=m.visual_lines().get(row.index).cloned();(row.clone(), m.chat_mode(),visual,m.chat_token(),if row.chat.is_some(){m.chat_pick(row.index)}else{None})}).collect::<Vec<_>>() }),
         |entry| entry.clone(),
-        move |(row, mode,visual,chat_token)| {
+        move |(row, mode,visual,chat_token,chat_pick)| {
             if let Some(v)=visual {
                 let view=match v.mark {
                     VisualMark::Node=>label(move ||v.label.clone()).style(move |s|{let p=model.with(|m|m.palette());s.padding(SPACE as f64).background(color(p.control)).border(1.).border_color(color(p.accent))}).into_any(),
@@ -981,7 +990,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
                     ui.dispatch(action);
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
             } else if let Some(message) = row.chat {
-                chat_message(message, row.index, mode, model,chat_token).into_any()
+                chat_message(message, row.index, mode, ui,chat_token,chat_pick).into_any()
             } else if let Some(spans) = row.terminal {
                 terminal_spans(spans,row.action,ui,false).into_any()
             } else {

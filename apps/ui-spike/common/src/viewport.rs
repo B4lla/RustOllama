@@ -52,7 +52,9 @@ pub fn row_geometry(row: &Row, panel: Panel, mode: ChatMode) -> Option<RowGeomet
             }
             Some(RowGeometry {
                 height: RAW_HEADER_HEIGHT + lines as u32 * RAW_LINE_HEIGHT + 2 * RAW_PADDING,
-                width: (32 + width as u32 * 24).max(320),
+                // Fixed-height header reserves room for role, copy and
+                // message-selection controls in either supported locale.
+                width: (32 + width as u32 * 24).max(520),
             })
         }
         _ => None,
@@ -146,6 +148,7 @@ mod tests {
         assert_eq!(raw_lines("a\r\n\n日本語\n").collect::<Vec<_>>(), vec!["a", "", "日本語", ""]);
         assert_eq!(row_geometry(&row, Panel::Chat, ChatMode::Source).map(|g| g.height),
             Some(RAW_HEADER_HEIGHT + 4*RAW_LINE_HEIGHT + 2*RAW_PADDING));
+        assert!(row_geometry(&row, Panel::Chat, ChatMode::Source).is_some_and(|g|g.width>=520));
         assert!(row_geometry(&row, Panel::Chat, ChatMode::Rendered).is_none());
         row.chat = Some(ChatMessage::new(ChatRole::User, "a\tb")?);
         assert!(row_geometry(&row, Panel::Chat, ChatMode::Source).is_none());

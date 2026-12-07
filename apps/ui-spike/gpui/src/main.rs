@@ -4,7 +4,7 @@ use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS, has_page_controls, has_large_fixture_control, quick_navigation_shortcut, ControlState, CONTROL_PADDING, CONTROL_BORDER, CONTROL_GAP};
 use gpui::{relative, size, WindowBounds};
-use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,tab_navigation_shortcut};
+use ai_ui_spike_common::{CloseScope,CopySpec,ChatToken,ControlSpec,tab_navigation_shortcut};
 
 struct PaneList {
     state: ListState,
@@ -329,9 +329,11 @@ fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
     node.child(StyledText::new(text).with_highlights(highlights)).into_any_element()
 }
 
-fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>) -> impl IntoElement + use<> {
+fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>, marker: &'static str, token:Option<ChatToken>,pick:Option<ControlSpec>) -> impl IntoElement + use<> {
     let expected = message.source.clone();
     let keyboard_entity=entity.clone();
+    let select_entity=entity.clone();
+    let keyboard_select_entity=entity.clone();
     let keyboard_expected=expected.clone();
     let copy = div().id(("chat-copy-original",index)).tab_index(0).p(px(CONTROL_PADDING))
         .border_1().border_color(rgb(palette.border)).rounded(px(CONTROL_RADIUS))
@@ -352,11 +354,26 @@ fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Loc
                 cx.stop_propagation();
             }
         });
-    let mut card = div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL))
-        .child(div().flex().items_center().gap(px(SPACE))
-            .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
-                .child(format!("{marker}{} · {}", message.role.label(locale), index+1)))
-            .child(copy));
+    let mut header=div().flex().flex_wrap().items_center().gap(px(SPACE_SMALL))
+        .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
+            .child(format!("{marker}{} · {}",message.role.label(locale),index+1))).child(copy);
+    if let Some(spec)=pick{
+        let visual=spec.state().visual(palette);
+        if let Some(action)=spec.action{
+            header=header.child(div().id(("chat-pick",index)).tab_index(0).p(px(CONTROL_PADDING))
+                .border_1().border_color(rgb(visual.border)).rounded(px(CONTROL_RADIUS))
+                .in_focus(move |s|s.border_color(rgb(visual.focus_border))).bg(rgb(visual.background))
+                .text_color(rgb(visual.foreground)).cursor_pointer().child(spec.caption(locale))
+                .on_click(row_click(select_entity,action,false))
+                .on_key_down(move |event:&KeyDownEvent,_,cx|{
+                    if matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                        let _=keyboard_select_entity.update(cx,|this,cx|{this.dispatch(action,cx);});
+                        cx.stop_propagation();
+                    }
+                }));
+        }
+    }
+    let mut card=div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL)).child(header);
     match (&message.markdown, mode) {
         (Markdown::Rendered(blocks), ChatMode::Rendered) => card.children(blocks.iter().map(|b| markdown_block(b, palette))),
         (Markdown::SourceOnly, ChatMode::Rendered) => {
@@ -462,7 +479,7 @@ fn diff_cell(cell: Option<&DiffCell>, palette: Palette) -> impl IntoElement + us
 }
 
 fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Palette, mode: ChatMode, locale: Locale,
-    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>, chat_token:Option<ChatToken>) -> impl IntoElement + use<> {
+    entity: WeakEntity<Shell>, focus: Option<usize>, markers: Vec<&'static str>, visuals:Vec<VisualLine>, chat_token:Option<ChatToken>,chat_picks:Vec<Option<ControlSpec>>) -> impl IntoElement + use<> {
     state.prepare(page, mode, locale, focus);
     let rows = Arc::clone(&page.rows);
     let content = list(state.state.clone(), move |index, _, _| {
@@ -501,7 +518,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
             item.child(chat_message(message, row.index, mode, locale, palette, entity.clone(),
-                markers.get(index).copied().unwrap_or(""),chat_token))
+                markers.get(index).copied().unwrap_or(""),chat_token,chat_picks.get(index).copied().flatten()))
         } else if let Some(spans) = &row.terminal {
             let marker = if marked { "▸" } else if matched { "•" } else { " " };
             item.child(div().flex().child(div().w(px(12.)).text_color(rgb(palette.accent)).child(marker))
@@ -666,7 +683,8 @@ impl Render for Shell {
             for spec in self.model.chat_controls(){
                 chat_toolbar=chat_toolbar.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
             }
-            chat_toolbar = chat_toolbar.child(self.model.chat_status()).child(self.model.chat_review_status());
+            for spec in self.model.review_copy_controls(){chat_toolbar=chat_toolbar.child(review_copy_control(spec,locale,palette,cx));}
+            chat_toolbar = chat_toolbar.child(self.model.chat_status()).child(self.model.chat_review_status()).child(self.model.chat_selection_status());
             if self.model.chat_token().is_some() {
                 chat_toolbar = chat_toolbar.child(div().id("chat-search").track_focus(&self.editor_focus).tab_index(0)
                     .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
@@ -807,7 +825,8 @@ impl Render for Shell {
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
             palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row()).or_else(|| self.model.chat_focus_row()),
-            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.chat_token()));
+            page.rows.iter().map(|row| self.model.chat_match_marker(row.index)).collect(),self.model.visual_lines().to_vec(),self.model.chat_token(),
+            page.rows.iter().map(|r|if r.chat.is_some(){self.model.chat_pick(r.index)}else{None}).collect()));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -824,7 +843,7 @@ impl Render for Shell {
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
                 .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
                 .child(controls).child(secondary.status_for(locale))
-                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new(),None)));
+                .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new(),None,Vec::new())));
         } else {
             self.secondary.clear();
         }

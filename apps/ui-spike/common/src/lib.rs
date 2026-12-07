@@ -90,8 +90,8 @@ pub use settings::{SettingsSection, SettingsCommand, CatalogEntry, CatalogStatus
 use settings::Settings;
 pub use composer::{Route, ContextRef, ComposerToken, ComposeCommand, MAX_DRAFT_BYTES};
 use composer::Composer;
-pub use chat_review::{ChatScope, ChatToken, ChatCommand};
-use chat_review::ChatReview;
+pub use chat_review::{ChatScope, ChatToken, ChatCommand,ChatSelectionToken,ChatSelectionCommand};
+use chat_review::{ChatReview,ChatSelection};
 mod source_index;
 mod viewport;
 pub use viewport::{RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, SOURCE_ROW_HEIGHT, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING};
@@ -264,6 +264,7 @@ pub enum Action {
     Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
+    ChatSelect { token:ChatSelectionToken, command:ChatSelectionCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, from: Option<usize>, to: usize, command: DiffJump },
     SetDiffContext { generation: u64, start: usize, collapsed: bool },
@@ -362,6 +363,7 @@ pub struct Model {
     chat_draft: String,
     chat_review_generation: u64,
     chat_review_failed: bool,
+    chat_selection:ChatSelection,
     composer: Composer,
     settings: Settings,
     studio: Studio,
@@ -428,7 +430,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -1712,6 +1714,7 @@ impl Model {
         self.chat_review_failed = false;
     }
     fn clear_chat_review(&mut self) {
+        self.chat_selection.reset();
         self.invalidate_chat_search();
         self.chat_scope = ChatScope::All;
         self.chat_draft.clear();
@@ -1820,6 +1823,29 @@ impl Model {
     }
     /// Clipboard payload only for a currently visible, unchanged fixture row.
     /// No clipboard access or effects in the shared model.
+    pub fn chat_selection_action(&self,command:ChatSelectionCommand)->Option<Action>{
+        let token=self.chat_selection.token(self.chat_token()?)?;
+        self.chat_selection.allows(command,&self.display.rows)
+            .then_some(Action::ChatSelect{token,command})
+    }
+    pub fn chat_pick(&self,index:usize)->Option<ControlSpec>{
+        let selected=self.chat_selection.contains(index);
+        let action=self.chat_selection_action(ChatSelectionCommand::Toggle{index,selected})?;
+        Some(ControlSpec{id:"chat-pick",label:if selected{Text::ChatDeselectMessage}else{Text::ChatSelectMessage},
+            action:Some(action),selected})
+    }
+    pub fn chat_selection_status(&self)->String{
+        if self.chat_token().is_none(){return String::new();}
+        format!("{}: {}",self.text(Text::ChatSelected),self.chat_selection.count())
+    }
+    pub fn chat_selection_copy_token(&self)->Option<ChatSelectionToken>{
+        if self.chat_selection.count()==0{return None;}
+        self.chat_selection.token(self.chat_token()?)
+    }
+    pub fn chat_copy_selected(&self,token:ChatSelectionToken)->Option<String>{
+        if self.chat_selection_copy_token()!=Some(token){return None;}
+        self.chat_selection.jsonl(&self.display.rows)
+    }
     pub fn chat_copy_at(&self,token:ChatToken,index:usize,expected:&str)->Option<String>{
         if self.chat_token()!=Some(token){return None;}
         self.chat_copy(index,expected)
@@ -1918,6 +1944,8 @@ impl Model {
             ("chat-prev-match",Text::PreviousMatch,self.chat_review_step(false),false),
             ("chat-next-match",Text::NextMatch,self.chat_review_step(true),false),
             ("chat-clear",Text::ClearFind,self.chat_review_action(ChatCommand::Clear),false),
+            ("chat-select-page",Text::ChatSelectPage,self.chat_selection_action(ChatSelectionCommand::SelectPage),false),
+            ("chat-clear-selection",Text::ChatClearSelection,self.chat_selection_action(ChatSelectionCommand::Clear),false),
         ];
         raw.into_iter().map(ControlSpec::from).collect()
     }
@@ -1958,6 +1986,9 @@ impl Model {
     }
     pub fn review_copy_controls(&self)->Vec<CopySpec>{
         match self.display.panel{
+            Panel::Chat=>self.chat_selection_copy_token().map(|token|CopySpec{
+                id:"chat-copy-selected",label:Text::ChatCopySelection,token:ReviewCopy::Chat(token)
+            }).into_iter().collect(),
             Panel::Changes=>self.diff_copy_token().map(|token|CopySpec{
                 id:"diff-copy-page",label:Text::DiffCopyPage,token:ReviewCopy::Diff(token)
             }).into_iter().collect(),
@@ -1971,6 +2002,7 @@ impl Model {
         match token{
             ReviewCopy::Diff(token)=>self.diff_copy_page(token),
             ReviewCopy::Terminal(token)=>self.terminal_copy(token),
+            ReviewCopy::Chat(token)=>self.chat_copy_selected(token),
         }
     }
     pub fn diff_status(&self) -> String {
@@ -2722,6 +2754,10 @@ impl Model {
                 return true;
             }
             Action::ChatReview { token,command } => return self.apply_chat_review(token,command),
+            Action::ChatSelect { command,.. } => {
+                if self.chat_selection_action(command)!=Some(action){return false;}
+                return self.chat_selection.apply(command,&self.display.rows);
+            }
             Action::ChatEdge { generation, start, last } => {
                 if self.chat_edge_action(last) != Some(action) || generation != self.chat_generation || start != self.display.start { return false; }
                 let target = if last { self.chat.as_deref().map_or(0, ChatIndex::last_start) } else { 0 };
@@ -2950,6 +2986,7 @@ impl Model {
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
         if panel==Panel::Studio && (refresh || self.display.panel!=Panel::Studio) { self.studio.reset_view(); }
         if panel != Panel::Chat || refresh { self.clear_chat_review(); self.composer.dismiss_transient(); }
+        else if start!=self.display.start {self.chat_selection.reset();}
         self.diff_view = None;
         self.terminal_view = None;
         if panel != Panel::Terminal || refresh { self.clear_terminal_state(); }
@@ -5227,6 +5264,89 @@ mod tests {
         assert!(m.chat_edge_action(true).is_none());
         assert!(m.dispatch(Action::Select(Panel::Chat)));
         assert_eq!(m.chat_mode(), ChatMode::Source);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_selection_exports_exact_bodies_in_physical_order_and_guards_revision()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let original=["**á**\r\nline","日本語","quote \" test"];
+        let mut file=File::create(root.join("messages.jsonl"))?;
+        use std::io::Write;
+        for (i,body) in original.iter().enumerate(){
+            writeln!(file,"{}",serde_json::json!({"id":i,"role":if i==1{"assistant"}else{"user"},"text":body}))?;
+        }
+        drop(file);
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let row=m.chat_pick(2).and_then(|c|c.action).ok_or_else(||invalid("pick"))?;
+        assert!(m.dispatch(row));
+        assert!(!m.dispatch(row));
+        let old=m.chat_selection_copy_token().ok_or_else(||invalid("copy"))?;
+        let row=m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("pick"))?;
+        assert!(m.dispatch(row));
+        assert!(m.chat_copy_selected(old).is_none());
+        let token=m.chat_selection_copy_token().ok_or_else(||invalid("copy"))?;
+        let payload=m.review_copy(ReviewCopy::Chat(token)).ok_or_else(||invalid("payload"))?;
+        let items=payload.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>,_>>()
+            .map_err(|_|invalid("jsonl"))?;
+        assert_eq!(items.len(),2);
+        assert_eq!(items[0]["id"].as_u64(),Some(0));
+        assert_eq!(items[0]["text"].as_str(),Some(original[0]));
+        assert_eq!(items[1]["id"].as_u64(),Some(2));
+        assert_eq!(items[1]["text"].as_str(),Some(original[2]));
+        assert!(m.dispatch(Action::SetChatMode(ChatMode::Source)));
+        assert_eq!(m.chat_copy_selected(token).as_deref(),Some(payload.as_str()));
+        let clear=m.chat_selection_action(ChatSelectionCommand::Clear).ok_or_else(||invalid("clear"))?;
+        assert!(m.dispatch(clear));
+        assert!(m.chat_copy_selected(token).is_none());
+        assert!(!m.dispatch(clear));
+        assert!(m.review_copy_controls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn chat_select_page_clears_on_navigation_refresh_and_not_search_draft()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut file=File::create(root.join("messages.jsonl"))?;
+        use std::io::Write;
+        for i in 0..101{writeln!(file,r#"{{"id":{i},"role":"assistant","text":"fixture"}}"#)?;}
+        drop(file);
+        let mut m=Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        finish_fixture_read(&mut m)?;
+        let select=m.chat_selection_action(ChatSelectionCommand::SelectPage).ok_or_else(||invalid("select"))?;
+        assert!(m.dispatch(select));
+        assert!(m.chat_selection_action(ChatSelectionCommand::SelectPage).is_none());
+        assert_eq!(m.chat_selection.count(),100);
+        let copy=m.chat_selection_copy_token().ok_or_else(||invalid("copy"))?;
+        assert_eq!(m.chat_copy_selected(copy).ok_or_else(||invalid("payload"))?.lines().count(),100);
+        let token=m.chat_token().ok_or_else(||invalid("token"))?;
+        assert!(m.chat_key(token,Key::Insert("fixture")));
+        assert!(m.chat_copy_selected(copy).is_some());
+        assert!(m.chat_key(token,Key::Enter));
+        finish_fixture_read(&mut m)?;
+        assert!(m.chat_copy_selected(copy).is_some());
+        assert!(m.dispatch(Action::Next));
+        assert!(m.chat_selection_copy_token().is_none());
+        finish_fixture_read(&mut m)?;
+        assert!(m.chat_pick(0).is_none());
+        assert!(!m.dispatch(select));
+        let select=m.chat_selection_action(ChatSelectionCommand::SelectPage).ok_or_else(||invalid("select"))?;
+        assert!(m.dispatch(select));
+        assert_eq!(m.chat_selection.count(),1);
+        assert!(m.dispatch(Action::Previous));
+        finish_fixture_read(&mut m)?;
+        assert!(m.chat_copy_selected(copy).is_none());
+        assert!(m.chat_selection_copy_token().is_none());
+        assert!(m.dispatch(Action::Refresh));
+        finish_fixture_read(&mut m)?;
+        assert!(m.chat_selection_copy_token().is_none());
         Ok(())
     }
 

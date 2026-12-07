@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: selección explícita de mensajes visibles, seleccionar página/limpiar, copia JSONL canónica con ID/rol/texto original, tokens por generación/página/revisión, controles nativos en chat renderizado y raw virtual; conserva selección en búsqueda misma página, limpia al cambiar página/refrescar/salir. Dos tests escritos, uno reforzado, no ejecutados.
+- [ ] **Residual de chat:** validar teclado/portapapeles, scroll, ancho provisional de cabecera raw y rendimiento; selección de caracteres y entre páginas, backend de producto y Markdown completo siguen pendientes.
+
 - [x] F00a UI: proyecciones tipadas comunes de chat/terminal/diff, copy de página/selección con token, chat copy con generación también en raw virtual, rango terminal explícito entre páginas, seleccionar página, revisión de selección y reutilización de proyección sin cambios. Ctrl/Cmd+PageUp/Down y Shift para ordenar pestañas; cuatro tests escritos, no ejecutados.
 - [ ] **Residual de revisión nativa:** validar atajos, foco, portapapeles, scroll, selección terminal entre páginas y latencia de copia máxima; sin selección por caracteres, PTY real ni métricas. F00a abierto.
 

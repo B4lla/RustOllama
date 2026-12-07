@@ -250,6 +250,10 @@ Terminal range mode explicitly retains its anchor across physical pages of the s
 
 Four new common tests written (313 accumulated including one Unix-only), none executed. Native keyboard propagation, toolkit focus/scroll, clipboard behavior, maximum selection copy and allocation latency need real acceptance. No new dependencies, product PTY/chat/Git integration or framework decision.
 
+## Visible chat message selection and structured clipboard
+
+Both rendered and original-source chat views support explicit independent message selection, select all messages on the accepted visible page, clear selection, and copy selected messages as JSON Lines. Each canonical JSON object contains the physical fixture ID, role and original decoded text; CRLF, Unicode, Markdown and embedded newlines survive the JSON round trip. It is not a byte-for-byte export of the original JSONL file and never copies hidden messages. Selection retains at most 100 numeric IDs, the clipboard payload is capped at the existing 4 MiB budget, and there is no disk read/write, send, tool invocation, persistence or automatic clipboard access. Search and rendering changes on the same page preserve selection; physical page change, refresh, panel exit and page errors clear it. A page/generation/selection-revision token guards every mutation and selected copy. Individual original-text copying remains unchanged. Both native adapters capture the rendered selection action; the sized raw chat path reserves a provisional 520 logical-pixel header width for localized copy/select controls. Two new model tests written (315 accumulated, one Unix-only), one geometry test reinforced; none executed. Native focus, wrapping, keyboard, clipboard and virtualization acceptance remain open. No multi-page chat selection or character-level selection.
+
 ## Candidate pins, not product approval
 
 | Candidate | Direct crate | Published source metadata | License declared |

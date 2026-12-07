@@ -1,11 +1,11 @@
 //! Shared native control projection and visual tokens. Not an authority check:
 //! only the existing model dispatch can validate a revision-bound action.
-use crate::{Action,Locale,Palette,Text,DiffCopyToken,TerminalCopyToken};
+use crate::{Action,Locale,Palette,Text,DiffCopyToken,TerminalCopyToken,ChatSelectionToken};
 
 /// Clipboard effects stay in the native adapter. The model accepts only
 /// a token projected from an accepted page or a reviewed selection.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
-pub enum ReviewCopy { Diff(DiffCopyToken), Terminal(TerminalCopyToken) }
+pub enum ReviewCopy { Diff(DiffCopyToken), Terminal(TerminalCopyToken), Chat(ChatSelectionToken) }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub struct CopySpec { pub id:&'static str, pub label:Text, pub token:ReviewCopy }
 

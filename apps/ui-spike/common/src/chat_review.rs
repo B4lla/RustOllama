@@ -15,6 +15,70 @@ impl ChatScope {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChatToken { pub generation: u64, pub start: usize }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct ChatSelectionToken { pub page:ChatToken, pub revision:u64 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum ChatSelectionCommand { Toggle { index:usize, selected:bool }, SelectPage, Clear }
+
+/// Page-local message selection retains only numeric IDs, never message text.
+/// The owning model checks accepted page identity before exposing an action.
+#[derive(Default)]
+pub(crate) struct ChatSelection { ids:Vec<usize>, revision:u64 }
+impl ChatSelection {
+    pub fn contains(&self,id:usize)->bool{self.ids.binary_search(&id).is_ok()}
+    pub fn count(&self)->usize{self.ids.len()}
+    pub fn token(&self,page:ChatToken)->Option<ChatSelectionToken>{
+        (self.revision!=u64::MAX).then_some(ChatSelectionToken{page,revision:self.revision})
+    }
+    pub fn allows(&self,command:ChatSelectionCommand,rows:&[crate::Row])->bool{
+        if self.revision==u64::MAX{return false;}
+        match command{
+            ChatSelectionCommand::Toggle{index,selected}=>self.contains(index)==selected&&rows.iter().any(|r|r.index==index&&r.chat.is_some()),
+            ChatSelectionCommand::SelectPage=>!rows.is_empty()&&self.count()!=rows.len()&&rows.iter().all(|r|r.chat.is_some()),
+            ChatSelectionCommand::Clear=>!self.ids.is_empty(),
+        }
+    }
+    pub fn apply(&mut self,command:ChatSelectionCommand,rows:&[crate::Row])->bool{
+        if !self.allows(command,rows){return false;}
+        let Some(next)=self.revision.checked_add(1)else{return false;};
+        match command{
+            ChatSelectionCommand::Toggle{index,..}=>match self.ids.binary_search(&index){
+                Ok(i)=>{self.ids.remove(i);}
+                Err(i)=>self.ids.insert(i,index),
+            },
+            ChatSelectionCommand::SelectPage=>{
+                self.ids=rows.iter().map(|r|r.index).collect();
+                self.ids.sort_unstable();
+                self.ids.dedup();
+            }
+            ChatSelectionCommand::Clear=>self.ids.clear(),
+        }
+        self.revision=next;true
+    }
+    pub fn reset(&mut self){
+        if !self.ids.is_empty(){
+            self.ids.clear();
+            self.revision=self.revision.saturating_add(1);
+        }
+    }
+    /// Export selected visible messages in physical order as canonical JSONL,
+    /// not raw fixture bytes. The exact decoded message body is preserved.
+    pub fn jsonl(&self,rows:&[crate::Row])->Option<String>{
+        if self.ids.is_empty()||self.ids.len()>PAGE_SIZE{return None;}
+        let mut out=String::new();
+        let mut count=0;
+        for row in rows.iter().filter(|r|self.contains(r.index)){
+            let msg=row.chat.as_ref()?;
+            let role=match msg.role{ChatRole::User=>"user",ChatRole::Assistant=>"assistant"};
+            let record=serde_json::json!({"id":row.index,"role":role,"text":msg.source.as_str()});
+            let line=serde_json::to_string(&record).ok()?;
+            // Even unusual escaping remains within the existing file budget.
+            if out.len().checked_add(line.len())?.checked_add(1)? as u64>crate::MAX_FILE_BYTES{return None;}
+            out.push_str(&line);out.push('\n');count+=1;
+        }
+        (count==self.ids.len()).then_some(out)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatCommand {
     Scope(ChatScope), Clear, Step { generation: u64, selected: usize, forward: bool },
