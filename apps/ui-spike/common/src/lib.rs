@@ -24,7 +24,8 @@ pub use markdown::{ChatMode, ChatRole, ChatMessage, Markdown, Block, BlockKind, 
 mod chat_index;
 mod read_queue;
 pub use read_queue::{ReadRequest, ReadCompletion};
-use read_queue::{ReadQueue, ReadStore};
+use read_queue::{ReadQueue, ReadStore, SourceWork};
+use std::sync::atomic::AtomicBool;
 use chat_index::ChatIndex;
 mod terminal;
 pub use terminal::{TerminalColor, TerminalSpan};
@@ -172,8 +173,8 @@ impl Display {
     }
 }
 
-/// One primary page and at most one visible split preview. File I/O is
-/// synchronous in the spike, not a production UI-thread design.
+/// One primary page and at most one visible split preview. Native adapters
+/// opt into a shared latest-only disk-read queue; small buffers stay in memory.
 pub struct Model {
     root: PathBuf,
     display: Display,
@@ -227,15 +228,20 @@ impl Model {
     pub fn read_ready(&self) -> bool { self.reads.ready() }
     pub fn take_read(&mut self) -> Option<ReadRequest> { self.reads.take() }
     pub fn complete_read(&mut self, result: ReadCompletion) -> bool {
-        if !self.reads.complete(&result) || !self.display.loading
-            || self.display.panel != result.display.panel || self.display.start != result.display.start { return false; }
+        if !self.reads.complete(&result) { return false; }
+        if let ReadStore::Source(work) = &result.store {
+            return self.complete_source(*work, result.display, result.loaded);
+        }
+        if !self.display.loading || self.display.panel != result.display.panel
+            || self.display.start != result.display.start { return false; }
         let success = result.display.error.is_none();
         if success {
             match result.store {
                 ReadStore::Chat(index) => self.chat = index,
                 ReadStore::Changes(diff) => self.diff = diff,
                 ReadStore::Terminal(index) => self.terminal_index = index,
-                ReadStore::Explorer(_) => {}
+                ReadStore::Explorer(_) => {},
+                ReadStore::Source(_) => return false,
             }
         }
         self.display = result.display;
@@ -243,9 +249,92 @@ impl Model {
     }
     /// Allows the native adapter to recover if spawning a worker fails.
     pub fn read_start_failed(&mut self, generation: u64) -> bool {
-        if !self.reads.finish(generation) || !self.display.loading { return false; }
-        self.display.loading = false;
-        self.display.error = Some(io::ErrorKind::Other.to_string());
+        if !self.reads.finish(generation) { return false; }
+        let page = if self.display.loading { &mut self.display }
+            else if let Some(page) = self.split_page.as_mut().filter(|p| p.loading) { page }
+            else { return false; };
+        page.loading = false;
+        page.error = Some(io::ErrorKind::Other.to_string());
+        true
+    }
+    fn loading_source(source: Source, start: usize) -> Display {
+        let mut page = Display::empty(Panel::Source, start);
+        page.source_name = Some(source.name());
+        page.loading = true;
+        page
+    }
+    fn enqueue_source(&mut self, work: SourceWork, start: usize, mut page: Display) -> Display {
+        if let Err(error) = self.reads.enqueue(self.root.clone(), start, ReadStore::Source(work)) {
+            page.loading = false;
+            page.error = Some(error.kind().to_string());
+        }
+        page
+    }
+    fn update_source_background(&mut self, start: usize, refresh: bool) {
+        self.reads.cancel();
+        self.chat = None;
+        self.diff = None;
+        self.terminal_index = None;
+        let source = self.source;
+        let tab = self.tabs.get(source);
+        let work = if refresh || tab.is_none() {
+            Some(SourceWork::Load { source, expected: tab.map(|t| t.token()) })
+        } else if let Some(tab) = tab.filter(|t| matches!(&t.content, Content::Paged)) {
+            Some(SourceWork::Page { source, token: tab.token(), split: None })
+        } else { None };
+        if let Some(work) = work {
+            self.split_page = None;
+            self.display = self.enqueue_source(work, start, Self::loading_source(source, start));
+            return;
+        }
+        // Only in-memory/unsupported tabs can reach this branch.
+        self.display = self.source_page(source, start, true)
+            .unwrap_or_else(|e| source_error(source, start, e));
+        if let Some(tab) = self.tabs.get_mut(source) { tab.start = start; }
+        self.rebuild_split();
+    }
+    fn complete_source(&mut self, work: SourceWork, page: Display,
+        loaded: Option<io::Result<Loaded>>) -> bool {
+        if self.display.panel != Panel::Source { return false; }
+        match work {
+            SourceWork::Page { source, token, split: Some(generation) } => {
+                let Some(split) = self.split.as_ref() else { return false; };
+                if self.display.loading || split.generation != generation || split.tab != token.tab
+                    || split.start != page.start
+                    || self.tabs.get(source).map(|t| t.token()) != Some(token)
+                    || !self.split_page.as_ref().is_some_and(|p| p.loading) { return false; }
+                self.split_page = Some(page);
+                return true;
+            }
+            SourceWork::Page { source, token, split: None } => {
+                if !self.display.loading || self.source != source || self.display.start != page.start
+                    || self.tabs.get(source).map(|t| t.token()) != Some(token) { return false; }
+                if let Some(tab) = self.tabs.get_mut(source) { tab.start = page.start; }
+                self.display = page;
+            }
+            SourceWork::Load { source, expected } => {
+                if !self.display.loading || self.source != source
+                    || self.tabs.get(source).map(|t| t.token()) != expected { return false; }
+                let Some(observed) = loaded else { return false; };
+                let ready = if let Some(tab) = self.tabs.get_mut(source) {
+                    // Dirty buffers retain their edits even if the file disappears
+                    // or is replaced with an unsupported/large file.
+                    tab.refresh(observed)
+                } else {
+                    observed.and_then(|data| self.tabs.open(source, data)
+                        .map_err(|_| io::Error::other("tab limit")))
+                };
+                let start = self.tabs.get(source).map_or(0, |t| t.start);
+                self.display = match ready {
+                    Err(error) => source_error(source, start, error),
+                    Ok(()) if self.tabs.get(source).is_some_and(|t| matches!(&t.content, Content::Paged)) => page,
+                    Ok(()) => self.source_page(source, start, true)
+                        .unwrap_or_else(|e| source_error(source, start, e)),
+                };
+                if let Some(tab) = self.tabs.get_mut(source) { tab.start = self.display.start; }
+            }
+        }
+        self.rebuild_split();
         true
     }
     fn queue_read(&mut self, panel: Panel, mut start: usize, refresh: bool) {
@@ -357,12 +446,12 @@ impl Model {
     }
     pub fn split_display(&self) -> Option<&Display> { self.split_page.as_ref() }
     pub fn split_axis_action(&self, axis: SplitAxis) -> Option<Action> {
-        if self.display.panel != Panel::Source || self.display.error.is_some() { return None; }
+        if self.display.panel != Panel::Source || self.display.error.is_some() || self.display.loading { return None; }
         self.tabs.get(self.source)?;
         (self.split_axis() != Some(axis)).then_some(Action::SetSplit(axis))
     }
     pub fn split_action(&self, command: SplitCommand) -> Option<Action> {
-        if self.display.panel != Panel::Source { return None; }
+        if self.display.panel != Panel::Source || self.display.loading { return None; }
         let split = self.split.as_ref()?;
         let page = self.split_page.as_ref()?;
         let enabled = match command {
@@ -371,7 +460,7 @@ impl Model {
             SplitCommand::Close => true,
             SplitCommand::PinActive => self.tabs.get(self.source).is_some_and(|t|
                 self.display.error.is_none() && (t.id != split.tab || self.display.start != split.start)),
-            SplitCommand::Swap => page.error.is_none() && self.tabs.get(self.source).is_some()
+            SplitCommand::Swap => !page.loading && page.error.is_none() && self.tabs.get(self.source).is_some()
                 && self.display.error.is_none()
                 && (self.tabs.get(self.source).is_some_and(|t| t.id != split.tab) || self.display.start != split.start),
         };
@@ -400,6 +489,7 @@ impl Model {
         if self.split_action(command) != Some(Action::Split { generation, command }) { return false; }
         let Some(next) = self.next_split_generation() else { return false; };
         if command == SplitCommand::Close {
+            if self.background_reads { self.reads.cancel(); }
             self.split = None;
             self.split_page = None;
             return true;
@@ -432,16 +522,19 @@ impl Model {
         true
     }
     fn rebuild_split(&mut self) {
-        self.split_page = None;
+        let previous = self.split_page.take();
         let Some(split) = self.split.as_ref() else { return; };
         let Some(source) = self.tabs.source_for(split.tab) else {
             // A clean tab was closed. Never retain a dangling reference.
             self.split = None;
             return;
         };
-        if self.display.panel != Panel::Source { return; }
+        if self.display.panel != Panel::Source || self.display.loading { return; }
         let Some(tab) = self.tabs.get(source) else { return; };
         let revision = tab.revision;
+        let token = tab.token();
+        let paged = matches!(&tab.content, Content::Paged);
+        let unchanged = revision == split.observed_revision;
         let mut start = split.start;
         if revision != split.observed_revision {
             if let Some(count) = tab.lines() {
@@ -454,6 +547,22 @@ impl Model {
             split.start = start;
             split.observed_revision = revision;
             split.generation = generation;
+        }
+        if self.background_reads {
+            self.reads.cancel();
+            if paged {
+                // A primary in-memory edit need not reread an unrelated pinned
+                // page. Explicit refresh/primary disk navigation clears this cache.
+                if let Some(page) = previous.filter(|p| unchanged && !p.loading
+                    && p.error.is_none() && p.start == start
+                    && p.source_name.as_deref() == Some(source.name().as_str())) {
+                    self.split_page = Some(page);
+                    return;
+                }
+                let work = SourceWork::Page { source, token, split: Some(generation) };
+                self.split_page = Some(self.enqueue_source(work, start, Self::loading_source(source, start)));
+                return;
+            }
         }
         self.split_page = Some(match self.source_page(source, start, false) {
             Ok(page) => page,
@@ -468,7 +577,7 @@ impl Model {
     pub fn tabs(&self) -> Vec<TabView> { self.tabs.views(self.source) }
     pub fn editor_notice(&self) -> String { self.notice.map_or_else(String::new, |notice| notice.render(Locale::En)) }
     pub fn source_token(&self) -> Option<SourceToken> {
-        if self.display.panel != Panel::Source || self.display.error.is_some() { return None; }
+        if self.display.panel != Panel::Source || self.display.error.is_some() || self.display.loading { return None; }
         let tab = self.tabs.get(self.source)?;
         matches!(&tab.content, Content::Text(_)).then(|| tab.token())
     }
@@ -573,7 +682,7 @@ impl Model {
         Ok(())
     }
     pub fn editor_action(&self, command: EditCommand) -> Option<Action> {
-        if self.display.panel != Panel::Source { return None; }
+        if self.display.panel != Panel::Source || self.display.loading { return None; }
         let tab = self.tabs.get(self.source)?;
         tab.can(command).then_some(Action::Edit { tab: tab.id, revision: tab.revision, command })
     }
@@ -593,18 +702,8 @@ impl Model {
             None => locale.text(Text::NotLoaded).into(),
         }
     }
-    fn source_path(&self, source: Source) -> io::Result<PathBuf> {
-        match source {
-            Source::Large => Ok(self.root.join("large.rs")),
-            Source::File { folder, file } => fixture_file(&self.root, folder, file),
-        }
-    }
     fn read_source(&self) -> io::Result<Loaded> {
-        let file = regular_file(&self.source_path(self.source)?, MAX_FILE_BYTES)?;
-        if self.source == Source::Large { return Ok(Loaded::Paged); }
-        let mut bytes = Vec::new();
-        file.take((MAX_BUFFER_BYTES+1) as u64).read_to_end(&mut bytes)?;
-        Ok(editor::classify(bytes))
+        read_source_fixture(&self.root, self.source)
     }
     fn prepare_source(&mut self, refresh: bool) -> io::Result<()> {
         if self.tabs.get(self.source).is_some() {
@@ -620,7 +719,7 @@ impl Model {
     /// Exact tab/revision and UTF-8 byte range; native typing adapter still pending.
     pub fn replace_editor_text(&mut self, tab: u64, revision: u64,
         range: std::ops::Range<usize>, text: &str) -> Result<bool, EditError> {
-        if self.display.panel != Panel::Source { return Err(EditError::Stale); }
+        if self.display.panel != Panel::Source || self.display.loading { return Err(EditError::Stale); }
         let active = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
         if active.id != tab { return Err(EditError::Stale); }
         let changed = active.replace(revision, range, text)?;
@@ -718,7 +817,7 @@ impl Model {
                     Err(_) => return false,
                 }
             }
-            Action::Edit { tab, revision, command } if self.display.panel == Panel::Source => {
+            Action::Edit { tab, revision, command } if self.display.panel == Panel::Source && !self.display.loading => {
                 let Some(active) = self.tabs.get_mut(self.source) else { return false; };
                 if active.id != tab { return false; }
                 match active.edit(revision, command) {
@@ -766,6 +865,10 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel == Panel::Explorer { self.explorer_start = start; }
+        if self.background_reads && panel == Panel::Source {
+            self.update_source_background(start, refresh);
+            return;
+        }
         if self.background_reads && matches!(panel, Panel::Chat | Panel::Changes | Panel::Terminal | Panel::Explorer) {
             self.queue_read(panel, start, refresh);
             return;
@@ -836,10 +939,7 @@ impl Model {
         let (mut rows, has_more) = match &tab.content {
             Content::Text(buffer) => read_page(std::io::Cursor::new(buffer.text().as_bytes()), start, MAX_SOURCE_LINES, plain_row)?,
             Content::Unsupported => (Vec::new(), false),
-            Content::Paged => {
-                let file = regular_file(&self.source_path(source)?, MAX_FILE_BYTES)?;
-                read_page(BufReader::new(file.take(MAX_FILE_BYTES+1)), start, MAX_SOURCE_LINES, plain_row)?
-            }
+            Content::Paged => return source_disk_page(&self.root, source, start, None),
         };
         if let Content::Text(buffer) = &tab.content {
             let token = tab.token();
@@ -913,6 +1013,35 @@ fn regular_file(path: &Path, max: u64) -> io::Result<File> {
     File::open(path)
 }
 
+fn source_path(root: &Path, source: Source) -> io::Result<PathBuf> {
+    match source {
+        Source::Large => Ok(root.join("large.rs")),
+        Source::File { folder, file } => fixture_file(root, folder, file),
+    }
+}
+fn read_source_fixture(root: &Path, source: Source) -> io::Result<Loaded> {
+    let file = regular_file(&source_path(root, source)?, MAX_FILE_BYTES)?;
+    if source == Source::Large { return Ok(Loaded::Paged); }
+    let mut bytes = Vec::new();
+    file.take((MAX_BUFFER_BYTES+1) as u64).read_to_end(&mut bytes)?;
+    Ok(editor::classify(bytes))
+}
+fn source_error(source: Source, start: usize, error: io::Error) -> Display {
+    let mut page = Display::empty(Panel::Source, start);
+    page.source_name = Some(source.name());
+    page.error = Some(error.kind().to_string());
+    page
+}
+fn source_disk_page(root: &Path, source: Source, start: usize, cancel: Option<&AtomicBool>) -> io::Result<Display> {
+    chat_index::check_cancel(cancel)?;
+    let file = regular_file(&source_path(root, source)?, MAX_FILE_BYTES)?;
+    let (rows, has_more) = read_page_cancel(BufReader::new(file.take(MAX_FILE_BYTES+1)),
+        start, MAX_SOURCE_LINES, plain_row, cancel)?;
+    chat_index::check_cancel(cancel)?;
+    Ok(Display { panel: Panel::Source, start, rows: std::sync::Arc::new(rows), has_more,
+        error: None, source_name: Some(source.name()), loading: false })
+}
+
 fn next_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
     bytes.clear();
     let count = reader.take((MAX_LINE_BYTES + 1) as u64).read_until(b'\n', bytes)?;
@@ -925,19 +1054,26 @@ fn next_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool>
 
 /// Skip preceding rows without allocating strings, retain at most one page,
 /// and use one lookahead to distinguish end from an exact page boundary.
-fn read_page(mut reader: impl BufRead, start: usize, max_rows: usize,
+fn read_page(reader: impl BufRead, start: usize, max_rows: usize,
     decode: fn(usize, String) -> io::Result<Row>) -> io::Result<(Vec<Row>, bool)> {
+    read_page_cancel(reader, start, max_rows, decode, None)
+}
+fn read_page_cancel(mut reader: impl BufRead, start: usize, max_rows: usize,
+    decode: fn(usize, String) -> io::Result<Row>, cancel: Option<&AtomicBool>) -> io::Result<(Vec<Row>, bool)> {
     if start >= max_rows { return Err(invalid("page outside fixture bounds")); }
     let mut bytes = Vec::with_capacity(MAX_LINE_BYTES + 1);
     for _ in 0..start {
+        chat_index::check_cancel(cancel)?;
         if !next_line(&mut reader, &mut bytes)? { return Err(invalid("missing preceding fixture rows")); }
     }
     let mut rows = Vec::with_capacity(PAGE_SIZE);
     for index in start..start.saturating_add(PAGE_SIZE).min(max_rows) {
+        chat_index::check_cancel(cancel)?;
         if !next_line(&mut reader, &mut bytes)? { return Ok((rows, false)); }
         let line = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid fixture UTF-8"))?;
         rows.push(decode(index, line.to_owned())?);
     }
+    chat_index::check_cancel(cancel)?;
     let has_more = next_line(&mut reader, &mut bytes)?;
     if has_more && start + rows.len() >= max_rows {
         return Err(invalid("unexpected extra fixture rows"));
@@ -1127,6 +1263,9 @@ mod tests {
         let job = m.take_read().ok_or_else(|| invalid("no expanded request"))?;
         assert!(m.complete_read(job.run()));
         assert!(m.dispatch(Action::OpenFile { folder: 0, file: 0 }));
+        assert!(m.display().loading);
+        let job = m.take_read().ok_or_else(|| invalid("no source request"))?;
+        assert!(m.complete_read(job.run()));
         let token = m.source_token().ok_or_else(|| invalid("no source"))?;
         assert!(m.dispatch(Action::CloseTab(token.tab)));
         assert_eq!(m.display().panel, Panel::Explorer);
@@ -1134,6 +1273,111 @@ mod tests {
         let job = m.take_read().ok_or_else(|| invalid("no return request"))?;
         assert!(m.complete_read(job.run()));
         assert!(!m.display().loading);
+        Ok(())
+    }
+
+    fn finish_fixture_read(model: &mut Model) -> io::Result<()> {
+        let job = model.take_read().ok_or_else(|| invalid("no pending read"))?;
+        assert!(model.complete_read(job.run()));
+        Ok(())
+    }
+
+    #[test]
+    fn background_large_source_open_page_and_stale_delivery() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("large.rs"), "source\n".repeat(202))?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Source)));
+        assert!(m.display().loading && m.display().rows.is_empty());
+        assert!(m.tabs().is_empty());
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.tabs().len(), 1);
+        assert!(m.source_token().is_none());
+        assert_eq!(m.display().rows.len(), PAGE_SIZE);
+        assert!(m.dispatch(Action::Next));
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display().rows[0].index, 100);
+        assert!(m.dispatch(Action::Next));
+        let stale = m.take_read().ok_or_else(|| invalid("no source page"))?;
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(!m.complete_read(stale.run()));
+        assert_eq!(m.display().panel, Panel::Overview);
+        Ok(())
+    }
+
+    #[test]
+    fn background_refresh_preserves_dirty_text_and_blocks_edit_during_load() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        m.enable_background_reads();
+        let token = m.source_token().ok_or_else(|| invalid("no token"))?;
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("no edit"))?;
+        assert!(m.dispatch(edit));
+        let dirty = m.source_token().ok_or_else(|| invalid("dirty token"))?;
+        assert_ne!(token, dirty);
+        fs::remove_file(temp.path().join("tree/dir-000/file-000.rs"))?;
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.display().loading);
+        assert!(m.source_token().is_none());
+        assert_eq!(m.replace_editor_text(dirty.tab, dirty.revision, 0..0, "x"), Err(EditError::Stale));
+        assert!(!m.dispatch(Action::Edit { tab: dirty.tab, revision: dirty.revision, command: EditCommand::Undo }));
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.source_token(), Some(dirty));
+        assert!(m.tabs()[0].dirty);
+        assert!(m.editor_status().contains(m.text(Text::External)));
+        assert!(m.display().error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn background_split_pages_are_independent_and_close_discards_completion() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("large.rs"), "large\n".repeat(202))?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::OpenLargeSource));
+        finish_fixture_read(&mut m)?;
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        assert!(m.split_display().is_some_and(|p| p.loading));
+        assert!(!m.display().loading);
+        finish_fixture_read(&mut m)?;
+        assert!(split_cmd(&mut m, SplitCommand::Next)?);
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.split_display().map(|p| p.start), Some(100));
+        assert_eq!(m.display().start, 0);
+        let text_tab = m.tabs().iter().find(|t| t.name != "large.rs").ok_or_else(|| invalid("text tab"))?.id;
+        assert!(m.dispatch(Action::SelectTab(text_tab)));
+        assert!(!m.read_ready());
+        let page = std::sync::Arc::clone(&m.split_display().ok_or_else(|| invalid("no split"))?.rows);
+        let edit = m.editor_action(EditCommand::Comment).ok_or_else(|| invalid("no edit"))?;
+        assert!(m.dispatch(edit));
+        assert!(std::sync::Arc::ptr_eq(&page, &m.split_display().ok_or_else(|| invalid("no split"))?.rows));
+        assert!(split_cmd(&mut m, SplitCommand::Next)?);
+        let stale = m.take_read().ok_or_else(|| invalid("no preview request"))?;
+        assert!(split_cmd(&mut m, SplitCommand::Close)?);
+        assert!(!m.complete_read(stale.run()));
+        assert!(m.split_display().is_none());
+        assert!(m.source_token().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn background_split_spawn_failure_does_not_clear_primary() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("large.rs"), "large\n".repeat(202))?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::OpenLargeSource));
+        finish_fixture_read(&mut m)?;
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::SideBySide)));
+        let job = m.take_read().ok_or_else(|| invalid("no preview request"))?;
+        assert!(m.read_start_failed(job.generation()));
+        drop(job);
+        assert!(m.display().error.is_none());
+        assert!(m.split_display().is_some_and(|p| p.error.is_some() && !p.loading));
+        assert!(m.dispatch(Action::SetSplit(SplitAxis::Stacked)));
+        finish_fixture_read(&mut m)?;
+        assert!(m.split_display().is_some_and(|p| p.error.is_none() && !p.loading));
         Ok(())
     }
 

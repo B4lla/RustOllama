@@ -184,7 +184,8 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
     )).style(|s| s.min_width(0.).width_full().row_gap(SPACE_SMALL as f64).padding(SPACE as f64))
 }
 
-fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, model: RwSignal<Model>) -> impl IntoView {
+fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, ui: ReadUi) -> impl IntoView {
+    let model = ui.model;
     let number = format!("{:05}", code.number);
     let toggle = match (code.fold_end, code.collapsed) {
         (Some(_), true) => "▸", (Some(_), false) => "▾", _ => " ",
@@ -196,13 +197,13 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, model
     let spans = code.spans;
     h_stack((
         button(number).action(move || {
-            if let Some(action) = select { model.update(|m| { let _ = m.dispatch(action); }); }
+            if let Some(action) = select { ui.dispatch(action); }
         }).disabled(move || select.is_none()).style(move |s| {
             let p = model.with(|m| m.palette());
             s.width(65.).color(color(if active { p.accent } else { p.muted })).background(color(p.surface))
         }),
         button(toggle).action(move || {
-            if let Some(action) = fold { model.update(|m| { let _ = m.dispatch(action); }); }
+            if let Some(action) = fold { ui.dispatch(action); }
         }).disabled(move || fold.is_none()).style(move |s| {
             let p = model.with(|m| m.palette());
             s.width(20.).color(color(p.muted)).background(color(p.surface))
@@ -225,7 +226,8 @@ fn code_line(code: CodeLine, fold: Option<Action>, select: Option<Action>, model
     )).style(|s| s.column_gap(SPACE_SMALL as f64).padding(SPACE_SMALL as f64))
 }
 
-fn editor_event(event: &Event, model: RwSignal<Model>) -> EventPropagation {
+fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
+    let model = ui.model;
     let Event::KeyDown(event) = event else { return EventPropagation::Continue; };
     let Some(token) = model.with(|m| m.source_token()) else { return EventPropagation::Continue; };
     let (name, text) = match &event.key.logical_key {
@@ -270,7 +272,7 @@ fn editor_event(event: &Event, model: RwSignal<Model>) -> EventPropagation {
             handled
         }
     };
-    if handled { EventPropagation::Stop } else { EventPropagation::Continue }
+    if handled { ui.pump(); EventPropagation::Stop } else { EventPropagation::Continue }
 }
 
 fn shell(mut model: Model) -> impl IntoView {
@@ -307,9 +309,7 @@ fn shell(mut model: Model) -> impl IntoView {
         },
     ).style(|s| s.flex_row());
     let edit_button = |name: Text, command| button(label(move || model.with(|m| m.text(name)))).action(move || {
-        model.update(|m| {
-            if let Some(action) = m.editor_action(command) { let _ = m.dispatch(action); }
-        });
+        if let Some(action) = model.with(|m| m.editor_action(command)) { ui.dispatch(action); }
     }).disabled(move || model.with(|m| m.editor_action(command).is_none())).style(move |s| {
         let p = model.with(|m| m.palette());
         s.background(color(p.control)).color(color(p.text)).border_color(color(p.border))
@@ -336,7 +336,7 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| m.input_status())),
         label(move || model.with(|m| m.text(Text::KeyboardHint))),
     )).keyboard_navigable()
-        .on_event(EventListener::KeyDown, move |event| editor_event(event, model))
+        .on_event(EventListener::KeyDown, move |event| editor_event(event, ui))
         .style(move |s| {
             let p = model.with(|m| m.palette());
             if model.with(|m| m.source_token().is_some()) {
@@ -389,7 +389,7 @@ fn shell(mut model: Model) -> impl IntoView {
         |entry| entry.clone(),
         move |(row, mode)| {
             if let Some(code) = row.code {
-                code_line(code, row.fold_action, row.action, model).into_any()
+                code_line(code, row.fold_action, row.action, ui).into_any()
             } else if let Some(action) = row.action {
                 button(row.text).action(move || {
                     ui.dispatch(action);
@@ -475,7 +475,7 @@ fn shell(mut model: Model) -> impl IntoView {
         |row| row.clone(),
         move |row| {
             if let Some(code) = row.code {
-                code_line(code, None, None, model).into_any()
+                code_line(code, None, None, ui).into_any()
             } else {
                 label(move || row.text.clone()).style(|s| s.padding(SPACE as f64)).into_any()
             }

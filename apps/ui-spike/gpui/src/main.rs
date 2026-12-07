@@ -57,7 +57,7 @@ impl Shell {
                 .is_some_and(|text| self.model.keyboard_input(token, Key::Paste(&text))),
             _ => self.model.keyboard_input(token, key),
         };
-        if handled { cx.stop_propagation(); cx.notify(); }
+        if handled { self.pump_read(cx); cx.stop_propagation(); cx.notify(); }
     }
 }
 
