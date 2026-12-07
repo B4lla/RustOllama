@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: decimosexto panel Clúster con 3 roles de nodo/3 enlaces sintéticos, filtro/inspección, métricas desconocidas y memoria sin doble suma; borrador local/worker independiente/capas experimental, destino/ruta/perfil y peso manual 25/50/75 con complemento, preview/revisión revocables. Diez tests escritos, no ejecutados.
+- [ ] **Residual de clúster:** F18–F21/F19b/F02 y F00a abiertos; descubrimiento/pairing mTLS, revocación, métricas y memoria efectiva, ruta bidireccional medida, autorización RPC aislado, modelos/leases, placement efectivo, benchmarks, recuperación y aceptación UI. No conexión, compatibilidad ni ejecución real.
+
 - [x] F00a UI: decimoquinto panel Trabajos, cola e historial sintéticos separados con filtros, recuento y detalle; borrador offline por plantilla, recurrencia/horario UTC, política de vencimiento y contexto solicitados, pausa local, preview acotado relativo y revisión revocable. Ocho tests escritos, no ejecutados.
 - [ ] **Residual de trabajos:** F16/F01/F06/F12/F15 y F00a abiertos; scheduler/daemon, persistencia, leases, TZDB/DST, recuperación y deduplicación, autorización, límites, cancelación, notificaciones y aceptación nativa. No hay fechas reales ni acciones sobre jobs.
 
