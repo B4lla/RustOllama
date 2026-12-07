@@ -37,17 +37,53 @@ fn supported(text: &str) -> bool {
         && !text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
 }
 
+/// A bounded line-start index of the current text only. History retains
+/// strings, not extra indices. Every successful mutation rebuilds this once.
+struct LineMap { starts: Vec<u32> }
+impl LineMap {
+    fn build(text:&str)->Self{
+        // Supported editable buffers are at most 64 KiB; the offsets fit u32.
+        // Count first to avoid geometric over-allocation on all-newline text.
+        let mut starts=Vec::with_capacity(text.bytes().filter(|&b|b==b'\n').count()+1);
+        starts.push(0);
+        starts.extend(text.bytes().enumerate().filter_map(|(i,b)|(b==b'\n').then_some((i+1) as u32)));
+        Self{starts}
+    }
+    fn count(&self)->usize{self.starts.len()}
+    fn start(&self,line:usize)->Option<usize>{
+        self.starts.get(line.checked_sub(1)?).map(|&v|v as usize)
+    }
+    fn number(&self,head:usize)->usize{
+        self.starts.partition_point(|&offset|offset as usize<=head)
+    }
+    fn visible<'a>(&self,text:&'a str,line:usize)->Option<(usize,&'a str)>{
+        let start=self.start(line)?;
+        let end=match self.start(line.checked_add(1)?){
+            Some(next)=>next.checked_sub(1)?,
+            None=>text.len(),
+        };
+        let raw=text.get(start..end)?;
+        Some((start,raw.strip_suffix('\r').unwrap_or(raw)))
+    }
+}
 pub(crate) struct Buffer {
     original: String,
     text: String,
     undo: Vec<String>,
     redo: Vec<String>,
+    lines:LineMap,
 }
 impl Buffer {
     fn new(text: String) -> Self {
-        Self { original: text.clone(), text, undo: Vec::new(), redo: Vec::new() }
+        let lines=LineMap::build(&text);
+        Self { original: text.clone(), text, undo: Vec::new(), redo: Vec::new(),lines }
     }
     pub fn text(&self) -> &str { &self.text }
+    pub fn line_count(&self)->usize{self.lines.count()}
+    pub fn line_start(&self,line:usize)->Option<usize>{self.lines.start(line)}
+    pub fn line_number(&self,head:usize)->usize{self.lines.number(head)}
+    pub fn visible_line(&self,line:usize)->Option<(usize,&str)>{self.lines.visible(&self.text,line)}
+    fn reindex(&mut self){self.lines=LineMap::build(&self.text);}
     fn dirty(&self) -> bool { self.text != self.original }
     fn push(stack: &mut Vec<String>, text: String) {
         if stack.len() == MAX_HISTORY { stack.remove(0); }
@@ -66,6 +102,7 @@ impl Buffer {
         if !supported(&next) { return Err(EditError::Limit); }
         Self::push(&mut self.undo, std::mem::replace(&mut self.text, next));
         self.redo.clear();
+        self.reindex();
         Ok(true)
     }
     fn comment(&self) -> &'static str {
@@ -90,11 +127,13 @@ impl Buffer {
             EditCommand::Undo => {
                 let Some(previous) = self.undo.pop() else { return Ok(false); };
                 Self::push(&mut self.redo, std::mem::replace(&mut self.text, previous));
+                self.reindex();
                 Ok(true)
             }
             EditCommand::Redo => {
                 let Some(next) = self.redo.pop() else { return Ok(false); };
                 Self::push(&mut self.undo, std::mem::replace(&mut self.text, next));
+                self.reindex();
                 Ok(true)
             }
             EditCommand::Discard => {
@@ -102,6 +141,7 @@ impl Buffer {
                 self.text.clone_from(&self.original);
                 self.undo.clear();
                 self.redo.clear();
+                self.reindex();
                 Ok(true)
             }
         }
@@ -137,7 +177,7 @@ pub(crate) struct Tab {
 impl Tab {
     pub fn token(&self) -> SourceToken { SourceToken { tab: self.id, revision: self.revision } }
     pub fn lines(&self) -> Option<usize> {
-        match &self.content { Content::Text(b) => Some(input::editor_line_count(b.text())), _ => None }
+        match &self.content { Content::Text(b) => Some(b.line_count()), _ => None }
     }
     pub fn find(&mut self, token: SourceToken, query: &str) -> Result<Option<usize>, EditError> {
         if self.token() != token { return Err(EditError::Stale); }
@@ -147,7 +187,7 @@ impl Tab {
         self.preferred_column = None;
         self.selected_line = search.current().map(|m| m.line);
         if let Some(found) = search.current() {
-            if let Some(start) = input::line_start(buffer.text(), found.line) {
+            if let Some(start) = buffer.line_start(found.line) {
                 self.selection = Selection { anchor: start+found.start, head: start+found.end };
             }
         }
@@ -163,7 +203,7 @@ impl Tab {
         self.preferred_column = None;
         self.selected_line = Some(line);
         if let Content::Text(buffer) = &self.content {
-            if let Some(start) = input::line_start(buffer.text(), line) { self.selection = Selection::collapsed(start); }
+            if let Some(start) = buffer.line_start(line) { self.selection = Selection::collapsed(start); }
         }
         self.reveal(line);
         Ok(())
@@ -202,8 +242,8 @@ impl Tab {
         let mut next=Vec::new();
         if collapse{
             let range=self.selection.range();
-            let first=input::page_line(buffer.text(),range.start);
-            let last=input::page_line(buffer.text(),range.end);
+            let first=buffer.line_number(range.start);
+            let last=buffer.line_number(range.end);
             next=self.syntax.folds().iter().filter(|f|!(first<=f.end&&last>f.start))
                 .map(|f|f.start).collect();
         }
@@ -225,8 +265,8 @@ impl Tab {
         // collapsed after moving the selection outside the fold body.
         let Content::Text(buffer) = &self.content else { return false; };
         let r = self.selection.range();
-        let a = input::page_line(buffer.text(), r.start);
-        let b = input::page_line(buffer.text(), r.end);
+        let a = buffer.line_number(r.start);
+        let b = buffer.line_number(r.end);
         if a <= fold.end && b > fold.start { return false; }
         self.collapsed.push(line);
         self.bump_folds();
@@ -251,15 +291,15 @@ impl Tab {
         if selection == self.selection { return false; }
         self.selection = selection;
         self.preferred_column = None;
-        self.selected_line = Some(input::page_line(buffer.text(), selection.head));
+        self.selected_line = Some(buffer.line_number(selection.head));
         self.reveal_selection();
         true
     }
     fn reveal_selection(&mut self) {
         let Content::Text(buffer) = &self.content else { return; };
         let range = self.selection.range();
-        let first = input::page_line(buffer.text(), range.start);
-        let last = input::page_line(buffer.text(), range.end);
+        let first = buffer.line_number(range.start);
+        let last = buffer.line_number(range.end);
         let syntax = &self.syntax;
         let before=self.collapsed.len();
         self.collapsed.retain(|&line| !syntax.fold(line).is_some_and(|fold| first <= fold.end && last > fold.start));
@@ -330,7 +370,7 @@ impl Tab {
         if self.selection.range().is_empty() {
             self.selection = Selection::collapsed(crate::unicode::ceil(buffer.text(), self.selection.head));
         }
-        let line = input::page_line(buffer.text(), self.selection.head);
+        let line = buffer.line_number(self.selection.head);
         self.selected_line = Some(line);
         self.reveal_selection();
         self.reveal(line);
@@ -344,7 +384,7 @@ impl Tab {
         let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
         self.selection = Selection::collapsed(crate::unicode::ceil(buffer.text(), at));
         self.preferred_column = None;
-        let line = input::page_line(buffer.text(), self.selection.head);
+        let line = buffer.line_number(self.selection.head);
         self.selected_line = Some(line);
         self.reveal(line);
         Ok((changed, line))
@@ -352,7 +392,7 @@ impl Tab {
     pub fn select_match(&mut self, found: crate::Match) {
         self.preferred_column = None;
         if let Content::Text(buffer) = &self.content {
-            if let Some(start) = input::line_start(buffer.text(), found.line) {
+            if let Some(start) = buffer.line_start(found.line) {
                 self.selection = Selection { anchor: start+found.start, head: start+found.end };
             }
         }
@@ -471,6 +511,43 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn line_map_matches_physical_lines_and_byte_positions(){
+        for text in ["","a","a\n","\r\n","a\r\n日本語\n\n","e\u{301}\n👩‍💻\r"]{
+            let b=Buffer::new(text.into());
+            assert_eq!(b.line_count(),input::editor_line_count(text));
+            for (i,line) in text.split('\n').enumerate(){
+                assert_eq!(b.line_start(i+1),input::line_start(text,i+1));
+                assert_eq!(b.visible_line(i+1).map(|(_,s)|s),Some(line.strip_suffix('\r').unwrap_or(line)));
+            }
+            assert!(b.visible_line(0).is_none());
+            assert!(b.visible_line(b.line_count()+1).is_none());
+            for at in (0..=text.len()).filter(|&at|text.is_char_boundary(at)){
+                assert_eq!(b.line_number(at),input::page_line(text,at));
+            }
+        }
+        let text="\n".repeat(MAX_BUFFER_BYTES);
+        let b=Buffer::new(text);
+        assert_eq!(b.line_count(),MAX_BUFFER_BYTES+1);
+        assert_eq!(b.visible_line(MAX_BUFFER_BYTES+1),Some((MAX_BUFFER_BYTES,"")));
+    }
+    #[test]
+    fn line_map_rebuilds_after_each_change_and_preserves_failed_edit(){
+        let mut b=Buffer::new("one\r\ntwo\n".into());
+        assert_eq!(b.visible_line(2),Some((5,"two")));
+        assert_eq!(b.replace(0..5,"日\n\n"),Ok(true));
+        assert_eq!(b.line_count(),4);
+        assert_eq!(b.visible_line(3),Some((5,"two")));
+        assert_eq!(b.replace(1..2,"x"),Err(EditError::InvalidRange));
+        assert_eq!(b.visible_line(3),Some((5,"two")));
+        assert_eq!(b.edit(EditCommand::Undo),Ok(true));
+        assert_eq!(b.visible_line(2),Some((5,"two")));
+        assert_eq!(b.edit(EditCommand::Redo),Ok(true));
+        assert_eq!(b.visible_line(3),Some((5,"two")));
+        assert_eq!(b.edit(EditCommand::Discard),Ok(true));
+        assert_eq!(b.line_count(),3);
+        assert_eq!(b.visible_line(3),Some((9,"")));
+    }
     #[test]
     fn unicode_range_undo_redo_and_branch() {
         let mut b = Buffer::new("aé日".into());

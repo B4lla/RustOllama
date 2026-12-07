@@ -38,3 +38,5 @@ No cerrar ADR-001 sin evidencia. Los objetivos de §13 son hipótesis de ingenie
 Validar selección por flechas/Inicio/Fin en navegación rápida, Intro ambiguo sin selección y retorno Esc con pestañas dirty, sin pérdida de foco.
 
 Tras modularizar el modelo común, validar resolución de nombres/visibilidad y que el inventario de tests y comportamiento de ambos adaptadores se conserva antes de comparar métricas. No atribuir mejoras de tiempo/memoria a la reorganización de archivos.
+
+Medir acceso a páginas de buffers editables densos en saltos de línea, coste de reconstrucción de offsets en edición/undo/redo y memoria adicional por pestaña. Comparar plegado y navegación sin contar filas ocultas como renderizadas.

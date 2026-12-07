@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: índice compacto de offsets de línea para buffers editables, acceso directo por página, omitir filas plegadas antes de asignación, conteo y posición de línea indexados; reconstrucción en cambios/undo/redo/discard. Dos tests escritos, no ejecutados.
+- [ ] **Residual de rendimiento:** medir coste de reconstrucción, memoria (hasta ~256 KiB de offsets por buffer) y latencia de render; validar CRLF y líneas vacías en ambos candidatos.
+
 - [x] F00a UI: separación del modelo común en diez módulos privados por responsabilidad y archivo de pruebas independiente; conserva ownership, dispatch, rutas de tests y API prevista; comparación estática de cuerpos, no ejecución.
 - [ ] **Residual de arquitectura:** compilar y validar resolución de nombres, visibilidad, pruebas y API; separar ownership en subestados sólo cuando haya evidencia y necesidad, sin duplicar autoridades.
 

@@ -953,57 +953,45 @@ impl Model {
         // A pinned raw page can be swapped into a folded primary. If it is
         // wholly hidden, land at the nearest previous visible physical page.
         let start=if interactive && tab.lines().is_some(){tab.visible_page(start)}else{start};
-        let (mut rows, has_more) = match &tab.content {
+        let (rows, has_more) = match &tab.content {
             Content::Text(buffer) => {
-                let text = buffer.text();
-                let count = input::editor_line_count(text);
-                if start >= count { return Err(invalid("editor page outside buffer")); }
-                let rows = text.split('\n').enumerate().skip(start).take(PAGE_SIZE)
-                    .map(|(index, line)| plain_row(index, line.strip_suffix('\r').unwrap_or(line).to_owned()))
-                    .collect::<io::Result<Vec<_>>>()?;
-                let more=if interactive{tab.adjacent_visible_page(start,true).is_some()}else{start+PAGE_SIZE<count};
-                (rows,more)
-            },
-            Content::Unsupported => (Vec::new(), false),
-            Content::Paged => return source_disk_page(&self.root, source, start, None),
-        };
-        if let Content::Text(buffer) = &tab.content {
-            let token = tab.token();
-            let text = buffer.text();
-            let collapsed = if interactive { tab.collapsed.as_slice() } else { &[] };
-            rows.retain(|row| !tab.syntax.hiding(collapsed, row.index+1));
-            let mut offset = input::line_start(text, start+1).unwrap_or(text.len());
-            let mut physical = start+1;
-            for row in &mut rows {
-                let line = row.index+1;
-                while physical < line {
-                    offset += text[offset..].find('\n').map_or(text.len()-offset, |i| i+1);
-                    physical += 1;
-                }
-                let raw_end = text[offset..].find('\n').map_or(text.len(), |i| offset+i);
-                let end = if raw_end > offset && text.as_bytes()[raw_end-1] == b'\r' { raw_end-1 } else { raw_end };
-                let matches = if interactive {
-                    tab.search.as_ref().map_or_else(Vec::new, |search| {
-                        let first = search.matches.partition_point(|m| m.line < line);
-                        search.matches[first..].iter().take_while(|m| m.line == line)
-                            .map(|m| offset+m.start..offset+m.end).collect()
-                    })
-                } else { Vec::new() };
-                let mut code = tab.syntax.line(line, offset, &text[offset..end],
-                    interactive.then_some(tab.selection), &matches, collapsed);
-                if !interactive { code.fold_end = None; }
-                if interactive {
-                    let marker = if tab.selected_line == Some(line) { "▶ " }
-                        else if !matches.is_empty() { "· " } else { "  " };
-                    row.text = format!("{marker}{}", row.text);
-                    row.action = Some(Action::GoToLine { token, line });
-                    if code.fold_end.is_some() {
-                        row.fold_action = Some(Action::ToggleFold { token, line, collapsed: code.collapsed });
+                let count=buffer.line_count();
+                if start>=count{return Err(invalid("editor page outside buffer"));}
+                let token=tab.token();
+                let collapsed=if interactive{tab.collapsed.as_slice()}else{&[]};
+                let end=start.saturating_add(PAGE_SIZE).min(count);
+                let mut rows=Vec::with_capacity(end-start);
+                for index in start..end{
+                    let line=index+1;
+                    if tab.syntax.hiding(collapsed,line){continue;}
+                    let (offset,value)=buffer.visible_line(line).ok_or_else(||invalid("missing indexed editor line"))?;
+                    let mut row=plain_row(index,value.to_owned())?;
+                    let matches=if interactive{
+                        tab.search.as_ref().map_or_else(Vec::new,|search|{
+                            let first=search.matches.partition_point(|m|m.line<line);
+                            search.matches[first..].iter().take_while(|m|m.line==line)
+                                .map(|m|offset+m.start..offset+m.end).collect()
+                        })
+                    }else{Vec::new()};
+                    let mut code=tab.syntax.line(line,offset,value,interactive.then_some(tab.selection),&matches,collapsed);
+                    if !interactive{code.fold_end=None;}
+                    if interactive{
+                        let marker=if tab.selected_line==Some(line){"▶ "}else if !matches.is_empty(){"· "}else{"  "};
+                        row.text=format!("{marker}{}",row.text);
+                        row.action=Some(Action::GoToLine{token,line});
+                        if code.fold_end.is_some(){
+                            row.fold_action=Some(Action::ToggleFold{token,line,collapsed:code.collapsed});
+                        }
                     }
+                    row.code=Some(code);
+                    rows.push(row);
                 }
-                row.code = Some(code);
+                let more=if interactive{tab.adjacent_visible_page(start,true).is_some()}else{end<count};
+                (rows,more)
             }
-        }
+            Content::Unsupported=>(Vec::new(),false),
+            Content::Paged=>return source_disk_page(&self.root,source,start,None),
+        };
         Ok(Display { panel: Panel::Source, start, rows: std::sync::Arc::new(rows), has_more, error: None, source_name: Some(source.name()), loading: false })
     }
 
