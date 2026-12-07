@@ -47,6 +47,9 @@ mod library;
 mod models_view;
 mod jobs_view;
 mod cluster_view;
+mod performance_view;
+pub use performance_view::{PerformanceView,SamplePhase,SampleCache,SampleFilter,SampleId,MemoryScenario,MemoryContext,MemoryConcurrency,MemorySize,PerformanceCommand};
+use performance_view::PerformanceState;
 pub use cluster_view::{ClusterView,NodeFilter,NodeExample,LinkExample,PlacementMode,RoutePreference,PlacementProfile,RemoteWeight,ClusterCommand};
 use cluster_view::ClusterState;
 pub use jobs_view::{JobsView,JobFilter,JobExample,JobTemplate,Recurrence,Slot,MissedPolicy,ContextMode,JobCommand};
@@ -123,10 +126,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library, Audit, Models, Jobs, Cluster }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio, Context, Visual, Agents, Library, Audit, Models, Jobs, Cluster, Performance }
 
-pub const PANELS: [Panel; 16] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library, Panel::Audit, Panel::Models, Panel::Jobs, Panel::Cluster,
+pub const PANELS: [Panel; 17] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio, Panel::Context, Panel::Visual, Panel::Agents, Panel::Library, Panel::Audit, Panel::Models, Panel::Jobs, Panel::Cluster, Panel::Performance,
 ];
 
 impl Panel {
@@ -147,6 +150,7 @@ impl Panel {
             Self::Models => "Models",
             Self::Jobs => "Jobs",
             Self::Cluster => "Cluster",
+            Self::Performance => "Performance",
             Self::Audit => "Audit",
         }
     }
@@ -168,6 +172,7 @@ impl Panel {
             Self::Models => "Synthetic model catalog, comparison and offline load request.",
             Self::Jobs => "Synthetic jobs, history and offline schedule preview.",
             Self::Cluster => "Offline node inventory, link map and placement request.",
+            Self::Performance => "Synthetic benchmark comparison, memory budgets and diagnostics.",
             Self::Audit => "Synthetic read-only run timeline and diagnostics.",
         }
     }
@@ -201,6 +206,7 @@ pub enum Action {
     Models {revision:u64,command:ModelCommand},
     Jobs {revision:u64,command:JobCommand},
     Cluster {revision:u64,command:ClusterCommand},
+    Performance {revision:u64,command:PerformanceCommand},
     Audit {revision:u64,command:AuditCommand},
     Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
@@ -307,6 +313,7 @@ pub struct Model {
     models:ModelsState,
     jobs:JobsState,
     cluster:ClusterState,
+    performance:PerformanceState,
     audit:AuditState,
     visual_lines:Vec<VisualLine>,
     terminal_index: Option<TerminalIndex>,
@@ -354,7 +361,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -535,7 +542,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -583,7 +590,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library|Panel::Audit|Panel::Models|Panel::Jobs|Panel::Cluster) { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio|Panel::Context|Panel::Visual|Panel::Agents|Panel::Library|Panel::Audit|Panel::Models|Panel::Jobs|Panel::Cluster|Panel::Performance) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -603,7 +610,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change();
+        self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -945,6 +952,22 @@ impl Model {
     }
     fn observe_library_change(&mut self) {
         if self.display.panel==Panel::Library {let _=self.library.advance();self.rebuild_library();}
+    }
+    pub fn performance_action(&self,command:PerformanceCommand)->Option<Action> {
+        if self.display.panel!=Panel::Performance || self.display.loading || self.display.error.is_some(){return None;}
+        self.performance.allowed(command).then_some(Action::Performance{revision:self.performance.revision,command})
+    }
+    pub fn performance_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Performance{return Vec::new();}
+        self.performance.controls().into_iter().map(|(id,label,command,selected)|(id,label,self.performance_action(command),selected)).collect()
+    }
+    fn rebuild_performance(&mut self) {
+        if self.display.panel!=Panel::Performance{return;}
+        let rows=self.performance.lines(self.locale()).into_iter().enumerate().map(|(index,line)|Row{index,text:line.0,action:line.1.and_then(|command|self.performance_action(command)),diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None}).collect();
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_performance_change(&mut self) {
+        if self.display.panel==Panel::Performance {self.performance.enter();self.rebuild_performance();}
     }
     pub fn cluster_action(&self,command:ClusterCommand)->Option<Action> {
         if self.display.panel!=Panel::Cluster || self.display.loading || self.display.error.is_some(){return None;}
@@ -1939,6 +1962,10 @@ impl Model {
                 if !self.audit.apply(command,locale){return false;}
                 self.rebuild_audit();return true;
             }
+            Action::Performance {revision,command}=>{
+                if self.performance_action(command)!=Some(Action::Performance{revision,command}) || !self.performance.apply(command){return false;}
+                self.rebuild_performance();return true;
+            }
             Action::Cluster {revision,command}=>{
                 if self.cluster_action(command)!=Some(Action::Cluster{revision,command}) || !self.cluster.apply(command){return false;}
                 self.rebuild_cluster();return true;
@@ -2037,13 +2064,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change();
+                self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -2148,6 +2175,8 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel==Panel::Audit && (refresh || self.display.panel!=Panel::Audit){self.audit.enter();}
+        if panel==Panel::Performance && (refresh || self.display.panel!=Panel::Performance) {self.performance.enter();}
+        if panel!=Panel::Performance {self.performance.dismiss_preview();}
         if panel==Panel::Cluster && (refresh || self.display.panel!=Panel::Cluster) {self.cluster.enter();}
         if panel!=Panel::Cluster {self.cluster.dismiss_preview();}
         if panel==Panel::Jobs && (refresh || self.display.panel!=Panel::Jobs) {self.jobs.enter();}
@@ -2245,11 +2274,12 @@ impl Model {
         self.rebuild_models();
         self.rebuild_jobs();
         self.rebuild_cluster();
+        self.rebuild_performance();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library | Panel::Audit | Panel::Models | Panel::Jobs | Panel::Cluster => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library | Panel::Audit | Panel::Models | Panel::Jobs | Panel::Cluster | Panel::Performance => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -3381,6 +3411,35 @@ mod tests {
         assert!(m.display.rows.iter().any(|r|r.text.contains("event-08")));
         assert!(!m.display.rows.iter().any(|r|r.text.contains("event-01")));
         assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn performance_panel_preview_is_local_and_revision_guarded() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Performance)));assert!(!m.read_ready());
+        for command in [PerformanceCommand::View(PerformanceView::Memory),PerformanceCommand::Scenario(MemoryScenario::Distributed),PerformanceCommand::Context(MemoryContext::Long),PerformanceCommand::Preview,PerformanceCommand::Review] {
+            let action=m.performance_action(command).ok_or_else(||invalid("performance control"))?;
+            assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        }
+        assert!(m.performance.reviewed());assert_eq!(m.session_snapshot().panel,Panel::Overview);
+        let child=m.fork_window()?;assert!(!child.performance.reviewed());assert!(!child.performance.has_draft());
+        assert!(m.dispatch(Action::Refresh));assert!(!m.performance.reviewed());assert!(m.performance.has_draft());
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn performance_panel_localization_and_navigation_invalidate_controls() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Performance)));
+        let old=m.performance_action(PerformanceCommand::Inspect(SampleId::LocalCold)).ok_or_else(||invalid("inspect"))?;
+        assert!(m.dispatch(Action::SetLocale(Locale::Es)));assert!(!m.dispatch(old));
+        assert!(m.display.rows.iter().any(|row|row.text.contains("sintéticos")));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.performance_action(PerformanceCommand::Preview).is_none());
         Ok(())
     }
     #[test]

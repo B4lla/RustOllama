@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: decimoséptimo panel Rendimiento, 7 registros sintéticos, comparación por clave/cache/fase y exclusiones explícitas, presupuesto por pool separado con aritmética comprobada y márgenes/déficit, borrador local/distribuido, diagnóstico sin atribución causal y revisión offline. Diez tests escritos, no ejecutados.
+- [ ] **Residual de rendimiento:** F02a/F20/F21/F21a y F00a abiertos; collector confiable, benchmarks repetidos/medidos, claves/evidencia de calidad, ranking/admisión/leases reales, telemetría y diagnóstico causal, integración daemon/runtime y aceptación UI. No mediciones ni reservas reales.
+
 - [x] F00a UI: decimosexto panel Clúster con 3 roles de nodo/3 enlaces sintéticos, filtro/inspección, métricas desconocidas y memoria sin doble suma; borrador local/worker independiente/capas experimental, destino/ruta/perfil y peso manual 25/50/75 con complemento, preview/revisión revocables. Diez tests escritos, no ejecutados.
 - [ ] **Residual de clúster:** F18–F21/F19b/F02 y F00a abiertos; descubrimiento/pairing mTLS, revocación, métricas y memoria efectiva, ruta bidireccional medida, autorización RPC aislado, modelos/leases, placement efectivo, benchmarks, recuperación y aceptación UI. No conexión, compatibilidad ni ejecución real.
 

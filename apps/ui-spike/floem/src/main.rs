@@ -651,6 +651,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::ModelsPanel, Action::Select(Panel::Models), ui),
         control(Text::JobsPanel, Action::Select(Panel::Jobs), ui),
         control(Text::ClusterPanel, Action::Select(Panel::Cluster), ui),
+        control(Text::PerfPanel, Action::Select(Panel::Performance), ui),
         control(Text::AuditPanel, Action::Select(Panel::Audit), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
@@ -978,6 +979,12 @@ fn shell(mut model: Model) -> impl IntoView {
         }else{s.hide()});
     let library_toolbar=v_stack((library_controls,library_query)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Library){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
+    let performance_toolbar=dyn_stack(
+        move ||model.with(Model::performance_controls),|entry|*entry,
+        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
+    ).style(move |s|if model.with(|m|m.display().panel==Panel::Performance){s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)}else{s.hide()});
     let cluster_toolbar=dyn_stack(
         move ||model.with(Model::cluster_controls),|entry|*entry,
         move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
@@ -1164,6 +1171,7 @@ fn shell(mut model: Model) -> impl IntoView {
         models_toolbar,
         jobs_toolbar,
         cluster_toolbar,
+        performance_toolbar,
         audit_toolbar,
         tabs,
         edit_toolbar,
