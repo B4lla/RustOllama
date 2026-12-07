@@ -39,6 +39,9 @@ mod chat_index;
 mod chat_review;
 mod composer;
 mod settings;
+mod studio;
+pub use studio::{StudioSection,StudioItem,Exposure,StudioCommand,StudioToken};
+use studio::Studio;
 pub use settings::{SettingsSection, SettingsCommand, CatalogEntry, CatalogStatus};
 use settings::Settings;
 pub use composer::{Route, ContextRef, ComposerToken, ComposeCommand, MAX_DRAFT_BYTES};
@@ -97,10 +100,10 @@ const FILES_PER_FOLDER: usize = FILE_COUNT / FOLDER_COUNT;
 const MAX_TREE_ROWS: usize = FOLDER_COUNT + FILE_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings }
+pub enum Panel { Overview, Chat, Explorer, Source, Changes, Terminal, Settings, Studio }
 
-pub const PANELS: [Panel; 7] = [
-    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings,
+pub const PANELS: [Panel; 8] = [
+    Panel::Overview, Panel::Chat, Panel::Explorer, Panel::Source, Panel::Changes, Panel::Terminal, Panel::Settings, Panel::Studio,
 ];
 
 impl Panel {
@@ -113,6 +116,7 @@ impl Panel {
             Self::Changes => "Changes",
             Self::Terminal => "Terminal",
             Self::Settings => "Settings",
+            Self::Studio => "Studio",
         }
     }
 
@@ -125,6 +129,7 @@ impl Panel {
             Self::Changes => "Unified diff source; no patch application.",
             Self::Terminal => "Recorded ANSI fixture; no PTY or command execution.",
             Self::Settings => "Local presentation settings and disconnected catalog.",
+            Self::Studio => "Fixture skills, disconnected marketplace and requested toolset.",
         }
     }
 }
@@ -148,6 +153,8 @@ pub enum Action {
     Layout(LayoutCommand), NewWindow,
     SetChatMode(ChatMode),
     Settings { revision: u64, command: SettingsCommand },
+    Studio { revision: u64, command: StudioCommand },
+    OpenToolset(ComposerToken),
     Compose { token: ComposerToken, command: ComposeCommand },
     ChatReview { token: ChatToken, command: ChatCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
@@ -243,6 +250,7 @@ pub struct Model {
     chat_review_failed: bool,
     composer: Composer,
     settings: Settings,
+    studio: Studio,
     terminal_index: Option<TerminalIndex>,
     terminal_recording: TerminalRecording,
     terminal_generation: u64,
@@ -288,7 +296,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -469,7 +477,7 @@ impl Model {
         if self.layout_action(command).is_none() { return false; }
         if command == LayoutCommand::ToggleTools { self.layout_tools = !self.layout_tools; }
         else { self.layout = self.layout.adjusted(command); }
-        self.observe_settings_change();
+        self.observe_settings_change(); self.observe_studio_change();
         true
     }
     /// Ignore transient zero/invalid geometry. Resize only presentation state,
@@ -517,7 +525,7 @@ impl Model {
             Some(SplitState { source, axis: s.axis, start: self.session_page(source, s.start) })
         });
         let panel = if self.display.panel == Panel::Source && active.is_none() { Panel::Explorer }
-            else if self.display.panel==Panel::Settings { Panel::Overview }
+            else if matches!(self.display.panel,Panel::Settings|Panel::Studio) { Panel::Overview }
             else { self.display.panel };
         Session { preferences: self.preferences, layout: self.layout, window: self.window_size, chat_mode: self.chat_mode, panel,
             expanded: self.expanded.iter().enumerate().filter_map(|(i, &open)| open.then_some(i)).collect(),
@@ -525,7 +533,8 @@ impl Model {
     }
     fn save_session(&mut self) -> bool {
         let Some(store) = self.session.as_ref() else { return false; };
-        self.session_status = if self.composer.has_draft() { Text::ComposeSessionBlocked }
+        self.session_status = if self.studio.any_dirty() { Text::StudioCheckpointBlocked }
+            else if self.composer.has_draft() { Text::ComposeSessionBlocked }
             else if self.tabs().iter().any(|tab| tab.dirty) { Text::SessionDirty }
             else if self.display.loading || self.display.error.is_some()
                 || self.split_page.as_ref().is_some_and(|p| p.loading || p.error.is_some()) { Text::SessionBusy }
@@ -536,7 +545,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
-        self.observe_settings_change();
+        self.observe_settings_change(); self.observe_studio_change();
         true
     }
     /// Startup only: validate the bounded checkpoint before applying anything.
@@ -784,6 +793,95 @@ impl Model {
             Err(error) => self.display.error = Some(error.kind().to_string()),
         }
         self.rebuild_split();
+    }
+    pub fn open_toolset_action(&self)->Option<Action> {
+        let token=self.composer_token()?;
+        (!self.composer.confirming() && self.studio.revision<u64::MAX-1).then_some(Action::OpenToolset(token))
+    }
+    pub fn studio_section(&self)->StudioSection {self.studio.section}
+    pub fn studio_detail(&self)->Option<StudioItem> {self.studio.detail}
+    pub fn studio_action(&self,command:StudioCommand)->Option<Action> {
+        if self.display.panel!=Panel::Studio || self.display.loading || self.display.error.is_some() {return None;}
+        self.studio.allowed(command,&self.composer).then_some(Action::Studio {revision:self.studio.revision,command})
+    }
+    fn apply_studio(&mut self,revision:u64,command:StudioCommand)->bool {
+        if self.studio_action(command)!=Some(Action::Studio {revision,command}) {return false;}
+        if !self.studio.apply(command,&mut self.composer) {return false;}
+        self.rebuild_studio();true
+    }
+    pub fn studio_token(&self)->Option<StudioToken> {
+        if self.display.panel!=Panel::Studio || self.display.loading || self.display.error.is_some() {return None;}
+        self.studio.edit_token()
+    }
+    pub fn studio_excerpt(&self)->String {self.studio.body_excerpt()}
+    pub fn studio_selected_text(&self,token:StudioToken)->Option<String> {
+        if self.studio_token()!=Some(token) {return None;}
+        self.studio.selected_text(token)
+    }
+    pub fn studio_portable(&self,token:StudioToken)->Option<String> {
+        if self.studio_token()!=Some(token) {return None;}
+        self.studio.portable(token)
+    }
+    pub fn studio_key(&mut self,token:StudioToken,key:Key<'_>)->bool {
+        if self.studio_token()!=Some(token) || !self.studio.key(token,key) {return false;}
+        self.rebuild_studio();true
+    }
+    pub fn requested_exposure(&self,item:StudioItem)->Exposure {self.composer.exposure(item)}
+    pub fn toolset_status(&self)->String {self.composer.toolset_status(self.locale())}
+    pub fn studio_controls(&self)->Vec<(&'static str,Text,Option<Action>,bool)> {
+        if self.display.panel!=Panel::Studio {return Vec::new();}
+        let mut controls=Vec::new();
+        let mut add=|id,label,command,selected| controls.push((id,label,self.studio_action(command),selected));
+        for section in StudioSection::ALL {
+            add(section.id(),section.label(),StudioCommand::Section(section),self.studio.section==section);
+        }
+        if let Some(item)=self.studio.detail {
+            add("studio-back",Text::SettingsBack,StudioCommand::Back,false);
+            if self.studio.section==StudioSection::Toolset {
+                for (id,mode) in [("studio-off",Exposure::Off),("studio-lazy",Exposure::OnDemand),("studio-always",Exposure::Always)] {
+                    add(id,mode.label(item),StudioCommand::Mode(item,mode),self.requested_exposure(item)==mode);
+                }
+            }
+            if self.studio.reverting {
+                add("studio-revert-confirm",Text::StudioConfirmRevert,StudioCommand::ConfirmRevert,false);
+                add("studio-revert-cancel",Text::ComposeCancel,StudioCommand::CancelRevert,false);
+            } else if self.studio.section==StudioSection::Skills && self.studio.dirty(item) {
+                add("studio-revert",Text::StudioRevert,StudioCommand::RequestRevert,false);
+            }
+        } else {
+            for &item in self.studio.section.items() {add(item.id(),item.label(),StudioCommand::Inspect(item),false);}
+        }
+        controls
+    }
+    fn rebuild_studio(&mut self) {
+        if self.display.panel!=Panel::Studio {return;}
+        let mut rows=Vec::new();
+        let mut add=|text:String|rows.push(Row {index:rows.len(),text,action:None,diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None});
+        add(self.text(Text::StudioNotice).into());
+        if let Some(item)=self.studio.detail {
+            add(format!("{} · {}",self.text(item.label()),self.text(if item.is_skill(){Text::StudioFixture}else{Text::SettingsNotConnected})));
+            add(self.text(item.detail()).into());
+            if item.is_skill() && self.studio.section==StudioSection::Skills {
+                add(format!("SKILL.md · {} · {}",item.id(),self.text(if self.studio.dirty(item){Text::Modified}else{Text::Unmodified})));
+                add(self.text(if self.studio.reverting {Text::StudioRevertQuestion}else{Text::StudioBodyOnly}).into());
+            }
+            if self.studio.section==StudioSection::Toolset {
+                add(format!("{}: {}",self.text(Text::StudioRequested),self.text(self.requested_exposure(item).label(item))));
+                add(self.text(Text::StudioNoEffective).into());
+            }
+        } else {
+            for &item in self.studio.section.items() {
+                let status=if self.studio.section==StudioSection::Toolset {self.requested_exposure(item).label(item)}
+                    else if item.is_skill(){if self.studio.dirty(item){Text::Modified}else{Text::StudioFixture}}
+                    else {Text::SettingsNotConnected};
+                add(format!("{} · {}",self.text(item.label()),self.text(status)));
+            }
+        }
+        add(self.toolset_status());
+        self.display.rows=std::sync::Arc::new(rows);
+    }
+    fn observe_studio_change(&mut self) {
+        if self.display.panel==Panel::Studio {let _=self.studio.advance();self.rebuild_studio();}
     }
     pub fn settings_section(&self) -> SettingsSection { self.settings.section }
     pub fn settings_detail(&self) -> Option<CatalogEntry> { self.settings.detail }
@@ -1496,6 +1594,13 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::OpenToolset(token) => {
+                if self.open_toolset_action()!=Some(Action::OpenToolset(token)) {return false;}
+                self.update_display(Panel::Studio,0,false);
+                return self.studio_action(StudioCommand::Section(StudioSection::Toolset))
+                    .is_some_and(|action|self.dispatch(action));
+            }
+            Action::Studio { revision,command } => return self.apply_studio(revision,command),
             Action::Settings { revision,command } => return self.apply_settings(revision,command),
             Action::Compose { token,command } => return self.apply_compose(token,command),
             Action::Terminal { token,command } => return self.apply_terminal(token,command),
@@ -1542,13 +1647,13 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
-                self.observe_settings_change();
+                self.observe_settings_change(); self.observe_studio_change();
                 return true;
             }
             Action::SetTheme(theme) => {
                 if self.preferences.theme == theme { return false; }
                 self.preferences.theme = theme;
-                self.observe_settings_change();
+                self.observe_settings_change(); self.observe_studio_change();
                 return true;
             }
             Action::SetSplit(axis) => return self.set_split(axis),
@@ -1653,6 +1758,7 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
+        if panel==Panel::Studio && (refresh || self.display.panel!=Panel::Studio) { self.studio.reset_view(); }
         if panel != Panel::Chat || refresh { self.clear_chat_review(); self.composer.dismiss_transient(); }
         self.diff_view = None;
         self.terminal_view = None;
@@ -1726,11 +1832,12 @@ impl Model {
         self.rebuild_terminal_view();
         self.rebuild_split();
         self.rebuild_settings();
+        self.rebuild_studio();
     }
 
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
-            Panel::Overview | Panel::Settings => (Vec::new(), false),
+            Panel::Overview | Panel::Settings | Panel::Studio => (Vec::new(), false),
             Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
@@ -2827,6 +2934,59 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn studio_draft_isolated_from_chat_and_checkpoint() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("fixture");let session=temp.path().join("session");
+        fs::create_dir(&root)?;fs::create_dir(&session)?;
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=Model::new(root.clone())?;m.attach_session(&session)?;
+        assert!(m.dispatch(Action::Select(Panel::Studio)));
+        let inspect=m.studio_action(StudioCommand::Inspect(StudioItem::Review)).ok_or_else(||invalid("inspect"))?;
+        assert!(m.dispatch(inspect));
+        let token=m.studio_token().ok_or_else(||invalid("edit"))?;
+        assert!(m.studio_key(token,Key::Insert("extra")));
+        assert!(!m.studio_key(token,Key::Insert("stale")));
+        assert!(m.dispatch(Action::SaveSession));
+        assert_eq!(m.session_status(),m.text(Text::StudioCheckpointBlocked));
+        assert!(!m.composer.has_draft());
+        let child=m.fork_window()?;assert!(!child.studio.any_dirty());
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.studio_token().is_none());
+        assert!(m.dispatch(Action::Select(Panel::Studio)));
+        assert!(!m.dispatch(inspect));
+        assert!(m.studio.any_dirty());
+        assert_eq!(fs::read_dir(root)?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn studio_toolset_updates_chat_draft_and_clear_removes_requests() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Studio)));
+        for command in [StudioCommand::Section(StudioSection::Toolset),StudioCommand::Inspect(StudioItem::Vercel),
+            StudioCommand::Mode(StudioItem::Vercel,Exposure::Always)] {
+            let action=m.studio_action(command).ok_or_else(||invalid("studio action"))?;
+            assert!(m.dispatch(action));assert!(!m.dispatch(action));
+        }
+        assert_eq!(m.requested_exposure(StudioItem::Vercel),Exposure::Always);
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.toolset_status().ends_with(": 0"));
+        let shortcut=m.open_toolset_action().ok_or_else(||invalid("toolset shortcut"))?;
+        assert!(m.dispatch(shortcut));
+        assert_eq!(m.studio_section(),StudioSection::Toolset);
+        assert!(!m.dispatch(shortcut));
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        for command in [ComposeCommand::RequestClear,ComposeCommand::ConfirmClear] {
+            let action=m.compose_action(command).ok_or_else(||invalid("clear"))?;
+            assert!(m.dispatch(action));
+        }
+        assert_eq!(m.requested_exposure(StudioItem::Vercel),Exposure::Off);
+        assert_eq!(m.display.rows.len(),1);
+        Ok(())
+    }
     #[test]
     fn settings_catalog_never_reads_fixtures_and_rejects_stale_actions() -> io::Result<()> {
         let temp=tempfile::tempdir()?;

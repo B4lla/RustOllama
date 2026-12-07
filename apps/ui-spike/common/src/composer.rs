@@ -2,6 +2,7 @@
 //! IPC, task, or generation authority is available in this module.
 use crate::{Key, Locale, Selection, Text, unicode};
 use std::ops::Range;
+use crate::studio::{StudioItem, Exposure, RequestedToolset};
 
 pub const MAX_DRAFT_BYTES: usize = 4096;
 const MAX_DRAFT_LINES: usize = 32;
@@ -32,7 +33,7 @@ pub struct ComposerToken { pub chat_generation: u64, pub revision: u64 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComposeCommand {
     Route(Route), ToggleContext(ContextRef), Prepare, BackToDraft, RequestClear, ConfirmClear, CancelClear,
-    Undo, Redo,
+    Undo, Redo, Exposure(StudioItem,Exposure),
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Draft { text: String, selection: Selection }
@@ -43,15 +44,22 @@ pub(crate) struct Composer {
     redo: Vec<Draft>,
     route: Route,
     context: u8,
+    toolset: RequestedToolset,
     revision: u64,
     prepared: bool,
     confirm_clear: bool,
 }
 impl Composer {
+    pub(crate) fn from_body(body:&str)->Self {
+        Self {draft:Draft {text:body.into(),selection:Selection::collapsed(body.len())},..Self::default()}
+    }
+    pub(crate) fn body_text(&self)->&str { &self.draft.text }
+    pub fn exposure(&self,item:StudioItem)->Exposure { self.toolset.mode(item) }
+    pub fn toolset_status(&self,locale:Locale)->String { self.toolset.status(locale) }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn route(&self) -> Route { self.route }
     pub fn has_context(&self, item: ContextRef) -> bool { self.context & item.bit()!=0 }
-    pub fn has_draft(&self) -> bool { !self.draft.text.is_empty() || self.context!=0 || self.route!=Route::Unselected }
+    pub fn has_draft(&self) -> bool { !self.draft.text.is_empty() || self.context!=0 || self.route!=Route::Unselected || self.toolset.any() }
     pub fn prepared(&self) -> bool { self.prepared }
     pub fn confirming(&self) -> bool { self.confirm_clear }
     fn advance(&mut self) -> bool {
@@ -73,6 +81,7 @@ impl Composer {
         match command {
             ComposeCommand::Route(route) => route!=self.route,
             ComposeCommand::ToggleContext(_) => true,
+            ComposeCommand::Exposure(item,mode) => self.exposure(item)!=mode,
             ComposeCommand::Prepare => !self.prepared && self.route!=Route::Unselected && !self.draft.text.trim().is_empty(),
             ComposeCommand::BackToDraft => self.prepared,
             ComposeCommand::RequestClear => self.has_draft(),
@@ -100,10 +109,11 @@ impl Composer {
             ComposeCommand::CancelClear => self.confirm_clear=false,
             ComposeCommand::ConfirmClear => {
                 self.draft=Draft::default(); self.undo.clear(); self.redo.clear();
-                self.route=Route::Unselected; self.context=0; self.invalidate();
+                self.route=Route::Unselected; self.context=0; self.toolset=RequestedToolset::default(); self.invalidate();
             }
             ComposeCommand::Route(route) => { self.route=route; self.invalidate(); }
             ComposeCommand::ToggleContext(item) => { self.context^=item.bit(); self.invalidate(); }
+            ComposeCommand::Exposure(item,mode) => { self.toolset.set(item,mode); self.invalidate(); }
             ComposeCommand::Undo => { self.restore(true); self.invalidate(); }
             ComposeCommand::Redo => { self.restore(false); self.invalidate(); }
         }

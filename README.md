@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F00a UI, Studio/toolset sin ejecución:** octavo panel con tres secciones, 3 skills sintéticas editables, copia portable de texto, reversión, 5 conectores candidatos y modos de exposición solicitados por borrador; sin permisos, instalación ni exposición efectiva. 5 tests escritos, 173 acumulados sin ejecutar. Ver `apps/ui-spike/README.md`.
+
 - **F00a UI, ajustes/catálogo sin ejecución:** séptimo panel nativo, seis secciones y 19 entradas tipadas, detalles de modelos/proveedores/conectores/políticas sin conexión, apariencia real por ventana, guard de revisión y checkpoints v2 compatibles. 6 tests escritos, 168 acumulados sin ejecutar; sin inventario operativo, autenticación ni permisos. Ver `apps/ui-spike/README.md`.
 
 - **F00a UI, compositor sin ejecución:** borrador por ventana, edición multilínea acotada, selección/clipboard y undo/redo, rutas de inferencia sin conexión, referencias sintéticas y preparación exclusivamente local, confirmación de borrado y bloqueo de checkpoint. GPUI/Floem, 7 tests escritos, 162 acumulados sin ejecutar; sin envío, archivos adjuntos reales ni catálogo operativo. Ver `apps/ui-spike/README.md`.

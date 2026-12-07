@@ -93,6 +93,21 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token)=self.model.studio_token() {
+            let handled=match key {
+                Key::Copy|Key::Cut=> {
+                    if let Some(text)=self.model.studio_selected_text(token) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if key==Key::Cut {self.model.studio_key(token,Key::Cut)} else {true}
+                    } else {false}
+                }
+                Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text())
+                    .is_some_and(|text|self.model.studio_key(token,Key::Paste(&text))),
+                _=>self.model.studio_key(token,key),
+            };
+            if handled {cx.stop_propagation();cx.notify();}
+            return;
+        }
         if let Some(token) = self.model.chat_token() {
             let handled = match key {
                 Key::PasteRequest => cx.read_from_clipboard().and_then(|item| item.text())
@@ -201,7 +216,9 @@ impl EntityInputHandler for Shell {
                     .child(div().text_color(rgb(palette.muted)).child(locale.text(Text::ComposeHint)))
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.composer_focus)))
                     .on_key_down(cx.listener(Self::composer_key)))
-                .child(routes).child(refs).child(commands).child(self.model.compose_status());
+                .child(routes).child(refs).child(commands)
+                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(control("compose-toolset",locale.text(Text::StudioEditToolset),self.model.open_toolset_action().unwrap_or(Action::Select(Panel::Studio)),self.model.open_toolset_action().is_some(),false,palette,cx)).child(self.model.toolset_status()))
+                .child(self.model.compose_status());
         }
         self.native_token = self.model.source_token().filter(|t| t.tab == token.tab);
             self.pump_read(cx);
@@ -501,6 +518,28 @@ impl Render for Shell {
                 settings_toolbar=settings_toolbar.child(options);
             }
         }
+        let mut studio_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if panel==Panel::Studio {
+            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for (id,label,action,selected) in self.model.studio_controls() {
+                controls=controls.child(control(id,locale.text(label),action.unwrap_or(Action::Select(Panel::Studio)),action.is_some(),selected,palette,cx));
+            }
+            studio_toolbar=studio_toolbar.child(controls);
+            if let Some(token)=self.model.studio_token() {
+                studio_toolbar=studio_toolbar.child(div().id("skill-body-editor").track_focus(&self.editor_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
+                    .child(self.model.studio_excerpt()).child(locale.text(Text::ComposeHint))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                    .on_key_down(cx.listener(Self::editor_key)));
+                if self.model.studio_portable(token).is_some() {
+                    studio_toolbar=studio_toolbar.child(div().id("studio-copy").tab_index(0).cursor_pointer().p(px(SPACE_SMALL))
+                        .border_1().border_color(rgb(palette.border)).child(locale.text(Text::StudioCopy))
+                        .on_click(cx.listener(move |this,_,_,cx| {
+                            if let Some(text)=this.model.studio_portable(token) {cx.write_to_clipboard(ClipboardItem::new_string(text));}
+                        })));
+                }
+            }
+        }
         let mut chat_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Chat {
             for (id, label, mode) in [
@@ -741,6 +780,7 @@ impl Render for Shell {
             .child(toolbar)
             .child(chat_toolbar)
             .child(settings_toolbar)
+            .child(studio_toolbar)
             .child(tabs)
             .child(edits)
             .child(keyboard_editor)

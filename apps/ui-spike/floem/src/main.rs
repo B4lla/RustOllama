@@ -541,6 +541,24 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         }
         return if handled { EventPropagation::Stop } else { EventPropagation::Continue };
     }
+    if let Some(token)=model.with(Model::studio_token) {
+        let mut handled=false;
+        match key {
+            EditorKey::Copy|EditorKey::Cut=>{
+                if let Some(text)=model.with(|m|m.studio_selected_text(token)) {
+                    if Clipboard::set_contents(text).is_ok() {
+                        if key==EditorKey::Cut {model.update(|m|handled=m.studio_key(token,EditorKey::Cut));}
+                        else {handled=true;}
+                    }
+                }
+            }
+            EditorKey::PasteRequest=>{
+                if let Ok(text)=Clipboard::get_contents() {model.update(|m|handled=m.studio_key(token,EditorKey::Paste(&text)));}
+            }
+            _=>model.update(|m|handled=m.studio_key(token,key)),
+        }
+        return if handled {EventPropagation::Stop}else{EventPropagation::Continue};
+    }
     if let Some(token) = model.with(|m| m.chat_token()) {
         let mut handled = false;
         match key {
@@ -609,6 +627,7 @@ fn shell(mut model: Model) -> impl IntoView {
         control(Text::Changes, Action::Select(Panel::Changes), ui),
         control(Text::Terminal, Action::Select(Panel::Terminal), ui),
         control(Text::Settings, Action::Select(Panel::Settings), ui),
+        control(Text::Studio, Action::Select(Panel::Studio), ui),
     )).style(move |s| {
         let plan = model.with(Model::layout_plan);
         let s = s.padding(SPACE as f64).row_gap(SPACE_SMALL as f64).column_gap(SPACE_SMALL as f64).flex_shrink(0.);
@@ -837,7 +856,8 @@ fn shell(mut model: Model) -> impl IntoView {
             .style(move |s|{let p=model.with(|m|m.palette());s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))}),
         label(move ||model.with(|m|m.text(Text::ComposeRoute))),compose_routes,
         label(move ||model.with(|m|m.text(Text::ComposeContext))),compose_refs,
-        compose_controls,label(move ||model.with(Model::compose_status)),
+        compose_controls,h_stack((search_button(Text::StudioEditToolset,Model::open_toolset_action,ui),label(move ||model.with(Model::toolset_status))))
+            .style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),label(move ||model.with(Model::compose_status)),
     )).style(move |s| {
         if model.with(|m|m.composer_token().is_some()) {
             let p=model.with(|m|m.palette());s.flex_shrink(0.).min_width(0.).padding(SPACE as f64).row_gap(SPACE_SMALL as f64).border(1.).border_color(color(p.border))
@@ -875,6 +895,26 @@ fn shell(mut model: Model) -> impl IntoView {
     ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let settings_toolbar=v_stack((settings_sections,settings_options)).style(move |s|
         if model.with(|m|m.display().panel==Panel::Settings) { s.row_gap(SPACE_SMALL as f64) } else { s.hide() });
+    let studio_controls=dyn_stack(
+        move ||model.with(Model::studio_controls),
+        |entry|*entry,
+        move |(_,name,action,selected)|button(label(move ||model.with(|m|format!("{}{}",if selected {"✓ "}else{""},m.text(name)))))
+            .keyboard_navigable().disabled(move ||action.is_none()).action(move ||{if let Some(action)=action {ui.dispatch(action);}})
+            .style(move |s|{let p=model.with(|m|m.palette());s.background(color(if selected {p.selected}else{p.control})).color(color(p.text))}),
+    ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let skill_editor=v_stack((
+        label(move ||model.with(Model::studio_excerpt)).style(|s|s.width_full().min_width(0.).text_clip()),
+        label(move ||model.with(|m|m.text(Text::ComposeHint))),
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
+        .style(move |s|if model.with(|m|m.studio_token().is_some()) {
+            let p=model.with(|m|m.palette());s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
+        }else{s.hide()});
+    let skill_copy=button(label(move ||model.with(|m|m.text(Text::StudioCopy))))
+        .keyboard_navigable().disabled(move ||model.with(|m|m.studio_token().and_then(|token|m.studio_portable(token)).is_none()))
+        .action(move ||{if let Some(text)=model.with(|m|m.studio_token().and_then(|token|m.studio_portable(token))) {let _=Clipboard::set_contents(text);}})
+        .style(move |s|if model.with(|m|m.studio_token().is_some()){s}else{s.hide()});
+    let studio_toolbar=v_stack((studio_controls,skill_editor,skill_copy)).style(move |s|
+        if model.with(|m|m.display().panel==Panel::Studio){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let rows = dyn_stack(
         move || model.with(|m| if fixed_rows(m) || sized_width(m, false).is_some() { Vec::new() } else { m.presentation_display().rows.iter().cloned().map(|row| (row, m.chat_mode())).collect::<Vec<_>>() }),
         |entry| entry.clone(),
@@ -1000,6 +1040,7 @@ fn shell(mut model: Model) -> impl IntoView {
         toolbar,
         chat_toolbar,
         settings_toolbar,
+        studio_toolbar,
         tabs,
         edit_toolbar,
         keyboard_editor,
