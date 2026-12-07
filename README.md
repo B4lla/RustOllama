@@ -6,6 +6,7 @@
 
 - **F00a UI, auditoría sin ejecución:** decimotercer panel, timeline sintético de 12 eventos/2 runs, filtros/búsqueda/paginación, detalle y copia de metadatos acotada. 7 tests escritos, 207 acumulados sin ejecutar; sin registro persistente ni telemetría real. Ver `apps/ui-spike/README.md`.
 
+- **F00a UI, trabajos sin ejecución:** quince paneles acumulados; cola e historial sintéticos, borrador offline con recurrencia y slots UTC, preview relativo, revisión revocable y pausa local. 8 tests escritos, 222 acumulados no ejecutados. Sin scheduler real, permisos ni persistencia. Ver `apps/ui-spike/README.md`.
 - **F00a UI, biblioteca sin ejecución:** duodécimo panel de proyectos/conversaciones/navegación, búsqueda acotada, favoritos/filtros, acceso al único fixture existente y metadatos aislados. Decoder v1/v2 limita paneles históricos. 7 tests escritos, 200 acumulados sin ejecutar; sin DB ni cambio real de raíz. Ver `apps/ui-spike/README.md`.
 
 - **F00a UI, agentes sin ejecución:** undécimo panel, árbol/DAG de 8 tareas sintéticas, filtros, dependencias, inspección de 3 ubicaciones y aprobación de ejemplo solo como revisión sin grant. 7 tests escritos, 193 acumulados sin ejecutar; sin scheduler ni telemetría real. Ver `apps/ui-spike/README.md`.

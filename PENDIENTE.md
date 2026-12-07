@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: decimoquinto panel Trabajos, cola e historial sintéticos separados con filtros, recuento y detalle; borrador offline por plantilla, recurrencia/horario UTC, política de vencimiento y contexto solicitados, pausa local, preview acotado relativo y revisión revocable. Ocho tests escritos, no ejecutados.
+- [ ] **Residual de trabajos:** F16/F01/F06/F12/F15 y F00a abiertos; scheduler/daemon, persistencia, leases, TZDB/DST, recuperación y deduplicación, autorización, límites, cancelación, notificaciones y aceptación nativa. No hay fechas reales ni acciones sobre jobs.
+
 - [x] F00a UI: panel de modelos con cuatro fichas sintéticas, filtro de archivo único/dividido, comparación de hasta dos y diferencia exacta de tamaños de ejemplo, solicitud offline de backend y contexto, revisión local revocable, EN/ES y guards de revisión. Siete tests escritos, no ejecutados.
 - [ ] **Residual de modelos:** catálogo GGUF real, manifests, integridad/licencias, importación/descarga/GC, autorización, presupuesto RAM/VRAM/KV y capacidades reales, ejecución/cancelación y aceptación UI. F02/F03 y F00a abiertos; no se carga ni instala nada.
 
