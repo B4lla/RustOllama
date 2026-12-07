@@ -54,6 +54,18 @@ fn terminal(mut out: impl Write, count: usize) -> io::Result<()> {
     out.flush()
 }
 
+fn terminal_recording(mut out: impl Write, name: &str, count: usize) -> io::Result<()> {
+    for i in 0..count {
+        let level = match i%4 {
+            0 => "\x1b[1;32mINFO\x1b[0m",
+            1 => "\x1b[33mWARN\x1b[0m",
+            2 => "\x1b[38;5;196mERROR\x1b[0m",
+            _ => "\x1b[38;2;64;160;210mDEBUG\x1b[0m",
+        };
+        writeln!(out,"{level} {name} fixture {i:05} · código 日本語")?;
+    }
+    out.flush()
+}
 fn source(mut out: impl Write, bytes: usize) -> io::Result<()> {
     let line = b"const _: &str = \"synthetic source file\"; // fixture\n";
     let full = bytes / line.len();
@@ -83,6 +95,8 @@ pub fn generate(destination: &Path) -> io::Result<()> {
     messages(output(&destination.join("messages.jsonl"))?, MESSAGE_COUNT)?;
     diff(output(&destination.join("changes.diff"))?, DIFF_LINES / 2)?;
     terminal(output(&destination.join("terminal.ansi"))?, TERMINAL_LINES)?;
+    terminal_recording(output(&destination.join("terminal-build.ansi"))?, "build", 1000)?;
+    terminal_recording(output(&destination.join("terminal-test.ansi"))?, "test", 1000)?;
     source(output(&destination.join("large.rs"))?, SOURCE_BYTES)?;
     let tree = destination.join("tree");
     fs::create_dir(&tree)?;
@@ -144,6 +158,18 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn secondary_recordings_are_deterministic_and_include_extended_sgr() -> io::Result<()> {
+        let mut a = Vec::new(); let mut b = Vec::new();
+        terminal_recording(&mut a,"build",8)?;
+        terminal_recording(&mut b,"build",8)?;
+        assert_eq!(a,b);
+        let text = std::str::from_utf8(&a).map_err(io::Error::other)?;
+        assert_eq!(text.lines().count(),8);
+        assert!(text.contains("\x1b[38;5;196mERROR"));
+        assert!(text.contains("\x1b[38;2;64;160;210mDEBUG"));
+        Ok(())
+    }
     #[test]
     fn source_size_exact() -> io::Result<()> {
         for bytes in [0, 1, 2, 55, 1024, SOURCE_BYTES] {

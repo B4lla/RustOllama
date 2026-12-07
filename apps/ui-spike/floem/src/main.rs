@@ -1,5 +1,5 @@
 //! Native Floem candidate using the same read-only model and page size as GPUI.
-use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
+use ai_ui_spike_common::{Action, Key as EditorKey, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, TerminalSpan, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, Row, Display, RowGeometry, row_geometry, virtual_page_width, raw_lines, PageLanding, Landing, RAW_HEADER_HEIGHT, RAW_LINE_HEIGHT, RAW_PADDING, PointerSelection, SpanHit, display_spans, CodeSpan};
 use floem::{
     IntoView, Clipboard,
     event::{Event, EventListener, EventPropagation},
@@ -189,6 +189,7 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
             Action::SetLocale(locale) => m.locale() == locale,
             Action::SetChatMode(mode) => m.chat_mode() == mode,
             Action::SetDiffMode(mode) => m.diff_mode() == mode,
+            Action::SetTerminalRecording(recording) => m.terminal_recording() == recording,
             Action::Layout(LayoutCommand::ToggleTools) => m.layout_tools_visible(),
             _ => false,
         }));
@@ -196,6 +197,35 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
             .border_color(color(p.border)).border_radius(CONTROL_RADIUS as f64).padding(SPACE_SMALL as f64)
             .focus_visible(|s| s.border_color(color(p.accent)))
             .disabled(|s| s.color(color(p.disabled)))
+    })
+}
+
+fn terminal_spans(spans: Vec<TerminalSpan>, action: Option<Action>, ui: ReadUi, fixed: bool) -> impl IntoView {
+    let model = ui.model;
+    let selected = matches!(action,Some(Action::Terminal { command:TerminalCommand::Row { selected:true,.. },.. }));
+    let matched = matches!(action,Some(Action::Terminal { command:TerminalCommand::Row { matched:true,.. },.. }));
+    h_stack((
+        label(move || if selected { "▸" } else if matched { "•" } else { " " }).style(move |s| s.width(12.)
+            .color(color(model.with(|m| m.palette().accent)))),
+        dyn_stack(move || spans.iter().cloned().enumerate().collect::<Vec<_>>(), |(i,_)| *i,
+            move |(_,span)| {
+                let style = span.style;
+                label(move || span.text.clone()).style(move |s| {
+                    let (fg,bg) = style.colors(model.with(|m| m.palette()));
+                    let s = s.color(color(fg)).background(color(bg));
+                    if style.bold { s.font_bold() } else { s }
+                })
+            }).style(|s| s.flex_row()),
+    )).on_event(EventListener::PointerDown,move |event| {
+        let Event::PointerDown(e) = event else { return EventPropagation::Continue; };
+        if !e.button.is_primary() { return EventPropagation::Continue; }
+        if let Some(action) = action { ui.dispatch(action); EventPropagation::Stop }
+        else { EventPropagation::Continue }
+    }).style(move |s| {
+        let p = model.with(|m| m.palette());
+        let s = s.flex_row().background(color(p.surface));
+        let s = if fixed { s.height(32.).min_height(32.).max_height(32.) } else { s.padding(SPACE as f64) };
+        if selected || matched { s.border(1.).border_color(color(p.accent)) } else { s }
     })
 }
 
@@ -472,7 +502,6 @@ fn sized_stack(ui: ReadUi, secondary: bool) -> impl IntoView {
 fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
     let model = ui.model;
     let Event::KeyDown(event) = event else { return EventPropagation::Continue; };
-    let Some(token) = model.with(|m| m.source_token()) else { return EventPropagation::Continue; };
     let (name, text) = match &event.key.logical_key {
         Key::Character(s) => (s.as_str(), Some(s.as_str())),
         Key::Named(NamedKey::ArrowLeft) => ("left", None),
@@ -493,6 +522,20 @@ fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
     let Some(key) = keyboard(name, text, modifiers.contains(Modifiers::SHIFT),
         modifiers.intersects(Modifiers::CONTROL | Modifiers::META),
         modifiers.intersects(Modifiers::ALT | Modifiers::ALTGR)) else { return EventPropagation::Continue; };
+    if let Some(token) = model.with(|m| m.terminal_token()) {
+        let mut handled = false;
+        match key {
+            EditorKey::PasteRequest => {
+                if let Ok(text) = Clipboard::get_contents() {
+                    model.update(|m| handled = m.terminal_key(token,EditorKey::Paste(&text)));
+                }
+            }
+            _ => model.update(|m| handled = m.terminal_key(token,key)),
+        }
+        if handled { ui.pump(); return EventPropagation::Stop; }
+        return EventPropagation::Continue;
+    }
+    let Some(token) = model.with(|m| m.source_token()) else { return EventPropagation::Continue; };
     let handled = match key {
         EditorKey::Copy | EditorKey::Cut => {
             if let Some(text) = model.with(|m| m.selected_text(token)) {
@@ -623,6 +666,50 @@ fn shell(mut model: Model) -> impl IntoView {
         search_button(Text::SwapPanes, |m| m.split_action(SplitCommand::Swap), ui),
         search_button(Text::CloseSplit, |m| m.split_action(SplitCommand::Close), ui),
     )).style(|s| s.column_gap(SPACE_SMALL as f64));
+    let copy_terminal = dyn_stack(
+        move || model.with(|m| [false,true].into_iter().filter_map(|selection| m.terminal_copy_token(selection)
+            .map(|token| (selection,token))).collect::<Vec<_>>()),
+        |entry| *entry,
+        move |(selection,token)| button(label(move || model.with(|m| m.text(if selection { Text::TerminalCopySelection } else { Text::TerminalCopyPage }))))
+            .keyboard_navigable().action(move || {
+                if let Some(text) = model.with(|m| m.terminal_copy(token)) { let _ = Clipboard::set_contents(text); }
+            }),
+    );
+    let range = dyn_stack(
+        move || model.with(|m| m.terminal_action(TerminalCommand::ToggleRange).map(|a| (a,m.terminal_range_mode())).into_iter().collect::<Vec<_>>()),
+        |entry| *entry,
+        move |(action,selected)| button(label(move || model.with(|m| format!("{}{}",if selected { "✓ " } else { "" },m.text(Text::TerminalRange)))))
+            .keyboard_navigable().action(move || ui.dispatch(action)),
+    );
+    let terminal_search = v_stack((
+        label(move || model.with(|m| m.text(Text::TerminalSearchHint))),
+        label(move || model.with(|m| format!("{}│",m.terminal_draft()))),
+    )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui))
+        .style(move |s| {
+            let p = model.with(|m| m.palette());
+            if model.with(|m| m.terminal_token().is_some()) { s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border)) }
+            else { s.hide() }
+        });
+    let terminal_toolbar = v_stack((
+        h_stack((
+            control(Text::TerminalMain,Action::SetTerminalRecording(TerminalRecording::Main),ui),
+            control(Text::TerminalBuild,Action::SetTerminalRecording(TerminalRecording::Build),ui),
+            control(Text::TerminalTest,Action::SetTerminalRecording(TerminalRecording::Test),ui),
+            search_button(Text::TerminalFirst,|m| m.terminal_action(TerminalCommand::First),ui),
+            search_button(Text::TerminalLast,|m| m.terminal_action(TerminalCommand::Last),ui),
+            range,
+            search_button(Text::TerminalClearSelection,|m| m.terminal_action(TerminalCommand::ClearSelection),ui),
+            copy_terminal,
+        )).style(|s| s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
+        terminal_search,
+        h_stack((
+            search_button(Text::PreviousMatch,|m| m.terminal_step(false),ui),
+            search_button(Text::NextMatch,|m| m.terminal_step(true),ui),
+            search_button(Text::ClearFind,|m| m.terminal_action(TerminalCommand::ClearSearch),ui),
+        )).style(|s| s.column_gap(SPACE_SMALL as f64)),
+        label(move || model.with(Model::terminal_status)),
+        label(move || model.with(Model::terminal_search_status)),
+    )).style(move |s| if model.with(|m| m.display().panel == Panel::Terminal) { s } else { s.hide() });
     let copy_diff = dyn_stack(
         move || model.with(|m| m.diff_copy_token().into_iter().collect::<Vec<_>>()),
         |token| *token,
@@ -667,27 +754,14 @@ fn shell(mut model: Model) -> impl IntoView {
                 h_stack((diff_cell(pair.old, model), diff_cell(pair.new, model))).style(|s| s.width_full().min_width(0.)).into_any()
             } else if let Some(code) = row.code {
                 code_line(code, row.fold_action, row.action, ui, false).into_any()
-            } else if let Some(action) = row.action {
+            } else if let Some(action) = row.action.filter(|_| row.terminal.is_none()) {
                 button(row.text).action(move || {
                     ui.dispatch(action);
                 }).style(move |s| { let p = model.with(|m| m.palette()); s.padding(SPACE as f64).background(color(p.surface)).color(color(p.text)).border_color(color(p.border)) }).into_any()
             } else if let Some(message) = row.chat {
                 chat_message(message, row.index, mode, model).into_any()
             } else if let Some(spans) = row.terminal {
-                dyn_stack(
-                    move || spans.iter().cloned().enumerate().collect::<Vec<_>>(),
-                    |(index, _)| *index,
-                    move |(_, span)| {
-                        let foreground = span.color;
-                        label(move || span.text.clone()).style(move |s| {
-                            let p = model.with(|m| m.palette());
-                            s.color(color(foreground.foreground(p)))
-                        })
-                    },
-                ).style(move |s| {
-                    let p = model.with(|m| m.palette());
-                    s.flex_row().padding(SPACE as f64).background(color(p.surface))
-                }).into_any()
+                terminal_spans(spans,row.action,ui,false).into_any()
             } else {
                 let kind = row.diff.map(|d| d.kind);
                 let index = row.index;
@@ -709,7 +783,7 @@ fn shell(mut model: Model) -> impl IntoView {
     let fixed = virtual_stack(
         VirtualDirection::Vertical,
         VirtualItemSize::Fixed(Box::new(|| 32.)),
-        move || model.with(|m| VirtualRows { rows: if fixed_rows(m) { Arc::clone(&m.display().rows) } else { Arc::new(Vec::new()) } }),
+        move || model.with(|m| VirtualRows { rows: if fixed_rows(m) { Arc::clone(&m.presentation_display().rows) } else { Arc::new(Vec::new()) } }),
         |row| row.clone(),
         move |row| {
             let kind = row.diff.map(|d| d.kind);
@@ -718,7 +792,7 @@ fn shell(mut model: Model) -> impl IntoView {
             let text = row.text;
             let action = row.action;
             let spans = terminal.unwrap_or_default();
-            if action.is_some() {
+            if action.is_some() && spans.is_empty() {
                 button(text).action(move || { if let Some(action) = action { ui.dispatch(action); } })
                     .style(move |s| {
                         let p = model.with(|m| m.palette());
@@ -726,12 +800,7 @@ fn shell(mut model: Model) -> impl IntoView {
                             .background(color(p.surface)).color(color(p.text))
                     }).into_any()
             } else if !spans.is_empty() {
-                dyn_stack(move || spans.iter().cloned().enumerate().collect::<Vec<_>>(), |(i,_)| *i,
-                    move |(_, span)| {
-                        let fg = span.color;
-                        label(move || span.text.clone()).style(move |s| s.color(color(fg.foreground(model.with(|m| m.palette())))))
-                    })
-                    .style(|s| s.flex_row().height(32.).min_height(32.).max_height(32.)).into_any()
+                terminal_spans(spans,action,ui,true).into_any()
             } else {
                 label(move || text.clone()).style(move |s| {
                     let p = model.with(|m| m.palette());
@@ -809,6 +878,7 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| m.localized_notice())),
         split_toolbar,
         diff_toolbar,
+        terminal_toolbar,
         panes,
     )).style(move |s| {
         let p = model.with(|m| m.palette());

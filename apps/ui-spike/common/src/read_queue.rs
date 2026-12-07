@@ -1,8 +1,9 @@
 //! Latest-only read jobs. No toolkit, resident worker, writes or polling.
 use std::{io::{self, Read}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use crate::{chat_index::{ChatIndex, check_cancel}, diff::Diff, Display, Panel, Row,
-    FOLDER_COUNT, MAX_FILE_BYTES, MESSAGE_COUNT, TERMINAL_LINES, explorer_page, invalid,
-    message_row, terminal_row, regular_file, Source, SourceToken, Loaded,
+    FOLDER_COUNT, MAX_FILE_BYTES, MESSAGE_COUNT, explorer_page, invalid,
+    message_row, regular_file, Source, SourceToken, Loaded,
+    terminal_index::{TerminalIndex, TerminalRecording},
     read_source_fixture, source_error, source_index::{SourceIndex, indexed_page}};
 
 #[derive(Clone, Copy)]
@@ -19,14 +20,14 @@ impl SourceWork {
 pub(crate) enum ReadStore {
     Chat(Option<ChatIndex>),
     Changes(Option<Diff>),
-    Terminal(Option<ChatIndex>),
+    Terminal(TerminalRecording, Option<TerminalIndex>),
     Explorer([bool; FOLDER_COUNT]),
     Source(SourceWork, Option<Arc<SourceIndex>>),
 }
 impl ReadStore {
     pub(crate) fn panel(&self) -> Panel {
         match self { Self::Chat(_) => Panel::Chat, Self::Changes(_) => Panel::Changes,
-            Self::Terminal(_) => Panel::Terminal, Self::Explorer(_) => Panel::Explorer,
+            Self::Terminal(..) => Panel::Terminal, Self::Explorer(_) => Panel::Explorer,
             Self::Source(..) => Panel::Source }
     }
 }
@@ -99,11 +100,11 @@ impl ReadRequest {
                 }
                 index.as_ref().ok_or_else(|| invalid("chat index unavailable"))?.page_for(self.start, message_row, cancel)
             }
-            ReadStore::Terminal(index) => {
+            ReadStore::Terminal(recording,index) => {
                 if index.is_none() {
-                    *index = Some(ChatIndex::build_for(regular_file(&self.root.join("terminal.ansi"), MAX_FILE_BYTES)?, TERMINAL_LINES, cancel)?);
+                    *index = Some(TerminalIndex::load(&self.root,*recording,cancel)?);
                 }
-                index.as_ref().ok_or_else(|| invalid("terminal index unavailable"))?.page_for(self.start, terminal_row, cancel)
+                index.as_ref().ok_or_else(|| invalid("terminal index unavailable"))?.page(self.start,cancel)
             }
             ReadStore::Changes(diff) => {
                 if diff.is_none() {
@@ -200,7 +201,7 @@ mod tests {
         let root = temp.path();
         fs::write(root.join("terminal.ansi"), "\x1b[32mINFO\x1b[0m\n")?;
         let mut q = ReadQueue::default();
-        q.enqueue(root.to_path_buf(), 0, ReadStore::Terminal(None))?;
+        q.enqueue(root.to_path_buf(), 0, ReadStore::Terminal(TerminalRecording::Main,None))?;
         let result = q.take().ok_or_else(|| invalid("missing job"))?.run();
         assert!(q.complete(&result));
         assert_eq!(result.display.rows.len(), 1);

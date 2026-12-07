@@ -46,7 +46,10 @@ use read_queue::{ReadQueue, ReadStore, SourceWork};
 use std::sync::atomic::AtomicBool;
 use chat_index::ChatIndex;
 mod terminal;
-pub use terminal::{TerminalColor, TerminalSpan};
+pub use terminal::{TerminalColor, TerminalSpan, TerminalStyle};
+mod terminal_index;
+pub use terminal_index::{TerminalRecording, TerminalToken, TerminalCopyToken, TerminalCommand};
+use terminal_index::TerminalIndex;
 mod search;
 pub use search::{FixtureQuery, Match, SourceToken, MAX_MATCHES, MAX_QUERY_BYTES};
 
@@ -136,6 +139,8 @@ pub enum Action {
     ChatEdge { generation: u64, start: usize, last: bool },
     JumpDiff { generation: u64, start: usize, command: DiffJump },
     SetDiffMode(DiffMode),
+    SetTerminalRecording(TerminalRecording),
+    Terminal { token: TerminalToken, command: TerminalCommand },
     FocusDiffFile { generation: u64, start: usize, from: usize, to: usize },
 }
 
@@ -217,7 +222,15 @@ pub struct Model {
     chat: Option<ChatIndex>,
     chat_generation: u64,
     chat_mode: ChatMode,
-    terminal_index: Option<ChatIndex>,
+    terminal_index: Option<TerminalIndex>,
+    terminal_recording: TerminalRecording,
+    terminal_generation: u64,
+    terminal_view: Option<Display>,
+    terminal_search: Option<search::Search>,
+    terminal_search_generation: u64,
+    terminal_draft: String,
+    terminal_selection: Option<(usize,usize)>,
+    terminal_extend: bool,
     source_indexes: Vec<(Source, std::sync::Arc<SourceIndex>)>,
     background_reads: bool,
     reads: ReadQueue,
@@ -254,13 +267,158 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
     /// A derived page for native rendering only; original rows and page offsets remain authoritative.
-    pub fn presentation_display(&self) -> &Display { self.diff_view.as_ref().unwrap_or(&self.display) }
+    pub fn presentation_display(&self) -> &Display {
+        match self.display.panel {
+            Panel::Changes => self.diff_view.as_ref().unwrap_or(&self.display),
+            Panel::Terminal => self.terminal_view.as_ref().unwrap_or(&self.display),
+            _ => &self.display,
+        }
+    }
     pub fn diff_mode(&self) -> DiffMode { self.diff_mode }
+    pub fn terminal_recording(&self) -> TerminalRecording { self.terminal_recording }
+    pub fn terminal_token(&self) -> Option<TerminalToken> {
+        if self.display.panel != Panel::Terminal || self.display.loading || self.display.error.is_some() { return None; }
+        self.terminal_index.as_ref()?;
+        Some(TerminalToken { generation:self.terminal_generation, start:self.display.start, recording:self.terminal_recording })
+    }
+    fn clear_terminal_state(&mut self) {
+        self.terminal_view = None;
+        self.terminal_search = None;
+        self.terminal_draft.clear();
+        self.terminal_selection = None;
+        self.terminal_extend = false;
+    }
+    pub fn terminal_range_mode(&self) -> bool { self.terminal_extend }
+    fn terminal_bounds(&self) -> Option<(usize,usize)> {
+        let (a,b) = self.terminal_selection?;
+        Some((a.min(b),a.max(b)))
+    }
+    fn terminal_row_command(&self, index: usize) -> TerminalCommand {
+        TerminalCommand::Row { index, selected:self.terminal_bounds().is_some_and(|(a,b)| a<=index && index<=b),
+            matched:self.terminal_search.as_ref().is_some_and(|s| s.contains_line(index+1)) }
+    }
+    fn rebuild_terminal_view(&mut self) {
+        self.terminal_view = None;
+        let Some(token) = self.terminal_token() else { return; };
+        let mut view = self.display.clone();
+        let mut rows = Vec::with_capacity(view.rows.len());
+        for row in view.rows.iter() {
+            let mut row = row.clone();
+            row.action = Some(Action::Terminal { token, command:self.terminal_row_command(row.index) });
+            rows.push(row);
+        }
+        view.rows = std::sync::Arc::new(rows);
+        self.terminal_view = Some(view);
+    }
+    pub fn terminal_status(&self) -> String {
+        if self.terminal_token().is_none() { return String::new(); }
+        let count = self.terminal_index.as_ref().map_or(0,TerminalIndex::count);
+        let selected = self.terminal_bounds().map_or(0,|(a,b)| b-a+1);
+        format!("{}: {count} · {}: {selected}", self.text(Text::Rows),self.text(Text::TerminalSelected))
+    }
+    pub fn terminal_draft(&self) -> &str { &self.terminal_draft }
+    pub fn terminal_search_status(&self) -> String {
+        self.terminal_search.as_ref().map_or_else(String::new,|s| s.status_for(self.locale()))
+    }
+    pub fn terminal_focus_row(&self) -> Option<usize> {
+        self.terminal_token()?;
+        let line = self.terminal_search.as_ref()?.current()?.line.checked_sub(1)?;
+        self.presentation_display().rows.iter().position(|r| r.index == line)
+    }
+    pub fn terminal_copy_token(&self, selection: bool) -> Option<TerminalCopyToken> {
+        let page = self.terminal_token()?;
+        let selection = if selection { Some(self.terminal_bounds()?) } else { None };
+        if self.display.rows.is_empty() { return None; }
+        Some(TerminalCopyToken { page,selection })
+    }
+    pub fn terminal_copy(&self, token: TerminalCopyToken) -> Option<String> {
+        if self.terminal_copy_token(token.selection.is_some()) != Some(token) { return None; }
+        let index = self.terminal_index.as_ref()?;
+        let (start,end) = token.selection.map_or((token.page.start,token.page.start+PAGE_SIZE),|(a,b)| (a,b+1));
+        index.copy(start,end.min(index.count())).map(str::to_owned)
+    }
+    pub fn terminal_action(&self, command: TerminalCommand) -> Option<Action> {
+        let token = self.terminal_token()?;
+        let index = self.terminal_index.as_ref()?;
+        let enabled = match command {
+            TerminalCommand::First => token.start != 0,
+            TerminalCommand::Last => token.start != index.last_start(),
+            TerminalCommand::ClearSelection => self.terminal_selection.is_some(),
+            TerminalCommand::ToggleRange => !self.display.rows.is_empty(),
+            TerminalCommand::ClearSearch => self.terminal_search.is_some() || !self.terminal_draft.is_empty(),
+            TerminalCommand::Step { search,selected,forward:_ } => self.terminal_search.as_ref().is_some_and(|s|
+                s.generation == search && s.selected == selected && s.matches.len()>1),
+            TerminalCommand::Row { index,.. } => self.display.rows.iter().any(|r| r.index == index)
+                && self.terminal_row_command(index) == command,
+        };
+        enabled.then_some(Action::Terminal { token,command })
+    }
+    pub fn terminal_step(&self, forward: bool) -> Option<Action> {
+        let s = self.terminal_search.as_ref()?;
+        self.terminal_action(TerminalCommand::Step { search:s.generation,selected:s.selected,forward })
+    }
+    /// Search is explicit, case-sensitive, bounded, and operates only on the
+    /// already indexed plain recording; it never starts a filesystem read.
+    pub fn terminal_find(&mut self, token: TerminalToken, query: &str) -> Result<(), EditError> {
+        if self.terminal_token() != Some(token) { return Err(EditError::Stale); }
+        let generation = self.terminal_search_generation.checked_add(1).ok_or(EditError::Limit)?;
+        let s = search::Search::new(self.terminal_index.as_ref().ok_or(EditError::Missing)?.plain(),query,generation)?;
+        let target = s.current().map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE);
+        self.terminal_search_generation = generation;
+        self.terminal_draft = query.to_owned();
+        self.terminal_search = Some(s);
+        if let Some(start) = target.filter(|&start| start != self.display.start) {
+            self.update_display(Panel::Terminal,start,false);
+        } else { self.rebuild_terminal_view(); }
+        Ok(())
+    }
+    pub fn terminal_key(&mut self, token: TerminalToken, key: Key<'_>) -> bool {
+        if self.terminal_token() != Some(token) { return false; }
+        match key {
+            Key::Insert(value) | Key::Paste(value) => {
+                if value.chars().any(char::is_control) || self.terminal_draft.len().saturating_add(value.len()) > MAX_QUERY_BYTES { return false; }
+                self.terminal_draft.push_str(value);
+            }
+            Key::Backspace => {
+                if self.terminal_draft.is_empty() { return false; }
+                let start = unicode::previous(&self.terminal_draft,self.terminal_draft.len());
+                self.terminal_draft.truncate(start);
+            }
+            Key::Enter => {
+                let query = self.terminal_draft.clone();
+                if query.is_empty() { self.terminal_search = None; self.rebuild_terminal_view(); }
+                else { return self.terminal_find(token,&query).is_ok(); }
+            }
+            Key::Escape => { self.terminal_draft.clear(); self.terminal_search = None; self.rebuild_terminal_view(); }
+            _ => return false,
+        }
+        true
+    }
+    fn apply_terminal(&mut self, token: TerminalToken, command: TerminalCommand) -> bool {
+        if self.terminal_action(command) != Some(Action::Terminal { token,command }) { return false; }
+        let target = match command {
+            TerminalCommand::First => Some(0),
+            TerminalCommand::Last => self.terminal_index.as_ref().map(TerminalIndex::last_start),
+            TerminalCommand::ClearSelection => { self.terminal_selection = None; None }
+            TerminalCommand::ToggleRange => { self.terminal_extend = !self.terminal_extend; None }
+            TerminalCommand::ClearSearch => { self.terminal_search = None; self.terminal_draft.clear(); None }
+            TerminalCommand::Step { forward,.. } => self.terminal_search.as_mut().and_then(|s| s.step(forward))
+                .map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE),
+            TerminalCommand::Row { index,.. } => {
+                let anchor = if self.terminal_extend { self.terminal_selection.map_or(index,|(a,_)| a) } else { index };
+                self.terminal_selection = Some((anchor,index)); None
+            }
+        };
+        if let Some(start) = target.filter(|&start| start != self.display.start) {
+            self.update_display(Panel::Terminal,start,false);
+        } else { self.rebuild_terminal_view(); }
+        true
+    }
     fn rebuild_diff_view(&mut self) {
         self.diff_view = None;
         if self.display.panel == Panel::Changes && !self.display.loading && self.display.error.is_none()
@@ -428,13 +586,14 @@ impl Model {
             match result.store {
                 ReadStore::Chat(index) => self.chat = index,
                 ReadStore::Changes(diff) => self.diff = diff,
-                ReadStore::Terminal(index) => self.terminal_index = index,
+                ReadStore::Terminal(_,index) => self.terminal_index = index,
                 ReadStore::Explorer(_) => {},
                 ReadStore::Source(..) => return false,
             }
         }
         self.display = result.display;
         self.rebuild_diff_view();
+        self.rebuild_terminal_view();
         true
     }
     /// Allows the native adapter to recover if spawning a worker fails.
@@ -476,6 +635,7 @@ impl Model {
         self.chat = None;
         self.diff = None;
         self.terminal_index = None;
+        self.clear_terminal_state();
         if refresh { self.source_indexes.clear(); }
         let source = self.source;
         let tab = self.tabs.get(source);
@@ -549,7 +709,9 @@ impl Model {
     fn queue_read(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         let reset_chat = panel == Panel::Chat && (refresh || self.chat.is_none());
         let reset_diff = panel == Panel::Changes && (refresh || self.diff.is_none());
-        if (reset_chat && self.chat_generation == u64::MAX) || (reset_diff && self.diff_generation == u64::MAX) {
+        let reset_terminal = panel == Panel::Terminal && (refresh || self.terminal_index.is_none());
+        if (reset_chat && self.chat_generation == u64::MAX) || (reset_diff && self.diff_generation == u64::MAX)
+            || (reset_terminal && self.terminal_generation == u64::MAX) {
             self.reads.cancel();
             self.chat = None;
             self.diff = None;
@@ -577,8 +739,12 @@ impl Model {
                 ReadStore::Changes(self.diff.take())
             }
             Panel::Terminal => {
-                if refresh { start = 0; self.terminal_index = None; }
-                ReadStore::Terminal(self.terminal_index.take())
+                if reset_terminal {
+                    start = 0; self.terminal_index = None;
+                    self.terminal_generation += 1;
+                    self.clear_terminal_state();
+                }
+                ReadStore::Terminal(self.terminal_recording,self.terminal_index.take())
             }
             Panel::Explorer => ReadStore::Explorer(self.expanded),
             _ => return,
@@ -1116,6 +1282,14 @@ impl Model {
         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
+            Action::Terminal { token,command } => return self.apply_terminal(token,command),
+            Action::SetTerminalRecording(recording) if self.display.panel == Panel::Terminal && recording != self.terminal_recording => {
+                self.terminal_recording = recording;
+                self.terminal_index = None;
+                self.clear_terminal_state();
+                self.update_display(Panel::Terminal,0,true);
+                return true;
+            }
             Action::SetDiffMode(mode) if self.display.panel == Panel::Changes && !self.display.loading
                 && self.display.error.is_none() => {
                 if self.diff_mode == mode { return false; }
@@ -1260,6 +1434,9 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         self.diff_view = None;
+        self.terminal_view = None;
+        if panel != Panel::Terminal || refresh { self.clear_terminal_state(); }
+        else if start != self.display.start { self.terminal_selection = None; self.terminal_extend = false; }
         if panel != Panel::Changes || refresh { self.diff_focus = None; }
         if panel == Panel::Explorer { self.explorer_start = start; }
         if panel != Panel::Source {
@@ -1296,11 +1473,14 @@ impl Model {
         } else if panel == Panel::Terminal {
             self.diff = None;
             if refresh || self.terminal_index.is_none() {
-                if refresh { start = 0; }
+                start = 0;
                 self.terminal_index = None;
-                regular_file(&self.root.join("terminal.ansi"), MAX_FILE_BYTES)
-                    .and_then(|file| ChatIndex::build_for(file, TERMINAL_LINES, None))
-                    .map(|index| self.terminal_index = Some(index))
+                self.clear_terminal_state();
+                self.terminal_generation.checked_add(1).ok_or_else(|| invalid("terminal generation exhausted"))
+                    .and_then(|generation| {
+                        self.terminal_generation = generation;
+                        TerminalIndex::load(&self.root,self.terminal_recording,None)
+                    }).map(|index| self.terminal_index = Some(index))
             } else { Ok(()) }
         } else { self.diff = None; Ok(()) };
         if panel == Panel::Source && refresh {
@@ -1321,6 +1501,7 @@ impl Model {
             if let Some(tab) = self.tabs.get_mut(self.source) { tab.start = start; }
         }
         self.rebuild_diff_view();
+        self.rebuild_terminal_view();
         self.rebuild_split();
     }
 
@@ -1331,7 +1512,7 @@ impl Model {
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
             Panel::Changes => self.diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(start)?,
-            Panel::Terminal => self.terminal_index.as_ref().ok_or_else(|| invalid("terminal index unavailable"))?.page_for(start, terminal_row, None)?,
+            Panel::Terminal => self.terminal_index.as_ref().ok_or_else(|| invalid("terminal index unavailable"))?.page(start,None)?,
         };
         Ok(Display { panel, start, rows: std::sync::Arc::new(rows), has_more, error: None, source_name: None, loading: false })
     }
@@ -1522,7 +1703,7 @@ fn message_row(index: usize, line: String) -> io::Result<Row> {
 
 fn terminal_row(index: usize, line: String) -> io::Result<Row> {
     let mut spans = terminal::parse(&line)?;
-    spans.insert(0, TerminalSpan { text: format!("{:05}  ", index + 1), color: TerminalColor::Default });
+    spans.insert(0, TerminalSpan::plain(format!("{:05}  ", index + 1)));
     let text = spans.iter().map(|span| span.text.as_str()).collect::<String>();
     Ok(Row { index, text, action: None, diff: None, diff_pair: None, terminal: Some(spans), chat: None, code: None, fold_action: None })
 }
@@ -1609,6 +1790,76 @@ mod tests {
         assert!(terminal_row(0, "\x1b[2J".to_owned()).is_err());
     }
 
+    #[test]
+    fn terminal_search_selection_copy_and_recording_switch_are_guarded() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),format!("\x1b[32mINFO\x1b[0m\r\n{}ERROR\r\nERROR", "line\r\n".repeat(99)))?;
+        fs::write(root.join("terminal-build.ansi"),"build\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        let token = m.terminal_token().ok_or_else(|| invalid("token"))?;
+        let page = m.terminal_copy_token(false).ok_or_else(|| invalid("copy"))?;
+        assert!(m.terminal_copy(page).is_some_and(|s| s.starts_with("INFO\r\n") && !s.contains('\x1b')));
+        m.terminal_find(token,"ERROR").map_err(|_| invalid("find"))?;
+        assert_eq!(m.display().start,100);
+        assert!(m.terminal_copy(page).is_none());
+        assert_eq!(m.terminal_focus_row(),Some(0));
+        let step = m.terminal_step(true).ok_or_else(|| invalid("step"))?;
+        assert!(m.dispatch(step));
+        assert_eq!(m.terminal_focus_row(),Some(1));
+        assert!(!m.dispatch(step));
+        let first = m.presentation_display().rows[0].action.ok_or_else(|| invalid("row"))?;
+        assert!(m.dispatch(first));
+        let range = m.terminal_action(TerminalCommand::ToggleRange).ok_or_else(|| invalid("range"))?;
+        assert!(m.dispatch(range));
+        let second = m.presentation_display().rows[1].action.ok_or_else(|| invalid("row"))?;
+        assert!(m.dispatch(second));
+        let copy = m.terminal_copy_token(true).ok_or_else(|| invalid("selection copy"))?;
+        assert_eq!(m.terminal_copy(copy).as_deref(),Some("ERROR\r\nERROR"));
+        assert!(m.dispatch(Action::SetTerminalRecording(TerminalRecording::Build)));
+        assert_eq!(m.display().start,0);
+        assert!(m.terminal_copy(copy).is_none());
+        assert!(m.terminal_search_status().is_empty());
+        assert!(m.display().rows[0].text.contains("build"));
+        assert!(m.dispatch(Action::SetTerminalRecording(TerminalRecording::Test)));
+        assert!(m.display().error.is_some());
+        assert!(m.terminal_token().is_none());
+        Ok(())
+    }
+    #[test]
+    fn terminal_background_refresh_invalidates_old_tokens_and_rejects_bad_recording() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),"hello\n")?;
+        fs::write(root.join("terminal-test.ansi"),"test\n")?;
+        let mut m = Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        let request = m.take_read().ok_or_else(|| invalid("request"))?;
+        assert!(m.dispatch(Action::SetTerminalRecording(TerminalRecording::Test)));
+        assert!(!m.complete_read(request.run()));
+        let request = m.take_read().ok_or_else(|| invalid("request"))?;
+        assert!(m.complete_read(request.run()));
+        assert!(m.display().rows[0].text.contains("test"));
+        let token = m.terminal_token().ok_or_else(|| invalid("token"))?;
+        assert!(m.terminal_key(token,Key::Insert("e\u{301}")));
+        assert!(m.terminal_key(token,Key::Backspace));
+        assert_eq!(m.terminal_draft(),"");
+        assert!(m.terminal_key(token,Key::Insert("test")));
+        assert!(m.terminal_key(token,Key::Enter));
+        assert!(m.terminal_search_status().contains("1 / 1"));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.terminal_key(token,Key::Insert("late")));
+        fs::write(root.join("terminal-test.ansi"),"\x1b[2J\n")?;
+        let request = m.take_read().ok_or_else(|| invalid("request"))?;
+        assert!(m.complete_read(request.run()));
+        assert!(m.display().error.is_some());
+        assert!(m.terminal_copy_token(false).is_none());
+        Ok(())
+    }
     #[test]
     fn terminal_pages_keep_color_metadata_and_reject_bad_visible_rows() -> io::Result<()> {
         let input = "\x1b[32mINFO\x1b[0m fixture\n".repeat(101);

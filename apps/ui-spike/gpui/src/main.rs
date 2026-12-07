@@ -1,5 +1,5 @@
 //! Native GPUI candidate, no product connection and no background services.
-use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
+use ai_ui_spike_common::{Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, PANELS, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
 use ai_ui_spike_common::{SourceToken, InputMode, LayoutCommand, LAYOUT_CONTROLS};
@@ -71,10 +71,19 @@ impl Shell {
         }).detach();
     }
     fn editor_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(token) = self.model.source_token() else { return; };
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token) = self.model.terminal_token() {
+            let handled = match key {
+                Key::PasteRequest => cx.read_from_clipboard().and_then(|item| item.text())
+                    .is_some_and(|text| self.model.terminal_key(token,Key::Paste(&text))),
+                _ => self.model.terminal_key(token,key),
+            };
+            if handled { self.pump_read(cx); cx.stop_propagation(); cx.notify(); }
+            return;
+        }
+        let Some(token) = self.model.source_token() else { return; };
         // In Edit mode the platform input handler owns printable text.
         // Draft fields keep the previous bounded keyboard path.
         if self.model.input_mode() == Some(InputMode::Edit) && matches!(key, Key::Insert(_)) { return; }
@@ -342,16 +351,22 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
             Some(DiffKind::Hunk | DiffKind::Header | DiffKind::Marker) => (palette.control, palette.muted),
             _ => (palette.surface, palette.text),
         };
+        let marked = matches!(row.action, Some(Action::Terminal { command: TerminalCommand::Row { selected:true,.. },.. }));
+        let matched = matches!(row.action, Some(Action::Terminal { command: TerminalCommand::Row { matched:true,.. },.. }));
         let item = div().id(("fixture-row", row.index)).p(px(SPACE)).border_b_1()
-            .border_color(rgb(if focus == Some(index) { palette.accent } else { palette.border })).bg(rgb(bg)).text_color(rgb(fg));
+            .border_color(rgb(if focus == Some(index) || marked || matched { palette.accent } else { palette.border })).bg(rgb(bg)).text_color(rgb(fg));
         let item = if let Some(code) = &row.code {
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
             item.child(chat_message(message, row.index, mode, locale, palette, entity.clone()))
         } else if let Some(spans) = &row.terminal {
-            item.child(div().flex().children(spans.iter().map(|span| {
-                div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())
-            })))
+            let marker = if marked { "▸" } else if matched { "•" } else { " " };
+            item.child(div().flex().child(div().w(px(12.)).text_color(rgb(palette.accent)).child(marker))
+                .children(spans.iter().map(|span| {
+                    let (fg,bg) = span.style.colors(palette);
+                    let node = div().text_color(rgb(fg)).bg(rgb(bg)).child(span.text.clone());
+                    if span.style.bold { node.font_weight(FontWeight::BOLD) } else { node }
+                })))
         } else { item.child(row.text.clone()) };
         let item = if row.code.is_none() {
             if let Some(action) = row.action { item.cursor_pointer().on_click(row_click(entity.clone(), action, false)) }
@@ -477,6 +492,45 @@ impl Render for Shell {
                 split_toolbar = split_toolbar.child(control(id, label, action, true, false, palette, cx));
             }
         }
+        let mut terminal_toolbar = div().flex().flex_col().gap(px(SPACE_SMALL));
+        if panel == Panel::Terminal {
+            let mut controls = div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for (id,label,recording) in [("terminal-main",Text::TerminalMain,TerminalRecording::Main),
+                ("terminal-build",Text::TerminalBuild,TerminalRecording::Build),("terminal-test",Text::TerminalTest,TerminalRecording::Test)] {
+                controls = controls.child(control(id,locale.text(label),Action::SetTerminalRecording(recording),true,
+                    self.model.terminal_recording()==recording,palette,cx));
+            }
+            for (id,label,command) in [("terminal-first",Text::TerminalFirst,TerminalCommand::First),
+                ("terminal-last",Text::TerminalLast,TerminalCommand::Last),("terminal-range",Text::TerminalRange,TerminalCommand::ToggleRange),
+                ("terminal-clear-range",Text::TerminalClearSelection,TerminalCommand::ClearSelection),
+                ("terminal-clear-search",Text::ClearFind,TerminalCommand::ClearSearch)] {
+                if let Some(action) = self.model.terminal_action(command) {
+                    controls = controls.child(control(id,locale.text(label),action,true,
+                        command == TerminalCommand::ToggleRange && self.model.terminal_range_mode(),palette,cx));
+                }
+            }
+            for (id,label,forward) in [("terminal-prev-match",Text::PreviousMatch,false),("terminal-next-match",Text::NextMatch,true)] {
+                if let Some(action) = self.model.terminal_step(forward) {
+                    controls = controls.child(control(id,locale.text(label),action,true,false,palette,cx));
+                }
+            }
+            for (id,label,selection) in [("terminal-copy-page",Text::TerminalCopyPage,false),("terminal-copy-selection",Text::TerminalCopySelection,true)] {
+                if let Some(token) = self.model.terminal_copy_token(selection) {
+                    controls = controls.child(div().id(id).tab_index(0).cursor_pointer().p(px(SPACE_SMALL)).bg(rgb(palette.control))
+                        .child(locale.text(label)).on_click(cx.listener(move |this,_,_,cx| {
+                            if let Some(text) = this.model.terminal_copy(token) { cx.write_to_clipboard(ClipboardItem::new_string(text)); }
+                        })));
+                }
+            }
+            terminal_toolbar = terminal_toolbar.child(controls).child(self.model.terminal_status()).child(self.model.terminal_search_status());
+            if self.model.terminal_token().is_some() {
+                terminal_toolbar = terminal_toolbar.child(div().id("terminal-search").track_focus(&self.editor_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
+                    .child(locale.text(Text::TerminalSearchHint)).child(format!("{}│",self.model.terminal_draft()))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_| window.focus(&this.editor_focus)))
+                    .on_key_down(cx.listener(Self::editor_key)));
+            }
+        }
         let mut diff_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Changes {
             for (id, label, mode) in [("diff-unified", Text::DiffUnified, DiffMode::Unified),
@@ -519,7 +573,7 @@ impl Render for Shell {
                 .child(div().flex_1().child(locale.text(Text::DiffAfter))))
         } else { primary };
         let primary = primary.child(page_view(self.model.presentation_display(), "primary-page", &mut self.primary,
-            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row()));
+            palette, self.model.chat_mode(), locale, cx.entity().downgrade(), self.model.diff_focus_row().or_else(|| self.model.terminal_focus_row())));
         let primary = if plan.split_axis.is_some() { primary.flex_basis(relative(f32::from(plan.primary_share)/100.)) } else { primary };
         panes = panes.child(primary);
         if let Some(secondary) = self.model.split_display() {
@@ -573,6 +627,7 @@ impl Render for Shell {
             .child(self.model.localized_notice())
             .child(split_toolbar)
             .child(diff_toolbar)
+            .child(terminal_toolbar)
             .child(self.model.diff_status())
             .child(self.model.diff_file_status())
             .child(panes);
