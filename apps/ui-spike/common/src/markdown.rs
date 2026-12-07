@@ -5,6 +5,9 @@ use std::io;
 
 const MAX_LINES: usize = 128;
 const MAX_SPANS: usize = 128;
+const MAX_TABLE_COLUMNS: usize = 6;
+const MAX_TABLE_ROWS: usize = 16;
+const MAX_CELL_BYTES: usize = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChatMode { #[default] Rendered, Source }
@@ -22,7 +25,7 @@ pub enum InlineKind { Plain, Strong, Emphasis, Code }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineSpan { pub kind: InlineKind, pub text: String }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BlockKind { Paragraph, Heading(u8), Quote, Unordered, Ordered, Code, Blank }
+pub enum BlockKind { Paragraph, Heading(u8), Quote, Unordered, Ordered, Code, Blank, Task(bool), TableHeader, TableRow }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Block {
     pub kind: BlockKind,
@@ -30,6 +33,9 @@ pub struct Block {
     pub spans: Vec<InlineSpan>,
 }
 impl Block {
+    pub fn is_table_row(&self) -> bool {
+        matches!(self.kind, BlockKind::TableHeader | BlockKind::TableRow)
+    }
     pub fn font_size(&self) -> f32 {
         match self.kind { BlockKind::Heading(1) => 21., BlockKind::Heading(2) => 18.,
             BlockKind::Heading(_) => 16., _ => 14. }
@@ -116,6 +122,10 @@ fn block_line(line: &str) -> Block {
         (BlockKind::Heading(hashes as u8), "", &line[hashes+1..])
     } else if let Some(body) = line.strip_prefix("> ") {
         (BlockKind::Quote, "│ ", body)
+    } else if let Some(body) = line.strip_prefix("- [ ] ") {
+        (BlockKind::Task(false), "☐ ", body)
+    } else if let Some(body) = line.strip_prefix("- [x] ").or_else(|| line.strip_prefix("- [X] ")) {
+        (BlockKind::Task(true), "☑ ", body)
     } else if let Some(body) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("+ ")) {
         (BlockKind::Unordered, "• ", body)
     } else if let Some((number, body)) = line.split_once(". ").filter(|(n,_)|
@@ -125,12 +135,53 @@ fn block_line(line: &str) -> Block {
     Block { kind, language: None, spans: inline(body, prefix) }
 }
 
+// Intentionally small table grammar: outer pipes, plain cells, no escape or
+// alignment processing. An unsupported recognized table falls back as a whole.
+fn cells(line: &str) -> Option<Vec<&str>> {
+    let body = line.trim().strip_prefix('|')?.strip_suffix('|')?;
+    Some(body.split('|').map(str::trim).collect())
+}
+fn separator(line: &str) -> bool {
+    cells(line).is_some_and(|parts| !parts.is_empty() && parts.iter().all(|cell| {
+        let middle = cell.trim_matches(':');
+        middle.len() >= 3 && middle.bytes().all(|b| b == b'-')
+    }))
+}
+fn table_row(line: &str, columns: usize, kind: BlockKind) -> Option<Block> {
+    let parts = cells(line)?;
+    if parts.len() != columns || parts.iter().any(|cell| {
+        cell.len() > MAX_CELL_BYTES || cell.contains(['\\', '\t', '<', '[', '*', '\u{60}'])
+    }) { return None; }
+    Some(Block { kind, language: None, spans: parts.into_iter()
+        .map(|cell| InlineSpan { kind: InlineKind::Plain, text: cell.to_owned() }).collect() })
+}
+
 fn parse(source: &str) -> Option<Vec<Block>> {
     let mut blocks = Vec::new();
     let mut total_spans = 0;
     let mut lines = source.split('\n').peekable();
     if lines.clone().count() > MAX_LINES { return None; }
     while let Some(line) = lines.next() {
+        if cells(line).is_some() && lines.peek().is_some_and(|next| separator(next)) {
+            let divider = cells(lines.next()?)?;
+            let columns = divider.len();
+            if !(2..=MAX_TABLE_COLUMNS).contains(&columns)
+                || divider.iter().any(|part| part.contains(':')) { return None; }
+            let header = table_row(line, columns, BlockKind::TableHeader)?;
+            total_spans += header.spans.len();
+            if total_spans > MAX_SPANS { return None; }
+            blocks.push(header);
+            let mut rows = 0;
+            while lines.peek().is_some_and(|next| cells(next).is_some()) {
+                rows += 1;
+                if rows > MAX_TABLE_ROWS { return None; }
+                let row = table_row(lines.next()?, columns, BlockKind::TableRow)?;
+                total_spans += row.spans.len();
+                if total_spans > MAX_SPANS { return None; }
+                blocks.push(row);
+            }
+            continue;
+        }
         let block = if let Some(info) = line.strip_prefix("```") {
             if info.len() > 24 || !info.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+')) {
                 return None;
@@ -206,6 +257,44 @@ mod tests {
         let msg = ChatMessage::new(ChatRole::User, "a\r\nb")?;
         assert_eq!(msg.source, "a\r\nb");
         assert!(matches!(msg.markdown, Markdown::Rendered(_)));
+        Ok(())
+    }
+    #[test]
+    fn tables_preserve_columns_unicode_and_empty_cells() -> io::Result<()> {
+        let blocks = rendered("| Name | Value |\n| --- | --- |\n| 日本語 | |\n| á | 2 |\n\nend")?;
+        assert_eq!(blocks[0].kind, BlockKind::TableHeader);
+        assert_eq!(blocks[1].kind, BlockKind::TableRow);
+        assert_eq!(blocks[1].spans.len(), 2);
+        assert_eq!(blocks[1].spans[0].text, "日本語");
+        assert!(blocks[1].spans[1].text.is_empty());
+        assert_eq!(blocks[2].spans[1].text, "2");
+        assert_eq!(blocks[3].kind, BlockKind::Blank);
+        assert_eq!(text(&blocks[4]), "end");
+        Ok(())
+    }
+    #[test]
+    fn unsupported_tables_preserve_original_instead_of_losing_cells() -> io::Result<()> {
+        let long = format!("| A | B |\n| --- | --- |\n| {} | b |", "x".repeat(MAX_CELL_BYTES+1));
+        let many = format!("| A | B |\n| --- | --- |\n{}", "| a | b |\n".repeat(MAX_TABLE_ROWS+1));
+        for source in ["| A | B |\n| --- | --- |\n| a |",
+            "| A | B |\n| :--- | ---: |\n| a | b |",
+            "| A | B |\n| --- | --- |\n| a\\|b | c |",
+            "| A | B |\n| --- | --- |\n| **a** | b |", &long, &many] {
+            let msg = ChatMessage::new(ChatRole::Assistant, source)?;
+            assert_eq!(msg.markdown, Markdown::SourceOnly);
+            assert_eq!(msg.source, source);
+        }
+        Ok(())
+    }
+    #[test]
+    fn task_lists_are_read_only_and_fences_remain_literal() -> io::Result<()> {
+        let blocks = rendered("- [ ] pending\n- [X] done\n- [x] **done**\n\u{60}\u{60}\u{60}text\n- [ ] raw\n\u{60}\u{60}\u{60}")?;
+        assert_eq!(blocks[0].kind, BlockKind::Task(false));
+        assert_eq!(text(&blocks[0]), "☐ pending");
+        assert_eq!(blocks[1].kind, BlockKind::Task(true));
+        assert_eq!(text(&blocks[2]), "☑ done");
+        assert_eq!(blocks[3].kind, BlockKind::Code);
+        assert_eq!(text(&blocks[3]), "- [ ] raw");
         Ok(())
     }
     #[test]

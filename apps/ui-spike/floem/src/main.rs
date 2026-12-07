@@ -89,6 +89,26 @@ fn control(name: Text, action: Action, ui: ReadUi) -> impl IntoView {
 
 fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
     let kind = block.kind;
+    if block.is_table_row() {
+        let header = kind == BlockKind::TableHeader;
+        let cells = block.spans;
+        return dyn_stack(
+            move || cells.iter().cloned().enumerate().collect::<Vec<_>>(),
+            |(i, _)| *i,
+            move |(_, cell)| {
+                label(move || cell.text.clone()).style(move |s| {
+                    let p = model.with(|m| m.palette());
+                    let s = s.width(0.).min_width(0.).flex_grow(1.).padding(SPACE_SMALL as f64)
+                        .color(color(p.text)).border(1.).border_color(color(p.border));
+                    if header { s.font_bold() } else { s }
+                })
+            },
+        ).style(move |s| {
+            let p = model.with(|m| m.palette());
+            s.flex_row().width_full().min_width(0.)
+                .background(color(if header { p.control } else { p.surface }))
+        }).into_any();
+    }
     let language = block.language.clone();
     let rich = rich_text(move || {
         let p = model.with(|m| m.palette());
@@ -127,11 +147,12 @@ fn markdown_block(block: Block, model: RwSignal<Model>) -> impl IntoView {
             BlockKind::Blank => s.height(SPACE as f64),
             _ => s,
         }
-    })
+    }).into_any()
 }
 
 fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSignal<Model>) -> impl IntoView {
     let role = message.role;
+    let expected = message.source.clone();
     let fallback = matches!(&message.markdown, Markdown::SourceOnly) && mode == ChatMode::Rendered;
     let blocks = match message.markdown {
         Markdown::Rendered(blocks) if mode == ChatMode::Rendered => Some(blocks),
@@ -139,8 +160,19 @@ fn chat_message(message: ChatMessage, index: usize, mode: ChatMode, model: RwSig
     };
     let raw = blocks.is_none();
     v_stack((
-        label(move || model.with(|m| format!("{} · {}", role.label(m.locale()), index+1)))
-            .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
+        h_stack((
+            label(move || model.with(|m| format!("{} · {}", role.label(m.locale()), index+1)))
+                .style(move |s| s.font_bold().color(color(model.with(|m| m.palette().muted)))),
+            button(label(move || model.with(|m| m.text(Text::ChatCopy)))).action(move || {
+                if let Some(text) = model.with(|m| m.chat_copy(index, &expected)) {
+                    let _ = Clipboard::set_contents(text);
+                }
+            }).style(move |s| {
+                let p = model.with(|m| m.palette());
+                s.background(color(p.control)).color(color(p.text)).padding(SPACE_SMALL as f64)
+                    .border_radius(CONTROL_RADIUS as f64)
+            }),
+        )).style(|s| s.flex_row().column_gap(SPACE as f64)),
         label(move || model.with(|m| m.text(Text::ChatFallback)))
             .style(move |s| if fallback { s.color(color(model.with(|m| m.palette().muted))) } else { s.hide() }),
         label(move || message.source.clone()).style(move |s| if raw { s.min_width(0.).width_full() } else { s.hide() }),

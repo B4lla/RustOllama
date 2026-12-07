@@ -74,6 +74,16 @@ fn control(id: &'static str, label: &'static str, action: Action, enabled: bool,
 }
 
 fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
+    if block.is_table_row() {
+        let header = block.kind == BlockKind::TableHeader;
+        return div().flex().min_w_0().bg(rgb(if header { palette.control } else { palette.surface }))
+            .children(block.spans.iter().map(|cell| {
+                let mut node = div().flex_1().min_w_0().p(px(SPACE_SMALL))
+                    .border_1().border_color(rgb(palette.border)).child(cell.text.clone());
+                if header { node = node.font_weight(FontWeight::BOLD); }
+                node
+            })).into_any_element();
+    }
     let mut text = String::new();
     let mut highlights = Vec::new();
     for span in &block.spans {
@@ -95,14 +105,26 @@ fn markdown_block(block: &Block, palette: Palette) -> impl IntoElement + use<> {
         node = node.bg(rgb(palette.control)).p(px(SPACE)).rounded(px(CONTROL_RADIUS));
         if let Some(language) = &block.language { node = node.child(div().text_color(rgb(palette.muted)).child(language.clone())); }
     }
-    if block.kind == BlockKind::Blank { return node.h(px(SPACE)); }
-    node.child(StyledText::new(text).with_highlights(highlights))
+    if block.kind == BlockKind::Blank { return node.h(px(SPACE)).into_any_element(); }
+    node.child(StyledText::new(text).with_highlights(highlights)).into_any_element()
 }
 
-fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette) -> impl IntoElement + use<> {
+fn chat_message(message: &ChatMessage, index: usize, mode: ChatMode, locale: Locale, palette: Palette, entity: WeakEntity<Shell>) -> impl IntoElement + use<> {
+    let expected = message.source.clone();
+    let copy = div().id(("chat-copy-original", index)).px(px(SPACE_SMALL))
+        .rounded(px(CONTROL_RADIUS)).bg(rgb(palette.control)).cursor_pointer()
+        .child(locale.text(Text::ChatCopy)).on_click(move |_, _, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                if let Some(text) = this.model.chat_copy(index, &expected) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            });
+        });
     let mut card = div().flex().flex_col().min_w_0().gap(px(SPACE_SMALL))
-        .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
-            .child(format!("{} · {}", message.role.label(locale), index+1)));
+        .child(div().flex().items_center().gap(px(SPACE))
+            .child(div().text_color(rgb(palette.muted)).font_weight(FontWeight::BOLD)
+                .child(format!("{} · {}", message.role.label(locale), index+1)))
+            .child(copy));
     match (&message.markdown, mode) {
         (Markdown::Rendered(blocks), ChatMode::Rendered) => card.children(blocks.iter().map(|b| markdown_block(b, palette))),
         (Markdown::SourceOnly, ChatMode::Rendered) => {
@@ -167,7 +189,7 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
         let item = if let Some(code) = &row.code {
             item.child(code_line(code, row.fold_action, row.action, locale, palette, &entity))
         } else if let Some(message) = &row.chat {
-            item.child(chat_message(message, row.index, mode, locale, palette))
+            item.child(chat_message(message, row.index, mode, locale, palette, entity.clone()))
         } else if let Some(spans) = &row.terminal {
             item.child(div().flex().children(spans.iter().map(|span| {
                 div().text_color(rgb(span.color.foreground(palette))).child(span.text.clone())

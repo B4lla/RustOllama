@@ -296,6 +296,15 @@ impl Model {
         self.rebuild_split();
     }
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
+    /// Clipboard payload only for a currently visible, unchanged fixture row.
+    /// No clipboard access or effects in the shared model.
+    pub fn chat_copy(&self, index: usize, expected: &str) -> Option<String> {
+        if self.display.panel != Panel::Chat || self.display.loading || self.display.error.is_some() {
+            return None;
+        }
+        let message = self.display.rows.iter().find(|row| row.index == index)?.chat.as_ref()?;
+        (message.source == expected).then(|| message.source.clone())
+    }
     pub fn chat_status(&self) -> String {
         if self.display.panel != Panel::Chat || self.display.error.is_some() { return String::new(); }
         self.chat.as_ref().map_or_else(String::new, |c| format!("{}: {}", self.text(Text::ChatTotal), c.count()))
@@ -1259,6 +1268,34 @@ mod tests {
         assert!(m.chat_edge_action(true).is_none());
         assert!(m.dispatch(Action::Select(Panel::Chat)));
         assert_eq!(m.chat_mode(), ChatMode::Source);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_copy_is_visible_exact_and_independent_of_render_mode() -> io::Result<()> {
+        use std::io::Write;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let mut file = File::create(root.join("messages.jsonl"))?;
+        for i in 0..101 {
+            writeln!(file, "{{\"id\":{i},\"role\":\"assistant\",\"text\":\"**á**\\r\\nline\"}}")?;
+        }
+        drop(file);
+        let mut m = Model::new(root.to_path_buf())?;
+        let source = "**á**\r\nline";
+        assert!(m.chat_copy(0, source).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert_eq!(m.chat_copy(0, source).as_deref(), Some(source));
+        assert!(m.chat_copy(0, "wrong").is_none());
+        assert!(m.chat_copy(100, source).is_none());
+        assert!(m.dispatch(Action::SetChatMode(ChatMode::Source)));
+        assert_eq!(m.chat_copy(0, source).as_deref(), Some(source));
+        assert!(m.dispatch(Action::Next));
+        assert!(m.chat_copy(0, source).is_none());
+        assert_eq!(m.chat_copy(100, source).as_deref(), Some(source));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.chat_copy(100, source).is_none());
         Ok(())
     }
 

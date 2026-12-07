@@ -18,7 +18,7 @@ pub const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 fn messages(mut out: impl Write, count: usize) -> io::Result<()> {
     for i in 0..count {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
-        let body = match i % 8 {
+        let body = match i % 10 {
             0 => r#"**Markdown** — código 日本語.\nSecond line."#,
             1 => r#"## Summary\n- First item\n- *Second item*"#,
             2 => r#"> Quoted fixture\n\n1. First\n2. Second"#,
@@ -26,7 +26,9 @@ fn messages(mut out: impl Write, count: usize) -> io::Result<()> {
             4 => r#"Inline `code` and **strong** text."#,
             5 => r#"Literal [link](https://example.invalid) and <tag>."#,
             6 => r#"```text\nUnclosed fence: source fallback."#,
-            _ => r#"Plain text — español, 日本語, Ελληνικά."#,
+            7 => r#"Plain text — español, 日本語, Ελληνικά."#,
+            8 => r#"| Item | Status |\n| --- | --- |\n| Código | Ready |\n| 日本語 | |"#,
+            _ => r#"- [ ] Pending fixture\n- [x] Completed fixture"#,
         };
         writeln!(out, r#"{{"id":{i},"role":"{role}","text":"Synthetic message {i}\n{body}"}}"#)?;
     }
@@ -121,10 +123,10 @@ mod tests {
     #[test]
     fn varied_chat_fixture_keeps_one_physical_line_per_message() -> io::Result<()> {
         let mut data = Vec::new();
-        messages(&mut data, 8)?;
+        messages(&mut data, 10)?;
         let text = std::str::from_utf8(&data).map_err(io::Error::other)?;
-        assert_eq!(text.lines().count(), 8);
-        for (marker, line) in [("## Summary", 1), ("```rust", 3), ("[link]", 5), ("Unclosed fence", 6)] {
+        assert_eq!(text.lines().count(), 10);
+        for (marker, line) in [("## Summary", 1), ("```rust", 3), ("[link]", 5), ("Unclosed fence", 6), ("| Item | Status |", 8), ("- [x] Completed", 9)] {
             assert!(text.lines().nth(line).is_some_and(|s| s.contains(marker)));
         }
         Ok(())
