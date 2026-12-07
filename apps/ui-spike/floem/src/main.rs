@@ -8,7 +8,7 @@ use floem::{
     reactive::{RwSignal, Scope, SignalWith, SignalUpdate},
     ext_event::create_ext_action,
     views::{Decorators, button, dyn_stack, h_stack, label, rich_text, scroll, v_stack, virtual_stack, VirtualDirection, VirtualItemSize, VirtualVector},
-    text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight},
+    text::{Attrs, AttrsList, TextLayout, Style as FontStyle, Weight, Wrap},
 };
 use std::{cell::RefCell, rc::Rc, io, sync::Arc, ops::Range};
 use floem::{ViewId, view::View};
@@ -24,16 +24,25 @@ impl ReadUi {
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
     }
-    fn pointer(self, select: Action, hit: SpanHit, displayed: &str, index: usize, mode: PointerSelection) -> bool {
+    fn pointer(self, select: Action, hit: SpanHit, displayed: &str, index: usize, mode: Option<PointerSelection>) -> bool {
         let Action::GoToLine { token, line } = select else { return false; };
         let Some(byte) = hit.offset(displayed, index) else { return false; };
         let mut handled = false;
-        self.model.update(|m| handled = m.pointer_select(token, line, byte, mode));
+        if mode.is_none() && !self.model.with(Model::pointer_active) { return false; }
+        self.model.update(|m| handled = match mode {
+            Some(mode) => m.pointer_begin(token, line, byte, mode),
+            None => m.pointer_move(token, line, byte),
+        });
         if handled {
             self.pump();
-            if let Some(id) = self.editor_focus.with(|id| *id) { id.request_focus(); }
+            if mode.is_some() {
+                if let Some(id) = self.editor_focus.with(|id| *id) { id.request_focus(); }
+            }
         }
         handled
+    }
+    fn pointer_end(self) {
+        if self.model.with(Model::pointer_active) { self.model.update(|m| { m.pointer_end(); }); }
     }
     fn pump(self) {
         if !self.model.with(|m| m.read_ready()) { return; }
@@ -250,11 +259,14 @@ fn pointer_span(span: CodeSpan, hit: SpanHit, select: Option<Action>, ui: ReadUi
     let text = span.text.clone();
     let rendered = Rc::new(RefCell::new(None::<TextLayout>));
     let measured = Rc::clone(&rendered);
+    let move_layout = Rc::clone(&rendered);
+    let move_text = text.clone();
     let style_span = span.clone();
     rich_text(move || {
         let (fg,_) = span.colors(model.with(|m| m.palette()));
         let mut layout = TextLayout::new();
         layout.set_text(&span.text, AttrsList::new(Attrs::new().color(color(fg)).font_size(14.)));
+        layout.set_wrap(Wrap::None);
         *measured.borrow_mut() = Some(layout.clone());
         layout
     }).style(move |s| {
@@ -268,9 +280,20 @@ fn pointer_span(span: CodeSpan, hit: SpanHit, select: Option<Action>, ui: ReadUi
         let Some(action) = select else { return EventPropagation::Continue; };
         let index = rendered.borrow().as_ref().map(|layout| layout.hit_point(event.pos).index);
         let Some(index) = index else { return EventPropagation::Continue; };
-        if ui.pointer(action, hit, &text, index, PointerSelection::from_click(event.modifiers.contains(Modifiers::SHIFT), usize::from(event.count))) {
+        if ui.pointer(action, hit, &text, index, Some(PointerSelection::from_click(event.modifiers.contains(Modifiers::SHIFT), usize::from(event.count)))) {
             EventPropagation::Stop
         } else { EventPropagation::Continue }
+    }).on_event(EventListener::PointerMove, move |event| {
+        let Event::PointerMove(event) = event else { return EventPropagation::Continue; };
+        if !ui.model.with(Model::pointer_active) { return EventPropagation::Continue; }
+        let Some(action) = select else { return EventPropagation::Continue; };
+        let index = move_layout.borrow().as_ref().map(|layout| layout.hit_point(event.pos).index);
+        let Some(index) = index else { return EventPropagation::Continue; };
+        if ui.pointer(action, hit, &move_text, index, None) { EventPropagation::Stop }
+        else { EventPropagation::Continue }
+    }).on_event(EventListener::PointerUp, move |_| {
+        ui.pointer_end();
+        EventPropagation::Continue
     }).into_any()
 }
 
@@ -382,6 +405,8 @@ fn editor_event(event: &Event, ui: ReadUi) -> EventPropagation {
         Key::Named(NamedKey::ArrowDown) => ("down", None),
         Key::Named(NamedKey::Home) => ("home", None),
         Key::Named(NamedKey::End) => ("end", None),
+        Key::Named(NamedKey::PageUp) => ("pageup", None),
+        Key::Named(NamedKey::PageDown) => ("pagedown", None),
         Key::Named(NamedKey::Backspace) => ("backspace", None),
         Key::Named(NamedKey::Delete) => ("delete", None),
         Key::Named(NamedKey::Enter) => ("enter", None),
@@ -688,7 +713,11 @@ fn shell(mut model: Model) -> impl IntoView {
         label(move || model.with(|m| m.text(if m.display().panel == Panel::Terminal {
             Text::TerminalOnly
         } else { Text::Offline }))).style(|s| s.padding(SPACE as f64)),
-    )).style(move |s| {
+    )).on_event(EventListener::PointerDown, move |_| { ui.pointer_end(); EventPropagation::Continue })
+        .on_event(EventListener::PointerUp, move |_| { ui.pointer_end(); EventPropagation::Continue })
+        .on_event(EventListener::PointerLeave, move |_| { ui.pointer_end(); EventPropagation::Continue })
+        .on_event(EventListener::WindowLostFocus, move |_| { ui.pointer_end(); EventPropagation::Continue })
+        .style(move |s| {
         let p = model.with(|m| m.palette());
         s.width_full().height_full().background(color(p.canvas)).color(color(p.text))
     })

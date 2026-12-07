@@ -6,12 +6,12 @@ use std::ops::Range;
 pub enum InputMode { #[default] Edit, Find, Line }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Motion { Left, Right, Up, Down, Home, End, DocumentStart, DocumentEnd }
+pub enum Motion { Left, Right, Up, Down, Home, End, DocumentStart, DocumentEnd, WordLeft, WordRight, PageUp, PageDown }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key<'a> {
     Insert(&'a str), Paste(&'a str), Move(Motion, bool), Backspace, Delete,
-    SelectAll, Undo, Redo, Find, Line, Enter, Escape, Copy, Cut, PasteRequest, Indent, Outdent,
+    SelectAll, Undo, Redo, Find, Line, Enter, Escape, Copy, Cut, PasteRequest, Indent, Outdent, DeleteWordBackward, DeleteWordForward,
 }
 
 pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: bool, alt: bool) -> Option<Key<'a>> {
@@ -22,6 +22,10 @@ pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: boo
             "a" => Some(Key::SelectAll), "c" => Some(Key::Copy), "x" => Some(Key::Cut),
             "v" => Some(Key::PasteRequest), "f" => Some(Key::Find), "g" => Some(Key::Line),
             "z" if shift => Some(Key::Redo), "z" => Some(Key::Undo), "y" => Some(Key::Redo),
+            "left" => Some(Key::Move(Motion::WordLeft, shift)),
+            "right" => Some(Key::Move(Motion::WordRight, shift)),
+            "backspace" => Some(Key::DeleteWordBackward),
+            "delete" => Some(Key::DeleteWordForward),
             "home" => Some(Key::Move(Motion::DocumentStart, shift)),
             "end" => Some(Key::Move(Motion::DocumentEnd, shift)),
             _ => None,
@@ -31,6 +35,7 @@ pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: boo
         "left" => Some(Key::Move(Motion::Left, shift)), "right" => Some(Key::Move(Motion::Right, shift)),
         "up" => Some(Key::Move(Motion::Up, shift)), "down" => Some(Key::Move(Motion::Down, shift)),
         "home" => Some(Key::Move(Motion::Home, shift)), "end" => Some(Key::Move(Motion::End, shift)),
+        "pageup" => Some(Key::Move(Motion::PageUp, shift)), "pagedown" => Some(Key::Move(Motion::PageDown, shift)),
         "backspace" => Some(Key::Backspace), "delete" => Some(Key::Delete),
         "enter" => Some(Key::Enter), "escape" => Some(Key::Escape),
         "tab" => None, // keep keyboard focus traversal
@@ -49,10 +54,15 @@ impl Selection {
     }
     pub fn moved(self, text: &str, motion: Motion, extend: bool) -> Self {
         let range = self.range();
-        let head = if !extend && !range.is_empty() && motion == Motion::Left { range.start }
-            else if !extend && !range.is_empty() && motion == Motion::Right { range.end }
+        let head = if !extend && !range.is_empty() && matches!(motion, Motion::Left | Motion::WordLeft) { range.start }
+            else if !extend && !range.is_empty() && matches!(motion, Motion::Right | Motion::WordRight) { range.end }
             else { target(text, self.head, motion) };
         Self { anchor: if extend { self.anchor } else { head }, head }
+    }
+    pub fn word_deletion(self, text: &str, backwards: bool) -> Range<usize> {
+        let range = self.range();
+        if !range.is_empty() { return range; }
+        if backwards { word_left(text, self.head)..self.head } else { self.head..word_right(text, self.head) }
     }
     pub fn deletion(self, text: &str, backwards: bool) -> Range<usize> {
         let range = self.range();
@@ -77,17 +87,71 @@ fn at_column(text: &str, start: usize, column: usize) -> usize {
     let end = end_of(text, start);
     text[start..end].char_indices().nth(column).map_or(end, |(i,_)| start+i)
 }
+fn word_left(text: &str, at: usize) -> usize {
+    let mut pos = at;
+    while pos > 0 {
+        let p = previous(text, pos);
+        if !text[p..pos].chars().all(char::is_whitespace) { break; }
+        pos = p;
+    }
+    if pos == 0 { return 0; }
+    let p = previous(text, pos);
+    let kind = text[p..pos].chars().next().map(crate::pointer::class).unwrap_or(0);
+    pos = p;
+    if kind == 0 { return pos; }
+    while pos > 0 {
+        let p = previous(text, pos);
+        if text[p..pos].chars().next().map(crate::pointer::class) != Some(kind) { break; }
+        pos = p;
+    }
+    pos
+}
+fn word_right(text: &str, at: usize) -> usize {
+    let mut pos = at;
+    let Some(c) = text[pos..].chars().next() else { return pos; };
+    let kind = crate::pointer::class(c);
+    if kind != 2 {
+        pos = next(text, pos);
+        if kind != 0 {
+            while let Some(c) = text[pos..].chars().next() {
+                if crate::pointer::class(c) != kind { break; }
+                pos = next(text, pos);
+            }
+        }
+    }
+    while text[pos..].chars().next().is_some_and(char::is_whitespace) { pos = next(text, pos); }
+    pos
+}
 fn target(text: &str, at: usize, motion: Motion) -> usize {
+    target_with_column(text, at, motion, None)
+}
+fn target_with_column(text: &str, at: usize, motion: Motion, preferred: Option<usize>) -> usize {
     let start = start_of(text, at);
-    let column = text[start..at].chars().count();
+    let column = preferred.unwrap_or_else(|| text[start..at].chars().count());
     match motion {
         Motion::Left => previous(text, at), Motion::Right => next(text, at),
         Motion::Home => start, Motion::End => end_of(text, at),
         Motion::DocumentStart => 0, Motion::DocumentEnd => text.len(),
+        Motion::WordLeft => word_left(text, at), Motion::WordRight => word_right(text, at),
+        Motion::PageUp | Motion::PageDown => {
+            let line = text[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+            let last = text.bytes().filter(|&b| b == b'\n').count() + 1;
+            let destination = if motion == Motion::PageUp { line.saturating_sub(crate::PAGE_SIZE).max(1) }
+                else { line.saturating_add(crate::PAGE_SIZE).min(last) };
+            line_start(text, destination).map_or(at, |start| at_column(text, start, column))
+        },
         Motion::Up if start > 0 => at_column(text, start_of(text, start-1), column),
         Motion::Down => text[at..].find('\n').map_or(at, |i| at_column(text, at+i+1, column)),
         _ => at,
     }
+}
+/// Retain the original scalar column through repeated vertical movement.
+pub(crate) fn vertical_move(selection: Selection, text: &str, motion: Motion,
+    extend: bool, column: &mut Option<usize>) -> Selection {
+    let start = start_of(text, selection.head);
+    let preferred = *column.get_or_insert_with(|| text[start..selection.head].chars().count());
+    let head = target_with_column(text, selection.head, motion, Some(preferred));
+    Selection { anchor: if extend { selection.anchor } else { head }, head }
 }
 pub(crate) fn line_start(text: &str, line: usize) -> Option<usize> {
     if line == 0 { return None; }
@@ -221,6 +285,46 @@ mod tests {
         let (r, changed, _) = indent_change("    a\n\tb\nc", Selection { anchor: 0, head: 9 }, true);
         assert_eq!(r, 0..9);
         assert_eq!(changed, "a\nb\n");
+    }
+    #[test]
+    fn word_movement_and_deletion_use_unicode_and_atomic_crlf() {
+        let text = "é_名  +\r\nnext";
+        let start = Selection::collapsed(0);
+        let plus = start.moved(text, Motion::WordRight, false);
+        assert_eq!(plus.head, 8);
+        let next = plus.moved(text, Motion::WordRight, false);
+        assert_eq!(&text[next.head..], "next");
+        assert_eq!(next.moved(text, Motion::WordLeft, false), plus);
+        assert_eq!(&text[next.word_deletion(text, true)], "+\r\n");
+        assert_eq!(&text[start.word_deletion(text, false)], "é_名  ");
+    }
+    #[test]
+    fn preferred_column_survives_short_lines_and_shift_selection() {
+        let text = "abcdef\nx\n123456";
+        let mut column = None;
+        let s = vertical_move(Selection::collapsed(5), text, Motion::Down, false, &mut column);
+        assert_eq!(s.head, 8);
+        let t = vertical_move(s, text, Motion::Down, true, &mut column);
+        assert_eq!(t, Selection { anchor: 8, head: 14 });
+        assert_eq!(column, Some(5));
+    }
+    #[test]
+    fn page_navigation_clamps_at_document_edges() {
+        let text = "abc\n".repeat(205);
+        let s = Selection::collapsed(2);
+        let t = s.moved(&text, Motion::PageDown, true);
+        assert_eq!(t, Selection { anchor: 2, head: 402 });
+        assert_eq!(t.moved(&text, Motion::PageUp, false), s);
+        assert_eq!(s.moved(&text, Motion::PageUp, false), s);
+        assert_eq!(Selection::collapsed(818).moved(&text, Motion::PageDown, false).head, text.len());
+    }
+    #[test]
+    fn extended_keymap_preserves_modifiers_and_unknown_keys() {
+        assert_eq!(keyboard("left", None, true, true, false), Some(Key::Move(Motion::WordLeft, true)));
+        assert_eq!(keyboard("backspace", None, false, true, false), Some(Key::DeleteWordBackward));
+        assert_eq!(keyboard("delete", None, false, true, false), Some(Key::DeleteWordForward));
+        assert_eq!(keyboard("pagedown", None, true, false, false), Some(Key::Move(Motion::PageDown, true)));
+        assert_eq!(keyboard("pageup", None, false, false, true), None);
     }
     #[test]
     fn bounded_drafts_are_validated_without_mutation() {

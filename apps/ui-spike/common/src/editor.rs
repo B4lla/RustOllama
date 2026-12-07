@@ -128,6 +128,7 @@ pub(crate) struct Tab {
     pub selected_line: Option<usize>,
     search_generation: u64,
     pub selection: Selection,
+    preferred_column: Option<usize>,
     pub input: Input,
     pub syntax: Syntax,
     pub collapsed: Vec<usize>,
@@ -142,6 +143,7 @@ impl Tab {
         let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
         let generation = self.search_generation.checked_add(1).ok_or(EditError::Limit)?;
         let search = Search::new(buffer.text(), query, generation)?;
+        self.preferred_column = None;
         self.selected_line = search.current().map(|m| m.line);
         if let Some(found) = search.current() {
             if let Some(start) = input::line_start(buffer.text(), found.line) {
@@ -157,6 +159,7 @@ impl Tab {
         if self.token() != token { return Err(EditError::Stale); }
         let count = self.lines().ok_or(EditError::ReadOnly)?;
         if line == 0 || line > count { return Err(EditError::InvalidRange); }
+        self.preferred_column = None;
         self.selected_line = Some(line);
         if let Content::Text(buffer) = &self.content {
             if let Some(start) = input::line_start(buffer.text(), line) { self.selection = Selection::collapsed(start); }
@@ -168,6 +171,7 @@ impl Tab {
         self.search = None;
         self.selected_line = None;
         self.selection = Selection::default();
+        self.preferred_column = None;
         self.input.reset();
         self.collapsed.clear();
     }
@@ -195,9 +199,30 @@ impl Tab {
         let Content::Text(buffer) = &self.content else { return false; };
         let Some(selection) = crate::pointer::selection_at(buffer.text(), self.selection, line, byte, mode) else { return false; };
         self.selection = selection;
+        self.preferred_column = None;
         self.selected_line = Some(line);
+        self.reveal_selection();
         self.reveal(line);
         true
+    }
+    pub fn pointer_drag(&mut self, drag: crate::pointer::PointerDrag, line: usize, byte: usize) -> bool {
+        if self.token() != drag.token || self.input.mode != crate::InputMode::Edit { return false; }
+        let Content::Text(buffer) = &self.content else { return false; };
+        let Some(selection) = drag.target(buffer.text(), line, byte) else { return false; };
+        if selection == self.selection { return false; }
+        self.selection = selection;
+        self.preferred_column = None;
+        self.selected_line = Some(input::page_line(buffer.text(), selection.head));
+        self.reveal_selection();
+        true
+    }
+    fn reveal_selection(&mut self) {
+        let Content::Text(buffer) = &self.content else { return; };
+        let range = self.selection.range();
+        let first = input::page_line(buffer.text(), range.start);
+        let last = input::page_line(buffer.text(), range.end);
+        let syntax = &self.syntax;
+        self.collapsed.retain(|&line| !syntax.fold(line).is_some_and(|fold| first < fold.end && last > fold.start));
     }
     pub fn selection_text(&self) -> Option<&str> {
         let Content::Text(buffer) = &self.content else { return None; };
@@ -217,7 +242,12 @@ impl Tab {
         let text = buffer.text();
         if !self.selection.valid(text) { return Err(EditError::InvalidRange); }
         let range = self.selection.range();
+        if !matches!(key, Key::Move(crate::Motion::Up | crate::Motion::Down | crate::Motion::PageUp | crate::Motion::PageDown, _)) {
+            self.preferred_column = None;
+        }
         match key {
+            Key::Move(motion @ (crate::Motion::Up | crate::Motion::Down | crate::Motion::PageUp | crate::Motion::PageDown), extend) =>
+                self.selection = input::vertical_move(self.selection, text, motion, extend, &mut self.preferred_column),
             Key::Move(motion, extend) => self.selection = self.selection.moved(text, motion, extend),
             Key::SelectAll => self.selection = Selection { anchor: 0, head: text.len() },
             Key::Escape => self.selection = Selection::collapsed(self.selection.head),
@@ -237,8 +267,12 @@ impl Tab {
                 self.replace(token.revision, range, &value)?;
                 self.selection = selection;
             }
-            Key::Backspace | Key::Delete | Key::Cut => {
-                let range = if key == Key::Cut { range } else { self.selection.deletion(text, key == Key::Backspace) };
+            Key::Backspace | Key::Delete | Key::Cut | Key::DeleteWordBackward | Key::DeleteWordForward => {
+                let range = match key {
+                    Key::Cut => range,
+                    Key::DeleteWordBackward | Key::DeleteWordForward => self.selection.word_deletion(text, key == Key::DeleteWordBackward),
+                    _ => self.selection.deletion(text, key == Key::Backspace),
+                };
                 let at = range.start;
                 self.replace(token.revision, range, "")?;
                 self.selection = Selection::collapsed(at);
@@ -252,10 +286,12 @@ impl Tab {
         let Content::Text(buffer) = &self.content else { return Err(EditError::ReadOnly); };
         let line = input::page_line(buffer.text(), self.selection.head);
         self.selected_line = Some(line);
+        self.reveal_selection();
         self.reveal(line);
         Ok(line)
     }
     pub fn select_match(&mut self, found: crate::Match) {
+        self.preferred_column = None;
         if let Content::Text(buffer) = &self.content {
             if let Some(start) = input::line_start(buffer.text(), found.line) {
                 self.selection = Selection { anchor: start+found.start, head: start+found.end };
@@ -328,7 +364,7 @@ impl Tabs {
         if !self.can_open(source) { return Err(EditError::Limit); }
         self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
         let syntax = match &loaded { Loaded::Text(text) => Syntax::build(text), _ => Syntax::default() };
-        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), input: Input::default(), syntax, collapsed: Vec::new() });
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new() });
         Ok(())
     }
     pub fn close(&mut self, id: u64) -> Result<Option<Source>, EditError> {

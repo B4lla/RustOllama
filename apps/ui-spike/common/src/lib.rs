@@ -202,6 +202,7 @@ pub struct Model {
     source_indexes: Vec<(Source, std::sync::Arc<SourceIndex>)>,
     background_reads: bool,
     reads: ReadQueue,
+    pointer_drag: Option<pointer::PointerDrag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +226,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default() })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, terminal_index: None, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -629,8 +630,8 @@ impl Model {
     /// No text mutation, revision change or draft cancellation occurs.
     pub fn pointer_select(&mut self, token: SourceToken, line: usize, byte: usize,
         mode: PointerSelection) -> bool {
-        if self.source_token() != Some(token) || self.input_mode() != Some(InputMode::Edit)
-            || !self.display.rows.iter().any(|row| row.action == Some(Action::GoToLine { token, line })) {
+        self.pointer_end();
+        if !self.pointer_hit_visible(token, line) {
             return false;
         }
         let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
@@ -639,8 +640,32 @@ impl Model {
         self.update_display(Panel::Source, self.display.start, false);
         true
     }
+    fn pointer_hit_visible(&self, token: SourceToken, line: usize) -> bool {
+        self.source_token() == Some(token) && self.input_mode() == Some(InputMode::Edit)
+            && self.display.rows.iter().any(|row| row.action == Some(Action::GoToLine { token, line }))
+    }
+    pub fn pointer_active(&self) -> bool {
+        self.pointer_drag.is_some_and(|drag| self.source_token() == Some(drag.token)
+            && self.input_mode() == Some(InputMode::Edit))
+    }
+    pub fn pointer_begin(&mut self, token: SourceToken, line: usize, byte: usize, mode: PointerSelection) -> bool {
+        if !self.pointer_select(token, line, byte, mode) { return false; }
+        let Some(tab) = self.tabs.get(self.source) else { return false; };
+        self.pointer_drag = Some(pointer::PointerDrag { token, initial: tab.selection, mode });
+        true
+    }
+    pub fn pointer_move(&mut self, token: SourceToken, line: usize, byte: usize) -> bool {
+        let Some(drag) = self.pointer_drag else { return false; };
+        if drag.token != token || !self.pointer_hit_visible(token, line) { return false; }
+        let Some(tab) = self.tabs.get_mut(self.source) else { return false; };
+        if !tab.pointer_drag(drag, line, byte) { return false; }
+        self.update_display(Panel::Source, self.display.start, false);
+        true
+    }
+    pub fn pointer_end(&mut self) -> bool { self.pointer_drag.take().is_some() }
     pub fn keyboard_input(&mut self, token: SourceToken, key: Key<'_>) -> bool {
         if self.source_token() != Some(token) { return false; }
+        self.pointer_end();
         match self.apply_keyboard(token, key) {
             Ok(handled) => { self.notice = None; handled }
             Err(error) => { self.notice = Some(Notice::EditRejected(error)); true }
@@ -706,6 +731,7 @@ impl Model {
     /// Arbitrary literal text is supported by the model. The lab adapters
     /// also expose keyboard entry through the focused laboratory editor.
     pub fn find_text(&mut self, token: SourceToken, query: &str) -> Result<(), EditError> {
+        self.pointer_end();
         if self.source_token() != Some(token) { return Err(EditError::Stale); }
         let tab = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
         let line = tab.find(token, query)?;
@@ -715,6 +741,7 @@ impl Model {
         Ok(())
     }
     pub fn goto_line(&mut self, token: SourceToken, line: usize) -> Result<(), EditError> {
+        self.pointer_end();
         if self.source_token() != Some(token) { return Err(EditError::Stale); }
         self.tabs.get_mut(self.source).ok_or(EditError::Missing)?.goto(token, line)?;
         self.notice = None;
@@ -759,6 +786,7 @@ impl Model {
     /// Exact tab/revision and UTF-8 byte range; native typing adapter still pending.
     pub fn replace_editor_text(&mut self, tab: u64, revision: u64,
         range: std::ops::Range<usize>, text: &str) -> Result<bool, EditError> {
+        self.pointer_end();
         if self.display.panel != Panel::Source || self.display.loading { return Err(EditError::Stale); }
         let active = self.tabs.get_mut(self.source).ok_or(EditError::Missing)?;
         if active.id != tab { return Err(EditError::Stale); }
@@ -778,6 +806,7 @@ impl Model {
     /// Returns false for a boundary no-op; errors clear the previous page so
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
+        self.pointer_end();
         let (panel, start) = match action {
             Action::SetChatMode(mode) if self.display.panel == Panel::Chat => {
                 if self.chat_mode == mode { return false; }
@@ -1532,6 +1561,76 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn pointer_drag_crosses_rows_and_reverses_without_text_mutation() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "one\r\ntwo\r\nthree\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
+        assert!(m.pointer_begin(token, 2, 1, PointerSelection::Caret));
+        assert!(m.pointer_active());
+        assert!(m.pointer_move(token, 3, 2));
+        assert_eq!(m.selected_text(token).as_deref(), Some("wo\r\nth"));
+        assert!(!m.pointer_move(token, 3, 2));
+        assert!(m.pointer_move(token, 1, 1));
+        assert_eq!(m.selected_text(token).as_deref(), Some("ne\r\nt"));
+        assert!(m.pointer_end());
+        assert!(!m.pointer_move(token, 3, 0));
+        assert!(!m.tabs()[0].dirty);
+        Ok(())
+    }
+    #[test]
+    fn pointer_drag_cancels_on_navigation_key_or_revision_change() -> io::Result<()> {
+        let (_temp, mut m) = split_fixture()?;
+        let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
+        assert!(m.pointer_begin(token, 1, 0, PointerSelection::Caret));
+        assert!(m.dispatch(Action::Next));
+        assert!(!m.pointer_active());
+        assert!(!m.pointer_move(token, 101, 2));
+        assert!(m.pointer_begin(token, 101, 0, PointerSelection::Caret));
+        assert!(m.keyboard_input(token, Key::Move(Motion::Right, false)));
+        assert!(!m.pointer_active());
+        assert!(m.pointer_begin(token, 101, 0, PointerSelection::Caret));
+        assert!(m.keyboard_input(token, Key::Insert("x")));
+        assert!(!m.pointer_active());
+        assert!(!m.pointer_move(token, 101, 2));
+        Ok(())
+    }
+    #[test]
+    fn drag_reveals_intermediate_fold_and_can_select_across_it() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "before\nfn x() {\n  a;\n}\nafter\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
+        let fold = m.display().rows[1].fold_action.ok_or_else(|| invalid("missing fold"))?;
+        assert!(m.dispatch(fold));
+        assert_eq!(m.display().rows.len(), 4);
+        assert!(m.pointer_begin(token, 1, 0, PointerSelection::Caret));
+        assert!(!m.pointer_move(token, 3, 1));
+        assert!(m.pointer_move(token, 5, 5));
+        assert_eq!(m.selected_text(token).as_deref(), Some("before\nfn x() {\n  a;\n}\nafter"));
+        assert_eq!(m.display().rows.len(), 5);
+        Ok(())
+    }
+    #[test]
+    fn native_word_delete_is_one_undoable_edit_and_page_selection_is_read_only() -> io::Result<()> {
+        let (temp, mut m) = split_fixture()?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"), "é_名  next\n".repeat(202))?;
+        assert!(m.dispatch(Action::Refresh));
+        let token = m.source_token().ok_or_else(|| invalid("missing token"))?;
+        assert!(m.keyboard_input(token, Key::DeleteWordForward));
+        let revised = m.source_token().ok_or_else(|| invalid("missing revision"))?;
+        assert_ne!(token, revised);
+        assert!(m.input_status().contains("│next"));
+        assert!(m.keyboard_input(revised, Key::Undo));
+        let token = m.source_token().ok_or_else(|| invalid("missing undo revision"))?;
+        assert!(m.keyboard_input(token, Key::Move(Motion::PageDown, true)));
+        assert_eq!(m.display().start, PAGE_SIZE);
+        assert_eq!(m.source_token(), Some(token));
+        assert!(!m.tabs()[0].dirty);
+        assert!(m.selected_text(token).is_some());
+        Ok(())
+    }
     #[test]
     fn pointer_selection_visible_utf8_and_revision_guards() -> io::Result<()> {
         let temp = tempfile::tempdir()?;

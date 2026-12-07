@@ -170,6 +170,9 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
         let node = div().id(("code-span", i)).text_color(rgb(fg)).bg(rgb(bg)).child(styled);
         if let Some(Action::GoToLine { token, line }) = select {
             let entity = entity.clone();
+            let move_entity = entity.clone();
+            let move_layout = layout.clone();
+            let move_text = text.clone();
             node.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 let m = event.modifiers;
                 if m.control || m.platform || m.alt { return; }
@@ -177,9 +180,23 @@ fn code_line(code: &CodeLine, fold: Option<Action>, select: Option<Action>, loca
                 let Some(byte) = hit.offset(&text, index) else { return; };
                 let mode = PointerSelection::from_click(m.shift, event.click_count);
                 let _ = entity.update(cx, |this, cx| {
-                    if this.model.pointer_select(token, line, byte, mode) {
+                    if this.model.pointer_begin(token, line, byte, mode) {
                         this.pump_read(cx);
                         window.focus(&this.editor_focus);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                });
+            }).on_mouse_move(move |event, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) || !window.is_window_active() {
+                    let _ = move_entity.update(cx, |this, _| { this.model.pointer_end(); });
+                    return;
+                }
+                let index = match move_layout.index_for_position(event.position) { Ok(i) | Err(i) => i };
+                let Some(byte) = hit.offset(&move_text, index) else { return; };
+                let _ = move_entity.update(cx, |this, cx| {
+                    if this.model.pointer_move(token, line, byte) {
+                        this.pump_read(cx);
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -393,6 +410,11 @@ impl Render for Shell {
             .child(locale.text(Text::NotMeasured))
             .child(locale.text(Text::NoProduct));
         div().flex().flex_col().size_full().bg(rgb(palette.canvas)).text_color(rgb(palette.text))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| { this.model.pointer_end(); }))
+            .capture_any_mouse_up(cx.listener(|this, _, _, _| { this.model.pointer_end(); }))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
+                if event.pressed_button != Some(MouseButton::Left) { this.model.pointer_end(); }
+            }))
             .child(div().p(px(PADDING)).border_b_1().border_color(rgb(palette.border))
                 .child(locale.text(Text::GpuiTitle)).child(settings))
             .child(div().flex().flex_1().min_h_0().child(nav).child(content).child(details))
@@ -410,7 +432,12 @@ fn main() -> io::Result<()> {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() { cx.quit(); }
         }).detach();
-        match cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|cx| Shell { model, editor_focus: cx.focus_handle(), primary: PaneList::new(), secondary: PaneList::new() })) {
+        match cx.open_window(WindowOptions::default(), move |window, cx| cx.new(|cx| {
+            cx.observe_window_activation(window, |this: &mut Shell, window, _| {
+                if !window.is_window_active() { this.model.pointer_end(); }
+            }).detach();
+            Shell { model, editor_focus: cx.focus_handle(), primary: PaneList::new(), secondary: PaneList::new() }
+        })) {
             Ok(_) => cx.activate(true),
             Err(error) => {
                 eprintln!("GPUI window creation failed: {error}");

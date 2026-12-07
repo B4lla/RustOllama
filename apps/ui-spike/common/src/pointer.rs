@@ -1,5 +1,5 @@
 //! Map native text hit tests to real buffer bytes, never synthetic caret bytes.
-use crate::{CodeSpan, Selection};
+use crate::{CodeSpan, Selection, SourceToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerSelection { Caret, Extend, Word, Line }
@@ -30,7 +30,7 @@ pub fn span_hits(spans: &[CodeSpan]) -> impl Iterator<Item = SpanHit> + '_ {
         hit
     })
 }
-fn class(c: char) -> u8 {
+pub(crate) fn class(c: char) -> u8 {
     if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 }
 }
 fn word(line: &str, at: usize) -> std::ops::Range<usize> {
@@ -75,6 +75,29 @@ pub(crate) fn selection_at(text: &str, current: Selection, line: usize, byte: us
     })
 }
 
+/// Retain the initial selection unit throughout a single gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerDrag {
+    pub token: SourceToken,
+    pub initial: Selection,
+    pub mode: PointerSelection,
+}
+impl PointerDrag {
+    pub fn target(self, text: &str, line: usize, byte: usize) -> Option<Selection> {
+        let target = selection_at(text, self.initial, line, byte, self.mode)?;
+        if matches!(self.mode, PointerSelection::Caret | PointerSelection::Extend) {
+            return Some(Selection { anchor: self.initial.anchor, head: target.head });
+        }
+        let origin = self.initial.range();
+        let other = target.range();
+        Some(if other.start < origin.start {
+            Selection { anchor: origin.end, head: other.start }
+        } else if other.end > origin.end {
+            Selection { anchor: origin.start, head: other.end }
+        } else { self.initial })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +129,31 @@ mod tests {
         assert_eq!(&text[extend.range()], "é_名 + x\r\n次");
         assert!(selection_at(text, initial, 1, 1, PointerSelection::Caret).is_none());
         assert!(selection_at(text, initial, 1, 100, PointerSelection::Caret).is_none());
+    }
+    #[test]
+    fn drag_reverses_across_words_without_losing_initial_word() {
+        let text = "one two three";
+        let initial = selection_at(text, Selection::default(), 1, 5, PointerSelection::Word).unwrap();
+        let drag = PointerDrag { token: SourceToken { tab: 1, revision: 0 }, initial, mode: PointerSelection::Word };
+        assert_eq!(drag.target(text, 1, 1), Some(Selection { anchor: 7, head: 0 }));
+        assert_eq!(&text[drag.target(text, 1, 9).unwrap().range()], "two three");
+        assert_eq!(drag.target(text, 1, 5), Some(initial));
+    }
+    #[test]
+    fn line_drag_includes_intervening_crlf_but_not_final_ending() {
+        let text = "a\r\né\r\nc\r\n";
+        let initial = selection_at(text, Selection::default(), 2, 0, PointerSelection::Line).unwrap();
+        let drag = PointerDrag { token: SourceToken { tab: 1, revision: 0 }, initial, mode: PointerSelection::Line };
+        assert_eq!(&text[drag.target(text, 1, 0).unwrap().range()], "a\r\né");
+        assert_eq!(&text[drag.target(text, 3, 0).unwrap().range()], "é\r\nc");
+    }
+    #[test]
+    fn shift_drag_retains_anchor_and_rejects_invalid_bytes() {
+        let text = "aé\n日";
+        let drag = PointerDrag { token: SourceToken { tab: 1, revision: 0 },
+            initial: Selection { anchor: 3, head: 0 }, mode: PointerSelection::Extend };
+        assert_eq!(drag.target(text, 2, 3), Some(Selection { anchor: 3, head: 7 }));
+        assert!(drag.target(text, 1, 2).is_none());
     }
     #[test]
     fn empty_lines_and_click_modifiers_are_deterministic() {
