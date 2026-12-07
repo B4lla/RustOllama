@@ -598,6 +598,15 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
         }
         return if handled {EventPropagation::Stop}else{EventPropagation::Continue};
     }
+    if let Some(token)=model.with(Model::explorer_token){
+        let mut handled=false;
+        match key{
+            EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.explorer_key(token,EditorKey::Paste(&text)));},
+            _=>model.update(|m|handled=m.explorer_key(token,key)),
+        }
+        if handled{ui.pump();return EventPropagation::Stop;}
+        return EventPropagation::Continue;
+    }
     if let Some(token)=model.with(Model::studio_token) {
         let mut handled=false;
         match key {
@@ -700,6 +709,16 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         control(Text::LargeFixture,Action::OpenLargeSource,ui)
             .style(move |s|if model.with(|m|has_large_fixture_control(m.display().panel)){s}else{s.hide()}),
     )).style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
+    let explorer_toolbar=v_stack((
+        v_stack((
+            label(move ||model.with(|m|m.text(Text::ExplorerSearchHint))),
+            label(move ||model.with(|m|format!("{}│",m.explorer_draft()))),
+        )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
+            .style(move |s|{let p=model.with(Model::palette);s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))}),
+        dyn_stack(move ||model.with(Model::explorer_controls),|spec|*spec,move |spec|optional_control(spec,ui))
+            .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
+        label(move ||model.with(Model::explorer_status)),
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Explorer){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let tabs = dyn_stack(
         move || model.with(|m| if m.display().panel == Panel::Source { m.tabs() } else { Vec::new() }),
         |tab| tab.clone(),
@@ -715,7 +734,13 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         },
     ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap));
     let tab_batch = dyn_stack(
-        move ||model.with(Model::tab_controls),|spec|*spec,
+        move ||model.with(|m|{
+            let mut controls=m.tab_controls();
+            if let Some(action)=m.reveal_source_action(){
+                controls.push(ControlSpec{id:"reveal-source",label:Text::RevealSource,action:Some(action),selected:false});
+            }
+            controls
+        }),|spec|*spec,
         move |spec|optional_control(spec,ui),
     ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let edit_button = |name: Text, command| button(label(move || model.with(|m| m.text(name)))).action(move || {
@@ -1143,6 +1168,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         toolbar,
+        explorer_toolbar,
         chat_toolbar,
         settings_toolbar,
         panel_controls,

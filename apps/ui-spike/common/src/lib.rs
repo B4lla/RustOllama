@@ -54,6 +54,9 @@ mod providers_view;
 mod browser_view;
 mod navigation;
 mod controls;
+mod explorer;
+pub use explorer::{ExplorerFilter,ExplorerToken,ExplorerNode};
+use explorer::ExplorerPlan;
 pub use controls::{ControlSpec,ControlState,ControlVisual,CONTROL_PADDING,CONTROL_BORDER,CONTROL_GAP};
 use controls::RawPanelControl;
 pub use navigation::{NavGroup,has_page_controls,has_large_fixture_control,quick_navigation_shortcut};
@@ -218,6 +221,11 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 pub enum Action {
     Select(Panel), OpenNavigation, Previous, Next, Refresh,
     ToggleFolder(usize),
+    ExplorerFilter { revision:u64, filter:ExplorerFilter },
+    ExplorerClear { revision:u64 },
+    ExplorerEdge { revision:u64, start:usize, last:bool },
+    ExplorerOpen { revision:u64,start:usize,node:ExplorerNode },
+    RevealSource { tab:SourceToken },
     OpenFile { folder: usize, file: usize },
     OpenLargeSource,
     SelectTab(u64), CloseTab(u64),
@@ -326,6 +334,10 @@ pub struct Model {
     display: Display,
     expanded: [bool; FOLDER_COUNT],
     explorer_start: usize,
+    explorer_result_start:usize,
+    explorer_revision:u64,
+    explorer_draft:String,
+    explorer_plan:Option<Arc<ExplorerPlan>>,
     source: Source,
     tabs: Tabs,
     notice: Option<Notice>,
@@ -413,7 +425,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -776,7 +788,7 @@ impl Model {
             self.update_display(Panel::Source,start,false);
         } else {
             self.source = Source::Large;
-            self.update_display(Panel::Explorer,self.explorer_start,false);
+            self.update_display(Panel::Explorer,self.explorer_return_start(),false);
         }
         true
     }
@@ -920,7 +932,7 @@ impl Model {
                 ReadStore::Chat(index) => self.chat = index,
                 ReadStore::Changes(diff) => self.diff = diff,
                 ReadStore::Terminal(_,index) => self.terminal_index = index,
-                ReadStore::Explorer(_) => {},
+                ReadStore::Explorer(_) | ReadStore::ExplorerSearch(_) => {},
                 ReadStore::Source(..) | ReadStore::History(..) => return false,
             }
         }
@@ -1087,7 +1099,7 @@ impl Model {
                 }
                 ReadStore::Terminal(self.terminal_recording,self.terminal_index.take())
             }
-            Panel::Explorer => ReadStore::Explorer(self.expanded),
+            Panel::Explorer => self.explorer_plan.as_ref().map_or(ReadStore::Explorer(self.expanded),|plan|ReadStore::ExplorerSearch(Arc::clone(plan))),
             _ => return,
         };
         if panel != Panel::Chat { self.chat = None; }
@@ -2307,6 +2319,104 @@ impl Model {
         if changed { self.update_display(Panel::Source, 0, false); }
         Ok(changed)
     }
+    pub fn explorer_token(&self)->Option<ExplorerToken>{
+        (self.display.panel==Panel::Explorer).then_some(ExplorerToken{revision:self.explorer_revision})
+    }
+    pub fn explorer_draft(&self)->&str{&self.explorer_draft}
+    pub fn explorer_filter(&self)->ExplorerFilter{
+        self.explorer_plan.as_ref().map_or(ExplorerFilter::All,|p|p.filter)
+    }
+    fn explorer_return_start(&self)->usize{
+        if self.explorer_plan.is_some(){self.explorer_result_start}else{self.explorer_start}
+    }
+    pub fn explorer_status(&self)->String{
+        if self.display.panel!=Panel::Explorer{return String::new();}
+        self.explorer_plan.as_ref().map_or_else(String::new,|p|
+            format!("{}: {} · {} {:?}",self.text(Text::ExplorerCandidates),p.count(),self.text(Text::Find),p.query))
+    }
+    fn submit_explorer(&mut self,filter:ExplorerFilter)->bool{
+        let Some(revision)=self.explorer_revision.checked_add(1) else{return false;};
+        let plan=if self.explorer_draft.trim().is_empty() && filter==ExplorerFilter::All {None}
+            else {
+                let Ok(plan)=ExplorerPlan::build(&self.explorer_draft,filter,revision) else{return false;};
+                Some(Arc::new(plan))
+            };
+        self.explorer_revision=revision;
+        self.explorer_plan=plan;
+        self.explorer_result_start=0;
+        self.update_display(Panel::Explorer,self.explorer_return_start(),false);
+        true
+    }
+    pub fn explorer_key(&mut self,token:ExplorerToken,key:Key<'_>)->bool{
+        if self.explorer_token()!=Some(token){return false;}
+        match key{
+            Key::Insert(value)|Key::Paste(value)=>{
+                if value.chars().any(char::is_control)||self.explorer_draft.len().saturating_add(value.len())>MAX_QUERY_BYTES{return false;}
+                self.explorer_draft.push_str(value);
+                true
+            }
+            Key::Backspace=>{
+                if self.explorer_draft.is_empty(){return false;}
+                let at=unicode::previous(&self.explorer_draft,self.explorer_draft.len());
+                self.explorer_draft.truncate(at);true
+            }
+            Key::Enter=>self.submit_explorer(self.explorer_filter()),
+            Key::Escape=>self.clear_explorer(),
+            _=>false,
+        }
+    }
+    fn clear_explorer(&mut self)->bool{
+        if self.explorer_plan.is_none() && self.explorer_draft.is_empty(){return false;}
+        let Some(revision)=self.explorer_revision.checked_add(1) else{return false;};
+        self.explorer_revision=revision;
+        self.explorer_draft.clear();
+        let had_plan=self.explorer_plan.take().is_some();
+        self.explorer_result_start=0;
+        if had_plan {self.update_display(Panel::Explorer,self.explorer_start,false);}
+        true
+    }
+    pub fn explorer_filter_action(&self,filter:ExplorerFilter)->Option<Action>{
+        let token=self.explorer_token()?;
+        (self.explorer_filter()!=filter).then_some(Action::ExplorerFilter{revision:token.revision,filter})
+    }
+    pub fn explorer_clear_action(&self)->Option<Action>{
+        let token=self.explorer_token()?;
+        (self.explorer_plan.is_some()||!self.explorer_draft.is_empty()).then_some(Action::ExplorerClear{revision:token.revision})
+    }
+    pub fn explorer_edge_action(&self,last:bool)->Option<Action>{
+        let token=self.explorer_token()?;
+        if self.display.loading||self.display.error.is_some(){return None;}
+        let target=if last{
+            self.explorer_plan.as_ref().map_or_else(||(FOLDER_COUNT+self.expanded.iter().filter(|&&open|open).count()*FILES_PER_FOLDER-1)/PAGE_SIZE*PAGE_SIZE,|p|p.last_start())
+        }else{0};
+        (target!=self.display.start).then_some(Action::ExplorerEdge{revision:token.revision,start:self.display.start,last})
+    }
+    pub fn explorer_controls(&self)->Vec<ControlSpec>{
+        if self.explorer_token().is_none(){return Vec::new();}
+        let filter=self.explorer_filter();
+        vec![
+            ("explorer-all",Text::ExplorerAll,self.explorer_filter_action(ExplorerFilter::All),filter==ExplorerFilter::All),
+            ("explorer-folders",Text::ExplorerFolders,self.explorer_filter_action(ExplorerFilter::Folders),filter==ExplorerFilter::Folders),
+            ("explorer-files",Text::ExplorerFiles,self.explorer_filter_action(ExplorerFilter::Files),filter==ExplorerFilter::Files),
+            ("explorer-clear",Text::ClearFind,self.explorer_clear_action(),false),
+            ("explorer-first",Text::ExplorerFirst,self.explorer_edge_action(false),false),
+            ("explorer-last",Text::ExplorerLast,self.explorer_edge_action(true),false),
+        ].into_iter().map(ControlSpec::from).collect()
+    }
+    pub fn reveal_source_action(&self)->Option<Action>{
+        if self.display.panel!=Panel::Source||self.display.loading||self.display.error.is_some(){return None;}
+        if !matches!(self.source,Source::File{..}){return None;}
+        Some(Action::RevealSource{tab:self.tabs.get(self.source)?.token()})
+    }
+    fn reveal_fixture_node(&mut self,folder:usize,file:Option<usize>)->Option<usize>{
+        if folder>=FOLDER_COUNT||file.is_some_and(|n|n>=FILES_PER_FOLDER){return None;}
+        let revision=self.explorer_revision.checked_add(1)?;
+        self.explorer_revision=revision;
+        self.explorer_plan=None;self.explorer_draft.clear();self.explorer_result_start=0;
+        self.expanded[folder]=true;
+        let anchor=folder+self.expanded[..folder].iter().filter(|&&open|open).count()*FILES_PER_FOLDER+file.map_or(0,|n|n+1);
+        Some(anchor/PAGE_SIZE*PAGE_SIZE)
+    }
     pub fn can_open_large_source(&self) -> bool {
         self.display.panel == Panel::Source && self.source != Source::Large && self.tabs.can_open(Source::Large)
     }
@@ -2503,7 +2613,7 @@ impl Model {
                 (Panel::Source, tab.start)
             }
             Action::Select(panel) if panel != self.display.panel =>
-                (panel, if panel == Panel::Explorer { self.explorer_start } else if panel == Panel::Source { self.tabs.get(self.source).map_or(0, |t| t.start) } else { 0 }),
+                (panel, if panel == Panel::Explorer { self.explorer_return_start() } else if panel == Panel::Source { self.tabs.get(self.source).map_or(0, |t| t.start) } else { 0 }),
             Action::StepTab { to,forward,.. } => {
                 if self.tab_navigation_action(forward,false)!=Some(action) {return false;}
                 let Some(source)=self.tabs.source_for(to) else {return false;};
@@ -2529,7 +2639,7 @@ impl Model {
                             (Panel::Source, self.tabs.get(source).map_or(0, |t| t.start))
                         } else {
                             self.source = Source::Large;
-                            (Panel::Explorer, self.explorer_start)
+                            (Panel::Explorer, self.explorer_return_start())
                         }
                     }
                     Ok(_) => (Panel::Source, self.display.start),
@@ -2555,6 +2665,41 @@ impl Model {
                         return true;
                     }
                 }
+            }
+            Action::ExplorerFilter { filter,.. } => {
+                if self.explorer_filter_action(filter)!=Some(action){return false;}
+                return self.submit_explorer(filter);
+            }
+            Action::ExplorerClear { .. } => {
+                if self.explorer_clear_action()!=Some(action){return false;}
+                return self.clear_explorer();
+            }
+            Action::ExplorerEdge { last,.. } => {
+                if self.explorer_edge_action(last)!=Some(action){return false;}
+                let target=if last{self.explorer_plan.as_ref().map_or_else(||(FOLDER_COUNT+self.expanded.iter().filter(|&&open|open).count()*FILES_PER_FOLDER-1)/PAGE_SIZE*PAGE_SIZE,|p|p.last_start())}else{0};
+                (Panel::Explorer,target)
+            }
+            Action::ExplorerOpen { revision,start,node } => {
+                if !self.visible_action(action) || self.explorer_plan.as_ref().map(|p|p.revision)!=Some(revision)||self.display.start!=start{return false;}
+                match node{
+                    ExplorerNode::Folder(folder)=>{
+                        let Some(target)=self.reveal_fixture_node(folder,None)else{return false;};
+                        (Panel::Explorer,target)
+                    }
+                    ExplorerNode::File(folder,file)=>{
+                        if folder>=FOLDER_COUNT||file>=FILES_PER_FOLDER{return false;}
+                        let source=Source::File{folder,file};
+                        if !self.tabs.can_open(source){self.notice=Some(Notice::TabLimit);return true;}
+                        self.source=source;
+                        (Panel::Source,self.tabs.get(source).map_or(0,|t|t.start))
+                    }
+                }
+            }
+            Action::RevealSource { .. } => {
+                if self.reveal_source_action()!=Some(action){return false;}
+                let Source::File{folder,file}=self.source else{return false;};
+                let Some(target)=self.reveal_fixture_node(folder,Some(file))else{return false;};
+                (Panel::Explorer,target)
             }
             Action::ToggleFolder(folder) if self.visible_action(action) && folder < FOLDER_COUNT => {
                 self.expanded[folder] = !self.expanded[folder];
@@ -2634,7 +2779,9 @@ impl Model {
             self.diff_focus = None;
             self.diff_context_collapsed = false;
         }
-        if panel == Panel::Explorer { self.explorer_start = start; }
+        if panel == Panel::Explorer {
+            if self.explorer_plan.is_some(){self.explorer_result_start=start;}else{self.explorer_start=start;}
+        }
         if panel != Panel::Source {
             self.source_indexes.clear();
         } else {
@@ -2719,7 +2866,10 @@ impl Model {
     fn load(&self, panel: Panel, start: usize) -> io::Result<Display> {
         let (rows, has_more) = match panel {
             Panel::Overview | Panel::Settings | Panel::Studio | Panel::Context | Panel::Visual | Panel::Agents | Panel::Library | Panel::Audit | Panel::Models | Panel::Jobs | Panel::Cluster | Panel::Performance | Panel::Security | Panel::Providers | Panel::Browser => (Vec::new(), false),
-            Panel::Explorer => explorer_page(&self.root, &self.expanded, start)?,
+            Panel::Explorer => match self.explorer_plan.as_ref(){
+                Some(plan)=>plan.page(&self.root,start,None)?,
+                None=>explorer_page(&self.root,&self.expanded,start)?,
+            },
             Panel::Chat => self.chat.as_ref().ok_or_else(|| invalid("chat unavailable"))?.page(start)?,
             Panel::Source => return self.source_page(self.source, start, true),
             Panel::Changes => self.diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(start)?,
@@ -4803,6 +4953,69 @@ mod tests {
         for folder in 0..FOLDER_COUNT {
             fs::create_dir_all(root.join(format!("tree/dir-{folder:03}")))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explorer_search_open_return_and_reveal_preserve_dirty_buffer()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let first=m.tabs()[0].id;
+        let edit=m.editor_action(EditCommand::Comment).ok_or_else(||invalid("edit"))?;
+        assert!(m.dispatch(edit));
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        let token=m.explorer_token().ok_or_else(||invalid("token"))?;
+        assert!(m.explorer_key(token,Key::Insert("dir-000 file-000")));
+        assert!(m.explorer_key(token,Key::Enter));
+        assert!(!m.explorer_key(token,Key::Escape));
+        assert_eq!(m.display.rows.len(),1);
+        let open=m.display.rows[0].action.ok_or_else(||invalid("open"))?;
+        assert!(m.dispatch(open));
+        assert_eq!(m.tabs()[0].id,first);
+        assert!(m.tabs()[0].dirty);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert_eq!(m.display.rows[0].action,Some(open));
+        assert!(m.dispatch(open));
+        let reveal=m.reveal_source_action().ok_or_else(||invalid("reveal"))?;
+        assert!(m.dispatch(reveal));
+        assert!(m.explorer_plan.is_none());
+        assert!(!m.dispatch(open));
+        assert!(m.display.rows.iter().any(|r|r.action==Some(Action::OpenFile{folder:0,file:0})));
+        assert!(m.dispatch(Action::OpenFile{folder:0,file:0}));
+        assert!(m.tabs()[0].dirty);
+        assert!(m.display.rows.iter().any(|r|r.text.contains("UI spike edit")));
+        Ok(())
+    }
+
+    #[test]
+    fn explorer_background_replaces_filter_and_query_and_retains_tree_offset()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fixture_tree(root)?;
+        fs::write(root.join("tree/dir-000/file-001.rs"),"fixture")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        finish_fixture_read(&mut m)?;
+        let token=m.explorer_token().ok_or_else(||invalid("token"))?;
+        assert!(m.explorer_key(token,Key::Insert("dir-000 file-001")));
+        assert!(m.explorer_key(token,Key::Enter));
+        let stale=m.take_read().ok_or_else(||invalid("read"))?;
+        let filter=m.explorer_filter_action(ExplorerFilter::Folders).ok_or_else(||invalid("filter"))?;
+        assert!(m.dispatch(filter));
+        assert!(!m.dispatch(filter));
+        assert!(!m.complete_read(stale.run()));
+        finish_fixture_read(&mut m)?;
+        assert!(m.display.rows.is_empty() && m.display.error.is_none());
+        let filter=m.explorer_filter_action(ExplorerFilter::Files).ok_or_else(||invalid("files"))?;
+        assert!(m.dispatch(filter));
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display.rows.len(),1);
+        let clear=m.explorer_clear_action().ok_or_else(||invalid("clear"))?;
+        assert!(m.dispatch(clear));
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.display.rows.len(),FOLDER_COUNT);
+        assert_eq!(m.explorer_start,0);
+        assert!(!m.dispatch(clear));
         Ok(())
     }
 

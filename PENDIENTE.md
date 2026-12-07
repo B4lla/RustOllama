@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a UI: búsqueda explícita por ruta lógica de fixture, filtros todos/carpetas/archivos, primera/última página, resultados con identidad y revisión, vuelta al resultado sin perder buffer dirty y revelar archivo activo en árbol. Cola de lectura verifica sólo página visible, cancelación por fila; consultas y filtros no persistidos. Cuatro tests escritos, no ejecutados.
+- [ ] **Residual de explorador:** validar teclado/IME/foco y latencia, rutas no existentes y navegación en ambos candidatos. El recuento es de candidatos lógicos, no inventario real; proyecto arbitrario, búsqueda por contenido, fuzzy, watchers y permisos siguen bloqueados por integración de producto.
+
 - [x] F00a UI: navegación anterior/siguiente y reordenación adyacente de pestañas mediante proyección tipada común; conserva revisión, buffer dirty, split y página. Revisión de cierre invalidada al cambiar panel/activo/orden, controles de confirmación ligados al ID mostrado en ambos candidatos; dos tests nuevos y dos tests anteriores corregidos/reforzados, no ejecutados.
 - [ ] **Residual de pestañas:** validar foco, wrapping y desplazamiento real, atajos nativos y reordenación visual; drag/drop, transferencia entre ventanas, persistencia de documentos y recovery siguen abiertos.
 

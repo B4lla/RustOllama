@@ -5,7 +5,7 @@ use crate::{chat_index::{ChatIndex, check_cancel}, diff::Diff, Display, Panel, R
     message_row, regular_file, Source, SourceToken, Loaded,
     terminal_index::{TerminalIndex, TerminalRecording},
     read_source_fixture, source_error, source_index::{SourceIndex, indexed_page},
-    ChatToken, ChatScope, TerminalToken, EditError, chat_review::ChatReview, search::Search};
+    ChatToken, ChatScope, TerminalToken, EditError, chat_review::ChatReview, search::Search, explorer::ExplorerPlan};
 
 // A search holds an immutable reference to the accepted index and never moves
 // it out of the visible model. All file reads still share the single queue.
@@ -52,12 +52,13 @@ pub(crate) enum ReadStore {
     Terminal(TerminalRecording, Option<Arc<TerminalIndex>>),
     History(HistoryWork),
     Explorer([bool; FOLDER_COUNT]),
+    ExplorerSearch(Arc<ExplorerPlan>),
     Source(SourceWork, Option<Arc<SourceIndex>>),
 }
 impl ReadStore {
     pub(crate) fn panel(&self) -> Panel {
         match self { Self::Chat(_) => Panel::Chat, Self::Changes(_) => Panel::Changes,
-            Self::Terminal(..) => Panel::Terminal, Self::Explorer(_) => Panel::Explorer,
+            Self::Terminal(..) => Panel::Terminal, Self::Explorer(_) | Self::ExplorerSearch(_) => Panel::Explorer,
             Self::Source(..) => Panel::Source,
             Self::History(HistoryWork::Chat { .. }) => Panel::Chat,
             Self::History(HistoryWork::Terminal { .. }) => Panel::Terminal }
@@ -156,6 +157,7 @@ impl ReadRequest {
                 diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(self.start)
             }
             ReadStore::Explorer(expanded) => explorer_page(&self.root, expanded, self.start),
+            ReadStore::ExplorerSearch(plan) => plan.page(&self.root,self.start,cancel),
             ReadStore::Source(..) | ReadStore::History(..) => Err(invalid("request must use dedicated worker")),
         }?;
         check_cancel(cancel)?;

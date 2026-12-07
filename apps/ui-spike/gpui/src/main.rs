@@ -109,6 +109,14 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token)=self.model.explorer_token(){
+            let handled=match key{
+                Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.explorer_key(token,Key::Paste(&text))),
+                _=>self.model.explorer_key(token,key),
+            };
+            if handled{self.pump_read(cx);cx.stop_propagation();cx.notify();}
+            return;
+        }
         if let Some(token)=self.model.audit_token(){
             let handled=match key{
                 Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.audit_key(token,Key::Paste(&text))),
@@ -614,6 +622,19 @@ impl Render for Shell {
                 }
             }
         }
+        let mut explorer_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
+        if panel==Panel::Explorer {
+            let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+            for spec in self.model.explorer_controls(){
+                controls=controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
+            }
+            explorer_toolbar=explorer_toolbar.child(div().id("explorer-query").track_focus(&self.editor_focus)
+                .tab_index(0).p(px(SPACE_SMALL)).bg(rgb(palette.control))
+                .child(locale.text(Text::ExplorerSearchHint)).child(format!("{}│",self.model.explorer_draft()))
+                .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                .on_key_down(cx.listener(Self::editor_key)))
+                .child(controls).child(self.model.explorer_status());
+        }
         let mut chat_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         if panel == Panel::Chat {
             for (id, label, mode) in [
@@ -733,6 +754,9 @@ impl Render for Shell {
         let mut tab_controls = div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for spec in self.model.tab_controls() {
             tab_controls = tab_controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
+        }
+        if let Some(action)=self.model.reveal_source_action(){
+            tab_controls=tab_controls.child(control("reveal-source",locale.text(Text::RevealSource),action,true,false,palette,cx));
         }
         let mut edits = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
         for (id, label, command) in [
@@ -912,6 +936,7 @@ impl Render for Shell {
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
             .child(toolbar)
+            .child(explorer_toolbar)
             .child(chat_toolbar)
             .child(settings_toolbar)
             .children(self.model.has_active_panel_controls().then_some(panel_controls))
