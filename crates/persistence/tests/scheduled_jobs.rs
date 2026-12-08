@@ -1,5 +1,5 @@
 use ai_domain::{JobId, OwnerId, WorkspaceId};
-use ai_persistence::{Instance, MissedPolicy, PlannedOccurrence, PreferenceScope, ScheduleArtifact, ScheduleDraft, ScheduleRule, ScheduleTarget, ScheduledState, StoreError};
+use ai_persistence::{Instance, MissedPolicy, PlannedOccurrence, PreferenceScope, ScheduleArtifact, ScheduleDraft, ScheduleRule, ScheduleTarget, ScheduledState, StoreError, CasObject, CasNamespace, BlobMetadata};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::error::Error;
 
@@ -12,17 +12,11 @@ async fn fixture() -> Result<(tempfile::TempDir, Instance), Box<dyn Error>> {
         use std::{fs, os::unix::fs::PermissionsExt};
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     }
-    let db = Instance::initialize(dir.path()).await?;
+    let mut db = Instance::initialize(dir.path()).await?;
     db.bind_local_owner(UID, &OwnerId::parse("alice")?).await?;
-    db.close().await;
-    // Explicit metadata fixture, not a physical CAS publication.
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
-        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)).await?;
-    sqlx::query("INSERT INTO cas_blob VALUES(?,10,100)").bind(HASH.as_slice()).execute(&pool).await?;
-    sqlx::query("INSERT INTO cas_ref(owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms) VALUES('alice',0,'global','artifact','prompt',?,100)")
-        .bind(HASH.as_slice()).execute(&pool).await?;
-    pool.close().await;
-    let db = Instance::open(dir.path()).await?;
+    // Exercise the same metadata producer used by other offline consumers.
+    db.record_cas_reference(UID,&PreferenceScope::Global,&CasObject{namespace:CasNamespace::Artifact,id:"prompt".into()},
+        BlobMetadata{hash:HASH,bytes:10,committed_ms:100},100,false).await?;
     Ok((dir,db))
 }
 fn draft() -> ScheduleDraft {
@@ -39,6 +33,7 @@ async fn paused_draft_revision_retirement_and_reopen() -> TestResult {
     let scope = PreferenceScope::Global;
     let job = JobId::parse("job")?;
     db.create_schedule_draft(UID,&scope,&job,&draft(),&[occurrence(200,"a")],110).await?;
+    assert!(db.tombstone_cas_reference(UID,&scope,&CasObject{namespace:CasNamespace::Artifact,id:"prompt".into()},HASH,120).await.is_err());
     assert!(db.revise_schedule_draft(UID,&scope,&job,1,&draft(),&[occurrence(300,"b")],120).await.is_err());
     assert!(db.retire_schedule(UID,&scope,&job,1,120).await.is_err());
     db.cancel_schedule_occurrence(UID,&scope,&job,1,200,120).await?;

@@ -4,7 +4,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.59: CAS l�
 
 ## Desarrollo
 
-- [x] 0.0.59 F03/F04b: consumidor Rust de v14/v15: alta atómica de metadata CAS+ref, dedup por hash/tamaño, pin condicionado, leases exactas, tombstones, inventario keyset; revisiones de modelo, tags versionados con retiro, cabeza/épocas de workspace y páginas históricas. 4 pruebas Rust nuevas, no ejecutadas; ADR-061. Sin acceso físico, GC ni autorización.
+- [x] 0.0.59 F03/F04b: consumidor Rust de v14/v15: alta atómica de metadata CAS+ref, dedup por hash/tamaño, pin condicionado, leases exactas, tombstones, inventario keyset; revisiones de modelo, tags versionados con retiro, cabeza/épocas de workspace y páginas históricas. 4 pruebas Rust nuevas y 2 fixtures adaptados a la API CAS con checks de retención FK scheduler/preguntas, no ejecutados; ADR-061. Sin acceso físico, GC ni autorización.
 - [ ] Residual: CAS físico con verificación de bytes y publicación, identidad app/OS, leases con evidencia real de quiescencia y recovery de scopes retirados, quotas, GC, reconciliación cifrada, imports, manifests reales y consumidores runtime/editor/sync. La creación de una nueva época es sólo metadata, no checkout. Sin gates de producto cerrados.
 - [ ] Validación 0.0.59: Rust/SQLx, FK, rollback y regresiones, lockfile/toolchain, reconciliar PR #1/#2/#4 y regenerar SHA256SUMS global. Ver ADR-061 y docs/evidence/f03-cas-revisions/closure.md.
 

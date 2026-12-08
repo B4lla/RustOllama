@@ -1,6 +1,5 @@
 use ai_domain::{ConversationId,CorrelationId,Origin,OwnerId,RunEvent,RunEventInput,RunId,RunState,SessionId,Version};
-use ai_persistence::{Instance,QuestionDraft,QuestionState,AnswerDraft,ScheduleArtifact,StoreError};
-use sqlx::sqlite::{SqliteConnectOptions,SqlitePoolOptions};
+use ai_persistence::{Instance,QuestionDraft,QuestionState,AnswerDraft,ScheduleArtifact,StoreError,PreferenceScope,CasObject,CasNamespace,BlobMetadata};
 use std::error::Error;
 type TestResult=Result<(),Box<dyn Error>>;
 const UID:u32=42;
@@ -23,15 +22,11 @@ async fn fixture()->Result<(tempfile::TempDir,Instance),Box<dyn Error>> {
     db.create_session(UID,&session,&chat,101).await?;
     db.create_session(UID,&SessionId::parse("other")?,&chat,101).await?;
     db.append_session_start(UID,&session,&RunEvent::new(RunEventInput{owner,run:RunId::parse("run")?,correlation:CorrelationId::parse("corr")?,version:Version::V1,sequence:1,created_ms:102,timestamp_ms:103,origin:Origin::Local,state:RunState::Queued})?).await?;
-    db.close().await;
-    let pool=SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)).await?;
-    sqlx::query("INSERT INTO cas_blob VALUES(?,10,104)").bind(HASH.as_slice()).execute(&pool).await?;
+    let scope=PreferenceScope::Session(session);
     for id in ["spec","answer"] {
-        sqlx::query("INSERT INTO cas_ref(owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms) VALUES('alice',3,'session','artifact',?,?,104)")
-            .bind(id).bind(HASH.as_slice()).execute(&pool).await?;
+        db.record_cas_reference(UID,&scope,&CasObject{namespace:CasNamespace::Artifact,id:id.into()},
+            BlobMetadata{hash:HASH,bytes:10,committed_ms:104},104,false).await?;
     }
-    pool.close().await;
-    let db=Instance::open(dir.path()).await?;
     Ok((dir,db))
 }
 #[tokio::test]
@@ -41,6 +36,10 @@ async fn partial_final_and_exact_idempotent_retry_survive_reopen() -> TestResult
     db.create_question(UID,&q,110).await?;
     let partial=db.record_question_answer(UID,&q.session,&q.id,0,&answer("part",false),120).await?;
     assert_eq!(partial.version,1);
+    let scope=PreferenceScope::Session(q.session.clone());
+    for id in ["spec","answer"] {
+        assert!(db.tombstone_cas_reference(UID,&scope,&CasObject{namespace:CasNamespace::Artifact,id:id.into()},HASH,121).await.is_err());
+    }
     assert_eq!(db.list_questions(UID,&q.session,None,10).await?.records[0].state,QuestionState::Pending);
     assert!(db.record_question_answer(UID,&q.session,&q.id,0,&answer("new",false),121).await.is_err());
     assert!(db.record_question_answer(UID,&q.session,&q.id,0,&answer("part",true),121).await.is_err());

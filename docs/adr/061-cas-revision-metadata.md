@@ -9,3 +9,5 @@ Estado: código offline escrito, no ejecutado. Esquema 26 intacto.
 - No se modifica la cadena DDL ni se crean efectos externos. Host deberá verificar blob físico, identidad, permisos, quiescencia, rutas y coherencia de snapshots; faltan restore cifrado, GC, quotas, reconciliación, import/export, integración runtime/editor/sync.
 
 F00/F01/F03/F04/F19 permanecen abiertas. Pruebas escritas no ejecutadas. A1–A5 intactas.
+
+Los fixtures de integración de v16 y v17 usan la nueva API de registro CAS en lugar de INSERT directo. Se comprueba retención FK de prompt, spec y respuesta. Los fixtures de intentos activos siguen usando SQL explícito porque dispatch no está habilitado.
