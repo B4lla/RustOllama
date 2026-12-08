@@ -70,7 +70,7 @@ impl Instance {
             .execute(&mut *tx).await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
         tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;Ok(())
     }
-    async fn attachment_blob(&self,uid:u32,scope:&PreferenceScope,attachment:&str,derivative:Option<&str>,text_only:bool)->Result<(String,[u8;32])>{
+    pub(super) async fn attachment_blob(&self,uid:u32,scope:&PreferenceScope,attachment:&str,derivative:Option<&str>,text_only:bool)->Result<(String,[u8;32])>{
         if !scope_ok(scope)||!valid_id(attachment)||derivative.is_some_and(|s|!valid_id(s)){return Err(StoreError::RetrievalTransition);}
         let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,scope).await?;let (kind,id)=scope.parts();
         let row:Option<(String,Vec<u8>)>=if let Some(d)=derivative{

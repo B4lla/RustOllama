@@ -128,3 +128,42 @@ async fn usage_unknown_is_not_zero_and_exact_session() -> TestResult {
     assert_eq!(db.list_provider_usage(UID,&s,&r,first.next.ok_or(StoreError::Integrity)?,1).await?.records[0].observation,TokenObservation::Measured(0));
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn context_toolset_exact_exposure_schema_budget_and_revocation()->TestResult{
+    use sha2::{Digest,Sha256};
+    let (_dir,mut db)=fixture().await?;let global=PreferenceScope::Global;
+    let s=SessionId::parse("s")?;let scope=PreferenceScope::Session(s.clone());
+    install(&mut db,&global,"inst",ExtensionKind::Mcp).await?;
+    let account=db.record_connector_account(UID,&global,"inst","acc",0,ConnectorEnvironment::Test,"vault-ref",108).await?;
+    let schema=r#"{"type":"object","properties":{}}"#;let hash:[u8;32]=Sha256::digest(schema.as_bytes()).into();
+    let tools=["always","find_alpha","find_beta","find_hidden","find_unset"].iter().map(|id|CatalogTool{id:(*id).into(),schema_hash:hash,action:ToolAction::Read}).collect();
+    let d=CatalogDraft{installation_revision:1,hash:H,expires_ms:200,tools};
+    let key=db.append_connector_catalog(UID,&global,&account,0,&d,109).await?;
+    db.set_tool_exposure(UID,&scope,&key,"always",0,ExposureMode::AlwaysExposed,110).await?;
+    db.set_tool_exposure(UID,&scope,&key,"find_alpha",0,ExposureMode::OnDemand,110).await?;
+    db.set_tool_exposure(UID,&scope,&key,"find_beta",0,ExposureMode::OnDemand,110).await?;
+    db.set_tool_exposure(UID,&scope,&key,"find_hidden",0,ExposureMode::Off,110).await?;
+    db.set_tool_exposure(UID,&global,&key,"find_unset",0,ExposureMode::AlwaysExposed,110).await?;
+    let catalogs=[key.clone()];
+    let base=db.select_context_toolset(UID,&s,&catalogs,None,8,111).await?;
+    assert_eq!(base.tools().len(),1);assert_eq!(base.tools()[0].tool.id,"always");
+    let selected=db.select_context_toolset(UID,&s,&catalogs,Some("FIND"),2,111).await?;
+    assert_eq!(selected.tools().iter().map(|t|t.tool.id.as_str()).collect::<Vec<_>>(),vec!["always","find_alpha"]);
+    assert_eq!(selected.omitted_on_demand(),1);assert_ne!(base.fingerprint(),selected.fingerprint());
+    assert_eq!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1000,112).await?.len(),2);
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema],1000,112).await.is_err());
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,"{}"],1000,112).await.is_err());
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1,112).await.is_err());
+    assert!(db.materialize_context_toolset(UID,&SessionId::parse("other")?,&selected,&[schema,schema],1000,112).await.is_err());
+    db.set_tool_exposure(UID,&scope,&key,"find_alpha",1,ExposureMode::Off,113).await?;
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1000,113).await.is_err());
+    db.set_tool_exposure(UID,&scope,&key,"find_beta",1,ExposureMode::AlwaysExposed,114).await?;
+    assert!(db.select_context_toolset(UID,&s,&catalogs,None,1,114).await.is_err());
+    let selected=db.select_context_toolset(UID,&s,&catalogs,None,2,114).await?;
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1000,113).await.is_err());
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1000,200).await.is_err());
+    db.revoke_connector_account(UID,&global,&account,115).await?;
+    assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1000,115).await.is_err());
+    db.close().await;Ok(())
+}

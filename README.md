@@ -1,9 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.72 · política y journal durable de compactación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.73 · retrieval y toolset selectivos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
+- 0.0.73 F09/F10b: BM25 de chunks físicos vigentes con allowlist y límites, selección metadata-only y materialización verificada; toolset de sesión exacto con always/on-demand/off, hash de conjunto y comprobación de schemas. Cuatro tests escritos, no ejecutados; sin nuevo SQL; ADR-075.
 - 0.0.72 F07b/F12: v30 política versionada por sesión/binding, umbrales, reserva durable, anti-repetición, cooldown, quarantine y reconciliación por evidencia exacta, guard de compactación configurada. Cuatro tests escritos, no ejecutados; sin control externo; ADR-074.
 - 0.0.71 F07/F07a: texto CAS e item/lineage atómicos; materialización local ordenada de revisión actual con límites, hash y workspace esperado, contraste de recibo con bytes renderizados y conteo declarado medido, compactación contigua exacta. Cinco tests escritos, no ejecutados; sin tokenizer/render real, sin nuevo SQL; ADR-073.
 - 0.0.70 F07/F09: v29 lineage de chunk físico por sesión, materialización CAS y lectura ligada a última revisión sellada, revocación y sustitución sin borrar historial. Cuatro tests escritos, no ejecutados; ADR-072.

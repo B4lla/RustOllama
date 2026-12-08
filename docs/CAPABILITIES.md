@@ -1,4 +1,4 @@
-# Matriz de capacidades · política durable de compactación/0.0.72
+# Matriz de capacidades · retrieval y toolset selectivos/0.0.73
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -7,6 +7,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
 | Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |
 | Question Broker v17 | Alta, respuestas versionadas, idempotencia exacta, cancelación, expiry y páginas | 3 pruebas Rust escritas; sin payload validado ni reanudación |
+| Ranked retrieval físico | BM25 por allowlist, preflight, coordenadas y hash exactos, revalidación y materialización acotada | Tres tests escritos; sin FTS persistente, embeddings, tokenizer, grants ni evaluación |
+| Context toolset | Exposición sesión/catálogo/epoch/activation exactos, always/on-demand, fingerprint, schemas hash/JSON/límites | Un test escrito; sin credenciales, permiso, schema semantics, transporte ni dispatch |
 | Compaction policy v30 | Override sesión/binding, threshold input, reserva y recovery unknown, evidencia y mínimo de reducción | Cuatro tests escritos; sin control provider, lease, scheduler o reloj autenticado |
 | Context payload / compactación Rust | Import texto CAS/SQL, orden/bytes/hash exactos, límites y recheck de scope/workspace/adjuntos, contraste de receipt, sustitución contigua history | Cinco pruebas nuevas escritas; sin tokenizer/render, grants, dispatch ni verificación retroactiva |
 | Context attachment v29 | Lineage exacto de chunk, CAS, latest sealed, estado histórico y bloqueo de stale/revoked | Cuatro tests escritos; sin prompt, export, herencia ni auth |
