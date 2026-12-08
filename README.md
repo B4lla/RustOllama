@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.56 · persistencia SQL de nodos, delegación, sincronización y tests v23–26, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.57 · autoría persistente offline de scheduler, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.57, sin ejecución:** capa Rust sobre v16 de borradores pausados, revisiones con precondición, cancelación de pendientes, pausa, tombstones y páginas de inventario exactas por scope y UID local suministrado por host. No hay comando público de producto, arming, dispatch, CAS físico ni grant. Cuatro pruebas escritas; ADR-059.
 
 - **0.0.56, sin ejecución:** v23 identidad/epoch de nodo, inventario, memoria compartida y reservas; v24 DAG, presupuestos, intent/result/review y memoria por consentimiento; v25 raíces, deltas, snapshots, transferencias y patch intent/review/receipt; v26 perfiles de tests, intentos, plataforma, leases y resultados. 28 tablas y 146 objetos nuevos. Cadena única v1–26, legacy v1–25, postflight e inventario de backup/audit conservadores. 2 pruebas Rust y 5 fixtures SQL nuevos escritos, no ejecutados. Sin productores de producto ni cambios de autorización. Ver ADR-058 y `docs/persistence/MIGRATION_COVERAGE.md`.
 

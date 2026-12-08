@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.56: persistencia SQL distribuida v23–26 (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.57: autoría persistente offline de scheduler (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.57 / F16: consumidor Rust del esquema v16 para creación atómica de borrador pausado, revisión con precondición exacta, pausa, cancelación pendiente y tombstone; lectura keyset de jobs/ocurrencias/estado e intentos. Cuatro pruebas Rust escritas, no ejecutadas; sin armar trabajos, sin cambio SQL ni nuevas dependencias (ADR-059).
+- [ ] F16 restante: auth OS/app y grants reales, CAS físico, expansión RRULE/TZDB/DST, armar, dispatch/leases/attempts y fencing efectivo, reloj y suspensión, notificación, UI/daemon y restore autenticado. La revisión exige cierre explícito de ocurrencias anteriores; no reutiliza IDs o due UTC. D126–D129 siguen abiertas.
+- [ ] Validación 0.0.57: SQLx/Rust, fixtures y tests, lockfile/toolchain, revisión de integración entre PR abiertas; manifiesto heredado de 0.0.51 no vigente en esta rama. Ver `docs/evidence/f16-schedule-drafts/closure.md`.
 
 - [x] 0.0.56: DDL base v23–26, registro integrado, checks de integridad, inventario y guard de copias; 28 tablas nuevas, 2 tests Rust y 5 SQL escritos. Ver ADR-058.
 - [ ] **Siguiente bloque SQL:** F08 repos/worktrees/checkpoints, F11 browser/preview, F02/F20 perfiles/instancias de runtime, F21–F24 receipts y experimentos, F17b settings/layout, huecos de grants/retención y schema por fase. Revisar cobertura y cerrar sólo lo que tenga contrato aprobado.

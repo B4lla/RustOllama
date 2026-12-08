@@ -16,6 +16,7 @@ mod restore_audit;
 mod run_sessions;
 mod settings;
 mod sessions;
+mod scheduled_jobs;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -31,6 +32,7 @@ pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
 pub use restore_audit::{RestoreAudit, MAX_RESTORE_AUDIT_ROWS};
 pub use sessions::SessionSummary;
+pub use scheduled_jobs::{MissedPolicy, ScheduleRule, ScheduleArtifact, ScheduleTarget, ScheduleDraft, PlannedOccurrence, ScheduledJobSummary, ScheduledJobPage, ScheduledState, ScheduledOccurrenceSummary, ScheduledOccurrencePage};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -52,6 +54,7 @@ pub enum StoreError {
     ReplayGrant,
     RunBinding,
     JobTransition,
+    ScheduleTransition,
     InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
@@ -91,6 +94,7 @@ impl fmt::Display for StoreError {
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences, schedules or tombstones present"),
             Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
+            Self::ScheduleTransition => f.write_str("scheduled draft transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),

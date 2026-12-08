@@ -621,3 +621,8 @@ ADR-057 desarrolla DDL base de D40–D82, D133–D139 y F12–F14. Se exige apro
 ## SQL v23–26 (0.0.56)
 
 ADR-058 desarrolla DDL base de F15/F18/F19/F21 conforme D115–D123, D145–D159, D173–D175 y contratos de workspace sync/test runner. Admisión conservadora por inventory/epoch, release explícito y evidencia, una tentativa por task/test hasta retry autorizado. Consentimiento por proyecto, decisiones sin TTL, vista consent_current exige filtro TTL y revalidación; sin borrado físico. Raíces y hashes no son handles ni grants; patch review no autoriza efecto. No pairing, transport, scheduler, transferencias, tests, acceso a recursos ni credenciales. Pendientes retención, grants, revocación en vivo, fencing auténtico, cleanup y reconcile. A1–A5 intactas, D212–D247 abiertas. Ver cobertura.
+
+
+### 0.0.57 — Autoría offline scheduler (ADR-059)
+
+D126–D129: sólo borradores pausados, timestamps UTC explícitos, horizonte finito suministrado por host, límite defensivo 128 ocurrencias por revisión y 64 por página. No se valida TZID/RRULE como calendario real ni se concede permiso por UID o ref/hash; faltan CAS físico, identidad de app, grants, arming/dispatch, runtime y reconciliación. Revisión exige todos los estados anteriores terminales; IDs/due UTC y tombstones retenidos. No es política de edición de producto. A1–A5 intactas.

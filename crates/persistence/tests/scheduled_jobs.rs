@@ -1,0 +1,126 @@
+use ai_domain::{JobId, OwnerId, WorkspaceId};
+use ai_persistence::{Instance, MissedPolicy, PlannedOccurrence, PreferenceScope, ScheduleArtifact, ScheduleDraft, ScheduleRule, ScheduleTarget, ScheduledState, StoreError};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::error::Error;
+
+type TestResult = Result<(), Box<dyn Error>>;
+const UID: u32 = 42;
+const HASH: [u8; 32] = [7; 32];
+async fn fixture() -> Result<(tempfile::TempDir, Instance), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)] {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(UID, &OwnerId::parse("alice")?).await?;
+    db.close().await;
+    // Explicit metadata fixture, not a physical CAS publication.
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)).await?;
+    sqlx::query("INSERT INTO cas_blob VALUES(?,10,100)").bind(HASH.as_slice()).execute(&pool).await?;
+    sqlx::query("INSERT INTO cas_ref(owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms) VALUES('alice',0,'global','artifact','prompt',?,100)")
+        .bind(HASH.as_slice()).execute(&pool).await?;
+    pool.close().await;
+    let db = Instance::open(dir.path()).await?;
+    Ok((dir,db))
+}
+fn draft() -> ScheduleDraft {
+    ScheduleDraft { rule: ScheduleRule::Once, timezone: "UTC".into(), missed: MissedPolicy::Skip,
+        policy_hash: HASH, prompt: ScheduleArtifact { id: "prompt".into(), hash: HASH }, snapshot: None,
+        target: ScheduleTarget::Local("model".into()), time_budget_ms: 1000, token_budget: 100, max_attempts: 2 }
+}
+fn occurrence(due: u64, key: &str) -> PlannedOccurrence {
+    PlannedOccurrence { due_ms: due, latest_start_ms: due+10, expires_ms: due+20, idempotency_key: key.into() }
+}
+#[tokio::test]
+async fn paused_draft_revision_retirement_and_reopen() -> TestResult {
+    let (dir,mut db) = fixture().await?;
+    let scope = PreferenceScope::Global;
+    let job = JobId::parse("job")?;
+    db.create_schedule_draft(UID,&scope,&job,&draft(),&[occurrence(200,"a")],110).await?;
+    assert!(db.revise_schedule_draft(UID,&scope,&job,1,&draft(),&[occurrence(300,"b")],120).await.is_err());
+    assert!(db.retire_schedule(UID,&scope,&job,1,120).await.is_err());
+    db.cancel_schedule_occurrence(UID,&scope,&job,1,200,120).await?;
+    assert_eq!(db.revise_schedule_draft(UID,&scope,&job,1,&draft(),&[occurrence(300,"b")],130).await?,2);
+    assert!(db.cancel_schedule_occurrence(UID,&scope,&job,1,300,140).await.is_err());
+    db.cancel_schedule_occurrence(UID,&scope,&job,2,300,140).await?;
+    db.retire_schedule(UID,&scope,&job,2,150).await?;
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let jobs = db.list_scheduled_jobs(UID,&scope,None,10).await?;
+    assert_eq!(jobs.records.len(),1);
+    assert!(jobs.records[0].paused);
+    assert_eq!(jobs.records[0].revision,2);
+    assert_eq!(jobs.records[0].deleted_ms,Some(150));
+    let first = db.list_schedule_occurrences(UID,&scope,&job,None,1).await?;
+    assert_eq!(first.next,Some(200));
+    assert_eq!(first.records[0].state,ScheduledState::Cancelled);
+    let second = db.list_schedule_occurrences(UID,&scope,&job,first.next,1).await?;
+    assert_eq!(second.records[0].revision,2);
+    assert_eq!(second.records[0].attempts,0);
+    assert_eq!(second.next,None);
+    assert!(db.create_schedule_draft(UID,&scope,&job,&draft(),&[occurrence(400,"c")],160).await.is_err());
+    db.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn invalid_scope_reference_and_duplicate_key_rollback() -> TestResult {
+    let (_dir,mut db) = fixture().await?;
+    let scope = PreferenceScope::Global;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    let wrong = PreferenceScope::Workspace(WorkspaceId::parse("missing")?);
+    assert!(matches!(db.list_scheduled_jobs(UID+1,&scope,None,1).await,Err(StoreError::InvalidScope)));
+    assert!(db.create_schedule_draft(UID,&wrong,&a,&draft(),&[occurrence(200,"a")],110).await.is_err());
+    let mut invalid = draft();
+    invalid.prompt.hash = [8;32];
+    assert!(db.create_schedule_draft(UID,&scope,&a,&invalid,&[occurrence(200,"a")],110).await.is_err());
+    assert!(db.list_scheduled_jobs(UID,&scope,None,10).await?.records.is_empty());
+    db.create_schedule_draft(UID,&scope,&a,&draft(),&[occurrence(200,"a")],110).await?;
+    let mut recurring = draft();
+    recurring.rule = ScheduleRule::Recurring("FREQ=DAILY".into());
+    assert!(db.create_schedule_draft(UID,&scope,&b,&recurring,&[occurrence(300,"unique"),occurrence(400,"a")],110).await.is_err());
+    assert_eq!(db.list_scheduled_jobs(UID,&scope,None,10).await?.records.len(),1);
+    assert!(db.list_schedule_occurrences(UID,&scope,&b,None,1).await.is_err());
+    assert!(db.list_scheduled_jobs(UID,&scope,None,65).await.is_err());
+    db.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn failed_revision_preserves_old_history_and_job_page_cursor() -> TestResult {
+    let (_dir,mut db) = fixture().await?;
+    let scope = PreferenceScope::Global;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    db.create_schedule_draft(UID,&scope,&a,&draft(),&[occurrence(200,"a")],110).await?;
+    db.create_schedule_draft(UID,&scope,&b,&draft(),&[occurrence(300,"b")],110).await?;
+    db.cancel_schedule_occurrence(UID,&scope,&a,1,200,120).await?;
+    assert!(db.revise_schedule_draft(UID,&scope,&a,1,&draft(),&[occurrence(400,"b")],130).await.is_err());
+    let page = db.list_scheduled_jobs(UID,&scope,None,1).await?;
+    assert_eq!(page.records[0].revision,1);
+    assert_eq!(page.next,Some(a.clone()));
+    let other = db.list_scheduled_jobs(UID,&scope,page.next.as_ref(),1).await?;
+    assert_eq!(other.records[0].id,b);
+    assert_eq!(other.next,None);
+    let rows = db.list_schedule_occurrences(UID,&scope,&a,None,10).await?;
+    assert_eq!(rows.records.len(),1);
+    assert_eq!(rows.records[0].state,ScheduledState::Cancelled);
+    db.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn rejects_bad_bounds_before_mutation() -> TestResult {
+    let (_dir,mut db) = fixture().await?;
+    let scope = PreferenceScope::Global;
+    let a = JobId::parse("a")?;
+    let mut recurring = draft();
+    recurring.rule = ScheduleRule::Recurring("FREQ=DAILY".into());
+    for rows in [vec![],vec![occurrence(100,"past")],vec![occurrence(200,"same"),occurrence(300,"same")],vec![occurrence(300,"a"),occurrence(200,"b")]] {
+        assert!(db.create_schedule_draft(UID,&scope,&a,&recurring,&rows,110).await.is_err());
+    }
+    assert!(db.create_schedule_draft(UID,&scope,&a,&draft(),&[occurrence(200,"a"),occurrence(300,"b")],110).await.is_err());
+    assert!(db.list_scheduled_jobs(UID,&scope,None,10).await?.records.is_empty());
+    db.close().await;
+    Ok(())
+}

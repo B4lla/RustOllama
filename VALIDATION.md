@@ -1,12 +1,3 @@
-# Validación — 0.0.56 / migraciones transversales v23–26
+# Validación — 0.0.57 / autoría scheduler offline
 
-Desarrollo sin ejecución por petición del usuario. No se han ejecutado Rust, SQLite, scripts, CLI ni pruebas. La evidencia anterior se conserva en `docs/evidence/f01-distributed-metadata/validation-0.0.55.md`.
-
-| Bloque | Evidencia actual |
-|---|---|
-| Migraciones v23–26 | 4 DDL y 4 consultas semánticas escritas; 28 tablas / 146 objetos nuevos |
-| Contratos SQL | 5 fixtures nuevos escritos, no ejecutados |
-| Upgrade e inventario | Matriz legacy v1–v25 ampliada; 2 tests Rust nuevos escritos, no ejecutados |
-| Gates F00/F01 y dependencias | Abiertos; Cargo.lock y toolchain sin resolver |
-
-Ver ADR-058 y `docs/evidence/f01-distributed-metadata/closure.md`. No se declara aceptación.
+Desarrollo sin ejecución. Cuatro pruebas Rust escritas; no se ha compilado ni ejecutado Rust, SQLite, scripts, CLI ni CI. Cadena SQL permanece v26. Evidencia histórica en `docs/evidence/f16-schedule-drafts/validation-0.0.56.md`. El manifiesto SHA256SUMS heredado no está actualizado para las entregas v0.0.52–0.0.57 de esta rama. Reconciliar PR antes de regenerar manifiesto global. Ver ADR-059 y `docs/evidence/f16-schedule-drafts/closure.md`. F00/F01/F16 abiertas.
