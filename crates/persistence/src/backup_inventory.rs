@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–29 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–30 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -99,6 +99,8 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 26, name: "test_job", columns: &["owner_id", "job_id", "project_id", "profile_id", "profile_revision", "workspace_id", "revision_id", "idempotency_key", "created_ms", "deadline_ms"] },
     TableSpec { since: 26, name: "test_job_attempt", columns: &["owner_id", "job_id", "attempt_id", "lease_id", "snapshot_id", "environment_hash", "os", "arch", "reserved_ms"] },
     TableSpec { since: 26, name: "test_job_event", columns: &["owner_id", "job_id", "seq", "state", "recorded_ms", "evidence_hash"] },
+    TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
+    TableSpec { since: 30, name: "context_compaction_attempt", columns: &["owner_id", "session_id", "attempt_id", "policy_revision", "before_no", "manual", "created_ms", "deadline_ms", "state", "updated_ms", "evidence_ref", "after_no"] },
     TableSpec { since: 29, name: "context_attachment_binding", columns: &["owner_id", "session_id", "item_id", "scope_kind", "source_id", "source_revision", "ordinal"] },
     TableSpec { since: 28, name: "retrieval_workspace_binding", columns: &["owner_id", "scope_kind", "scope_id", "source_id", "revision_no", "workspace_id", "workspace_revision_id"] },
     TableSpec { since: 27, name: "model_weight_binding", columns: &["owner_id", "model_id", "revision_no", "scope_kind", "scope_id", "namespace", "weights_ref", "weights_hash", "weights_bytes", "bound_ms"] },
@@ -557,6 +559,17 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (29, "trigger", "context_attachment_binding_no_delete"),
     (29, "trigger", "context_attachment_member_guard"),
     (29, "trigger", "context_attachment_artifact_exclusive"),
+    (30, "table", "context_compaction_policy"),
+    (30, "view", "context_compaction_policy_current"),
+    (30, "trigger", "context_compaction_policy_birth"),
+    (30, "trigger", "context_compaction_policy_no_update"),
+    (30, "trigger", "context_compaction_policy_no_delete"),
+    (30, "table", "context_compaction_attempt"),
+    (30, "index", "context_compaction_attempt_open"),
+    (30, "trigger", "context_compaction_attempt_birth"),
+    (30, "trigger", "context_compaction_attempt_transition"),
+    (30, "trigger", "context_compaction_attempt_no_delete"),
+    (30, "trigger", "context_compaction_reserved_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

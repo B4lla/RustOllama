@@ -31,6 +31,7 @@ mod context_metadata;
 mod context_attachment;
 mod context_payload;
 mod context_compaction;
+mod compaction_policy;
 mod retrieval_metadata;
 mod extension_metadata;
 mod connector_metadata;
@@ -65,6 +66,7 @@ pub use question_broker::{QuestionDraft, QuestionState, QuestionSummary, Questio
 pub use effective_tool_policy::{EffectivePolicy,PolicyLayer,ReviewReadiness};
 pub use tool_policy_metadata::{ToolAction, PolicyDecision, ToolPolicyRule, ToolPolicySnapshot, ToolPolicyRevisionSummary, ToolPolicyPage};
 pub use tool_intent_metadata::{ToolIntent, DeclaredDecision, ToolDecision, ToolJournalState, ToolIntentSummary, ToolIntentPage, ToolAuditEvent, ToolRecoveryReport};
+pub use compaction_policy::{CompactionMode,CompactionPolicyDraft,CompactionPolicyRecord,CompactionAttemptState,CompactionAttemptRecord,CompactionReadiness,CompactionAssessment};
 pub use context_payload::{ContextPayload,ContextPayloadItem,ContextPayloadLimits,ContextRenderBinding};
 pub use context_attachment::{ContextAttachmentDraft,ContextAttachmentStatus};
 pub use context_metadata::{ContextCategory,ContextConfidentiality,ContextItemDraft,TokenObservation,ContextMember,ContextRevisionDraft,ContextChangeKind,ContextChange,ContextRevisionRecord};
