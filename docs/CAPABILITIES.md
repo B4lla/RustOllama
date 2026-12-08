@@ -1,4 +1,4 @@
-# Matriz de capacidades · CAS lógico y revisiones/0.0.59
+# Matriz de capacidades · autoridad y auditoría/0.0.60
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -9,6 +9,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Question Broker v17 | Alta, respuestas versionadas, idempotencia exacta, cancelación, expiry y páginas | 3 pruebas Rust escritas; sin payload validado ni reanudación |
 | CAS metadata v14 | Alta atómica, dedup, pin, lease, tombstone e inventario por scope | Pruebas escritas; no verificación física, acceso ni GC |
 | Revisiones v15 | Modelos, tags versionados y workspace con cabeza/época exacta | Pruebas escritas; no import, checkout ni merge |
+| Autoridad tool v18 | Políticas selladas, intent/review exacto, decisiones declaradas, retirada y recuperación offline, auditoría | 4 pruebas Rust escritas; sin auth, grant, consumo efectivo ni dispatch |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |

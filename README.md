@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.59 · CAS lógico y revisiones persistentes, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.60 · autoridad de herramientas y auditoría offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.60, sin ejecución:** políticas declaradas con sello atómico, intents con idempotencia exacta, decisiones asociadas a revisión completa, rechazo/cancelación pendiente, expiración y cuarentena de dispatch previo; auditoría sin payloads. Cuatro pruebas Rust escritas. No permisos efectivos, dispatch ni revocación runtime; ADR-062.
 
 - **0.0.59, sin ejecución:** alta atómica de metadata CAS y referencias, deduplicación, pin compare-and-set, leases explícitas, tombstones y páginas; revisiones de modelos, historial de tags y retiros, revisiones lineales de workspace con cabeza exacta y épocas. 4 pruebas Rust escritas. No publicación física, GC ni checkout; ADR-061.
 

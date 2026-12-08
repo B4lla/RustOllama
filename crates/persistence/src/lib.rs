@@ -21,6 +21,8 @@ mod sessions;
 mod scheduled_jobs;
 mod scheduled_recovery;
 mod question_broker;
+mod tool_policy_metadata;
+mod tool_intent_metadata;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -41,6 +43,8 @@ pub use sessions::SessionSummary;
 pub use scheduled_jobs::{MissedPolicy, ScheduleRule, ScheduleArtifact, ScheduleTarget, ScheduleDraft, PlannedOccurrence, ScheduledJobSummary, ScheduledJobPage, ScheduledState, ScheduledOccurrenceSummary, ScheduledOccurrencePage};
 pub use scheduled_recovery::{AttemptRecord, AttemptState, ScheduleRecoveryReport};
 pub use question_broker::{QuestionDraft, QuestionState, QuestionSummary, QuestionPage, AnswerDraft, AnswerReceipt, AnswerPage};
+pub use tool_policy_metadata::{ToolAction, PolicyDecision, ToolPolicyRule, ToolPolicySnapshot, ToolPolicyRevisionSummary, ToolPolicyPage};
+pub use tool_intent_metadata::{ToolIntent, DeclaredDecision, ToolDecision, ToolJournalState, ToolIntentSummary, ToolIntentPage, ToolAuditEvent, ToolRecoveryReport};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -66,6 +70,7 @@ pub enum StoreError {
     CasTransition,
     RevisionTransition,
     QuestionTransition,
+    AuthorityTransition,
     InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
@@ -109,6 +114,7 @@ impl fmt::Display for StoreError {
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
             Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),
             Self::QuestionTransition => f.write_str("question metadata transition unavailable"),
+            Self::AuthorityTransition => f.write_str("tool authority metadata transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),

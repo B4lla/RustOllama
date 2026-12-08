@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.59: CAS lógico y revisiones persistentes (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.60: autoridad de herramientas y auditoría offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.60 F05/F06: consumidor Rust de v18, revisión de política y sello atómicos, lectura e historial, intents inmutables con replay exacto, decisión declarada ligada a todos los campos revisados, rechazo atómico, retirada pendiente, expiración y cuarentena de dispatch preexistente, auditoría redactada y paginación. 4 pruebas Rust escritas, no ejecutadas; ADR-062. Ninguna API de dispatch, grant, consumo efectivo o resolución física.
+- [ ] Residual: canonicalización y evaluación efectiva de políticas, identidad/actor autenticados, grants y revocación reales, revalidación de workspace/args/schema/cuenta/tiempo, consumo de aprobación ligado a dispatch, sandbox/procesos, evidence física y recuperación de scopes cerrados. No confundir cancelación de intent pendiente con revocación o cancelación de ejecución. D40–D52 y gates F00/F01/F05/F06 abiertos.
+- [ ] Validación 0.0.60: Rust/SQLx, matriz de regresiones, lockfile/toolchain, reconciliar PR solapadas y regenerar SHA256SUMS global. Ver ADR-062 y docs/evidence/f05-tool-authority/closure.md.
 
 - [x] 0.0.59 F03/F04b: consumidor Rust de v14/v15: alta atómica de metadata CAS+ref, dedup por hash/tamaño, pin condicionado, leases exactas, tombstones, inventario keyset; revisiones de modelo, tags versionados con retiro, cabeza/épocas de workspace y páginas históricas. 4 pruebas Rust nuevas y 2 fixtures adaptados a la API CAS con checks de retención FK scheduler/preguntas, no ejecutados; ADR-061. Sin acceso físico, GC ni autorización.
 - [ ] Residual: CAS físico con verificación de bytes y publicación, identidad app/OS, leases con evidencia real de quiescencia y recovery de scopes retirados, quotas, GC, reconciliación cifrada, imports, manifests reales y consumidores runtime/editor/sync. La creación de una nueva época es sólo metadata, no checkout. Sin gates de producto cerrados.

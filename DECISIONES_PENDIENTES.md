@@ -636,3 +636,8 @@ Recovery conserva slots de unknown, sin resolución automática ni reintento. Ex
 ### 0.0.59 — CAS lógico y revisiones (ADR-061)
 
 Metadata v14/v15 con límites defensivos 64 por página, ámbito vivo exacto y precondiciones de hash/pin/cabeza. La release exige que el host haya confirmado cese de uso; no existe prueba física ni expiración que libere slots. Tags conservan retiradas y versiones; una época nueva de workspace requiere cabeza exacta y no realiza checkout. Sin GC, importación, sincronización, recuperación de scopes históricos ni autorización. D27/D28/D70 y gates previos siguen abiertos; A1–A5 intactas.
+
+
+### 0.0.60 — Autoridad offline (ADR-062)
+
+D40–D52: sello de política y reglas declarativas no prueban hash canónico ni aplicabilidad. Límite defensivo 128 reglas y 64 por página; review exacta de todos los campos intent, actor_ref no autenticado, aprobación declarada no consumida. Denegación atómica; retirada de intent pendiente y expiry no revocan grant runtime. Recovery offline sólo de scope vivo bajo lease, unknown sin replay, batch 128. Faltan identidad, evaluación deny-by-default real, revocación/grant, revalidación, consumo efectivo, sandbox, evidencia/reconcile y acceso a historial cerrado. A1–A5 intactas.
