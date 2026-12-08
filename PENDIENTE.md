@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a explorador: búsqueda literal de contenido en namespace sintético con snapshot de buffers abiertos (incluidos dirty), lectura latest-only cancelable, cobertura/omisiones/bytes y límite defensivo 16 MiB/1024 hits retenidos. Paginación, acciones por revisión, refresh explícito y apertura con selección exacta revalidada contra buffer aceptado; resultados obsoletos no seleccionan otro texto. Cuatro tests escritos, no ejecutados.
+- [ ] **Residual de búsqueda de workspace:** incluye sólo archivos pequeños UTF-8 del árbol de laboratorio, no large.rs, rutas arbitrarias, indexación persistente, regex, watchers ni garantías frente a escrituras concurrentes; validar tiempo, foco, cancelación, snippets y scroll en ambos candidatos. Guardado/recuperación y conflictos de producto siguen F08/F08a, F00a abierto.
+
 - [x] F00a editor: sustitución literal de coincidencia/todas con borrador acotado, revisión previa exacta de recuento/bytes, confirmación explícita ligada a revisión/generación/selección y transacción de undo única. Incluye coincidencias fuera del límite navegable, eliminación con reemplazo vacío, CRLF/UTF-8, límites y cancelación al navegar. Copia explícita del documento actual/original en ambos candidatos. Cinco tests escritos, no ejecutados.
 - [ ] **Residual de documentos:** guardado/recuperación persistente, escritura atómica, identidad/rutas autorizadas, conflicto externo con reconciliación, búsqueda de contenido del workspace y filesystem real requieren F08/F08a y decisiones de seguridad. Copia al portapapeles no equivale a save o backup. Validar foco, IME, clipboard, límites, teclado y undo nativos; F00a abierto.
 

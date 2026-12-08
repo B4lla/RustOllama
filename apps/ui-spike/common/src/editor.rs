@@ -263,6 +263,19 @@ impl Tab {
         self.selected_line=Some(line);
         Ok(line)
     }
+    pub fn land_content_hit(&mut self,line:usize,byte:usize,query:&str)->Result<(),EditError>{
+        let Content::Text(buffer)=&self.content else{return Err(EditError::ReadOnly);};
+        let (offset,text)=buffer.visible_line(line).ok_or(EditError::Stale)?;
+        let end=byte.checked_add(query.len()).ok_or(EditError::Limit)?;
+        if text.get(byte..end)!=Some(query){return Err(EditError::Stale);}
+        self.input.reset();
+        self.search=None;
+        self.preferred_column=None;
+        self.selection=Selection{anchor:offset+byte,head:offset+end};
+        self.selected_line=Some(line);
+        self.reveal_selection();self.reveal(line);
+        Ok(())
+    }
     pub fn document_text(&self,original:bool)->Option<&str>{
         let Content::Text(buffer)=&self.content else{return None;};
         Some(if original{&buffer.original}else{buffer.text()})
@@ -523,6 +536,9 @@ pub(crate) struct Tabs {
 }
 impl Tabs {
 
+    pub fn content_snapshots(&self)->crate::explorer::BufferSnapshot{
+        self.entries.iter().filter_map(|tab|tab.document_text(false).map(|text|(tab.source,text.to_owned()))).collect()
+    }
     pub fn cancel_replace_except(&mut self,keep:Option<Source>){
         for tab in &mut self.entries{
             if Some(tab.source)!=keep && tab.input.mode==crate::InputMode::Replace{tab.input.reset();}

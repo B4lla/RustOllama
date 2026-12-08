@@ -2318,6 +2318,58 @@
     }
 
     #[test]
+    fn content_search_opens_exact_dirty_buffer_match_and_preserves_original()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("source"))?;
+        let original=m.document_copy(token,true).ok_or_else(||invalid("original"))?;
+        m.replace_editor_text(token.tab,token.revision,0..0,"é specialneedle\r\n").map_err(|_|invalid("edit"))?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(m.explorer_filter_action(ExplorerFilter::Content).ok_or_else(||invalid("content"))?));
+        let token=m.explorer_token().ok_or_else(||invalid("explorer"))?;
+        assert!(m.explorer_key(token,Key::Insert("specialneedle")));
+        assert!(m.explorer_key(token,Key::Enter));
+        assert_eq!(m.display.rows.len(),1);
+        let open=m.display.rows[0].action.ok_or_else(||invalid("hit"))?;
+        assert!(m.dispatch(open));
+        let token=m.source_token().ok_or_else(||invalid("source"))?;
+        assert_eq!(m.selected_text(token).as_deref(),Some("specialneedle"));
+        assert_eq!(m.document_copy(token,true).as_deref(),Some(original.as_str()));
+        assert!(m.tabs()[0].dirty);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.dispatch(open));
+        Ok(())
+    }
+
+    #[test]
+    fn content_search_latest_worker_and_stale_disk_hit_do_not_select_wrong_text()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fixture_tree(root)?;
+        let path=root.join("tree/dir-000/file-001.rs");
+        fs::write(&path,"old needle\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        finish_fixture_read(&mut m)?;
+        let token=m.explorer_token().ok_or_else(||invalid("token"))?;
+        assert!(m.explorer_key(token,Key::Insert("needle")));
+        assert!(m.dispatch(m.explorer_filter_action(ExplorerFilter::Content).ok_or_else(||invalid("filter"))?));
+        let stale=m.take_read().ok_or_else(||invalid("worker"))?;
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.complete_read(stale.run()));
+        finish_fixture_read(&mut m)?;
+        let action=m.display.rows[0].action.ok_or_else(||invalid("hit"))?;
+        fs::write(path,"different text\n")?;
+        assert!(m.dispatch(action));
+        finish_fixture_read(&mut m)?;
+        let token=m.source_token().ok_or_else(||invalid("source"))?;
+        assert!(m.selected_text(token).is_none());
+        assert!(m.editor_notice().contains("Stale"));
+        Ok(())
+    }
+
+    #[test]
     fn explorer_does_not_read_collapsed_children_and_checks_visible_files() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();

@@ -15,15 +15,27 @@ impl Model {
     }
     pub fn explorer_status(&self)->String{
         if self.display.panel!=Panel::Explorer{return String::new();}
-        self.explorer_plan.as_ref().map_or_else(String::new,|p|
-            format!("{}: {} · {} {:?}",self.text(Text::ExplorerCandidates),p.count(),self.text(Text::Find),p.query))
+        self.explorer_plan.as_ref().map_or_else(String::new,|p|{
+            if p.filter==ExplorerFilter::Content{
+                if self.display.loading{return self.text(Text::HistorySearching).into();}
+                if let Some(r)=p.content.as_ref(){
+                    return format!("{} {:?}: {} · {} {} · {} {} · {} {} · {} {}{}",
+                        self.text(Text::ExplorerContent),p.query,r.total,self.text(Text::ExplorerRetainedHits),r.hits.len(),
+                        self.text(Text::ExplorerChecked),r.checked,self.text(Text::ExplorerSkipped),r.skipped,
+                        self.text(Text::ExplorerBytes),r.bytes,
+                        if r.limited{format!(" · {}",self.text(Text::ExplorerPartial))}else{String::new()});
+                }
+                return self.text(Text::ChatSearchFailed).into();
+            }
+            format!("{}: {} · {} {:?}",self.text(Text::ExplorerCandidates),p.count(),self.text(Text::Find),p.query)
+        })
     }
     pub(super) fn submit_explorer(&mut self,filter:ExplorerFilter)->bool{
         let Some(revision)=self.explorer_revision.checked_add(1) else{return false;};
         let plan=if self.explorer_draft.trim().is_empty() && filter==ExplorerFilter::All {None}
             else {
                 let Ok(plan)=ExplorerPlan::build(&self.explorer_draft,filter,revision) else{return false;};
-                Some(Arc::new(plan))
+                Some(Arc::new(if filter==ExplorerFilter::Content{plan.with_buffers(self.tabs.content_snapshots())}else{plan}))
             };
         self.explorer_revision=revision;
         self.explorer_plan=plan;
@@ -82,10 +94,21 @@ impl Model {
             ("explorer-all",Text::ExplorerAll,self.explorer_filter_action(ExplorerFilter::All),filter==ExplorerFilter::All),
             ("explorer-folders",Text::ExplorerFolders,self.explorer_filter_action(ExplorerFilter::Folders),filter==ExplorerFilter::Folders),
             ("explorer-files",Text::ExplorerFiles,self.explorer_filter_action(ExplorerFilter::Files),filter==ExplorerFilter::Files),
+            ("explorer-content",Text::ExplorerContent,self.explorer_filter_action(ExplorerFilter::Content),filter==ExplorerFilter::Content),
             ("explorer-clear",Text::ClearFind,self.explorer_clear_action(),false),
             ("explorer-first",Text::ExplorerFirst,self.explorer_edge_action(false),false),
             ("explorer-last",Text::ExplorerLast,self.explorer_edge_action(true),false),
         ].into_iter().map(ControlSpec::from).collect()
+    }
+    pub(super) fn consume_explorer_landing(&mut self,start:usize)->usize{
+        let Some((hit,query))=self.explorer_landing.take()else{return start;};
+        if hit.source!=self.source{return start;}
+        let result=self.tabs.get_mut(self.source).ok_or(EditError::Missing)
+            .and_then(|tab|tab.land_content_hit(hit.line,hit.byte,&query));
+        match result{
+            Ok(())=>(hit.line-1)/PAGE_SIZE*PAGE_SIZE,
+            Err(error)=>{self.notice=Some(Notice::EditRejected(error));start}
+        }
     }
     pub fn reveal_source_action(&self)->Option<Action>{
         if self.display.panel!=Panel::Source||self.display.loading||self.display.error.is_some(){return None;}

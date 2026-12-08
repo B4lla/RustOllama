@@ -157,7 +157,12 @@ impl ReadRequest {
                 diff.as_ref().ok_or_else(|| invalid("diff unavailable"))?.page(self.start)
             }
             ReadStore::Explorer(expanded) => explorer_page(&self.root, expanded, self.start),
-            ReadStore::ExplorerSearch(plan) => plan.page(&self.root,self.start,cancel),
+            ReadStore::ExplorerSearch(plan) => {
+                if plan.filter==crate::ExplorerFilter::Content && plan.content.is_none(){
+                    Arc::make_mut(plan).resolve(&self.root,cancel)?;
+                }
+                plan.page(&self.root,self.start,cancel)
+            },
             ReadStore::Source(..) | ReadStore::History(..) => Err(invalid("request must use dedicated worker")),
         }?;
         check_cancel(cancel)?;

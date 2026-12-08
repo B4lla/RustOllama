@@ -235,6 +235,7 @@ pub enum Action {
     ExplorerClear { revision:u64 },
     ExplorerEdge { revision:u64, start:usize, last:bool },
     ExplorerOpen { revision:u64,start:usize,node:ExplorerNode },
+    ExplorerContentOpen { revision:u64,start:usize,index:usize },
     RevealSource { tab:SourceToken },
     OpenFile { folder: usize, file: usize },
     OpenLargeSource,
@@ -353,6 +354,7 @@ pub struct Model {
     explorer_revision:u64,
     explorer_draft:String,
     explorer_plan:Option<Arc<ExplorerPlan>>,
+    explorer_landing:Option<(explorer::ContentHit,String)>,
     source: Source,
     tabs: Tabs,
     notice: Option<Notice>,
@@ -443,7 +445,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -465,7 +467,7 @@ impl Model {
     /// Returns false for a boundary no-op; errors clear the previous page so
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
-        self.pointer_end();
+         self.pointer_end();
         self.composition_cancel();
         let (panel, start) = match action {
             Action::OpenNavigation=>{
@@ -743,6 +745,16 @@ impl Model {
                 let target=if last{self.explorer_plan.as_ref().map_or_else(||(FOLDER_COUNT+self.expanded.iter().filter(|&&open|open).count()*FILES_PER_FOLDER-1)/PAGE_SIZE*PAGE_SIZE,|p|p.last_start())}else{0};
                 (Panel::Explorer,target)
             }
+            Action::ExplorerContentOpen { revision,start,index }=>{
+                if !self.visible_action(action) || self.display.loading || self.display.start!=start{return false;}
+                let Some(plan)=self.explorer_plan.as_ref().filter(|p|p.revision==revision)else{return false;};
+                let Some(hit)=plan.hit(index).cloned()else{return false;};
+                if !self.tabs.can_open(hit.source){self.notice=Some(Notice::TabLimit);return true;}
+                let query=plan.query.clone();
+                self.source=hit.source;
+                self.explorer_landing=Some((hit,query));
+                (Panel::Source,self.tabs.get(self.source).map_or(0,|t|t.start))
+            }
             Action::ExplorerOpen { revision,start,node } => {
                 if !self.visible_action(action) || self.explorer_plan.as_ref().map(|p|p.revision)!=Some(revision)||self.display.start!=start{return false;}
                 match node{
@@ -855,6 +867,20 @@ impl Model {
             self.diff_focus = None;
             self.diff_context_collapsed = false;
         }
+        if panel!=Panel::Source || refresh || self.explorer_landing.as_ref().is_some_and(|(h,_)|h.source!=self.source){
+            self.explorer_landing=None;
+        }
+        if panel==Panel::Explorer && refresh && self.explorer_filter()==ExplorerFilter::Content{
+            let Some(revision)=self.explorer_revision.checked_add(1)else{
+                self.reads.cancel();self.display=Display::empty(panel,0);self.display.error=Some("revision exhausted".into());return;
+            };
+            let query=self.explorer_plan.as_ref().map_or("",|p|p.query.as_str());
+            if let Ok(plan)=ExplorerPlan::build(query,ExplorerFilter::Content,revision){
+                self.explorer_revision=revision;
+                self.explorer_plan=Some(Arc::new(plan.with_buffers(self.tabs.content_snapshots())));
+                start=0;
+            }
+        }
         if panel == Panel::Explorer {
             if self.explorer_plan.is_some(){self.explorer_result_start=start;}else{self.explorer_start=start;}
         }
@@ -905,6 +931,16 @@ impl Model {
         if panel == Panel::Source && refresh {
             if let Some(tab) = self.tabs.get(self.source) { start = tab.start; }
         }
+        let ready=ready.and_then(|()|{
+            if panel==Panel::Explorer{
+                if let Some(plan)=self.explorer_plan.as_mut(){
+                    if plan.filter==ExplorerFilter::Content && plan.content.is_none(){Arc::make_mut(plan).resolve(&self.root,None)?;}
+                }
+            }
+            if panel==Panel::Source{start=self.consume_explorer_landing(start);}
+            Ok(())
+        });
+        if panel==Panel::Source && ready.is_err(){self.explorer_landing=None;}
         self.display = match ready.and_then(|()| self.load(panel, start)) {
             Ok(page) => page,
             Err(error) => {

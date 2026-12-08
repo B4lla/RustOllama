@@ -45,7 +45,11 @@ impl Model {
                 ReadStore::Chat(index) => self.chat = index,
                 ReadStore::Changes(diff) => self.diff = diff,
                 ReadStore::Terminal(_,index) => self.terminal_index = index,
-                ReadStore::Explorer(_) | ReadStore::ExplorerSearch(_) => {},
+                ReadStore::Explorer(_) => {},
+                ReadStore::ExplorerSearch(plan) => {
+                    if self.explorer_plan.as_ref().map(|p|p.revision)!=Some(plan.revision){return false;}
+                    self.explorer_plan=Some(plan);
+                },
                 ReadStore::Source(..) | ReadStore::History(..) => return false,
             }
         }
@@ -74,6 +78,7 @@ impl Model {
         let panel=page.panel;
         if panel==Panel::Terminal{self.clear_terminal_state();}
         if panel==Panel::Chat{self.chat_selection.reset();self.clear_chat_review();}
+        if panel==Panel::Source{self.explorer_landing=None;}
         true
     }
     pub(super) fn loading_source(source: Source, start: usize) -> Display {
@@ -120,6 +125,7 @@ impl Model {
             return;
         }
         // Only in-memory/unsupported tabs can reach this branch.
+        let start=self.consume_explorer_landing(start);
         self.display = self.source_page(source, start, true)
             .unwrap_or_else(|e| source_error(source, start, e));
         if let Some(tab) = self.tabs.get_mut(source) { tab.start = self.display.start; }
@@ -145,6 +151,7 @@ impl Model {
                 if !self.display.loading || self.source != source || self.display.start != page.start
                     || self.tabs.get(source).map(|t| t.token()) != Some(token) { return false; }
                 if let Some(tab) = self.tabs.get_mut(source) { tab.start = page.start; }
+                self.explorer_landing=None;
                 self.display = page;
             }
             SourceWork::Load { source, expected } => {
@@ -159,7 +166,8 @@ impl Model {
                     observed.and_then(|data| self.tabs.open(source, data)
                         .map_err(|_| io::Error::other("tab limit")))
                 };
-                let start = self.tabs.get(source).map_or(0, |t| t.start);
+                let mut start = self.tabs.get(source).map_or(0, |t| t.start);
+                if ready.is_ok(){start=self.consume_explorer_landing(start);}else{self.explorer_landing=None;}
                 self.display = match ready {
                     Err(error) => source_error(source, start, error),
                     Ok(()) if self.tabs.get(source).is_some_and(|t| matches!(&t.content, Content::Paged)) => page,
