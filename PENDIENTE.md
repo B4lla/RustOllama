@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a chat: reutilización revisada de un mensaje propio como borrador editable, citas de selección visible con rol/índice, confirmación revocable ligada a selección/página/revisión de compositor, copia íntegra del borrador y undo/redo transaccional; movimiento vertical conserva columna preferida. Cinco tests escritos, no ejecutados. Historial intacto; no se envía, edita ni regenera un mensaje histórico.
+- [ ] **Residual de chat:** aceptación de interacción/IME/widget multilinea y scroll/clipboard nativos, varios hilos reales y recuperación durable, edición/regeneración/fork de historial, ensamblado de contexto autorizado y streaming F06/F09/F10/F12. No se simulan proveedores ni conversaciones persistentes.
+
 - [x] F00a editor: observación externa tipada (texto, ausente, grande, no soportado, fallo), retención del buffer local/base, copia de versión observada, revisión revocable y resolución explícita en memoria: conservar local sobre nueva base, aceptar observado o combinar dos spans estrictamente separados. Una copia volátil del local anterior si cambia; no se escribe ni se promete recovery durable. Cinco tests escritos, no ejecutados.
 - [ ] **Cierre de producto editor/workspace:** F04/F04a/F08a y D36/D37: guardado atómico autorizado, coordinación de watcher/revisión/identidad de archivo, reconciliación de conflictos arbitrarios, recuperación durable y protección ante crash. F00a: ejecutar y aceptar candidatos, validar accesibilidad, teclado/clipboard y cierre con datos volátiles. Ver contrato de límites en README.
 

@@ -102,6 +102,7 @@ pub use composer::{Route, ContextRef, ComposerToken, ComposeCommand, MAX_DRAFT_B
 use composer::Composer;
 pub use chat_review::{ChatScope, ChatToken, ChatCommand,ChatSelectionToken,ChatSelectionCommand};
 use chat_review::{ChatReview,ChatSelection};
+pub use model_chat::{ChatReuseMode,ChatReuseToken};
 mod source_index;
 mod viewport;
 pub use viewport::{RowGeometry,row_geometry,virtual_page_width,flat_page_width,ViewportGeometry,ViewportLanding,ScrollIntent,FLAT_ROW_HEIGHT,raw_lines,PageLanding,Landing,SOURCE_ROW_HEIGHT,RAW_HEADER_HEIGHT,RAW_LINE_HEIGHT,RAW_PADDING};
@@ -279,6 +280,7 @@ pub enum Action {
     Visual { revision:u64, command:VisualCommand },
     Context { token:ContextToken, command:ContextCommand },
     Compose { token: ComposerToken, command: ComposeCommand },
+    ReviewChatReuse(ChatReuseToken), ConfirmChatReuse(ChatReuseToken), CancelChatReuse(ChatReuseToken),
     ChatReview { token: ChatToken, command: ChatCommand },
     ChatSelect { token:ChatSelectionToken, command:ChatSelectionCommand },
     ChatEdge { generation: u64, start: usize, last: bool },
@@ -381,6 +383,8 @@ pub struct Model {
     chat_review_generation: u64,
     chat_review_failed: bool,
     chat_selection:ChatSelection,
+    chat_reuse_generation:u64,
+    chat_reuse_review:Option<ChatReuseToken>,
     composer: Composer,
     settings: Settings,
     studio: Studio,
@@ -448,7 +452,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -565,6 +569,9 @@ impl Model {
             Action::Studio { revision,command } => return self.apply_studio(revision,command),
             Action::Settings { revision,command } => return self.apply_settings(revision,command),
             Action::Compose { token,command } => return self.apply_compose(token,command),
+            Action::ReviewChatReuse(token)=>return self.begin_chat_reuse(token),
+            Action::ConfirmChatReuse(token)=>return self.confirm_chat_reuse(token),
+            Action::CancelChatReuse(token)=>return self.cancel_chat_reuse(token),
             Action::Terminal { token,revision,command } => return self.apply_terminal(token,revision,command),
             Action::SetTerminalRecording(recording) if self.display.panel == Panel::Terminal && recording != self.terminal_recording => {
                 self.terminal_recording = recording;
@@ -613,7 +620,9 @@ impl Model {
             Action::ChatReview { token,command } => return self.apply_chat_review(token,command),
             Action::ChatSelect { command,.. } => {
                 if self.chat_selection_action(command)!=Some(action){return false;}
-                return self.chat_selection.apply(command,&self.display.rows);
+                if !self.chat_selection.apply(command,&self.display.rows){return false;}
+                self.chat_reuse_review=None;
+                return true;
             }
             Action::ChatEdge { generation, start, last } => {
                 if self.chat_edge_action(last) != Some(action) || generation != self.chat_generation || start != self.display.start { return false; }
@@ -882,8 +891,8 @@ impl Model {
         if panel==Panel::Settings && (refresh || self.display.panel!=Panel::Settings) { self.settings.reset_view(); }
         if panel!=Panel::Settings&&self.display.panel==Panel::Settings{self.settings.clear_checkpoints();}
         if panel==Panel::Studio && (refresh || self.display.panel!=Panel::Studio) { self.studio.reset_view(); }
-        if panel != Panel::Chat || refresh { self.chat_selection.reset();self.clear_chat_review(); self.composer.dismiss_transient(); }
-        else if start!=self.display.start {self.chat_selection.reset();}
+        if panel != Panel::Chat || refresh { self.chat_selection.reset();self.clear_chat_review(); self.composer.dismiss_transient();self.chat_reuse_review=None; }
+        else if start!=self.display.start {self.chat_selection.reset();self.chat_reuse_review=None;}
         self.diff_view = None;
         self.terminal_view = None;
         if panel != Panel::Terminal || refresh { self.clear_terminal_state(); }

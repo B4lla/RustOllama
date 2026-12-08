@@ -2,7 +2,104 @@
 //! Model remains the single owner and dispatcher; no new state or effects.
 use super::*;
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum ChatReuseMode{EditUser,QuoteSelection}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct ChatReuseToken{
+    pub selection:ChatSelectionToken,
+    pub composer:ComposerToken,
+    pub generation:u64,
+    pub mode:ChatReuseMode,
+}
+
 impl Model {
+    // All candidate text comes from the current accepted visible rows.
+    // No historic mutation, implicit sending or untrusted authority.
+    fn reuse_value(&self,mode:ChatReuseMode)->Option<String>{
+        self.chat_selection_copy_token()?;
+        if self.composer.confirming(){return None;}
+        let count=self.chat_selection.count();
+        let mut selected=self.display.rows.iter().filter(|r|self.chat_selection.contains(r.index));
+        if mode==ChatReuseMode::EditUser{
+            if count!=1{return None;}
+            let msg=selected.next()?.chat.as_ref()?;
+            if msg.role!=ChatRole::User||msg.source.trim().is_empty()||msg.source.len()>MAX_DRAFT_BYTES{return None;}
+            return Some(msg.source.clone());
+        }
+        let mut out=if self.composer.body_text().is_empty(){String::new()}else{"\n\n".into()};
+        let mut seen=0;
+        for row in selected{
+            let msg=row.chat.as_ref()?;
+            if msg.source.len()>MAX_DRAFT_BYTES{return None;}
+            if seen>0{out.push('\n');}
+            let role=match msg.role{ChatRole::User=>"user",ChatRole::Assistant=>"assistant"};
+            out.push_str(&format!("> [{role} #{}]\n",row.index));
+            let body=msg.source.replace("\r\n","\n");
+            for line in body.split('\n'){
+                if out.len().checked_add(line.len())?.checked_add(3)?>MAX_DRAFT_BYTES{return None;}
+                out.push_str("> ");out.push_str(line);out.push('\n');
+            }
+            seen+=1;
+        }
+        (seen==count && seen>0).then_some(out)
+    }
+    fn reuse_candidate(&self,mode:ChatReuseMode)->Option<(String,usize)>{
+        let value=self.reuse_value(mode)?;
+        self.composer.reuse_candidate(&value,mode==ChatReuseMode::EditUser)
+    }
+    fn reuse_token(&self,mode:ChatReuseMode)->Option<ChatReuseToken>{
+        if self.chat_reuse_generation==u64::MAX{return None;}
+        Some(ChatReuseToken{selection:self.chat_selection_copy_token()?,composer:self.composer_token()?,
+            generation:self.chat_reuse_generation,mode})
+    }
+    fn accepted_reuse(&self)->Option<ChatReuseToken>{
+        let token=self.chat_reuse_review?;
+        (self.reuse_token(token.mode)==Some(token)).then_some(token)
+    }
+    pub fn chat_reuse_action(&self,mode:ChatReuseMode)->Option<Action>{
+        if self.accepted_reuse().is_some()||self.chat_reuse_generation>=u64::MAX-1{return None;}
+        self.reuse_candidate(mode)?;
+        Some(Action::ReviewChatReuse(self.reuse_token(mode)?))
+    }
+    pub fn chat_reuse_confirm_action(&self)->Option<Action>{
+        let token=self.accepted_reuse()?;
+        self.reuse_candidate(token.mode)?;
+        Some(Action::ConfirmChatReuse(token))
+    }
+    pub fn chat_reuse_cancel_action(&self)->Option<Action>{
+        Some(Action::CancelChatReuse(self.accepted_reuse()?))
+    }
+    pub(super) fn begin_chat_reuse(&mut self,token:ChatReuseToken)->bool{
+        if self.chat_reuse_action(token.mode)!=Some(Action::ReviewChatReuse(token)){return false;}
+        self.chat_reuse_generation+=1;
+        self.chat_reuse_review=self.reuse_token(token.mode);
+        true
+    }
+    pub(super) fn cancel_chat_reuse(&mut self,token:ChatReuseToken)->bool{
+        if self.chat_reuse_cancel_action()!=Some(Action::CancelChatReuse(token)){return false;}
+        self.chat_reuse_review=None;
+        true
+    }
+    pub(super) fn confirm_chat_reuse(&mut self,token:ChatReuseToken)->bool{
+        if self.chat_reuse_confirm_action()!=Some(Action::ConfirmChatReuse(token)){return false;}
+        let Some(value)=self.reuse_value(token.mode)else{return false;};
+        self.chat_reuse_review=None;
+        self.composer.reuse(&value,token.mode==ChatReuseMode::EditUser)
+    }
+    pub fn compose_copy(&self,token:ComposerToken)->Option<String>{
+        if self.composer_token()!=Some(token)||self.composer.confirming()||self.composer.body_text().is_empty(){return None;}
+        Some(self.composer.body_text().to_owned())
+    }
+    fn reuse_status(&self)->Option<String>{
+        let token=self.accepted_reuse()?;
+        let (candidate,_)=self.reuse_candidate(token.mode)?;
+        let label=match token.mode{ChatReuseMode::EditUser=>Text::ChatReuseEdit,ChatReuseMode::QuoteSelection=>Text::ChatReuseQuote};
+        Some(format!("{} · {} · {} {} → {} {}",
+            self.text(label),self.text(Text::ChatReuseHint),
+            self.composer.body_text().len(),self.text(Text::Bytes),candidate.len(),self.text(Text::Bytes)))
+    }
+
     pub fn chat_mode(&self) -> ChatMode { self.chat_mode }
     pub fn composer_token(&self) -> Option<ComposerToken> {
         self.chat_token()?;
@@ -13,7 +110,11 @@ impl Model {
     pub fn compose_prepared(&self) -> bool { self.composer.prepared() }
     pub fn compose_confirming(&self) -> bool { self.composer.confirming() }
     pub fn compose_excerpt(&self) -> String { self.composer.excerpt() }
-    pub fn compose_status(&self) -> String { self.composer.status(self.locale()) }
+    pub fn compose_status(&self) -> String {
+        let mut status=self.composer.status(self.locale());
+        if let Some(review)=self.reuse_status(){status.push('\n');status.push_str(&review);}
+        status
+    }
     pub fn compose_selected_text(&self, token: ComposerToken) -> Option<String> {
         if self.composer_token()!=Some(token) { return None; }
         self.composer.selected_text().map(str::to_owned)

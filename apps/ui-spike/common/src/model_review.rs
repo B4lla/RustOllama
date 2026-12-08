@@ -142,6 +142,10 @@ impl Model {
             ("chat-clear",Text::ClearFind,self.chat_review_action(ChatCommand::Clear),false),
             ("chat-select-page",Text::ChatSelectPage,self.chat_selection_action(ChatSelectionCommand::SelectPage),false),
             ("chat-clear-selection",Text::ChatClearSelection,self.chat_selection_action(ChatSelectionCommand::Clear),false),
+            ("chat-reuse-edit",Text::ChatReuseEdit,self.chat_reuse_action(ChatReuseMode::EditUser),false),
+            ("chat-reuse-quote",Text::ChatReuseQuote,self.chat_reuse_action(ChatReuseMode::QuoteSelection),false),
+            ("chat-reuse-confirm",Text::ChatReuseConfirm,self.chat_reuse_confirm_action(),false),
+            ("chat-reuse-cancel",Text::CloseCancel,self.chat_reuse_cancel_action(),false),
         ];
         raw.into_iter().map(ControlSpec::from).collect()
     }
@@ -198,9 +202,17 @@ impl Model {
                 }
                 specs
             },
-            Panel::Chat=>self.chat_selection_copy_token().map(|token|CopySpec{
-                id:"chat-copy-selected",label:Text::ChatCopySelection,token:ReviewCopy::Chat(token)
-            }).into_iter().collect(),
+            Panel::Chat=>{
+                let mut specs=self.chat_selection_copy_token().map(|token|CopySpec{
+                    id:"chat-copy-selected",label:Text::ChatCopySelection,token:ReviewCopy::Chat(token)
+                }).into_iter().collect::<Vec<_>>();
+                if let Some(token)=self.composer_token(){
+                    if !self.composer.confirming()&&!self.composer.body_text().is_empty(){
+                        specs.push(CopySpec{id:"chat-copy-draft",label:Text::ChatCopyDraft,token:ReviewCopy::Draft(token)});
+                    }
+                }
+                specs
+            },
             Panel::Changes=>{
                 let mut specs=self.diff_copy_token().map(|token|CopySpec{
                     id:"diff-copy-page",label:Text::DiffCopyPage,token:ReviewCopy::Diff(token)
@@ -228,6 +240,7 @@ impl Model {
             ReviewCopy::Document(token,original)=>self.document_copy(token,original),
             ReviewCopy::ObservedDocument(token)=>self.observed_document_copy(token),
             ReviewCopy::RecoveryDocument(token)=>self.recovery_document_copy(token),
+            ReviewCopy::Draft(token)=>self.compose_copy(token),
         }
     }
     pub fn diff_status(&self) -> String {

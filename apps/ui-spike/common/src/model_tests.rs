@@ -1852,6 +1852,87 @@
     }
 
     #[test]
+    fn chat_reuse_edit_and_quote_do_not_change_original_history()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let fixture=format!("{}\n{}\n",serde_json::json!({"id":0,"role":"user","text":"old user\r\nline"}),serde_json::json!({"id":1,"role":"assistant","text":"answer"}));
+        fs::write(root.join("messages.jsonl"),&fixture)?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("private draft")));
+        assert!(m.dispatch(m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("pick"))?));
+        assert!(m.dispatch(m.chat_reuse_action(ChatReuseMode::EditUser).ok_or_else(||invalid("review"))?));
+        assert_eq!(m.composer.body_text(),"private draft");
+        let confirm=m.chat_reuse_confirm_action().ok_or_else(||invalid("confirm"))?;
+        assert!(m.dispatch(confirm));assert!(!m.dispatch(confirm));
+        assert_eq!(m.composer.body_text(),"old user\nline");
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert_eq!(m.review_copy(ReviewCopy::Draft(token)).as_deref(),Some("old user\nline"));
+        assert!(m.dispatch(m.compose_action(ComposeCommand::Undo).ok_or_else(||invalid("undo"))?));
+        assert!(m.compose_copy(token).is_none());
+        assert_eq!(m.composer.body_text(),"private draft");
+        assert!(m.dispatch(m.chat_pick(1).and_then(|c|c.action).ok_or_else(||invalid("pick"))?));
+        assert!(m.chat_reuse_action(ChatReuseMode::EditUser).is_none());
+        assert!(m.dispatch(m.chat_reuse_action(ChatReuseMode::QuoteSelection).ok_or_else(||invalid("review"))?));
+        assert!(m.dispatch(m.chat_reuse_confirm_action().ok_or_else(||invalid("confirm"))?));
+        assert_eq!(m.composer.body_text(),"private draft\n\n> [user #0]\n> old user\n> line\n\n> [assistant #1]\n> answer\n");
+        assert_eq!(fs::read_to_string(root.join("messages.jsonl"))?,fixture);
+        assert_eq!(m.display.rows[0].chat.as_ref().map(|m|m.source.as_str()),Some("old user\r\nline"));
+        assert_eq!(m.display.rows.len(),2);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_reuse_reviews_revoked_by_cancel_draft_selection_and_refresh()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("messages.jsonl"),"{\"id\":0,\"role\":\"user\",\"text\":\"fixture\"}\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.dispatch(m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("pick"))?));
+        let review=m.chat_reuse_action(ChatReuseMode::EditUser).ok_or_else(||invalid("review"))?;
+        assert!(m.dispatch(review));
+        let confirm=m.chat_reuse_confirm_action().ok_or_else(||invalid("confirm"))?;
+        assert!(m.dispatch(m.chat_reuse_cancel_action().ok_or_else(||invalid("cancel"))?));
+        assert!(!m.dispatch(confirm));assert!(!m.dispatch(review));
+        assert!(m.dispatch(m.chat_reuse_action(ChatReuseMode::EditUser).ok_or_else(||invalid("review"))?));
+        let confirm=m.chat_reuse_confirm_action().ok_or_else(||invalid("confirm"))?;
+        let token=m.composer_token().ok_or_else(||invalid("composer"))?;
+        assert!(m.compose_key(token,Key::Insert("new")));
+        assert!(!m.dispatch(confirm));
+        assert!(m.dispatch(m.chat_reuse_action(ChatReuseMode::EditUser).ok_or_else(||invalid("review"))?));
+        let confirm=m.chat_reuse_confirm_action().ok_or_else(||invalid("confirm"))?;
+        assert!(m.dispatch(m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("deselect"))?));
+        assert!(!m.dispatch(confirm));
+        assert!(m.dispatch(m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("pick"))?));
+        assert!(m.dispatch(m.chat_reuse_action(ChatReuseMode::EditUser).ok_or_else(||invalid("review"))?));
+        let confirm=m.chat_reuse_confirm_action().ok_or_else(||invalid("confirm"))?;
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.dispatch(confirm));
+        assert_eq!(m.composer.body_text(),"new");
+        Ok(())
+    }
+
+    #[test]
+    fn chat_reuse_rejects_assistant_edit_and_over_budget_quotes()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let body="x".repeat(MAX_DRAFT_BYTES);
+        fs::write(root.join("messages.jsonl"),format!("{}\n",serde_json::json!({"id":0,"role":"assistant","text":body})))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Chat)));
+        assert!(m.dispatch(m.chat_pick(0).and_then(|c|c.action).ok_or_else(||invalid("pick"))?));
+        assert!(m.chat_reuse_action(ChatReuseMode::EditUser).is_none());
+        assert!(m.chat_reuse_action(ChatReuseMode::QuoteSelection).is_none());
+        assert!(m.composer.body_text().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn composer_checkpoint_never_serializes_draft() -> io::Result<()> {
         let temp=tempfile::tempdir()?;
         let root=temp.path().join("fixture");

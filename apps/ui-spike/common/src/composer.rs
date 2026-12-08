@@ -50,6 +50,7 @@ pub(crate) struct Composer {
     revision: u64,
     prepared: bool,
     confirm_clear: bool,
+    preferred_column: Option<usize>,
 }
 impl Composer {
     pub(crate) fn from_body(body:&str)->Self {
@@ -85,7 +86,7 @@ impl Composer {
         self.revision=next;
         true
     }
-    fn invalidate(&mut self) { self.prepared=false; self.confirm_clear=false; self.context_plan.invalidate(self.context); }
+    fn invalidate(&mut self) { self.preferred_column=None; self.prepared=false; self.confirm_clear=false; self.context_plan.invalidate(self.context); }
     pub fn dismiss_transient(&mut self) {
         if self.prepared || self.confirm_clear {
             // Exhaustion fails closed for future commands, even after dismissal.
@@ -137,23 +138,39 @@ impl Composer {
         }
         true
     }
-    fn replace(&mut self, range: Range<usize>, value: &str) -> bool {
+    fn candidate(&self, range: Range<usize>, value: &str) -> Option<(String,usize)> {
         // The size guard precedes allocation, including on clipboard paste.
         if range.start>range.end || self.draft.text.get(range.clone()).is_none()
             || value.len()>MAX_DRAFT_BYTES
-            || self.draft.text.len()-range.len()+value.len()>MAX_DRAFT_BYTES { return false; }
+            || self.draft.text.len()-range.len()+value.len()>MAX_DRAFT_BYTES { return None; }
         // Normalize platform CRLF only, reject lone CR and other controls.
         let value=value.replace("\r\n","\n");
-        if value.chars().any(|c| c.is_control() && !matches!(c,'\n'|'\t')) { return false; }
+        if value.chars().any(|c| c.is_control() && !matches!(c,'\n'|'\t')) { return None; }
         let mut next=self.draft.text.clone();
         let at=range.start+value.len();
         next.replace_range(range,&value);
-        if next.split('\n').count()>MAX_DRAFT_LINES || next==self.draft.text || !self.advance() { return false; }
+        if next.split('\n').count()>MAX_DRAFT_LINES || next==self.draft.text { return None; }
         let at=unicode::ceil(&next,at);
+        Some((next,at))
+    }
+    fn replace(&mut self,range:Range<usize>,value:&str)->bool{
+        let Some((next,at))=self.candidate(range,value)else{return false;};
+        if !self.advance(){return false;}
         Self::push(&mut self.undo,std::mem::replace(&mut self.draft,Draft { text:next,selection:Selection::collapsed(at) }));
         self.redo.clear();
         self.invalidate();
         true
+    }
+    pub(crate) fn reuse_candidate(&self,value:&str,replace:bool)->Option<(String,usize)>{
+        if self.confirm_clear || self.revision==u64::MAX{return None;}
+        let end=self.draft.text.len();
+        let range=if replace{0..end}else{end..end};
+        self.candidate(range,value)
+    }
+    pub(crate) fn reuse(&mut self,value:&str,replace:bool)->bool{
+        if self.reuse_candidate(value,replace).is_none(){return false;}
+        let end=self.draft.text.len();
+        self.replace(if replace{0..end}else{end..end},value)
     }
     pub fn selected_text(&self) -> Option<&str> {
         if self.confirm_clear { return None; }
@@ -177,14 +194,19 @@ impl Composer {
             Key::Redo => self.apply(ComposeCommand::Redo),
             Key::Escape => self.apply(ComposeCommand::BackToDraft),
             Key::Move(motion,extend) => {
-                let next=sel.moved(&self.draft.text,motion,extend);
+                let mut preferred=self.preferred_column;
+                let next=if matches!(motion,crate::Motion::Up|crate::Motion::Down|crate::Motion::PageUp|crate::Motion::PageDown){
+                    crate::input::vertical_move(sel,&self.draft.text,motion,extend,&mut preferred)
+                }else{preferred=None;sel.moved(&self.draft.text,motion,extend)};
                 if next==sel || !self.advance() { return false; }
+                self.preferred_column=preferred;
                 self.draft.selection=next;
                 true
             }
             Key::SelectAll => {
                 let next=Selection { anchor:0,head:self.draft.text.len() };
                 if next==sel || !self.advance() { return false; }
+                self.preferred_column=None;
                 self.draft.selection=next;
                 true
             }
@@ -234,6 +256,43 @@ mod tests {
         assert!(c.key(Key::Redo));
         assert_eq!(c.draft.text,"a\nb");
     }
+    #[test]
+    fn reuse_preserves_route_and_history_and_is_one_undo(){
+        let mut c=Composer::default();
+        assert!(c.key(Key::Insert("old draft")));
+        assert!(c.apply(ComposeCommand::Route(Route::Local)));
+        assert!(c.apply(ComposeCommand::ToggleContext(ContextRef::Changes)));
+        assert!(c.apply(ComposeCommand::Prepare));
+        assert_eq!(c.reuse_candidate("edited\r\nbody",true).map(|p|p.0).as_deref(),Some("edited\nbody"));
+        assert!(c.reuse("edited\r\nbody",true));
+        assert!(!c.prepared());
+        assert_eq!(c.route(),Route::Local);
+        assert!(c.has_context(ContextRef::Changes));
+        assert!(c.apply(ComposeCommand::Undo));
+        assert_eq!(c.body_text(),"old draft");
+        assert!(c.apply(ComposeCommand::Redo));
+        assert_eq!(c.body_text(),"edited\nbody");
+        let revision=c.revision();
+        assert!(!c.reuse(&"x".repeat(MAX_DRAFT_BYTES),false));
+        assert_eq!(revision,c.revision());
+        assert_eq!(c.body_text(),"edited\nbody");
+    }
+
+    #[test]
+    fn vertical_movement_keeps_preferred_column_after_short_line(){
+        let mut c=Composer::default();
+        assert!(c.key(Key::Insert("abcdef\nx\nabcdef")));
+        assert!(c.key(Key::Move(Motion::DocumentStart,false)));
+        for _ in 0..5{assert!(c.key(Key::Move(Motion::Right,false)));}
+        assert!(c.key(Key::Move(Motion::Down,false)));
+        assert!(c.key(Key::Move(Motion::Down,false)));
+        assert_eq!(c.draft.selection.head,14);
+        assert!(c.key(Key::Move(Motion::Left,false)));
+        assert!(c.key(Key::Move(Motion::Up,false)));
+        assert!(c.key(Key::Move(Motion::Up,false)));
+        assert_eq!(c.draft.selection.head,4);
+    }
+
     #[test]
     fn preparation_requires_explicit_route_and_nonblank_draft() {
         let mut c=Composer::default();

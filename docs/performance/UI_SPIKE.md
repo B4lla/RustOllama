@@ -42,3 +42,5 @@ Tras modularizar el modelo común, validar resolución de nombres/visibilidad y 
 Medir acceso a páginas de buffers editables densos en saltos de línea, coste de reconstrucción de offsets en edición/undo/redo y memoria adicional por pestaña. Comparar plegado y navegación sin contar filas ocultas como renderizadas.
 
 Comparar el número de spans proyectados antes/después de fusionar estilos iguales y verificar visualmente literales prefijados, decimales, graphemes, búsqueda y caret. No confundir menor fragmentación estática con throughput medido.
+
+- Chat: revisar reutilización del mensaje propio y citas de selección, revocación, límites sin truncar, undo/redo, copia completa del borrador y navegación vertical. Sin modificar historial ni envío real.
