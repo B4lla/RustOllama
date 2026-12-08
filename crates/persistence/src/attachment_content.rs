@@ -1,7 +1,8 @@
 //! Offline physical attachment and exact text-range consumers.
-use crate::{Instance,PreferenceScope,Result,StoreError,CasObject,CasNamespace,CasPhysicalLimits,VerifiedBlob,AttachmentDraft,AttachmentDerivative,AttachmentMedia,DerivativeKind,RetrievalChunk,RetrievalDraft,RetrievalHead,MAX_CAS_INLINE_BYTES};
+use crate::{Instance,PreferenceScope,Result,StoreError,CasObject,CasNamespace,CasPhysicalLimits,VerifiedBlob,AttachmentDraft,AttachmentDerivative,AttachmentMedia,DerivativeKind,RetrievalChunk,RetrievalDraft,RetrievalHead,RetrievalPage,WorkspaceSnapshot,MAX_CAS_INLINE_BYTES};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
-use crate::scheduled_jobs::{int,owner};
+use crate::scheduled_jobs::{int,uint,owner};
+use crate::revision_metadata::current_workspace_snapshot_on;
 use crate::physical_cas::put_physical_ref_on;
 use sha2::{Digest,Sha256};
 use std::{io::Read,fs::File,path::Path};
@@ -84,34 +85,44 @@ impl Instance {
     pub async fn read_attachment_content(&self,uid:u32,scope:&PreferenceScope,attachment:&str,derivative:Option<&str>,expected_hash:[u8;32],max_bytes:u64)->Result<Vec<u8>>{
         let (r,h)=self.attachment_blob(uid,scope,attachment,derivative,false).await?;
         if h!=expected_hash{return Err(StoreError::RetrievalTransition);}
-        self.read_cas_bytes(uid,scope,&object(&r),h,max_bytes).await
+        self.read_attachment_cas_bytes(uid,scope,&object(&r),h,max_bytes).await
     }
-    async fn current_attachment_workspace_hash(&self,uid:u32,scope:&PreferenceScope)->Result<[u8;32]>{
-        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,scope).await?;let (kind,id)=scope.parts();
-        let row:Option<Vec<u8>>=sqlx::query_scalar("SELECT r.manifest_hash FROM owner_preference_scope s JOIN workspace_revision r ON r.owner_id=s.owner_id AND r.workspace_id=s.workspace_id WHERE s.owner_id=? AND s.kind=? AND s.id=? AND s.live=1 ORDER BY r.epoch DESC,r.seq DESC LIMIT 1")
-            .bind(&owner).bind(kind).bind(id).fetch_optional(&mut *tx).await?;
-        let hash=decode_hash(row.ok_or(StoreError::RetrievalTransition)?)?;tx.commit().await?;Ok(hash)
-    }
-    /// Deterministic complete line chunks, current workspace manifest hash.
+    /// Deterministic complete line chunks, exact current workspace snapshot.
     /// No semantic index or filesystem snapshot verification.
-    pub async fn index_attachment_text(&mut self,uid:u32,scope:&PreferenceScope,source:&str,attachment:&str,derivative:Option<&str>,expected:u64,workspace_hash:[u8;32],max_bytes:u64,max_chunk_bytes:u64,now:u64)->Result<RetrievalHead>{
-        if !valid_id(source)||self.current_attachment_workspace_hash(uid,scope).await?!=workspace_hash{return Err(StoreError::RetrievalTransition);}
+    pub async fn index_attachment_text(&mut self,uid:u32,scope:&PreferenceScope,source:&str,attachment:&str,derivative:Option<&str>,expected:u64,snapshot:&WorkspaceSnapshot,max_bytes:u64,max_chunk_bytes:u64,now:u64)->Result<RetrievalHead>{
+        if !valid_id(source)||self.current_workspace_snapshot(uid,scope).await?.as_ref()!=Some(snapshot){return Err(StoreError::RetrievalTransition);}
         let (r,h)=self.attachment_blob(uid,scope,attachment,derivative,true).await?;
-        let data=self.read_cas_bytes(uid,scope,&object(&r),h,max_bytes).await?;
-        let d=RetrievalDraft{source_id:source.into(),attachment_id:attachment.into(),derivative_id:derivative.map(str::to_owned),source_hash:h,workspace_revision_hash:workspace_hash,bytes:data.len() as u64,chunks:chunks(&data,max_chunk_bytes)?};
-        self.append_retrieval_source(uid,scope,expected,&d,now).await
+        let data=self.read_attachment_cas_bytes(uid,scope,&object(&r),h,max_bytes).await?;
+        let d=RetrievalDraft{source_id:source.into(),attachment_id:attachment.into(),derivative_id:derivative.map(str::to_owned),source_hash:h,workspace_revision_hash:snapshot.manifest_hash,bytes:data.len() as u64,chunks:chunks(&data,max_chunk_bytes)?};
+        self.append_bound_retrieval_source(uid,scope,expected,&d,now,snapshot).await
+    }
+    /// Only physically indexed, latest, nonrevoked sources bound to the exact
+    /// current workspace. No arbitrary metadata-only or historical fallback.
+    pub async fn list_bound_retrieval_sources(&self,uid:u32,scope:&PreferenceScope,snapshot:&WorkspaceSnapshot,after:Option<&str>,limit:u32)->Result<RetrievalPage>{
+        if !scope_ok(scope)||!(1..=64).contains(&limit)||after.is_some_and(|s|!valid_id(s)){return Err(StoreError::RetrievalTransition);}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,scope).await?;let (kind,id)=scope.parts();
+        if current_workspace_snapshot_on(&mut tx,&owner,scope).await?.as_ref()!=Some(snapshot){return Err(StoreError::RetrievalTransition);}
+        let rows:Vec<(String,i64,Vec<u8>,i64)>=sqlx::query_as("SELECT source_id,revision_no,source_hash,bytes FROM retrieval_bound_current_source WHERE owner_id=? AND scope_kind=? AND scope_id=? AND workspace_id=? AND workspace_revision_id=? AND workspace_revision_hash=? AND source_id>? ORDER BY source_id LIMIT ?")
+            .bind(&owner).bind(kind).bind(id).bind(&snapshot.workspace_id).bind(&snapshot.head.id).bind(snapshot.manifest_hash.as_slice()).bind(after.unwrap_or("")).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
+        let mut records=Vec::new();
+        for (source_id,revision,hash,bytes) in rows{
+            if !valid_id(&source_id)||revision<=0{return Err(StoreError::Integrity);}
+            records.push(RetrievalHead{source_id,revision:uint(revision)?,source_hash:decode_hash(hash)?,workspace_revision_hash:snapshot.manifest_hash,bytes:uint(bytes)?});
+        }
+        let next=if records.len()>limit as usize{let _=records.pop();Some(records.last().ok_or(StoreError::Integrity)?.source_id.clone())}else{None};
+        tx.commit().await?;Ok(RetrievalPage{records,next})
     }
     pub async fn read_indexed_text_chunk(&self,uid:u32,scope:&PreferenceScope,head:&RetrievalHead,ordinal:u64,max_source_bytes:u64)->Result<String>{
-        if ordinal==0||self.current_attachment_workspace_hash(uid,scope).await?!=head.workspace_revision_hash{return Err(StoreError::RetrievalTransition);}
+        if ordinal==0{return Err(StoreError::RetrievalTransition);}
         let page=self.list_retrieval_chunks(uid,scope,head,ordinal-1,1).await?;
         let chunk=page.records.first().ok_or(StoreError::RetrievalTransition)?;
         let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,scope).await?;let (kind,id)=scope.parts();
-        let row:Option<(String,Option<String>)>=sqlx::query_as("SELECT attachment_id,derivative_id FROM retrieval_source_revision WHERE owner_id=? AND scope_kind=? AND scope_id=? AND source_id=? AND revision_no=?")
-            .bind(&owner).bind(kind).bind(id).bind(&head.source_id).bind(int(head.revision)?).fetch_optional(&mut *tx).await?;
+        let row:Option<(String,Option<String>)>=sqlx::query_as("SELECT r.attachment_id,r.derivative_id FROM retrieval_source_revision r JOIN retrieval_bound_current_source c USING(owner_id,scope_kind,scope_id,source_id,revision_no) WHERE r.owner_id=? AND r.scope_kind=? AND r.scope_id=? AND r.source_id=? AND r.revision_no=? AND r.source_hash=? AND r.workspace_revision_hash=? AND r.bytes=?")
+            .bind(&owner).bind(kind).bind(id).bind(&head.source_id).bind(int(head.revision)?).bind(head.source_hash.as_slice()).bind(head.workspace_revision_hash.as_slice()).bind(int(head.bytes)?).fetch_optional(&mut *tx).await?;
         let (a,d)=row.ok_or(StoreError::RetrievalTransition)?;tx.commit().await?;
         let (r,h)=self.attachment_blob(uid,scope,&a,d.as_deref(),true).await?;
         if h!=head.source_hash{return Err(StoreError::RetrievalTransition);}
-        let data=self.read_cas_bytes(uid,scope,&object(&r),h,max_source_bytes).await?;
+        let data=self.read_attachment_cas_bytes(uid,scope,&object(&r),h,max_source_bytes).await?;
         if data.len() as u64!=head.bytes{return Err(StoreError::AttachmentContent);}
         let start=usize::try_from(chunk.start_byte).map_err(|_|StoreError::AttachmentContent)?;
         let end=usize::try_from(chunk.end_byte).map_err(|_|StoreError::AttachmentContent)?;

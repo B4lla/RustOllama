@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–27 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–28 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -99,6 +99,7 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 26, name: "test_job", columns: &["owner_id", "job_id", "project_id", "profile_id", "profile_revision", "workspace_id", "revision_id", "idempotency_key", "created_ms", "deadline_ms"] },
     TableSpec { since: 26, name: "test_job_attempt", columns: &["owner_id", "job_id", "attempt_id", "lease_id", "snapshot_id", "environment_hash", "os", "arch", "reserved_ms"] },
     TableSpec { since: 26, name: "test_job_event", columns: &["owner_id", "job_id", "seq", "state", "recorded_ms", "evidence_hash"] },
+    TableSpec { since: 28, name: "retrieval_workspace_binding", columns: &["owner_id", "scope_kind", "scope_id", "source_id", "revision_no", "workspace_id", "workspace_revision_id"] },
     TableSpec { since: 27, name: "model_weight_binding", columns: &["owner_id", "model_id", "revision_no", "scope_kind", "scope_id", "namespace", "weights_ref", "weights_hash", "weights_bytes", "bound_ms"] },
     TableSpec { since: 26, name: "test_job_result", columns: &["owner_id", "job_id", "project_id", "scope_kind", "namespace", "result_ref", "result_hash", "exit_code", "duration_ms", "recorded_ms"] },
 ];
@@ -543,6 +544,11 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (27, "trigger", "model_weight_binding_no_update"),
     (27, "trigger", "model_weight_binding_no_delete"),
     (27, "trigger", "model_weight_binding_retain_ref"),
+    (28, "table", "retrieval_workspace_binding"),
+    (28, "trigger", "retrieval_workspace_binding_birth"),
+    (28, "trigger", "retrieval_workspace_binding_no_update"),
+    (28, "trigger", "retrieval_workspace_binding_no_delete"),
+    (28, "view", "retrieval_bound_current_source"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

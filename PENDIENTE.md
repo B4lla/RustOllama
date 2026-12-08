@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.68: retención de pesos CAS por revisión (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.69: índices y políticas ligados a revisión exacta (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.69 F09/F04b/F05: snapshot de workspace exacto (ID/epoch/seq/hash), v28 vínculo durable de índice físico con FK y vista de cabezas vigentes, indexado y sello atómicos, inventario/lectura con invalidación aun si el hash no cambia, reindexado explícito de legacy; lectura CAS directa de namespace attachment bloqueada, API de adjuntos revalida revocación. Hash de política efectiva v2 ligado a identidad de workspace; revisiones antiguas de aprobación quedan stale. Cuatro tests Rust nuevos escritos, no ejecutados (ADR-071).
+- [ ] Residual: no migrar automáticamente índices legacy, no inferir permiso del snapshot o hash, sin revocación de copias ya exportadas ni alias en otros namespaces/scopes. Falta integración de contexto F07 (lineage autorizado de adjuntos), FTS/embeddings, MIME/extractor real, tokenizer, grants, IPC, cache y purge, GC/backup cifrado. APIs metadata-only conservadas y no habilitan lectura de chunks físicos. No aceptación de fases.
+- [ ] Validación 0.0.69: Rust/SQLx, matriz legacy v1–27, locks, regresiones y revisión de consumidores de la API index_attachment_text (ahora snapshot exacto), reconciliar PR #2/#4 y SHA256SUMS global. Ver ADR-071 y docs/evidence/f09-workspace-binding/closure.md.
 
 - [x] 0.0.68 F03: migración v27, vínculo inmutable revisión/pesos CAS exacto con FK y trigger de retención independiente del pin, import atómico y verificación estricta; adopción offline explícita de revisiones legacy con digest de manifest, rehash físico y comparación de metadata GGUF sobre el mismo handle. Tres tests Rust nuevos escritos, no ejecutados (ADR-070).
 - [ ] F03 restante: no inferir vínculos legacy ni validar tensor/runtime; revisar casos de refs ya perdidas, autenticación, handles runtime, cuotas, GC, cifrado/backup y migración del laboratorio. El vínculo conserva todas las revisiones históricas, aun sin tag; no habilita borrado ni autoriza acceso.

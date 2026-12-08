@@ -71,3 +71,37 @@ async fn legacy_hash_and_wrong_scope_fail_closed()->TestResult{
     assert!(db.record_evaluated_tool_intent(UID,&external).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn same_manifest_workspace_epoch_invalidates_approved_review()->TestResult{
+    use ai_domain::{ProjectId,WorkspaceId};
+    let dir=tempfile::tempdir()?;
+    #[cfg(unix)] { use std::{fs,os::unix::fs::PermissionsExt};fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?; }
+    let mut db=Instance::initialize(dir.path()).await?;
+    let owner=OwnerId::parse("alice")?;let w=WorkspaceId::parse("w")?;
+    let project=ProjectId::parse("project")?;let chat=ConversationId::parse("chat")?;
+    let session=SessionId::parse("session")?;
+    db.bind_local_owner(UID,&owner).await?;
+    db.create_workspace(UID,&w).await?;db.create_project(UID,&project,&w).await?;
+    db.create_conversation(UID,&chat,100).await?;db.bind_conversation_project(UID,&chat,&project).await?;
+    db.create_session(UID,&session,&chat,101).await?;
+    db.append_session_start(UID,&session,&RunEvent::new(RunEventInput{owner,run:RunId::parse("run")?,correlation:CorrelationId::parse("corr")?,version:Version::V1,sequence:1,created_ms:102,timestamp_ms:103,origin:Origin::Local,state:RunState::Queued})?).await?;
+    let scope=PreferenceScope::Workspace(w.clone());let s=PreferenceScope::Session(session.clone());
+    let artifact=ScheduleArtifact{id:"manifest".into(),hash:HASH};
+    db.record_cas_reference(UID,&scope,&CasObject{namespace:CasNamespace::Revision,id:artifact.id.clone()},BlobMetadata{hash:HASH,bytes:10,committed_ms:104},104,false).await?;
+    let h1=db.append_workspace_revision(UID,&w,None,"r1",false,&artifact,105).await?;
+    db.record_effective_tool_policy(UID,&s,0,&[rule("allow",PolicyDecision::Allow,None)],106).await?;
+    let mut d=intent("a")?;
+    let p1=db.evaluate_tool_policy(UID,&session,d.action,d.target_hash,110).await?;
+    d.policy_hash=p1.hash;d.workspace_revision=p1.workspace_revision;
+    assert_eq!(d.workspace_revision,Some(HASH));
+    db.record_evaluated_tool_intent(UID,&d).await?;
+    db.record_evaluated_tool_decision(UID,&d,&decision("approval",DeclaredDecision::Approved)).await?;
+    assert_eq!(db.tool_review_readiness(UID,&d,121).await?,ReviewReadiness::DeclaredApproval);
+    let h2=db.append_workspace_revision(UID,&w,Some(&h1),"r2",true,&artifact,122).await?;
+    assert_eq!(h2.epoch,2);
+    let p2=db.evaluate_tool_policy(UID,&session,d.action,d.target_hash,123).await?;
+    assert_eq!(p2.workspace_revision,p1.workspace_revision);assert_ne!(p2.hash,p1.hash);
+    assert_eq!(db.tool_review_readiness(UID,&d,123).await?,ReviewReadiness::Stale);
+    db.close().await;Ok(())
+}

@@ -4,6 +4,7 @@
 use crate::{Instance,PreferenceScope,Result,StoreError,ToolAction,PolicyDecision,ToolPolicyRule,ToolIntent,ToolDecision,DeclaredDecision};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
+use crate::revision_metadata::current_workspace_snapshot_on;
 use crate::tool_intent_metadata::{exact_intent,validate_intent};
 use ai_domain::SessionId;
 use ai_tool_broker::{Decision,restrict};
@@ -39,17 +40,16 @@ async fn evaluate_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,a
     let (workspace,project):(Option<String>,Option<String>)=sqlx::query_as("SELECT workspace_id,project_id FROM owner_preference_scope WHERE owner_id=? AND kind=3 AND id=? AND live=1")
         .bind(&owner).bind(session.as_str()).fetch_one(&mut **tx).await?;
     if workspace.is_some()!=project.is_some(){return Err(StoreError::Integrity);}
-    let workspace_revision=if let Some(w)=&workspace{
-        let hash:Option<Vec<u8>>=sqlx::query_scalar("SELECT manifest_hash FROM workspace_revision WHERE owner_id=? AND workspace_id=? ORDER BY epoch DESC,seq DESC LIMIT 1").bind(&owner).bind(w).fetch_optional(&mut **tx).await?;
-        // Bound project without a workspace head cannot be used for review.
-        Some(decode_hash(hash.ok_or(StoreError::AuthorityTransition)?)?)
+    let snapshot=if workspace.is_some(){
+        Some(current_workspace_snapshot_on(tx,&owner,&scope).await?.ok_or(StoreError::AuthorityTransition)?)
     }else{None};
+    let workspace_revision=snapshot.as_ref().map(|s|s.manifest_hash);
     let mut scopes=vec![(0_i64,"global".to_owned())];
     if let Some(w)=workspace {scopes.push((1,w));}
     if let Some(p)=project {scopes.push((2,p));}
     scopes.push((3,session.as_str().to_owned()));
     let mut layers=Vec::new();let mut restriction=Decision::Allow;let mut selected=None;
-    let mut h=Sha256::new();feed(&mut h,b"rust-ai/effective-policy/v1");feed(&mut h,owner.as_bytes());feed(&mut h,session.as_str().as_bytes());
+    let mut h=Sha256::new();feed(&mut h,b"rust-ai/effective-policy/v2");feed(&mut h,owner.as_bytes());feed(&mut h,session.as_str().as_bytes());
     for (kind,id) in scopes{
         let live:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM owner_preference_scope WHERE owner_id=? AND kind=? AND id=? AND live=1)").bind(&owner).bind(kind).bind(&id).fetch_one(&mut **tx).await?;
         if live!=1{return Err(StoreError::InvalidScope);}
@@ -77,7 +77,7 @@ async fn evaluate_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,a
     // Sensitive actions always require individual review even under allow.
     if action!=ToolAction::Read{effective=restrict(effective,Decision::Ask);}
     feed(&mut h,action.as_str().as_bytes());feed(&mut h,&target);
-    match workspace_revision{Some(v)=>{feed(&mut h,&[1]);feed(&mut h,&v);},None=>feed(&mut h,&[0])}
+    match snapshot{Some(s)=>{feed(&mut h,&[1]);feed(&mut h,s.workspace_id.as_bytes());feed(&mut h,s.head.id.as_bytes());feed(&mut h,&s.head.epoch.to_le_bytes());feed(&mut h,&s.head.sequence.to_le_bytes());feed(&mut h,&s.manifest_hash);},None=>feed(&mut h,&[0])}
     Ok(EffectivePolicy{decision:decision(effective),hash:h.finalize().into(),layers,workspace_revision})
 }
 impl Instance {

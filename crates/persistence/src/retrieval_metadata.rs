@@ -3,6 +3,8 @@
 use crate::{Instance,PreferenceScope,Result,ScheduleArtifact,StoreError};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
+use crate::WorkspaceSnapshot;
+use crate::revision_metadata::current_workspace_snapshot_on;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum AttachmentMedia { Text,Code,Log,Pdf,Image,Binary }
@@ -78,11 +80,24 @@ impl Instance {
     /// Immutable source revision, ordered nonoverlapping ranges and seal commit
     /// together. Host supplied hashes and coordinates remain unverified.
     pub async fn append_retrieval_source(&mut self,uid:u32,scope:&PreferenceScope,expected:u64,d:&RetrievalDraft,now:u64)->Result<RetrievalHead> {
+        self.append_retrieval_source_on(uid,scope,expected,d,now,None).await
+    }
+    /// Physical index consumer only. The exact workspace is checked and
+    /// persisted in the same transaction as the source, chunks and seal.
+    pub(super) async fn append_bound_retrieval_source(&mut self,uid:u32,scope:&PreferenceScope,expected:u64,d:&RetrievalDraft,now:u64,snapshot:&WorkspaceSnapshot)->Result<RetrievalHead>{
+        self.append_retrieval_source_on(uid,scope,expected,d,now,Some(snapshot)).await
+    }
+    async fn append_retrieval_source_on(&mut self,uid:u32,scope:&PreferenceScope,expected:u64,d:&RetrievalDraft,now:u64,snapshot:Option<&WorkspaceSnapshot>)->Result<RetrievalHead>{
         if !scope_ok(scope) { return Err(StoreError::RetrievalTransition); }
         validate_source(d)?;
         let mut tx=self.pool.begin().await?;
         let owner=owner(&mut tx,uid,scope).await?;
         let (kind,id)=scope.parts();
+        if let Some(s)=snapshot{
+            if s.manifest_hash!=d.workspace_revision_hash||current_workspace_snapshot_on(&mut tx,&owner,scope).await?.as_ref()!=Some(s){
+                return Err(StoreError::RetrievalTransition);
+            }
+        }
         let current:i64=sqlx::query_scalar("SELECT coalesce(max(revision_no),0) FROM retrieval_source_revision WHERE owner_id=? AND scope_kind=? AND scope_id=? AND source_id=?")
             .bind(&owner).bind(kind).bind(id).bind(&d.source_id).fetch_one(&mut *tx).await?;
         if current!=int(expected)? { return Err(StoreError::RetrievalTransition); }
@@ -98,6 +113,10 @@ impl Instance {
         }
         sqlx::query("INSERT INTO retrieval_source_seal(owner_id,scope_kind,scope_id,source_id,revision_no,sealed_ms,chunk_count) VALUES(?,?,?,?,?,?,?)")
             .bind(&owner).bind(kind).bind(id).bind(&d.source_id).bind(next).bind(now).bind(d.chunks.len() as i64).execute(&mut *tx).await?;
+        if let Some(s)=snapshot{
+            sqlx::query("INSERT INTO retrieval_workspace_binding(owner_id,scope_kind,scope_id,source_id,revision_no,workspace_id,workspace_revision_id) VALUES(?,?,?,?,?,?,?)")
+                .bind(&owner).bind(kind).bind(id).bind(&d.source_id).bind(next).bind(&s.workspace_id).bind(&s.head.id).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(RetrievalHead{source_id:d.source_id.clone(),revision:uint(next)?,source_hash:d.source_hash,workspace_revision_hash:d.workspace_revision_hash,bytes:d.bytes})
     }

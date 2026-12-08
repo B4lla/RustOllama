@@ -17,6 +17,20 @@ pub struct ModelTagRecord { pub version:u64,pub target:Option<ModelTagTarget>,pu
 pub struct ModelTagPage { pub records:Vec<ModelTagRecord>,pub next:Option<u64> }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct WorkspaceHead { pub id:String,pub epoch:u64,pub sequence:u64 }
+/// Exact workspace revision, including identity even if bytes are unchanged.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct WorkspaceSnapshot { pub workspace_id:String,pub head:WorkspaceHead,pub manifest_hash:[u8;32] }
+
+pub(super) async fn current_workspace_snapshot_on(tx:&mut sqlx::Transaction<'_,sqlx::Sqlite>,owner:&str,scope:&PreferenceScope)->Result<Option<WorkspaceSnapshot>>{
+    let (kind,id)=scope.parts();
+    let row:Option<(String,String,i64,i64,Vec<u8>)>=sqlx::query_as("SELECT w.workspace_id,w.revision_id,w.epoch,w.seq,w.manifest_hash FROM owner_preference_scope s JOIN workspace_revision w ON w.owner_id=s.owner_id AND w.workspace_id=s.workspace_id WHERE s.owner_id=? AND s.kind=? AND s.id=? AND s.live=1 ORDER BY w.epoch DESC,w.seq DESC LIMIT 1")
+        .bind(owner).bind(kind).bind(id).fetch_optional(&mut **tx).await?;
+    row.map(|(workspace_id,rev,epoch,seq,hash)|{
+        if !valid_id(&workspace_id){return Err(StoreError::Integrity);}
+        Ok(WorkspaceSnapshot{workspace_id,head:read_head(rev,epoch,seq)?,manifest_hash:decode_hash(hash)?})
+    }).transpose()
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct WorkspaceRevisionRecord { pub head:WorkspaceHead,pub parent:Option<String>,pub created_ms:u64,pub manifest:ScheduleArtifact }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -42,6 +56,13 @@ fn read_tag(version:i64,model:Option<String>,revision:Option<i64>,at:i64)->Resul
     Ok(ModelTagRecord{version:uint(version)?,target,recorded_ms:uint(at)?})
 }
 impl Instance {
+    pub async fn current_workspace_snapshot(&self,uid:u32,scope:&PreferenceScope)->Result<Option<WorkspaceSnapshot>>{
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,scope).await?;
+        let result=current_workspace_snapshot_on(&mut tx,&owner,scope).await?;
+        tx.commit().await?;Ok(result)
+    }
+
     /// Append exactly after the observed model revision (0 creates identity).
     /// Manifest must already exist as global model CAS metadata.
     pub async fn append_model_revision(&mut self,uid:u32,model:&str,expected:u64,manifest:&ScheduleArtifact,now:u64)->Result<u64> {

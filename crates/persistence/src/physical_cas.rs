@@ -249,6 +249,16 @@ impl Instance {
     /// have been checked. Larger artifacts need a separate leased streaming
     /// consumer; no unverified output, raw file path or runtime handle.
     pub async fn read_cas_bytes(&self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected_hash:[u8;32],max_bytes:u64)->Result<Vec<u8>> {
+        // Attachment payloads must pass the attachment/derivative identity
+        // and revocation check, never just a raw CAS reference.
+        if o.namespace==crate::CasNamespace::Attachment{return Err(StoreError::RetrievalTransition);}
+        self.read_scoped_cas_bytes(uid,scope,o,expected_hash,max_bytes).await
+    }
+    pub(super) async fn read_attachment_cas_bytes(&self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected_hash:[u8;32],max_bytes:u64)->Result<Vec<u8>>{
+        if o.namespace!=crate::CasNamespace::Attachment{return Err(StoreError::RetrievalTransition);}
+        self.read_scoped_cas_bytes(uid,scope,o,expected_hash,max_bytes).await
+    }
+    async fn read_scoped_cas_bytes(&self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected_hash:[u8;32],max_bytes:u64)->Result<Vec<u8>> {
         let (hash,bytes)=self.scoped_blob(uid,scope,o,expected_hash).await?;
         if bytes>max_bytes||bytes>MAX_CAS_INLINE_BYTES{return Err(StoreError::CasLimit);}
         let l=layout(&self.directory,false)?.ok_or(StoreError::CasBlobMissing)?;
