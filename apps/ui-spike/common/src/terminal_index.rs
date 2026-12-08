@@ -19,9 +19,19 @@ pub struct TerminalCopyToken {
     pub selection_revision: Option<u64>,
 }
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum TerminalExportKind{Recording,MatchingLines}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct TerminalExportToken{
+    pub page:TerminalToken,
+    pub kind:TerminalExportKind,
+    pub search:Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TerminalCommand {
     First, Last, ClearSelection, ToggleRange, SelectPage, ClearSearch,
+    ToggleLineInput, GoToLine { line:usize },
     Step { search: u64, selected: usize, forward: bool },
     Row { index: usize, selected: bool, matched: bool },
 }
@@ -61,6 +71,24 @@ impl TerminalIndex {
     pub fn count(&self) -> usize { self.lines.len() }
     pub fn last_start(&self) -> usize { self.count().saturating_sub(1)/PAGE_SIZE*PAGE_SIZE }
     pub fn plain(&self) -> &str { &self.plain }
+    /// Export each matched physical line once, in source order. No ANSI.
+    pub fn copy_matching(&self,lines:&[usize])->Option<String>{
+        if lines.is_empty()||lines.len()>self.count(){return None;}
+        let mut bytes=0usize;
+        let mut prev=0;
+        for &line in lines{
+            if line<=prev{return None;}
+            let span=&self.lines.get(line.checked_sub(1)?)?.plain;
+            bytes=bytes.checked_add(span.len())?;
+            if bytes as u64>MAX_FILE_BYTES{return None;}
+            prev=line;
+        }
+        let mut result=String::with_capacity(bytes);
+        for &line in lines{
+            result.push_str(self.plain.get(self.lines.get(line-1)?.plain.clone())?);
+        }
+        Some(result)
+    }
     pub fn copy(&self, first: usize, end: usize) -> Option<&str> {
         if first == end && first == 0 && self.lines.is_empty() { return Some(""); }
         if first >= end { return None; }
@@ -108,6 +136,13 @@ mod tests {
         assert!(TerminalIndex::parse(format!("{}\x1b[2J\n","ok\n".repeat(100)),None).is_err());
         assert!(TerminalIndex::parse("ok\n".into(),Some(&AtomicBool::new(true))).is_err());
         assert!(TerminalIndex::parse("x\n".repeat(TERMINAL_LINES+1),None).is_err());
+    }
+    #[test]
+    fn matching_export_uses_physical_ids_without_duplicates()->io::Result<()>{
+        let i=TerminalIndex::parse("\x1b[38:5:10mone needle needle\r\nskip\n\x1b[0mthree needle".into(),None)?;
+        assert_eq!(i.copy_matching(&[1,3]).as_deref(),Some("one needle needle\r\nthree needle"));
+        for ids in [&[][..],&[0],&[1,1],&[3,1],&[4]]{assert!(i.copy_matching(ids).is_none());}
+        Ok(())
     }
     #[test]
     fn empty_rows_and_empty_file_are_distinct_and_bounded() -> io::Result<()> {

@@ -14,6 +14,8 @@ impl Model {
         self.terminal_view = None;
         self.clear_terminal_search();
         self.terminal_draft.clear();
+        self.terminal_line_input=None;
+        self.terminal_line_focus=None;
         self.reset_terminal_selection();
     }
     pub(super) fn reset_terminal_selection(&mut self){
@@ -64,11 +66,31 @@ impl Model {
             format!("{} ({}–{})",b-a+1,a+1,b+1));
         format!("{}: {count} · {}: {selected}", self.text(Text::Rows),self.text(Text::TerminalSelected))
     }
-    pub fn terminal_draft(&self) -> &str { &self.terminal_draft }
+    pub fn terminal_draft(&self) -> &str {
+        self.terminal_line_input.as_deref().unwrap_or(&self.terminal_draft)
+    }
+    pub fn terminal_line_mode(&self)->bool{self.terminal_line_input.is_some()}
+    pub fn terminal_input_hint(&self)->Text{
+        if self.terminal_line_mode(){Text::TerminalLineHint}else{Text::TerminalSearchHint}
+    }
+    pub fn terminal_line_action(&self)->Option<Action>{
+        let line=self.terminal_line_input.as_ref()?.parse::<usize>().ok()?;
+        self.terminal_action(TerminalCommand::GoToLine{line})
+    }
     pub fn terminal_search_status(&self) -> String {
         if matches!(self.history_pending, Some(HistoryKey::Terminal(..))) { return self.text(Text::HistorySearching).into(); }
         if self.terminal_search_failed { return self.text(Text::ChatSearchFailed).into(); }
-        self.terminal_search.as_ref().map_or_else(String::new,|s| s.status_for(self.locale()))
+        let mut status=self.terminal_search.as_ref().map_or_else(String::new,|s|
+            format!("{} · {}: {}",s.status_for(self.locale()),self.text(Text::TerminalMatchingLines),s.matching_lines.len()));
+        if let Some(line)=self.terminal_line_focus{
+            if !status.is_empty(){status.push_str(" · ");}
+            status.push_str(&format!("{} {}",self.text(Text::Line),line+1));
+        }
+        if self.terminal_line_input.as_ref().is_some_and(|s|!s.is_empty())&&self.terminal_line_action().is_none(){
+            if !status.is_empty(){status.push_str(" · ");}
+            status.push_str(self.text(Text::TerminalInvalidLine));
+        }
+        status
     }
     pub(super) fn clear_terminal_search(&mut self) {
         if matches!(self.history_pending, Some(HistoryKey::Terminal(..))) { self.cancel_history_search(); }
@@ -77,7 +99,7 @@ impl Model {
     }
     pub fn terminal_focus_row(&self) -> Option<usize> {
         self.terminal_token()?;
-        let line = self.terminal_search.as_ref()?.current()?.line.checked_sub(1)?;
+        let line = self.terminal_line_focus.or_else(||self.terminal_search.as_ref()?.current()?.line.checked_sub(1))?;
         self.presentation_display().rows.iter().position(|r| r.index == line)
     }
     pub fn terminal_copy_token(&self, selection: bool) -> Option<TerminalCopyToken> {
@@ -93,11 +115,35 @@ impl Model {
         let (start,end) = token.selection.map_or((token.page.start,token.page.start+PAGE_SIZE),|(a,b)| (a,b+1));
         index.copy(start,end.min(index.count())).map(str::to_owned)
     }
+    pub fn terminal_export_token(&self,kind:TerminalExportKind)->Option<TerminalExportToken>{
+        let page=self.terminal_token()?;
+        let index=self.terminal_index.as_ref()?;
+        let search=match kind{
+            TerminalExportKind::Recording=>{if index.plain().is_empty(){return None;}None}
+            TerminalExportKind::MatchingLines=>{
+                let search=self.terminal_search.as_ref()?;
+                if search.matching_lines.is_empty(){return None;}
+                Some(search.generation)
+            }
+        };
+        Some(TerminalExportToken{page,kind,search})
+    }
+    pub fn terminal_export(&self,token:TerminalExportToken)->Option<String>{
+        if self.terminal_export_token(token.kind)!=Some(token){return None;}
+        let index=self.terminal_index.as_ref()?;
+        match token.kind{
+            TerminalExportKind::Recording=>Some(index.plain().to_owned()),
+            TerminalExportKind::MatchingLines=>index.copy_matching(&self.terminal_search.as_ref()?.matching_lines),
+        }
+    }
     pub fn terminal_action(&self, command: TerminalCommand) -> Option<Action> {
         let token = self.terminal_token()?;
         let index = self.terminal_index.as_ref()?;
         if self.terminal_selection_revision==u64::MAX{return None;}
         let enabled = match command {
+            TerminalCommand::ToggleLineInput=>index.count()>0,
+            TerminalCommand::GoToLine{line}=>line>0 && line<=index.count()
+                && self.terminal_line_input.as_ref().and_then(|s|s.parse::<usize>().ok())==Some(line),
             TerminalCommand::First => token.start != 0,
             TerminalCommand::Last => token.start != index.last_start(),
             TerminalCommand::ClearSelection => self.terminal_selection.is_some(),
@@ -123,6 +169,8 @@ impl Model {
         if self.terminal_token() != Some(token) { return Err(EditError::Stale); }
         search::Search::validate_query(query)?;
         let generation = self.terminal_search_generation.checked_add(1).ok_or(EditError::Limit)?;
+        self.terminal_line_focus=None;
+        self.terminal_line_input=None;
         let index = Arc::clone(self.terminal_index.as_ref().ok_or(EditError::Missing)?);
         self.clear_terminal_search();
         self.terminal_search_generation = generation;
@@ -143,6 +191,8 @@ impl Model {
         Ok(())
     }
     pub(super) fn accept_terminal_search(&mut self, result: search::Search) {
+        self.terminal_line_focus=None;
+        self.terminal_line_input=None;
         let target = result.current().map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE);
         self.terminal_search = Some(result);
         if let Some(start) = target.filter(|&start| start != self.display.start) {
@@ -151,10 +201,36 @@ impl Model {
     }
     pub fn terminal_key(&mut self, token: TerminalToken, key: Key<'_>) -> bool {
         if self.terminal_token() != Some(token) { return false; }
+        if key==Key::Line || (key==Key::Find && self.terminal_line_mode()){
+            if (key==Key::Line)==self.terminal_line_mode(){return false;}
+            return self.terminal_action(TerminalCommand::ToggleLineInput).is_some_and(|action|self.dispatch(action));
+        }
+        if self.terminal_line_mode(){
+            match key{
+                Key::Insert(value)|Key::Paste(value)=>{
+                    let Some(draft)=self.terminal_line_input.as_mut()else{return false;};
+                    if value.is_empty()||!value.bytes().all(|b|b.is_ascii_digit())||draft.len().saturating_add(value.len())>10{return false;}
+                    let Some(next)=self.terminal_selection_revision.checked_add(1)else{return false;};
+                    draft.push_str(value);self.terminal_selection_revision=next;
+                    self.rebuild_terminal_view();return true;
+                }
+                Key::Backspace=>{
+                    let Some(draft)=self.terminal_line_input.as_mut()else{return false;};
+                    if draft.is_empty(){return false;}
+                    let Some(next)=self.terminal_selection_revision.checked_add(1)else{return false;};
+                    let _=draft.pop();self.terminal_selection_revision=next;
+                    self.rebuild_terminal_view();return true;
+                }
+                Key::Enter=>return self.terminal_line_action().is_some_and(|action|self.dispatch(action)),
+                Key::Escape=>return self.terminal_action(TerminalCommand::ToggleLineInput).is_some_and(|action|self.dispatch(action)),
+                _=>return false,
+            }
+        }
         match key {
             Key::Insert(value) | Key::Paste(value) => {
                 if value.chars().any(char::is_control) || self.terminal_draft.len().saturating_add(value.len()) > MAX_QUERY_BYTES { return false; }
                 self.terminal_draft.push_str(value);
+                self.terminal_line_focus=None;
                 self.clear_terminal_search();
                 self.rebuild_terminal_view();
             }
@@ -162,6 +238,7 @@ impl Model {
                 if self.terminal_draft.is_empty() { return false; }
                 let start = unicode::previous(&self.terminal_draft,self.terminal_draft.len());
                 self.terminal_draft.truncate(start);
+                self.terminal_line_focus=None;
                 self.clear_terminal_search();
                 self.rebuild_terminal_view();
             }
@@ -170,18 +247,30 @@ impl Model {
                 if query.is_empty() { self.clear_terminal_search(); self.rebuild_terminal_view(); }
                 else { let _ = self.terminal_find(token,&query); }
             }
-            Key::Escape => { self.terminal_draft.clear(); self.clear_terminal_search(); self.rebuild_terminal_view(); }
+            Key::Escape => { self.terminal_draft.clear(); self.terminal_line_focus=None; self.clear_terminal_search(); self.rebuild_terminal_view(); }
             _ => return false,
         }
         true
     }
     pub(super) fn apply_terminal(&mut self, token: TerminalToken, revision:u64, command: TerminalCommand) -> bool {
         if self.terminal_action(command) != Some(Action::Terminal { token,revision,command }) { return false; }
-        if matches!(command,TerminalCommand::ClearSelection|TerminalCommand::ToggleRange|TerminalCommand::SelectPage|TerminalCommand::Row{..}){
+        if matches!(command,TerminalCommand::ClearSelection|TerminalCommand::ToggleRange|TerminalCommand::SelectPage|TerminalCommand::Row{..}|TerminalCommand::ToggleLineInput|TerminalCommand::GoToLine{..}){
             let Some(next)=self.terminal_selection_revision.checked_add(1)else{return false;};
             self.terminal_selection_revision=next;
         }
         let target = match command {
+            TerminalCommand::ToggleLineInput=>{
+                if self.terminal_line_input.take().is_none(){
+                    if matches!(self.history_pending,Some(HistoryKey::Terminal(..))){self.cancel_history_search();}
+                    self.terminal_line_input=Some(String::new());
+                }
+                None
+            }
+            TerminalCommand::GoToLine{line}=>{
+                self.terminal_line_input=None;
+                self.terminal_line_focus=Some(line-1);
+                Some((line-1)/PAGE_SIZE*PAGE_SIZE)
+            }
             TerminalCommand::First => Some(0),
             TerminalCommand::Last => self.terminal_index.as_deref().map(TerminalIndex::last_start),
             TerminalCommand::ClearSelection => { self.terminal_selection = None; None }
@@ -190,10 +279,13 @@ impl Model {
                 self.terminal_selection=self.display.rows.first().zip(self.display.rows.last()).map(|(a,b)|(a.index,b.index));
                 None
             }
-            TerminalCommand::ClearSearch => { self.clear_terminal_search(); self.terminal_draft.clear(); None }
-            TerminalCommand::Step { forward,.. } => self.terminal_search.as_mut().and_then(|s| s.step(forward))
-                .map(|m| (m.line-1)/PAGE_SIZE*PAGE_SIZE),
+            TerminalCommand::ClearSearch => { self.clear_terminal_search(); self.terminal_draft.clear(); self.terminal_line_focus=None; None }
+            TerminalCommand::Step { forward,.. } => {
+                self.terminal_line_focus=None;self.terminal_line_input=None;
+                self.terminal_search.as_mut().and_then(|s|s.step(forward)).map(|m|(m.line-1)/PAGE_SIZE*PAGE_SIZE)
+            },
             TerminalCommand::Row { index,.. } => {
+                self.terminal_line_focus=None;
                 let anchor = if self.terminal_extend { self.terminal_selection.map_or(index,|(a,_)| a) } else { index };
                 self.terminal_selection = Some((anchor,index)); None
             }

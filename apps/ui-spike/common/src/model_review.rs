@@ -164,6 +164,8 @@ impl Model {
             ("terminal-prev-match",Text::PreviousMatch,self.terminal_step(false),false),
             ("terminal-next-match",Text::NextMatch,self.terminal_step(true),false),
             ("terminal-clear-search",Text::ClearFind,self.terminal_action(TerminalCommand::ClearSearch),false),
+            ("terminal-line-mode",Text::GoToLine,self.terminal_action(TerminalCommand::ToggleLineInput),self.terminal_line_mode()),
+            ("terminal-line-go",Text::TerminalJump,self.terminal_line_action(),false),
         ];
         raw.into_iter().map(ControlSpec::from).collect()
     }
@@ -224,9 +226,18 @@ impl Model {
                 }
                 specs
             },
-            Panel::Terminal=>[("terminal-copy-page",Text::TerminalCopyPage,false),
-                ("terminal-copy-selection",Text::TerminalCopySelection,true)].into_iter().filter_map(|(id,label,selection)|
-                    self.terminal_copy_token(selection).map(|token|CopySpec{id,label,token:ReviewCopy::Terminal(token)})).collect(),
+            Panel::Terminal=>{
+                let mut specs=[("terminal-copy-page",Text::TerminalCopyPage,false),
+                    ("terminal-copy-selection",Text::TerminalCopySelection,true)].into_iter().filter_map(|(id,label,selection)|
+                    self.terminal_copy_token(selection).map(|token|CopySpec{id,label,token:ReviewCopy::Terminal(token)})).collect::<Vec<_>>();
+                for (id,label,kind) in [("terminal-copy-recording",Text::TerminalCopyRecording,TerminalExportKind::Recording),
+                    ("terminal-copy-matching",Text::TerminalCopyMatching,TerminalExportKind::MatchingLines)]{
+                    if let Some(token)=self.terminal_export_token(kind){
+                        specs.push(CopySpec{id,label,token:ReviewCopy::TerminalExport(token)});
+                    }
+                }
+                specs
+            },
             _=>Vec::new(),
         }
     }
@@ -241,6 +252,7 @@ impl Model {
             ReviewCopy::ObservedDocument(token)=>self.observed_document_copy(token),
             ReviewCopy::RecoveryDocument(token)=>self.recovery_document_copy(token),
             ReviewCopy::Draft(token)=>self.compose_copy(token),
+            ReviewCopy::TerminalExport(token)=>self.terminal_export(token),
         }
     }
     pub fn diff_status(&self) -> String {

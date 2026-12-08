@@ -810,7 +810,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         |spec|*spec,move |spec|review_copy_control(spec,ui),
     ).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64));
     let terminal_search = v_stack((
-        label(move || model.with(|m| m.text(Text::TerminalSearchHint))),
+        label(move || model.with(|m| m.text(m.terminal_input_hint()))),
         label(move || model.with(|m| format!("{}│",m.terminal_draft()))),
     )).keyboard_navigable().on_event(EventListener::KeyDown,move |event| editor_event(event,ui,false))
         .style(move |s| {

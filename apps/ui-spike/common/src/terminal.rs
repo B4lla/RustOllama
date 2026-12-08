@@ -69,40 +69,59 @@ fn basic(n: u16) -> TerminalColor {
         _ => TerminalColor::Indexed(n as u8),
     }
 }
-fn extended(params: &[u16], i: &mut usize) -> io::Result<TerminalColor> {
-    let get = |n: usize| params.get(n).copied().and_then(|v| u8::try_from(v).ok())
-        .ok_or_else(|| invalid("invalid extended SGR color"));
-    match params.get(*i+1) {
-        Some(5) => { let c = TerminalColor::Indexed(get(*i+2)?); *i += 2; Ok(c) }
-        Some(2) => { let c = TerminalColor::Rgb(get(*i+2)?,get(*i+3)?,get(*i+4)?); *i += 4; Ok(c) }
-        _ => Err(invalid("unsupported extended SGR color")),
+fn numeric(s:&str)->io::Result<u16>{
+    if s.is_empty(){return Ok(0);}
+    if !s.bytes().all(|b|b.is_ascii_digit()){return Err(invalid("invalid SGR number"));}
+    s.parse::<u16>().map_err(|_|invalid("invalid SGR number"))
+}
+fn component(s:&str)->io::Result<u8>{
+    if s.is_empty(){return Err(invalid("missing SGR color component"));}
+    u8::try_from(numeric(s)?).map_err(|_|invalid("invalid extended SGR color"))
+}
+fn extended(params:&[&str],i:&mut usize)->io::Result<TerminalColor>{
+    let get=|n:usize|params.get(n).ok_or_else(||invalid("missing SGR component")).and_then(|s|component(s));
+    let mode=params.get(*i+1).ok_or_else(||invalid("missing SGR mode")).and_then(|s|numeric(s))?;
+    match mode{
+        5=>{let c=TerminalColor::Indexed(get(*i+2)?);*i+=2;Ok(c)}
+        2=>{let c=TerminalColor::Rgb(get(*i+2)?,get(*i+3)?,get(*i+4)?);*i+=4;Ok(c)}
+        _=>Err(invalid("unsupported extended SGR color")),
     }
 }
-fn apply(style: &mut TerminalStyle, code: &str) -> io::Result<()> {
-    if code.len() > MAX_ESCAPE_BYTES { return Err(invalid("SGR escape budget")); }
-    let params = code.split(';').map(|s| {
-        if s.is_empty() { return Ok(0); }
-        if !s.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid("invalid SGR number")); }
-        s.parse::<u16>().map_err(|_| invalid("invalid SGR number"))
-    }).collect::<io::Result<Vec<_>>>()?;
-    if params.len() > MAX_PARAMS { return Err(invalid("SGR parameter budget")); }
-    let mut i = 0;
-    while i < params.len() {
-        match params[i] {
-            0 => *style = TerminalStyle::default(),
-            1 => style.bold = true, 3 => style.italic = true, 4 => style.underline = true, 7 => style.inverse = true,
-            22 => style.bold = false, 23 => style.italic = false, 24 => style.underline = false, 27 => style.inverse = false,
-            n @ 30..=37 => style.color = basic(n-30),
-            39 => style.color = TerminalColor::Default,
-            n @ 40..=47 => style.background = basic(n-40),
-            49 => style.background = TerminalColor::Default,
-            n @ 90..=97 => style.color = TerminalColor::Indexed((n-90+8) as u8),
-            n @ 100..=107 => style.background = TerminalColor::Indexed((n-100+8) as u8),
-            38 => style.color = extended(&params,&mut i)?,
-            48 => style.background = extended(&params,&mut i)?,
-            _ => return Err(invalid("unsupported fixture SGR")),
+fn apply_group(style:&mut TerminalStyle,group:&str)->io::Result<()>{
+    let fields=group.split(':').collect::<Vec<_>>();
+    let color=match fields.as_slice(){
+        ["38"|"48","5",n]=>TerminalColor::Indexed(component(n)?),
+        ["38"|"48","2",r,g,b]=>TerminalColor::Rgb(component(r)?,component(g)?,component(b)?),
+        ["38"|"48","2",""|"0",r,g,b]=>TerminalColor::Rgb(component(r)?,component(g)?,component(b)?),
+        ["4","0"]=>{style.underline=false;return Ok(());}
+        ["4","1"]=>{style.underline=true;return Ok(());}
+        _=>return Err(invalid("unsupported colon SGR group")),
+    };
+    if fields[0]=="38"{style.color=color;}else{style.background=color;}
+    Ok(())
+}
+fn apply(style:&mut TerminalStyle,code:&str)->io::Result<()>{
+    if code.len()>MAX_ESCAPE_BYTES{return Err(invalid("SGR escape budget"));}
+    if code.bytes().filter(|b|matches!(*b,b';'|b':')).count()+1>MAX_PARAMS{return Err(invalid("SGR parameter budget"));}
+    let params=code.split(';').collect::<Vec<_>>();
+    let mut i=0;
+    while i<params.len(){
+        if params[i].contains(':'){apply_group(style,params[i])?;i+=1;continue;}
+        match numeric(params[i])?{
+            0=>*style=TerminalStyle::default(),
+            1=>style.bold=true,3=>style.italic=true,4=>style.underline=true,7=>style.inverse=true,
+            22=>style.bold=false,23=>style.italic=false,24=>style.underline=false,27=>style.inverse=false,
+            n @ 30..=37=>style.color=basic(n-30),
+            39=>style.color=TerminalColor::Default,
+            n @ 40..=47=>style.background=basic(n-40),
+            49=>style.background=TerminalColor::Default,
+            n @ 90..=97=>style.color=TerminalColor::Indexed((n-90+8) as u8),
+            n @ 100..=107=>style.background=TerminalColor::Indexed((n-100+8) as u8),
+            38=>style.color=extended(&params,&mut i)?,
+            48=>style.background=extended(&params,&mut i)?,
+            _=>return Err(invalid("unsupported fixture SGR")),
         }
-        i += 1;
+        i+=1;
     }
     Ok(())
 }
@@ -177,6 +196,20 @@ mod tests {
         assert!(parse(&"\x1b[32ma\x1b[0mb".repeat(MAX_SPANS / 2 + 1)).is_err());
         assert!(parse(&"\x1b[0m".repeat(MAX_SGR + 1)).is_err());
         assert!(parse(&"a".repeat(MAX_LINE_BYTES + 1)).is_err());
+    }
+    #[test]
+    fn colon_sgr_colors_are_atomic_and_compatible_with_semicolon_groups()->io::Result<()>{
+        let spans=parse("\x1b[1;38:2::12:34:56;48:5:201;4:1mA\x1b[38:2:0:1:2:3;4:0mB\x1b[0m")?;
+        assert_eq!(spans[0].style.color,TerminalColor::Rgb(12,34,56));
+        assert_eq!(spans[0].style.background,TerminalColor::Indexed(201));
+        assert!(spans[0].style.bold&&spans[0].style.underline);
+        assert_eq!(spans[1].style.color,TerminalColor::Rgb(1,2,3));
+        assert!(!spans[1].style.underline);
+        for bad in ["\x1b[38:2:1:1:2:3m","\x1b[38:2::1::3m","\x1b[38;2;38:5:4m",
+            "\x1b[38:5:256m","\x1b[4:3m","\x1b[38:5:4:5m","\x1b[38;5;m"]{
+            assert!(parse_state(bad,TerminalStyle::default()).is_err());
+        }
+        Ok(())
     }
     #[test]
     fn combined_colors_flags_and_partial_resets() -> io::Result<()> {

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a terminal de registros: índice de todas las líneas coincidentes independiente de 1024 offsets navegables, copia exacta sin ANSI del registro completo y de líneas coincidentes únicas, salto físico por número con foco, rango y búsqueda preservados, cancelación latest-only y revisión de generación. SGR colon de colores indexados/RGB y subgrupo de subrayado básico con rechazo de grupos inválidos/controles no soportados. Seis tests escritos, no ejecutados.
+- [ ] **Cierre residual terminal:** validar renderizado/scroll/teclado/clipboard, límites y cancelación de ambos candidatos. Es playback de registros acotados, no emulador VT ni terminal conectada a proceso; F04a/F06/F07 requieren PTY/ConPTY, streaming, backpressure, resize, señales, aislamiento, autorización y evidencia Windows/Linux. No se ejecutan comandos ni se aceptan OSC/CSI ajenas a SGR. F00a abierto.
+
 - [x] F00a chat: reutilización revisada de un mensaje propio como borrador editable, citas de selección visible con rol/índice, confirmación revocable ligada a selección/página/revisión de compositor, copia íntegra del borrador y undo/redo transaccional; movimiento vertical conserva columna preferida. Cinco tests escritos, no ejecutados. Historial intacto; no se envía, edita ni regenera un mensaje histórico.
 - [ ] **Residual de chat:** aceptación de interacción/IME/widget multilinea y scroll/clipboard nativos, varios hilos reales y recuperación durable, edición/regeneración/fork de historial, ensamblado de contexto autorizado y streaming F06/F09/F10/F12. No se simulan proveedores ni conversaciones persistentes.
 

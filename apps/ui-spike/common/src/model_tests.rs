@@ -169,6 +169,101 @@
         Ok(())
     }
     #[test]
+    fn terminal_export_all_matching_lines_beyond_navigation_cap_and_tokens()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let matching="needle needle\r\n".repeat(MAX_MATCHES+2);
+        let raw=format!("\x1b[38:5:10m{matching}\x1b[0mskip\nneedle");
+        fs::write(root.join("terminal.ansi"),&raw)?;
+        fs::write(root.join("terminal-build.ansi"),"build\n")?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        let token=m.terminal_token().ok_or_else(||invalid("terminal"))?;
+        let full=m.terminal_export_token(TerminalExportKind::Recording).ok_or_else(||invalid("export"))?;
+        assert_eq!(m.terminal_export(full),Some(format!("{matching}skip\nneedle")));
+        m.terminal_find(token,"needle").map_err(|_|invalid("find"))?;
+        let export=m.terminal_export_token(TerminalExportKind::MatchingLines).ok_or_else(||invalid("matches"))?;
+        assert_eq!(m.review_copy(ReviewCopy::TerminalExport(export)),Some(format!("{matching}needle")));
+        assert!(m.dispatch(m.terminal_action(TerminalCommand::Last).ok_or_else(||invalid("last"))?));
+        assert!(m.terminal_export(export).is_none());
+        let last=m.presentation_display().rows.last().ok_or_else(||invalid("row"))?;
+        assert!(matches!(last.action,Some(Action::Terminal{command:TerminalCommand::Row{matched:true,..},..})));
+        let export=m.terminal_export_token(TerminalExportKind::MatchingLines).ok_or_else(||invalid("matches"))?;
+        assert!(m.dispatch(m.terminal_action(TerminalCommand::ClearSearch).ok_or_else(||invalid("clear"))?));
+        assert!(m.terminal_export(export).is_none());
+        let full=m.terminal_export_token(TerminalExportKind::Recording).ok_or_else(||invalid("export"))?;
+        assert!(m.dispatch(Action::SetTerminalRecording(TerminalRecording::Build)));
+        assert!(m.terminal_export(full).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_line_jump_is_guarded_and_preserves_search_and_cross_page_range()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),"needle\n".repeat(205))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        let token=m.terminal_token().ok_or_else(||invalid("terminal"))?;
+        m.terminal_find(token,"needle").map_err(|_|invalid("find"))?;
+        assert!(m.dispatch(m.presentation_display().rows[0].action.ok_or_else(||invalid("row"))?));
+        assert!(m.dispatch(m.terminal_action(TerminalCommand::ToggleRange).ok_or_else(||invalid("range"))?));
+        assert!(m.terminal_key(token,Key::Line));
+        assert!(!m.terminal_key(token,Key::Insert("x")));
+        assert!(m.terminal_key(token,Key::Insert("204")));
+        let stale=m.terminal_line_action().ok_or_else(||invalid("jump"))?;
+        assert!(m.terminal_key(token,Key::Backspace));
+        assert!(!m.dispatch(stale));
+        assert!(m.terminal_key(token,Key::Insert("4")));
+        assert!(!m.dispatch(stale));
+        assert!(m.dispatch(m.terminal_line_action().ok_or_else(||invalid("jump"))?));
+        assert_eq!(m.display.start,200);
+        assert_eq!(m.terminal_focus_row(),Some(3));
+        assert_eq!(m.terminal_bounds(),Some((0,0)));
+        assert!(m.terminal_export_token(TerminalExportKind::MatchingLines).is_some());
+        assert!(m.dispatch(m.presentation_display().rows[3].action.ok_or_else(||invalid("row"))?));
+        assert_eq!(m.terminal_bounds(),Some((0,203)));
+        let token=m.terminal_token().ok_or_else(||invalid("terminal"))?;
+        assert!(m.terminal_key(token,Key::Line));
+        assert!(m.terminal_key(token,Key::Insert("206")));
+        assert!(m.terminal_line_action().is_none());
+        assert!(!m.terminal_key(token,Key::Enter));
+        assert!(m.terminal_key(token,Key::Escape));
+        assert_eq!(m.terminal_draft(),"needle");
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_background_jump_cancels_pending_search_and_refresh_revokes_landing()->io::Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        fs::write(root.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(root.join("terminal.ansi"),"needle\n".repeat(205))?;
+        let mut m=Model::new(root.to_path_buf())?;
+        m.enable_background_reads();
+        assert!(m.dispatch(Action::Select(Panel::Terminal)));
+        finish_fixture_read(&mut m)?;
+        let token=m.terminal_token().ok_or_else(||invalid("terminal"))?;
+        m.terminal_find(token,"needle").map_err(|_|invalid("find"))?;
+        let stale=m.take_read().ok_or_else(||invalid("search worker"))?;
+        assert!(m.terminal_key(token,Key::Line));
+        assert!(!m.complete_read(stale.run()));
+        assert!(m.terminal_key(token,Key::Paste("205")));
+        assert!(m.terminal_key(token,Key::Enter));
+        assert!(m.display.loading);
+        finish_fixture_read(&mut m)?;
+        assert_eq!(m.terminal_focus_row(),Some(4));
+        assert!(m.dispatch(Action::Refresh));
+        finish_fixture_read(&mut m)?;
+        assert!(m.terminal_focus_row().is_none());
+        assert!(!m.terminal_line_mode());
+        assert!(m.terminal_export_token(TerminalExportKind::MatchingLines).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn terminal_background_refresh_invalidates_old_tokens_and_rejects_bad_recording() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();

@@ -812,7 +812,7 @@ impl Render for Shell {
             if self.model.terminal_token().is_some() {
                 terminal_toolbar = terminal_toolbar.child(div().id("terminal-search").track_focus(&self.editor_focus).tab_index(0)
                     .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
-                    .child(locale.text(Text::TerminalSearchHint)).child(format!("{}│",self.model.terminal_draft()))
+                    .child(locale.text(self.model.terminal_input_hint())).child(format!("{}│",self.model.terminal_draft()))
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_| window.focus(&this.editor_focus)))
                     .on_key_down(cx.listener(Self::editor_key)));
             }

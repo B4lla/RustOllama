@@ -27,6 +27,7 @@ pub(crate) struct Search {
     pub query: String,
     pub generation: u64,
     pub matches: Vec<Match>,
+    pub matching_lines: Vec<usize>, // unique physical lines, independent of offset cap
     pub total: usize,
     pub selected: usize,
 }
@@ -46,6 +47,7 @@ impl Search {
         let check = || crate::chat_index::check_cancel(cancel).map_err(|_| EditError::Stale);
         check()?;
         let mut matches = Vec::new();
+        let mut matching_lines=Vec::new();
         let mut total = 0;
         for (index, line) in text.split_terminator('\n').enumerate() {
             check()?;
@@ -53,13 +55,14 @@ impl Search {
             for (start, value) in line.match_indices(query) {
                 check()?;
                 total += 1;
+                if matching_lines.last().copied()!=Some(index+1){matching_lines.push(index+1);}
                 if matches.len() < MAX_MATCHES {
                     matches.push(Match { line: index + 1, start, end: start + value.len() });
                 }
             }
         }
         check()?;
-        Ok(Self { query: query.to_owned(), generation, matches, total, selected: 0 })
+        Ok(Self { query: query.to_owned(), generation, matches, matching_lines, total, selected: 0 })
     }
     pub fn current(&self) -> Option<Match> { self.matches.get(self.selected).copied() }
     pub fn step(&mut self, forward: bool) -> Option<Match> {
@@ -70,7 +73,7 @@ impl Search {
         self.current()
     }
     pub fn contains_line(&self, line: usize) -> bool {
-        self.matches.binary_search_by_key(&line, |m| m.line).is_ok()
+        self.matching_lines.binary_search(&line).is_ok()
     }
     #[cfg(test)]
     pub fn status(&self) -> String { self.status_for(Locale::En) }
@@ -124,6 +127,17 @@ mod tests {
         assert!(s.status().contains("first 1024 navigable"));
         assert_eq!(s.step(false).map(|m| m.start), Some(MAX_MATCHES-1));
         assert_eq!(s.step(true).map(|m| m.start), Some(0));
+        Ok(())
+    }
+    #[test]
+    fn line_index_is_complete_beyond_offset_cap()->Result<(),EditError>{
+        let input=format!("{}skip\nneedle","needle needle\r\n".repeat(MAX_MATCHES));
+        let s=Search::new(&input,"needle",3)?;
+        assert_eq!(s.total,2*MAX_MATCHES+1);
+        assert_eq!(s.matches.len(),MAX_MATCHES);
+        assert_eq!(s.matching_lines.len(),MAX_MATCHES+1);
+        assert!(s.contains_line(MAX_MATCHES+2));
+        assert!(!s.contains_line(MAX_MATCHES+1));
         Ok(())
     }
     #[test]
