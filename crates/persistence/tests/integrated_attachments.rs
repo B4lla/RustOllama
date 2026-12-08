@@ -194,3 +194,28 @@ async fn context_attachment_raw_writer_and_corrupt_artifact_fail_closed()->TestR
     assert!(db.read_context_attachment(UID,&session,1,"item",100,100).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn mixed_context_payload_requires_current_workspace_and_attachment_budget()->TestResult{
+    let (_dir,mut db,w)=fixture().await?;
+    let s=context_session(&mut db,&w).await?;let snap=revision(&mut db,&w).await?;
+    let scope=PreferenceScope::Session(s.clone());
+    let data=b"one\ntwo\n";let d=attachment(data,AttachmentMedia::Text);
+    db.import_attachment(UID,&scope,&d,102,limits(),&data[..],|_|true).await?;
+    let head=db.index_attachment_text(UID,&scope,"source","a",None,0,&snap,100,4,103).await?;
+    db.record_context_attachment(UID,&s,&context_chunk(&head,"item","item-content"),104,limits(),100).await?;
+    let policy=ContextItemDraft{id:"policy".into(),origin_ref:"origin".into(),category:ContextCategory::Policy,content:artifact("policy-text",b"keep"),bytes:4,confidentiality:ContextConfidentiality::LocalOnly,critical:true,summary_sources:vec![]};
+    db.import_context_text(UID,&s,&policy,"keep",105,limits()).await?;
+    let rev=context_revision(&["policy","item"]);
+    db.append_context_revision(UID,&s,0,&rev,None,106).await?;
+    let budget=ContextPayloadLimits{max_item_bytes:4,max_total_bytes:8,max_attachment_source_bytes:8};
+    assert!(db.read_context_payload(UID,&s,1,rev.snapshot_hash,None,budget).await.is_err());
+    let too_small=ContextPayloadLimits{max_attachment_source_bytes:7,..budget};
+    assert!(db.read_context_payload(UID,&s,1,rev.snapshot_hash,Some(&snap),too_small).await.is_err());
+    let p=db.read_context_payload(UID,&s,1,rev.snapshot_hash,Some(&snap),budget).await?;
+    assert_eq!(p.items()[0].text(),"keep");assert_eq!(p.items()[1].text(),"one\n");
+    drop(p);
+    db.revoke_attachment(UID,&scope,"a",d.content.hash,107).await?;
+    assert!(db.read_context_payload(UID,&s,1,rev.snapshot_hash,Some(&snap),budget).await.is_err());
+    db.close().await;Ok(())
+}

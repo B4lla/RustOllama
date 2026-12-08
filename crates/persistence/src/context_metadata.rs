@@ -1,6 +1,9 @@
 //! Offline context ledger. A receipt is host-supplied metadata, not proof of
 //! tokenization, provider state, export permission or successful compaction.
-use crate::{Instance,PreferenceScope,Result,ScheduleArtifact,StoreError};
+use crate::{Instance,PreferenceScope,Result,ScheduleArtifact,StoreError,CasNamespace,CasObject,CasPhysicalLimits,VerifiedBlob,MAX_CAS_INLINE_BYTES};
+use crate::physical_cas::put_physical_ref_on;
+use sha2::{Digest,Sha256};
+use sqlx::{Sqlite,Transaction};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use ai_domain::SessionId;
@@ -12,6 +15,16 @@ pub enum ContextCategory {
     ToolCall,ToolResult,Memory,Summary,Overhead,Decision,Pending,Evidence,Approval,Revision,
 }
 impl ContextCategory {
+    pub(super) fn parse(s:&str)->Result<Self>{
+        match s{
+            "system"=>Ok(Self::System),"policy"=>Ok(Self::Policy),"objective"=>Ok(Self::Objective),"user"=>Ok(Self::User),
+            "project_instructions"=>Ok(Self::ProjectInstructions),"skill"=>Ok(Self::Skill),"tool_schema"=>Ok(Self::ToolSchema),
+            "history"=>Ok(Self::History),"file"=>Ok(Self::File),"attachment"=>Ok(Self::Attachment),"tool_call"=>Ok(Self::ToolCall),
+            "tool_result"=>Ok(Self::ToolResult),"memory"=>Ok(Self::Memory),"summary"=>Ok(Self::Summary),"overhead"=>Ok(Self::Overhead),
+            "decision"=>Ok(Self::Decision),"pending"=>Ok(Self::Pending),"evidence"=>Ok(Self::Evidence),"approval"=>Ok(Self::Approval),
+            "revision"=>Ok(Self::Revision),_=>Err(StoreError::Integrity),
+        }
+    }
     fn as_str(self)->&'static str {
         match self { Self::System=>"system",Self::Policy=>"policy",Self::Objective=>"objective",Self::User=>"user",
             Self::ProjectInstructions=>"project_instructions",Self::Skill=>"skill",Self::ToolSchema=>"tool_schema",
@@ -23,6 +36,9 @@ impl ContextCategory {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ContextConfidentiality { LocalOnly, ExportAuthorized }
 impl ContextConfidentiality {
+    pub(super) fn parse(s:&str)->Result<Self>{
+        match s{"local_only"=>Ok(Self::LocalOnly),"export_authorized"=>Ok(Self::ExportAuthorized),_=>Err(StoreError::Integrity)}
+    }
     fn as_str(self)->&'static str { match self { Self::LocalOnly=>"local_only",Self::ExportAuthorized=>"export_authorized" } }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -61,10 +77,7 @@ pub struct ContextRevisionRecord {
 fn valid_artifact(a:&ScheduleArtifact)->bool { valid_id(&a.id)&&valid_hash(&a.hash) }
 fn flag(v:bool)->i64 { if v {1}else{0} }
 
-impl Instance {
-    /// Record immutable item and summary lineage in one transaction. Source
-    /// order is explicit. Summary is not created by this API; CAS must exist.
-    pub async fn record_context_item(&mut self,uid:u32,session:&SessionId,d:&ContextItemDraft,now:u64)->Result<()> {
+fn validate_context_item(d:&ContextItemDraft)->Result<()> {
         // Attachment items require the dedicated physical lineage writer.
         if d.category==ContextCategory::Attachment||!valid_id(&d.id)||!valid_id(&d.origin_ref)||!valid_artifact(&d.content)||d.bytes==0
             ||d.summary_sources.len()>128||d.summary_sources.iter().any(|s|!valid_id(s)||s==&d.id)
@@ -72,17 +85,52 @@ impl Instance {
             ||(d.category==ContextCategory::Summary)!=(!d.summary_sources.is_empty()) {
             return Err(StoreError::ContextTransition);
         }
-        let mut tx=self.pool.begin().await?;
-        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+    Ok(())
+}
+async fn insert_context_item_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId,d:&ContextItemDraft,now:u64)->Result<()> {
         sqlx::query("INSERT INTO context_item(owner_id,session_id,item_id,origin_ref,category,content_ref,content_hash,bytes,created_ms,confidentiality,critical) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&owner).bind(session.as_str()).bind(&d.id).bind(&d.origin_ref).bind(d.category.as_str()).bind(&d.content.id)
+            .bind(owner).bind(session.as_str()).bind(&d.id).bind(&d.origin_ref).bind(d.category.as_str()).bind(&d.content.id)
             .bind(d.content.hash.as_slice()).bind(int(d.bytes)?).bind(int(now)?).bind(d.confidentiality.as_str()).bind(flag(d.critical))
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         for (i,s) in d.summary_sources.iter().enumerate() {
             sqlx::query("INSERT INTO context_summary_source(owner_id,session_id,summary_id,ordinal,source_id) VALUES(?,?,?,?,?)")
-                .bind(&owner).bind(session.as_str()).bind(&d.id).bind((i+1) as i64).bind(s).execute(&mut *tx).await?;
+                .bind(owner).bind(session.as_str()).bind(&d.id).bind((i+1) as i64).bind(s).execute(&mut **tx).await?;
         }
+    Ok(())
+}
+
+impl Instance {
+    /// Record immutable item and summary lineage in one transaction. Source
+    /// order is explicit. Summary is not created by this API; CAS must exist.
+    pub async fn record_context_item(&mut self,uid:u32,session:&SessionId,d:&ContextItemDraft,now:u64)->Result<()> {
+        validate_context_item(d)?;
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        insert_context_item_on(&mut tx,&owner,session,d,now).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Physical writer for local text items (not attachments). Exact caller
+    /// digest, bytes, UTF-8 and SQL lineage; no role or permission inference.
+    /// CAS metadata and item commit together; a failed DB write can leave
+    /// an audited orphan file. Never creates a summary from history itself.
+    pub async fn import_context_text(&mut self,uid:u32,session:&SessionId,d:&ContextItemDraft,text:&str,now:u64,limits:CasPhysicalLimits)->Result<()> {
+        validate_context_item(d)?;
+        let bytes=text.as_bytes();
+        let hash:[u8;32]=Sha256::digest(bytes).into();
+        if d.bytes!=bytes.len() as u64||d.content.hash!=hash{return Err(StoreError::ContextTransition);}
+        if d.bytes>MAX_CAS_INLINE_BYTES{return Err(StoreError::CasLimit);}
+        let scope=PreferenceScope::Session(session.clone());
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&scope).await?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM context_item WHERE owner_id=? AND session_id=? AND item_id=?) OR EXISTS(SELECT 1 FROM cas_ref WHERE owner_id=? AND scope_kind=3 AND scope_id=? AND namespace='artifact' AND object_id=?)")
+            .bind(&owner).bind(session.as_str()).bind(&d.id).bind(&owner).bind(session.as_str()).bind(&d.content.id).fetch_one(&mut *tx).await?;
+        if exists!=0{return Err(StoreError::ContextTransition);}
+        let object=CasObject{namespace:CasNamespace::Artifact,id:d.content.id.clone()};
+        put_physical_ref_on(&self.directory,&mut tx,&owner,&scope,&object,VerifiedBlob{hash,bytes:d.bytes},now,false,limits,bytes,|_|true,|_|Ok(())).await?;
+        insert_context_item_on(&mut tx,&owner,session,d,now).await?;
+        tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
         Ok(())
     }
 
@@ -102,6 +150,9 @@ impl Instance {
         let current:i64=sqlx::query_scalar("SELECT coalesce(max(revision_no),0) FROM context_revision WHERE owner_id=? AND session_id=?")
             .bind(&owner).bind(session.as_str()).fetch_one(&mut *tx).await?;
         if current!=int(expected)? { return Err(StoreError::ContextTransition); }
+        if change.is_some_and(|c|c.kind==ContextChangeKind::Compact){
+            crate::context_compaction::check_compaction_shape(&mut tx,&owner,session,current,&d.members).await?;
+        }
         let next=current.checked_add(1).ok_or(StoreError::IntegerRange)?;
         let parent=if current==0 {None}else{Some(current)};
         let now=int(now)?;

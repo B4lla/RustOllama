@@ -1,4 +1,4 @@
-# Matriz de capacidades · contexto y adjuntos/0.0.70
+# Matriz de capacidades · materialización y compactación de contexto/0.0.71
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -7,6 +7,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
 | Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |
 | Question Broker v17 | Alta, respuestas versionadas, idempotencia exacta, cancelación, expiry y páginas | 3 pruebas Rust escritas; sin payload validado ni reanudación |
+| Context payload / compactación Rust | Import texto CAS/SQL, orden/bytes/hash exactos, límites y recheck de scope/workspace/adjuntos, contraste de receipt, sustitución contigua history | Cinco pruebas nuevas escritas; sin tokenizer/render, grants, dispatch ni verificación retroactiva |
 | Context attachment v29 | Lineage exacto de chunk, CAS, latest sealed, estado histórico y bloqueo de stale/revoked | Cuatro tests escritos; sin prompt, export, herencia ni auth |
 | Snapshot de workspace / índice v28 | Binding inmutable, inventario vigente, invalidación aun con hash igual, API de lectura de adjunto y policy hash v2 | Cuatro tests escritos; sin acceso autenticado, FTS ni caché de producto |
 | Retención GGUF v27 | Vínculo exacto e inmutable, FK/trigger, import/verify y adopción legacy explícita | Tres tests escritos; no validación tensor/runtime ni autorización |

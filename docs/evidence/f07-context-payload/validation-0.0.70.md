@@ -1,0 +1,3 @@
+# Validación — 0.0.70 / F07–F09
+
+Desarrollo sin ejecución por la restricción vigente. Migración 29 y consumidor de contexto de adjuntos de sesión. Tres tests de integración y uno de rollback de migración escritos, no ejecutados. Matriz legacy v1–28, inventario, manifiesto y fixtures actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Sin dependencias externas nuevas. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f07-context-attachment/validation-0.0.69.md. Ver ADR-072 y closure.md.

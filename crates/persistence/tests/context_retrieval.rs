@@ -138,3 +138,31 @@ async fn pdf_requires_text_derivative_and_exact_scope() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn compact_requires_exact_contiguous_summary_and_unchanged_order()->TestResult{
+    let (_dir,mut db)=fixture().await?;let s=SessionId::parse("s")?;let scope=PreferenceScope::Session(s.clone());
+    for id in ["policy","a","b","user","c","summary","wrong","extra"]{register(&mut db,&scope,CasNamespace::Artifact,id).await?;}
+    db.record_context_item(UID,&s,&item("policy",ContextCategory::Policy,true,vec![]),105).await?;
+    for id in ["a","b","c","extra"]{db.record_context_item(UID,&s,&item(id,ContextCategory::History,false,vec![]),105).await?;}
+    db.record_context_item(UID,&s,&item("user",ContextCategory::User,false,vec![]),105).await?;
+    db.record_context_item(UID,&s,&item("summary",ContextCategory::Summary,false,vec!["a".into(),"b".into()]),106).await?;
+    db.record_context_item(UID,&s,&item("wrong",ContextCategory::Summary,false,vec!["a".into(),"c".into()]),106).await?;
+    let before=revision(vec![member("policy",true),member("a",false),member("b",false),member("user",false),member("c",false)],TokenObservation::Measured(300));
+    db.append_context_revision(UID,&s,0,&before,None,110).await?;
+    let compact=change(ContextChangeKind::Compact,"compact-shape");
+    for members in [
+        vec![member("policy",true),member("user",false),member("c",false)],
+        vec![member("policy",true),member("wrong",false),member("user",false)],
+        vec![member("user",false),member("summary",false),member("policy",true),member("c",false)],
+        vec![member("policy",true),member("summary",false),member("user",false),member("c",false),member("extra",false)],
+        vec![member("policy",true),member("summary",false),member("user",true),member("c",false)],
+        vec![member("policy",true),member("summary",false),member("user",false)],
+    ]{
+        let d=revision(members,TokenObservation::Measured(100));
+        assert!(db.append_context_revision(UID,&s,1,&d,Some(&compact),111).await.is_err());
+    }
+    let valid=revision(vec![member("policy",true),member("summary",false),member("user",false),member("c",false)],TokenObservation::Measured(100));
+    assert_eq!(db.append_context_revision(UID,&s,1,&valid,Some(&compact),112).await?,2);
+    db.close().await;Ok(())
+}
