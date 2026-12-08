@@ -1,0 +1,121 @@
+//! Offline lifecycle for exact v33 placements. Evidence/usage and cessation
+//! are host declarations; no runner, authenticated worker or actual effects.
+use crate::{Instance,PreferenceScope,Result,StoreError,DelegationAttemptKey,DelegationFence,ResourceKind,CasObject,CasNamespace,CasPhysicalLimits,VerifiedBlob};
+use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
+use crate::scheduled_jobs::{int,uint,owner};
+use crate::revision_metadata::current_workspace_snapshot_on;
+use crate::physical_cas::put_physical_ref_on;
+use ai_domain::{SessionId,RunId};
+use sqlx::{Sqlite,Transaction};
+use sha2::{Digest,Sha256};
+
+const MAX_RESULT:u64=65536;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum AgentStop{Failed,Cancelled}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DelegatedResultDraft{pub artifact_id:String,pub tokens:u64,pub release_evidence:[u8;32]}
+pub struct DelegatedResultContent{pub task:String,pub hash:[u8;32],pub model_hash:[u8;32],pub tokens:u64,text:String}
+impl DelegatedResultContent{pub fn text(&self)->&str{&self.text}}
+fn check_text(text:&str)->Result<()>{
+    if text.trim().is_empty()||text.len() as u64>MAX_RESULT||text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){return Err(StoreError::DelegationTransition);}
+    Ok(())
+}
+async fn attempt_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,now:u64)->Result<(String,u64)>{
+    let l=&k.lease;let p=&k.placement;
+    if l.kind!=ResourceKind::Agent||l.node!=p.node||l.inventory!=p.inventory||l.domain!=p.domain||l.bytes!=p.bytes||l.work_ref!=k.attempt{return Err(StoreError::DelegationTransition);}
+    let row:Option<(String,i64,i64)>=sqlx::query_as("SELECT s.state,coalesce(max(e.seq),0),coalesce(max(e.recorded_ms),0) FROM delegated_attempt a JOIN delegated_placement p USING(owner_id,run_id,task_id) JOIN delegated_task t USING(owner_id,run_id,task_id) JOIN delegation_budget b USING(owner_id,run_id) JOIN delegated_task_status s USING(owner_id,run_id,task_id) JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id JOIN delegated_event e USING(owner_id,run_id,task_id) WHERE a.owner_id=? AND a.run_id=? AND a.task_id=? AND b.session_id=? AND a.attempt_id=? AND a.lease_id=? AND l.node_id=? AND l.epoch=? AND l.inventory_no=? AND l.domain_id=? AND l.bytes=? AND l.acquired_ms=? AND l.expires_ms=? AND l.work_ref=a.attempt_id AND l.kind='agent' AND p.device_id=? AND p.capability_hash=? AND p.model_hash=? AND p.remote=? AND t.model_selector_hash=? GROUP BY s.state")
+        .bind(owner).bind(run.as_str()).bind(&k.task).bind(session.as_str()).bind(&k.attempt).bind(&l.id).bind(&l.node.id).bind(int(l.node.epoch)?).bind(int(l.inventory)?).bind(&l.domain).bind(int(l.bytes)?).bind(int(l.acquired_ms)?).bind(int(l.expires_ms)?).bind(&p.device).bind(p.capability_hash.as_slice()).bind(p.model_hash.as_slice()).bind(if p.remote{1_i64}else{0_i64}).bind(p.model_selector_hash.as_slice()).fetch_optional(&mut **tx).await?;
+    let (state,seq,last)=row.ok_or(StoreError::DelegationTransition)?;
+    if last>int(now)?{return Err(StoreError::DelegationTransition);}
+    Ok((state,uint(seq)?))
+}
+async fn current_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,now:u64,require_held:bool)->Result<()>{
+    if current_workspace_snapshot_on(tx,owner,&PreferenceScope::Session(session.clone())).await?.as_ref()!=Some(&f.workspace){return Err(StoreError::DelegationTransition);}
+    let at=int(now)?;
+    let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_attempt a USING(owner_id,run_id,task_id) JOIN delegated_placement p USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch JOIN node_inventory_revision i ON i.owner_id=l.owner_id AND i.node_id=l.node_id AND i.epoch=l.epoch AND i.revision_no=l.inventory_no WHERE b.owner_id=?1 AND b.run_id=?2 AND t.task_id=?3 AND b.session_id=?4 AND b.workspace_id=?5 AND b.revision_id=?6 AND b.policy_hash=?7 AND t.spec_hash=?8 AND t.model_selector_hash=?9 AND t.grants_hash=?10 AND t.access='read_only' AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?11 AND t.deadline_ms>?11 AND b.deadline_ms>?11 AND (?12=0 OR (l.released_ms IS NULL AND l.expires_ms>?11 AND n.revoked_ms IS NULL AND i.observed_ms<=?11 AND ?11-i.observed_ms<=p.max_age_ms AND i.revision_no=(SELECT max(q.revision_no) FROM node_inventory_revision q WHERE q.owner_id=i.owner_id AND q.node_id=i.node_id AND q.epoch=i.epoch))))")
+        .bind(owner).bind(run.as_str()).bind(&k.task).bind(session.as_str()).bind(&f.workspace.workspace_id).bind(&f.workspace.head.id).bind(f.policy_hash.as_slice()).bind(f.spec_hash.as_slice()).bind(f.model_selector_hash.as_slice()).bind(f.grants_hash.as_slice()).bind(at).bind(if require_held{1_i64}else{0_i64}).fetch_one(&mut **tx).await?;
+    if n!=1{return Err(StoreError::DelegationTransition);}Ok(())
+}
+async fn event(tx:&mut Transaction<'_,Sqlite>,owner:&str,run:&RunId,k:&DelegationAttemptKey,seq:u64,state:&str,now:u64,evidence:Option<[u8;32]>)->Result<()>{
+    sqlx::query("INSERT INTO delegated_event(owner_id,run_id,task_id,seq,state,recorded_ms,evidence_hash) VALUES(?,?,?,?,?,?,?)")
+        .bind(owner).bind(run.as_str()).bind(&k.task).bind(int(seq.checked_add(1).ok_or(StoreError::IntegerRange)?)?).bind(state).bind(int(now)?).bind(evidence.as_ref().map(|h|h.as_slice())).execute(&mut **tx).await?;Ok(())
+}
+async fn release(tx:&mut Transaction<'_,Sqlite>,owner:&str,k:&DelegationAttemptKey,evidence:[u8;32],now:u64)->Result<()>{
+    if !valid_hash(&evidence){return Err(StoreError::DelegationTransition);}
+    let n=sqlx::query("UPDATE resource_lease SET released_ms=?,release_evidence=? WHERE owner_id=? AND lease_id=? AND released_ms IS NULL").bind(int(now)?).bind(evidence.as_slice()).bind(owner).bind(&k.lease.id).execute(&mut **tx).await?.rows_affected();
+    if n!=1{return Err(StoreError::DelegationTransition);}Ok(())
+}
+impl Instance{
+    pub async fn record_agent_started(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,now:u64)->Result<()>{
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
+        if state!="reserved"{return Err(StoreError::DelegationTransition);}
+        current_on(&mut tx,&owner,session,run,k,f,now,true).await?;
+        event(&mut tx,&owner,run,k,seq,"running",now,None).await?;tx.commit().await?;Ok(())
+    }
+    pub async fn request_agent_cancel(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,now:u64)->Result<()>{
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
+        if !matches!(state.as_str(),"reserved"|"running"){return Err(StoreError::DelegationTransition);}
+        event(&mut tx,&owner,run,k,seq,"cancel_requested",now,None).await?;tx.commit().await?;Ok(())
+    }
+    /// Explicit cessation declaration, even for expired/revoked/unknown nodes.
+    /// No automatic release on cancellation request, loss or TTL.
+    pub async fn reconcile_agent_stop(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,stop:AgentStop,evidence:[u8;32],now:u64)->Result<()>{
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
+        if !matches!(state.as_str(),"reserved"|"running"|"cancel_requested"|"unknown")||(stop==AgentStop::Cancelled&&state=="running"){return Err(StoreError::DelegationTransition);}
+        release(&mut tx,&owner,k,evidence,now).await?;
+        event(&mut tx,&owner,run,k,seq,if stop==AgentStop::Failed{"failed"}else{"cancelled"},now,Some(evidence)).await?;
+        tx.commit().await?;Ok(())
+    }
+    /// Release declaration, physical result, review state commit together.
+    /// No patches or automatic injection. Unknown usage cannot be submitted.
+    pub async fn record_agent_result(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,d:&DelegatedResultDraft,text:&str,now:u64,limits:CasPhysicalLimits)->Result<[u8;32]>{
+        check_text(text)?;if !valid_id(&d.artifact_id)||!valid_hash(&d.release_evidence){return Err(StoreError::DelegationTransition);}
+        let scope=PreferenceScope::Session(session.clone());let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&scope).await?;
+        let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
+        if state!="running"{return Err(StoreError::DelegationTransition);}
+        current_on(&mut tx,&owner,session,run,k,f,now,true).await?;
+        let budget:i64=sqlx::query_scalar("SELECT tokens FROM delegated_task WHERE owner_id=? AND run_id=? AND task_id=?").bind(&owner).bind(run.as_str()).bind(&k.task).fetch_one(&mut *tx).await?;
+        if int(d.tokens)?>budget{return Err(StoreError::DelegationTransition);}
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_ref WHERE owner_id=? AND scope_kind=3 AND scope_id=? AND namespace='artifact' AND object_id=?)").bind(&owner).bind(session.as_str()).bind(&d.artifact_id).fetch_one(&mut *tx).await?;
+        if exists!=0{return Err(StoreError::DelegationTransition);}
+        let hash:[u8;32]=Sha256::digest(text.as_bytes()).into();
+        put_physical_ref_on(&self.directory,&mut tx,&owner,&scope,&CasObject{namespace:CasNamespace::Artifact,id:d.artifact_id.clone()},VerifiedBlob{hash,bytes:text.len() as u64},now,false,limits,text.as_bytes(),|_|true,|_|Ok(())).await?;
+        release(&mut tx,&owner,k,d.release_evidence,now).await?;
+        sqlx::query("INSERT INTO delegated_result(owner_id,run_id,task_id,session_id,result_ref,result_hash,model_hash,tokens,recorded_ms) VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(&owner).bind(run.as_str()).bind(&k.task).bind(session.as_str()).bind(&d.artifact_id).bind(hash.as_slice()).bind(k.placement.model_hash.as_slice()).bind(int(d.tokens)?).bind(int(now)?).execute(&mut *tx).await?;
+        event(&mut tx,&owner,run,k,seq,"awaiting_review",now,None).await?;
+        tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;Ok(hash)
+    }
+    /// Explicit result digest and review evidence. Acceptance requires current
+    /// workspace/policy tuple and physical payload; rejection is allowed stale.
+    pub async fn review_agent_result(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,expected:[u8;32],accepted:bool,evidence:[u8;32],now:u64)->Result<()>{
+        if !valid_hash(&expected)||!valid_hash(&evidence){return Err(StoreError::DelegationTransition);}
+        if accepted{let content=self.read_agent_result(uid,session,run,&k.task,expected,false,MAX_RESULT).await?;if content.model_hash!=k.placement.model_hash{return Err(StoreError::DelegationTransition);}}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
+        if state!="awaiting_review"{return Err(StoreError::DelegationTransition);}
+        let hash:Vec<u8>=sqlx::query_scalar("SELECT result_hash FROM delegated_result WHERE owner_id=? AND run_id=? AND task_id=?").bind(&owner).bind(run.as_str()).bind(&k.task).fetch_one(&mut *tx).await?;
+        if decode_hash(hash)?!=expected{return Err(StoreError::DelegationTransition);}
+        if accepted{current_on(&mut tx,&owner,session,run,k,f,now,false).await?;}
+        event(&mut tx,&owner,run,k,seq,if accepted{"accepted"}else{"rejected"},now,Some(evidence)).await?;tx.commit().await?;Ok(())
+    }
+    /// Local inspection of v33 results. No context injection/patch application.
+    pub async fn read_agent_result(&self,uid:u32,session:&SessionId,run:&RunId,task:&str,expected:[u8;32],accepted_only:bool,max_bytes:u64)->Result<DelegatedResultContent>{
+        if !valid_id(task)||!valid_hash(&expected)||max_bytes==0||max_bytes>MAX_RESULT{return Err(StoreError::DelegationTransition);}
+        let scope=PreferenceScope::Session(session.clone());let mut tx=self.pool.begin().await?;let owner_id=owner(&mut tx,uid,&scope).await?;
+        let query="SELECT r.result_ref,r.result_hash,r.model_hash,r.tokens FROM delegated_result r JOIN delegated_placement p USING(owner_id,run_id,task_id) JOIN delegated_task_status s USING(owner_id,run_id,task_id) WHERE r.owner_id=? AND r.run_id=? AND r.task_id=? AND r.session_id=? AND r.model_hash=p.model_hash AND r.patch_hash IS NULL AND (s.state='accepted' OR (?=0 AND s.state='awaiting_review'))";
+        let row:Option<(String,Vec<u8>,Vec<u8>,i64)>=sqlx::query_as(query).bind(&owner_id).bind(run.as_str()).bind(task).bind(session.as_str()).bind(if accepted_only{1_i64}else{0_i64}).fetch_optional(&mut *tx).await?;
+        let (id,hash,model,tokens)=row.ok_or(StoreError::DelegationTransition)?;
+        if decode_hash(hash)?!=expected{return Err(StoreError::DelegationTransition);}
+        tx.commit().await?;
+        let bytes=self.read_cas_bytes(uid,&scope,&CasObject{namespace:CasNamespace::Artifact,id:id.clone()},expected,max_bytes).await?;
+        let text=String::from_utf8(bytes).map_err(|_|StoreError::DelegationTransition)?;check_text(&text)?;
+        let mut tx=self.pool.begin().await?;let current=owner(&mut tx,uid,&scope).await?;
+        let row:Option<(String,Vec<u8>,Vec<u8>,i64)>=sqlx::query_as(query).bind(&current).bind(run.as_str()).bind(task).bind(session.as_str()).bind(if accepted_only{1_i64}else{0_i64}).fetch_optional(&mut *tx).await?;
+        if current!=owner_id||row.as_ref()!=Some(&(id,expected.to_vec(),model.clone(),tokens)){return Err(StoreError::DelegationTransition);}
+        tx.commit().await?;Ok(DelegatedResultContent{task:task.into(),hash:expected,model_hash:decode_hash(model)?,tokens:uint(tokens)?,text})
+    }
+}

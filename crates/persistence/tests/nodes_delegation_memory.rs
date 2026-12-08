@@ -126,3 +126,72 @@ async fn memory_consent_epoch_expiry_and_tombstone() -> TestResult {
     assert!(db.list_project_memory(UID,&p,3,116,None,10).await?.records.is_empty());
     db.close().await;Ok(())
 }
+
+fn physical_limits()->CasPhysicalLimits{CasPhysicalLimits{max_blob_bytes:65536,max_committed_bytes:262144,max_entries:32}}
+async fn fence(db:&Instance,s:&SessionId)->std::result::Result<DelegationFence,Box<dyn Error>>{
+    Ok(DelegationFence{workspace:db.current_workspace_snapshot(UID,&PreferenceScope::Session(s.clone())).await?.ok_or(StoreError::Integrity)?,policy_hash:H,spec_hash:H,model_selector_hash:H,grants_hash:H})
+}
+fn placement(k:&NodeKey,remote:bool)->AgentPlacement{
+    AgentPlacement{node:k.clone(),inventory:1,domain:"ram".into(),device:"cpu".into(),capability_hash:H,model_hash:[9;32],model_selector_hash:H,bytes:20,remote}
+}
+#[tokio::test]
+async fn remote_first_atomic_reservation_result_review_and_fan_in()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",40,vec![]),task("b",40,vec!["a".into()])],107).await?;
+    let remote=db.record_node_epoch(UID,"remote",0,H,"review",108,300).await?;
+    let local=db.record_node_epoch(UID,"local",0,[8;32],"review",108,300).await?;
+    db.append_node_inventory(UID,&remote,0,&inventory(),109).await?;
+    db.append_node_inventory(UID,&local,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&remote,true);let l=placement(&local,false);
+    assert_eq!(db.assess_delegation(UID,&s,&r,"b",&f,110).await?,DelegationReadiness::WaitingDependencies);
+    let selected=db.choose_agent_placement(UID,&s,&r,"a",&f,&[l.clone(),p.clone()],PlacementMode::RemoteFirst,110,30,140).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(selected.placement,p);
+    let selected=db.choose_agent_placement(UID,&s,&r,"a",&f,&[l.clone(),p.clone()],PlacementMode::LocalOnly,110,30,140).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(selected.placement,l);
+    let mut invalid=p.clone();invalid.bytes=81;
+    assert!(db.reserve_agent_attempt(UID,&s,&r,"a",&f,&invalid,"bad","bad-lease",110,140,30).await.is_err());
+    assert!(db.list_resource_reservations(UID,"remote",None,10).await?.records.is_empty());
+    let a=db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"attempt-a","lease-a",111,140,30).await?;
+    assert!(db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"attempt-again","lease-again",112,140,30).await.is_err());
+    assert!(db.record_resource_reservation(UID,&reservation(&remote,"other",1,1,112)).await.is_err());
+    db.record_agent_started(UID,&s,&r,&a,&f,112).await?;
+    let result=DelegatedResultDraft{artifact_id:"result-a".into(),tokens:41,release_evidence:H};
+    assert!(db.record_agent_result(UID,&s,&r,&a,&f,&result,"findings",113,physical_limits()).await.is_err());
+    assert_eq!(db.list_resource_reservations(UID,"remote",None,10).await?.records[0].released_ms,None);
+    let result=DelegatedResultDraft{tokens:25,..result};
+    let hash=db.record_agent_result(UID,&s,&r,&a,&f,&result,"findings",114,physical_limits()).await?;
+    assert!(db.read_agent_result(UID,&s,&r,"a",hash,true,100).await.is_err());
+    assert_eq!(db.read_agent_result(UID,&s,&r,"a",hash,false,100).await?.text(),"findings");
+    assert_eq!(db.assess_delegation(UID,&s,&r,"b",&f,115).await?,DelegationReadiness::WaitingDependencies);
+    assert!(db.review_agent_result(UID,&s,&r,&a,&f,[4;32],true,H,115).await.is_err());
+    db.review_agent_result(UID,&s,&r,&a,&f,hash,true,H,115).await?;
+    assert_eq!(db.assess_delegation(UID,&s,&r,"b",&f,116).await?,DelegationReadiness::Ready);
+    db.close().await;let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.read_agent_result(UID,&s,&r,"a",hash,true,100).await?.tokens,25);
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn cancellation_unknown_preserves_node_and_blocks_dependants_after_stop()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",30,vec![]),task("b",30,vec!["a".into()]),task("c",30,vec!["b".into()])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&k,true);
+    let a=db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"attempt-a","lease-a",110,130,30).await?;
+    db.record_agent_started(UID,&s,&r,&a,&f,111).await?;
+    db.request_agent_cancel(UID,&s,&r,&a,112).await?;
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_delegation(UID,&s,&r,131,2).await?.unknown,1);
+    assert_eq!(db.propagate_delegation_blocks(UID,&s,&r,132,3).await?,0);
+    assert!(db.record_resource_reservation(UID,&reservation(&k,"other",1,1,132)).await.is_err());
+    let mut wrong=a.clone();wrong.placement.model_hash=[5;32];
+    assert!(db.reconcile_agent_stop(UID,&s,&r,&wrong,AgentStop::Cancelled,H,132).await.is_err());
+    db.reconcile_agent_stop(UID,&s,&r,&a,AgentStop::Cancelled,H,132).await?;
+    assert_eq!(db.propagate_delegation_blocks(UID,&s,&r,133,3).await?,2);
+    let tasks=db.list_delegated_tasks(UID,&s,&r,0,10).await?.records;
+    assert_eq!(tasks.iter().map(|t|t.state).collect::<Vec<_>>(),vec![DelegatedState::Cancelled,DelegatedState::Blocked,DelegatedState::Blocked]);
+    assert!(db.reconcile_agent_stop(UID,&s,&r,&a,AgentStop::Cancelled,H,134).await.is_err());
+    db.close().await;Ok(())
+}
