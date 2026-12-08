@@ -33,10 +33,10 @@ pub struct ContextItemDraft {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum TokenObservation { Unknown, Estimated(u64), Measured(u64) }
 impl TokenObservation {
-    fn parts(self)->Result<(&'static str,Option<i64>)> {
+    pub(super) fn parts(self)->Result<(&'static str,Option<i64>)> {
         match self { Self::Unknown=>Ok(("unknown",None)),Self::Estimated(n)=>Ok(("estimated",Some(int(n)?))),Self::Measured(n)=>Ok(("measured",Some(int(n)?))) }
     }
-    fn parse(kind:&str,count:Option<i64>)->Result<Self> {
+    pub(super) fn parse(kind:&str,count:Option<i64>)->Result<Self> {
         match (kind,count) { ("unknown",None)=>Ok(Self::Unknown),("estimated",Some(n))=>Ok(Self::Estimated(uint(n)?)),
             ("measured",Some(n))=>Ok(Self::Measured(uint(n)?)),_=>Err(StoreError::Integrity) }
     }

@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.61: ledger de contexto y retrieval offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.62: catálogo de extensiones y proveedores offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.62 F10/F12–F14/F17: consumidores v21/v22 para instalaciones/revisiones/activación/retiro, skill selection exacta, cuentas connector por época, catálogo sellado y TTL, exposición exacta, cuentas proveedor, capabilities, thread/turn y receipts de uso. 4 pruebas Rust escritas, no ejecutadas; ADR-064. No login, permisos, proceso MCP, marketplace remoto ni API de pago.
+- [ ] Residual: vault y OAuth autenticados, import/validación/firmas, adapters y catálogo real, selección efectiva e herencia, invalidación de caché, grants, revocación física, reconciliación de thread/turn y receipts verificados, inventario histórico completo de revisiones de extensiones/catálogos y scopes cerrados. No confundir selección con autorización. No gates cerrados.
+- [ ] Validación 0.0.62: Rust/SQLx, matriz de regresiones, lockfile/toolchain, reconciliar PR solapadas y regenerar SHA256SUMS global. Ver ADR-064 y docs/evidence/f10-f17-extension-provider/closure.md.
 
 - [x] 0.0.61 F07/F09: consumidores v19/v20, items y lineage CAS, revisiones y recibos sellados atómicamente, compact/undo declarados con rollback, protección de miembros y presupuesto comparable, lectura de observaciones; adjuntos y derivados, fuentes y rangos sellados, inventario y paginación con revalidación de cabeza exacta, revocación lógica. 4 pruebas Rust escritas, no ejecutadas; ADR-063.
 - [ ] Residual: tokenizer y medición verificable, canonicalización/hash, compactación real y autorización, leases por turno, UI/proveedor/harness, CAS físico, extracción y FTS/embeddings, workspace revision efectiva, grants/ignore/retención, purge de caché y scopes cerrados. Etiquetas y hashes aportados por host no son permisos ni pruebas. No se cierran gates F07/F09.

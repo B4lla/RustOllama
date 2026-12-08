@@ -25,6 +25,9 @@ mod tool_policy_metadata;
 mod tool_intent_metadata;
 mod context_metadata;
 mod retrieval_metadata;
+mod extension_metadata;
+mod connector_metadata;
+mod provider_metadata;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -49,6 +52,9 @@ pub use tool_policy_metadata::{ToolAction, PolicyDecision, ToolPolicyRule, ToolP
 pub use tool_intent_metadata::{ToolIntent, DeclaredDecision, ToolDecision, ToolJournalState, ToolIntentSummary, ToolIntentPage, ToolAuditEvent, ToolRecoveryReport};
 pub use context_metadata::{ContextCategory,ContextConfidentiality,ContextItemDraft,TokenObservation,ContextMember,ContextRevisionDraft,ContextChangeKind,ContextChange,ContextRevisionRecord};
 pub use retrieval_metadata::{AttachmentMedia,DerivativeKind,AttachmentDraft,AttachmentDerivative,AttachmentSummary,AttachmentPage,RetrievalChunk,RetrievalDraft,RetrievalHead,RetrievalPage,RetrievalChunkPage};
+pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft,ExtensionSummary,ExtensionPage,SkillMode,SkillSelection};
+pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
+pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -77,6 +83,8 @@ pub enum StoreError {
     AuthorityTransition,
     ContextTransition,
     RetrievalTransition,
+    ExtensionTransition,
+    ProviderTransition,
     InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
@@ -123,6 +131,8 @@ impl fmt::Display for StoreError {
             Self::AuthorityTransition => f.write_str("tool authority metadata transition unavailable"),
             Self::ContextTransition => f.write_str("context metadata transition unavailable"),
             Self::RetrievalTransition => f.write_str("retrieval metadata transition unavailable"),
+            Self::ExtensionTransition => f.write_str("extension metadata transition unavailable"),
+            Self::ProviderTransition => f.write_str("provider metadata transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),

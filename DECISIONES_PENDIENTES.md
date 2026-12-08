@@ -646,3 +646,8 @@ D40–D52: sello de política y reglas declarativas no prueban hash canónico ni
 ### 0.0.61 — Ledger y retrieval offline (ADR-063)
 
 Límites defensivos: 128 fuentes de summary, 512 miembros, 1024 rangos por fuente, páginas 64. Compact/undo declarado exige presupuesto idéntico y reglas v19, no autentica review ni prueba tokens; revisión ordinaria no equivale a política de retención. Confidencialidad export_authorized es label, no grant. Revocación lógica impide nuevas consultas de rangos del head exacto y no purga caché/exportaciones. No se infiere validez de hash, coordenadas ni workspace revision; faltan tokenizer, CAS físico, FTS, permisos, leases y consumidores reales. A1–A5 intactas.
+
+
+### 0.0.62 — Extensiones y proveedores (ADR-064)
+
+Selecciones exactas sin herencia ni grants; catálogo TTL y época exacta, 256 herramientas por catálogo y páginas 64 como límites defensivos. Vault refs son labels opacos no comprobados, no credenciales; no OAuth. v22 permite inventariar API pero no binding de sesión/turno, A2 sin gasto intacta. Receipts no prueban uso ni se suman como facturación. Faltan adapters, revocación efectiva, validación de manifests y schemas, historial de extensiones/catálogos completo, revalidación temporal con reloj confiable y reconciliación de scopes retirados. A1–A5 intactas.

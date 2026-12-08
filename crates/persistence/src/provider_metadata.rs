@@ -1,0 +1,161 @@
+//! Offline provider account, capability, session and usage declarations.
+//! No login, network, automatic routing, API usage or authenticated receipts.
+use crate::{Instance,PreferenceScope,Result,StoreError,TokenObservation};
+use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
+use crate::scheduled_jobs::{int,uint,owner};
+use ai_domain::{SessionId,RunId};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ProviderKind {Codex,Claude,Local,Other}
+impl ProviderKind {
+    fn as_str(self)->&'static str {match self {Self::Codex=>"codex",Self::Claude=>"claude",Self::Local=>"local",Self::Other=>"other"}}
+    fn parse(s:&str)->Result<Self>{match s {"codex"=>Ok(Self::Codex),"claude"=>Ok(Self::Claude),"local"=>Ok(Self::Local),"other"=>Ok(Self::Other),_=>Err(StoreError::Integrity)}}
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum BillingKind {Subscription,Local,Api}
+impl BillingKind {
+    fn as_str(self)->&'static str {match self {Self::Subscription=>"subscription",Self::Local=>"local",Self::Api=>"api"}}
+    fn parse(s:&str)->Result<Self>{match s {"subscription"=>Ok(Self::Subscription),"local"=>Ok(Self::Local),"api"=>Ok(Self::Api),_=>Err(StoreError::Integrity)}}
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProviderAccountKey {pub id:String,pub epoch:u64}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProviderAccountDraft {pub id:String,pub provider:ProviderKind,pub billing:BillingKind,pub vault_ref:Option<String>}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProviderAccountSummary {pub key:ProviderAccountKey,pub provider:ProviderKind,pub billing:BillingKind,pub bound_ms:u64,pub revoked_ms:Option<u64>}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProviderAccountPage {pub records:Vec<ProviderAccountSummary>,pub next:Option<ProviderAccountKey>}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct CapabilityDraft {pub adapter_version:String,pub hash:[u8;32],pub expires_ms:Option<u64>}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct CapabilityRecord {pub revision:u64,pub hash:[u8;32],pub adapter_version:String,pub observed_ms:u64,pub expires_ms:Option<u64>}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProviderBinding {pub account:ProviderAccountKey,pub capability_revision:u64,pub thread_ref:String,pub created_ms:u64}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum UsageMetric {Input,Output,Cached,Context,Billed}
+impl UsageMetric {
+    fn as_str(self)->&'static str {match self {Self::Input=>"input_tokens",Self::Output=>"output_tokens",Self::Cached=>"cached_tokens",Self::Context=>"context_tokens",Self::Billed=>"billed_tokens"}}
+    fn parse(s:&str)->Result<Self>{match s {"input_tokens"=>Ok(Self::Input),"output_tokens"=>Ok(Self::Output),"cached_tokens"=>Ok(Self::Cached),"context_tokens"=>Ok(Self::Context),"billed_tokens"=>Ok(Self::Billed),_=>Err(StoreError::Integrity)}}
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct UsageDraft {pub metric:UsageMetric,pub observation:TokenObservation,pub evidence_ref:String}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct UsageRecord {pub sequence:u64,pub metric:UsageMetric,pub observation:TokenObservation,pub recorded_ms:u64}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct UsagePage {pub records:Vec<UsageRecord>,pub next:Option<u64>}
+fn valid_key(k:&ProviderAccountKey)->bool {valid_id(&k.id)&&k.epoch>0}
+fn next(current:i64,expected:u64)->Result<i64> {if current!=int(expected)? {return Err(StoreError::ProviderTransition);}current.checked_add(1).ok_or(StoreError::IntegerRange)}
+impl Instance {
+    /// API accounts may be inventoried, but cannot bind a session or turn.
+    /// Only opaque vault reference, never a secret; no provider contact.
+    pub async fn record_provider_account(&mut self,uid:u32,d:&ProviderAccountDraft,expected_epoch:u64,now:u64)->Result<ProviderAccountKey> {
+        let local=d.provider==ProviderKind::Local;
+        if !valid_id(&d.id)||local!=(d.billing==BillingKind::Local)||local!=d.vault_ref.is_none()||d.vault_ref.as_deref().is_some_and(|r|!valid_id(r)) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let current:i64=sqlx::query_scalar("SELECT coalesce(max(epoch),0) FROM provider_account_epoch WHERE owner_id=? AND account_id=?").bind(&owner).bind(&d.id).fetch_one(&mut *tx).await?;
+        let epoch=next(current,expected_epoch)?;
+        sqlx::query("INSERT INTO provider_account_epoch(owner_id,account_id,epoch,provider,billing_kind,credential_ref,bound_ms) VALUES(?,?,?,?,?,?,?)")
+            .bind(&owner).bind(&d.id).bind(epoch).bind(d.provider.as_str()).bind(d.billing.as_str()).bind(d.vault_ref.as_deref()).bind(int(now)?).execute(&mut *tx).await?;
+        tx.commit().await?;Ok(ProviderAccountKey{id:d.id.clone(),epoch:uint(epoch)?})
+    }
+    pub async fn revoke_provider_account(&mut self,uid:u32,k:&ProviderAccountKey,now:u64)->Result<()> {
+        if !valid_key(k) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let n=sqlx::query("UPDATE provider_account_epoch SET revoked_ms=? WHERE owner_id=? AND account_id=? AND epoch=? AND revoked_ms IS NULL")
+            .bind(int(now)?).bind(&owner).bind(&k.id).bind(int(k.epoch)?).execute(&mut *tx).await?.rows_affected();
+        if n!=1 {return Err(StoreError::ProviderTransition);}
+        tx.commit().await?;Ok(())
+    }
+    pub async fn list_provider_accounts(&self,uid:u32,after:Option<&ProviderAccountKey>,limit:u32)->Result<ProviderAccountPage> {
+        if !(1..=64).contains(&limit)||after.is_some_and(|k|!valid_key(k)) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let rows:Vec<(String,i64,String,String,i64,Option<i64>)>=sqlx::query_as("SELECT account_id,epoch,provider,billing_kind,bound_ms,revoked_ms FROM provider_account_epoch WHERE owner_id=?1 AND (account_id>?2 OR (account_id=?2 AND epoch>?3)) ORDER BY account_id,epoch LIMIT ?4")
+            .bind(&owner).bind(after.map_or("",|k|k.id.as_str())).bind(int(after.map_or(0,|k|k.epoch))?).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
+        let mut records=Vec::new();
+        for (id,epoch,p,b,bound,revoked) in rows {
+            if !valid_id(&id)||epoch<=0||revoked.is_some_and(|r|r<bound) {return Err(StoreError::Integrity);}
+            records.push(ProviderAccountSummary{key:ProviderAccountKey{id,epoch:uint(epoch)?},provider:ProviderKind::parse(&p)?,billing:BillingKind::parse(&b)?,bound_ms:uint(bound)?,revoked_ms:revoked.map(uint).transpose()?});
+        }
+        let next=if records.len()>limit as usize {let _=records.pop();Some(records.last().ok_or(StoreError::Integrity)?.key.clone())}else{None};
+        tx.commit().await?;Ok(ProviderAccountPage{records,next})
+    }
+    pub async fn append_provider_capability(&mut self,uid:u32,k:&ProviderAccountKey,expected:u64,d:&CapabilityDraft,now:u64)->Result<u64> {
+        if !valid_key(k)||!valid_id(&d.adapter_version)||!valid_hash(&d.hash)||d.expires_ms.is_some_and(|e|e<=now) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let epoch=int(k.epoch)?;
+        let current:i64=sqlx::query_scalar("SELECT coalesce(max(revision_no),0) FROM provider_capability_revision WHERE owner_id=? AND account_id=? AND epoch=?").bind(&owner).bind(&k.id).bind(epoch).fetch_one(&mut *tx).await?;
+        let rev=next(current,expected)?;
+        sqlx::query("INSERT INTO provider_capability_revision VALUES(?,?,?,?,?,?,?,?)")
+            .bind(&owner).bind(&k.id).bind(epoch).bind(rev).bind(&d.adapter_version).bind(d.hash.as_slice()).bind(int(now)?).bind(d.expires_ms.map(int).transpose()?).execute(&mut *tx).await?;
+        tx.commit().await?;uint(rev)
+    }
+    pub async fn current_provider_capability(&self,uid:u32,k:&ProviderAccountKey,now:u64)->Result<Option<CapabilityRecord>> {
+        if !valid_key(k) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let row:Option<(i64,String,Vec<u8>,i64,Option<i64>)>=sqlx::query_as("SELECT c.revision_no,c.adapter_version,c.capability_hash,c.observed_ms,c.expires_ms FROM provider_capability_revision c JOIN provider_account_epoch a USING(owner_id,account_id,epoch) WHERE c.owner_id=?1 AND c.account_id=?2 AND c.epoch=?3 AND a.revoked_ms IS NULL AND c.observed_ms<=?4 AND (c.expires_ms IS NULL OR c.expires_ms>?4) AND c.revision_no=(SELECT max(p.revision_no) FROM provider_capability_revision p WHERE p.owner_id=c.owner_id AND p.account_id=c.account_id AND p.epoch=c.epoch)")
+            .bind(&owner).bind(&k.id).bind(int(k.epoch)?).bind(int(now)?).fetch_optional(&mut *tx).await?;
+        let result=row.map(|(r,v,h,o,e)|Ok::<_,StoreError>(CapabilityRecord{revision:uint(r)?,adapter_version:v,hash:decode_hash(h)?,observed_ms:uint(o)?,expires_ms:e.map(uint).transpose()?})).transpose()?;
+        tx.commit().await?;Ok(result)
+    }
+    /// A binding is immutable; no automatic migration to another account.
+    /// v22 denies API billing regardless of metadata.
+    pub async fn bind_provider_session(&mut self,uid:u32,session:&SessionId,k:&ProviderAccountKey,capability:u64,thread:&str,now:u64)->Result<()> {
+        if !valid_key(k)||capability==0||!valid_id(thread) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        sqlx::query("INSERT INTO provider_session_binding VALUES(?,?,?,?,?,?,?)").bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?).bind(thread).bind(int(capability)?).bind(int(now)?).execute(&mut *tx).await?;
+        tx.commit().await?;Ok(())
+    }
+    /// Require exact expected account epoch and latest capability observation.
+    /// No provider request is made by this declaration.
+    pub async fn bind_provider_turn(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&ProviderAccountKey,capability:u64,turn:&str,now:u64)->Result<()> {
+        if !valid_key(k)||capability==0||!valid_id(turn) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let n=sqlx::query("INSERT INTO provider_turn_binding(owner_id,run_id,session_id,turn_ref,created_ms) SELECT p.owner_id,?1,p.session_id,?2,?3 FROM provider_session_binding p WHERE p.owner_id=?4 AND p.session_id=?5 AND p.account_id=?6 AND p.epoch=?7 AND ?8=(SELECT max(c.revision_no) FROM provider_capability_revision c WHERE c.owner_id=p.owner_id AND c.account_id=p.account_id AND c.epoch=p.epoch)")
+            .bind(run.as_str()).bind(turn).bind(int(now)?).bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?).bind(int(capability)?).execute(&mut *tx).await?.rows_affected();
+        if n!=1 {return Err(StoreError::ProviderTransition);}
+        tx.commit().await?;Ok(())
+    }
+    /// Historical binding metadata; not proof of a currently connected session.
+    pub async fn read_provider_binding(&self,uid:u32,session:&SessionId)->Result<Option<ProviderBinding>> {
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let row:Option<(String,i64,i64,String,i64)>=sqlx::query_as("SELECT account_id,epoch,capability_revision,thread_ref,created_ms FROM provider_session_binding WHERE owner_id=? AND session_id=?").bind(&owner).bind(session.as_str()).fetch_optional(&mut *tx).await?;
+        let result=row.map(|(id,e,r,t,at)|Ok::<_,StoreError>(ProviderBinding{account:ProviderAccountKey{id,epoch:uint(e)?},capability_revision:uint(r)?,thread_ref:t,created_ms:uint(at)?})).transpose()?;
+        tx.commit().await?;Ok(result)
+    }
+    /// Observations remain distinct; no cost calculation or summing repeated
+    /// counters. Historical usage may arrive after revocation, with evidence.
+    pub async fn append_provider_usage(&mut self,uid:u32,session:&SessionId,run:&RunId,expected:u64,d:&UsageDraft,now:u64)->Result<u64> {
+        if !valid_id(&d.evidence_ref) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding WHERE owner_id=? AND session_id=? AND run_id=?)").bind(&owner).bind(session.as_str()).bind(run.as_str()).fetch_one(&mut *tx).await?;
+        if exists!=1 {return Err(StoreError::ProviderTransition);}
+        let current:i64=sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM provider_usage_receipt WHERE owner_id=? AND run_id=?").bind(&owner).bind(run.as_str()).fetch_one(&mut *tx).await?;
+        let seq=next(current,expected)?;
+        let (kind,value)=d.observation.parts()?;
+        sqlx::query("INSERT INTO provider_usage_receipt VALUES(?,?,?,?,?,?,?,?)").bind(&owner).bind(run.as_str()).bind(seq).bind(d.metric.as_str()).bind(value).bind(kind).bind(&d.evidence_ref).bind(int(now)?).execute(&mut *tx).await?;
+        tx.commit().await?;uint(seq)
+    }
+    pub async fn list_provider_usage(&self,uid:u32,session:&SessionId,run:&RunId,after:u64,limit:u32)->Result<UsagePage> {
+        if !(1..=64).contains(&limit) {return Err(StoreError::ProviderTransition);}
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_turn_binding WHERE owner_id=? AND session_id=? AND run_id=?)").bind(&owner).bind(session.as_str()).bind(run.as_str()).fetch_one(&mut *tx).await?;
+        if exists!=1 {return Err(StoreError::ProviderTransition);}
+        let rows:Vec<(i64,String,Option<i64>,String,i64)>=sqlx::query_as("SELECT seq,metric,value,observation,recorded_ms FROM provider_usage_receipt WHERE owner_id=? AND run_id=? AND seq>? ORDER BY seq LIMIT ?")
+            .bind(&owner).bind(run.as_str()).bind(int(after)?).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
+        let mut records=Vec::new();let mut prior=after;
+        for (seq,m,v,o,at) in rows {let seq=uint(seq)?;if prior.checked_add(1)!=Some(seq) {return Err(StoreError::Integrity);}prior=seq;
+            records.push(UsageRecord{sequence:seq,metric:UsageMetric::parse(&m)?,observation:TokenObservation::parse(&o,v)?,recorded_ms:uint(at)?});}
+        let next=if records.len()>limit as usize {let _=records.pop();Some(records.last().ok_or(StoreError::Integrity)?.sequence)}else{None};
+        tx.commit().await?;Ok(UsagePage{records,next})
+    }
+}

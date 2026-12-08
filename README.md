@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.61 · ledger de contexto y retrieval offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.62 · catálogo de extensiones y proveedores offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.62, sin ejecución:** v21 instalaciones, revisiones y activación, selección de skills, cuentas connector y catálogo sellado, exposición con TTL/epoch/ámbito exactos; v22 cuentas y capabilities, bindings thread/turn y usage receipts. 4 pruebas Rust escritas; sin login, OAuth, MCP real ni API facturable. ADR-064.
 
 - **0.0.61, sin ejecución:** ledger v19 con items CAS, fuentes de resúmenes, revisiones/recibos y compact/undo declarados en transacción; v20 adjuntos/derivados, rangos y fuentes sellados, inventario, revocación y lectura de cabeza exacta. Cuatro pruebas Rust escritas; no tokenizer, compactación real, FTS ni autorización; ADR-063.
 

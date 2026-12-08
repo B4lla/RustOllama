@@ -1,4 +1,4 @@
-# Matriz de capacidades · contexto y retrieval/0.0.61
+# Matriz de capacidades · extensiones y proveedores/0.0.62
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -12,6 +12,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Autoridad tool v18 | Políticas selladas, intent/review exacto, decisiones declaradas, retirada y recuperación offline, auditoría | 4 pruebas Rust escritas; sin auth, grant, consumo efectivo ni dispatch |
 | Context ledger v19 | Items CAS, lineage, revisión/recibo, compact/undo declarados, rollback y observaciones | Pruebas escritas; sin tokenizer ni compactación efectiva |
 | Retrieval v20 | Adjuntos/derivados, fuente sellada/rangos, revocación y páginas exactas | Pruebas escritas; sin extracción, FTS, cache ni grant |
+| Extensiones y conectores v21 | Instalación declarada, revisión/activación/retiro, selección skill, epoch, catálogo sellado y exposición | Pruebas escritas; sin instalación física, OAuth, permisos o ejecución MCP |
+| Proveedores v22 | Cuenta/epoch, capabilities, binding thread/turn y uso observado | Pruebas escritas; sin login, API facturable ni autenticidad de receipts |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |
