@@ -1,0 +1,82 @@
+//! Offline verified local GGUF import. Prefix parsing is not tensor validation.
+use crate::{Instance,PreferenceScope,Result,StoreError,CasNamespace,CasObject,VerifiedBlob,CasPhysicalLimits,ScheduleArtifact,ModelTagTarget};
+use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
+use crate::scheduled_jobs::{int,uint,owner};
+use crate::physical_cas::put_physical_ref_on;
+use ai_gguf_format::Metadata;
+use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
+use std::{io::{Read,BufReader},fs::File};
+
+const MANIFEST_MAX:u64=64*1024;
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct GgufImportDraft {
+    pub model_id:String,pub expected_revision:u64,pub weights_ref:String,pub manifest_ref:String,
+    pub weights:VerifiedBlob,pub metadata_budget:u64,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GgufManifest {
+    pub schema:u32,pub model_id:String,pub revision:u64,pub weights_ref:String,
+    pub weights_sha256:[u8;32],pub weights_bytes:u64,pub metadata:Metadata,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ImportedGguf {pub manifest_ref:ScheduleArtifact,pub manifest:GgufManifest}
+fn object(id:&str)->CasObject{CasObject{namespace:CasNamespace::Model,id:id.into()}}
+impl Instance {
+    /// CAS refs and revision commit together. Published bytes can remain
+    /// orphaned after failure. No GC, download or runtime activation.
+    pub async fn import_gguf_revision<R:Read,F:FnMut(u64)->bool>(&mut self,uid:u32,d:&GgufImportDraft,now:u64,limits:CasPhysicalLimits,input:R,progress:F)->Result<ImportedGguf>{
+        if !valid_id(&d.model_id)||!valid_id(&d.weights_ref)||!valid_id(&d.manifest_ref)||d.weights_ref==d.manifest_ref
+            ||!valid_hash(&d.weights.hash)||d.weights.bytes<25||!(25..=64*1024*1024).contains(&d.metadata_budget){return Err(StoreError::ModelImport);}
+        let scope=PreferenceScope::Global;
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&scope).await?;
+        let current:i64=sqlx::query_scalar("SELECT coalesce(max(revision_no),0) FROM model_revision WHERE owner_id=? AND model_id=?")
+            .bind(&owner).bind(&d.model_id).fetch_one(&mut *tx).await?;
+        if current!=int(d.expected_revision)?{return Err(StoreError::RevisionTransition);}
+        let revision=uint(current.checked_add(1).ok_or(StoreError::IntegerRange)?)?;
+        for id in [&d.weights_ref,&d.manifest_ref] {
+            let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_ref WHERE owner_id=? AND scope_kind=0 AND scope_id='global' AND namespace='model' AND object_id=?)")
+                .bind(&owner).bind(id).fetch_one(&mut *tx).await?;
+            if exists!=0{return Err(StoreError::ModelImport);}
+        }
+        let metadata=put_physical_ref_on(&self.directory,&mut tx,&owner,&scope,&object(&d.weights_ref),d.weights,now,true,limits,input,progress,|path|{
+            ai_gguf_format::read_metadata(BufReader::new(File::open(path)?),d.metadata_budget).map_err(|_|StoreError::ModelImport)
+        }).await?;
+        let manifest=GgufManifest{schema:1,model_id:d.model_id.clone(),revision,weights_ref:d.weights_ref.clone(),weights_sha256:d.weights.hash,weights_bytes:d.weights.bytes,metadata};
+        let data=serde_json::to_vec(&manifest).map_err(|_|StoreError::ModelImport)?;
+        if data.len() as u64>MANIFEST_MAX{return Err(StoreError::CasLimit);}
+        let verified=VerifiedBlob{hash:Sha256::digest(&data).into(),bytes:data.len() as u64};
+        put_physical_ref_on(&self.directory,&mut tx,&owner,&scope,&object(&d.manifest_ref),verified,now,true,limits,data.as_slice(),|_|true,|_|Ok(())).await?;
+        sqlx::query("INSERT INTO model_revision(owner_id,model_id,revision_no,created_ms,manifest_ref,manifest_hash) VALUES(?,?,?,?,?,?)")
+            .bind(&owner).bind(&d.model_id).bind(int(revision)?).bind(int(now)?).bind(&d.manifest_ref).bind(verified.hash.as_slice())
+            .execute(&mut *tx).await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
+        tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
+        Ok(ImportedGguf{manifest_ref:ScheduleArtifact{id:d.manifest_ref.clone(),hash:verified.hash},manifest})
+    }
+    /// Exact revision and full physical weight digest. Manifest metadata
+    /// remains a declaration, not proof of compatibility.
+    pub async fn verify_gguf_revision(&self,uid:u32,model:&str,revision:u64,max_weight_bytes:u64)->Result<ImportedGguf>{
+        if !valid_id(model)||revision==0{return Err(StoreError::ModelImport);}
+        let scope=PreferenceScope::Global;
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&scope).await?;
+        let row:Option<(String,Vec<u8>)>=sqlx::query_as("SELECT manifest_ref,manifest_hash FROM model_revision WHERE owner_id=? AND model_id=? AND revision_no=?")
+            .bind(&owner).bind(model).bind(int(revision)?).fetch_optional(&mut *tx).await?;
+        let (id,hash)=row.ok_or(StoreError::ModelImport)?;let hash=decode_hash(hash)?;tx.commit().await?;
+        let bytes=self.read_cas_bytes(uid,&scope,&object(&id),hash,MANIFEST_MAX).await?;
+        let manifest:GgufManifest=serde_json::from_slice(&bytes).map_err(|_|StoreError::ModelImport)?;
+        if manifest.schema!=1||manifest.model_id!=model||manifest.revision!=revision||!valid_id(&manifest.weights_ref)||manifest.weights_ref==id
+            ||!valid_hash(&manifest.weights_sha256)||manifest.weights_bytes<25||!matches!(manifest.metadata.version,2|3)||manifest.metadata.tensors==0{return Err(StoreError::ModelImport);}
+        let weight=self.verify_cas_blob(uid,&scope,&object(&manifest.weights_ref),manifest.weights_sha256,max_weight_bytes).await?;
+        if weight.bytes!=manifest.weights_bytes{return Err(StoreError::ModelImport);}
+        Ok(ImportedGguf{manifest_ref:ScheduleArtifact{id,hash},manifest})
+    }
+    pub async fn set_verified_gguf_tag(&mut self,uid:u32,tag:&str,expected:u64,target:Option<&ModelTagTarget>,now:u64,max_weight_bytes:u64)->Result<u64>{
+        if let Some(t)=target{self.verify_gguf_revision(uid,&t.model_id,t.revision,max_weight_bytes).await?;}
+        self.append_model_tag(uid,tag,expected,target,now).await
+    }
+    pub async fn resolve_verified_gguf_tag(&self,uid:u32,tag:&str,max_weight_bytes:u64)->Result<Option<ImportedGguf>>{
+        let Some(t)=self.current_model_tag(uid,tag).await?.and_then(|r|r.target) else{return Ok(None);};
+        Ok(Some(self.verify_gguf_revision(uid,&t.model_id,t.revision,max_weight_bytes).await?))
+    }
+}

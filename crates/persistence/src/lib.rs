@@ -5,6 +5,7 @@ mod backup_rotation;
 mod backup_inventory;
 mod cas_metadata;
 mod physical_cas;
+mod model_import;
 mod revision_metadata;
 mod catalog;
 mod events;
@@ -42,6 +43,7 @@ pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, Manif
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
 pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
+pub use model_import::{GgufImportDraft,GgufManifest,ImportedGguf};
 pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceRevisionRecord, WorkspaceRevisionPage};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
@@ -95,6 +97,7 @@ pub enum StoreError {
     CasContentMismatch,
     CasBlobMissing,
     CasMetadataCommitUnknown,
+    ModelImport,
     RevisionTransition,
     QuestionTransition,
     AuthorityTransition,
@@ -152,6 +155,7 @@ impl fmt::Display for StoreError {
             Self::CasCancelled => f.write_str("CAS import cancelled"),
             Self::CasContentMismatch => f.write_str("CAS content length or digest mismatch"),
             Self::CasBlobMissing => f.write_str("CAS physical blob missing"),
+            Self::ModelImport => f.write_str("GGUF import or manifest validation failed"),
             Self::CasMetadataCommitUnknown => f.write_str("CAS bytes published; metadata commit not confirmed; inspect before retry"),
             Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),
             Self::QuestionTransition => f.write_str("question metadata transition unavailable"),

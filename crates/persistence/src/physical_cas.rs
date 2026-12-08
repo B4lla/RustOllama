@@ -135,22 +135,18 @@ fn verify_path(path:&Path,expected:VerifiedBlob,output:impl Write)->Result<()> {
     if source_stamp(&input.metadata()?)?!=before||source_stamp(&fs::symlink_metadata(path)?)?!=before{return Err(StoreError::SourceChanged);}
     Ok(())
 }
-impl Instance {
-    /// Ingest bytes explicitly supplied by a trusted host. Always verify the
-    /// complete input, even on dedup/retry; no linking by hash alone.
-    /// Preflight live scope, identity and quota; publish no-clobber on the same
-    /// filesystem, flush, then commit metadata. A crash/DB failure can leave
-    /// an orphan (never delete on error). Exact retry can adopt verified bytes.
-    /// No new runtime or async worker; blocking I/O is intentional offline.
-    pub async fn import_cas_bytes<R:Read,F:FnMut(u64)->bool>(&mut self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected:VerifiedBlob,now:u64,pinned:bool,limits:CasPhysicalLimits,input:R,progress:F)->Result<VerifiedBlob> {
-        if !valid_id(&o.id)||!valid_hash(&expected.hash){return Err(StoreError::CasTransition);}
-        physical_limits(limits,expected.bytes)?;
-        let at=int(now)?;let size=int(expected.bytes)?;
-        let mut tx=self.pool.begin().await?;
-        let owner=owner(&mut tx,uid,scope).await?;
+/// Publish bytes and register scoped metadata in a caller-owned transaction.
+/// Rollback may leave a physical orphan; never unlink it on failure.
+pub(super) async fn put_physical_ref_on<R:Read,F:FnMut(u64)->bool,T,I:FnOnce(&Path)->Result<T>>(
+    directory:&Path,tx:&mut sqlx::Transaction<'_,sqlx::Sqlite>,owner:&str,scope:&PreferenceScope,o:&CasObject,
+    expected:VerifiedBlob,now:u64,pinned:bool,limits:CasPhysicalLimits,input:R,progress:F,inspect:I,
+)->Result<T>{
+    if !valid_id(&o.id)||!valid_hash(&expected.hash){return Err(StoreError::CasTransition);}
+    physical_limits(limits,expected.bytes)?;
+    let at=int(now)?;let size=int(expected.bytes)?;
         let (kind,id)=scope.parts();
         let prior:Option<(Option<Vec<u8>>,i64,Option<i64>,i64)>=sqlx::query_as("SELECT blob_hash,created_ms,deleted_ms,pinned FROM cas_ref WHERE owner_id=? AND scope_kind=? AND scope_id=? AND namespace=? AND object_id=?")
-            .bind(&owner).bind(kind).bind(id).bind(o.namespace.as_str()).bind(&o.id).fetch_optional(&mut *tx).await?;
+            .bind(owner).bind(kind).bind(id).bind(o.namespace.as_str()).bind(&o.id).fetch_optional(&mut **tx).await?;
         let pin=if pinned{1_i64}else{0_i64};
         let retry=match prior {
             None=>false,
@@ -158,9 +154,9 @@ impl Instance {
             Some(_)=>return Err(StoreError::CasTransition),
         };
         let metadata:Option<(i64,i64)>=sqlx::query_as("SELECT bytes,committed_ms FROM cas_blob WHERE hash=?")
-            .bind(expected.hash.as_slice()).fetch_optional(&mut *tx).await?;
+            .bind(expected.hash.as_slice()).fetch_optional(&mut **tx).await?;
         if metadata.is_some_and(|(b,t)|b!=size||t<0||t>at)||retry&&metadata.is_none(){return Err(StoreError::CasTransition);}
-        let l=layout(&self.directory,true)?.ok_or(StoreError::Integrity)?;
+        let l=layout(directory,true)?.ok_or(StoreError::Integrity)?;
         let (entries,committed)=scan_blobs(&l,limits.max_entries)?;
         let existing=entries.get(&expected.hash).copied();
         if existing.is_some_and(|b|b!=expected.bytes){return Err(StoreError::CasContentMismatch);}
@@ -178,6 +174,7 @@ impl Instance {
         staged.as_file().sync_all()?;
         // Rehash the staged bytes before any metadata is published.
         verify_path(staged.path(),expected,io::sink())?;
+        let inspected=inspect(staged.path())?;
         let dest=l.blobs.join(name(&expected.hash));
         if existing.is_some(){verify_path(&dest,expected,io::sink())?;drop(staged);}
         else {
@@ -188,19 +185,33 @@ impl Instance {
         sync_published_parent(&l.blobs)?;
         sync_published_parent(&l.staging)?;
         verify_path(&dest,expected,io::sink())?;
-        // All errors from this point leave a verified physical blob. A later
-        // exact retry or audit can recover without claiming rollback of bytes.
-        let recorded=async {
-            if metadata.is_none(){
-                sqlx::query("INSERT INTO cas_blob(hash,bytes,committed_ms) VALUES(?,?,?)").bind(expected.hash.as_slice()).bind(size).bind(at).execute(&mut *tx).await?;
-            }
-            if !retry {
-                sqlx::query("INSERT INTO cas_ref(owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms,pinned) VALUES(?,?,?,?,?,?,?,?)")
-                    .bind(&owner).bind(kind).bind(id).bind(o.namespace.as_str()).bind(&o.id).bind(expected.hash.as_slice()).bind(at).bind(pin).execute(&mut *tx).await?;
-            }
-            tx.commit().await
-        }.await;
-        recorded.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
+
+    let recorded=async {
+        if metadata.is_none(){
+            sqlx::query("INSERT INTO cas_blob(hash,bytes,committed_ms) VALUES(?,?,?)").bind(expected.hash.as_slice()).bind(size).bind(at).execute(&mut **tx).await?;
+        }
+        if !retry {
+            sqlx::query("INSERT INTO cas_ref(owner_id,scope_kind,scope_id,namespace,object_id,blob_hash,created_ms,pinned) VALUES(?,?,?,?,?,?,?,?)")
+                .bind(owner).bind(kind).bind(id).bind(o.namespace.as_str()).bind(&o.id).bind(expected.hash.as_slice()).bind(at).bind(pin).execute(&mut **tx).await?;
+        }
+        Ok::<(),sqlx::Error>(())
+    }.await;
+    recorded.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
+    Ok(inspected)
+}
+
+impl Instance {
+    /// Ingest bytes explicitly supplied by a trusted host. Always verify the
+    /// complete input, even on dedup/retry; no linking by hash alone.
+    /// Preflight live scope, identity and quota; publish no-clobber on the same
+    /// filesystem, flush, then commit metadata. A crash/DB failure can leave
+    /// an orphan (never delete on error). Exact retry can adopt verified bytes.
+    /// No new runtime or async worker; blocking I/O is intentional offline.
+    pub async fn import_cas_bytes<R:Read,F:FnMut(u64)->bool>(&mut self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected:VerifiedBlob,now:u64,pinned:bool,limits:CasPhysicalLimits,input:R,progress:F)->Result<VerifiedBlob> {
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,scope).await?;
+        put_physical_ref_on(&self.directory,&mut tx,&owner,scope,o,expected,now,pinned,limits,input,progress,|_|Ok(())).await?;
+        tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
         Ok(expected)
     }
 

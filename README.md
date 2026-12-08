@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.65 · CAS físico integrado offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.66 · GGUF integrado offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.66 F03: import GGUF con parser local sobre staging verificado, pesos/manifiesto/revisión atómicos en SQL, tags con verificación física. Dos pruebas escritas, no ejecutadas. Sin validación de tensores/runtime, FK de pesos (refs pinned modificables por API metadata-only), migración del laboratorio, GC ni autorización. Una dependencia de crate local existente ai-gguf-format; lockfile pendiente.
 
 - **0.0.65, sin ejecución:** CAS físico bajo lease de instancia, import de bytes con tamaño/hash, staging/no-clobber, dedup revalidado, referencias scoped, lectura pequeña verificada y auditoría de ausentes/corruptos/huérfanos/staging. Bloqueo de snapshot SQLite-only incluso con layout vacío. 5 pruebas Rust escritas. No GC, permisos efectivos ni migración del laboratorio GGUF; ADR-067.
 
