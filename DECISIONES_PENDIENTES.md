@@ -661,3 +661,8 @@ Límites defensivos: 128 dominios/dispositivos/tareas/dependencias y batch, pág
 ### 0.0.64 — Sync y testing (ADR-066)
 
 Root/delta/snapshot/receipt/review son declaraciones. Verified exige tamaño declarado completo, no demuestra transferencia física. Expiry no libera snapshot. Apply sólo lectura histórica: no intent/receipt writer ni autorización. Test job fijado a perfil y workspace head, replay exacto incluyendo timestamp original, no dispatch; unknown conserva ambas leases, no retry. Límites defensivos batch 128 y páginas 64. Pendientes path grants, sincronización y hashes reales, revisión autenticada, apply, runner, admission, result writer y reconciliación, scopes retirados. A1–A5 intactas.
+
+
+### 0.0.65 — CAS físico integrado (ADR-067)
+
+Layout interno cas-v1/blobs + staging, bajo lease existente, sin paths de usuario; se mantiene separado del laboratorio GGUF, no migración automática. Import exige bytes completos incluso dedup, tamaño/hash esperado, cuota y límite defensivo 100000 entradas; lectura inline hasta 16 MiB. Publish antes de SQL; fallo posterior puede dejar huérfano conservado, nunca borrar automáticamente. Audit cuenta metadata/physical/staging con presupuesto, no acredita backup. Cualquier layout bloquea fixture SQLite-only; init/restore no adopta layout previo. Sin auth, GC, runtime, cifrado, Windows ACL/durabilidad ni host adversario mismo UID. A1–A5 intactas.

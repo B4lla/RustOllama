@@ -1,0 +1,13 @@
+# ADR-067 — CAS físico integrado de instancia
+
+Estado: código escrito, sin ejecutar. Reutiliza SHA-256, tempfile y lease de Instance. Sin dependencias ni migraciones nuevas.
+
+- Layout privado fijo cas-v1/blobs y staging en directorio de instancia; nombres SHA-256 hex, no paths de usuario. Reutiliza validaciones de storage (Linux owner, modo, link/reparse/hardlink), bajo modelo de directorio privado y escritor cooperante. No defensa completa frente a mismo UID hostil; Windows ACL y durabilidad no validadas.
+- Ingestión offline síncrona de Read con tamaño y digest esperados, callback de cancelación, límite de entradas/bytes explícito. Requiere bytes completos también al deduplicar. Staging separado, sync, rehash, persist_noclobber, sync de directorios y rehash final antes de insertar metadata. No descarga, análisis MIME ni ejecución. Cuota de blobs comprometidos y staging se contabilizan por separado; no es reserva física de disco.
+- Preflight de scope vivo/UID, referencia y timestamp; no reemplazar tombstones. Replay exacto (misma referencia, hash, created_ms y pin) vuelve a verificar bytes. Si se publica antes de fallo SQL, huérfano queda retenido; no rollback de filesystem ni GC. CasMetadataCommitUnknown explícito. Se puede adoptar huérfano sólo mediante suministro y verificación de bytes completos. No usar hash como grant.
+- Verify/inline read por referencia viva exacta, SHA-256 y tamaño completos antes de devolver bytes. Máximo inline 16 MiB, lectura de grandes modelos requiere futuro consumidor leased/streaming. No devuelve rutas o handles. Métodos metadata-only anteriores quedan para fixtures/host y no certifican contenido.
+- Auditoría acotada bajo lease, cuenta tracked, verified, missing, corrupt, untracked y staging. No inventa resultado parcial si excede límites; errores I/O/paths fail closed. No reparación, borrado o autorización backup. Los blobs de tombstones siguen tracked por cas_blob inmutable.
+- Init/restore rechaza layout previo. Backup/preflight SQLite-only bloquea cualquier layout físico (incluso vacío o staging), no sólo filas. No modificar backup cifrado o restore de producto.
+- Límites defensivos: 100000 entradas por colección, lectura inline 16 MiB, presupuestos de bytes explícitos. El almacén experimental GGUF permanece separado; integración y migración requieren contrato revisado, no duplicar bibliotecas automáticamente.
+
+Pendientes: build/tests, runtime/leases, import GGUF integrado, acceso autenticado, async/backpressure, quotas de disco, reconciliación de staging, GC, cifrado/backup y recuperación de scopes cerrados. No fase aceptada. A1–A5 intactas.

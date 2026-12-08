@@ -1,4 +1,4 @@
-# Matriz de capacidades · sincronización y testing/0.0.64
+# Matriz de capacidades · CAS físico integrado/0.0.65
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -7,7 +7,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
 | Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |
 | Question Broker v17 | Alta, respuestas versionadas, idempotencia exacta, cancelación, expiry y páginas | 3 pruebas Rust escritas; sin payload validado ni reanudación |
-| CAS metadata v14 | Alta atómica, dedup, pin, lease, tombstone e inventario por scope | Pruebas escritas; no verificación física, acceso ni GC |
+| CAS metadata v14 | Alta atómica, dedup, pin, lease, tombstone e inventario por scope | Pruebas escritas; metadata-only no acredita bytes |
+| CAS físico integrado | Import privado exacto, hash/tamaño, publicación no-clobber, referencia scoped, lectura pequeña y auditoría | 5 pruebas escritas; sin auth, GC, runtime, backup cifrado ni Windows ACL validada |
 | Revisiones v15 | Modelos, tags versionados y workspace con cabeza/época exacta | Pruebas escritas; no import, checkout ni merge |
 | Autoridad tool v18 | Políticas selladas, intent/review exacto, decisiones declaradas, retirada y recuperación offline, auditoría | 4 pruebas Rust escritas; sin auth, grant, consumo efectivo ni dispatch |
 | Context ledger v19 | Items CAS, lineage, revisión/recibo, compact/undo declarados, rollback y observaciones | Pruebas escritas; sin tokenizer ni compactación efectiva |

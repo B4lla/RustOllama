@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.64: sincronización, patches y testing offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.65: CAS físico integrado offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.65 F01/F03/F09: CAS físico genérico bajo lease de Instance: ingestión exacta SHA-256, staging privado, límites de bytes/entradas, cancelación, publicación no-clobber y sync antes de metadata, dedup con relectura, replay exacto/adopción de huérfano con bytes suministrados, verificación/lectura por referencia viva, auditoría acotada y bloqueo de backup SQLite-only. 5 pruebas Rust escritas (una Unix), no ejecutadas; ADR-067.
+- [ ] Residual: no migrar automáticamente model-store GGUF; integración de import de modelo/manifests, consumidores runtime y handles/streaming grandes con leases, permisos efectivos, IPC/backpressure, Windows ACL/durability, recuperación de staging incompleto y scopes retirados, cifrado/backup real, GC con protocolo verificado. La capa metadata-only sigue disponible para fixtures y no acredita contenido físico. Sin ejecución ni fase aceptada.
+- [ ] Validación 0.0.65: Rust/SQLx, matriz de regresiones, lockfile/toolchain, reconciliar PR solapadas y regenerar SHA256SUMS global. Ver ADR-067 y docs/evidence/f03-physical-cas/closure.md.
 
 - [x] 0.0.64 F04/F08/F19: primera ronda de consumidores Rust v25/v26: raíces versionadas, delta, snapshot lease y receipt declarados, patch bundle/review exacto, estado de aplicación histórico, test profile y job con precondiciones, cancelación, recuperación conservadora y lectura de resultados. 4 pruebas Rust escritas, no ejecutadas; ADR-066.
 - [ ] Residual: path handles, transferencia y verificación física, autenticación de receipts/review, grant y apply intent efectivo, conflicto real, inventario completo de deltas e historial, test runner aislado, admission/attempt/result writer, reconciliación de ambas leases y scopes cerrados. No gates cerrados.

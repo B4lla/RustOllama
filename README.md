@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.64 · sincronización, patches y testing offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.65 · CAS físico integrado offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.65, sin ejecución:** CAS físico bajo lease de instancia, import de bytes con tamaño/hash, staging/no-clobber, dedup revalidado, referencias scoped, lectura pequeña verificada y auditoría de ausentes/corruptos/huérfanos/staging. Bloqueo de snapshot SQLite-only incluso con layout vacío. 5 pruebas Rust escritas. No GC, permisos efectivos ni migración del laboratorio GGUF; ADR-067.
 
 - **0.0.64, sin ejecución:** v25 raíces/deltas, snapshot leases y receipts declarados, patch bundle/review y estado histórico de apply; v26 perfiles, jobs, idempotencia, cancelación/recovery y lectura de resultados. 4 pruebas Rust escritas. Primera ronda de consumidores offline v14–26 representada; no cobertura funcional completa, apply o test execution. ADR-066.
 

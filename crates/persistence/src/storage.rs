@@ -92,7 +92,7 @@ fn check_linux_regular(meta: &fs::Metadata, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(super) fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     reject_link(&meta)?;
     if !meta.is_dir() { return Err(StoreError::UnsafePath); }
@@ -115,7 +115,7 @@ fn private_staging(dir: &Path) -> Result<()> {
     }
     private_directory(dir)
 }
-fn regular_if_exists(path: &Path) -> Result<bool> {
+pub(super) fn regular_if_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             reject_link(&meta)?;
@@ -185,13 +185,13 @@ fn require_no_companions(path: &Path) -> Result<()> {
 // guarantee against a malicious same-UID writer. Hash only the initial length;
 // a growing input cannot keep the reader alive indefinitely.
 #[derive(Debug, PartialEq, Eq)]
-struct SourceStamp {
+pub(super) struct SourceStamp {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
 }
-fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
+pub(super) fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
     reject_link(meta)?;
     if !meta.is_file() { return Err(StoreError::UnsafePath); }
     #[cfg(unix)]
@@ -238,7 +238,7 @@ fn verify_source(path: &Path, expected: &SourceSeal) -> Result<()> {
 
 /// The file is already published at this point. Do not retry by replacing it
 /// or report that the operation was rolled back if the directory sync fails.
-fn sync_published_parent(parent: &Path) -> Result<()> {
+pub(super) fn sync_published_parent(parent: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     File::open(parent).and_then(|directory| directory.sync_all())
         .map_err(StoreError::PublicationDurabilityUnknown)?;
@@ -446,13 +446,14 @@ pub struct Instance {
     // Drop the pool before releasing the process lease. Prefer explicit close().
     pub(crate) pool: SqlitePool,
     _lease: Lease,
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
 }
 impl Instance {
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {
         let lease = lease(dir)?;
         ensure_new_db(dir)?;
+        if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
         let path = dir.join(DATABASE);
         // Stage a complete standalone database on the same filesystem. A failed
         // migration must not publish an empty state.sqlite3 that blocks retries.
@@ -477,7 +478,7 @@ impl Instance {
         // If opening WAL fails after publication, the valid database remains;
         // the operator can retry open/status, not replace it with a new DB.
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self { pool, _lease: lease, directory: dir.canonicalize()? })
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
     pub async fn open(dir: &Path) -> Result<Self> {
@@ -496,7 +497,7 @@ impl Instance {
         readonly.close().await;
         checked?;
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self { pool, _lease: lease, directory: dir.canonicalize()? })
     }
     /// Explicit additive upgrade of a trusted older supported lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
@@ -554,7 +555,8 @@ impl Instance {
         let result = async {
             let mut tx = pool.begin().await?;
             let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
-            let report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            let mut report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            if crate::physical_cas::cas_layout_present(dir)? { report.fixture_blocked = true; }
             integrity_on(&mut tx).await?;
             tx.commit().await?;
             Ok::<_, StoreError>(report)
@@ -565,6 +567,7 @@ impl Instance {
     /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
     pub async fn backup(&self, destination: &Path) -> Result<()> {
+        if crate::physical_cas::cas_layout_present(&self.directory)? { return Err(StoreError::HistorySnapshotBlocked); }
         // Even if the DB is temporarily missing, do not allow reserved names
         // in the instance directory as backup destinations.
         let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
@@ -705,12 +708,14 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
 pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
     let _lease = lease(dir)?;
     ensure_new_db(dir)?;
+    if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
     let source_parent = source.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(source_parent)?;
     if fs::canonicalize(source_parent)? == fs::canonicalize(dir)? {
         return Err(StoreError::UnsafePath);
     }
     let _source_lease = lease(source_parent)?;
+    if crate::physical_cas::cas_layout_present(source_parent)? { return Err(StoreError::HistorySnapshotBlocked); }
     if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
     let seal = seal_source(source)?;
     let source_pool = connect(source, true).await?;
