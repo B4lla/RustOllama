@@ -1,0 +1,10 @@
+# ADR-054 — Protección temporal del supervisor fijo
+
+Estado: código de laboratorio escrito; aceptación pendiente. Extiende ADR-053; no modifica el esquema 12, el plan V6 ni A1–A5.
+
+- El worker compara UTC epoch ms con tiempo monotónico local entre observaciones. Un retroceso UTC/monotónico o diferencia absoluta de deltas mayor de 2 s bloquea el guard durante todo el batch. El margen es defensivo, no una política de producto. No hay fuente horaria externa ni persistencia del guard.
+- Observar antes de recovery, sweep, selección, claim y finish y antes del resumen. El callback de persistencia recibe el tiempo real de la consulta; no puede sustituirlo. Un rechazo previo a claim no modifica job/journal; rechazo antes de finish deja running para recuperación unknown, sin reintento.
+- Stop se verifica otra vez antes del claim; no aborta un resultado ya reclamado. Conserva la política de drain y los límites del supervisor anterior. No se garantiza atomicidad entre muestra de reloj, señal y efecto SQL, ni detección de cambios entre muestras o acumulación de pequeñas desviaciones.
+- Los comandos offline anteriores mantienen su contrato, incluida ejecución manual con reloj de pared. No se convierte el worker en servicio residente ni se autoriza trabajo de agente. Guard sólo supervisado; no habilita IPC.
+
+Gate: Rust/SQLx/CLI no ejecutados. Validar ajustes de reloj y suspensión en Windows/Linux, fallos de proceso y persistencia, skew acumulado, relojes entre reinicios, límites y seguridad. Identidad, autorización, calendario, motivos durables, fencing y backup de producto siguen pendientes.

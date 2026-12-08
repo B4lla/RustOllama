@@ -596,3 +596,8 @@ ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, tam
 ### 0.0.51 — Ventanas persistentes (ADR-053)
 
 D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
+
+
+### 0.0.52 — Protección temporal del supervisor (ADR-054)
+
+D125–D130, D227–D228 y D247: guard local de discontinuidades con margen defensivo de 2 s entre muestras, no SLA de producto. No implica reloj fiable, detección de suspensión universal, persistencia de una marca temporal entre procesos ni autorización. Si el guard rechaza el finish, el resultado queda sin registrar y la recuperación existente lo clasifica unknown; no retry. Quedan política de producto de suspensión/reanudación y missed run, motivos durables, revisiones y fencing, autorización OS/app, recurrencia y TZDB. A1–A5 intactas, D212–D247 abiertas. Sin ejecución.

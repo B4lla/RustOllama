@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ventanas persistentes de mantenimiento (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.52: F01 protección temporal del supervisor (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] F01 protección temporal de laboratorio: guard UTC/monotónico con bloqueo irreversible durante el batch; revalidación antes de recovery, sweep, selección, claim, finish y resumen; rechazo de claim sin cambio durable y resultado no registrado conservado para recuperación unknown. Stop revalidado antes de claim, drain existente conservado. 4 pruebas unitarias + 2 de persistencia escritas, no ejecutadas (ADR-054).
+- [ ] **Desarrollo residual 0.0.52:** reloj fiable entre reinicios, suspensión por plataforma y saltos no observados, motivos durables de vencimiento, scheduler recurrente/TZDB/DST, pausa, fencing, grants, revisión/ocurrencia/attempt, integración daemon/productores y leases, identidad OS/app, IPC/ACK, huérfanos, UI/tray/autostart, ACL y almacenamiento seguro, backup cifrado/vault/CAS y reconciliación autenticada. F00/F01 y dependencias siguen abiertas; guard de laboratorio no es autorización.
+- [ ] **Validación 0.0.52 diferida:** toda compilación, ejecución, pruebas, SQL y CI; resolver lockfile/toolchain, seguir `docs/evidence/f01-maintenance-clock/closure.md`. No se declaran fases cerradas.
 
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).
 - [ ] **Desarrollo residual 0.0.51:** scheduler de producto (recurrencia/TZDB/DST, revisión/ocurrencia/attempt, autorización, fencing, pausa, motivos de vencimiento, reloj/suspensión, integración con daemon, leases y productores reales), identidad OS/app y autorización IPC/ACK, procesos huérfanos y árbol, UI/tray/autostart, ACL Windows y endurecimiento de almacenamiento/TOCTOU/sidecars, cifrado/vault/CAS, inventario autenticado y rotación automática, reconciliación autenticada y limpieza de staging huérfano, integración F02–F25. El timer fijo no es un servicio residente ni una autorización de agentes. Las ventanas bloquean copias de laboratorio incluso si terminales. F00a/F00b y dependencias del plan siguen abiertas.

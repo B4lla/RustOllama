@@ -14,6 +14,7 @@ mod sessions;
 mod catalog;
 #[cfg(target_os = "linux")]
 mod preferences;
+mod maintenance_clock;
 mod supervisor;
 mod stop_signals;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
