@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–28 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–29 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -99,6 +99,7 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 26, name: "test_job", columns: &["owner_id", "job_id", "project_id", "profile_id", "profile_revision", "workspace_id", "revision_id", "idempotency_key", "created_ms", "deadline_ms"] },
     TableSpec { since: 26, name: "test_job_attempt", columns: &["owner_id", "job_id", "attempt_id", "lease_id", "snapshot_id", "environment_hash", "os", "arch", "reserved_ms"] },
     TableSpec { since: 26, name: "test_job_event", columns: &["owner_id", "job_id", "seq", "state", "recorded_ms", "evidence_hash"] },
+    TableSpec { since: 29, name: "context_attachment_binding", columns: &["owner_id", "session_id", "item_id", "scope_kind", "source_id", "source_revision", "ordinal"] },
     TableSpec { since: 28, name: "retrieval_workspace_binding", columns: &["owner_id", "scope_kind", "scope_id", "source_id", "revision_no", "workspace_id", "workspace_revision_id"] },
     TableSpec { since: 27, name: "model_weight_binding", columns: &["owner_id", "model_id", "revision_no", "scope_kind", "scope_id", "namespace", "weights_ref", "weights_hash", "weights_bytes", "bound_ms"] },
     TableSpec { since: 26, name: "test_job_result", columns: &["owner_id", "job_id", "project_id", "scope_kind", "namespace", "result_ref", "result_hash", "exit_code", "duration_ms", "recorded_ms"] },
@@ -549,6 +550,13 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (28, "trigger", "retrieval_workspace_binding_no_update"),
     (28, "trigger", "retrieval_workspace_binding_no_delete"),
     (28, "view", "retrieval_bound_current_source"),
+    (29, "table", "context_attachment_binding"),
+    (29, "view", "context_attachment_current"),
+    (29, "trigger", "context_attachment_binding_birth"),
+    (29, "trigger", "context_attachment_binding_no_update"),
+    (29, "trigger", "context_attachment_binding_no_delete"),
+    (29, "trigger", "context_attachment_member_guard"),
+    (29, "trigger", "context_attachment_artifact_exclusive"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

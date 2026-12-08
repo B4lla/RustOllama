@@ -65,7 +65,8 @@ impl Instance {
     /// Record immutable item and summary lineage in one transaction. Source
     /// order is explicit. Summary is not created by this API; CAS must exist.
     pub async fn record_context_item(&mut self,uid:u32,session:&SessionId,d:&ContextItemDraft,now:u64)->Result<()> {
-        if !valid_id(&d.id)||!valid_id(&d.origin_ref)||!valid_artifact(&d.content)||d.bytes==0
+        // Attachment items require the dedicated physical lineage writer.
+        if d.category==ContextCategory::Attachment||!valid_id(&d.id)||!valid_id(&d.origin_ref)||!valid_artifact(&d.content)||d.bytes==0
             ||d.summary_sources.len()>128||d.summary_sources.iter().any(|s|!valid_id(s)||s==&d.id)
             ||d.summary_sources.iter().collect::<BTreeSet<_>>().len()!=d.summary_sources.len()
             ||(d.category==ContextCategory::Summary)!=(!d.summary_sources.is_empty()) {

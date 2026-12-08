@@ -252,6 +252,16 @@ impl Instance {
         // Attachment payloads must pass the attachment/derivative identity
         // and revocation check, never just a raw CAS reference.
         if o.namespace==crate::CasNamespace::Attachment{return Err(StoreError::RetrievalTransition);}
+        if o.namespace==crate::CasNamespace::Artifact {
+            if let PreferenceScope::Session(session)=scope {
+                let mut tx=self.pool.begin().await?;
+                let owner=owner(&mut tx,uid,scope).await?;
+                let restricted:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM context_item WHERE owner_id=? AND session_id=? AND content_ref=? AND category='attachment')")
+                    .bind(&owner).bind(session.as_str()).bind(&o.id).fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                if restricted!=0{return Err(StoreError::ContextTransition);}
+            }
+        }
         self.read_scoped_cas_bytes(uid,scope,o,expected_hash,max_bytes).await
     }
     pub(super) async fn read_attachment_cas_bytes(&self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected_hash:[u8;32],max_bytes:u64)->Result<Vec<u8>>{

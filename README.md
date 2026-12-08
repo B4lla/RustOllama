@@ -1,9 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.69 · índices y políticas ligados a revisión exacta, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.70 · contexto y lineage de adjuntos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
+- 0.0.70 F07/F09: v29 lineage de chunk físico por sesión, materialización CAS y lectura ligada a última revisión sellada, revocación y sustitución sin borrar historial. Cuatro tests escritos, no ejecutados; ADR-072.
 - 0.0.69 F09/F04b/F05: v28 vínculo inmutable de índice físico y revisión exacta del workspace; reindexado legacy, revocación de lectura de adjuntos sin acceso CAS directo y hash de política efectiva v2 ligado a identidad. Cuatro tests Rust escritos, no ejecutados. API de indexado ahora requiere WorkspaceSnapshot; ver ADR-071.
 - 0.0.68 F03: vínculo SQL v27 entre revisión y pesos exactos, import atómico, retención independiente del pin, verificación física y adopción legacy explícita. Tres tests Rust escritos, no ejecutados; ADR-070.
 - 0.0.67 F05: políticas canónicas por scope/revisión, evaluación conservadora por sesión y restricciones ancestro, deny por defecto, ask mínimo para acciones no-read, hash efectivo con ancestry/action/target/workspace manifest, review preflight de intención exacta, aprobación declarada/TTL/terminal/stale. 3 pruebas Rust escritas, no ejecutadas; ADR-069.

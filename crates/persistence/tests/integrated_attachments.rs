@@ -100,3 +100,97 @@ async fn metadata_only_index_and_raw_attachment_read_are_not_payload_access()->T
     assert!(db.list_bound_retrieval_sources(UID,&scope,&snap,None,10).await?.records.is_empty());
     db.close().await;Ok(())
 }
+
+async fn context_session(db:&mut Instance,w:&WorkspaceId)->std::result::Result<ai_domain::SessionId,Box<dyn Error>>{
+    use ai_domain::{ConversationId,ProjectId,SessionId};
+    let project=ProjectId::parse("project")?;let chat=ConversationId::parse("chat")?;let session=SessionId::parse("session")?;
+    db.create_project(UID,&project,w).await?;
+    db.create_conversation(UID,&chat,100).await?;db.bind_conversation_project(UID,&chat,&project).await?;
+    db.create_session(UID,&session,&chat,101).await?;
+    db.create_session(UID,&SessionId::parse("other")?,&chat,101).await?;
+    Ok(session)
+}
+fn context_revision(ids:&[&str])->ContextRevisionDraft{
+    ContextRevisionDraft{snapshot_hash:[1;32],model_hash:[2;32],tokenizer_hash:[3;32],template_tools_hash:[4;32],
+        window_tokens:1000,output_reserve:100,margin:10,members:ids.iter().map(|id|ContextMember{id:(*id).into(),pinned:false,tokens:TokenObservation::Unknown}).collect(),
+        prompt_hash:[5;32],total_tokens:TokenObservation::Unknown,evidence_ref:"evidence".into()}
+}
+fn context_chunk(head:&RetrievalHead,item:&str,artifact:&str)->ContextAttachmentDraft{
+    ContextAttachmentDraft{item_id:item.into(),artifact_id:artifact.into(),source:head.clone(),ordinal:1,critical:false}
+}
+#[tokio::test]
+async fn context_attachment_revocation_preserves_history_but_blocks_payload()->TestResult{
+    let (dir,mut db,w)=fixture().await?;
+    let session=context_session(&mut db,&w).await?;let snap=revision(&mut db,&w).await?;
+    let scope=PreferenceScope::Session(session.clone());
+    let data=b"one\ntwo\n";let d=attachment(data,AttachmentMedia::Text);
+    db.import_attachment(UID,&scope,&d,102,limits(),&data[..],|_|true).await?;
+    let head=db.index_attachment_text(UID,&scope,"source","a",None,0,&snap,100,4,103).await?;
+    let draft=context_chunk(&head,"item","item-content");
+    assert!(db.record_context_attachment(UID,&ai_domain::SessionId::parse("other")?,&draft,104,limits(),100).await.is_err());
+    db.record_context_attachment(UID,&session,&draft,104,limits(),100).await?;
+    assert!(db.record_context_attachment(UID,&session,&draft,104,limits(),100).await.is_err());
+    let mut reused=draft.clone();reused.item_id="another".into();
+    assert!(db.record_context_attachment(UID,&session,&reused,104,limits(),100).await.is_err());
+    let artifact=CasObject{namespace:CasNamespace::Artifact,id:draft.artifact_id.clone()};
+    assert!(db.read_cas_bytes(UID,&scope,&artifact,blob(b"one\n").hash,100).await.is_err());
+    assert!(db.read_context_attachment(UID,&session,1,"item",100,100).await.is_err());
+    let rev=context_revision(&["item"]);
+    assert_eq!(db.append_context_revision(UID,&session,0,&rev,None,105).await?,1);
+    assert_eq!(db.context_attachment_status(UID,&session,1).await?,vec![ContextAttachmentStatus{item_id:"item".into(),current:true}]);
+    assert_eq!(db.read_context_attachment(UID,&session,1,"item",100,4).await?,"one\n");
+    assert!(db.read_context_attachment(UID,&session,1,"item",100,3).await.is_err());
+    assert!(db.read_context_attachment(UID+1,&session,1,"item",100,100).await.is_err());
+    db.revoke_attachment(UID,&scope,"a",d.content.hash,106).await?;
+    assert!(db.read_context_attachment(UID,&session,1,"item",100,100).await.is_err());
+    assert_eq!(db.context_attachment_status(UID,&session,1).await?,vec![ContextAttachmentStatus{item_id:"item".into(),current:false}]);
+    assert!(db.append_context_revision(UID,&session,1,&rev,None,107).await.is_err());
+    assert_eq!(db.append_context_revision(UID,&session,1,&context_revision(&[]),None,107).await?,2);
+    db.close().await;let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.read_context_revision(UID,&session,Some(1)).await?.ok_or(StoreError::Integrity)?.members.len(),1);
+    assert!(!db.context_attachment_status(UID,&session,1).await?[0].current);
+    assert!(db.read_cas_bytes(UID,&scope,&artifact,blob(b"one\n").hash,100).await.is_err());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn context_source_replacement_and_workspace_epoch_require_new_item()->TestResult{
+    let (_dir,mut db,w)=fixture().await?;
+    let session=context_session(&mut db,&w).await?;let snap=revision(&mut db,&w).await?;
+    let scope=PreferenceScope::Session(session.clone());
+    let data=b"one\ntwo\n";let d=attachment(data,AttachmentMedia::Text);
+    db.import_attachment(UID,&scope,&d,102,limits(),&data[..],|_|true).await?;
+    let h1=db.index_attachment_text(UID,&scope,"source","a",None,0,&snap,100,4,103).await?;
+    db.record_context_attachment(UID,&session,&context_chunk(&h1,"old","old-content"),104,limits(),100).await?;
+    assert_eq!(db.append_context_revision(UID,&session,0,&context_revision(&["old"]),None,105).await?,1);
+    let h2=db.index_attachment_text(UID,&scope,"source","a",None,1,&snap,100,4,106).await?;
+    assert!(db.read_context_attachment(UID,&session,1,"old",100,100).await.is_err());
+    assert!(db.record_context_attachment(UID,&session,&context_chunk(&h1,"invalid","invalid-content"),107,limits(),100).await.is_err());
+    db.record_context_attachment(UID,&session,&context_chunk(&h2,"new","new-content"),107,limits(),100).await?;
+    assert_eq!(db.append_context_revision(UID,&session,1,&context_revision(&["new"]),None,108).await?,2);
+    assert_eq!(db.read_context_attachment(UID,&session,2,"new",100,100).await?,"one\n");
+    db.append_workspace_revision(UID,&w,Some(&snap.head),"r2",true,&ScheduleArtifact{id:"rev".into(),hash:snap.manifest_hash},109).await?;
+    assert!(db.read_context_attachment(UID,&session,2,"new",100,100).await.is_err());
+    assert!(!db.context_attachment_status(UID,&session,2).await?[0].current);
+    assert!(db.append_context_revision(UID,&session,2,&context_revision(&["new"]),None,110).await.is_err());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn context_attachment_raw_writer_and_corrupt_artifact_fail_closed()->TestResult{
+    let (dir,mut db,w)=fixture().await?;
+    let session=context_session(&mut db,&w).await?;let snap=revision(&mut db,&w).await?;
+    let scope=PreferenceScope::Session(session.clone());
+    let data=b"one\ntwo\n";let d=attachment(data,AttachmentMedia::Text);
+    db.import_attachment(UID,&scope,&d,102,limits(),&data[..],|_|true).await?;
+    let head=db.index_attachment_text(UID,&scope,"source","a",None,0,&snap,100,4,103).await?;
+    let draft=context_chunk(&head,"item","item-content");
+    db.record_context_attachment(UID,&session,&draft,104,limits(),100).await?;
+    let fake=ContextItemDraft{id:"fake".into(),origin_ref:"source".into(),category:ContextCategory::Attachment,content:artifact("item-content",b"one\n"),bytes:4,confidentiality:ContextConfidentiality::ExportAuthorized,critical:false,summary_sources:vec![]};
+    assert!(db.record_context_item(UID,&session,&fake,104).await.is_err());
+    let mut alias=fake.clone();alias.category=ContextCategory::History;
+    assert!(db.record_context_item(UID,&session,&alias,104).await.is_err());
+    db.append_context_revision(UID,&session,0,&context_revision(&["item"]),None,105).await?;
+    let name=blob(b"one\n").hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    fs::write(dir.path().join("cas-v1/blobs").join(name),b"bad\n")?;
+    assert!(db.read_context_attachment(UID,&session,1,"item",100,100).await.is_err());
+    db.close().await;Ok(())
+}

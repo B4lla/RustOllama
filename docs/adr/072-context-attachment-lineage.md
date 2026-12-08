@@ -1,0 +1,9 @@
+# ADR-072 — Lineage físico de adjuntos de contexto
+
+Estado: implementación offline escrita, aceptación pendiente. F07/F09.
+
+El item de contexto v19 referencia CAS artifact, pero no identifica el chunk ni la revisión física de origen. v29 registra vínculo inmutable a chunk y workspace binding de v28, restringido a la misma sesión. El escritor dedicado lee el chunk exacto vigente, verifica UTF-8 y digest mediante el consumidor F09 y materializa sus bytes bajo nueva identidad artifact; item y binding se registran en la misma transacción SQL. El archivo publicado podría quedar huérfano ante rollback; no hay borrado automático. No se permite reutilizar identidad artifact de un item de adjunto como history/summary. El escritor genérico de contexto no acepta categoría Attachment; la lectura CAS pública de la referencia exacta queda bloqueada.
+
+La vista de vigencia requiere fuente latest, attachment no revocado, scope vivo y workspace actual. El guard de nuevas membresías rechaza adjuntos legacy sin binding y stale/revoked, también en compact/undo. La lectura física dedicada requiere pertenencia a última revisión de contexto sellada, revalida fuente y copia CAS y devuelve sólo chunk íntegro; no usa fallback histórico. La inspección de disponibilidad de revisión histórica es metadata-only, no prueba de bytes. Se conserva historial; para retirar un item stale se escribe una nueva revisión normal explícita; no se eluden protecciones de compact/undo.
+
+Decisiones conservadoras provisionales: sólo misma sesión y local_only, sin herencia implícita proyecto/workspace, sin export, sin migración automática de legacy ni reutilización de IDs. Esto no sustituye autenticación, permisos, tokenizer, ensamblado de prompt, validación de otras categorías de contexto, ni revocación de copias previamente exportadas o aliases independientes por host confiable. No se promete purge ni GC. Gates F00/F01/F05/F07/F09 siguen abiertos.

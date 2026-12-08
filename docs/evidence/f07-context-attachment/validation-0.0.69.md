@@ -1,0 +1,3 @@
+# Validación — 0.0.69 / F09–F04b–F05
+
+Desarrollo sin ejecución por la restricción vigente. Migración 28 y contrato de snapshot exacto; dos pruebas de adjuntos/índice, una de policy review y una de rollback escritas, no ejecutadas. Matriz legacy v1–27, inventario, manifiesto y fixtures actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Sin nuevas dependencias externas. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f09-workspace-binding/validation-0.0.68.md. Ver ADR-071 y closure.md.

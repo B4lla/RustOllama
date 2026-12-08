@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.69: índices y políticas ligados a revisión exacta (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.70: contexto y lineage de adjuntos (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.70 F07/F09: v29 vínculo persistente de context item y chunk físico de la misma sesión, materialización CAS verificada y transacción de item/lineage, lectura sólo en última revisión sellada con fuente vigente, inventario histórico de disponibilidad, bloqueo de adjuntos legacy/revocados/stale en nuevas revisiones y de lectura CAS directa/reclasificación de la misma referencia. Cuatro tests Rust nuevos escritos, no ejecutados (ADR-072).
+- [ ] Residual: no hay herencia implícita de scope, export, purge físico ni revocación de copias independientes. Falta identidad/grants autenticados, contexto completo, tokenizer, compaction efectiva, lineage de otros tipos, UI/runtime, FTS/embeddings y caché, GC/backup cifrado. Los metadatos históricos permanecen; un item de adjunto antiguo se sustituye explícitamente, no se reescribe. Los lectores de metadata-only no son una API de prompt.
+- [ ] Validación 0.0.70: Rust/SQLx, matriz legacy v1–28, regresiones, lockfile, reconciliar PR #2/#4 y SHA256SUMS global. Ver ADR-072 y docs/evidence/f07-context-attachment/closure.md.
 
 - [x] 0.0.69 F09/F04b/F05: snapshot de workspace exacto (ID/epoch/seq/hash), v28 vínculo durable de índice físico con FK y vista de cabezas vigentes, indexado y sello atómicos, inventario/lectura con invalidación aun si el hash no cambia, reindexado explícito de legacy; lectura CAS directa de namespace attachment bloqueada, API de adjuntos revalida revocación. Hash de política efectiva v2 ligado a identidad de workspace; revisiones antiguas de aprobación quedan stale. Cuatro tests Rust nuevos escritos, no ejecutados (ADR-071).
 - [ ] Residual: no migrar automáticamente índices legacy, no inferir permiso del snapshot o hash, sin revocación de copias ya exportadas ni alias en otros namespaces/scopes. Falta integración de contexto F07 (lineage autorizado de adjuntos), FTS/embeddings, MIME/extractor real, tokenizer, grants, IPC, cache y purge, GC/backup cifrado. APIs metadata-only conservadas y no habilitan lectura de chunks físicos. No aceptación de fases.
