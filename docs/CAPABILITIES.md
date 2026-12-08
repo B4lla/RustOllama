@@ -1,4 +1,4 @@
-# Matriz de capacidades · nodos, delegación y memoria/0.0.63
+# Matriz de capacidades · sincronización y testing/0.0.64
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -16,6 +16,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Proveedores v22 | Cuenta/epoch, capabilities, binding thread/turn y uso observado | Pruebas escritas; sin login, API facturable ni autenticidad de receipts |
 | Nodos y recursos v23 | Epoch, inventario sellado, dominio compartido, reserva/release lógica y páginas | Pruebas escritas; sin pairing, medición ni fencing físico |
 | Delegación y memoria v24 | Presupuesto, DAG/edges/sellos, cancelación y recovery, consentimiento y memoria con TTL/tombstone | Pruebas escritas; sin dispatch, review, consentimiento autenticado ni retrieval semántico |
+| Sync y patches v25 | Raíces/delta, snapshots, receipts declarados, bundle/review y estado histórico de aplicación | Pruebas escritas; sin transferencia física, grants ni apply |
+| Test jobs v26 | Perfil/job, idempotencia, cancelación, recovery y lectura de resultados | Pruebas escritas; sin runner, admission, attempt o result writer |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |

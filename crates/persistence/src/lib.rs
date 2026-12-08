@@ -31,6 +31,8 @@ mod provider_metadata;
 mod node_metadata;
 mod delegation_metadata;
 mod project_memory_metadata;
+mod sync_metadata;
+mod test_metadata;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -61,6 +63,8 @@ pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,Provider
 pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
 pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
 pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
+pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
+pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -94,6 +98,8 @@ pub enum StoreError {
     NodeTransition,
     DelegationTransition,
     MemoryTransition,
+    SyncTransition,
+    TestTransition,
     InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
@@ -145,6 +151,8 @@ impl fmt::Display for StoreError {
             Self::NodeTransition => f.write_str("node resource metadata transition unavailable"),
             Self::DelegationTransition => f.write_str("delegation metadata transition unavailable"),
             Self::MemoryTransition => f.write_str("project memory metadata transition unavailable"),
+            Self::SyncTransition => f.write_str("workspace sync metadata transition unavailable"),
+            Self::TestTransition => f.write_str("test job metadata transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),

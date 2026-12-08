@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.63: nodos, delegación y memoria offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.64: sincronización, patches y testing offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.64 F04/F08/F19: primera ronda de consumidores Rust v25/v26: raíces versionadas, delta, snapshot lease y receipt declarados, patch bundle/review exacto, estado de aplicación histórico, test profile y job con precondiciones, cancelación, recuperación conservadora y lectura de resultados. 4 pruebas Rust escritas, no ejecutadas; ADR-066.
+- [ ] Residual: path handles, transferencia y verificación física, autenticación de receipts/review, grant y apply intent efectivo, conflicto real, inventario completo de deltas e historial, test runner aislado, admission/attempt/result writer, reconciliación de ambas leases y scopes cerrados. No gates cerrados.
+- [ ] Validación 0.0.64: revisar estáticamente todos los productores/consumidores v14–26 y fixtures, Rust/SQLx, matriz de regresiones, lockfile/toolchain, reconciliar PR solapadas y regenerar SHA256SUMS global. Ver ADR-066 y docs/evidence/f04-f19-sync-testing/closure.md.
 
 - [x] 0.0.63 F15/F18/F19/F21: consumidores v23/v24 para epochs de nodo, inventario sellado de dominios/dispositivos, reservas lógicas con contabilidad compartida y release exacta, DAG ordenado con presupuesto/edges/sellos, cancelación de drafts y recovery conservador, consentimiento declarado y memoria de proyecto versionada con TTL/tombstone. 4 pruebas Rust escritas, no ejecutadas; ADR-065.
 - [ ] Residual: mTLS/pairing autenticado, inventario físico y freshness, fencing real, admission/dispatch, reconciliación de leases y resultados, review/patch, propagación DAG, integración Question Broker, consentimiento autenticado, semantic retrieval, purge físico e historial de scopes retirados. No gates cerrados.

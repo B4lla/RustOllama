@@ -656,3 +656,8 @@ Selecciones exactas sin herencia ni grants; catálogo TTL y época exacta, 256 h
 ### 0.0.63 — Nodos, delegación y memoria (ADR-065)
 
 Límites defensivos: 128 dominios/dispositivos/tareas/dependencias y batch, páginas 64. Identidad, capacity measured y release evidence declaradas no prueban pairing, medición ni cese. Expiry/revocation no libera reserva. DAG presupuestado ordenado por ordinal, sin dispatch ni review efectivo. Consentimiento actor_ref declarado, sin auth; revocar oculta épocas anteriores; tombstone explícito conserva historial. Faltan mTLS, medición y fencing real, grant, reconciliación, scheduler multiagente, resultados y review, consentimiento autenticado, purge y retrieval efectivo. A1–A5 intactas.
+
+
+### 0.0.64 — Sync y testing (ADR-066)
+
+Root/delta/snapshot/receipt/review son declaraciones. Verified exige tamaño declarado completo, no demuestra transferencia física. Expiry no libera snapshot. Apply sólo lectura histórica: no intent/receipt writer ni autorización. Test job fijado a perfil y workspace head, replay exacto incluyendo timestamp original, no dispatch; unknown conserva ambas leases, no retry. Límites defensivos batch 128 y páginas 64. Pendientes path grants, sincronización y hashes reales, revisión autenticada, apply, runner, admission, result writer y reconciliación, scopes retirados. A1–A5 intactas.
