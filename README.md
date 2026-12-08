@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.62 · catálogo de extensiones y proveedores offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.63 · nodos, delegación y memoria offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.63, sin ejecución:** v23 nodo/epoch, inventario sellado, dominios compartidos y reservas lógicas con release explícita; v24 presupuesto y DAG atómico, recovery sin replay ni release, consentimiento y memoria versionada con expiry/tombstone. 4 pruebas Rust escritas; sin pairing, dispatch, review efectivo ni consentimiento autenticado. ADR-065.
 
 - **0.0.62, sin ejecución:** v21 instalaciones, revisiones y activación, selección de skills, cuentas connector y catálogo sellado, exposición con TTL/epoch/ámbito exactos; v22 cuentas y capabilities, bindings thread/turn y usage receipts. 4 pruebas Rust escritas; sin login, OAuth, MCP real ni API facturable. ADR-064.
 

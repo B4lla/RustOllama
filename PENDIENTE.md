@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.62: catálogo de extensiones y proveedores offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.63: nodos, delegación y memoria offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.63 F15/F18/F19/F21: consumidores v23/v24 para epochs de nodo, inventario sellado de dominios/dispositivos, reservas lógicas con contabilidad compartida y release exacta, DAG ordenado con presupuesto/edges/sellos, cancelación de drafts y recovery conservador, consentimiento declarado y memoria de proyecto versionada con TTL/tombstone. 4 pruebas Rust escritas, no ejecutadas; ADR-065.
+- [ ] Residual: mTLS/pairing autenticado, inventario físico y freshness, fencing real, admission/dispatch, reconciliación de leases y resultados, review/patch, propagación DAG, integración Question Broker, consentimiento autenticado, semantic retrieval, purge físico e historial de scopes retirados. No gates cerrados.
+- [ ] Validación 0.0.63: Rust/SQLx, matriz de regresiones, lockfile/toolchain, reconciliar PR solapadas y regenerar SHA256SUMS global. Ver ADR-065 y docs/evidence/f15-f19-distributed-memory/closure.md.
 
 - [x] 0.0.62 F10/F12–F14/F17: consumidores v21/v22 para instalaciones/revisiones/activación/retiro, skill selection exacta, cuentas connector por época, catálogo sellado y TTL, exposición exacta, cuentas proveedor, capabilities, thread/turn y receipts de uso. 4 pruebas Rust escritas, no ejecutadas; ADR-064. No login, permisos, proceso MCP, marketplace remoto ni API de pago.
 - [ ] Residual: vault y OAuth autenticados, import/validación/firmas, adapters y catálogo real, selección efectiva e herencia, invalidación de caché, grants, revocación física, reconciliación de thread/turn y receipts verificados, inventario histórico completo de revisiones de extensiones/catálogos y scopes cerrados. No confundir selección con autorización. No gates cerrados.

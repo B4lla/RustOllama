@@ -651,3 +651,8 @@ Límites defensivos: 128 fuentes de summary, 512 miembros, 1024 rangos por fuent
 ### 0.0.62 — Extensiones y proveedores (ADR-064)
 
 Selecciones exactas sin herencia ni grants; catálogo TTL y época exacta, 256 herramientas por catálogo y páginas 64 como límites defensivos. Vault refs son labels opacos no comprobados, no credenciales; no OAuth. v22 permite inventariar API pero no binding de sesión/turno, A2 sin gasto intacta. Receipts no prueban uso ni se suman como facturación. Faltan adapters, revocación efectiva, validación de manifests y schemas, historial de extensiones/catálogos completo, revalidación temporal con reloj confiable y reconciliación de scopes retirados. A1–A5 intactas.
+
+
+### 0.0.63 — Nodos, delegación y memoria (ADR-065)
+
+Límites defensivos: 128 dominios/dispositivos/tareas/dependencias y batch, páginas 64. Identidad, capacity measured y release evidence declaradas no prueban pairing, medición ni cese. Expiry/revocation no libera reserva. DAG presupuestado ordenado por ordinal, sin dispatch ni review efectivo. Consentimiento actor_ref declarado, sin auth; revocar oculta épocas anteriores; tombstone explícito conserva historial. Faltan mTLS, medición y fencing real, grant, reconciliación, scheduler multiagente, resultados y review, consentimiento autenticado, purge y retrieval efectivo. A1–A5 intactas.

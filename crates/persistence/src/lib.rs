@@ -28,6 +28,9 @@ mod retrieval_metadata;
 mod extension_metadata;
 mod connector_metadata;
 mod provider_metadata;
+mod node_metadata;
+mod delegation_metadata;
+mod project_memory_metadata;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -55,6 +58,9 @@ pub use retrieval_metadata::{AttachmentMedia,DerivativeKind,AttachmentDraft,Atta
 pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft,ExtensionSummary,ExtensionPage,SkillMode,SkillSelection};
 pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
 pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};
+pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
+pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
+pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -85,6 +91,9 @@ pub enum StoreError {
     RetrievalTransition,
     ExtensionTransition,
     ProviderTransition,
+    NodeTransition,
+    DelegationTransition,
+    MemoryTransition,
     InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
@@ -133,6 +142,9 @@ impl fmt::Display for StoreError {
             Self::RetrievalTransition => f.write_str("retrieval metadata transition unavailable"),
             Self::ExtensionTransition => f.write_str("extension metadata transition unavailable"),
             Self::ProviderTransition => f.write_str("provider metadata transition unavailable"),
+            Self::NodeTransition => f.write_str("node resource metadata transition unavailable"),
+            Self::DelegationTransition => f.write_str("delegation metadata transition unavailable"),
+            Self::MemoryTransition => f.write_str("project memory metadata transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),

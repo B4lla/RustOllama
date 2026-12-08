@@ -1,0 +1,128 @@
+use ai_domain::{ConversationId,CorrelationId,Origin,OwnerId,ProjectId,RunEvent,RunEventInput,RunId,RunState,SessionId,Version,WorkspaceId};
+use ai_persistence::*;
+use std::error::Error;
+type TestResult=std::result::Result<(),Box<dyn Error>>;
+const UID:u32=42;
+const H:[u8;32]=[7;32];
+async fn fixture()->std::result::Result<(tempfile::TempDir,Instance),Box<dyn Error>> {
+    let dir=tempfile::tempdir()?;
+    #[cfg(unix)] {use std::{fs,os::unix::fs::PermissionsExt};fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;}
+    let mut db=Instance::initialize(dir.path()).await?;
+    let owner=OwnerId::parse("alice")?;let w=WorkspaceId::parse("w")?;let p=ProjectId::parse("p")?;let c=ConversationId::parse("chat")?;
+    db.bind_local_owner(UID,&owner).await?;
+    db.create_workspace(UID,&w).await?;db.create_project(UID,&p,&w).await?;
+    db.create_conversation(UID,&c,100).await?;db.bind_conversation_project(UID,&c,&p).await?;
+    let s=SessionId::parse("s")?;db.create_session(UID,&s,&c,101).await?;
+    db.append_session_start(UID,&s,&RunEvent::new(RunEventInput{owner,run:RunId::parse("run")?,correlation:CorrelationId::parse("corr")?,version:Version::V1,sequence:1,created_ms:102,timestamp_ms:102,origin:Origin::Local,state:RunState::Queued})?).await?;
+    db.record_cas_reference(UID,&PreferenceScope::Workspace(w.clone()),&CasObject{namespace:CasNamespace::Revision,id:"manifest".into()},BlobMetadata{hash:H,bytes:10,committed_ms:104},104,false).await?;
+    db.append_workspace_revision(UID,&w,None,"r1",false,&ScheduleArtifact{id:"manifest".into(),hash:H},105).await?;
+    Ok((dir,db))
+}
+fn inventory()->InventoryDraft {
+    InventoryDraft{boot_id:"boot".into(),hash:H,domains:vec![MemoryDomain{id:"ram".into(),kind:MemoryDomainKind::Shared,installed:Some(100),available:Some(90),reservable:Some(80),observation:CapacityObservation::Measured}],devices:vec![NodeDevice{id:"cpu".into(),domain:Some("ram".into()),kind:NodeDeviceKind::Cpu,capability_hash:H},NodeDevice{id:"gpu".into(),domain:Some("ram".into()),kind:NodeDeviceKind::Gpu,capability_hash:H}]}
+}
+fn reservation(k:&NodeKey,id:&str,inventory:u64,bytes:u64,at:u64)->ResourceReservation {
+    ResourceReservation{id:id.into(),node:k.clone(),inventory,domain:"ram".into(),work_ref:id.into(),kind:ResourceKind::Agent,bytes,acquired_ms:at,expires_ms:at+10}
+}
+#[tokio::test]
+async fn shared_domain_capacity_and_expired_lease_fence() -> TestResult {
+    let (dir,mut db)=fixture().await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",106,300).await?;
+    let mut d=inventory();d.domains[0].observation=CapacityObservation::Estimated;
+    assert!(db.append_node_inventory(UID,&k,0,&d,107).await.is_err());
+    d=inventory();db.append_node_inventory(UID,&k,0,&d,107).await?;
+    let observed=db.current_node_inventory(UID,&k,108).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!((observed.inventory.domains.len(),observed.inventory.devices.len()),(1,2));
+    let a=reservation(&k,"a",1,60,108);db.record_resource_reservation(UID,&a).await?;
+    assert!(db.record_resource_reservation(UID,&reservation(&k,"b",1,21,119)).await.is_err());
+    db.append_node_inventory(UID,&k,1,&d,120).await?;
+    assert!(db.record_resource_reservation(UID,&reservation(&k,"b",2,1,121)).await.is_err());
+    db.revoke_node_epoch(UID,&k,122).await?;
+    let k2=db.record_node_epoch(UID,"node",1,[8;32],"review",123,300).await?;
+    db.append_node_inventory(UID,&k2,0,&d,124).await?;
+    assert!(db.record_resource_reservation(UID,&reservation(&k2,"b",1,1,125)).await.is_err());
+    let mut changed=a.clone();changed.bytes=61;
+    assert!(db.record_resource_release(UID,&changed,H,126).await.is_err());
+    db.record_resource_release(UID,&a,H,126).await?;
+    db.record_resource_reservation(UID,&reservation(&k2,"b",1,80,127)).await?;
+    db.close().await;
+    let db=Instance::open(dir.path()).await?;
+    assert!(db.current_node_inventory(UID,&k,128).await?.is_none());
+    let page=db.list_resource_reservations(UID,"node",None,1).await?;
+    assert_eq!(page.records[0].released_ms,Some(126));
+    assert_eq!(db.list_resource_reservations(UID,"node",page.next.as_deref(),1).await?.records[0].released_ms,None);
+    db.close().await;Ok(())
+}
+fn task(id:&str,tokens:u64,deps:Vec<String>)->DelegatedTaskDraft {
+    DelegatedTaskDraft{id:id.into(),idempotency_key:format!("key-{id}"),agent_ref:"agent".into(),spec_hash:H,model_selector_hash:H,grants_hash:H,access:DelegatedAccess::ReadOnly,tokens,deadline_ms:200,dependencies:deps}
+}
+async fn budget(db:&mut Instance,s:&SessionId,r:&RunId)->TestResult {
+    db.record_delegation_budget(UID,s,r,&DelegationBudgetDraft{workspace:WorkspaceId::parse("w")?,revision_id:"r1".into(),max_tasks:3,max_parallel:2,token_budget:100,deadline_ms:250,policy_hash:H},106).await?;Ok(())
+}
+#[tokio::test]
+async fn dag_batch_atomic_budget_edges_and_expiry() -> TestResult {
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    assert!(db.append_delegated_tasks(UID,&s,&r,0,&[task("a",60,vec![]),task("b",50,vec!["a".into()])],107).await.is_err());
+    assert!(db.list_delegated_tasks(UID,&s,&r,0,10).await?.records.is_empty());
+    assert!(db.append_delegated_tasks(UID,&s,&r,0,&[task("a",40,vec!["b".into()]),task("b",40,vec!["a".into()])],107).await.is_err());
+    assert_eq!(db.append_delegated_tasks(UID,&s,&r,0,&[task("a",40,vec![]),task("b",40,vec!["a".into()])],107).await?,2);
+    assert!(db.append_delegated_tasks(UID,&s,&r,0,&[task("c",1,vec![])],108).await.is_err());
+    db.cancel_delegated_draft(UID,&s,&r,"a",109).await?;
+    assert_eq!(db.recover_delegation(UID,&s,&r,199,1).await?.expired,0);
+    assert_eq!(db.recover_delegation(UID,&s,&r,200,1).await?.expired,1);
+    db.close().await;
+    let db=Instance::open(dir.path()).await?;
+    let page=db.list_delegated_tasks(UID,&s,&r,0,1).await?;
+    assert_eq!(page.records[0].state,DelegatedState::Cancelled);
+    let b=db.list_delegated_tasks(UID,&s,&r,page.next.ok_or(StoreError::Integrity)?,1).await?;
+    assert_eq!(b.records[0].dependencies,vec!["a"]);assert_eq!(b.records[0].state,DelegatedState::Cancelled);
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn active_delegation_recovery_retains_resource_lease() -> TestResult {
+    use sqlx::sqlite::{SqliteConnectOptions,SqlitePoolOptions};
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",40,vec![])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let lease=reservation(&k,"attempt",1,20,110);db.record_resource_reservation(UID,&lease).await?;
+    db.close().await;
+    // Explicit fixture only: the product has no attempt/dispatch API.
+    let pool=SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)).await?;
+    sqlx::query("INSERT INTO delegated_attempt VALUES('alice','run','a','attempt','attempt',111)").execute(&pool).await?;
+    sqlx::query("INSERT INTO delegated_event VALUES('alice','run','a',1,'reserved',111,NULL)").execute(&pool).await?;
+    sqlx::query("INSERT INTO delegated_event VALUES('alice','run','a',2,'running',112,NULL)").execute(&pool).await?;
+    pool.close().await;
+    let mut db=Instance::open(dir.path()).await?;
+    assert!(db.recover_delegation(UID,&s,&r,111,1).await.is_err());
+    assert_eq!(db.recover_delegation(UID,&s,&r,130,1).await?.unknown,1);
+    assert_eq!(db.list_delegated_tasks(UID,&s,&r,0,10).await?.records[0].state,DelegatedState::Unknown);
+    assert_eq!(db.list_resource_reservations(UID,"node",None,10).await?.records[0].released_ms,None);
+    assert!(db.cancel_delegated_draft(UID,&s,&r,"a",131).await.is_err());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn memory_consent_epoch_expiry_and_tombstone() -> TestResult {
+    let (dir,mut db)=fixture().await?;let p=ProjectId::parse("p")?;let scope=PreferenceScope::Project(p.clone());
+    db.record_cas_reference(UID,&scope,&CasObject{namespace:CasNamespace::Artifact,id:"mem".into()},BlobMetadata{hash:H,bytes:10,committed_ms:106},106,false).await?;
+    let d=ProjectMemoryDraft{id:"a".into(),kind:MemoryKind::Reference,content:ScheduleArtifact{id:"mem".into(),hash:H},evidence_ref:"evidence".into(),pinned:true,expires_ms:Some(150)};
+    assert!(db.append_project_memory(UID,&p,1,0,&d,108).await.is_err());
+    db.set_project_memory_consent(UID,&p,0,true,"actor",107).await?;
+    db.append_project_memory(UID,&p,1,0,&d,108).await?;
+    assert_eq!(db.list_project_memory(UID,&p,1,149,None,10).await?.records.len(),1);
+    assert!(db.list_project_memory(UID,&p,1,150,None,10).await?.records.is_empty());
+    db.set_project_memory_consent(UID,&p,1,false,"actor",110).await?;
+    assert!(db.list_project_memory(UID,&p,1,111,None,10).await?.records.is_empty());
+    db.set_project_memory_consent(UID,&p,2,true,"actor",112).await?;
+    assert!(db.append_project_memory(UID,&p,3,1,&d,113).await.is_err());
+    assert!(db.list_project_memory(UID,&p,3,113,None,10).await?.records.is_empty());
+    db.tombstone_project_memory(UID,&p,"a",3,1,"delete",114).await?;
+    assert!(db.append_project_memory(UID,&p,3,2,&d,115).await.is_err());
+    db.close().await;
+    let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.current_project_memory_consent(UID,&p).await?.ok_or(StoreError::Integrity)?.revision,3);
+    assert!(db.list_project_memory(UID,&p,3,116,None,10).await?.records.is_empty());
+    db.close().await;Ok(())
+}
