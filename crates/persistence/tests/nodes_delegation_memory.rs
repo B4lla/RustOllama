@@ -195,3 +195,40 @@ async fn cancellation_unknown_preserves_node_and_blocks_dependants_after_stop()-
     assert!(db.reconcile_agent_stop(UID,&s,&r,&a,AgentStop::Cancelled,H,134).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn exact_dependency_fan_in_is_ordered_bounded_and_fail_closed()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("z",30,vec![]),task("a",30,vec![]),task("join",30,vec!["a".into(),"z".into()])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&k,true);
+    let limits=FanInLimits{max_sources:2,max_bytes:20,max_reported_tokens:20};
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"z",&f,110,limits).await?.results.is_empty());
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,110,limits).await.is_err());
+    let z=db.reserve_agent_attempt(UID,&s,&r,"z",&f,&p,"attempt-z","lease-z",110,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&z,&f,111).await?;
+    let h=db.record_agent_result(UID,&s,&r,&z,&f,&DelegatedResultDraft{artifact_id:"result-z".into(),tokens:8,release_evidence:H},"first",112,physical_limits()).await?;
+    db.review_agent_result(UID,&s,&r,&z,&f,h,true,H,113).await?;
+    let a=db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"attempt-a","lease-a",114,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&a,&f,115).await?;
+    let h=db.record_agent_result(UID,&s,&r,&a,&f,&DelegatedResultDraft{artifact_id:"result-a".into(),tokens:9,release_evidence:H},"second",116,physical_limits()).await?;
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,117,limits).await.is_err());
+    db.review_agent_result(UID,&s,&r,&a,&f,h,true,H,118).await?;
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,117,limits).await.is_err());
+    let bundle=db.collect_agent_dependencies(UID,&s,&r,"join",&f,119,limits).await?;
+    assert_eq!((bundle.total_bytes,bundle.reported_tokens),(11,17));
+    assert_eq!(bundle.results.iter().map(|x|(x.task.as_str(),x.text())).collect::<Vec<_>>(),vec![("z","first"),("a","second")]);
+    for small in [FanInLimits{max_sources:1,..limits},FanInLimits{max_bytes:10,..limits},FanInLimits{max_reported_tokens:16,..limits}]{
+        assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,119,small).await.is_err());
+    }
+    let mut stale=f.clone();stale.policy_hash=[9;32];
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&stale,119,limits).await.is_err());
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,200,limits).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,119,limits).await?.results.len(),2);
+    db.cancel_delegated_draft(UID,&s,&r,"join",120).await?;
+    assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,121,limits).await.is_err());
+    db.close().await;Ok(())
+}

@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.76 · placement y lifecycle de delegación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.77 · fan-in verificado de delegación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.77 F15/F15a: materialización exacta de dependencias directas aceptadas, orden DAG, límites agregados de bytes/uso declarado, verificación CAS y revalidación; readiness rechaza dependencias legacy sin resultado v33. Un test de contrato escrito, no ejecutado; sin inyección de contexto ni ejecución. ADR-079.
 
 - 0.0.76 F15/F15a/F19b: v33 placement exacto, remote-first, reserva atómica, lifecycle offline de intentos, resultados físicos CAS/review y propagación de dependencias. Tres tests escritos, no ejecutados; solo read-only, sin runner ni transporte; ADR-078.
 - 0.0.75 F05/F06/F17a: argumentos JSON cerrados perfil v1, v32 binding exacto de connector call, revisión y reserva única declarada, recheck CAS/policy/TTL/epoch/exposure y recovery unknown. Tres tests escritos, no ejecutados; sin grant ni dispatch real; ADR-077.

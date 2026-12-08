@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.76: placement y lifecycle de delegación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.77: fan-in verificado de delegación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.77 F15/F15a: fan-in local de dependencias directas de target queued/read-only sellado, fence exacto, orden ordinal, resultado v33 aceptado antes del reloj declarado, preflight de límites agregados, lectura CAS verificada y revalidación del conjunto; readiness rechaza resultados legacy sin placement. Un test de contrato escrito, no ejecutado; ADR-079.
+- [ ] Residual: fan-in no constituye permiso ni reserva, no inyecta contexto, no mide tokens de prompt, no consolida automáticamente ni devuelve resultados parciales. Falta integrar bundle como precondición durable de admisión, TaskSpec físico, policy efectiva, runner, transport, prioridad, cancelación real, UI y gates físicos; los resultados legacy no se adoptan.
+- [ ] Validación 0.0.77: Rust/SQLx, casos negativos de CAS físico y legacy, regresión de admission y fan-in, lockfile, SHA256SUMS global y reconciliación PR #2/#4. Ver ADR-079 y docs/evidence/f15-f19-delegation-fan-in/closure.md.
 
 - [x] 0.0.76 F15/F15a/F19b: evaluación de DAG sellado y presupuesto, fence exacto de workspace/policy/spec/model selector/grants declarados, elección remote-first de candidatos explícitos con inventario vigente, dominio/dispositivo/capacidad medidos declarados, exclusión conservadora por nodo, reserva atómica de lease/attempt/placement/event v33, lifecycle de inicio/cancel/stop, recovery unknown existente, resultado físico CAS y release/event transaccionales, revisión explícita y fan-in, propagación acotada de dependientes terminales. Tres tests Rust escritos, no ejecutados; ADR-078.
 - [ ] Residual: placement solo read-only, hashes y capacidad/compatibilidad/remote/uso/cessation declarados por host, sin autenticación, permisos runtime, TaskSpec físico, runner, transporte, heartbeats, renovación, cancelación real, aislamiento o patch apply. El rechazo de resultados tardíos/obsoletos exige reconciliar stop; no replay. Unknown conserva slot y nodo hasta reconciliación; no hay retry ni recuperación de sesiones cerradas. Falta integrar política efectiva del padre, prioridad/fairness entre trabajos, scheduling automático F16, resultados estructurados y consolidación/contexto. No se afirma integración de producto ni aceptación de gates F06/F10/F12.

@@ -57,6 +57,8 @@ async fn readiness_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&Session
         .bind(owner).bind(run.as_str()).bind(task).fetch_one(&mut **tx).await?;
     if bad!=0{return Ok(DelegationReadiness::Blocked);}
     if waiting!=0{return Ok(DelegationReadiness::WaitingDependencies);}
+    let missing:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegated_dependency d WHERE d.owner_id=? AND d.run_id=? AND d.task_id=? AND NOT EXISTS(SELECT 1 FROM delegated_result x JOIN delegated_placement p USING(owner_id,run_id,task_id) WHERE x.owner_id=d.owner_id AND x.run_id=d.run_id AND x.task_id=d.depends_on AND x.model_hash=p.model_hash AND x.patch_hash IS NULL))").bind(owner).bind(run.as_str()).bind(task).fetch_one(&mut **tx).await?;
+    if missing!=0{return Ok(DelegationReadiness::Stale);}
     // Unknown counts against parallelism until explicit reconciliation even
     // if a legacy caller released its resource lease prematurely.
     let occupied:i64=sqlx::query_scalar("SELECT count(*) FROM delegated_task_status WHERE owner_id=? AND run_id=? AND state IN ('reserved','running','cancel_requested','unknown')")
