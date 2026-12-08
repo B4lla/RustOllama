@@ -631,3 +631,8 @@ D126–D129: sólo borradores pausados, timestamps UTC explícitos, horizonte fi
 ### 0.0.58 — Recovery scheduler y Question Broker (ADR-060)
 
 Recovery conserva slots de unknown, sin resolución automática ni reintento. Expira sólo por expiry absoluta, no por una política de missed run inferida. Sweeps explícitos, scope vivo y límite defensivo 128. Question Broker admite hasta 128 blockers/128 versiones por API (límite defensivo, no SLA), páginas 64, respuesta completa declarada por host que deberá validar payload y no concede autorización. Replay exacto devuelve recibo original incluso después de estado terminal, si scope aún vivo; no reanuda. Faltan CAS físico, auth, sesiones históricas, revisión/calendario y fencing real, integración DAG/proveedor/daemon y reconciliación de PR. A1–A5 intactas.
+
+
+### 0.0.59 — CAS lógico y revisiones (ADR-061)
+
+Metadata v14/v15 con límites defensivos 64 por página, ámbito vivo exacto y precondiciones de hash/pin/cabeza. La release exige que el host haya confirmado cese de uso; no existe prueba física ni expiración que libere slots. Tags conservan retiradas y versiones; una época nueva de workspace requiere cabeza exacta y no realiza checkout. Sin GC, importación, sincronización, recuperación de scopes históricos ni autorización. D27/D28/D70 y gates previos siguen abiertos; A1–A5 intactas.

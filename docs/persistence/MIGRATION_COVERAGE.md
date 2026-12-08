@@ -1,6 +1,6 @@
-# Inventario de persistencia SQL (0.0.58)
+# Inventario de persistencia SQL (0.0.59)
 
-Autoridad: PLAN.md V6 y RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md R2. Este inventario separa DDL, productores/consumidores y aceptación. No hay migraciones ejecutadas para esta entrega. Las 26 migraciones forman una única cadena aditiva; no se reescriben 1–22. Las 28 tablas nuevas (92 totales) están vacías en init/upgrade y no tienen endpoints ni consumidores de producto. 0.0.57 añade consumidor Rust offline de autoría/lectura v16; 0.0.58 incorpora recovery conservador v16 y autoría/respuestas v17. Sin armar, despachar ni reanudar. Las operaciones de laboratorio previas permanecen limitadas.
+Autoridad: PLAN.md V6 y RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md R2. Este inventario separa DDL, productores/consumidores y aceptación. No hay migraciones ejecutadas para esta entrega. Las 26 migraciones forman una única cadena aditiva; no se reescriben 1–22. Las 28 tablas nuevas (92 totales) están vacías en init/upgrade y no tienen endpoints ni consumidores de producto. 0.0.57 añade consumidor Rust offline de autoría/lectura v16; 0.0.58 incorpora recovery conservador v16 y autoría/respuestas v17; 0.0.59 consume v14/v15 para metadata CAS, referencias, leases y revisiones. Sin efectos físicos. Sin armar, despachar ni reanudar. Las operaciones de laboratorio previas permanecen limitadas.
 
 | Fase | SQL versionado disponible | SQL pendiente / límite |
 |---|---|---|

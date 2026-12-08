@@ -1,3 +1,3 @@
-# Validación — 0.0.58 / recovery scheduler y Question Broker
+# Validación — 0.0.59 / CAS lógico y revisiones
 
-Desarrollo sin ejecución. 4 pruebas Rust nuevas escritas (1 scheduler, 3 preguntas), 1 expectativa de versión de esquema legacy corregida; no compilación ni ejecución Rust, SQLite, scripts, CLI o CI. Esquema 26, sin dependencias nuevas. Evidencia histórica en docs/evidence/f16-f06-durable-workflow/validation-0.0.57.md. SHA256SUMS global heredado desactualizado; reconciliación de PR y regeneración pendientes. Ver ADR-060 y docs/evidence/f16-f06-durable-workflow/closure.md. Ninguna fase de producto aceptada.
+Desarrollo sin ejecución. 4 pruebas Rust nuevas escritas, no compiladas ni ejecutadas. Esquema 26 y dependencias sin cambios. No ejecución Rust, SQLite, scripts, CLI o CI. Evidencia histórica en docs/evidence/f03-cas-revisions/validation-0.0.58.md. SHA256SUMS global heredado desactualizado; reconciliación de PR y regeneración pendientes. Ver ADR-061 y docs/evidence/f03-cas-revisions/closure.md. Ninguna fase de producto aceptada.

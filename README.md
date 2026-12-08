@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.58 · recuperación scheduler y Question Broker offline, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.59 · CAS lógico y revisiones persistentes, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- **0.0.59, sin ejecución:** alta atómica de metadata CAS y referencias, deduplicación, pin compare-and-set, leases explícitas, tombstones y páginas; revisiones de modelos, historial de tags y retiros, revisiones lineales de workspace con cabeza exacta y épocas. 4 pruebas Rust escritas. No publicación física, GC ni checkout; ADR-061.
 
 - **0.0.58, sin ejecución:** recuperación explícita de leases vencidas en scheduler (unknown sin liberar slot), expiración acotada de ocurrencias pendientes e historial de intentos; Question Broker v17 con alta atómica, respuestas parciales/finales, replay idempotente, cancelación, expiry y paginación. Sin despacho, reanudación ni autorización. Cuatro pruebas nuevas escritas, ADR-060.
 

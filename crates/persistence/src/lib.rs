@@ -3,6 +3,8 @@
 mod backup_manifest;
 mod backup_rotation;
 mod backup_inventory;
+mod cas_metadata;
+mod revision_metadata;
 mod catalog;
 mod events;
 mod history;
@@ -25,6 +27,8 @@ pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, Ro
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
+pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
+pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceRevisionRecord, WorkspaceRevisionPage};
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
@@ -59,6 +63,8 @@ pub enum StoreError {
     RunBinding,
     JobTransition,
     ScheduleTransition,
+    CasTransition,
+    RevisionTransition,
     QuestionTransition,
     InvalidJobPage,
     HistoryUnavailable,
@@ -100,6 +106,8 @@ impl fmt::Display for StoreError {
             Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::ScheduleTransition => f.write_str("scheduled draft transition unavailable"),
+            Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
+            Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),
             Self::QuestionTransition => f.write_str("question metadata transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),

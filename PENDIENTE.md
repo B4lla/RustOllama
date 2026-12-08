@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.58: recuperación scheduler y Question Broker offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.59: CAS lógico y revisiones persistentes (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.59 F03/F04b: consumidor Rust de v14/v15: alta atómica de metadata CAS+ref, dedup por hash/tamaño, pin condicionado, leases exactas, tombstones, inventario keyset; revisiones de modelo, tags versionados con retiro, cabeza/épocas de workspace y páginas históricas. 4 pruebas Rust nuevas, no ejecutadas; ADR-061. Sin acceso físico, GC ni autorización.
+- [ ] Residual: CAS físico con verificación de bytes y publicación, identidad app/OS, leases con evidencia real de quiescencia y recovery de scopes retirados, quotas, GC, reconciliación cifrada, imports, manifests reales y consumidores runtime/editor/sync. La creación de una nueva época es sólo metadata, no checkout. Sin gates de producto cerrados.
+- [ ] Validación 0.0.59: Rust/SQLx, FK, rollback y regresiones, lockfile/toolchain, reconciliar PR #1/#2/#4 y regenerar SHA256SUMS global. Ver ADR-061 y docs/evidence/f03-cas-revisions/closure.md.
 
 - [x] 0.0.58 F16: historial acotado de intentos, recovery offline por scope con cuarentena de leases vencidas conservando slots, expiración absoluta de pendientes y límite conjunto de batch. No arming ni dispatch.
 - [x] 0.0.58 F06c/F15d: capa Rust v17 para alta atómica de preguntas y blockers, respuestas parciales/finales versionadas con retry exacto idempotente, cancelación, expiración y páginas de metadatos. Sin reanudación ni consentimiento implícito. Cuatro pruebas Rust nuevas entre ambos bloques, no ejecutadas; corregida expectativa legacy de schema 12 a 26 en run_sessions.
