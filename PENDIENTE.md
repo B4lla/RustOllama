@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.66: GGUF y adjuntos físicos (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.67: evaluación de políticas persistentes (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.67 F05: políticas canónicas por scope/revisión, evaluación conservadora por sesión y restricciones ancestro, deny por defecto, ask mínimo para acciones no-read, hash efectivo con ancestry/action/target/workspace manifest, review preflight de intención exacta, aprobación declarada/TTL/terminal/stale. 3 pruebas Rust escritas, no ejecutadas; ADR-069.
+- [ ] Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.
+- [ ] Validación 0.0.67, toolchain/lockfile, reconciliación PR #2/#4 y SHA256SUMS.
 
 - [x] 0.0.66 F03: import GGUF con parser local sobre staging verificado, pesos/manifiesto/revisión atómicos en SQL, tags con verificación física. Dos pruebas escritas, no ejecutadas. Sin validación de tensores/runtime, FK de pesos (refs pinned modificables por API metadata-only), migración del laboratorio, GC ni autorización. Una dependencia de crate local existente ai-gguf-format; lockfile pendiente.
 - [x] 0.0.66 F09: adjuntos y derivados físicos, validación UTF-8, chunks por líneas, hashes reales, lectura scoped, revocación y hash vigente de workspace. Dos pruebas escritas, no ejecutadas; ADR-068.

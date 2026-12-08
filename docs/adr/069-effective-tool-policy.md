@@ -1,0 +1,7 @@
+# ADR-069 — Evaluación y review persistentes
+
+Estado: código escrito, sin ejecución.
+
+0.0.67 F05: políticas canónicas por scope/revisión, evaluación conservadora por sesión y restricciones ancestro, deny por defecto, ask mínimo para acciones no-read, hash efectivo con ancestry/action/target/workspace manifest, review preflight de intención exacta, aprobación declarada/TTL/terminal/stale. 3 pruebas Rust escritas, no ejecutadas; ADR-069.
+
+Digest SHA-256 con separación de dominio, campos con longitud y reglas ordenadas por ID. Verifica último sello y digest, no fallback. Evalúa ancestry derivada de SQLite, no IDs sugeridos por modelo. Deny > Ask > Allow mediante lattice compartida del broker. Revisión e identidad de cada capa (incluida ausencia), action/target y workspace manifest hash invalidan intención al cambiar. Preflight verifica intención exacta, run no terminal, estado pending, deadline y TTL, sin emitir token. Registro de decisión sigue declarado; no escritor de dispatch. Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.

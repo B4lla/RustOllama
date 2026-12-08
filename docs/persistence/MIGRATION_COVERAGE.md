@@ -1,4 +1,4 @@
-# Inventario de persistencia SQL (0.0.66)
+# Inventario de persistencia SQL (0.0.67)
 
 Autoridad: PLAN.md V6 y RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md R2. Este inventario separa DDL, productores/consumidores y aceptación. No hay migraciones ejecutadas para esta entrega. Las 26 migraciones forman una única cadena aditiva; no se reescriben 1–22. Las 28 tablas nuevas (92 totales) están vacías en init/upgrade y no tienen endpoints ni consumidores de producto. 0.0.57 añade consumidor Rust offline de autoría/lectura v16; 0.0.58 incorpora recovery conservador v16 y autoría/respuestas v17; 0.0.59 consume v14/v15 para metadata CAS, referencias, leases y revisiones; 0.0.60 consume v18 para declaraciones, intents, review, retirada y auditoría; 0.0.61 consume v19/v20 para ledger, compact/undo declarados, adjuntos, derivados y rangos; 0.0.62 consume v21/v22 para extensiones, skills, catálogo connector, cuentas, capabilities, bindings y usage; 0.0.63 consume v23/v24 para nodos, reservas lógicas, DAG y memoria por consentimiento declarado; 0.0.64 consume v25/v26 para raíces, deltas, snapshots, reviews y jobs de test. Primera ronda con al menos un consumidor Rust offline por esquema v14–26, no cobertura total de tablas/operaciones. 0.0.65 añade CAS físico integrado con v14, sin DDL nuevo. Metadata-only no prueba existencia física. Sin efectos físicos. Sin armar, despachar ni reanudar. Las operaciones de laboratorio previas permanecen limitadas.
 
@@ -45,3 +45,5 @@ No se considera que todas las migraciones V6 estén finalizadas. Para cerrar SQL
 Prioridad: repos/worktrees/checkpoints; browser y preview; perfiles e instancias de runtime; placement, receipts y experimentos, settings/layout. Después revisar huecos de F01/F03–F19 y retención, grants y reconcile por dominio. No convertir labs en producto ni considerar las decisiones implementadas sólo por DDL. La vista project_memory_consent_current exige filtrar TTL por tiempo confiable antes de cualquier acceso. El inventario es un mapa de cobertura, no certificación.
 
 0.0.66 integra productores físicos v14/v15/v20; sin DDL nuevo. No cobertura integral.
+
+0.0.67 añade evaluación canónica y preflight de revisión v18, sin DDL nuevo. No grant ni dispatch.

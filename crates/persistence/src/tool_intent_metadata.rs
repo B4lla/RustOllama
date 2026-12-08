@@ -39,7 +39,7 @@ pub struct ToolAuditEvent { pub sequence:u64,pub state:ToolJournalState,pub reco
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct ToolRecoveryReport { pub quarantined:u64,pub closed_pending:u64,pub more:bool }
 
-fn validate_intent(d:&ToolIntent)->Result<()> {
+pub(super) fn validate_intent(d:&ToolIntent)->Result<()> {
     if !valid_id(&d.call_id)||!valid_id(&d.idempotency_key)||!valid_id(&d.tool_id)
         ||[&d.schema_hash,&d.args_hash,&d.target_hash,&d.policy_hash].iter().any(|h|!valid_hash(h))
         ||d.workspace_revision.as_ref().is_some_and(|h|!valid_hash(h))||d.account_epoch==Some(0)||d.deadline_ms<=d.created_ms {
@@ -52,7 +52,7 @@ async fn session_owner(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId
     owner(tx,uid,&PreferenceScope::Session(session.clone())).await
 }
 /// Compare the complete reviewed intent, not only an ID or a hash.
-async fn exact_intent(tx:&mut Transaction<'_,Sqlite>,owner:&str,d:&ToolIntent)->Result<bool> {
+pub(super) async fn exact_intent(tx:&mut Transaction<'_,Sqlite>,owner:&str,d:&ToolIntent)->Result<bool> {
     let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_call_intent WHERE owner_id=? AND call_id=? AND run_id=? AND session_id=? AND idempotency_key=? AND tool_id=? AND action=? AND schema_hash=? AND args_hash=? AND target_hash=? AND effective_policy_hash=? AND workspace_revision_hash IS ? AND account_epoch IS ? AND created_ms=? AND deadline_ms=?)")
         .bind(owner).bind(&d.call_id).bind(d.run.as_str()).bind(d.session.as_str()).bind(&d.idempotency_key).bind(&d.tool_id)
         .bind(d.action.as_str()).bind(d.schema_hash.as_slice()).bind(d.args_hash.as_slice()).bind(d.target_hash.as_slice()).bind(d.policy_hash.as_slice())

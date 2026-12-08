@@ -21,6 +21,16 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision { Deny, Ask, Allow }
 
+/// Restrict an already selected decision; never turn a denial into permission.
+/// Absence of a matching rule is handled by the caller, not by this lattice.
+pub fn restrict(left: Decision, right: Decision) -> Decision {
+    match (left, right) {
+        (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
+        (Decision::Ask, _) | (_, Decision::Ask) => Decision::Ask,
+        _ => Decision::Allow,
+    }
+}
+
 /// The trusted tool adapter must hash canonical arguments, target, preconditions,
 /// and effective limits. A model-provided hash is not an authoritative fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -672,3 +672,9 @@ Layout interno cas-v1/blobs + staging, bajo lease existente, sin paths de usuari
 
 Pendiente: validación tensor/runtime, FK de pesos (refs pinned pero metadata-only puede alterar pin), migración del laboratorio GGUF, MIME real/OCR/FTS/embeddings, auth, streaming grande, GC y backup cifrado. Index ligado al hash de manifest, no epoch distinto con hash igual; raw CAS trusted host no aplica revocación del adjunto. Dependencia local ai-gguf-format, ninguna externa nueva; lockfile pendiente.
 Límites defensivos: prefijo 64 MiB, manifest 64 KiB, inline 16 MiB, 1024 chunks completos por líneas LF/CRLF, rechazo de línea excesiva. A1–A5 intactas.
+
+
+### 0.0.67 — ADR-069
+
+Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.
+A1–A5 intactas.

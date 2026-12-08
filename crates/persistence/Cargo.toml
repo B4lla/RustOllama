@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 ai-domain = { path = "../domain" }
 ai-gguf-format = { path = "../gguf-format" }
+ai-tool-broker = { path = "../tool-broker" }
 sqlx.workspace = true
 fs2.workspace = true
 tempfile.workspace = true

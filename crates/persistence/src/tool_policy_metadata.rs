@@ -20,8 +20,8 @@ impl ToolAction {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum PolicyDecision { Deny,Ask,Allow }
 impl PolicyDecision {
-    fn as_str(self)->&'static str { match self { Self::Deny=>"deny",Self::Ask=>"ask",Self::Allow=>"allow" } }
-    fn parse(s:&str)->Result<Self> { match s { "deny"=>Ok(Self::Deny),"ask"=>Ok(Self::Ask),"allow"=>Ok(Self::Allow),_=>Err(StoreError::Integrity) } }
+    pub(super) fn as_str(self)->&'static str { match self { Self::Deny=>"deny",Self::Ask=>"ask",Self::Allow=>"allow" } }
+    pub(super) fn parse(s:&str)->Result<Self> { match s { "deny"=>Ok(Self::Deny),"ask"=>Ok(Self::Ask),"allow"=>Ok(Self::Allow),_=>Err(StoreError::Integrity) } }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ToolPolicyRule { pub id:String,pub action:ToolAction,pub decision:PolicyDecision,pub target_hash:Option<[u8;32]> }
