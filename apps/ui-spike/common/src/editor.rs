@@ -105,6 +105,38 @@ impl Buffer {
         self.reindex();
         Ok(true)
     }
+    /// Literal non-overlapping replacement. Build a complete bounded next
+    /// value before mutating history; preserve every untouched byte.
+    fn replacement(&self, search:&Search, value:&str, all:bool)->Result<(String,usize,usize),EditError>{
+        if value==search.query || value.len()>crate::MAX_QUERY_BYTES || value.chars().any(char::is_control){
+            return Err(EditError::InvalidQuery);
+        }
+        let mut next=String::new();
+        let mut last=0;
+        let mut count=0usize;
+        let mut caret=0usize;
+        let mut append=|start:usize,end:usize|->Result<(),EditError>{
+            if start<last || self.text.get(start..end)!=Some(search.query.as_str()){return Err(EditError::Stale);}
+            let added=start-last+value.len();
+            if added>MAX_BUFFER_BYTES.saturating_sub(next.len()){return Err(EditError::Limit);}
+            next.push_str(&self.text[last..start]);next.push_str(value);
+            if count==0{caret=next.len();}
+            count+=1;last=end;Ok(())
+        };
+        if all{
+            for (start,matched) in self.text.match_indices(search.query.as_str()){append(start,start+matched.len())?;}
+        }else{
+            let found=search.current().ok_or(EditError::Missing)?;
+            let start=self.line_start(found.line).ok_or(EditError::Stale)?;
+            append(start+found.start,start+found.end)?;
+        }
+        drop(append);
+        if count==0 || (all && count!=search.total){return Err(EditError::Stale);}
+        if self.text.len()-last>MAX_BUFFER_BYTES.saturating_sub(next.len()){return Err(EditError::Limit);}
+        next.push_str(&self.text[last..]);
+        if !supported(&next){return Err(EditError::Limit);}
+        Ok((next,count,caret))
+    }
     fn comment(&self) -> &'static str {
         if self.text.is_empty() || self.text.ends_with('\n') { "// UI spike edit\n" }
         else { "\n// UI spike edit\n" }
@@ -195,6 +227,45 @@ impl Tab {
         self.search = Some(search);
         if let Some(line) = self.selected_line { self.reveal(line); }
         Ok(self.selected_line)
+    }
+
+    pub fn begin_replace(&mut self)->Result<(),EditError>{
+        if self.search.as_ref().and_then(Search::current).is_none(){return Err(EditError::Missing);}
+        self.input.open(crate::InputMode::Replace);Ok(())
+    }
+    pub fn prepare_replacement(&mut self)->Result<(),EditError>{
+        let Content::Text(buffer)=&self.content else{return Err(EditError::ReadOnly);};
+        let search=self.search.as_ref().ok_or(EditError::Missing)?;
+        let current=buffer.replacement(search,&self.input.draft,false).ok().map(|(s,n,_)|(n,s.len()));
+        let all=buffer.replacement(search,&self.input.draft,true).ok().map(|(s,n,_)|(n,s.len()));
+        if current.is_none()&&all.is_none(){return Err(EditError::Limit);}
+        self.input.review(input::ReplacementReview{search:search.generation,selected:search.selected,current,all})
+    }
+    pub fn reviewed_replacement(&self,all:bool)->Option<(usize,usize)>{
+        if self.input.mode!=crate::InputMode::Replace || self.input.generation==u64::MAX{return None;}
+        let review=self.input.replacement?;
+        let search=self.search.as_ref()?;
+        if review.search!=search.generation || review.selected!=search.selected{return None;}
+        if all{review.all}else{review.current}
+    }
+    pub fn apply_replacement(&mut self,token:SourceToken,all:bool)->Result<usize,EditError>{
+        if self.token()!=token{return Err(EditError::Stale);}
+        let expected=self.reviewed_replacement(all).ok_or(EditError::Stale)?;
+        let Content::Text(buffer)=&self.content else{return Err(EditError::ReadOnly);};
+        let search=self.search.as_ref().ok_or(EditError::Missing)?;
+        let (next,count,caret)=buffer.replacement(search,&self.input.draft,all)?;
+        if expected!=(count,next.len()){return Err(EditError::Stale);}
+        let len=buffer.text().len();
+        if !self.replace(token.revision,0..len,&next)?{return Err(EditError::Stale);}
+        let Content::Text(buffer)=&self.content else{return Err(EditError::ReadOnly);};
+        self.selection=Selection::collapsed(crate::unicode::ceil(buffer.text(),caret));
+        let line=buffer.line_number(self.selection.head);
+        self.selected_line=Some(line);
+        Ok(line)
+    }
+    pub fn document_text(&self,original:bool)->Option<&str>{
+        let Content::Text(buffer)=&self.content else{return None;};
+        Some(if original{&buffer.original}else{buffer.text()})
     }
     pub fn goto(&mut self, token: SourceToken, line: usize) -> Result<(), EditError> {
         if self.token() != token { return Err(EditError::Stale); }
@@ -451,6 +522,12 @@ pub(crate) struct Tabs {
     next_id: u64,
 }
 impl Tabs {
+
+    pub fn cancel_replace_except(&mut self,keep:Option<Source>){
+        for tab in &mut self.entries{
+            if Some(tab.source)!=keep && tab.input.mode==crate::InputMode::Replace{tab.input.reset();}
+        }
+    }
     pub fn get(&self, source: Source) -> Option<&Tab> { self.entries.iter().find(|t| t.source == source) }
     pub fn get_mut(&mut self, source: Source) -> Option<&mut Tab> { self.entries.iter_mut().find(|t| t.source == source) }
     pub fn source_for(&self, id: u64) -> Option<Source> { self.entries.iter().find(|t| t.id == id).map(|t| t.source) }
@@ -626,6 +703,22 @@ mod tests {
         tab.refresh(Ok(Loaded::Text("external".into())))?;
         assert!(!tab.external_change && !tab.dirty());
         assert!(matches!(&tab.content, Content::Text(b) if b.text()=="external"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests{
+    use super::*;
+    #[test]
+    fn over_budget_all_replacement_does_not_change_buffer_or_history()->Result<(),EditError>{
+        let text="a".repeat(4090);
+        let b=Buffer::new(text.clone());
+        let s=Search::new(b.text(),"a",1)?;
+        assert!(b.replacement(&s,&"b".repeat(20),true).is_err());
+        assert_eq!(b.text(),text);
+        assert!(!b.dirty()&&b.undo.is_empty());
+        assert!(b.replacement(&s,"a",false).is_err());
         Ok(())
     }
 }

@@ -56,7 +56,7 @@ impl ReadUi {
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
             if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
         }
-        if matches!(action,Action::EditorInput{..}) && self.model.with(|m|m.input_mode().is_some()){
+        if matches!(action,Action::EditorInput{..}|Action::OpenReplace(_)) && self.model.with(|m|m.input_mode().is_some()){
             if let Some(id)=self.editor_focus.with(|id|*id){id.request_focus();}
         }
     }
@@ -798,6 +798,9 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let find_toolbar=v_stack((
         dyn_stack(move ||model.with(Model::editor_search_controls),|spec|*spec,move |spec|optional_control(spec,ui))
             .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64)),
+        dyn_stack(move ||model.with(|m|if m.display().panel==Panel::Source{m.review_copy_controls()}else{Vec::new()}),
+            |spec|*spec,move |spec|review_copy_control(spec,ui))
+            .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(CONTROL_GAP as f64)),
         label(move ||model.with(|m|m.search_status_for(m.locale()))),
     )).style(move |s|if model.with(|m|m.source_token().is_some()){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let split_toolbar=dyn_stack(move ||model.with(Model::editor_split_controls),|spec|*spec,move |spec|optional_control(spec,ui))

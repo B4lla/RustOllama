@@ -2733,6 +2733,91 @@
     }
 
     #[test]
+    fn replace_review_is_atomic_and_undo_restores_exact_original()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        m.replace_editor_text(token.tab,token.revision,0..m.document_copy(token,false).ok_or_else(||invalid("text"))?.len(),"é é\r\né\n").map_err(|_|invalid("edit"))?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        m.find_text(token,"é").map_err(|_|invalid("find"))?;
+        assert!(m.dispatch(m.open_replace_action().ok_or_else(||invalid("replace"))?));
+        assert!(m.keyboard_input(token,Key::Insert("日本")));
+        assert!(m.replacement_action(true).is_none());
+        assert!(m.keyboard_input(token,Key::Enter));
+        assert_eq!(m.document_copy(token,false).as_deref(),Some("é é\r\né\n"));
+        let action=m.replacement_action(true).ok_or_else(||invalid("review"))?;
+        assert!(m.dispatch(action));
+        assert!(!m.dispatch(action));
+        let changed=m.source_token().ok_or_else(||invalid("changed"))?;
+        assert_eq!(m.document_copy(changed,false).as_deref(),Some("日本 日本\r\n日本\n"));
+        assert!(m.document_copy(token,false).is_none());
+        assert!(m.dispatch(m.editor_action(EditCommand::Undo).ok_or_else(||invalid("undo"))?));
+        let restored=m.source_token().ok_or_else(||invalid("restored"))?;
+        assert_eq!(m.document_copy(restored,false).as_deref(),Some("é é\r\né\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_review_invalidates_on_draft_search_and_navigation()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        let len=m.document_copy(token,false).ok_or_else(||invalid("text"))?.len();
+        m.replace_editor_text(token.tab,token.revision,0..len,"one one").map_err(|_|invalid("edit"))?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        m.find_text(token,"one").map_err(|_|invalid("find"))?;
+        assert!(m.keyboard_input(token,Key::Replace));
+        assert!(m.keyboard_input(token,Key::Insert("two")));
+        assert!(m.keyboard_input(token,Key::Enter));
+        let stale=m.replacement_action(true).ok_or_else(||invalid("review"))?;
+        assert!(m.keyboard_input(token,Key::Backspace));
+        assert!(!m.dispatch(stale));
+        assert!(m.keyboard_input(token,Key::Enter));
+        let stale=m.replacement_action(false).ok_or_else(||invalid("review"))?;
+        assert!(m.dispatch(m.match_action(true).ok_or_else(||invalid("step"))?));
+        assert!(!m.dispatch(stale));
+        assert!(m.keyboard_input(token,Key::Enter));
+        let stale=m.replacement_action(true).ok_or_else(||invalid("review"))?;
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.dispatch(Action::Select(Panel::Source)));
+        assert!(!m.dispatch(stale));
+        assert_eq!(m.document_copy(token,false).as_deref(),Some("one one"));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_all_covers_matches_beyond_navigation_cap_and_empty_draft_deletes()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        let len=m.document_copy(token,false).ok_or_else(||invalid("text"))?.len();
+        let text="a\n".repeat(crate::MAX_MATCHES+5);
+        m.replace_editor_text(token.tab,token.revision,0..len,&text).map_err(|_|invalid("edit"))?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        m.find_text(token,"a").map_err(|_|invalid("find"))?;
+        assert!(m.keyboard_input(token,Key::Replace));
+        assert!(m.keyboard_input(token,Key::Enter));
+        assert!(m.dispatch(m.replacement_action(true).ok_or_else(||invalid("review"))?));
+        let token=m.source_token().ok_or_else(||invalid("new token"))?;
+        assert_eq!(m.document_copy(token,false),Some("\n".repeat(crate::MAX_MATCHES+5)));
+        Ok(())
+    }
+
+    #[test]
+    fn document_clipboard_distinguishes_original_from_dirty_and_rejects_stale_revision()->io::Result<()>{
+        let (_temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("token"))?;
+        let original=m.document_copy(token,true).ok_or_else(||invalid("original"))?;
+        assert_eq!(m.review_copy(ReviewCopy::Document(token,false)).as_deref(),Some(original.as_str()));
+        assert!(m.replace_editor_text(token.tab,token.revision,0..0,"changed ").map_err(|_|invalid("edit"))?);
+        assert!(m.review_copy(ReviewCopy::Document(token,true)).is_none());
+        let next=m.source_token().ok_or_else(||invalid("next"))?;
+        assert_eq!(m.document_copy(next,true).as_deref(),Some(original.as_str()));
+        assert_eq!(m.document_copy(next,false),Some(format!("changed {original}")));
+        assert_eq!(m.review_copy_controls().len(),2);
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.review_copy(ReviewCopy::Document(next,false)).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn theme_and_locale_preserve_buffers_and_split() -> io::Result<()> {
         let (_temp, mut model) = split_fixture()?;
         assert!(model.dispatch(Action::SetSplit(SplitAxis::Stacked)));

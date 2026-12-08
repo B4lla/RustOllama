@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a editor: sustitución literal de coincidencia/todas con borrador acotado, revisión previa exacta de recuento/bytes, confirmación explícita ligada a revisión/generación/selección y transacción de undo única. Incluye coincidencias fuera del límite navegable, eliminación con reemplazo vacío, CRLF/UTF-8, límites y cancelación al navegar. Copia explícita del documento actual/original en ambos candidatos. Cinco tests escritos, no ejecutados.
+- [ ] **Residual de documentos:** guardado/recuperación persistente, escritura atómica, identidad/rutas autorizadas, conflicto externo con reconciliación, búsqueda de contenido del workspace y filesystem real requieren F08/F08a y decisiones de seguridad. Copia al portapapeles no equivale a save o backup. Validar foco, IME, clipboard, límites, teclado y undo nativos; F00a abierto.
+
 - [x] F00a UI: cierre de desarrollo de la proyección global diff de laboratorio: índice de parejas y contexto sobre snapshot completo, cada pareja se presenta una sola vez en su página física de origen, marcador localizado de continuación y plegado de bordes globales con marcador por página. Copias y navegación siguen físicas. SHA-256 de blob vacío, modo+move, validación de metadatos textuales y framing binario opaco. Seis tests escritos y uno adaptado, sin ejecución.
 - [ ] **Residual de aceptación/integración diff:** compilar y validar los contratos y scroll/clipboard GPUI/Floem; no se decodifican ni verifican parches binarios, no hay soporte general de metadatos combinados, paths no UTF-8, ni asociación semántica de líneas. Integración Git real y aplicación autorizada F08a pendientes. F00a sigue abierto.
 

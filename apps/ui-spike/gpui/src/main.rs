@@ -275,10 +275,10 @@ fn optional_control(id:&'static str,label:&'static str,action:Option<Action>,
     if let Some(action)=action{
         button.tab_index(0).in_focus(move |s|s.border_color(rgb(visual.focus_border)))
             .cursor_pointer().on_click(cx.listener(move |this,_,window,cx|{
-                if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..})){window.focus(&this.editor_focus);}
+                if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..}|Action::OpenReplace(_))){window.focus(&this.editor_focus);}
             })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx|{
                 if matches!(event.keystroke.key.as_str(),"enter"|"space"){
-                    if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..})){window.focus(&this.editor_focus);}
+                    if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..}|Action::OpenReplace(_))){window.focus(&this.editor_focus);}
                     cx.stop_propagation();
                 }
             }))
@@ -793,6 +793,9 @@ impl Render for Shell {
         let mut search=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for spec in self.model.editor_search_controls(){
             search=search.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
+        }
+        if panel==Panel::Source {
+            for spec in self.model.review_copy_controls(){search=search.child(review_copy_control(spec,locale,palette,cx));}
         }
         let mut split_toolbar=div().flex().flex_wrap().gap(px(SPACE_SMALL));
         for spec in self.model.editor_split_controls(){

@@ -182,6 +182,10 @@ impl Model {
     }
     pub fn review_copy_controls(&self)->Vec<CopySpec>{
         match self.display.panel{
+            Panel::Source=>self.source_token().map(|token|vec![
+                CopySpec{id:"document-copy-current",label:Text::CopyDocument,token:ReviewCopy::Document(token,false)},
+                CopySpec{id:"document-copy-original",label:Text::CopyOriginal,token:ReviewCopy::Document(token,true)},
+            ]).unwrap_or_default(),
             Panel::Chat=>self.chat_selection_copy_token().map(|token|CopySpec{
                 id:"chat-copy-selected",label:Text::ChatCopySelection,token:ReviewCopy::Chat(token)
             }).into_iter().collect(),
@@ -209,6 +213,7 @@ impl Model {
             ReviewCopy::Terminal(token)=>self.terminal_copy(token),
             ReviewCopy::Chat(token)=>self.chat_copy_selected(token),
             ReviewCopy::ChatCode(token)=>self.chat_copy_code(token),
+            ReviewCopy::Document(token,original)=>self.document_copy(token,original),
         }
     }
     pub fn diff_status(&self) -> String {

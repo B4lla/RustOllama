@@ -250,6 +250,8 @@ pub enum Action {
     ToggleFold { token: SourceToken, line: usize, collapsed: bool },
     SetAllFolds { token:SourceToken, generation:u64, collapse:bool },
     EditorInput { token:SourceToken, find:bool },
+    OpenReplace(SourceToken),
+    ApplyReplacement { token:SourceToken, generation:u64, search:u64, selected:usize, all:bool },
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme), SaveSession,
@@ -641,6 +643,11 @@ impl Model {
                 if self.editor_input_action(find)!=Some(action){return false;}
                 return self.keyboard_input(token,if find{Key::Find}else{Key::Line});
             }
+            Action::OpenReplace(token)=>{
+                if self.open_replace_action()!=Some(action){return false;}
+                return self.keyboard_input(token,Key::Replace);
+            }
+            Action::ApplyReplacement{all,..}=>return self.apply_replacement_action(action,all),
             Action::SetAllFolds { collapse,.. }=>{
                 if self.fold_batch_action(collapse)!=Some(action){return false;}
                 let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
@@ -805,6 +812,7 @@ impl Model {
         // Any physical page change or refresh supersedes a pending search.
         // Accepted results clear their pending key before requesting a page.
         self.cancel_history_search();
+        self.tabs.cancel_replace_except(if panel==Panel::Source && !refresh{Some(self.source)}else{None});
         // A review cannot revive after navigating away and back to the same
         // panel/active tab. Content revisions independently guard direct edits.
         let active=self.tabs.get(self.source).map(|t|t.id);

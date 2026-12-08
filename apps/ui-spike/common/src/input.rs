@@ -3,7 +3,7 @@ use crate::{EditCommand, EditError, MAX_QUERY_BYTES};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InputMode { #[default] Edit, Find, Line }
+pub enum InputMode { #[default] Edit, Find, Line, Replace }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion { Left, Right, Up, Down, Home, End, DocumentStart, DocumentEnd, WordLeft, WordRight, PageUp, PageDown }
@@ -11,7 +11,7 @@ pub enum Motion { Left, Right, Up, Down, Home, End, DocumentStart, DocumentEnd, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key<'a> {
     Insert(&'a str), Paste(&'a str), Move(Motion, bool), Backspace, Delete,
-    SelectAll, Undo, Redo, Find, Line, Enter, Escape, Copy, Cut, PasteRequest, Indent, Outdent, DeleteWordBackward, DeleteWordForward,
+    SelectAll, Undo, Redo, Find, Line, Replace, Enter, Escape, Copy, Cut, PasteRequest, Indent, Outdent, DeleteWordBackward, DeleteWordForward,
 }
 
 pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: bool, alt: bool) -> Option<Key<'a>> {
@@ -20,7 +20,7 @@ pub fn keyboard<'a>(name: &str, text: Option<&'a str>, shift: bool, primary: boo
         return match name.to_ascii_lowercase().as_str() {
             "]" => Some(Key::Indent), "[" => Some(Key::Outdent),
             "a" => Some(Key::SelectAll), "c" => Some(Key::Copy), "x" => Some(Key::Cut),
-            "v" => Some(Key::PasteRequest), "f" => Some(Key::Find), "g" => Some(Key::Line),
+            "v" => Some(Key::PasteRequest), "f" => Some(Key::Find), "g" => Some(Key::Line), "h" => Some(Key::Replace),
             "z" if shift => Some(Key::Redo), "z" => Some(Key::Undo), "y" => Some(Key::Redo),
             "left" => Some(Key::Move(Motion::WordLeft, shift)),
             "right" => Some(Key::Move(Motion::WordRight, shift)),
@@ -166,14 +166,38 @@ pub(crate) fn cursor_line(text: &str, selection: Selection) -> String {
     format!("{}│{}", &text[start..at], &text[at..end])
 }
 
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) struct ReplacementReview {
+    pub search: u64,
+    pub selected: usize,
+    pub current: Option<(usize,usize)>, // replacements, resulting bytes
+    pub all: Option<(usize,usize)>,
+}
 #[derive(Default)]
 pub(crate) struct Input {
     pub mode: InputMode,
     pub draft: String,
+    pub generation:u64,
+    pub replacement:Option<ReplacementReview>,
 }
 impl Input {
-    pub fn reset(&mut self) { self.mode = InputMode::Edit; self.draft.clear(); }
-    pub fn open(&mut self, mode: InputMode) { self.mode = mode; self.draft.clear(); }
+    fn invalidate(&mut self) {
+        self.generation=self.generation.saturating_add(1);
+        self.replacement=None;
+    }
+    pub fn reset(&mut self) { self.invalidate(); self.mode = InputMode::Edit; self.draft.clear(); }
+    pub fn open(&mut self, mode: InputMode) { self.invalidate(); self.mode = mode; self.draft.clear(); }
+    pub fn backspace(&mut self) {
+        if !self.draft.is_empty(){
+            let at=crate::unicode::previous(&self.draft,self.draft.len());
+            self.draft.truncate(at);self.invalidate();
+        }
+    }
+    pub fn review(&mut self,review:ReplacementReview)->Result<(),EditError>{
+        if self.mode!=InputMode::Replace || self.generation>=u64::MAX-1{return Err(EditError::Stale);}
+        self.invalidate();self.replacement=Some(review);Ok(())
+    }
     pub fn insert(&mut self, value: &str) -> Result<(), EditError> {
         if self.mode == InputMode::Edit || value.chars().any(char::is_control)
             || (self.mode == InputMode::Line && !value.bytes().all(|b| b.is_ascii_digit())) {
@@ -181,7 +205,7 @@ impl Input {
         }
         let max = if self.mode == InputMode::Line { 10 } else { MAX_QUERY_BYTES };
         if value.len() > max - self.draft.len() { return Err(EditError::Limit); }
-        self.draft.push_str(value);
+        if !value.is_empty(){self.invalidate();self.draft.push_str(value);}
         Ok(())
     }
 }

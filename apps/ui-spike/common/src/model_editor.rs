@@ -174,6 +174,16 @@ impl Model {
         match tab.input.mode {
             InputMode::Find => format!("{}: {}│", self.text(Text::Find), tab.input.draft),
             InputMode::Line => format!("{}: {}│", self.text(Text::Line), tab.input.draft),
+            InputMode::Replace => {
+                let query=tab.search.as_ref().map_or("",|s|s.query.as_str());
+                let mut status=format!("{} {:?} → {:?}│\n{}",self.text(Text::ReplaceInput),query,tab.input.draft,self.text(Text::ReplaceHint));
+                for (all,label) in [(false,Text::ReplaceCurrent),(true,Text::ReplaceAll)]{
+                    if let Some((count,bytes))=tab.reviewed_replacement(all){
+                        status.push_str(&format!("\n{}: {count} · {bytes} {}",self.text(label),self.text(Text::Bytes)));
+                    }
+                }
+                status
+            }
             InputMode::Edit => tab.cursor_status().map_or_else(String::new, |(head, size, line)| {
                 let mut status = format!("{} {head} · {} {size}\n{line}", self.text(Text::CursorByte), self.text(Text::SelectedBytes));
                 if let Some(c) = self.composition().filter(|c| !c.text.is_empty()) {
@@ -313,12 +323,13 @@ impl Model {
         match key {
             Key::Find => { tab.input.open(InputMode::Find); return Ok(true); }
             Key::Line => { tab.input.open(InputMode::Line); return Ok(true); }
+            Key::Replace => { tab.begin_replace()?;return Ok(true); }
             _ => {}
         }
         if tab.input.mode != InputMode::Edit {
             match key {
                 Key::Insert(value) | Key::Paste(value) => tab.input.insert(value)?,
-                Key::Backspace => { let _ = tab.input.draft.pop(); }
+                Key::Backspace => tab.input.backspace(),
                 Key::Escape => tab.input.reset(),
                 Key::Enter => {
                     let mode = tab.input.mode;
@@ -326,6 +337,7 @@ impl Model {
                     match mode {
                         InputMode::Find => self.find_text(token, &draft)?,
                         InputMode::Line => self.goto_line(token, draft.parse::<usize>().map_err(|_| EditError::InvalidRange)?)?,
+                        InputMode::Replace => {tab.prepare_replacement()?;return Ok(true);}
                         InputMode::Edit => return Ok(false),
                     }
                     if let Some(tab) = self.tabs.get_mut(self.source) { tab.input.reset(); }
@@ -413,6 +425,32 @@ impl Model {
         ];
         raw.into_iter().map(ControlSpec::from).collect()
     }
+
+    pub fn open_replace_action(&self)->Option<Action>{
+        let token=self.source_token()?;
+        let tab=self.tabs.get(self.source)?;
+        (tab.input.mode!=InputMode::Replace && tab.search.as_ref()?.current().is_some()).then_some(Action::OpenReplace(token))
+    }
+    pub fn replacement_action(&self,all:bool)->Option<Action>{
+        let token=self.source_token()?;
+        let tab=self.tabs.get(self.source)?;
+        tab.reviewed_replacement(all)?;
+        let search=tab.search.as_ref()?;
+        Some(Action::ApplyReplacement{token,generation:tab.input.generation,search:search.generation,selected:search.selected,all})
+    }
+    pub(super) fn apply_replacement_action(&mut self,action:Action,all:bool)->bool{
+        if self.replacement_action(all)!=Some(action){return false;}
+        let Some(token)=self.source_token()else{return false;};
+        let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
+        match tab.apply_replacement(token,all){
+            Ok(line)=>{self.notice=None;self.update_display(Panel::Source,(line-1)/PAGE_SIZE*PAGE_SIZE,false);true}
+            Err(error)=>{self.notice=Some(Notice::EditRejected(error));true}
+        }
+    }
+    pub fn document_copy(&self,token:SourceToken,original:bool)->Option<String>{
+        if self.source_token()!=Some(token){return None;}
+        self.tabs.get(self.source)?.document_text(original).map(str::to_owned)
+    }
     pub fn editor_search_controls(&self)->Vec<ControlSpec>{
         if self.source_token().is_none(){return Vec::new();}
         let raw:Vec<RawPanelControl>=vec![
@@ -422,6 +460,9 @@ impl Model {
             ("previous-match",Text::PreviousMatch,self.match_action(false),false),
             ("next-match",Text::NextMatch,self.match_action(true),false),
             ("clear-find",Text::ClearFind,self.clear_find_action(),false),
+            ("replace-input",Text::ReplaceInput,self.open_replace_action(),self.input_mode()==Some(InputMode::Replace)),
+            ("replace-current",Text::ReplaceCurrent,self.replacement_action(false),false),
+            ("replace-all",Text::ReplaceAll,self.replacement_action(true),false),
             ("first-line",Text::FirstLine,self.edge_line_action(false),false),
             ("last-line",Text::LastLine,self.edge_line_action(true),false),
         ];
