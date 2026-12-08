@@ -641,3 +641,8 @@ Metadata v14/v15 con límites defensivos 64 por página, ámbito vivo exacto y p
 ### 0.0.60 — Autoridad offline (ADR-062)
 
 D40–D52: sello de política y reglas declarativas no prueban hash canónico ni aplicabilidad. Límite defensivo 128 reglas y 64 por página; review exacta de todos los campos intent, actor_ref no autenticado, aprobación declarada no consumida. Denegación atómica; retirada de intent pendiente y expiry no revocan grant runtime. Recovery offline sólo de scope vivo bajo lease, unknown sin replay, batch 128. Faltan identidad, evaluación deny-by-default real, revocación/grant, revalidación, consumo efectivo, sandbox, evidencia/reconcile y acceso a historial cerrado. A1–A5 intactas.
+
+
+### 0.0.61 — Ledger y retrieval offline (ADR-063)
+
+Límites defensivos: 128 fuentes de summary, 512 miembros, 1024 rangos por fuente, páginas 64. Compact/undo declarado exige presupuesto idéntico y reglas v19, no autentica review ni prueba tokens; revisión ordinaria no equivale a política de retención. Confidencialidad export_authorized es label, no grant. Revocación lógica impide nuevas consultas de rangos del head exacto y no purga caché/exportaciones. No se infiere validez de hash, coordenadas ni workspace revision; faltan tokenizer, CAS físico, FTS, permisos, leases y consumidores reales. A1–A5 intactas.

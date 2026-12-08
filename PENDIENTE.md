@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.60: autoridad de herramientas y auditoría offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.61: ledger de contexto y retrieval offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.61 F07/F09: consumidores v19/v20, items y lineage CAS, revisiones y recibos sellados atómicamente, compact/undo declarados con rollback, protección de miembros y presupuesto comparable, lectura de observaciones; adjuntos y derivados, fuentes y rangos sellados, inventario y paginación con revalidación de cabeza exacta, revocación lógica. 4 pruebas Rust escritas, no ejecutadas; ADR-063.
+- [ ] Residual: tokenizer y medición verificable, canonicalización/hash, compactación real y autorización, leases por turno, UI/proveedor/harness, CAS físico, extracción y FTS/embeddings, workspace revision efectiva, grants/ignore/retención, purge de caché y scopes cerrados. Etiquetas y hashes aportados por host no son permisos ni pruebas. No se cierran gates F07/F09.
+- [ ] Validación 0.0.61: Rust/SQLx, pruebas negativas y regresiones, lockfile/toolchain, reconciliar PR solapadas y regenerar SHA256SUMS global. Ver ADR-063 y docs/evidence/f07-f09-context-retrieval/closure.md.
 
 - [x] 0.0.60 F05/F06: consumidor Rust de v18, revisión de política y sello atómicos, lectura e historial, intents inmutables con replay exacto, decisión declarada ligada a todos los campos revisados, rechazo atómico, retirada pendiente, expiración y cuarentena de dispatch preexistente, auditoría redactada y paginación. 4 pruebas Rust escritas, no ejecutadas; ADR-062. Ninguna API de dispatch, grant, consumo efectivo o resolución física.
 - [ ] Residual: canonicalización y evaluación efectiva de políticas, identidad/actor autenticados, grants y revocación reales, revalidación de workspace/args/schema/cuenta/tiempo, consumo de aprobación ligado a dispatch, sandbox/procesos, evidence física y recuperación de scopes cerrados. No confundir cancelación de intent pendiente con revocación o cancelación de ejecución. D40–D52 y gates F00/F01/F05/F06 abiertos.

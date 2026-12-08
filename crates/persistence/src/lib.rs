@@ -23,6 +23,8 @@ mod scheduled_recovery;
 mod question_broker;
 mod tool_policy_metadata;
 mod tool_intent_metadata;
+mod context_metadata;
+mod retrieval_metadata;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -45,6 +47,8 @@ pub use scheduled_recovery::{AttemptRecord, AttemptState, ScheduleRecoveryReport
 pub use question_broker::{QuestionDraft, QuestionState, QuestionSummary, QuestionPage, AnswerDraft, AnswerReceipt, AnswerPage};
 pub use tool_policy_metadata::{ToolAction, PolicyDecision, ToolPolicyRule, ToolPolicySnapshot, ToolPolicyRevisionSummary, ToolPolicyPage};
 pub use tool_intent_metadata::{ToolIntent, DeclaredDecision, ToolDecision, ToolJournalState, ToolIntentSummary, ToolIntentPage, ToolAuditEvent, ToolRecoveryReport};
+pub use context_metadata::{ContextCategory,ContextConfidentiality,ContextItemDraft,TokenObservation,ContextMember,ContextRevisionDraft,ContextChangeKind,ContextChange,ContextRevisionRecord};
+pub use retrieval_metadata::{AttachmentMedia,DerivativeKind,AttachmentDraft,AttachmentDerivative,AttachmentSummary,AttachmentPage,RetrievalChunk,RetrievalDraft,RetrievalHead,RetrievalPage,RetrievalChunkPage};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
@@ -71,6 +75,8 @@ pub enum StoreError {
     RevisionTransition,
     QuestionTransition,
     AuthorityTransition,
+    ContextTransition,
+    RetrievalTransition,
     InvalidJobPage,
     HistoryUnavailable,
     InvalidHistory,
@@ -115,6 +121,8 @@ impl fmt::Display for StoreError {
             Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),
             Self::QuestionTransition => f.write_str("question metadata transition unavailable"),
             Self::AuthorityTransition => f.write_str("tool authority metadata transition unavailable"),
+            Self::ContextTransition => f.write_str("context metadata transition unavailable"),
+            Self::RetrievalTransition => f.write_str("retrieval metadata transition unavailable"),
             Self::RunBinding => f.write_str("run session binding unavailable"),
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),
