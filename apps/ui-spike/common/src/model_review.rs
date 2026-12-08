@@ -182,10 +182,22 @@ impl Model {
     }
     pub fn review_copy_controls(&self)->Vec<CopySpec>{
         match self.display.panel{
-            Panel::Source=>self.source_token().map(|token|vec![
-                CopySpec{id:"document-copy-current",label:Text::CopyDocument,token:ReviewCopy::Document(token,false)},
-                CopySpec{id:"document-copy-original",label:Text::CopyOriginal,token:ReviewCopy::Document(token,true)},
-            ]).unwrap_or_default(),
+            Panel::Source=>{
+                let Some(token)=self.source_token()else{return Vec::new();};
+                let mut specs=vec![
+                    CopySpec{id:"document-copy-current",label:Text::CopyDocument,token:ReviewCopy::Document(token,false)},
+                    CopySpec{id:"document-copy-original",label:Text::CopyOriginal,token:ReviewCopy::Document(token,true)},
+                ];
+                if let Some(conflict)=self.conflict_token(){
+                    if self.tabs.get(self.source).and_then(|t|t.observed_text(conflict)).is_some(){
+                        specs.push(CopySpec{id:"document-copy-observed",label:Text::ConflictCopyObserved,token:ReviewCopy::ObservedDocument(conflict)});
+                    }
+                }
+                if self.tabs.get(self.source).and_then(|t|t.recovery_text()).is_some(){
+                    specs.push(CopySpec{id:"document-copy-recovery",label:Text::ConflictCopyRecovery,token:ReviewCopy::RecoveryDocument(token)});
+                }
+                specs
+            },
             Panel::Chat=>self.chat_selection_copy_token().map(|token|CopySpec{
                 id:"chat-copy-selected",label:Text::ChatCopySelection,token:ReviewCopy::Chat(token)
             }).into_iter().collect(),
@@ -214,6 +226,8 @@ impl Model {
             ReviewCopy::Chat(token)=>self.chat_copy_selected(token),
             ReviewCopy::ChatCode(token)=>self.chat_copy_code(token),
             ReviewCopy::Document(token,original)=>self.document_copy(token,original),
+            ReviewCopy::ObservedDocument(token)=>self.observed_document_copy(token),
+            ReviewCopy::RecoveryDocument(token)=>self.recovery_document_copy(token),
         }
     }
     pub fn diff_status(&self) -> String {

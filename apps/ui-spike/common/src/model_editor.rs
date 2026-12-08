@@ -413,7 +413,7 @@ impl Model {
     pub fn editor_controls(&self)->Vec<ControlSpec>{
         if self.display.panel!=Panel::Source || self.tabs.get(self.source).is_none(){return Vec::new();}
         let mode=self.input_mode();
-        let raw:Vec<RawPanelControl>=vec![
+        let mut raw:Vec<RawPanelControl>=vec![
             ("comment",Text::Comment,self.editor_action(EditCommand::Comment),false),
             ("undo",Text::Undo,self.editor_action(EditCommand::Undo),false),
             ("redo",Text::Redo,self.editor_action(EditCommand::Redo),false),
@@ -423,6 +423,15 @@ impl Model {
             ("find-input",Text::Find,self.editor_input_action(true),mode==Some(InputMode::Find)),
             ("line-input",Text::GoToLine,self.editor_input_action(false),mode==Some(InputMode::Line)),
         ];
+        if self.conflict_token().is_some(){
+            raw.extend([
+                ("conflict-review",Text::ConflictReview,self.conflict_review_action(),self.conflict_cancel_action().is_some()),
+                ("conflict-keep",Text::ConflictKeep,self.conflict_resolve_action(ConflictChoice::KeepLocal),false),
+                ("conflict-use",Text::ConflictUse,self.conflict_resolve_action(ConflictChoice::UseObserved),false),
+                ("conflict-merge",Text::ConflictMerge,self.conflict_resolve_action(ConflictChoice::MergeDisjoint),false),
+                ("conflict-cancel",Text::CloseCancel,self.conflict_cancel_action(),false),
+            ]);
+        }
         raw.into_iter().map(ControlSpec::from).collect()
     }
 
@@ -446,6 +455,34 @@ impl Model {
             Ok(line)=>{self.notice=None;self.update_display(Panel::Source,(line-1)/PAGE_SIZE*PAGE_SIZE,false);true}
             Err(error)=>{self.notice=Some(Notice::EditRejected(error));true}
         }
+    }
+    pub fn conflict_token(&self)->Option<ConflictToken>{
+        self.source_token()?;
+        self.tabs.get(self.source)?.conflict_token()
+    }
+    pub fn conflict_review_action(&self)->Option<Action>{
+        let token=self.conflict_token()?;
+        let tab=self.tabs.get(self.source)?;
+        (!tab.conflict_reviewed() && token.generation<u64::MAX-1).then_some(Action::ReviewConflict(token))
+    }
+    pub fn conflict_cancel_action(&self)->Option<Action>{
+        let token=self.conflict_token()?;
+        self.tabs.get(self.source)?.conflict_reviewed().then_some(Action::CancelConflict(token))
+    }
+    pub fn conflict_resolve_action(&self,choice:ConflictChoice)->Option<Action>{
+        let token=self.conflict_token()?;
+        let tab=self.tabs.get(self.source)?;
+        if !tab.conflict_reviewed(){return None;}
+        tab.conflict_result(choice)?;
+        Some(Action::ResolveConflict{token,choice})
+    }
+    pub fn observed_document_copy(&self,token:ConflictToken)->Option<String>{
+        if self.conflict_token()!=Some(token){return None;}
+        self.tabs.get(self.source)?.observed_text(token).map(str::to_owned)
+    }
+    pub fn recovery_document_copy(&self,token:SourceToken)->Option<String>{
+        if self.source_token()!=Some(token){return None;}
+        self.tabs.get(self.source)?.recovery_text().map(str::to_owned)
     }
     pub fn document_copy(&self,token:SourceToken,original:bool)->Option<String>{
         if self.source_token()!=Some(token){return None;}
@@ -494,8 +531,30 @@ impl Model {
                     Content::Paged => Text::LargeReadOnly,
                     Content::Unsupported => Text::Unsupported,
                 };
-                if tab.external_change { format!("{} · {}", locale.text(mode), locale.text(Text::External)) }
-                else { locale.text(mode).into() }
+                let mut status=locale.text(mode).to_owned();
+                if tab.external_change{
+                    use editor::ExternalObservation;
+                    let kind=match tab.observation.as_ref(){
+                        Some(ExternalObservation::Text(text))=>{
+                            format!("{}: {} {}",locale.text(Text::ConflictObserved),text.len(),locale.text(Text::Bytes))
+                        }
+                        Some(ExternalObservation::Paged)=>locale.text(Text::LargeReadOnly).into(),
+                        Some(ExternalObservation::Unsupported)=>locale.text(Text::Unsupported).into(),
+                        Some(ExternalObservation::Missing)=>locale.text(Text::ConflictMissing).into(),
+                        _=>locale.text(Text::Unavailable).into(),
+                    };
+                    status.push_str(&format!(" · {} · {kind}",locale.text(Text::External)));
+                    if tab.conflict_reviewed(){
+                        status.push_str(&format!("\n{}",locale.text(Text::ConflictHint)));
+                        for (choice,label) in [(ConflictChoice::KeepLocal,Text::ConflictKeep),(ConflictChoice::UseObserved,Text::ConflictUse),(ConflictChoice::MergeDisjoint,Text::ConflictMerge)]{
+                            if let Some(text)=tab.conflict_result(choice){
+                                status.push_str(&format!("\n{}: {} {}",locale.text(label),text.len(),locale.text(Text::Bytes)));
+                            }
+                        }
+                    }
+                }
+                if tab.recovery_text().is_some(){status.push_str(&format!("\n{}",locale.text(Text::ConflictRecoveryNotice)));}
+                status
             }
             None => locale.text(Text::NotLoaded).into(),
         }

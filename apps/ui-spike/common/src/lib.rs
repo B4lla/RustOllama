@@ -9,7 +9,7 @@ use std::{
 use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
 
 mod editor;
-pub use editor::{EditCommand, EditError, TabView, MAX_TABS, MAX_BUFFER_BYTES};
+pub use editor::{EditCommand, EditError, TabView, ConflictChoice, ConflictToken, MAX_TABS, MAX_BUFFER_BYTES};
 use editor::{Content, Loaded, Tabs};
 mod presentation;
 pub use presentation::{Locale, Theme, Preferences, Text, Palette, SPACE_SMALL, SPACE, PADDING, NAV_WIDTH, CONTEXT_WIDTH, CONTROL_RADIUS};
@@ -252,6 +252,9 @@ pub enum Action {
     SetAllFolds { token:SourceToken, generation:u64, collapse:bool },
     EditorInput { token:SourceToken, find:bool },
     OpenReplace(SourceToken),
+    ReviewConflict(ConflictToken),
+    CancelConflict(ConflictToken),
+    ResolveConflict { token:ConflictToken, choice:ConflictChoice },
     ApplyReplacement { token:SourceToken, generation:u64, search:u64, selected:usize, all:bool },
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
@@ -650,6 +653,27 @@ impl Model {
                 return self.keyboard_input(token,Key::Replace);
             }
             Action::ApplyReplacement{all,..}=>return self.apply_replacement_action(action,all),
+            Action::ReviewConflict(token)=>{
+                if self.conflict_review_action()!=Some(action){return false;}
+                let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
+                if !tab.begin_conflict_review(token){return false;}
+                self.close_review=None;return true;
+            }
+            Action::CancelConflict(token)=>{
+                if self.conflict_cancel_action()!=Some(action){return false;}
+                let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
+                if tab.conflict_token()!=Some(token){return false;}
+                tab.cancel_conflict_review();return true;
+            }
+            Action::ResolveConflict{token,choice}=>{
+                if self.conflict_resolve_action(choice)!=Some(action){return false;}
+                let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
+                if let Err(error)=tab.resolve_conflict(token,choice){
+                    self.notice=Some(Notice::EditRejected(error));return true;
+                }
+                self.close_review=None;
+                (Panel::Source,0)
+            }
             Action::SetAllFolds { collapse,.. }=>{
                 if self.fold_batch_action(collapse)!=Some(action){return false;}
                 let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
@@ -825,6 +849,7 @@ impl Model {
         // Accepted results clear their pending key before requesting a page.
         self.cancel_history_search();
         self.tabs.cancel_replace_except(if panel==Panel::Source && !refresh{Some(self.source)}else{None});
+        if refresh{self.close_review=None;}
         // A review cannot revive after navigating away and back to the same
         // panel/active tab. Content revisions independently guard direct edits.
         let active=self.tabs.get(self.source).map(|t|t.id);

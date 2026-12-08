@@ -14,6 +14,56 @@ pub enum EditCommand { Comment, Undo, Redo, Discard }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditError { Stale, InvalidRange, InvalidQuery, Limit, ReadOnly, Dirty, Missing }
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum ConflictChoice { KeepLocal, UseObserved, MergeDisjoint }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct ConflictToken { pub source:SourceToken, pub generation:u64 }
+
+pub(crate) enum ExternalObservation {
+    Text(String), Paged, Unsupported, Missing, Unavailable,
+}
+impl ExternalObservation {
+    fn from_read(observed:std::io::Result<Loaded>)->Self{
+        match observed{
+            Ok(Loaded::Text(text))=>Self::Text(text),
+            Ok(Loaded::Paged)=>Self::Paged,
+            Ok(Loaded::Unsupported)=>Self::Unsupported,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Self::Missing,
+            Err(_)=>Self::Unavailable,
+        }
+    }
+}
+
+// One contiguous replacement per side, derived using character-safe
+// common prefix/suffix. Conservative, not a general three-way merge.
+fn changed_span<'a>(base:&str,other:&'a str)->(Range<usize>,&'a str){
+    let prefix=base.chars().zip(other.chars()).take_while(|(a,b)|a==b)
+        .map(|(c,_)|c.len_utf8()).sum::<usize>();
+    let suffix=base[prefix..].chars().rev().zip(other[prefix..].chars().rev())
+        .take_while(|(a,b)|a==b).map(|(c,_)|c.len_utf8()).sum::<usize>();
+    (prefix..base.len()-suffix,&other[prefix..other.len()-suffix])
+}
+fn merge_disjoint(base:&str,local:&str,external:&str)->Option<String>{
+    if local==external{return Some(local.to_owned());}
+    if local==base{return Some(external.to_owned());}
+    if external==base{return Some(local.to_owned());}
+    let (a,x)=changed_span(base,local);
+    let (b,y)=changed_span(base,external);
+    // Strict separation: touching ranges (including insertions at the same
+    // boundary) are ambiguous and require explicit manual resolution.
+    let (first,left,second,right)=if a.end<b.start{(a,x,b,y)}
+        else if b.end<a.start{(b,y,a,x)}else{return None;};
+    let size=base.len().checked_sub(first.len()+second.len())?
+        .checked_add(left.len())?.checked_add(right.len())?;
+    if size>MAX_BUFFER_BYTES{return None;}
+    let mut out=String::with_capacity(size);
+    out.push_str(&base[..first.start]);out.push_str(left);
+    out.push_str(&base[first.end..second.start]);out.push_str(right);
+    out.push_str(&base[second.end..]);
+    supported(&out).then_some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TabView {
     pub id: u64,
@@ -196,6 +246,10 @@ pub(crate) struct Tab {
     pub revision: u64,
     pub start: usize,
     pub external_change: bool,
+    pub observation:Option<ExternalObservation>,
+    conflict_generation:u64,
+    conflict_review:bool,
+    recovery:Option<String>,
     pub search: Option<Search>,
     pub selected_line: Option<usize>,
     search_generation: u64,
@@ -293,6 +347,7 @@ impl Tab {
         Ok(())
     }
     fn clear_navigation(&mut self) {
+        self.cancel_conflict_review();
         self.search = None;
         self.selected_line = None;
         self.selection = Selection::default();
@@ -506,17 +561,76 @@ impl Tab {
     pub fn replace(&mut self, expected: u64, range: Range<usize>, text: &str) -> Result<bool, EditError> {
         self.change(expected, |buffer| buffer.replace(range, text))
     }
+    pub fn conflict_token(&self)->Option<ConflictToken>{
+        (self.external_change && self.observation.is_some() && self.conflict_generation<u64::MAX)
+            .then_some(ConflictToken{source:self.token(),generation:self.conflict_generation})
+    }
+    pub fn conflict_reviewed(&self)->bool{self.conflict_review}
+    pub fn cancel_conflict_review(&mut self){
+        if self.conflict_review{
+            self.conflict_review=false;
+            self.conflict_generation=self.conflict_generation.saturating_add(1);
+        }
+    }
+    pub fn begin_conflict_review(&mut self,token:ConflictToken)->bool{
+        if self.conflict_token()!=Some(token)||self.conflict_review||self.conflict_generation>=u64::MAX-1{return false;}
+        self.conflict_generation+=1;
+        self.conflict_review=true;
+        true
+    }
+    pub fn observed_text(&self,token:ConflictToken)->Option<&str>{
+        if self.conflict_token()!=Some(token){return None;}
+        match self.observation.as_ref()?{ExternalObservation::Text(text)=>Some(text),_=>None}
+    }
+    pub fn recovery_text(&self)->Option<&str>{self.recovery.as_deref()}
+    pub fn conflict_result(&self,choice:ConflictChoice)->Option<String>{
+        let Content::Text(buffer)=&self.content else{return None;};
+        let ExternalObservation::Text(external)=self.observation.as_ref()? else{return None;};
+        match choice{
+            ConflictChoice::KeepLocal=>Some(buffer.text.clone()),
+            ConflictChoice::UseObserved=>Some(external.clone()),
+            ConflictChoice::MergeDisjoint=>merge_disjoint(&buffer.original,&buffer.text,external),
+        }
+    }
+    pub fn resolve_conflict(&mut self,token:ConflictToken,choice:ConflictChoice)->Result<(),EditError>{
+        if !self.conflict_review || self.conflict_token()!=Some(token){return Err(EditError::Stale);}
+        let next_revision=self.revision.checked_add(1).ok_or(EditError::Limit)?;
+        let next=self.conflict_result(choice).ok_or(EditError::InvalidRange)?;
+        let Some(ExternalObservation::Text(external))=self.observation.take()else{return Err(EditError::Stale);};
+        let Content::Text(buffer)=&mut self.content else{return Err(EditError::ReadOnly);};
+        // Explicit rebase onto last observed text, never a disk write.
+        // Old history refers to a different baseline and must not survive.
+        // Keep one volatile local text copy if resolution replaces it.
+        if buffer.text!=next{self.recovery=Some(buffer.text.clone());}
+        *buffer=Buffer::new(external);
+        buffer.text=next;
+        buffer.reindex();
+        self.revision=next_revision;
+        self.external_change=false;
+        self.clear_navigation();
+        self.rebuild_syntax();
+        self.start=0;
+        Ok(())
+    }
     pub fn refresh(&mut self, observed: std::io::Result<Loaded>) -> std::io::Result<()> {
+        self.cancel_conflict_review();
+        self.conflict_generation=self.conflict_generation.saturating_add(1);
         if let Content::Text(buffer) = &self.content {
             if matches!(&observed, Ok(Loaded::Text(text)) if text == &buffer.original) {
                 self.external_change = false;
+                self.observation=None;
                 return Ok(());
             }
             if buffer.dirty() {
                 self.external_change = true;
+                self.observation=Some(ExternalObservation::from_read(observed));
                 return Ok(());
             }
         }
+        // A failed read must not leave a previously reviewed observation
+        // available for resolution. The accepted buffer is untouched.
+        self.observation=None;
+        self.external_change=false;
         let loaded = observed?;
         if !matches!((&self.content, &loaded), (Content::Paged, Loaded::Paged) | (Content::Unsupported, Loaded::Unsupported)) {
             self.revision = self.revision.checked_add(1).ok_or_else(|| std::io::Error::other("revision exhausted"))?;
@@ -541,7 +655,10 @@ impl Tabs {
     }
     pub fn cancel_replace_except(&mut self,keep:Option<Source>){
         for tab in &mut self.entries{
-            if Some(tab.source)!=keep && tab.input.mode==crate::InputMode::Replace{tab.input.reset();}
+            if Some(tab.source)!=keep{
+                if tab.input.mode==crate::InputMode::Replace{tab.input.reset();}
+                tab.cancel_conflict_review();
+            }
         }
     }
     pub fn get(&self, source: Source) -> Option<&Tab> { self.entries.iter().find(|t| t.source == source) }
@@ -556,7 +673,7 @@ impl Tabs {
         if !self.can_open(source) { return Err(EditError::Limit); }
         self.next_id = self.next_id.checked_add(1).ok_or(EditError::Limit)?;
         let syntax = match &loaded { Loaded::Text(text) => Syntax::build(text), _ => Syntax::default() };
-        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new(), fold_generation:0 });
+        self.entries.push(Tab { id: self.next_id, source, content: loaded.into(), revision: 0, start: 0, external_change: false, observation:None, conflict_generation:0, conflict_review:false, recovery:None, search: None, selected_line: None, search_generation: 0, selection: Selection::default(), preferred_column: None, input: Input::default(), syntax, collapsed: Vec::new(), fold_generation:0 });
         Ok(())
     }
     pub fn adjacent(&self, id: u64, forward: bool) -> Option<u64> {
@@ -735,6 +852,62 @@ mod replacement_tests{
         assert_eq!(b.text(),text);
         assert!(!b.dirty()&&b.undo.is_empty());
         assert!(b.replacement(&s,"a",false).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests{
+    use super::*;
+    #[test]
+    fn disjoint_merge_is_conservative_and_preserves_utf8_crlf(){
+        assert_eq!(merge_disjoint("α\r\nmiddle\r\nω","β\r\nmiddle\r\nω","α\r\nmiddle\r\n終").as_deref(),Some("β\r\nmiddle\r\n終"));
+        assert_eq!(merge_disjoint("abc","axc","ayc"),None);
+        assert_eq!(merge_disjoint("abc","aXbc","aYbc"),None);
+        assert_eq!(merge_disjoint("abc","axc","axc").as_deref(),Some("axc"));
+        assert_eq!(merge_disjoint("abc","axc","abc").as_deref(),Some("axc"));
+        assert_eq!(merge_disjoint("abc","abc","ayc").as_deref(),Some("ayc"));
+    }
+    #[test]
+    fn conflict_observation_generation_and_explicit_rebase()->Result<(),EditError>{
+        let source=Source::File{folder:0,file:0};
+        let mut tabs=Tabs::default();
+        tabs.open(source,Loaded::Text("a middle z".into()))?;
+        let tab=tabs.get_mut(source).ok_or(EditError::Missing)?;
+        tab.replace(0,0..1,"b")?;
+        tab.refresh(Ok(Loaded::Text("a middle y".into()))).map_err(|_|EditError::Missing)?;
+        let first=tab.conflict_token().ok_or(EditError::Missing)?;
+        assert_eq!(tab.observed_text(first),Some("a middle y"));
+        assert_eq!(tab.resolve_conflict(first,ConflictChoice::MergeDisjoint),Err(EditError::Stale));
+        assert!(tab.begin_conflict_review(first));
+        let reviewed=tab.conflict_token().ok_or(EditError::Missing)?;
+        assert_ne!(first,reviewed);
+        tab.resolve_conflict(reviewed,ConflictChoice::MergeDisjoint)?;
+        assert_eq!(tab.document_text(false),Some("b middle y"));
+        assert_eq!(tab.document_text(true),Some("a middle y"));
+        assert_eq!(tab.recovery_text(),Some("b middle z"));
+        assert!(tab.dirty()&&!tab.external_change);
+        assert!(!tab.can(EditCommand::Undo));
+        assert!(tab.observed_text(reviewed).is_none());
+        Ok(())
+    }
+    #[test]
+    fn missing_observation_preserves_local_and_revokes_resolution()->Result<(),EditError>{
+        let source=Source::File{folder:0,file:0};
+        let mut tabs=Tabs::default();
+        tabs.open(source,Loaded::Text("a".into()))?;
+        let tab=tabs.get_mut(source).ok_or(EditError::Missing)?;
+        tab.replace(0,0..1,"b")?;
+        tab.refresh(Ok(Loaded::Text("c".into()))).map_err(|_|EditError::Missing)?;
+        assert!(tab.begin_conflict_review(tab.conflict_token().ok_or(EditError::Missing)?));
+        let old=tab.conflict_token().ok_or(EditError::Missing)?;
+        tab.refresh(Err(std::io::ErrorKind::NotFound.into())).map_err(|_|EditError::Missing)?;
+        assert!(matches!(&tab.observation,Some(ExternalObservation::Missing)));
+        assert!(tab.observed_text(old).is_none());
+        assert_eq!(tab.resolve_conflict(old,ConflictChoice::UseObserved),Err(EditError::Stale));
+        assert!(tab.conflict_result(ConflictChoice::KeepLocal).is_none());
+        assert_eq!(tab.document_text(false),Some("b"));
+        assert!(tab.dirty());
         Ok(())
     }
 }

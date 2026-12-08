@@ -403,6 +403,55 @@
     }
 
     #[test]
+    fn conflict_review_cancel_navigation_and_refresh_revoke_old_actions()->io::Result<()>{
+        let (temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("source"))?;
+        m.replace_editor_text(token.tab,token.revision,0..0,"local ").map_err(|_|invalid("edit"))?;
+        fs::write(temp.path().join("tree/dir-000/file-000.rs"),"external\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        let first=m.conflict_token().ok_or_else(||invalid("conflict"))?;
+        assert!(m.conflict_resolve_action(ConflictChoice::UseObserved).is_none());
+        assert_eq!(m.review_copy(ReviewCopy::ObservedDocument(first)).as_deref(),Some("external\n"));
+        assert!(m.dispatch(m.conflict_review_action().ok_or_else(||invalid("review"))?));
+        let action=m.conflict_resolve_action(ConflictChoice::UseObserved).ok_or_else(||invalid("resolve"))?;
+        assert!(m.dispatch(m.conflict_cancel_action().ok_or_else(||invalid("cancel"))?));
+        assert!(!m.dispatch(action));
+        assert!(m.dispatch(m.conflict_review_action().ok_or_else(||invalid("review"))?));
+        let action=m.conflict_resolve_action(ConflictChoice::UseObserved).ok_or_else(||invalid("resolve"))?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(Action::Select(Panel::Source)));
+        assert!(!m.dispatch(action));
+        assert!(m.dispatch(m.conflict_review_action().ok_or_else(||invalid("review"))?));
+        let action=m.conflict_resolve_action(ConflictChoice::UseObserved).ok_or_else(||invalid("resolve"))?;
+        assert!(m.dispatch(Action::Refresh));
+        assert!(!m.dispatch(action));
+        assert!(m.tabs()[0].dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_use_observed_preserves_volatile_local_copy_without_writing_disk()->io::Result<()>{
+        let (temp,mut m)=split_fixture()?;
+        let token=m.source_token().ok_or_else(||invalid("source"))?;
+        let original=m.document_copy(token,false).ok_or_else(||invalid("text"))?;
+        m.replace_editor_text(token.tab,token.revision,0..0,"local ").map_err(|_|invalid("edit"))?;
+        let path=temp.path().join("tree/dir-000/file-000.rs");
+        fs::write(&path,"external\r\n")?;
+        assert!(m.dispatch(Action::Refresh));
+        assert!(m.dispatch(m.conflict_review_action().ok_or_else(||invalid("review"))?));
+        let action=m.conflict_resolve_action(ConflictChoice::UseObserved).ok_or_else(||invalid("resolve"))?;
+        assert!(m.dispatch(action));
+        assert!(!m.dispatch(action));
+        let token=m.source_token().ok_or_else(||invalid("source"))?;
+        assert_eq!(m.document_copy(token,false).as_deref(),Some("external\r\n"));
+        assert_eq!(m.review_copy(ReviewCopy::RecoveryDocument(token)),Some(format!("local {original}")));
+        assert!(!m.tabs()[0].dirty);
+        assert_eq!(fs::read_to_string(path)?,"external\r\n");
+        assert!(m.editor_action(EditCommand::Undo).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn background_split_pages_are_independent_and_close_discards_completion() -> io::Result<()> {
         let (temp, mut m) = split_fixture()?;
         fs::write(temp.path().join("large.rs"), "large\n".repeat(202))?;

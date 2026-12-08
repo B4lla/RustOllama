@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F00a editor: observación externa tipada (texto, ausente, grande, no soportado, fallo), retención del buffer local/base, copia de versión observada, revisión revocable y resolución explícita en memoria: conservar local sobre nueva base, aceptar observado o combinar dos spans estrictamente separados. Una copia volátil del local anterior si cambia; no se escribe ni se promete recovery durable. Cinco tests escritos, no ejecutados.
+- [ ] **Cierre de producto editor/workspace:** F04/F04a/F08a y D36/D37: guardado atómico autorizado, coordinación de watcher/revisión/identidad de archivo, reconciliación de conflictos arbitrarios, recuperación durable y protección ante crash. F00a: ejecutar y aceptar candidatos, validar accesibilidad, teclado/clipboard y cierre con datos volátiles. Ver contrato de límites en README.
+
 - [x] F00a explorador: búsqueda literal de contenido en namespace sintético con snapshot de buffers abiertos (incluidos dirty), lectura latest-only cancelable, cobertura/omisiones/bytes y límite defensivo 16 MiB/1024 hits retenidos. Paginación, acciones por revisión, refresh explícito y apertura con selección exacta revalidada contra buffer aceptado; resultados obsoletos no seleccionan otro texto. Cuatro tests escritos, no ejecutados.
 - [ ] **Residual de búsqueda de workspace:** incluye sólo archivos pequeños UTF-8 del árbol de laboratorio, no large.rs, rutas arbitrarias, indexación persistente, regex, watchers ni garantías frente a escrituras concurrentes; validar tiempo, foco, cancelación, snippets y scroll en ambos candidatos. Guardado/recuperación y conflictos de producto siguen F08/F08a, F00a abierto.
 
