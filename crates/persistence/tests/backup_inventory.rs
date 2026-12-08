@@ -22,7 +22,7 @@ async fn preflight_counts_tombstones_and_never_authorizes() -> TestResult {
     db.delete_conversation(42, &chat, 101).await?;
     db.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.sqlite_schema, 30);
+    assert_eq!(report.sqlite_schema, 31);
     assert!(report.sqlite_allocated_bytes > 0);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(report.fixture_blocked);

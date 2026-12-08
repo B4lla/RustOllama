@@ -1,15 +1,18 @@
 //! Exact session exposure selection over explicitly supplied catalogs.
 //! Metadata and schema verification only; not a tool grant or adapter.
-use crate::{Instance,PreferenceScope,Result,StoreError,CatalogKey,CatalogTool,ToolAction,ExposureMode};
+use crate::{Instance,PreferenceScope,Result,StoreError,CatalogKey,CatalogTool,ToolAction,ExposureMode,CasPhysicalLimits,CasObject,CasNamespace,VerifiedBlob};
+use crate::physical_cas::put_physical_ref_on;
+use crate::extension_metadata::installation;
+use crate::schema_document::{validate_schema_document,MAX_SCHEMA_BYTES};
 use crate::cas_metadata::{valid_id,decode_hash,valid_hash};
 use crate::scheduled_jobs::{int,uint,owner};
-use ai_domain::SessionId;
+use ai_domain::{SessionId,ProjectId,WorkspaceId};
+use sqlx::{Sqlite,Transaction};
 use sha2::{Digest,Sha256};
 use std::collections::BTreeSet;
 
 const MAX_CATALOGS:usize=16;
 const MAX_TOOLS:usize=256;
-const MAX_SCHEMA_BYTES:usize=64*1024;
 const MAX_TOTAL_SCHEMA_BYTES:usize=1024*1024;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -138,10 +141,99 @@ impl Instance{
             if body.is_empty()||body.len()>MAX_SCHEMA_BYTES||total>max_bytes{return Err(StoreError::CasLimit);}
             let hash:[u8;32]=Sha256::digest(body.as_bytes()).into();
             if hash!=tool.tool.schema_hash{return Err(StoreError::ExtensionTransition);}
-            let value:serde_json::Value=serde_json::from_str(body).map_err(|_|StoreError::ExtensionTransition)?;
-            if !value.is_object(){return Err(StoreError::ExtensionTransition);}
+            validate_schema_document(body)?;
             result.push(ContextToolSchema{tool,schema:body});
         }
         Ok(result)
+    }
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ConnectorSchemaDraft{
+    pub tool_id:String,
+    pub artifact_id:String,
+}
+/// Physical verified schema bytes, not a provider tool or grant.
+pub struct StoredContextToolSchema{
+    pub tool:ContextTool,
+    schema:String,
+}
+impl StoredContextToolSchema{pub fn schema(&self)->&str{&self.schema}}
+#[derive(PartialEq,Eq)]
+struct SchemaRef{scope:PreferenceScope,object:String,hash:[u8;32],bytes:u64}
+fn installation_scope(kind:i64,id:&str)->Result<PreferenceScope>{
+    match kind{
+        0 if id=="global"=>Ok(PreferenceScope::Global),
+        1=>Ok(PreferenceScope::Workspace(WorkspaceId::parse(id).map_err(|_|StoreError::Integrity)?)),
+        2=>Ok(PreferenceScope::Project(ProjectId::parse(id).map_err(|_|StoreError::Integrity)?)),
+        _=>Err(StoreError::Integrity),
+    }
+}
+async fn schema_refs_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,selection:&ContextToolset,max_bytes:usize,now:u64)->Result<Vec<SchemaRef>>{
+    if max_bytes==0||max_bytes>MAX_TOTAL_SCHEMA_BYTES{return Err(StoreError::CasLimit);}
+    let mut total=0usize;let mut refs=Vec::with_capacity(selection.tools.len());
+    for t in &selection.tools{
+        let k=&t.catalog;let a=&k.account;
+        let row:Option<(i64,String,String,Vec<u8>,i64)>=sqlx::query_as("SELECT s.scope_kind,s.scope_id,s.object_ref,s.schema_hash,s.bytes FROM connector_schema_binding s JOIN cas_ref r ON r.owner_id=s.owner_id AND r.scope_kind=s.scope_kind AND r.scope_id=s.scope_id AND r.namespace=s.namespace AND r.object_id=s.object_ref AND r.blob_hash=s.schema_hash WHERE s.owner_id=? AND s.installation_id=? AND s.account_id=? AND s.epoch=? AND s.catalog_no=? AND s.tool_id=? AND r.deleted_ms IS NULL AND s.created_ms<=?")
+            .bind(owner).bind(&a.installation).bind(&a.account).bind(int(a.epoch)?).bind(int(k.revision)?).bind(&t.tool.id).bind(int(now)?).fetch_optional(&mut **tx).await?;
+        let (kind,id,object,hash,bytes)=row.ok_or(StoreError::ExtensionTransition)?;
+        let hash=decode_hash(hash)?;
+        if hash!=t.tool.schema_hash||!valid_id(&object)||bytes<=0||bytes>MAX_SCHEMA_BYTES as i64{return Err(StoreError::Integrity);}
+        total=total.checked_add(bytes as usize).ok_or(StoreError::CasLimit)?;
+        if total>max_bytes{return Err(StoreError::CasLimit);}
+        refs.push(SchemaRef{scope:installation_scope(kind,&id)?,object,hash,bytes:uint(bytes)?});
+    }
+    Ok(refs)
+}
+impl Instance{
+    /// Store one exact schema of an already sealed current catalog in the
+    /// installation scope. Explicit physical adoption of legacy metadata;
+    /// never fabricates a schema from its digest or discovers remotely.
+    pub async fn import_connector_schema(&mut self,uid:u32,scope:&PreferenceScope,key:&CatalogKey,d:&ConnectorSchemaDraft,body:&str,now:u64,limits:CasPhysicalLimits)->Result<()>{
+        validate_schema_document(body)?;
+        if !valid_id(&d.tool_id)||!valid_id(&d.artifact_id)||!valid_id(&key.account.installation)||!valid_id(&key.account.account)||key.account.epoch==0||key.revision==0{
+            return Err(StoreError::ExtensionTransition);
+        }
+        let hash:[u8;32]=Sha256::digest(body.as_bytes()).into();
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,scope).await?;
+        let a=&key.account;installation(&mut tx,&owner,scope,&a.installation).await?;
+        let epoch=int(a.epoch)?;let rev=int(key.revision)?;let at=int(now)?;let (kind,id)=scope.parts();
+        let row:Option<Vec<u8>>=sqlx::query_scalar("SELECT t.schema_hash FROM connector_tool t JOIN connector_catalog_revision c USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_catalog_seal z USING(owner_id,installation_id,account_id,epoch,catalog_no) JOIN connector_account a USING(owner_id,installation_id,account_id,epoch) JOIN extension_current_revision x USING(owner_id,installation_id) JOIN extension_activation v ON v.owner_id=x.owner_id AND v.installation_id=x.installation_id AND v.version_no=(SELECT max(p.version_no) FROM extension_activation p WHERE p.owner_id=x.owner_id AND p.installation_id=x.installation_id) WHERE t.owner_id=?1 AND t.installation_id=?2 AND t.account_id=?3 AND t.epoch=?4 AND t.catalog_no=?5 AND t.tool_id=?6 AND c.installation_revision=x.revision_no AND v.recorded_ms<=?7 AND a.revoked_ms IS NULL AND a.bound_ms<=?7 AND z.sealed_ms<=?7 AND c.expires_ms>?7 AND c.catalog_no=(SELECT max(p.catalog_no) FROM connector_catalog_revision p WHERE p.owner_id=c.owner_id AND p.installation_id=c.installation_id AND p.account_id=c.account_id AND p.epoch=c.epoch)")
+            .bind(&owner).bind(&a.installation).bind(&a.account).bind(epoch).bind(rev).bind(&d.tool_id).bind(at).fetch_optional(&mut *tx).await?;
+        if row.as_deref()!=Some(hash.as_slice()){return Err(StoreError::ExtensionTransition);}
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connector_schema_binding WHERE owner_id=?1 AND installation_id=?2 AND account_id=?3 AND epoch=?4 AND catalog_no=?5 AND tool_id=?6) OR EXISTS(SELECT 1 FROM cas_ref WHERE owner_id=?1 AND scope_kind=?7 AND scope_id=?8 AND namespace='artifact' AND object_id=?9)")
+            .bind(&owner).bind(&a.installation).bind(&a.account).bind(epoch).bind(rev).bind(&d.tool_id).bind(kind).bind(id).bind(&d.artifact_id).fetch_one(&mut *tx).await?;
+        if exists!=0{return Err(StoreError::ExtensionTransition);}
+        let object=CasObject{namespace:CasNamespace::Artifact,id:d.artifact_id.clone()};
+        let bytes=body.len() as u64;
+        put_physical_ref_on(&self.directory,&mut tx,&owner,scope,&object,VerifiedBlob{hash,bytes},now,false,limits,body.as_bytes(),|_|true,|_|Ok(())).await?;
+        sqlx::query("INSERT INTO connector_schema_binding(owner_id,installation_id,account_id,epoch,catalog_no,tool_id,scope_kind,scope_id,object_ref,schema_hash,bytes,created_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&owner).bind(&a.installation).bind(&a.account).bind(epoch).bind(rev).bind(&d.tool_id).bind(kind).bind(id).bind(&d.artifact_id).bind(hash.as_slice()).bind(int(bytes)?).bind(at).execute(&mut *tx).await?;
+        tx.commit().await.map_err(|_|StoreError::CasMetadataCommitUnknown)?;
+        Ok(())
+    }
+    /// Require every selected schema to have physical binding. Revalidate
+    /// session exposure and catalog identity before and after bounded reads.
+    pub async fn load_context_toolset(&self,uid:u32,session:&SessionId,selection:&ContextToolset,max_bytes:usize,now:u64)->Result<Vec<StoredContextToolSchema>>{
+        if uid!=selection.uid||session!=&selection.session||now<selection.observed_ms{return Err(StoreError::ExtensionTransition);}
+        let scope=PreferenceScope::Session(session.clone());
+        let current=self.select_context_toolset(uid,session,&selection.catalogs,selection.query.as_deref(),selection.max_tools,now).await?;
+        if current.owner_id!=selection.owner_id||current.identities!=selection.identities||current.tools!=selection.tools||current.omitted!=selection.omitted||current.fingerprint!=selection.fingerprint{return Err(StoreError::ExtensionTransition);}
+        let mut tx=self.pool.begin().await?;let owner_id=owner(&mut tx,uid,&scope).await?;
+        if owner_id!=selection.owner_id{return Err(StoreError::ExtensionTransition);}
+        let refs=schema_refs_on(&mut tx,&owner_id,selection,max_bytes,now).await?;tx.commit().await?;
+        let mut result=Vec::with_capacity(refs.len());
+        for (t,r) in selection.tools.iter().zip(&refs){
+            let data=self.read_cas_bytes(uid,&r.scope,&CasObject{namespace:CasNamespace::Artifact,id:r.object.clone()},r.hash,r.bytes).await?;
+            if data.len() as u64!=r.bytes{return Err(StoreError::Integrity);}
+            let schema=String::from_utf8(data).map_err(|_|StoreError::ExtensionTransition)?;
+            validate_schema_document(&schema)?;
+            result.push(StoredContextToolSchema{tool:t.clone(),schema});
+        }
+        let current=self.select_context_toolset(uid,session,&selection.catalogs,selection.query.as_deref(),selection.max_tools,now).await?;
+        if current.owner_id!=selection.owner_id||current.identities!=selection.identities||current.tools!=selection.tools||current.omitted!=selection.omitted||current.fingerprint!=selection.fingerprint{return Err(StoreError::ExtensionTransition);}
+        let mut tx=self.pool.begin().await?;let current_owner=owner(&mut tx,uid,&scope).await?;
+        if current_owner!=owner_id||schema_refs_on(&mut tx,&current_owner,selection,max_bytes,now).await?!=refs{return Err(StoreError::ExtensionTransition);}
+        tx.commit().await?;Ok(result)
     }
 }

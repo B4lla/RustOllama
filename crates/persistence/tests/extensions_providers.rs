@@ -167,3 +167,86 @@ async fn context_toolset_exact_exposure_schema_budget_and_revocation()->TestResu
     assert!(db.materialize_context_toolset(UID,&s,&selected,&[schema,schema],1000,115).await.is_err());
     db.close().await;Ok(())
 }
+
+fn physical_limits()->CasPhysicalLimits{CasPhysicalLimits{max_blob_bytes:65536,max_committed_bytes:262144,max_entries:32}}
+fn digest(bytes:&[u8])->[u8;32]{use sha2::{Digest,Sha256};Sha256::digest(bytes).into()}
+#[test]
+fn flat_skill_profile_and_schema_guards()->TestResult{
+    let valid="---\nname: build-check\ndescription: Check the build\n---\nInspect local results.\n";
+    assert_eq!(parse_flat_skill_document(valid)?.name,"build-check");
+    assert_eq!(parse_flat_skill_document(&valid.replace("\n","\r\n"))?.description,"Check the build");
+    for invalid in [
+        "---\nname: build-check\nname: other\ndescription: Test\n---\nBody",
+        "---\nname: Bad_Name\ndescription: Test\n---\nBody",
+        "---\nname: build-check\ndescription: |\n  Test\n---\nBody",
+        "---\nname: build-check\ndescription: Test\n---\n",
+    ]{assert!(parse_flat_skill_document(invalid).is_err());}
+    assert!(validate_schema_document(r#"{"type":"object","properties":{"id":{"type":"string"}}}"#).is_ok());
+    assert!(validate_schema_document(r#"{"$ref":"#/$defs/item"}"#).is_ok());
+    for invalid in [r#"[]"#,r#"{"type":"object","type":"string"}"#,r#"{"a":{"x":1,"x":2}}"#,r#"{"$ref":"https://example.invalid/schema"}"#,r#"{"$dynamicRef":5}"#,r#"{"$id":"https://example.invalid/"}"#,r#"{} {}"#]{
+        assert!(validate_schema_document(invalid).is_err());
+    }
+    let deep=format!("{}0{}","{\"a\":".repeat(34),"}".repeat(34));
+    assert!(validate_schema_document(&deep).is_err());
+    Ok(())
+}
+#[tokio::test]
+async fn physical_skill_revisions_and_session_selection()->TestResult{
+    let (dir,mut db)=fixture().await?;let global=PreferenceScope::Global;
+    let s=SessionId::parse("s")?;let session=PreferenceScope::Session(s.clone());
+    db.record_extension(UID,&global,&ExtensionDraft{id:"skill".into(),kind:ExtensionKind::Skill,origin_ref:"origin".into()},104).await?;
+    let source="---\nname: build-check\ndescription: Check the build\n---\nReview results.\n";
+    let mut d=ExtensionRevisionDraft{version_label:"v1".into(),manifest:ScheduleArtifact{id:"skill-v1".into(),hash:digest(source.as_bytes())},permissions_hash:H,review_ref:"review".into()};
+    assert!(db.import_skill_revision(UID,&global,"skill",0,&d,"bad",105,physical_limits()).await.is_err());
+    assert_eq!(db.import_skill_revision(UID,&global,"skill",0,&d,source,105,physical_limits()).await?,1);
+    assert!(db.current_skill_content_key(UID,&s,"skill",105).await.is_err());
+    db.set_extension_activation(UID,&global,"skill",0,Some(1),106).await?;
+    db.set_skill_selection(UID,&session,"skill",0,1,SkillMode::Manual,107).await?;
+    let key=db.current_skill_content_key(UID,&s,"skill",108).await?;
+    assert_eq!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Manual,4096,108).await?.source(),source);
+    assert!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Suggested,4096,108).await.is_err());
+    assert!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Manual,1,108).await.is_err());
+    db.set_skill_selection(UID,&session,"skill",1,1,SkillMode::Auto,109).await?;
+    assert!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Manual,4096,109).await.is_err());
+    let key=db.current_skill_content_key(UID,&s,"skill",109).await?;
+    assert_eq!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Suggested,4096,109).await?.metadata().name,"build-check");
+    let other=SessionId::parse("other")?;
+    db.set_skill_selection(UID,&PreferenceScope::Session(other.clone()),"skill",0,1,SkillMode::Auto,109).await?;
+    assert!(db.load_skill_content(UID,&other,&key,SkillLoadMode::Manual,4096,109).await.is_err());
+    let source2=source.replace("Review results.","Review exact evidence.");
+    d.manifest=ScheduleArtifact{id:"skill-v2".into(),hash:digest(source2.as_bytes())};d.version_label="v2".into();
+    db.import_skill_revision(UID,&global,"skill",1,&d,&source2,110,physical_limits()).await?;
+    db.set_extension_activation(UID,&global,"skill",1,Some(2),111).await?;
+    assert!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Manual,4096,111).await.is_err());
+    db.set_skill_selection(UID,&session,"skill",2,2,SkillMode::Manual,112).await?;
+    let key=db.current_skill_content_key(UID,&s,"skill",112).await?;
+    db.close().await;let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.load_skill_content(UID,&s,&key,SkillLoadMode::Manual,4096,113).await?.source(),source2);
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn stored_schema_exact_catalog_and_revocation()->TestResult{
+    let (dir,mut db)=fixture().await?;let global=PreferenceScope::Global;
+    let s=SessionId::parse("s")?;let session=PreferenceScope::Session(s.clone());
+    install(&mut db,&global,"inst",ExtensionKind::Mcp).await?;
+    let account=db.record_connector_account(UID,&global,"inst","acc",0,ConnectorEnvironment::Test,"vault-ref",108).await?;
+    let schema=r#"{"type":"object","properties":{"id":{"type":"string"}}}"#;let hash=digest(schema.as_bytes());
+    let d=CatalogDraft{installation_revision:1,hash:H,expires_ms:200,tools:vec![CatalogTool{id:"find".into(),schema_hash:hash,action:ToolAction::Read}]};
+    let key=db.append_connector_catalog(UID,&global,&account,0,&d,109).await?;
+    db.set_tool_exposure(UID,&session,&key,"find",0,ExposureMode::AlwaysExposed,110).await?;
+    let sel=db.select_context_toolset(UID,&s,&[key.clone()],None,1,110).await?;
+    assert!(db.load_context_toolset(UID,&s,&sel,1024,110).await.is_err());
+    let draft=ConnectorSchemaDraft{tool_id:"find".into(),artifact_id:"schema-find".into()};
+    assert!(db.import_connector_schema(UID,&global,&key,&draft,"{}",111,physical_limits()).await.is_err());
+    db.import_connector_schema(UID,&global,&key,&draft,schema,111,physical_limits()).await?;
+    assert!(db.import_connector_schema(UID,&global,&key,&draft,schema,112,physical_limits()).await.is_err());
+    assert!(db.load_context_toolset(UID,&s,&sel,1024,110).await.is_err());
+    assert_eq!(db.load_context_toolset(UID,&s,&sel,1024,112).await?[0].schema(),schema);
+    assert!(db.load_context_toolset(UID,&s,&sel,1,112).await.is_err());
+    assert!(db.tombstone_cas_reference(UID,&global,&CasObject{namespace:CasNamespace::Artifact,id:draft.artifact_id},hash,113).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.load_context_toolset(UID,&s,&sel,1024,114).await?.len(),1);
+    db.revoke_connector_account(UID,&global,&account,115).await?;
+    assert!(db.load_context_toolset(UID,&s,&sel,1024,115).await.is_err());
+    db.close().await;Ok(())
+}
