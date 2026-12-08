@@ -1,4 +1,4 @@
-# Matriz de capacidades · CAS físico integrado/0.0.65
+# Matriz de capacidades · GGUF y adjuntos integrados/0.0.66
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -99,3 +99,6 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+0.0.66: 0.0.66 F09: adjuntos y derivados físicos, validación UTF-8, chunks por líneas, hashes reales, lectura scoped, revocación y hash vigente de workspace. Dos pruebas escritas, no ejecutadas; ADR-068.
+Pendiente: validación tensor/runtime, FK de pesos (refs pinned pero metadata-only puede alterar pin), migración del laboratorio GGUF, MIME real/OCR/FTS/embeddings, auth, streaming grande, GC y backup cifrado. Index ligado al hash de manifest, no epoch distinto con hash igual; raw CAS trusted host no aplica revocación del adjunto. Dependencia local ai-gguf-format, ninguna externa nueva; lockfile pendiente.

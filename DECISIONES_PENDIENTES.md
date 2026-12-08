@@ -666,3 +666,9 @@ Root/delta/snapshot/receipt/review son declaraciones. Verified exige tamaño dec
 ### 0.0.65 — CAS físico integrado (ADR-067)
 
 Layout interno cas-v1/blobs + staging, bajo lease existente, sin paths de usuario; se mantiene separado del laboratorio GGUF, no migración automática. Import exige bytes completos incluso dedup, tamaño/hash esperado, cuota y límite defensivo 100000 entradas; lectura inline hasta 16 MiB. Publish antes de SQL; fallo posterior puede dejar huérfano conservado, nunca borrar automáticamente. Audit cuenta metadata/physical/staging con presupuesto, no acredita backup. Cualquier layout bloquea fixture SQLite-only; init/restore no adopta layout previo. Sin auth, GC, runtime, cifrado, Windows ACL/durabilidad ni host adversario mismo UID. A1–A5 intactas.
+
+
+### 0.0.66 — ADR-068
+
+Pendiente: validación tensor/runtime, FK de pesos (refs pinned pero metadata-only puede alterar pin), migración del laboratorio GGUF, MIME real/OCR/FTS/embeddings, auth, streaming grande, GC y backup cifrado. Index ligado al hash de manifest, no epoch distinto con hash igual; raw CAS trusted host no aplica revocación del adjunto. Dependencia local ai-gguf-format, ninguna externa nueva; lockfile pendiente.
+Límites defensivos: prefijo 64 MiB, manifest 64 KiB, inline 16 MiB, 1024 chunks completos por líneas LF/CRLF, rechazo de línea excesiva. A1–A5 intactas.

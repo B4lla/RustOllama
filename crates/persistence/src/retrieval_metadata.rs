@@ -7,13 +7,13 @@ use crate::scheduled_jobs::{int,uint,owner};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum AttachmentMedia { Text,Code,Log,Pdf,Image,Binary }
 impl AttachmentMedia {
-    fn as_str(self)->&'static str { match self {Self::Text=>"text",Self::Code=>"code",Self::Log=>"log",Self::Pdf=>"pdf",Self::Image=>"image",Self::Binary=>"binary"} }
+    pub(super) fn as_str(self)->&'static str { match self {Self::Text=>"text",Self::Code=>"code",Self::Log=>"log",Self::Pdf=>"pdf",Self::Image=>"image",Self::Binary=>"binary"} }
     fn parse(s:&str)->Result<Self> { match s {"text"=>Ok(Self::Text),"code"=>Ok(Self::Code),"log"=>Ok(Self::Log),"pdf"=>Ok(Self::Pdf),"image"=>Ok(Self::Image),"binary"=>Ok(Self::Binary),_=>Err(StoreError::Integrity)} }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum DerivativeKind { Thumbnail,ExtractedText,Ocr,Caption }
 impl DerivativeKind {
-    fn as_str(self)->&'static str { match self {Self::Thumbnail=>"thumbnail",Self::ExtractedText=>"extracted_text",Self::Ocr=>"ocr",Self::Caption=>"caption"} }
+    pub(super) fn as_str(self)->&'static str { match self {Self::Thumbnail=>"thumbnail",Self::ExtractedText=>"extracted_text",Self::Ocr=>"ocr",Self::Caption=>"caption"} }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct AttachmentDraft { pub id:String,pub content:ScheduleArtifact,pub bytes:u64,pub media:AttachmentMedia }

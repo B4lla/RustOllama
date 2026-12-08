@@ -6,6 +6,7 @@ mod backup_inventory;
 mod cas_metadata;
 mod physical_cas;
 mod model_import;
+mod attachment_content;
 mod revision_metadata;
 mod catalog;
 mod events;
@@ -98,6 +99,7 @@ pub enum StoreError {
     CasBlobMissing,
     CasMetadataCommitUnknown,
     ModelImport,
+    AttachmentContent,
     RevisionTransition,
     QuestionTransition,
     AuthorityTransition,
@@ -155,6 +157,7 @@ impl fmt::Display for StoreError {
             Self::CasCancelled => f.write_str("CAS import cancelled"),
             Self::CasContentMismatch => f.write_str("CAS content length or digest mismatch"),
             Self::CasBlobMissing => f.write_str("CAS physical blob missing"),
+            Self::AttachmentContent => f.write_str("attachment content or range validation failed"),
             Self::ModelImport => f.write_str("GGUF import or manifest validation failed"),
             Self::CasMetadataCommitUnknown => f.write_str("CAS bytes published; metadata commit not confirmed; inspect before retry"),
             Self::RevisionTransition => f.write_str("revision metadata transition unavailable"),

@@ -1,5 +1,3 @@
 # Validación — 0.0.66
 
-0.0.66 F03: import GGUF con parser local sobre staging verificado, pesos/manifiesto/revisión atómicos en SQL, tags con verificación física. Dos pruebas escritas, no ejecutadas. Sin validación de tensores/runtime, FK de pesos (refs pinned modificables por API metadata-only), migración del laboratorio, GC ni autorización. Una dependencia de crate local existente ai-gguf-format; lockfile pendiente.
-
-Sin compilación, ejecución ni CI. 26 migraciones, ninguna dependencia externa nueva. SHA256SUMS heredado pendiente. Pruebas: cargo test --locked -p ai-persistence --test integrated_models; cargo test --locked -p ai-persistence --test physical_cas. Resolver lockfile antes. Ninguna fase aceptada.
+GGUF y adjuntos físicos, 4 pruebas escritas, no ejecutadas. Sin compilación ni ejecución Rust, SQLite, scripts, CLI o CI. 26 migraciones, nueva arista Cargo local, lockfile pendiente. SHA256SUMS heredado desactualizado. Ninguna fase aceptada. Ver ADR-068 y docs/evidence/f03-f09-integrated-content/closure.md.

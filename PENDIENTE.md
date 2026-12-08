@@ -1,11 +1,13 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.66: GGUF integrado offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.66: GGUF y adjuntos físicos (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
 
 - [x] 0.0.66 F03: import GGUF con parser local sobre staging verificado, pesos/manifiesto/revisión atómicos en SQL, tags con verificación física. Dos pruebas escritas, no ejecutadas. Sin validación de tensores/runtime, FK de pesos (refs pinned modificables por API metadata-only), migración del laboratorio, GC ni autorización. Una dependencia de crate local existente ai-gguf-format; lockfile pendiente.
-- [ ] Integrar adjuntos físicos, derivados y rangos reales; validar toolchain, lockfile, PR solapadas y SHA256SUMS.
+- [x] 0.0.66 F09: adjuntos y derivados físicos, validación UTF-8, chunks por líneas, hashes reales, lectura scoped, revocación y hash vigente de workspace. Dos pruebas escritas, no ejecutadas; ADR-068.
+- [ ] Pendiente: validación tensor/runtime, FK de pesos (refs pinned pero metadata-only puede alterar pin), migración del laboratorio GGUF, MIME real/OCR/FTS/embeddings, auth, streaming grande, GC y backup cifrado. Index ligado al hash de manifest, no epoch distinto con hash igual; raw CAS trusted host no aplica revocación del adjunto. Dependencia local ai-gguf-format, ninguna externa nueva; lockfile pendiente.
+- [ ] Validación 0.0.66, revisión estática, lockfile, toolchain, reconciliación PR #2/#4 y SHA256SUMS.
 
 - [x] 0.0.65 F01/F03/F09: CAS físico genérico bajo lease de Instance: ingestión exacta SHA-256, staging privado, límites de bytes/entradas, cancelación, publicación no-clobber y sync antes de metadata, dedup con relectura, replay exacto/adopción de huérfano con bytes suministrados, verificación/lectura por referencia viva, auditoría acotada y bloqueo de backup SQLite-only. 5 pruebas Rust escritas (una Unix), no ejecutadas; ADR-067.
 - [ ] Residual: no migrar automáticamente model-store GGUF; integración de import de modelo/manifests, consumidores runtime y handles/streaming grandes con leases, permisos efectivos, IPC/backpressure, Windows ACL/durability, recuperación de staging incompleto y scopes retirados, cifrado/backup real, GC con protocolo verificado. La capa metadata-only sigue disponible para fixtures y no acredita contenido físico. Sin ejecución ni fase aceptada.
