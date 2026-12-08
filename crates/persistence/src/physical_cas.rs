@@ -6,7 +6,7 @@ use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use crate::storage::{private_directory,regular_if_exists,source_stamp,sync_published_parent};
 use sha2::{Digest,Sha256};
-use std::{collections::BTreeMap,fs::{self,File},io::{self,Read,Write},path::{Path,PathBuf}};
+use std::{collections::BTreeMap,fs::{self,File},io::{self,Read,Write,Seek,SeekFrom},path::{Path,PathBuf}};
 
 const ROOT:&str="cas-v1";
 const MAX_ENTRIES:usize=100_000;
@@ -223,6 +223,27 @@ impl Instance {
         let l=layout(&self.directory,false)?.ok_or(StoreError::CasBlobMissing)?;
         let expected=VerifiedBlob{hash,bytes};verify_path(&l.blobs.join(name(&hash)),expected,io::sink())?;
         Ok(expected)
+    }
+    /// Inspect a bounded prefix using the same open handle that is then
+    /// hashed in full. Return the inspection only after digest and identity
+    /// verification. Internal offline consumers only; never returns a handle.
+    pub(super) async fn inspect_verified_cas_blob<T,F:FnOnce(&mut File)->Result<T>>(&self,uid:u32,scope:&PreferenceScope,o:&CasObject,expected_hash:[u8;32],max_bytes:u64,inspect:F)->Result<(VerifiedBlob,T)> {
+        let (hash,bytes)=self.scoped_blob(uid,scope,o,expected_hash).await?;
+        if bytes>max_bytes{return Err(StoreError::CasLimit);}
+        let l=layout(&self.directory,false)?.ok_or(StoreError::CasBlobMissing)?;
+        let path=l.blobs.join(name(&hash));
+        if !regular_if_exists(&path)?{return Err(StoreError::CasBlobMissing);}
+        let meta=fs::symlink_metadata(&path)?;
+        if meta.len()!=bytes{return Err(StoreError::CasContentMismatch);}
+        let stamp=source_stamp(&meta)?;
+        let mut file=File::open(&path)?;
+        if source_stamp(&file.metadata()?)?!=stamp{return Err(StoreError::SourceChanged);}
+        let value=inspect(&mut file)?;
+        file.seek(SeekFrom::Start(0))?;
+        let expected=VerifiedBlob{hash,bytes};
+        copy_exact(&mut file,io::sink(),expected,|_|true)?;
+        if source_stamp(&file.metadata()?)?!=stamp||source_stamp(&fs::symlink_metadata(&path)?)?!=stamp{return Err(StoreError::SourceChanged);}
+        Ok((expected,value))
     }
     /// Small payloads only: no bytes escape until the entire digest and size
     /// have been checked. Larger artifacts need a separate leased streaming

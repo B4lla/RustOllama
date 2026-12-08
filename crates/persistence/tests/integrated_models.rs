@@ -44,3 +44,45 @@ async fn gguf_quota_failure_rolls_back_sql()->TestResult{
     db.import_gguf_revision(UID,&d,100,limits(),data.as_slice(),|_|true).await?;
     assert!(db.audit_physical_cas(UID,CasAuditLimits{max_entries:32,max_verify_bytes:262144}).await?.clean());db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn imported_weights_survive_unpin_and_tag_removal()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let data=gguf();let d=model(&data);
+    let imported=db.import_gguf_revision(UID,&d,100,limits(),data.as_slice(),|_|true).await?;
+    let weight=CasObject{namespace:CasNamespace::Model,id:d.weights_ref.clone()};
+    db.set_cas_pin(UID,&PreferenceScope::Global,&weight,d.weights.hash,true,false).await?;
+    assert!(db.tombstone_cas_reference(UID,&PreferenceScope::Global,&weight,d.weights.hash,101).await.is_err());
+    let tag=ModelTagTarget{model_id:d.model_id.clone(),revision:1};
+    db.set_verified_gguf_tag(UID,"stable",0,Some(&tag),102,100).await?;
+    db.set_verified_gguf_tag(UID,"stable",1,None,103,100).await?;
+    assert!(db.tombstone_cas_reference(UID,&PreferenceScope::Global,&weight,d.weights.hash,104).await.is_err());
+    db.close().await;
+    Instance::check(dir.path()).await?;
+    let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.verify_gguf_revision(UID,"model",1,100).await?,imported);
+    assert!(db.resolve_verified_gguf_tag(UID,"stable",100).await?.is_none());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn legacy_manifest_requires_explicit_exact_binding()->TestResult{
+    let (_dir,mut db)=fixture().await?;
+    let data=gguf();let d=model(&data);
+    let weights=CasObject{namespace:CasNamespace::Model,id:d.weights_ref.clone()};
+    db.import_cas_bytes(UID,&PreferenceScope::Global,&weights,d.weights,100,false,limits(),data.as_slice(),|_|true).await?;
+    let metadata=ai_gguf_format::read_metadata(data.as_slice(),1024)?;
+    let manifest=GgufManifest{schema:1,model_id:d.model_id.clone(),revision:1,weights_ref:d.weights_ref.clone(),weights_sha256:d.weights.hash,weights_bytes:d.weights.bytes,metadata};
+    let bytes=serde_json::to_vec(&manifest)?;let receipt=blob(&bytes);
+    let object=CasObject{namespace:CasNamespace::Model,id:d.manifest_ref.clone()};
+    db.import_cas_bytes(UID,&PreferenceScope::Global,&object,receipt,101,false,limits(),bytes.as_slice(),|_|true).await?;
+    db.append_model_revision(UID,"model",0,&ScheduleArtifact{id:d.manifest_ref,hash:receipt.hash},102).await?;
+    assert!(db.verify_gguf_revision(UID,"model",1,100).await.is_err());
+    assert!(db.bind_legacy_gguf_weights(UID,"model",1,[1;32],103,100).await.is_err());
+    assert!(db.bind_legacy_gguf_weights(UID,"model",1,receipt.hash,103,1).await.is_err());
+    let bound=db.bind_legacy_gguf_weights(UID,"model",1,receipt.hash,103,100).await?;
+    assert_eq!(db.bind_legacy_gguf_weights(UID,"model",1,receipt.hash,104,100).await?,bound);
+    assert_eq!(db.verify_gguf_revision(UID,"model",1,100).await?,bound);
+    assert!(db.tombstone_cas_reference(UID,&PreferenceScope::Global,&weights,d.weights.hash,105).await.is_err());
+    db.close().await;Ok(())
+}

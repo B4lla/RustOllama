@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.67: evaluación de políticas persistentes (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.68: retención de pesos CAS por revisión (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.68 F03: migración v27, vínculo inmutable revisión/pesos CAS exacto con FK y trigger de retención independiente del pin, import atómico y verificación estricta; adopción offline explícita de revisiones legacy con digest de manifest, rehash físico y comparación de metadata GGUF sobre el mismo handle. Tres tests Rust nuevos escritos, no ejecutados (ADR-070).
+- [ ] F03 restante: no inferir vínculos legacy ni validar tensor/runtime; revisar casos de refs ya perdidas, autenticación, handles runtime, cuotas, GC, cifrado/backup y migración del laboratorio. El vínculo conserva todas las revisiones históricas, aun sin tag; no habilita borrado ni autoriza acceso.
+- [ ] Validación 0.0.68: toolchain/lockfile, Rust/SQLx, matriz legacy v1–26, reconciliar PR #2/#4 y regenerar SHA256SUMS global. Ver ADR-070 y docs/evidence/f03-model-weight-binding/closure.md.
 
 - [x] 0.0.67 F05: políticas canónicas por scope/revisión, evaluación conservadora por sesión y restricciones ancestro, deny por defecto, ask mínimo para acciones no-read, hash efectivo con ancestry/action/target/workspace manifest, review preflight de intención exacta, aprobación declarada/TTL/terminal/stale. 3 pruebas Rust escritas, no ejecutadas; ADR-069.
 - [ ] Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.

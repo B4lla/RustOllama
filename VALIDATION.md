@@ -1,5 +1,3 @@
-# Validación — 0.0.67
+# Validación — 0.0.68 / F03 pesos CAS
 
-0.0.67 F05: políticas canónicas por scope/revisión, evaluación conservadora por sesión y restricciones ancestro, deny por defecto, ask mínimo para acciones no-read, hash efectivo con ancestry/action/target/workspace manifest, review preflight de intención exacta, aprobación declarada/TTL/terminal/stale. 3 pruebas Rust escritas, no ejecutadas; ADR-069.
-
-Sin compilación, ejecución ni CI. 26 migraciones, nueva arista Cargo local, lockfile y SHA256SUMS pendientes. Ver ADR-069 y docs/evidence/f05-effective-tool-policy/closure.md. Ninguna fase aceptada.
+Desarrollo sin ejecución por la restricción vigente. Migración 27 añadida a la cadena existente; dos pruebas de integración de modelos y una prueba de rollback de migración escritas, no ejecutadas. Matriz legacy v1–26, inventario de backup, manifiesto y fixtures de esquema actualizados. No se han ejecutado Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Sin nuevas dependencias externas. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f03-model-weight-binding/validation-0.0.67.md. Ver ADR-070 y closure.md.
