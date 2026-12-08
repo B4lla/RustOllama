@@ -250,3 +250,62 @@ async fn stored_schema_exact_catalog_and_revocation()->TestResult{
     assert!(db.load_context_toolset(UID,&s,&sel,1024,115).await.is_err());
     db.close().await;Ok(())
 }
+
+#[test]
+fn argument_profile_rejects_unimplemented_constraints_and_changed_bytes()->TestResult{
+    let schema=r#"{"type":"object","additionalProperties":false,"required":["id","items"],"properties":{"id":{"type":"string","minLength":1,"maxLength":5},"items":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"integer","minimum":1,"maximum":3}}}}"#;
+    let valid=r#"{"id":"a","items":[1,3]}"#;
+    assert_eq!(validate_tool_arguments(schema,valid)?,digest(valid.as_bytes()));
+    assert_ne!(validate_tool_arguments(schema,valid)?,validate_tool_arguments(schema,&format!(" {valid}"))?);
+    for args in [r#"{"id":"","items":[1]}"#,r#"{"id":"a","items":[]}"#,r#"{"id":"a","items":[4]}"#,r#"{"id":"a","items":[1.0]}"#,r#"{"id":"a","items":[1],"extra":true}"#,r#"{"id":"a","id":"b","items":[1]}"#,r#"{"id":"a"}"#]{
+        assert!(validate_tool_arguments(schema,args).is_err());
+    }
+    for schema in [r#"{"type":"object"}"#,r#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","pattern":"x"}}}"#,r#"{"type":"object","additionalProperties":false,"properties":{"x":{"$ref":"#/x"}}}"#,r#"{"type":"object","additionalProperties":false,"properties":{},"required":["x"]}"#]{
+        assert!(validate_tool_arguments(schema,"{}").is_err());
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn connector_bound_review_is_single_use_and_recovers_unknown()->TestResult{
+    use ai_domain::RunId;
+    let (dir,mut db)=fixture().await?;let global=PreferenceScope::Global;
+    let session=SessionId::parse("s")?;let scope=PreferenceScope::Session(session.clone());
+    install(&mut db,&global,"inst",ExtensionKind::Mcp).await?;
+    let account=db.record_connector_account(UID,&global,"inst","acc",0,ConnectorEnvironment::Test,"vault-ref",108).await?;
+    let schema=r#"{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"]}"#;
+    let args=r#"{"id":"one"}"#;let schema_hash=digest(schema.as_bytes());
+    let cat=CatalogDraft{installation_revision:1,hash:H,expires_ms:300,tools:vec![CatalogTool{id:"find".into(),schema_hash,action:ToolAction::Read}]};
+    let key=db.append_connector_catalog(UID,&global,&account,0,&cat,109).await?;
+    db.import_connector_schema(UID,&global,&key,&ConnectorSchemaDraft{tool_id:"find".into(),artifact_id:"schema-find".into()},schema,110,physical_limits()).await?;
+    db.set_tool_exposure(UID,&scope,&key,"find",0,ExposureMode::OnDemand,111).await?;
+    db.record_effective_tool_policy(UID,&scope,0,&[ToolPolicyRule{id:"ask".into(),action:ToolAction::Read,decision:PolicyDecision::Ask,target_hash:Some(H)}],112).await?;
+    let p=db.evaluate_tool_policy(UID,&session,ToolAction::Read,H,113).await?;
+    let mut d=ToolIntent{call_id:"call".into(),run:RunId::parse("run")?,session:session.clone(),idempotency_key:"once".into(),tool_id:"find".into(),action:ToolAction::Read,schema_hash,args_hash:digest(args.as_bytes()),target_hash:H,policy_hash:p.hash,workspace_revision:p.workspace_revision,account_epoch:Some(account.epoch),created_ms:113,deadline_ms:250};
+    let spec=db.current_connector_call_spec(UID,&session,&key,"find",113).await?;
+    let mut wrong=spec.clone();wrong.environment=ConnectorEnvironment::Production;
+    assert!(db.record_connector_tool_intent(UID,&d,&wrong,args).await.is_err());
+    assert!(db.record_connector_tool_intent(UID,&d,&spec,r#"{"id":"two"}"#).await.is_err());
+    assert!(db.record_connector_tool_intent(UID,&d,&spec,args).await?);
+    assert!(!db.record_connector_tool_intent(UID,&d,&spec,args).await?);
+    let review=ToolDecision{approval_id:"approve".into(),actor_ref:"actor".into(),decision:DeclaredDecision::Approved,issued_ms:114,expires_ms:150};
+    assert!(db.record_tool_decision(UID,&d,&review).await.is_err());
+    db.record_connector_tool_decision(UID,&d,&spec,args,&review).await?;
+    assert!(db.reserve_connector_dispatch(UID,&d,&spec,args,"wrong",115).await.is_err());
+    assert!(db.reserve_connector_dispatch(UID,&d,&spec,r#"{"id":"two"}"#,"approve",115).await.is_err());
+    db.reserve_connector_dispatch(UID,&d,&spec,args,"approve",115).await?;
+    assert!(db.reserve_connector_dispatch(UID,&d,&spec,args,"approve",116).await.is_err());
+    assert_eq!(db.list_tool_audit(UID,&session,"call").await?[0].state,ToolJournalState::DispatchIntent);
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_tool_journal(UID,&session,116,8).await?.quarantined,1);
+    assert_eq!(db.list_tool_audit(UID,&session,"call").await?[1].state,ToolJournalState::Unknown);
+    assert!(db.reserve_connector_dispatch(UID,&d,&spec,args,"approve",117).await.is_err());
+    d.call_id="second".into();d.idempotency_key="second-key".into();d.created_ms=118;
+    db.record_connector_tool_intent(UID,&d,&spec,args).await?;
+    let review=ToolDecision{approval_id:"approve2".into(),issued_ms:119,..review};
+    db.record_connector_tool_decision(UID,&d,&spec,args,&review).await?;
+    db.set_tool_exposure(UID,&scope,&key,"find",1,ExposureMode::Off,120).await?;
+    assert!(db.reserve_connector_dispatch(UID,&d,&spec,args,"approve2",121).await.is_err());
+    db.set_tool_exposure(UID,&scope,&key,"find",2,ExposureMode::OnDemand,122).await?;
+    assert!(db.reserve_connector_dispatch(UID,&d,&spec,args,"approve2",123).await.is_err());
+    db.close().await;Ok(())
+}

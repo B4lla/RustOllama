@@ -1,9 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.74 · skills y schemas físicos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.75 · review y reserva connector, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
 
+- 0.0.75 F05/F06/F17a: argumentos JSON cerrados perfil v1, v32 binding exacto de connector call, revisión y reserva única declarada, recheck CAS/policy/TTL/epoch/exposure y recovery unknown. Tres tests escritos, no ejecutados; sin grant ni dispatch real; ADR-077.
 - 0.0.74 F10a/F10b/F17: SKILL.md físico versionado y selección exacta, v31 vínculo durable de schemas físicos por catálogo/tool, carga CAS y revalidación; guard JSON estructural. Cuatro tests escritos, no ejecutados; perfil de frontmatter parcial, sin MCP/OAuth/ejecución; ADR-076.
 - 0.0.73 F09/F10b: BM25 de chunks físicos vigentes con allowlist y límites, selección metadata-only y materialización verificada; toolset de sesión exacto con always/on-demand/off, hash de conjunto y comprobación de schemas. Cuatro tests escritos, no ejecutados; sin nuevo SQL; ADR-075.
 - 0.0.72 F07b/F12: v30 política versionada por sesión/binding, umbrales, reserva durable, anti-repetición, cooldown, quarantine y reconciliación por evidencia exacta, guard de compactación configurada. Cuatro tests escritos, no ejecutados; sin control externo; ADR-074.

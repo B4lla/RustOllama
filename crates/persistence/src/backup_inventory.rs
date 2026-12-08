@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–31 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–32 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -99,6 +99,7 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 26, name: "test_job", columns: &["owner_id", "job_id", "project_id", "profile_id", "profile_revision", "workspace_id", "revision_id", "idempotency_key", "created_ms", "deadline_ms"] },
     TableSpec { since: 26, name: "test_job_attempt", columns: &["owner_id", "job_id", "attempt_id", "lease_id", "snapshot_id", "environment_hash", "os", "arch", "reserved_ms"] },
     TableSpec { since: 26, name: "test_job_event", columns: &["owner_id", "job_id", "seq", "state", "recorded_ms", "evidence_hash"] },
+    TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_attempt", columns: &["owner_id", "session_id", "attempt_id", "policy_revision", "before_no", "manual", "created_ms", "deadline_ms", "state", "updated_ms", "evidence_ref", "after_no"] },
@@ -576,6 +577,12 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (31, "trigger", "connector_schema_binding_no_update"),
     (31, "trigger", "connector_schema_binding_no_delete"),
     (31, "trigger", "connector_schema_binding_ref_retained"),
+    (32, "table", "connector_call_binding"),
+    (32, "view", "connector_call_current"),
+    (32, "trigger", "connector_call_binding_birth"),
+    (32, "trigger", "connector_call_binding_no_update"),
+    (32, "trigger", "connector_call_binding_no_delete"),
+    (32, "trigger", "connector_call_dispatch_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

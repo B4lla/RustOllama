@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ConnectorEnvironment {Development,Test,Production}
-impl ConnectorEnvironment {fn as_str(self)->&'static str {match self {Self::Development=>"development",Self::Test=>"test",Self::Production=>"production"}}}
+impl ConnectorEnvironment {pub(super) fn as_str(self)->&'static str {match self {Self::Development=>"development",Self::Test=>"test",Self::Production=>"production"}}}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ConnectorAccountKey {pub installation:String,pub account:String,pub epoch:u64}
 #[derive(Debug,Clone,PartialEq,Eq)]

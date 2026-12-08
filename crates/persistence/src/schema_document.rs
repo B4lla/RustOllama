@@ -6,7 +6,7 @@ use std::{collections::BTreeSet,fmt};
 
 pub const MAX_SCHEMA_BYTES:usize=64*1024;
 const MAX_DEPTH:usize=32;
-struct Node{depth:usize,object:bool,reference:bool}
+struct Node{depth:usize,object:bool,reference:bool,schema:bool}
 impl<'de> DeserializeSeed<'de> for Node{
     type Value=();
     fn deserialize<D:de::Deserializer<'de>>(self,d:D)->std::result::Result<(),D::Error>{
@@ -33,7 +33,7 @@ impl<'de> Visitor<'de> for Node{
     }
     fn visit_seq<A:SeqAccess<'de>>(self,mut a:A)->std::result::Result<(),A::Error>{
         self.scalar()?;
-        while a.next_element_seed(Node{depth:self.depth+1,object:false,reference:false})?.is_some(){}
+        while a.next_element_seed(Node{depth:self.depth+1,object:false,reference:false,schema:self.schema})?.is_some(){}
         Ok(())
     }
     fn visit_map<A:MapAccess<'de>>(self,mut a:A)->std::result::Result<(),A::Error>{
@@ -42,17 +42,19 @@ impl<'de> Visitor<'de> for Node{
         while let Some(k)=a.next_key::<String>()?{
             // Reject base-URI changes and nonlocal references. Conservative:
             // names matching these keys inside ordinary data are also checked.
-            let reference=matches!(k.as_str(),"$ref"|"$dynamicRef"|"$recursiveRef"|"$id");
+            let reference=self.schema&&matches!(k.as_str(),"$ref"|"$dynamicRef"|"$recursiveRef"|"$id");
             if !keys.insert(k){return Err(de::Error::custom("duplicate schema key"));}
-            a.next_value_seed(Node{depth:self.depth+1,object:false,reference})?;
+            a.next_value_seed(Node{depth:self.depth+1,object:false,reference,schema:self.schema})?;
         }
         Ok(())
     }
 }
-pub fn validate_schema_document(body:&str)->Result<()>{
+pub fn validate_schema_document(body:&str)->Result<()>{validate_document(body,true)}
+pub(super) fn validate_argument_document(body:&str)->Result<()>{validate_document(body,false)}
+fn validate_document(body:&str,schema:bool)->Result<()>{
     if body.is_empty()||body.len()>MAX_SCHEMA_BYTES{return Err(StoreError::CasLimit);}
     let mut d=serde_json::Deserializer::from_str(body);
-    Node{depth:0,object:true,reference:false}.deserialize(&mut d).map_err(|_|StoreError::ExtensionTransition)?;
+    Node{depth:0,object:true,reference:false,schema}.deserialize(&mut d).map_err(|_|StoreError::ExtensionTransition)?;
     d.end().map_err(|_|StoreError::ExtensionTransition)?;
     Ok(())
 }

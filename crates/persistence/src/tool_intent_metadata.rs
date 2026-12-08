@@ -91,6 +91,8 @@ impl Instance {
     /// event commit together. This method cannot authenticate the actor.
     pub async fn record_tool_decision(&mut self,uid:u32,reviewed:&ToolIntent,d:&ToolDecision)->Result<()> {
         validate_intent(reviewed)?;
+        // Connector decisions must use the exact catalog/schema/argument path.
+        if reviewed.account_epoch.is_some(){return Err(StoreError::AuthorityTransition);}
         if !valid_id(&d.approval_id)||!valid_id(&d.actor_ref)||d.issued_ms<reviewed.created_ms||d.expires_ms>reviewed.deadline_ms
             ||d.expires_ms<=d.issued_ms||d.expires_ms-d.issued_ms>300_000 { return Err(StoreError::AuthorityTransition); }
         let mut tx=self.pool.begin().await?;

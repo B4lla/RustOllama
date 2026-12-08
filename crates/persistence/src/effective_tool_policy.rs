@@ -34,7 +34,7 @@ fn policy_hash(owner:&str,kind:i64,id:&str,revision:u64,rules:&[ToolPolicyRule])
     for r in sorted{feed(&mut h,r.id.as_bytes());feed(&mut h,r.action.as_str().as_bytes());feed(&mut h,r.decision.as_str().as_bytes());match r.target_hash{Some(v)=>{feed(&mut h,&[1]);feed(&mut h,&v);},None=>feed(&mut h,&[0])}}
     Ok(h.finalize().into())
 }
-async fn evaluate_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,action:ToolAction,target:[u8;32],now:u64)->Result<EffectivePolicy>{
+pub(super) async fn evaluate_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,action:ToolAction,target:[u8;32],now:u64)->Result<EffectivePolicy>{
     if !valid_hash(&target){return Err(StoreError::AuthorityTransition);}
     let at=int(now)?;let scope=PreferenceScope::Session(session.clone());let owner=owner(tx,uid,&scope).await?;
     let (workspace,project):(Option<String>,Option<String>)=sqlx::query_as("SELECT workspace_id,project_id FROM owner_preference_scope WHERE owner_id=? AND kind=3 AND id=? AND live=1")

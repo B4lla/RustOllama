@@ -2,7 +2,7 @@ use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError}
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 31] = [
+const MIGRATIONS: [&str; 32] = [
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
     include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
@@ -29,6 +29,7 @@ const MIGRATIONS: [&str; 31] = [
     include_str!("../migrations/0029_context_attachment_binding.sql"),
     include_str!("../migrations/0030_context_compaction_policy.sql"),
     include_str!("../migrations/0031_connector_schema_binding.sql"),
+    include_str!("../migrations/0032_connector_call_binding.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -59,14 +60,14 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..31 {
+    for version in 1..32 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 31);
+        assert_eq!(db.status().await?.schema_version, 32);
         assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
         db.close().await;
     }
@@ -285,5 +286,18 @@ async fn v30_to_v31_conflict_preserves_legacy_schema()->TestResult{
     let version:i64=sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;assert_eq!(version,30);
     let sentinel:String=sqlx::query_scalar("SELECT sentinel FROM connector_schema_binding").fetch_one(&pool).await?;assert_eq!(sentinel,"keep");
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name='connector_schema_binding_birth'").fetch_one(&pool).await?;assert_eq!(n,0);
+    pool.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn v31_to_v32_conflict_preserves_legacy_schema()->TestResult{
+    let dir=private_dir()?;legacy(dir.path(),31).await?;let pool=connect(dir.path(),false).await?;
+    sqlx::query("CREATE TABLE connector_call_binding(sentinel TEXT)").execute(&pool).await?;
+    sqlx::query("INSERT INTO connector_call_binding VALUES('keep')").execute(&pool).await?;pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool=connect(dir.path(),false).await?;
+    let version:i64=sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;assert_eq!(version,31);
+    let sentinel:String=sqlx::query_scalar("SELECT sentinel FROM connector_call_binding").fetch_one(&pool).await?;assert_eq!(sentinel,"keep");
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name='connector_call_current'").fetch_one(&pool).await?;assert_eq!(n,0);
     pool.close().await;Ok(())
 }
