@@ -1,8 +1,13 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.57: autoría persistente offline de scheduler (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.58: recuperación scheduler y Question Broker offline (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.58 F16: historial acotado de intentos, recovery offline por scope con cuarentena de leases vencidas conservando slots, expiración absoluta de pendientes y límite conjunto de batch. No arming ni dispatch.
+- [x] 0.0.58 F06c/F15d: capa Rust v17 para alta atómica de preguntas y blockers, respuestas parciales/finales versionadas con retry exacto idempotente, cancelación, expiración y páginas de metadatos. Sin reanudación ni consentimiento implícito. Cuatro pruebas Rust nuevas entre ambos bloques, no ejecutadas; corregida expectativa legacy de schema 12 a 26 en run_sessions.
+- [ ] Desarrollo residual: F16 todavía necesita calendario real, auth, dispatch, leasing/fencing efectivo, reconciliación de unknown y recuperación de scopes históricos; F06c/F15d necesita validación de payloads, identidad y grants, reanudación idempotente del DAG/proveedor, expiración/retención de sesiones cerradas, CAS físico y consumidores UI/IPC. Ninguna fase de producto cerrada.
+- [ ] Validación 0.0.58: toolchain/lockfile, Rust/SQLx, pruebas existentes y nuevas, reconciliación PR #1/#2/#4 y regeneración SHA256SUMS global. Ver ADR-060 y docs/evidence/f16-f06-durable-workflow/closure.md.
 
 - [x] 0.0.57 / F16: consumidor Rust del esquema v16 para creación atómica de borrador pausado, revisión con precondición exacta, pausa, cancelación pendiente y tombstone; lectura keyset de jobs/ocurrencias/estado e intentos. Cuatro pruebas Rust escritas, no ejecutadas; sin armar trabajos, sin cambio SQL ni nuevas dependencias (ADR-059).
 - [ ] F16 restante: auth OS/app y grants reales, CAS físico, expansión RRULE/TZDB/DST, armar, dispatch/leases/attempts y fencing efectivo, reloj y suspensión, notificación, UI/daemon y restore autenticado. La revisión exige cierre explícito de ocurrencias anteriores; no reutiliza IDs o due UTC. D126–D129 siguen abiertas.

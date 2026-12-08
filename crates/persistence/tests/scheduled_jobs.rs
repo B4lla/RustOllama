@@ -124,3 +124,43 @@ async fn rejects_bad_bounds_before_mutation() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn expired_attempt_quarantine_keeps_slot_and_pending_expiry_is_bounded() -> TestResult {
+    use ai_persistence::AttemptState;
+    let (dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Global;
+    let job=JobId::parse("a")?;
+    let mut recurring=draft();
+    recurring.rule=ScheduleRule::Recurring("FREQ=DAILY".into());
+    db.create_schedule_draft(UID,&scope,&job,&recurring,&[occurrence(200,"a"),occurrence(300,"b"),occurrence(400,"c")],110).await?;
+    db.close().await;
+    // Fixture-only attempt producer; product arming/dispatch is not exposed.
+    let pool=SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)).await?;
+    sqlx::query("UPDATE scheduled_job SET paused=0 WHERE job_id='a'").execute(&pool).await?;
+    sqlx::query("INSERT INTO scheduled_attempt VALUES('alice','a',200,1,'attempt','worker','reserved',200,200,215,NULL)").execute(&pool).await?;
+    sqlx::query("UPDATE scheduled_attempt SET state='running',updated_ms=201 WHERE attempt_id='attempt'").execute(&pool).await?;
+    pool.close().await;
+    let mut db=Instance::open(dir.path()).await?;
+    assert!(db.recover_schedule_scope(UID+1,&scope,500,1).await.is_err());
+    assert!(db.recover_schedule_scope(UID,&scope,199,1).await.is_err());
+    let first=db.recover_schedule_scope(UID,&scope,500,1).await?;
+    assert_eq!((first.quarantined,first.expired_pending,first.more),(1,0,true));
+    let attempt=db.list_schedule_attempts(UID,&scope,&job,200).await?;
+    assert_eq!(attempt[0].state,AttemptState::Unknown);
+    assert_eq!(attempt[0].released_ms,None);
+    db.pause_schedule(UID,&scope,&job,1).await?;
+    assert!(db.cancel_schedule_occurrence(UID,&scope,&job,1,200,501).await.is_err());
+    let next=db.recover_schedule_scope(UID,&scope,500,1).await?;
+    assert_eq!((next.quarantined,next.expired_pending,next.more),(0,1,true));
+    let last=db.recover_schedule_scope(UID,&scope,500,128).await?;
+    assert_eq!((last.quarantined,last.expired_pending,last.more),(0,1,false));
+    assert!(db.retire_schedule(UID,&scope,&job,1,501).await.is_err());
+    db.close().await;
+    let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.list_schedule_attempts(UID,&scope,&job,200).await?[0].state,AttemptState::Unknown);
+    assert_eq!(db.list_schedule_occurrences(UID,&scope,&job,None,10).await?.records[1].state,ScheduledState::Expired);
+    db.close().await;
+    Ok(())
+}

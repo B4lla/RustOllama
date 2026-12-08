@@ -626,3 +626,8 @@ ADR-058 desarrolla DDL base de F15/F18/F19/F21 conforme D115–D123, D145–D159
 ### 0.0.57 — Autoría offline scheduler (ADR-059)
 
 D126–D129: sólo borradores pausados, timestamps UTC explícitos, horizonte finito suministrado por host, límite defensivo 128 ocurrencias por revisión y 64 por página. No se valida TZID/RRULE como calendario real ni se concede permiso por UID o ref/hash; faltan CAS físico, identidad de app, grants, arming/dispatch, runtime y reconciliación. Revisión exige todos los estados anteriores terminales; IDs/due UTC y tombstones retenidos. No es política de edición de producto. A1–A5 intactas.
+
+
+### 0.0.58 — Recovery scheduler y Question Broker (ADR-060)
+
+Recovery conserva slots de unknown, sin resolución automática ni reintento. Expira sólo por expiry absoluta, no por una política de missed run inferida. Sweeps explícitos, scope vivo y límite defensivo 128. Question Broker admite hasta 128 blockers/128 versiones por API (límite defensivo, no SLA), páginas 64, respuesta completa declarada por host que deberá validar payload y no concede autorización. Replay exacto devuelve recibo original incluso después de estado terminal, si scope aún vivo; no reanuda. Faltan CAS físico, auth, sesiones históricas, revisión/calendario y fencing real, integración DAG/proveedor/daemon y reconciliación de PR. A1–A5 intactas.

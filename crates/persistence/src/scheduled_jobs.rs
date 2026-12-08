@@ -64,8 +64,8 @@ pub struct ScheduledOccurrenceSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledOccurrencePage { pub records: Vec<ScheduledOccurrenceSummary>, pub next: Option<u64> }
 
-fn int(n: u64) -> Result<i64> { i64::try_from(n).map_err(|_| StoreError::IntegerRange) }
-fn uint(n: i64) -> Result<u64> { u64::try_from(n).map_err(|_| StoreError::Integrity) }
+pub(super) fn int(n: u64) -> Result<i64> { i64::try_from(n).map_err(|_| StoreError::IntegerRange) }
+pub(super) fn uint(n: i64) -> Result<u64> { u64::try_from(n).map_err(|_| StoreError::Integrity) }
 fn id(s: &str) -> bool { JobId::parse(s).is_ok() }
 fn bounded(s: &str, max: usize) -> bool { !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control) }
 fn artifact(a: &ScheduleArtifact) -> bool { id(&a.id) && a.hash != [0; 32] }
@@ -97,13 +97,13 @@ fn validate(d: &ScheduleDraft, occurrences: &[PlannedOccurrence], now: u64) -> R
     int(now)?; int(d.time_budget_ms)?; int(d.token_budget)?;
     Ok(())
 }
-async fn owner(tx: &mut Transaction<'_, Sqlite>, uid: u32, scope: &PreferenceScope) -> Result<String> {
+pub(super) async fn owner(tx: &mut Transaction<'_, Sqlite>, uid: u32, scope: &PreferenceScope) -> Result<String> {
     let (kind, scope_id) = scope.parts();
     sqlx::query_scalar("SELECT l.owner_id FROM local_owner l JOIN owner_preference_scope s USING(owner_id) WHERE l.linux_uid=? AND s.kind=? AND s.id=? AND s.live=1")
         .bind(i64::from(uid)).bind(kind).bind(scope_id).fetch_optional(&mut **tx).await?
         .ok_or(StoreError::InvalidScope)
 }
-async fn job_state(tx: &mut Transaction<'_, Sqlite>, owner: &str, scope: &PreferenceScope, job: &JobId) -> Result<(bool, Option<i64>, i64)> {
+pub(super) async fn job_state(tx: &mut Transaction<'_, Sqlite>, owner: &str, scope: &PreferenceScope, job: &JobId) -> Result<(bool, Option<i64>, i64)> {
     let (kind, scope_id) = scope.parts();
     let row: Option<(i64, Option<i64>, i64)> = sqlx::query_as("SELECT j.paused,j.deleted_ms,coalesce((SELECT max(r.revision_no) FROM scheduled_job_revision r WHERE r.owner_id=j.owner_id AND r.job_id=j.job_id),0) FROM scheduled_job j WHERE j.owner_id=? AND j.job_id=? AND j.scope_kind=? AND j.scope_id=?")
         .bind(owner).bind(job.as_str()).bind(kind).bind(scope_id).fetch_optional(&mut **tx).await?;

@@ -1,3 +1,3 @@
-# Validación — 0.0.57 / autoría scheduler offline
+# Validación — 0.0.58 / recovery scheduler y Question Broker
 
-Desarrollo sin ejecución. Cuatro pruebas Rust escritas; no se ha compilado ni ejecutado Rust, SQLite, scripts, CLI ni CI. Cadena SQL permanece v26. Evidencia histórica en `docs/evidence/f16-schedule-drafts/validation-0.0.56.md`. El manifiesto SHA256SUMS heredado no está actualizado para las entregas v0.0.52–0.0.57 de esta rama. Reconciliar PR antes de regenerar manifiesto global. Ver ADR-059 y `docs/evidence/f16-schedule-drafts/closure.md`. F00/F01/F16 abiertas.
+Desarrollo sin ejecución. 4 pruebas Rust nuevas escritas (1 scheduler, 3 preguntas), 1 expectativa de versión de esquema legacy corregida; no compilación ni ejecución Rust, SQLite, scripts, CLI o CI. Esquema 26, sin dependencias nuevas. Evidencia histórica en docs/evidence/f16-f06-durable-workflow/validation-0.0.57.md. SHA256SUMS global heredado desactualizado; reconciliación de PR y regeneración pendientes. Ver ADR-060 y docs/evidence/f16-f06-durable-workflow/closure.md. Ninguna fase de producto aceptada.
