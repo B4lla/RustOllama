@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 gestor persistente de descargas (ADR-076): SQLite lab v9, cola por scope/prioridad, presupuesto lógico persistente, claim único por raíz y revisión, estados pausa/retry/ready/blocked/cancel, backoff persistente, recuperación explícita de claims y cierre, worker HTTPS de un paso opt-in en hilo dedicado. 6 Rust y 3 SQL escritas, no ejecutadas.
+- [ ] F03 residual: reservas físicas y coordinación de todos los escritores CAS, control de worker/daemon y cancelación fuera del hilo, reconciliación de parciales huérfanos y staged refs, auth/egress OS, pruebas servidor y crash, retención/backups y runtime/gates. Ver `docs/evidence/f03-download-queue/closure.md`.
+
 - [x] F03 adquisición remota directa CAS (ADR-075): probe HEAD ETag fuerte/tamaño, callback de transporte worker, SQLite lab v8 ledger de transferencias por scope/activación/plan/intento, parciales recuperables, cuotas por observación, publicación GGUF directa en CAS y admisión explícita, abandon/discard terminal. 5 pruebas Rust y 2 SQL escritas, no ejecutadas.
 - [ ] F03 residual: reservas de transferencia persistentes/físicas, worker/orquestación HTTP real y retries, auth/gated/IPv6/egress OS, pruebas servidor y crash, reconciliación de parciales huérfanos y refs staged, retención/backups y runtime/gates. Ver `docs/evidence/f03-remote-transfer/closure.md`.
 

@@ -1111,6 +1111,116 @@ mod shared_cas_tests{
         assert!(cas.remote_transfers(&scope("a"),None,10).await?.transfers.is_empty());Ok(())
     }
 
+
+    #[tokio::test]
+    async fn download_queue_priority_budget_and_single_claim()->Test{
+        use ai_model_store::shared::JobState;
+        let d=setup()?;let s=scope("a");let data=fixture("queue");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let a=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"a",2,caps()).await?.transfer.id;
+        let b=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"b",2,caps()).await?.transfer.id;
+        let low=cas.enqueue_download(&s,&a,10,3,caps(),true).await?;
+        let high=cas.enqueue_download(&s,&b,99,3,caps(),true).await?;
+        assert_eq!(cas.next_download(&s,3).await?,Some(high.clone()));
+        let u=cas.download_queue_usage().await?;assert_eq!(u.jobs,2);assert_eq!(u.reserved_future_bytes,low.budget_bytes+high.budget_bytes);
+        let c=cas.claim_download(&s,&high,&raw,review,4,caps()).await?;
+        assert_eq!(c.job.state,JobState::Running);
+        assert!(matches!(cas.claim_download(&s,&low,&raw,review,4,caps()).await,Err(Error::Busy)));
+        assert!(cas.download_job(&scope("wrong"),&a).await.is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn download_queue_persistent_retry_exhaustion_and_resume()->Test{
+        use ai_model_store::shared::{JobState,JobOutcome,JobControl};
+        let d=setup()?;let s=scope("a");let data=fixture("queue");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"a",2,caps()).await?.transfer.id;
+        let mut j=cas.enqueue_download(&s,&id,10,3,caps(),true).await?;let mut at=4;
+        for attempt in 0..4{
+            let c=cas.claim_download(&s,&j,&raw,review,at,caps()).await?;
+            j=cas.finish_download(&s,&c,JobOutcome::Transient,at,100).await?;
+            assert!(matches!(cas.finish_download(&s,&c,JobOutcome::Transient,at,100).await,Err(Error::Stale)));
+            if attempt<3{
+                assert_eq!(j.state,JobState::Retry);
+                let due=j.next_ms.ok_or("next")?;
+                assert_eq!(due,at+(1000_u64<<attempt)+100);
+                assert!(cas.next_download(&s,due-1).await?.is_none());at=due;
+                cas.close().await?;cas=SharedCas::open(d.path()).await?;
+                assert_eq!(cas.download_job(&s,&id).await?,j);
+            }
+        }
+        assert_eq!(j.state,JobState::Blocked);assert_eq!(j.retries,3);
+        let j=cas.control_download(&s,&j,JobControl::Resume,at+1,true).await?;
+        assert_eq!(j.state,JobState::Queued);assert_eq!(j.retries,0);Ok(())
+    }
+    #[tokio::test]
+    async fn download_queue_crash_reconcile_pause_and_resume_partial()->Test{
+        use ai_model_store::shared::{JobState,JobControl,JobOutcome};
+        let d=setup()?;let s=scope("a");let data=fixture("queue");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"a",2,caps()).await?.transfer.id;
+        let j=cas.enqueue_download(&s,&id,10,3,caps(),true).await?;
+        let c=cas.claim_download(&s,&j,&raw,review,4,caps()).await?;
+        cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&c.request,&transfer_response(200,data.len() as u64,None),&data[..3], |_|true).await?;
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        let j=cas.reconcile_download(&s,&c.job,5,true).await?;assert_eq!(j.state,JobState::Paused);
+        let j=cas.control_download(&s,&j,JobControl::Resume,6,true).await?;
+        let c=cas.claim_download(&s,&j,&raw,review,7,caps()).await?;assert_eq!(c.request.offset,3);
+        let range=format!("bytes 3-{}/{}",data.len()-1,data.len());
+        let progress=cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&c.request,&transfer_response(206,(data.len()-3) as u64,Some(range)),&data[3..], |_|true).await?;
+        let j=cas.finish_download(&s,&c,JobOutcome::Received(progress),8,0).await?;assert_eq!(j.state,JobState::Ready);
+        cas.publish_remote_transfer(&s,&id,&raw,review,&v.revision,9,4096,caps(),|_,_|true).await?;
+        let j=cas.reconcile_download(&s,&j,10,true).await?;assert_eq!(j.state,JobState::Published);
+        assert_eq!(cas.download_queue_usage().await?.jobs,0);Ok(())
+    }
+    #[tokio::test]
+    async fn download_queue_cancel_retains_partial_and_releases_budget()->Test{
+        use ai_model_store::shared::{JobState,JobControl};
+        let d=setup()?;let s=scope("a");let data=fixture("queue");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"a",2,caps()).await?.transfer.id;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&transfer_response(200,data.len() as u64,None),&data[..3], |_|true).await?;
+        let j=cas.enqueue_download(&s,&id,10,3,caps(),true).await?;
+        let u=cas.download_queue_usage().await?;assert_eq!(u.reserved_future_bytes,j.budget_bytes-3);
+        let j=cas.control_download(&s,&j,JobControl::Pause,4,true).await?;
+        assert!(cas.cancel_download(&s,&j,2,5,true).await.is_err());
+        let j=cas.cancel_download(&s,&j,3,5,true).await?;assert_eq!(j.state,JobState::Cancelled);
+        assert_eq!(cas.download_queue_usage().await?.reserved_future_bytes,0);
+        assert_eq!(cas.remote_transfer(&s,&id).await?.partial_bytes,3);
+        assert!(cas.control_download(&s,&j,JobControl::Resume,6,true).await.is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn download_queue_reservation_blocks_over_admission()->Test{
+        let d=setup()?;let s=scope("a");let data=fixture("queue");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let a=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"a",2,caps()).await?.transfer.id;
+        let b=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"b",2,caps()).await?.transfer.id;
+        let j=cas.enqueue_download(&s,&a,10,3,caps(),true).await?;
+        let tight=CasLimits{max_blob_bytes:65536,max_library_bytes:j.budget_bytes,free_margin_bytes:0};
+        assert!(matches!(cas.enqueue_download(&s,&b,10,3,tight,true).await,Err(Error::Quota)));
+        assert_eq!(cas.download_jobs(&s,None,1).await?.jobs,vec![j]);Ok(())
+    }
+    #[tokio::test]
+    async fn download_queue_v8_upgrade_does_not_enqueue()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v3.sql"),include_str!("../../persistence/labs/f03/shared_cas_v4.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v5.sql"),include_str!("../../persistence/labs/f03/shared_cas_v6.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v7.sql"),include_str!("../../persistence/labs/f03/shared_cas_v8.sql")]{sqlx::raw_sql(sql).execute(&mut conn).await?;}
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v8(d.path()).await?;
+        assert_eq!(cas.download_queue_usage().await?.jobs,0);Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

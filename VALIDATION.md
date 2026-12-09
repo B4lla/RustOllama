@@ -46,6 +46,8 @@ F03 catálogo remoto/transporte (ADR-074): 8 pruebas integración Rust y 3 unita
 
 F03 adquisición directa CAS (ADR-075): 5 pruebas Rust y 2 SQL independientes escritas, no ejecutadas. SQLite lab v8; F01/v12 intacto. Sin solicitudes reales ni worker integrado.
 
+F03 gestor persistente (ADR-076): 6 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v9; feature remote-worker-lab usa Tokio/reqwest existentes. F01/v12 intacto. Sin worker real ejecutado ni red.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

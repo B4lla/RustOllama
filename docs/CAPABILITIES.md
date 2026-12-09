@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Gestor de descargas F03 (laboratorio) | Cola persistente, presupuesto lógico, claim/revisión, pausa/retry/cancel/reconcile, worker HTTPS one-step opt-in | 9 pruebas escritas, no ejecutadas; sin daemon, reservas físicas, auth o integración de producto |
 | Transferencias remotas directas CAS (laboratorio) | HEAD ETag, ledger scope/plan/intento, reanudación, publicación GGUF y admisión explícita, abandono/limpieza terminal | 7 pruebas escritas, no ejecutadas; sin worker integrado, reservas físicas, auth, pruebas reales ni runtime |
 | Catálogo remoto F03 (laboratorio) | HF search/detail pin, Ollama manifest/blob, caché ETag, cliente TLS opt-in con egress y streaming reanudable | 11 pruebas Rust escritas, no ejecutadas; sin auth, API real, servidor simulado, CAS compartido directo ni UI |
 | Reconciliación y selección F03 (laboratorio) | Decisiones explícitas, batch de metadatos/archivo de linaje, journal de selección reversible de revisión entre raíces | 7 Rust y 3 SQL escritas, no ejecutadas; sin routing real, auth, retención ni lease física |

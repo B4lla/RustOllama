@@ -15,10 +15,12 @@ fs2.workspace = true
 tempfile.workspace = true
 sqlx = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, features = ["blocking", "rustls-tls"] }
+tokio = { workspace = true, optional = true }
 
 [features]
 shared-cas-lab = ["dep:sqlx"]
 remote-http-lab = ["dep:reqwest"]
+remote-worker-lab = ["shared-cas-lab", "remote-http-lab", "dep:tokio"]
 
 [dev-dependencies]
 tokio.workspace = true

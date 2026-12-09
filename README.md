@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-076, F03 laboratorio sin ejecución:** SQLite CAS aislado v9, cola persistente de descargas, presupuesto lógico, claims revisionados, pausa/retry/cancel y recuperación explícita; worker HTTPS de un paso fuera de UI bajo feature opcional. Sin daemon ni reservas físicas. Ver `docs/evidence/f03-download-queue/closure.md`.
+
 - **ADR-075, F03 laboratorio sin ejecución:** SQLite CAS aislado v8, descubrimiento HEAD de ETag/tamaño, ledger persistente de transferencias, parciales reanudables, publicación GGUF directa a CAS y admisión explícita, abandono/limpieza terminal. Sin worker integrado ni reservas físicas. Ver `docs/evidence/f03-remote-transfer/closure.md`.
 
 - **ADR-074, F03 laboratorio sin ejecución:** contratos de catálogo remoto HF/Ollama, revisión de artefactos, caché offline ETag y cliente reqwest TLS opcional con política de egress, redirects manuales y pasos de descarga reanudable. Sin auth, solicitudes reales ni admisión CAS compartida directa. Ver `docs/evidence/f03-remote-catalog/closure.md`.

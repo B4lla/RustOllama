@@ -676,3 +676,7 @@ D29/D30/D31/D32: feature opt-in reqwest 0.12.15 workspace blocking/rustls-tls, s
 ## F03 — Transferencias remotas directas (ADR-075)
 
 D29/D30/D27/D28: ledger lab v8 sin secretos, HEAD con ETag fuerte y tamaño exacto sin GET fallback, intento explícito, offset observado no checkpoint autenticado, cuota pico comprobada por paso (no reserva persistente/física). Publicación staged directa y admisión separada; cleanup sólo partial terminal. Pendiente política de reservas multi-job, reconciliación de parciales/refs staged tras crash, worker blocking y auth/egress integrados, retención/backup/runtime. A1–A5 intactos.
+
+## F03 — Gestor persistente de descargas (ADR-076)
+
+D29/D30/D27/D28: cola explícita por scope, prioridad 0–100, un claim por raíz, presupuesto futuro conservador 2×bytes+manifest menos partial observado; sólo coordinación de cola, otros escritores pueden consumir espacio. Retry 3 transitorios/no-progreso, 1s base y jitter host 0–1s; no retry automático de errores de I/O o integridad. Reconciliación explícita tras reinicio, no iniciar red ni publicar; worker sin daemon, caller dedicado. Pendiente política global de reservas y prioridades, cancelación fuera del hilo, auth/egress, retención/backups y runtime. A1–A5 intactos.
