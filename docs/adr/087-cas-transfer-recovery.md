@@ -1,0 +1,9 @@
+# ADR-087 — Revisión y recuperación local de transferencias CAS inciertas
+
+Estado: escrito, no compilado ni ejecutado. Continúa ADR-086 sin activar producto.
+
+- Inventario de grants en estado Spent, orden lexicográfico por ID, cursor exclusivo y máximo 128 elementos; incluye rol y timestamp de consumo, sin payload ni scope. No es snapshot entre páginas. El ledger conserva el límite de 2048 grants y tres registros por grant.
+- Review de destino local únicamente para grant exacto Spent y rol Destination. Comprueba identidad SPKI y raíz CAS, separación del ledger, referencia scope/key/payload/created exacta mediante replica_destination y verificación física; conflicto, retirada, corrupción o recuperación pendiente fallan cerrados. Missing es observación actual, no prueba de ausencia histórica.
+- Reconcile exige confirmación y review positivo exacto; vuelve a verificar bajo los locks cooperativos, comprueba que el reloj no retrocede respecto al consumo, publica registro no-clobber ReconciledDestination. Estado terminal diferenciado de Completed (ACK/transferencia normal); no implica que esta transferencia originó el contenido ni prueba durabilidad remota. No se recrean refs, no se reenvía ACK, no se reinicia el nonce ni se limpia tombstone. Expiry no bloquea la revisión de efectos pasados. La fuente sigue Spent si no recibió ACK.
+- Nuevo estado en registros existentes: lectores previos lo rechazan, no degradar el binario ni reescribir ledger. Formato y hash anteriores se conservan para estados anteriores; no nueva migración SQL ni dependencia.
+- No se resuelve rollback hostil, identidad portable, atomicidad entre dos hosts ni seguridad OS; falta receipt remoto autenticado y autoridad distribuida. El consumidor sigue siendo API de laboratorio en node-agent, no listener/servicio.

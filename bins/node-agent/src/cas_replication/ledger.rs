@@ -3,7 +3,7 @@
 //! Single use even after restart; no auto retry, no proof of stopped remote
 //! effects on timeout. Same-user hostile writes and rollback are out of scope.
 use super::{Error,Result,hash_id,sha,now_ms,TlsIdentity};
-use ai_model_store::shared::{SharedCas,Scope,RefKey,Namespace,Payload};
+use ai_model_store::shared::{SharedCas,Scope,RefKey,Namespace,Payload,ReplicaDestination};
 use serde::{Serialize,Deserialize};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},net::IpAddr,path::{Path,PathBuf}};
 use fs2::FileExt;
@@ -68,7 +68,20 @@ impl Grant{
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
-pub enum TransferState{Approved,Spent,Completed,Revoked}
+pub enum TransferState{Approved,Spent,Completed,Revoked,ReconciledDestination}
+
+/// Local observation only; never evidence of a source ACK or remote durability.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+pub enum DestinationObservation{Missing,VerifiedLive}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct DestinationReview{
+    pub grant_id:String,pub spent_ms:u64,pub observation:DestinationObservation,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct UncertainGrant{pub grant_id:String,pub role:Role,pub spent_ms:u64}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct UncertainPage{pub items:Vec<UncertainGrant>,pub next:Option<String>}
+
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record{grant:Grant,role:Role,state:TransferState,at:u64,sha256:String}
@@ -76,7 +89,7 @@ fn record_hash(r:&Record)->Result<String>{
     Ok(sha(&serde_json::to_vec(&("rust-ai-cas-approval-v1",&r.grant,r.role,r.state,r.at)).map_err(|_|Error::Integrity)?))
 }
 fn name(id:&str,state:TransferState)->String{
-    let p=match state{TransferState::Approved=>"approved",TransferState::Spent=>"spent",TransferState::Completed=>"completed",TransferState::Revoked=>"revoked"};
+    let p=match state{TransferState::Approved=>"approved",TransferState::Spent=>"spent",TransferState::Completed=>"completed",TransferState::Revoked=>"revoked",TransferState::ReconciledDestination=>"reconciled-destination"};
     format!("{p}-{id}.json")
 }
 fn no_link(m:&fs::Metadata)->Result<()>{
@@ -104,10 +117,11 @@ fn read(p:&Path)->Result<Record>{
     r.grant.validate()?;
     if r.sha256!=record_hash(&r)?||r.at<r.grant.spec.issued_ms{return Err(Error::Integrity);}Ok(r)
 }
-struct History{approval:Record,spent:Option<Record>,completed:Option<Record>,revoked:Option<Record>}
+struct History{approval:Record,spent:Option<Record>,completed:Option<Record>,revoked:Option<Record>,reconciled:Option<Record>}
 impl History{
     fn state(&self)->TransferState{
-        if self.completed.is_some(){TransferState::Completed}
+        if self.reconciled.is_some(){TransferState::ReconciledDestination}
+        else if self.completed.is_some(){TransferState::Completed}
         else if self.spent.is_some(){TransferState::Spent}
         else if self.revoked.is_some(){TransferState::Revoked}else{TransferState::Approved}
     }
@@ -132,7 +146,7 @@ impl GrantLedger{
             let r=read(&e.path())?;
             if n!=name(r.grant.id(),r.state){return Err(Error::Integrity);}
             if r.state==TransferState::Approved{
-                if r.at>=r.grant.spec.expires_ms||approved.insert(r.grant.id().to_owned(),History{approval:r,spent:None,completed:None,revoked:None}).is_some(){
+                if r.at>=r.grant.spec.expires_ms||approved.insert(r.grant.id().to_owned(),History{approval:r,spent:None,completed:None,revoked:None,reconciled:None}).is_some(){
                     return Err(Error::Integrity);
                 }
             }else{rest.push(r);}
@@ -142,13 +156,14 @@ impl GrantLedger{
             let h=approved.get_mut(r.grant.id()).ok_or(Error::Integrity)?;
             if h.approval.grant!=r.grant||h.approval.role!=r.role||r.at<h.approval.at{return Err(Error::Integrity);}
             let target=match r.state{TransferState::Spent=>&mut h.spent,TransferState::Completed=>&mut h.completed,
-                TransferState::Revoked=>&mut h.revoked,_=>return Err(Error::Integrity)};
+                TransferState::Revoked=>&mut h.revoked,TransferState::ReconciledDestination=>&mut h.reconciled,_=>return Err(Error::Integrity)};
             if target.replace(r).is_some(){return Err(Error::Integrity);}
         }
         for h in approved.values(){
             if h.revoked.is_some()&&(h.spent.is_some()||h.completed.is_some())||
                 h.spent.as_ref().is_some_and(|r|r.at>=r.grant.spec.expires_ms)||
-                h.completed.as_ref().is_some_and(|r|h.spent.as_ref().is_none_or(|s|r.at<s.at)){return Err(Error::Integrity);}
+                h.completed.as_ref().is_some_and(|r|h.spent.as_ref().is_none_or(|s|r.at<s.at))||
+                h.reconciled.as_ref().is_some_and(|r|r.role!=Role::Destination||h.completed.is_some()||h.revoked.is_some()||h.spent.as_ref().is_none_or(|s|r.at<s.at)){return Err(Error::Integrity);}
         }
         Ok(approved)
     }
@@ -218,6 +233,63 @@ impl GrantLedger{
         if &h.approval.grant!=g||h.approval.role!=role||h.state()!=TransferState::Spent||now<spent.at{return Err(Error::Stale);}
         self.write(g,role,TransferState::Completed,now)
     }
+    /// Bounded keyset inventory of spent, unresolved grants. IDs are local
+    /// ledger identifiers, not credentials. Does not expose payloads or scopes.
+    pub fn uncertain_page(&self,after:Option<&str>,limit:usize)->Result<UncertainPage>{
+        if limit==0||limit>128||after.is_some_and(|id|!hash_id(id)){return Err(Error::Limit);}
+        let mut items=Vec::new();let mut more=false;
+        for (id,h) in self.histories()?{
+            if after.is_some_and(|a|id.as_str()<=a)||h.state()!=TransferState::Spent{continue;}
+            if items.len()==limit{more=true;break;}
+            let spent=h.spent.as_ref().ok_or(Error::Integrity)?;
+            items.push(UncertainGrant{grant_id:id,role:spent.role,spent_ms:spent.at});
+        }
+        let next=if more{items.last().map(|x|x.grant_id.clone())}else{None};
+        Ok(UncertainPage{items,next})
+    }
+    fn spent_destination(&self,g:&Grant)->Result<u64>{
+        g.validate()?;
+        let all=self.histories()?;let h=all.get(g.id()).ok_or(Error::Denied)?;
+        if &h.approval.grant!=g||h.approval.role!=Role::Destination||h.state()!=TransferState::Spent{return Err(Error::Stale);}
+        Ok(h.spent.as_ref().ok_or(Error::Integrity)?.at)
+    }
+    async fn review_destination_content(&self,cas:&mut SharedCas,g:&Grant)->Result<DestinationReview>{
+        let spent_ms=self.spent_destination(g)?;
+        cas.check_replica_ledger_root(&self.root)?;
+        let s=g.spec();
+        if cas.replica_root_sha256()!=s.destination_root_sha256{return Err(Error::Denied);}
+        let observation=match cas.replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?{
+            ReplicaDestination::Missing=>DestinationObservation::Missing,
+            ReplicaDestination::AlreadyPresent=>DestinationObservation::VerifiedLive,
+        };
+        Ok(DestinationReview{grant_id:g.id().into(),spent_ms,observation})
+    }
+    /// Read-only recovery after uncertain publication; expiration does not
+    /// prevent inspection. Exact local identity and root remain mandatory.
+    /// Missing is not proof that no transfer ever committed.
+    pub async fn review_destination(&self,cas:&mut SharedCas,identity:&TlsIdentity,g:&Grant)->Result<DestinationReview>{
+        self.binding(cas,identity,g,Role::Destination)?;
+        self.review_destination_content(cas,g).await
+    }
+    async fn apply_destination_review(&self,cas:&mut SharedCas,g:&Grant,expected:&DestinationReview,confirmed:bool)->Result<DestinationReview>{
+        if !confirmed{return Err(Error::Denied);}
+        if expected.observation!=DestinationObservation::VerifiedLive{return Err(Error::Stale);}
+        let fresh=self.review_destination_content(cas,g).await?;
+        if &fresh!=expected{return Err(Error::Stale);}
+        let now=now_ms()?;
+        if now<fresh.spent_ms{return Err(Error::Stale);}
+        // Separate terminal state: this records verified local presence,
+        // not causal attribution, a network ACK, or remote completion.
+        self.write(g,Role::Destination,TransferState::ReconciledDestination,now)?;
+        Ok(fresh)
+    }
+    /// Explicit local reconciliation under the cooperating CAS and ledger
+    /// locks. No socket, transfer, retry, tombstone clearing or remote ACK.
+    pub async fn reconcile_destination(&self,cas:&mut SharedCas,identity:&TlsIdentity,g:&Grant,
+        expected:&DestinationReview,confirmed:bool)->Result<DestinationReview>{
+        self.binding(cas,identity,g,Role::Destination)?;
+        self.apply_destination_review(cas,g,expected,confirmed).await
+    }
     /// Revocation only before consumption. Spent is uncertain until the
     /// host reconciles physical effects; never reset or reuse a nonce.
     pub fn revoke(&self,g:&Grant,role:Role,confirmed:bool)->Result<()>{
@@ -252,5 +324,71 @@ mod tests{
         let mut changed=g.clone();changed.spec.scope.project=Some("other".into());assert!(changed.validate().is_err());
         let mut spec=g.spec.clone();spec.source_ip=IpAddr::from([8,8,8,8]);assert!(Grant::issue(spec,true).is_err());
         let mut spec=g.spec.clone();spec.key.namespace=Namespace::Attachment;assert!(Grant::issue(spec,true).is_err());Ok(())
+    }
+
+    fn private_temp()->Result<tempfile::TempDir>{
+        let d=tempfile::tempdir()?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700))?;}
+        Ok(d)
+    }
+    #[test]
+    fn uncertain_inventory_is_bounded_and_excludes_completed()->Result<()>{
+        let d=private_temp()?;let l=GrantLedger::open(d.path())?;
+        let a=grant()?;let b=grant()?;let c=grant()?;
+        for g in [&a,&b,&c]{l.approve_at(g,Role::Source,3)?;l.consume(g,Role::Source,4)?;}
+        l.complete(&c,Role::Source,5)?;
+        let first=l.uncertain_page(None,1)?;
+        assert_eq!(first.items.len(),1);
+        let cursor=first.next.as_deref().ok_or(Error::Integrity)?;
+        let second=l.uncertain_page(Some(cursor),1)?;
+        assert_eq!(second.items.len(),1);assert!(second.next.is_none());
+        assert_ne!(first.items[0].grant_id,second.items[0].grant_id);
+        assert!(l.uncertain_page(None,0).is_err());assert!(l.uncertain_page(Some("bad"),1).is_err());
+        assert!(l.spent_destination(&a).is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn destination_recovery_requires_live_exact_verified_content()->Result<()>{
+        let d=private_temp()?;let ld=private_temp()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let l=GrantLedger::open(ld.path())?;
+        let mut spec=grant()?.spec.clone();
+        spec.destination_root_sha256=cas.replica_root_sha256();spec.payload.sha256=sha(b"abc");
+        let g=Grant::issue(spec,true)?;
+        l.approve_at(&g,Role::Destination,3)?;l.consume(&g,Role::Destination,4)?;
+        let missing=l.review_destination_content(&mut cas,&g).await?;
+        assert_eq!(missing.observation,DestinationObservation::Missing);
+        assert!(l.apply_destination_review(&mut cas,&g,&missing,true).await.is_err());
+        let s=g.spec();
+        let limits=ai_model_store::shared::Limits{max_blob_bytes:1024,max_library_bytes:1024,free_margin_bytes:0};
+        cas.put(&s.scope,&s.key,&s.payload,s.created_ms,limits,b"abc".as_slice(),|_|true).await?;
+        let review=l.review_destination_content(&mut cas,&g).await?;
+        assert_eq!(review.observation,DestinationObservation::VerifiedLive);
+        assert!(l.apply_destination_review(&mut cas,&g,&review,false).await.is_err());
+        let mut stale=review.clone();stale.spent_ms+=1;
+        assert!(l.apply_destination_review(&mut cas,&g,&stale,true).await.is_err());
+        l.apply_destination_review(&mut cas,&g,&review,true).await?;
+        assert_eq!(l.state(g.id())?,Some(TransferState::ReconciledDestination));
+        assert!(l.complete(&g,Role::Destination,now_ms()?).is_err());
+        assert!(l.consume(&g,Role::Destination,5).is_err());
+        drop(l);
+        let l=GrantLedger::open(ld.path())?;
+        assert_eq!(l.state(g.id())?,Some(TransferState::ReconciledDestination));
+        assert!(l.uncertain_page(None,16)?.items.is_empty());Ok(())
+    }
+    #[tokio::test]
+    async fn destination_recovery_rechecks_retirement_after_review()->Result<()>{
+        let d=private_temp()?;let ld=private_temp()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let l=GrantLedger::open(ld.path())?;
+        let mut spec=grant()?.spec.clone();
+        spec.destination_root_sha256=cas.replica_root_sha256();spec.payload.sha256=sha(b"abc");
+        let g=Grant::issue(spec,true)?;let s=g.spec();
+        l.approve_at(&g,Role::Destination,3)?;l.consume(&g,Role::Destination,4)?;
+        let limits=ai_model_store::shared::Limits{max_blob_bytes:1024,max_library_bytes:1024,free_margin_bytes:0};
+        cas.put(&s.scope,&s.key,&s.payload,s.created_ms,limits,b"abc".as_slice(),|_|true).await?;
+        let review=l.review_destination_content(&mut cas,&g).await?;
+        cas.retire(&s.scope,&s.key,&s.payload,10,true).await?;
+        assert!(l.apply_destination_review(&mut cas,&g,&review,true).await.is_err());
+        assert_eq!(l.state(g.id())?,Some(TransferState::Spent));Ok(())
     }
 }

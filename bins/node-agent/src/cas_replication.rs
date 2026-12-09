@@ -4,7 +4,7 @@
 //! Call on a dedicated worker: TLS and CAS file IO are blocking.
 mod ledger;
 mod tls;
-pub use ledger::{GrantLedger,Grant,GrantSpec,Role,TransferState};
+pub use ledger::{GrantLedger,Grant,GrantSpec,Role,TransferState,DestinationObservation,DestinationReview,UncertainGrant,UncertainPage};
 pub use tls::TlsIdentity;
 use ai_model_store::{shared::{SharedCas,ReplicaDestination,Limits,Receipt},Error as CasError};
 use std::{io::{self,Read,Write},net::TcpStream,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
