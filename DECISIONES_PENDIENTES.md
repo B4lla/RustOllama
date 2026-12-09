@@ -698,3 +698,8 @@ D125–D131: preview y cierre metadata-only con ventanas UTC explícitas, latest
 ### 0.0.81 — ADR-083
 
 Perfil defensivo de manifest v1 una raíz, ASCII portable, 4096 archivos, manifest 4 MiB, límites explícitos. No normalización Unicode, multi-root, symlink, rename inferido ni adopción de legacy. Delta candidato por hash no prueba cache miss remoto. Preview overlay file-level sin apply. Test preflight local distingue bytes lógicos y receipt remoto declarado, stale por head exacto; no autorización ni ejecución. A1–A5 intactas; gates físicos y decisiones D212+ abiertas.
+
+
+### 0.0.82 — ADR-084
+
+Perfil defensivo: output opaco máx 1 MiB, límites físicos y edad máxima de inventory declarados. Exclusión por nodo mientras lease/estado activo, snapshot preexistente y no adopción de legacy; stale inicial exige opt-in explícito. Stop dual con tres evidencias host, no libera por TTL ni acepta éxito de unknown. Formato review v2/pinned v1 interno. Clock monotónico, auth, runner, redacción, outputs grandes y reconciliación de scopes retirados pendientes. A1–A5 intactas; D212+ abiertas.

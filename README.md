@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.81 · manifiestos físicos y revisión de sync/test, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.82 · ciclo de vida de pruebas distribuidas, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.82 F19d/F15a: v37 admisión de test con inputs CAS fijados, receipt y lease de memoria medida, revalidación antes de inicio/resultado, cancelación, recuperación de identidad y reconciliación de doble lease con evidencia, resultado CAS acotado y stale por head/root/profile. Cuatro tests escritos, no ejecutados; ADR-084. No runner ni transporte remoto.
 
 - 0.0.81 F04b/F08a/F19c/F19d: v36 manifiestos de una raíz portable sobre refs físicas CAS, publicación atómica de revisión+manifest+lineage y retención, delta por contenido deduplicado, preview de merge de tres vías por archivo, preflight de test sobre snapshot fijado y perfil físico con receipt remoto declarado y estado stale. Cuatro tests escritos, no ejecutados; ADR-083. Sin transferencias, apply ni ejecución de tests remotos.
 

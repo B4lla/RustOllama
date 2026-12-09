@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–36 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–37 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -107,6 +107,8 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 35, name: "delegated_question_resume", columns: &["owner_id","question_id","answer_version","answer_hash","evidence_hash","recorded_ms"] },
     TableSpec { since: 36, name: "workspace_manifest_binding", columns: &["owner_id","workspace_id","revision_id","project_id","root_id","root_revision","file_count","total_bytes","recorded_ms"] },
     TableSpec { since: 36, name: "workspace_manifest_file", columns: &["owner_id","workspace_id","revision_id","ordinal","logical_path","folded_path","scope_kind","namespace","file_ref","file_hash","bytes","executable"] },
+    TableSpec { since: 37, name: "test_managed_attempt", columns: &["owner_id","job_id","root_id","root_revision","pinned_hash","review_hash","max_inventory_age_ms","max_files","max_file_bytes","max_total_bytes","max_profile_bytes","recorded_ms"] },
+    TableSpec { since: 37, name: "test_managed_stop", columns: &["owner_id","job_id","outcome","resource_evidence","snapshot_evidence","outcome_evidence","recorded_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -634,6 +636,18 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (36, "trigger", "workspace_manifest_binding_no_delete"),
     (36, "trigger", "workspace_manifest_file_no_update"),
     (36, "trigger", "workspace_manifest_file_no_delete"),
+    (37, "table", "test_managed_attempt"),
+    (37, "trigger", "test_managed_attempt_birth"),
+    (37, "trigger", "test_managed_attempt_no_update"),
+    (37, "trigger", "test_managed_attempt_no_delete"),
+    (37, "trigger", "test_managed_event_guard"),
+    (37, "table", "test_managed_stop"),
+    (37, "trigger", "test_managed_stop_birth"),
+    (37, "trigger", "test_managed_stop_no_update"),
+    (37, "trigger", "test_managed_stop_no_delete"),
+    (37, "trigger", "test_managed_resource_release_guard"),
+    (37, "trigger", "test_managed_snapshot_release_guard"),
+    (37, "trigger", "test_managed_terminal_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

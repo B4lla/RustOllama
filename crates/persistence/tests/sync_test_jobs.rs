@@ -214,3 +214,118 @@ async fn review_remote_test_input_keeps_pinned_revision_when_primary_edits()->Te
     assert!(db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Linux,TestArch::X86_64,114,limits,100).await.is_err());
     db.close().await;Ok(())
 }
+
+async fn managed_test_fixture()->std::result::Result<(tempfile::TempDir,Instance,ProjectId,TestAttemptDraft,TestInputReview),Box<dyn Error>>{
+    use sha2::{Digest,Sha256};
+    let (dir,mut db,w,p)=fixture().await?;
+    let root=root_fence(&mut db,&p).await?;let limits=manifest_limits();
+    let a=physical_file(&mut db,&w,"a.rs","file-a",b"old",103).await?;
+    let head=db.workspace_revision_head(UID,&w).await?.ok_or(StoreError::Integrity)?;
+    let m=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"m2",&[a],104,limits,manifest_cas_limits()).await?;
+    let profile_bytes=b"reviewed profile";let profile_hash:[u8;32]=Sha256::digest(profile_bytes).into();
+    db.import_cas_bytes(UID,&PreferenceScope::Project(p.clone()),&CasObject{namespace:CasNamespace::Artifact,id:"physical-profile".into()},VerifiedBlob{hash:profile_hash,bytes:profile_bytes.len() as u64},104,false,manifest_cas_limits(),profile_bytes.as_slice(),|_|true).await?;
+    let mut pr=profile();pr.profile=ScheduleArtifact{id:"physical-profile".into(),hash:profile_hash};
+    db.append_test_profile(UID,&p,0,&pr,105).await?;
+    let mut j=job(&w,"job");j.revision_id="r2".into();db.record_test_job(UID,&p,&j,106).await?;
+    let node=db.record_node_epoch(UID,"node",0,H,"review",107,300).await?;
+    db.append_node_inventory(UID,&node,0,&InventoryDraft{boot_id:"boot".into(),hash:H,domains:vec![MemoryDomain{id:"ram".into(),kind:MemoryDomainKind::System,installed:Some(100),available:Some(100),reservable:Some(100),observation:CapacityObservation::Measured}],devices:vec![]},108).await?;
+    let mut s=snapshot(&w,&node);s.revision="r2".into();s.bytes=m.total_bytes;s.acquired_ms=109;
+    db.record_snapshot_lease(UID,&s).await?;
+    let receipt=TransferDraft{id:"receipt".into(),manifest_hash:m.snapshot.manifest_hash,bytes_received:s.bytes,status:TransferStatus::Verified,evidence_hash:H};
+    db.record_transfer_receipt(UID,&s,&receipt,110).await?;
+    let lease=ResourceReservation{id:"test-lease".into(),node,inventory:1,domain:"ram".into(),work_ref:s.work_ref.clone(),kind:ResourceKind::Test,bytes:20,acquired_ms:111,expires_ms:150};
+    let d=TestAttemptDraft{job:"job".into(),snapshot:s,transfer:receipt,root,lease,environment_hash:[8;32],os:TestOs::Linux,arch:TestArch::X86_64,max_inventory_age_ms:60,manifest_limits:limits,max_profile_bytes:100};
+    let proof=db.review_test_inputs(UID,&p,&d.job,&d.snapshot,&d.transfer,&d.root,d.os,d.arch,111,limits,100).await?;
+    Ok((dir,db,p,d,proof))
+}
+fn stop_evidence()->TestStopEvidence{TestStopEvidence{resource:[8;32],snapshot:[9;32],outcome:H}}
+#[tokio::test]
+async fn managed_test_admission_start_and_output_are_bound_to_pinned_revision()->TestResult{
+    let (dir,mut db,p,d,proof)=managed_test_fixture().await?;
+    assert!(db.reserve_test_attempt(UID,&p,&d,[8;32],false,111).await.is_err());
+    let mut stale_inventory=d.clone();stale_inventory.max_inventory_age_ms=1;
+    assert!(db.reserve_test_attempt(UID,&p,&stale_inventory,proof.digest,false,111).await.is_err());
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records.is_empty());
+    let k=db.reserve_test_attempt(UID,&p,&d,proof.digest,false,111).await?;
+    assert!(db.reserve_test_attempt(UID,&p,&d,proof.digest,false,111).await.is_err());
+    assert!(db.record_resource_release(UID,&d.lease,H,112).await.is_err());
+    assert!(db.record_snapshot_release(UID,&d.snapshot,H,112).await.is_err());
+    let mut forged=k.clone();forged.draft.lease.bytes+=1;
+    assert!(db.record_test_started(UID,&p,&forged,112).await.is_err());
+    let w=&d.snapshot.workspace;
+    let a=physical_file(&mut db,w,"a.rs","new-file",b"new",112).await?;
+    let current=db.publish_workspace_manifest(UID,&p,w,&d.root,Some(&proof.snapshot.head),"r3",false,"m3",&[a],113,d.manifest_limits,manifest_cas_limits()).await?;
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    let profile_hash=proof.profile.profile.hash;
+    let blob=dir.path().join("cas-v1/blobs").join(profile_hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
+    std::fs::write(&blob,b"tampered")?;
+    assert!(db.record_test_started(UID,&p,&k,114).await.is_err());
+    std::fs::write(&blob,b"reviewed profile")?;
+    db.record_test_started(UID,&p,&k,114).await?;
+    let output=TestOutputDraft{artifact_id:"output".into(),exit_code:0,duration_ms:2,evidence:stop_evidence()};
+    assert!(db.record_test_output(UID,&p,&k,&output,b"test output",115,manifest_cas_limits()).await.is_err());
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records[0].released_ms.is_none());
+    let hash=db.record_test_output(UID,&p,&k,&output,b"test output",116,manifest_cas_limits()).await?;
+    assert_eq!(db.list_test_jobs(UID,&p,None,10).await?.records[0].state,TestJobState::Completed);
+    assert_eq!(db.list_resource_reservations(UID,"node",None,10).await?.records[0].released_ms,Some(116));
+    assert_eq!(db.list_snapshot_leases(UID,w,None,10).await?.records[0].released_ms,Some(116));
+    assert!(db.record_test_output(UID,&p,&k,&output,b"test output",117,manifest_cas_limits()).await.is_err());
+    let result=db.read_verified_test_output(UID,&p,"job",hash,100).await?;
+    assert!(result.stale);assert_eq!(result.tested,proof.snapshot);assert_eq!(result.current,current.snapshot);assert_eq!(result.output(),b"test output");
+    assert!(db.read_verified_test_output(UID+1,&p,"job",hash,100).await.is_err());
+    db.close().await;let db=Instance::open(dir.path()).await?;
+    assert_eq!(db.read_verified_test_output(UID,&p,"job",hash,100).await?.record.exit_code,Some(0));
+    let out=dir.path().join("cas-v1/blobs").join(hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
+    std::fs::write(out,b"corrupt")?;
+    assert!(db.read_verified_test_output(UID,&p,"job",hash,100).await.is_err());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn managed_test_unknown_and_cancel_retain_both_leases_until_exact_stop()->TestResult{
+    let (dir,mut db,p,d,proof)=managed_test_fixture().await?;
+    let k=db.reserve_test_attempt(UID,&p,&d,proof.digest,false,111).await?;
+    db.record_test_started(UID,&p,&k,112).await?;
+    db.request_test_cancel(UID,&p,&k,113).await?;
+    assert!(db.record_test_started(UID,&p,&k,114).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_test_jobs(UID,&p,151,1).await?.unknown,1);
+    let recovered=db.load_test_attempt_key(UID,&p,"job",151).await?;assert_eq!(recovered,k);
+    assert!(db.load_test_attempt_key(UID+1,&p,"job",151).await.is_err());
+    assert_eq!(db.list_test_jobs(UID,&p,None,10).await?.records[0].state,TestJobState::Unknown);
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records[0].released_ms.is_none());
+    assert!(db.list_snapshot_leases(UID,&d.snapshot.workspace,None,10).await?.records[0].released_ms.is_none());
+    let output=TestOutputDraft{artifact_id:"output".into(),exit_code:0,duration_ms:1,evidence:stop_evidence()};
+    assert!(db.record_test_output(UID,&p,&k,&output,b"unexpected success",152,manifest_cas_limits()).await.is_err());
+    let mut bad=stop_evidence();bad.snapshot=[0;32];
+    assert!(db.reconcile_test_stop(UID,&p,&k,TestStop::Cancelled,bad,152).await.is_err());
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records[0].released_ms.is_none());
+    db.reconcile_test_stop(UID,&p,&recovered,TestStop::Cancelled,stop_evidence(),152).await?;
+    assert!(db.load_test_attempt_key(UID,&p,"job",153).await.is_err());
+    assert!(db.reconcile_test_stop(UID,&p,&k,TestStop::Cancelled,stop_evidence(),153).await.is_err());
+    assert_eq!(db.list_test_jobs(UID,&p,None,10).await?.records[0].state,TestJobState::Cancelled);
+    assert!(db.read_test_result(UID,&p,"job").await?.is_none());
+    assert_eq!(db.list_resource_reservations(UID,"node",None,10).await?.records[0].released_ms,Some(152));
+    assert_eq!(db.list_snapshot_leases(UID,&d.snapshot.workspace,None,10).await?.records[0].released_ms,Some(152));
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn managed_test_stale_admission_requires_explicit_review_and_nonzero_exit_is_failure()->TestResult{
+    let (_dir,mut db,p,mut d,proof)=managed_test_fixture().await?;
+    let w=&d.snapshot.workspace;
+    let a=physical_file(&mut db,w,"a.rs","new-file",b"new",111).await?;
+    db.publish_workspace_manifest(UID,&p,w,&d.root,Some(&proof.snapshot.head),"r3",false,"m3",&[a],112,d.manifest_limits,manifest_cas_limits()).await?;
+    d.lease.acquired_ms=113;
+    let newer=db.review_test_inputs(UID,&p,&d.job,&d.snapshot,&d.transfer,&d.root,d.os,d.arch,113,d.manifest_limits,100).await?;
+    assert!(newer.stale);assert_eq!(newer.pinned_digest,proof.pinned_digest);
+    assert!(db.reserve_test_attempt(UID,&p,&d,proof.digest,true,113).await.is_err());
+    assert!(db.reserve_test_attempt(UID,&p,&d,newer.digest,false,113).await.is_err());
+    let k=db.reserve_test_attempt(UID,&p,&d,newer.digest,true,113).await?;
+    db.record_test_started(UID,&p,&k,114).await?;
+    let output=TestOutputDraft{artifact_id:"output".into(),exit_code:1,duration_ms:1,evidence:stop_evidence()};
+    let hash=db.record_test_output(UID,&p,&k,&output,b"failed fixture",115,manifest_cas_limits()).await?;
+    assert_eq!(db.list_test_jobs(UID,&p,None,10).await?.records[0].state,TestJobState::Failed);
+    assert_eq!(db.read_verified_test_output(UID,&p,"job",hash,100).await?.record.exit_code,Some(1));
+    db.close().await;Ok(())
+}

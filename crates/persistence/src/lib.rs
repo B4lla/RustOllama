@@ -55,6 +55,7 @@ mod sync_metadata;
 mod workspace_manifest;
 mod test_metadata;
 mod test_input_review;
+mod test_lifecycle;
 mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
@@ -105,6 +106,7 @@ pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,Pr
 pub use workspace_manifest::{WorkspaceManifestLimits,WorkspaceFile,WorkspaceRootFence,VerifiedWorkspaceManifest,WorkspaceChangeKind,WorkspaceChange,WorkspaceDeltaPlan,OverlayDisposition,OverlayFileReview,WorkspaceOverlayReview};
 pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
 pub use test_input_review::TestInputReview;
+pub use test_lifecycle::{TestAttemptDraft,TestAttemptKey,TestStop,TestStopEvidence,TestOutputDraft,VerifiedTestOutput};
 pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
