@@ -36,3 +36,5 @@ Integrar runner local/mock y harness real, budgets en ejecución, autorización 
 cargo test --locked -p ai-agent-core --test orchestration --test delegation
 cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ```
+
+Endurecimiento: reserva ligada también a scope/parent, evidence exacta de candidato, worker, backend y quality policy; cancel individual sin detener tareas independientes; advance aplica vencimiento de reserva aun sin expire explícito, conserva slot hasta release. Tres pruebas adicionales escritas, no ejecutadas.

@@ -38,7 +38,9 @@ fn candidate(id: u64, node: u64, location: o::Location, time: u64) -> o::Candida
         estimated_ms: o::Timing { queue: 0, sync: 0, load: 0, prefill: 0, generation: time, tools: 0, verification: 0, rework: 0 } }
 }
 fn reserve(id: &str, c: &o::Candidate, fence: u8) -> o::Reservation {
-    o::Reservation { epoch: EPOCH, task: id.into(), snapshot: SNAP, candidate: c.id, node: c.node, node_epoch: c.node_epoch,
+    o::Reservation { epoch: EPOCH, scope: scope(), parent: parent(), task: id.into(), snapshot: SNAP,
+        candidate: c.id, candidate_evidence: c.evidence.clone(), node: c.node, node_epoch: c.node_epoch,
+        worker: c.worker.clone(), backend: c.backend, quality_policy: c.quality_policy,
         model_digest: c.model_digest, runtime_digest: c.runtime_digest, configuration: c.configuration,
         policy_revision: c.policy_revision, fence: [fence;32], deadline_ms: 80,
         evidence: ev(&format!("reservation-{fence}")) }
@@ -192,4 +194,45 @@ fn invalid_usage_is_not_accepted_and_physical_release_is_retained() {
     assert_eq!(c.state(&scope(),&parent(),"a"),Ok(d::State::Failed));
     assert!(c.active(&scope(),&parent()).unwrap().is_empty());
     assert!(c.aggregate(&scope(),&parent(),&["a".into()],SNAP).is_err());
+}
+
+#[test]
+fn reservation_cannot_cross_scope_parent_or_candidate_observation() {
+    let mut c = coordinator(); submit(&mut c,vec![task("a",&[])]);
+    let n = candidate(1,1,o::Location::Remote,5);
+    for case in 0..5 {
+        let mut r = reserve("a",&n,10);
+        match case {
+            0 => r.parent = RunId::parse("different").unwrap(),
+            1 => r.scope.project = Some(ProjectId::parse("other").unwrap()),
+            2 => r.candidate_evidence = ev("old-observation"),
+            3 => r.worker = "different-worker".into(),
+            _ => r.quality_policy = [11;32],
+        }
+        assert_eq!(c.start(&scope(),&parent(),"a",std::slice::from_ref(&n),rules(),r,true),Err(o::Error::Stale));
+    }
+    assert!(c.active(&scope(),&parent()).unwrap().is_empty());
+    start(&mut c,"a",&n,10);
+}
+#[test]
+fn single_task_cancel_does_not_stop_independent_work() {
+    let mut c = coordinator(); submit(&mut c,vec![task("a",&[]),task("b",&[]),task("child",&["a"])]);
+    let a = start(&mut c,"a",&candidate(1,1,o::Location::Remote,5),10);
+    let b = start(&mut c,"b",&candidate(2,2,o::Location::Remote,5),11);
+    assert_eq!(c.cancel(&scope(),&parent(),"a").unwrap(),Some(a.clone()));
+    assert_eq!(c.state(&scope(),&parent(),"child"),Ok(d::State::Blocked));
+    assert_eq!(c.state(&scope(),&parent(),"b"),Ok(d::State::Running));
+    c.report(&scope(),&parent(),release(&b,"b"),report("b")).unwrap();
+    c.confirm_stop(&scope(),&parent(),release(&a,"a"),d::Completion::Cancelled).unwrap();
+    assert!(c.active(&scope(),&parent()).unwrap().is_empty());
+}
+#[test]
+fn advance_expires_reservation_even_without_expire_call() {
+    let mut c = coordinator(); submit(&mut c,vec![task("a",&[])]);
+    let a = start(&mut c,"a",&candidate(1,1,o::Location::Remote,5),10);
+    c.advance(80).unwrap();
+    assert_eq!(c.state(&scope(),&parent(),"a"),Ok(d::State::CancelRequested));
+    assert_eq!(c.active(&scope(),&parent()).unwrap(),vec![a.clone()]);
+    assert_eq!(c.report(&scope(),&parent(),release(&a,"a"),report("a")),Err(o::Error::Stale));
+    c.confirm_stop(&scope(),&parent(),release(&a,"a"),d::Completion::Cancelled).unwrap();
 }

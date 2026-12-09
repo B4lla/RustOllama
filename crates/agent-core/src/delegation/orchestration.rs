@@ -96,11 +96,17 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reservation {
     pub epoch: Digest,
+    pub scope: Scope,
+    pub parent: RunId,
     pub task: String,
     pub snapshot: Revision,
     pub candidate: u64,
+    pub candidate_evidence: EvidenceId,
     pub node: u64,
     pub node_epoch: Digest,
+    pub worker: String,
+    pub backend: Backend,
+    pub quality_policy: Digest,
     pub model_digest: Digest,
     pub runtime_digest: Digest,
     pub configuration: Digest,
@@ -187,7 +193,19 @@ impl Coordinator {
         Ok(Self { dag, epoch, dispatches: BTreeMap::new(), reports: BTreeMap::new(),
             used_fences: BTreeSet::new(), used_evidence: BTreeSet::new() })
     }
-    pub fn advance(&mut self, now: u64) -> Result<(), Error> { Ok(self.dag.advance(now)?) }
+    pub fn advance(&mut self, now: u64) -> Result<(), Error> {
+        self.dag.advance(now)?;
+        // Fence expired reservations even when the caller uses advance
+        // rather than expire. Keep physical slots until release receipt.
+        let scope = self.dag.scope.clone();
+        let parent = self.dag.parent.clone();
+        for (id, d) in &self.dispatches {
+            if now >= d.reservation.deadline_ms && self.dag.state(&scope, &parent, id)? == State::Running {
+                self.dag.cancel(&scope, &parent, id)?;
+            }
+        }
+        Ok(())
+    }
     pub fn reserved_tokens(&self) -> u64 { self.dag.reserved_tokens() }
     pub fn state(&self, scope: &Scope, parent: &RunId, id: &str) -> Result<State, Error> {
         Ok(self.dag.state(scope, parent, id)?)
@@ -303,8 +321,11 @@ impl Coordinator {
         let c = plan.selected.ok_or(Error::NoRoute)?;
         let estimate = plan.estimated_ms.ok_or(Error::Invalid)?;
         let task = self.dag.admitted_task(scope, parent, id)?;
-        if reservation.epoch != self.epoch || reservation.task != id || reservation.snapshot != task.snapshot
-            || reservation.candidate != c.id || reservation.node != c.node || reservation.node_epoch != c.node_epoch
+        if reservation.epoch != self.epoch || &reservation.scope != scope || &reservation.parent != parent
+            || reservation.task != id || reservation.snapshot != task.snapshot
+            || reservation.candidate != c.id || reservation.candidate_evidence != c.evidence
+            || reservation.node != c.node || reservation.node_epoch != c.node_epoch
+            || reservation.worker != c.worker || reservation.backend != c.backend || reservation.quality_policy != rules.quality_policy
             || reservation.model_digest != c.model_digest || reservation.runtime_digest != c.runtime_digest
             || reservation.configuration != c.configuration || reservation.policy_revision != rules.policy_revision
             || !nonzero(reservation.fence) || self.used_fences.contains(&reservation.fence)
@@ -326,7 +347,7 @@ impl Coordinator {
     pub fn revalidate(&mut self, scope: &Scope, parent: &RunId, dispatch: &Dispatch,
         policy_revision: Digest, now: u64) -> Result<(), Error> {
         self.dag.check(scope, parent)?;
-        self.dag.advance(now)?;
+        self.advance(now)?;
         let id = &dispatch.reservation.task;
         if self.dispatches.get(id) != Some(dispatch) || self.dag.state(scope, parent, id)? != State::Running {
             return Err(Error::Stale);
@@ -345,12 +366,9 @@ impl Coordinator {
     /// trusted physical release receipt. No new job on the same node.
     pub fn expire(&mut self, scope: &Scope, parent: &RunId, now: u64) -> Result<Vec<Dispatch>, Error> {
         self.dag.check(scope, parent)?;
-        self.dag.advance(now)?;
+        self.advance(now)?;
         let mut stop = Vec::new();
         for (id, d) in &self.dispatches {
-            if now >= d.reservation.deadline_ms && self.dag.state(scope, parent, id)? == State::Running {
-                self.dag.cancel(scope, parent, id)?;
-            }
             if matches!(self.dag.state(scope, parent, id)?, State::CancelRequested | State::Unknown) {
                 stop.push(d.clone());
             }
@@ -362,6 +380,12 @@ impl Coordinator {
         if self.dispatches.get(&dispatch.reservation.task) != Some(dispatch) { return Err(Error::Stale); }
         self.dag.lost(scope, parent, &dispatch.reservation.task, &dispatch.candidate.worker)?;
         Ok(())
+    }
+    /// Cancel one task and block its dependants. Running/unknown work
+    /// keeps the original dispatch for explicit stop reconciliation.
+    pub fn cancel(&mut self, scope: &Scope, parent: &RunId, id: &str) -> Result<Option<Dispatch>, Error> {
+        self.dag.cancel(scope, parent, id)?;
+        Ok(self.dispatches.get(id).cloned())
     }
     pub fn cancel_all(&mut self, scope: &Scope, parent: &RunId) -> Result<Vec<Dispatch>, Error> {
         self.dag.cancel_all(scope, parent)?;
