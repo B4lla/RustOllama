@@ -3,7 +3,7 @@
 //! No activation, tag replay, lease transfer, removal or implicit cutover.
 use super::{SharedCas,Scope,RefKey,Namespace,Payload,Limits,Store,Error,Result,Receipt,digest,existing,require_id,MAX_ROWS};
 use serde::Serialize;
-use std::{fs::{self,File},path::PathBuf};
+use std::{collections::BTreeSet,fs::{self,File},io,path::PathBuf};
 
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct MigrationItem{pub key:RefKey,pub payload:Payload,pub source_name:String}
@@ -100,5 +100,94 @@ impl Store{
         }
         dst.put(scope,&plan_key,&plan_payload,created_ms,limits,plan_bytes.as_slice(),|n|progress(fresh.items.len(),n)).await?;
         Ok(MigrationReport{plan_sha256:plan.plan_sha256.clone(),plan_artifact:plan_key,copied,already_registered:already,source_retained:true,cutover_authorized:false})
+    }
+}
+
+
+/// Evidence of exact-scope byte verification and semantic archive, not an
+/// authentication token, physical lease or cutover permission.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct MigrationVerification {
+    pub plan_sha256:String,
+    pub scope_sha256:String,
+    pub semantic_artifact:RefKey,
+    pub semantic_payload:Payload,
+    pub checked_references:usize,
+    pub distinct_blobs:usize,
+    pub verified_bytes:u64,
+    pub source_retained:bool,
+    pub cutover_authorized:bool,
+}
+fn migration_artifact(plan:&MigrationPlan)->Result<(RefKey,Payload)>{
+    let bytes=serde_json::to_vec(plan)?;
+    Ok((RefKey{namespace:Namespace::Artifact,id:format!("migration-{}",plan.plan_sha256)},
+        Payload{sha256:digest(&bytes),bytes:bytes.len() as u64}))
+}
+async fn verify_migrated_ref(dst:&mut SharedCas,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64,
+    seen:&mut BTreeSet<String>,index:usize,progress:&mut impl FnMut(usize,u64)->bool)->Result<u64>{
+    let reference=dst.reference(scope,key).await?;
+    if reference.retired_ms.is_some()||reference.payload!=*payload||reference.created_ms!=created_ms{return Err(Error::Stale);}
+    dst.require_recovery_idle(&payload.sha256).await?;
+    if !progress(index,0){return Err(Error::Cancelled);}
+    // Check every logical reference; stream each distinct physical blob once.
+    // The exclusive cooperative root lock remains held throughout.
+    if seen.contains(&payload.sha256){return Ok(0);}
+    let path=dst.path(&payload.sha256)?;
+    if existing(&path)?.len()!=payload.bytes{return Err(Error::Integrity);}
+    let (n,hash)=super::copy_hash(File::open(path)?,io::sink(),payload.bytes,|n|progress(index,n))?;
+    if n!=payload.bytes||hash!=payload.sha256{return Err(Error::Integrity);}
+    seen.insert(hash);
+    Ok(n)
+}
+impl Store{
+    /// Verify the byte-copy plan and all its target references, including the
+    /// archived plan, before deriving a deterministic semantic archive.
+    async fn review_migration(&self,dst:&mut SharedCas,scope:&Scope,plan:&MigrationPlan,created_ms:u64,
+        progress:&mut impl FnMut(usize,u64)->bool)->Result<(MigrationVerification,Vec<u8>,BTreeSet<String>)>{
+        if self.root.starts_with(&dst.root)||dst.root.starts_with(&self.root){return Err(Error::UnsafePath);}
+        let scope_sha256=digest(scope.key()?.as_bytes());
+        let snapshot=self.semantic_migration_preview(plan)?;
+        let (plan_key,plan_payload)=migration_artifact(plan)?;
+        let mut seen=BTreeSet::new();
+        let mut verified_bytes=0u64;
+        for (index,item) in plan.items.iter().enumerate(){
+            let n=verify_migrated_ref(dst,scope,&item.key,&item.payload,created_ms,&mut seen,index,progress).await?;
+            verified_bytes=verified_bytes.checked_add(n).ok_or(Error::Limit)?;
+        }
+        let n=verify_migrated_ref(dst,scope,&plan_key,&plan_payload,created_ms,&mut seen,plan.items.len(),progress).await?;
+        verified_bytes=verified_bytes.checked_add(n).ok_or(Error::Limit)?;
+        // Canonical BTreeMap/BTreeSet ordering is inherited from the verified
+        // legacy replay. This archive preserves history; it activates nothing.
+        let bytes=serde_json::to_vec(&("rust-ai-cas-migration-semantics-v1",&plan.plan_sha256,
+            &scope_sha256,created_ms,&snapshot))?;
+        let semantic_payload=Payload{sha256:digest(&bytes),bytes:bytes.len() as u64};
+        let semantic_artifact=RefKey{namespace:Namespace::Artifact,id:format!("migration-semantics-{}",plan.plan_sha256)};
+        let report=MigrationVerification{plan_sha256:plan.plan_sha256.clone(),scope_sha256,
+            semantic_artifact,semantic_payload,checked_references:plan.items.len()+1,
+            distinct_blobs:seen.len(),verified_bytes,source_retained:true,cutover_authorized:false};
+        Ok((report,bytes,seen))
+    }
+    /// Explicit, restartable archive of the verified tag lineage, pins, holds
+    /// and retained manifest set. No legacy data is altered, no tags activated.
+    pub async fn archive_shared_semantics(&self,dst:&mut SharedCas,scope:&Scope,plan:&MigrationPlan,
+        created_ms:u64,limits:Limits,confirmed:bool,mut progress:impl FnMut(usize,u64)->bool)->Result<MigrationVerification>{
+        if !confirmed{return Err(Error::State);}
+        let (report,bytes,_)=self.review_migration(dst,scope,plan,created_ms,&mut progress).await?;
+        dst.put(scope,&report.semantic_artifact,&report.semantic_payload,created_ms,limits,bytes.as_slice(),
+            |n|progress(plan.items.len()+1,n)).await?;
+        // Do not return an observation based solely on a successful put.
+        self.verify_shared_migration(dst,scope,plan,created_ms,progress).await
+    }
+    /// Read-only revalidation of the entire copy and semantic archive.
+    /// Missing, retired, changed or quarantined references fail closed.
+    pub async fn verify_shared_migration(&self,dst:&mut SharedCas,scope:&Scope,plan:&MigrationPlan,
+        created_ms:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<MigrationVerification>{
+        let (mut report,_,mut seen)=self.review_migration(dst,scope,plan,created_ms,&mut progress).await?;
+        let n=verify_migrated_ref(dst,scope,&report.semantic_artifact,&report.semantic_payload,created_ms,
+            &mut seen,plan.items.len()+1,&mut progress).await?;
+        report.checked_references+=1;
+        report.distinct_blobs=seen.len();
+        report.verified_bytes=report.verified_bytes.checked_add(n).ok_or(Error::Limit)?;
+        Ok(report)
     }
 }

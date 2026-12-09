@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 verificación de migración CAS (ADR-069): comprobación exact-scope de referencias vivas, timestamp y contenido SHA-256, deduplicación de lectura física, cancelación, archivo determinista de semántica legacy (tags/linaje, pins, holds y retenidos) después de revisar copia completa; revalidación independiente y reintento sin activar ni borrar. 3 pruebas Rust escritas, no ejecutadas.
+- [ ] F03 residual: activación semántica y cutover con política autorizada, GC de registrados/tombstones, autenticación, leases físicas, backup cifrado y aceptación F00/F01/F02. Archivo no es activación ni credencial. Ver `docs/evidence/f03-migration-verification/closure.md`.
+
 - [x] F03 recuperación CAS lab (ADR-068): SQLite v3, journal de intención/estado, reparación explícita de blob registrado con bytes verificados, cuarentena preservada, protocolo huérfano no registrado con grace previa, restore/purge separados, reconciliación por observaciones y bloqueo de nuevas referencias/leases/reservas durante operación. 7 pruebas Rust nuevas escritas, no ejecutadas.
 - [ ] F03 residual: sweep de blobs registrados retirados con tombstones compatibles con historial, recuperación física/ACL validada, autenticación del operador, migración semántica aplicada y cutover, backup. Ver `docs/evidence/f03-cas-recovery/closure.md`.
 

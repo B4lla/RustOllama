@@ -648,3 +648,7 @@ D27/D28: schema lab v2, upgrade explícito desde v1 sin inferir antigüedad. Res
 ### F03 — ADR-068: recuperación CAS lab
 
 D27/D28: journal v3 intención antes de efectos, reparación de ref viva por operador local con no-holds y hash/tamaño exactos, conservar copia dañada, bloquear nuevas refs/leases/reservas de hash activo. Cuarentena reversible de huérfano nunca registrado sólo tras dry-run 24h exacto; purge separado con intención persistida antes de unlink, no secure erase. Reconciliación explícita de estados y fingerprints; sin automatismo. Registrados retirados no se purgan: falta representación de tombstone físico compatible con refs históricas y política de reintroducción. Staging de recuperación cuenta en cuota; no limpieza automática de evidencia. Pendiente ACL/crash/OS, auth operador, migración semántica/cutover y F01/F02. A1–A5 intactas.
+
+## F03 — Verificación de migración (ADR-069)
+
+D27/D28: el archivo semántico conserva el replay de origen bajo un scope seleccionado; no autoriza activar tags/pins/holds ni cambiar el origen. Falta política de colisiones, ownership, cutover, GC de registrados, autenticidad, backup y validación física. Sin decisiones nuevas de producto.

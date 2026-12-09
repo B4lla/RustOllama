@@ -526,6 +526,69 @@ mod shared_cas_tests{
         assert_eq!(src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?.already_registered,4);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn migration_semantics_archive_is_explicit_complete_and_restartable()->Test{
+        use ai_model_store::catalog::Change;
+        let old=setup()?;let new=setup()?;let file=model(old.path())?;let src=Store::open(old.path())?;
+        let m=src.import(&file,None,None,limits(), |_|true)?;
+        src.tag("legacy",&m.manifest_sha256)?;
+        src.change_reference(&src.reference_summary()?.head,Change::Pin{key:"p".into(),manifest:m.manifest_sha256.clone()})?;
+        src.change_reference(&src.reference_summary()?.head,Change::Hold{key:"h".into(),manifest:m.manifest_sha256.clone()})?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");
+        let mut dst=SharedCas::initialize(new.path()).await?;
+        assert!(matches!(src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),false,|_,_|true).await,Err(Error::State)));
+        assert!(src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await.is_err());
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&plan,10,|_,_|true).await,Err(Error::Missing)));
+        let report=src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        assert_eq!(report.checked_references,plan.items.len()+2);
+        assert!(report.source_retained&&!report.cutover_authorized);
+        let mut bytes=Vec::new();dst.read_verified(&s,&report.semantic_artifact).await?.read_to_end(&mut bytes)?;
+        let record:serde_json::Value=serde_json::from_slice(&bytes)?;
+        assert_eq!(record[4]["pins"]["p"],m.manifest_sha256.as_str());
+        assert_eq!(record[4]["holds"]["h"],m.manifest_sha256.as_str());
+        assert_eq!(record[4]["tags"]["legacy"][0]["manifest"],m.manifest_sha256.as_str());
+        dst.close().await?;let mut dst=SharedCas::open(new.path()).await?;
+        assert_eq!(src.verify_shared_migration(&mut dst,&s,&plan,10,|_,_|true).await?,report);
+        assert_eq!(src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?,report);
+        assert_eq!(src.resolve_tag("legacy")?,m.manifest_sha256);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn migration_verification_rejects_wrong_scope_time_drift_and_retirement()->Test{
+        let old=setup()?;let new=setup()?;let file=model(old.path())?;let src=Store::open(old.path())?;
+        let m=src.import(&file,None,None,limits(), |_|true)?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let report=src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        assert!(matches!(src.verify_shared_migration(&mut dst,&scope("b"),&plan,10,|_,_|true).await,Err(Error::Missing)));
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&plan,11,|_,_|true).await,Err(Error::Stale)));
+        let mut altered=plan.clone();altered.omitted_staging_bytes+=1;
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&altered,10,|_,_|true).await,Err(Error::Stale)));
+        dst.retire(&s,&report.semantic_artifact,&report.semantic_payload,11,true).await?;
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&plan,10,|_,_|true).await,Err(Error::Stale)));
+        assert!(src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await.is_err());
+        src.tag("later",&m.manifest_sha256)?;
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&plan,10,|_,_|true).await,Err(Error::Stale)));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn migration_verification_checks_bytes_and_cancels_without_archive()->Test{
+        let old=setup()?;let new=setup()?;let file=model(old.path())?;let src=Store::open(old.path())?;
+        src.import(&file,None,None,limits(), |_|true)?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        assert!(matches!(src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,n|n==0).await,Err(Error::Cancelled)));
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&plan,10,|_,_|true).await,Err(Error::Missing)));
+        let report=src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let hash=&report.semantic_payload.sha256;
+        let path=new.path().join("blobs").join(&hash[..2]).join(hash);
+        let mut bytes=fs::read(&path)?;bytes[0]^=1;fs::write(&path,bytes)?;
+        assert!(matches!(src.verify_shared_migration(&mut dst,&s,&plan,10,|_,_|true).await,Err(Error::Integrity)));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

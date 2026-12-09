@@ -13,7 +13,7 @@ mod maintenance;
 mod recovery;
 pub use recovery::{Operation,OperationKind,Phase,RecoveryPage};
 pub use maintenance::{Reservation,ReservationUsage,CleanupPlan,CleanupCandidate,CandidateKind,GRACE_MS};
-pub use migration::{MigrationPlan,MigrationItem,MigrationReport};
+pub use migration::{MigrationPlan,MigrationItem,MigrationReport,MigrationVerification};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");
 const APP:i64=1380143937;

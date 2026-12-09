@@ -32,6 +32,8 @@ F03 mantenimiento CAS (ADR-067): 7 pruebas Rust nuevas escritas, no ejecutadas. 
 
 F03 recuperación CAS (ADR-068): 7 pruebas Rust escritas, no ejecutadas. SQLite lab v3, reparación y cuarentena/purge de huérfanos no registrados; no GC automático ni producto.
 
+F03 verificación de migración (ADR-069): 3 pruebas Rust escritas, no ejecutadas. Sin nuevo esquema, dependencias, activación semántica ni cutover.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

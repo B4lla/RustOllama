@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Verificación de migración CAS F03 (laboratorio) | Revalidación de referencias exact-scope y bytes, archivo semántico determinista y verificación independiente | 3 pruebas Rust escritas, no ejecutadas; sin activación, cutover, autenticación ni lease física |
 | Presentación F16 (laboratorio) | Listado, detalle, calendario, formulario RRULE/DST, revisión de acciones, historial y aviso genérico | 8 Rust escritas, no ejecutadas; sin render gráfico, IPC o notificación OS |
 | Mantenimiento F16 (laboratorio) | Renovación por evento, archivo lógico paginado, cuota lógica de admisión | 8 Rust escritas, no ejecutadas; sin poda, timer o archivo autenticado |
 | Metadatos F16 normalizados (laboratorio) | SQLite lab v3, calendario/linaje/control/grants/shared, eventos y detalle, baseline y paginación | 5 Rust y 3 SQL escritas, no ejecutadas; sin retención, autenticidad o DB producto |
