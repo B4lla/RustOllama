@@ -83,3 +83,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
 
 Endurecimiento: incarnation local monotónica del mirror incluida en stage/lease, no durable; abort/expiry/revoke mantienen stage incierta hasta reconciliación exacta de publicación y cleanup, ocultan head y bloquean nuevas etapas/pins. ResultView distingue head del mirror y head autoritativo suministrado por host; sin fuente actual conocida no certifica revisión. Tres pruebas adicionales escritas, no ejecutadas. El host debe autenticar y obtener la revisión autoritativa en el momento de consulta y reconciliar durablemente tras reinicio.
+
+F19b RemoteRunner: integración lógica del Harness real con control, supervisor y pin de Mirror, local-only read/search, modelo/backend exacto, límites y cleanup. 11 pruebas escritas, no ejecutadas; sin runtime/red/OS enforcement.
