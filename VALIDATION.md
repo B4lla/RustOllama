@@ -64,6 +64,8 @@ F03 consumidor Windows ai-daemon (ADR-083): feature windows-cas-backup-lab con k
 
 F03 Linux y rotación reversible (ADR-084): 2 Rust escritas, no ejecutadas. Secret Service requiere sesión D-Bus/servicio y dependencias de sistema; no fallback. Retirada mediante rename cooperativo no libera disco, no revoca claves; Windows rename bajo lock pendiente. CAS v10/F01 v12 intactos.
 
+F03 purga local y cápsula de clave (ADR-085): 2 Rust escritas, no ejecutadas; intent/receipt y AEAD reutilizados, sin operación real ni borrado seguro. Pendiente crash/ACL, inventario externo y custodia independiente. CAS v10/F01 v12 intactos.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

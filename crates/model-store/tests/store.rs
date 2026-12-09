@@ -1823,6 +1823,67 @@ mod shared_cas_tests{
         assert!(journal.view()?.runs.iter().all(|r|matches!(&r.state,BackupRunState::Verified{..})));Ok(())
     }
 
+
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_managed_purge_requires_archive_and_preserves_receipts()->Test{
+        use ai_model_store::shared::{BackupManager,BackupJournal,BackupPolicySettings,BackupSchedule,ManagedBackupMode};
+        let d=setup()?;let jr=setup()?;let mr=setup()?;let parent=setup()?;let scratch=setup()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let journal=BackupJournal::open(jr.path())?;
+        let manager=BackupManager::open(mr.path())?;let mut broker=FixtureBackupBroker;
+        let settings=BackupPolicySettings{schedule:BackupSchedule{enabled:true,minute_utc:0},active_key_id:"old".into(),
+            max_plaintext_bytes:32*1024*1024,free_margin_bytes:0,plaintext_scratch_authorized:true};
+        let p=manager.configure(&cas,&journal,parent.path(),scratch.path(),None,settings,1,true)?;
+        let day=86_400_000;
+        for i in 0..10_u64{
+            manager.dispatch(&mut cas,&journal,parent.path(),scratch.path(),&p,&journal.view()?,ManagedBackupMode::Full,
+                &mut broker,i*day+2,||i*day+3,true,|_,_|true).await?;
+        }
+        let at=10*day;
+        let review=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],at,|_,_|true)?;
+        let bundle=review.plan.candidates.first().ok_or("candidate")?.clone();
+        assert!(manager.preview_backup_purge(&cas,&journal,parent.path(),scratch.path(),&p,&review,&bundle,&mut broker,&[],|_,_|true).is_err());
+        manager.archive_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&bundle,&mut broker,&[],true,|_,_|true)?;
+        let holds=[bundle.clone()];
+        let held=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&holds,at,|_,_|true)?;
+        assert!(manager.preview_backup_purge(&cas,&journal,parent.path(),scratch.path(),&p,&held,&bundle,&mut broker,&holds,|_,_|true).is_err());
+        let review=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],at,|_,_|true)?;
+        let plan=manager.preview_backup_purge(&cas,&journal,parent.path(),scratch.path(),&p,&review,&bundle,&mut broker,&[],|_,_|true)?;
+        assert!(plan.total_bytes>0);
+        let before=journal.view()?;
+        assert!(manager.purge_archived_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&plan,&mut broker,&[],at,false,|_,_|true).is_err());
+        let receipt=manager.purge_archived_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&plan,&mut broker,&[],at,true,|_,_|true)?;
+        assert!(!receipt.secure_erasure_claimed);assert_eq!(journal.view()?,before);
+        assert!(!parent.path().join(format!("retired-{}",plan.run_id)).exists());
+        drop(manager);let manager=BackupManager::open(mr.path())?;
+        let after=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],at,|_,_|true)?;
+        assert_eq!(after.purged_bundles,vec![bundle]);assert!(manager.pending_backup_purge()?.is_none());
+        assert_eq!(manager.resume_backup_purge(&cas,&journal,parent.path(),scratch.path(),&p,&plan,at,true,|_,_|true)?,receipt);
+        assert!(manager.review_key_dependency(&journal,&p,"old")?.required_by_journal);Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_key_recovery_capsule_authenticates_and_restores_opaque_key()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let d=setup()?;let bundle=setup()?;let capsule=setup()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let key=BackupKey::from_key_material("backup-key",Zeroizing::new([7;32]))?;
+        let wrap=BackupKey::from_key_material("offline-key",Zeroizing::new([8;32]))?;
+        let wrong=BackupKey::from_key_material("offline-key",Zeroizing::new([9;32]))?;
+        let plan=cas.preview_backup(1,32*1024*1024,|_,_|true).await?;
+        cas.export_encrypted_backup(bundle.path(),&plan,&key,32*1024*1024,0,true,|_,_|true).await?;
+        assert!(key.export_recovery_capsule(capsule.path(),&wrap,false).is_err());
+        assert!(key.export_recovery_capsule(capsule.path(),&key,true).is_err());
+        let receipt=key.export_recovery_capsule(capsule.path(),&wrap,true)?;
+        drop(key);
+        assert!(!receipt.key_material_exposed);
+        assert!(BackupKey::recover_capsule(capsule.path(),&wrong,&receipt,true).is_err());
+        let recovered=BackupKey::recover_capsule(capsule.path(),&wrap,&receipt,true)?;
+        assert_eq!(SharedCas::verify_encrypted_backup(bundle.path(),&recovered,32*1024*1024,|_,_|true)?.logical_plan_sha256,plan.plan_sha256);
+        let path=capsule.path().join("recovery.enc");let mut raw=fs::read(&path)?;raw[35]^=1;fs::write(path,raw)?;
+        assert!(BackupKey::recover_capsule(capsule.path(),&wrap,&receipt,true).is_err());Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

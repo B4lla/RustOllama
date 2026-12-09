@@ -712,3 +712,7 @@ D17/A4: feature Windows explícita, keyring =3.6.3 windows-native, clave aleator
 ## F03 — Secret Service y rotación reversible (ADR-084)
 
 D17/A4: Linux usa keyring 3.6.3 sync-secret-service+crypto-rust, sesión D-Bus y servicio del usuario, no fallback headless ni export. Rotación retira candidatos verificados mediante rename reversible en el mismo parent, no borra bytes, conserva recibos y todas las claves, base activa no puede retirarse si depende un delta activo. Reactivar base antes del delta; límites de inventario se mantienen. Review exacto y confirmación explícita, CLI review 5 minutos. No liberar espacio ni destruir claves hasta contrato de purge, autoridad y recuperación aprobados; no asumir permisos de servicio ni ACL. A1–A5 intactos.
+
+## F03 — Purga y recuperación de claves (ADR-085)
+
+D17/A4: purga manual de un archivado, sólo inventario cifrado verificado y sin hold/dependientes supervivientes, intent durable antes del primer unlink y receipt después de ausencia, máximo 128 objetos; resume exacto conserva historial y bloquea operaciones ordinarias durante intent. No secure erase ni borrado automático. Cápsula AEAD con ID y wrapping key independiente de 256 bits aportada por host; recuperación sólo a BackupKey opaca en memoria, no export plaintext ni overwrite OS. Conservación de claves históricas aun tras purge, revocación depende de autoridad sobre copias externas. No introducir password KDF ni método de recuperación sin decisión. UI/CLI y pruebas de crash/ACL/crypto pendientes. A1–A5 intactos.

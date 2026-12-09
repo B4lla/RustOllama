@@ -15,8 +15,8 @@ pub struct KeyDependencyReview{
     pub direct_runs:Vec<String>,pub dependent_runs:Vec<String>,
     pub required_by_journal:bool,pub destruction_authorized:bool,
 }
-fn retired_name(run:&str)->Result<String>{require_id(run)?;Ok(format!("retired-{run}"))}
-fn present(path:&Path)->Result<bool>{
+pub(super) fn retired_name(run:&str)->Result<String>{require_id(run)?;Ok(format!("retired-{run}"))}
+pub(super) fn present(path:&Path)->Result<bool>{
     match fs::symlink_metadata(path){
         Ok(_)=>{private_dir(path)?;Ok(true)},
         Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),
@@ -33,7 +33,7 @@ pub(super) fn locate(parent:&Path,run:&str)->Result<(String,PathBuf,bool)>{
         _=>Err(Error::Missing),
     }
 }
-fn run_for<'a>(v:&'a BackupJournalView,root:&str,bundle:&str)->Result<&'a BackupRun>{
+pub(super) fn run_for<'a>(v:&'a BackupJournalView,root:&str,bundle:&str)->Result<&'a BackupRun>{
     require_id(bundle)?;
     let mut found=v.runs.iter().filter(|r|r.source_root_sha256==root&&matches!(&r.state,
         BackupRunState::Verified{bundle_id,..} if bundle_id==bundle));
@@ -74,7 +74,8 @@ impl BackupManager{
         let v=journal.view()?;let r=run_for(&v,&p.source_root_sha256,bundle)?;
         for other in &v.runs{
             if other.source_root_sha256==p.source_root_sha256&&matches!(&other.state,BackupRunState::Verified{base_bundle_id:Some(b),..} if b==bundle){
-                if !locate(&parent,&other.run_id)?.2{return Err(Error::Busy);}
+                if let Some(state)=purge::records(self)?.get(&other.run_id){purge::validate_completed(state,other,&parent)?;}
+                else if !locate(&parent,&other.run_id)?.2{return Err(Error::Busy);}
             }
         }
         let (_,src,archived)=locate(&parent,&r.run_id)?;

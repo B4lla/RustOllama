@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-085, F03 laboratorio sin ejecución:** purga explícita y recuperable de backups archivados con dependencias protegidas e historial conservado; cápsula cifrada de recuperación de clave. No revocación, secure erase ni CLI. Ver `docs/evidence/f03-backup-purge/closure.md`.
+
 - **ADR-084, F03 laboratorio sin ejecución:** daemon Linux opt-in Secret Service, CLI compartida Windows/Linux, rotación reversible de backups verificados y revisión de dependencias de claves. No purge ni revocación. Ver `docs/evidence/f03-backup-rotation/closure.md`.
 
 - **ADR-083, F03 laboratorio sin ejecución:** consumidor ai-daemon Windows `windows-cas-backup-lab`, broker de credenciales Windows, configuración/step/recover y servicio foreground cifrado full por slot con cancelación cooperativa. Ver `docs/evidence/f03-daemon-backup/closure.md`.

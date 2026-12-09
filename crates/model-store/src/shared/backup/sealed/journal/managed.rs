@@ -44,11 +44,12 @@ pub struct ManagedBackupReceipt{
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct ManagedRetentionReview{
     pub policy_sha256:String,pub journal_head:Option<String>,pub verified_bundles:usize,
-    pub archived_bundles:Vec<String>,pub reviewed_ms:u64,pub review_sha256:String,
+    pub archived_bundles:Vec<String>,pub purged_bundles:Vec<String>,pub reviewed_ms:u64,pub review_sha256:String,
     pub plan:RetentionPlan,pub required_key_ids:Vec<String>,pub deletion_authorized:bool,
 }
 pub struct BackupManager{root:PathBuf,_lock:File}
 pub(in crate::shared) mod rotation;
+pub(in crate::shared) mod purge;
 fn root_hash(p:&Path)->String{digest(p.as_os_str().as_encoded_bytes())}
 fn path(p:&Path)->Result<PathBuf>{private_dir(p)?;Ok(p.canonicalize()?)}
 fn key(broker:&mut impl BackupKeyBroker,id:&str,purpose:BackupKeyPurpose)->Result<BackupKey>{
@@ -132,7 +133,8 @@ impl BackupManager{
                 if intents.len()>=MAX_INTENTS{return Err(Error::Limit);}
                 let i:Intent=read(&e.path())?;valid_intent(&i)?;
                 if n!=intent_name(&i.run_id)?{return Err(Error::Integrity);}intents.push(i);
-            }else{return Err(Error::UnsafePath);}
+            }else if purge::record_name(&n){continue;}
+            else{return Err(Error::UnsafePath);}
         }
         let mut previous:Option<ManagedBackupPolicy>=None;let mut hashes=BTreeSet::new();
         for (n,name) in policies.into_iter().enumerate(){
@@ -149,6 +151,9 @@ impl BackupManager{
                 return Err(Error::Integrity);
             }
         }
+        for state in purge::records(self)?.values(){
+            if !hashes.contains(&state.plan.policy_sha256)||previous.as_ref().is_none_or(|p|p.source_root_sha256!=state.plan.source_root_sha256){return Err(Error::Integrity);}
+        }
         Ok(previous)
     }
     /// Change schedule/active encryption key/limits explicitly. Historical
@@ -158,7 +163,7 @@ impl BackupManager{
         expected:Option<&ManagedBackupPolicy>,settings:BackupPolicySettings,at:u64,confirmed:bool)->Result<ManagedBackupPolicy>{
         if !confirmed{return Err(Error::State);}
         let parent=path(parent)?;let scratch=path(scratch)?;roots(self,source,journal,&parent,&scratch)?;
-        if journal.view()?.active.is_some(){return Err(Error::Busy);}
+        if journal.view()?.active.is_some()||purge::records(self)?.values().any(|s|s.receipt.is_none()){return Err(Error::Busy);}
         let old=self.policy()?;
         if old.as_ref()!=expected{return Err(Error::Stale);}
         let revision=old.as_ref().map_or(1,|p|p.revision+1);
@@ -171,6 +176,11 @@ impl BackupManager{
         if self.policy()?.as_ref()!=Some(&p){return Err(Error::Integrity);}Ok(p)
     }
     fn check(&self,source:&SharedCas,journal:&BackupJournal,parent:&Path,scratch:&Path,p:&ManagedBackupPolicy)->Result<()>{
+        self.check_binding(source,journal,parent,scratch,p)?;
+        if purge::records(self)?.values().any(|s|s.receipt.is_none()){return Err(Error::Busy);}
+        Ok(())
+    }
+    fn check_binding(&self,source:&SharedCas,journal:&BackupJournal,parent:&Path,scratch:&Path,p:&ManagedBackupPolicy)->Result<()>{
         roots(self,source,journal,parent,scratch)?;
         if self.policy()?.as_ref()!=Some(p)||p.source_root_sha256!=root_hash(&source.root)||p.backup_parent_sha256!=root_hash(parent)||
             p.scratch_sha256!=root_hash(scratch)||p.journal_sha256!=root_hash(&journal.root){return Err(Error::Stale);}
@@ -193,6 +203,7 @@ impl BackupManager{
     }
     fn base_run<'a>(&self,v:&'a BackupJournalView,source:&str,id:&str)->Result<&'a BackupRun>{
         require_id(id)?;
+        if purge::records(self)?.contains_key(id){return Err(Error::State);}
         let r=v.runs.iter().find(|r|r.run_id==id&&r.source_root_sha256==source).ok_or(Error::Missing)?;
         let i=self.intent(id)?;
         if i.mode!=ManagedBackupMode::Full||i.key_id!=r.key_id||i.source_root_sha256!=source{return Err(Error::State);}
@@ -305,7 +316,8 @@ impl BackupManager{
     fn review_retention_locked(&self,journal:&BackupJournal,parent:&Path,p:&ManagedBackupPolicy,
         broker:&mut impl BackupKeyBroker,manual_holds:&[String],now:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<ManagedRetentionReview>{
         let v=journal.view()?;if v.active.is_some(){return Err(Error::Busy);}
-        let mut known=BTreeSet::new();let mut entries=Vec::new();let mut archived_bundles=Vec::new();
+        let mut known=BTreeSet::new();let mut entries=Vec::new();let mut archived_bundles=Vec::new();let mut purged_bundles=Vec::new();
+        let mut purges=purge::records(self)?;
         let mut all_ids=BTreeSet::new();
         let held:BTreeSet<&str>=manual_holds.iter().map(String::as_str).collect();
         if held.len()!=manual_holds.len()||held.len()>512{return Err(Error::Limit);}
@@ -313,6 +325,10 @@ impl BackupManager{
             let BackupRunState::Verified{bundle_id,logical_sha256,base_bundle_id,base_key_id,capture_ms}=&r.state else{continue;};
             let intent=self.intent(&r.run_id)?;
             if intent.logical_sha256!=*logical_sha256||intent.key_id!=r.key_id||intent.recorded_ms!=*capture_ms{return Err(Error::Integrity);}
+            if let Some(state)=purges.remove(&r.run_id){
+                purge::validate_completed(&state,r,parent)?;
+                purged_bundles.push(bundle_id.clone());continue;
+            }
             let (name,bundle,archived)=rotation::locate(parent,&r.run_id)?;
             let k=key(broker,&r.key_id,BackupKeyPurpose::Read)?;
             match &intent.mode{
@@ -344,14 +360,14 @@ impl BackupManager{
             if name=="shared-cas.lock"{existing(&e.path())?;continue;}
             private_dir(&e.path())?;if !known.remove(&name){return Err(Error::State);}
         }
-        if !known.is_empty()||manual_holds.iter().any(|id|!all_ids.contains(id)){return Err(Error::Missing);}
+        if !purges.is_empty()||!known.is_empty()||manual_holds.iter().any(|id|!all_ids.contains(id)){return Err(Error::Missing);}
         if entries.is_empty(){return Err(Error::State);}
-        archived_bundles.sort();
+        archived_bundles.sort();purged_bundles.sort();
         let plan=retention_preview(&entries,now)?;
         let mut required=journal.required_key_ids()?;
         if !required.contains(&p.settings.active_key_id){required.push(p.settings.active_key_id.clone());required.sort();}
-        let review_sha256=digest(&serde_json::to_vec(&("rust-ai-managed-retention-v2",&p.policy_sha256,&v.head,now,&plan,&archived_bundles,&required))?);
-        Ok(ManagedRetentionReview{policy_sha256:p.policy_sha256.clone(),journal_head:v.head,verified_bundles:entries.len(),archived_bundles,reviewed_ms:now,review_sha256,
+        let review_sha256=digest(&serde_json::to_vec(&("rust-ai-managed-retention-v3",&p.policy_sha256,&v.head,now,&plan,&archived_bundles,&purged_bundles,&required,&held))?);
+        Ok(ManagedRetentionReview{policy_sha256:p.policy_sha256.clone(),journal_head:v.head,verified_bundles:entries.len(),archived_bundles,purged_bundles,reviewed_ms:now,review_sha256,
             plan,required_key_ids:required,deletion_authorized:false})
     }
 }
