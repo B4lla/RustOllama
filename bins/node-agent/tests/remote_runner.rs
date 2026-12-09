@@ -66,7 +66,7 @@ fn ready(x:&mut r::Runner,c:&mut control::Coordinator,m:&mut s::Mirror,start:&r:
         evidence:[27;32],process_and_isolation_verified:true},l).unwrap();
 }
 fn cleanup(start:&r::Start)->r::Cleanup{
-    r::Cleanup{start:start.clone(),evidence:[28;32],pin_release:release(start.lease.clone()),
+    r::Cleanup{start:start.clone(),process:Some([26;32]),evidence:[28;32],pin_release:release(start.lease.clone()),
         tree_absent:true,reservation_released:true,effects_resolved:true}
 }
 fn complete(x:&mut r::Runner,c:&mut control::Coordinator,m:&mut s::Mirror,start:&r::Start,l:&r::Live){
@@ -77,10 +77,11 @@ fn complete(x:&mut r::Runner,c:&mut control::Coordinator,m:&mut s::Mirror,start:
 fn actual_harness_finishes_only_after_release(){
     let (mut x,mut c,mut m,rev,j,l)=fixture();let s=start(&mut x,&mut c,&mut m,&rev,&j,&l);
     ready(&mut x,&mut c,&mut m,&s,&l);complete(&mut x,&mut c,&mut m,&s,&l);
+    x.prepare_completion(6,&mut c,&mut m,&s,&l,[31;32]).unwrap();
     let mut bad=cleanup(&s);bad.tree_absent=false;
-    assert!(matches!(x.finish(7,&mut c,&mut m,bad,Some(&l)),Err(r::Error::Evidence)));
+    assert!(matches!(x.finish(7,&mut c,&mut m,bad),Err(r::Error::Evidence)));
     assert_eq!(m.held(),vec![s.lease.clone()]);
-    let record=x.finish(7,&mut c,&mut m,cleanup(&s),Some(&l)).unwrap();
+    let record=x.finish(7,&mut c,&mut m,cleanup(&s)).unwrap();
     assert_eq!(record.final_state,RunState::Completed);assert_eq!(record.text.as_deref(),Some("local result"));
     assert_eq!(record.confirmed_tokens,15);assert!(record.result_sha256.is_some());assert!(m.held().is_empty());
     assert!(x.status().is_none());
@@ -107,7 +108,8 @@ fn effective_backend_mismatch_quarantines_start(){
     assert_eq!(x.ready(4,&mut c,&mut m,r::Ready{start:s.clone(),process:[26;32],effective_model:model,
         evidence:[27;32],process_and_isolation_verified:true},&l),Err(r::Error::Evidence));
     assert_eq!(x.status().unwrap().phase,r::Phase::Unknown);
-    let out=x.finish(5,&mut c,&mut m,cleanup(&s),None).unwrap();
+    let mut receipt=cleanup(&s);receipt.process=None;
+    let out=x.finish(5,&mut c,&mut m,receipt).unwrap();
     assert_eq!(out.final_state,RunState::Interrupted);assert!(out.text.is_none());
 }
 #[test]
@@ -126,8 +128,10 @@ fn read_tool_runs_through_actual_harness_and_broker(){
     assert_eq!(x.observe(7,&mut c,&mut m,rec,&l),Err(r::Error::Stale));
     let t=x.begin_model(8,&mut c,&mut m,&s,&l,10,10).unwrap();
     x.submit_model(9,&mut c,&mut m,&t,&l,Some(Usage{prompt_tokens:10,output_tokens:5}),Proposal::Final("review")).unwrap();
-    let out=x.finish(10,&mut c,&mut m,cleanup(&s),Some(&l)).unwrap();
+    x.prepare_completion(9,&mut c,&mut m,&s,&l,[31;32]).unwrap();
+    let out=x.finish(10,&mut c,&mut m,cleanup(&s)).unwrap();
     assert_eq!(out.confirmed_tokens,30);assert_eq!(out.tool_evidence.len(),1);
+    assert_eq!(out.artifacts[0].result_sha256,[30;32]);assert_eq!(out.artifacts[0].bytes,5);
 }
 #[test]
 fn deadline_or_disconnect_suppresses_late_success(){
@@ -135,7 +139,7 @@ fn deadline_or_disconnect_suppresses_late_success(){
     ready(&mut x,&mut c,&mut m,&s,&l);complete(&mut x,&mut c,&mut m,&s,&l);
     c.disconnected(j.session).unwrap();
     x.advance(7,&mut c,&mut m).unwrap();assert_eq!(x.status().unwrap().phase,r::Phase::Unknown);
-    let out=x.finish(8,&mut c,&mut m,cleanup(&s),None).unwrap();assert_eq!(out.final_state,RunState::Interrupted);assert!(out.text.is_none());
+    let out=x.finish(8,&mut c,&mut m,cleanup(&s)).unwrap();assert_eq!(out.final_state,RunState::Interrupted);assert!(out.text.is_none());
 }
 #[test]
 fn live_revocation_and_expiry_retain_pin_until_cleanup(){
@@ -143,7 +147,7 @@ fn live_revocation_and_expiry_retain_pin_until_cleanup(){
     ready(&mut x,&mut c,&mut m,&s,&l);l.reservation_active=false;
     assert_eq!(x.begin_model(5,&mut c,&mut m,&s,&l,10,10),Err(r::Error::Denied));
     assert_eq!(x.status().unwrap().phase,r::Phase::Stopping);assert_eq!(m.held().len(),1);
-    let out=x.finish(6,&mut c,&mut m,cleanup(&s),None).unwrap();assert_eq!(out.final_state,RunState::Cancelled);
+    let out=x.finish(6,&mut c,&mut m,cleanup(&s)).unwrap();assert_eq!(out.final_state,RunState::Cancelled);
 }
 #[test]
 fn same_observation_cannot_extend_deadline(){
@@ -159,7 +163,8 @@ fn snapshot_pin_remains_exact_when_mirror_head_advances(){
     let b=super_revision(&rev);let delta=s::Delta::between(&rev,&b).unwrap();
     let st=stage(&mut m,4,b.clone(),Some(&delta));publish(&mut m,4,st,b.manifest().hash());
     complete(&mut x,&mut c,&mut m,&s,&l);
-    let out=x.finish(7,&mut c,&mut m,cleanup(&s),Some(&l)).unwrap();
+    x.prepare_completion(6,&mut c,&mut m,&s,&l,[31;32]).unwrap();
+    let out=x.finish(7,&mut c,&mut m,cleanup(&s)).unwrap();
     assert_eq!(out.start.job.snapshot,rev.hash());assert_ne!(out.start.job.snapshot,m.head().unwrap().hash());
 }
 fn super_revision(a:&s::Revision)->s::Revision{rev(2,Some(a.hash()),vec![file("src","a.rs",8,5)])}
@@ -169,13 +174,46 @@ fn context_and_token_budgets_are_enforced_by_harness(){
     assert_eq!(x.begin_model(5,&mut c,&mut m,&s,&l,30,20),Err(r::Error::Limit));
     let t=x.begin_model(5,&mut c,&mut m,&s,&l,10,10).unwrap();
     assert!(x.submit_model(6,&mut c,&mut m,&t,&l,None,Proposal::Final("unknown")).is_err());
-    let out=x.finish(7,&mut c,&mut m,cleanup(&s),None).unwrap();
+    let out=x.finish(7,&mut c,&mut m,cleanup(&s)).unwrap();
     assert_eq!(out.final_state,RunState::Failed);assert!(!out.usage_known);assert!(out.text.is_none());
 }
 #[test]
 fn completed_run_and_reservation_cannot_be_replayed(){
     let (mut x,mut c,mut m,rev,j,l)=fixture();let s=start(&mut x,&mut c,&mut m,&rev,&j,&l);
     ready(&mut x,&mut c,&mut m,&s,&l);complete(&mut x,&mut c,&mut m,&s,&l);
-    x.finish(7,&mut c,&mut m,cleanup(&s),Some(&l)).unwrap();
+    x.prepare_completion(6,&mut c,&mut m,&s,&l,[31;32]).unwrap();
+    x.finish(7,&mut c,&mut m,cleanup(&s)).unwrap();
     assert_eq!(x.start(8,&mut c,&mut m,j,l,pin("job",&rev),true),Err(r::Error::Stale));
+}
+
+#[test]
+fn completion_review_precedes_resource_release_and_binds_process(){
+    let (mut x,mut c,mut m,rev,j,l)=fixture();let s=start(&mut x,&mut c,&mut m,&rev,&j,&l);
+    ready(&mut x,&mut c,&mut m,&s,&l);complete(&mut x,&mut c,&mut m,&s,&l);
+    assert!(matches!(x.finish(6,&mut c,&mut m,cleanup(&s)),Err(r::Error::State)));
+    let review=x.prepare_completion(6,&mut c,&mut m,&s,&l,[31;32]).unwrap();
+    let mut wrong=cleanup(&s);wrong.process=Some([99;32]);
+    assert!(matches!(x.finish(7,&mut c,&mut m,wrong),Err(r::Error::Stale)));
+    let out=x.finish(7,&mut c,&mut m,cleanup(&s)).unwrap();
+    assert_eq!(out.completion,Some(review));assert_eq!(out.final_state,RunState::Completed);
+}
+#[test]
+fn prepared_completion_invalidated_by_lost_peer_or_expired_live_receipt(){
+    for lost in [true,false]{
+        let (mut x,mut c,mut m,rev,j,l)=fixture();let s=start(&mut x,&mut c,&mut m,&rev,&j,&l);
+        ready(&mut x,&mut c,&mut m,&s,&l);complete(&mut x,&mut c,&mut m,&s,&l);
+        x.prepare_completion(6,&mut c,&mut m,&s,&l,[31;32]).unwrap();
+        let now=if lost{c.disconnected(j.session).unwrap();7}else{60};
+        let out=x.finish(now,&mut c,&mut m,cleanup(&s)).unwrap();
+        assert_ne!(out.final_state,RunState::Completed);assert!(out.completion.is_none());assert!(out.text.is_none());
+    }
+}
+#[test]
+fn cancel_after_completion_review_cannot_publish_success(){
+    let (mut x,mut c,mut m,rev,j,l)=fixture();let s=start(&mut x,&mut c,&mut m,&rev,&j,&l);
+    ready(&mut x,&mut c,&mut m,&s,&l);complete(&mut x,&mut c,&mut m,&s,&l);
+    x.prepare_completion(6,&mut c,&mut m,&s,&l,[31;32]).unwrap();
+    x.cancel(7,&mut c,&mut m,&s).unwrap();
+    let out=x.finish(8,&mut c,&mut m,cleanup(&s)).unwrap();
+    assert_eq!(out.final_state,RunState::Cancelled);assert!(out.text.is_none());
 }

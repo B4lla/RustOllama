@@ -80,21 +80,26 @@ pub struct Status {
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Cleanup {
-    pub start:Start,pub evidence:Hash,pub pin_release:sync::Release,
+    pub start:Start,pub process:Option<Hash>,pub evidence:Hash,pub pin_release:sync::Release,
     pub tree_absent:bool,pub reservation_released:bool,pub effects_resolved:bool,
 }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ToolArtifact {pub call_id:u32,pub request_sha256:Hash,pub result_sha256:Hash,pub bytes:u64,pub evidence:EvidenceId}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct CompletionReview {pub start:Start,pub process:Hash,pub result_sha256:Hash,pub confirmed_tokens:u64,pub evidence:Hash}
 /// Local parent review only. Never serialize or send automatically.
 /// Completion is harness protocol completion, not verified claims.
 #[derive(Debug)]
 pub struct ResultRecord {
     pub start:Start,pub final_state:RunState,pub text:Option<String>,
     pub result_sha256:Option<Hash>,pub confirmed_tokens:u64,pub usage_known:bool,
-    pub tool_evidence:Vec<EvidenceId>,pub cleanup_evidence:Hash,
+    pub tool_evidence:Vec<EvidenceId>,pub artifacts:Vec<ToolArtifact>,pub completion:Option<CompletionReview>,pub cleanup_evidence:Hash,
 }
 struct Active {
     start:Start,harness:agent::Harness,phase:Phase,live:Live,process:Option<Hash>,
     turn:Option<ModelTurn>,ticket:Option<(ToolIntent,agent::Ticket)>,
     tool_evidence:BTreeSet<String>,evidence:BTreeSet<Hash>,
+    artifacts:Vec<ToolArtifact>,artifact_bytes:u64,completion:Option<CompletionReview>,
 }
 pub struct Runner {
     node:control::PeerId,supervisor:supervisor::Supervisor,active:Option<Active>,
@@ -121,6 +126,7 @@ impl Runner {
     }
     fn stop_active(&mut self,unknown:bool)->Result<(),Error>{
         let Some(a)=self.active.as_mut() else{return Ok(());};
+        a.completion=None;
         if a.phase==Phase::Unknown||a.phase==Phase::Stopping&&!unknown{return Ok(());}
         if !terminal(a.harness.state()){a.harness.cancel(Self::elapsed(a,self.now)?)?;}
         if unknown{self.supervisor.lost(a.start.generation)?;a.phase=Phase::Unknown;}
@@ -133,7 +139,7 @@ impl Runner {
         if now<self.now{return Err(Error::Clock);}
         control.tick(now)?;mirror.advance(now)?;self.supervisor.tick(now)?;self.now=now;
         if let Some(a)=&self.active{
-            if matches!(a.phase,Phase::Starting|Phase::Running){
+            if matches!(a.phase,Phase::Starting|Phase::Running)||a.completion.is_some(){
                 if control.metrics(a.start.job.session).is_err(){self.stop_active(true)?;return Ok(());}
                 if mirror.check_lease(&a.start.lease).is_err()||now>=a.live.valid_until_ms||now>=a.start.job.deadline_ms{
                     self.stop_active(false)?;return Ok(());
@@ -173,7 +179,7 @@ impl Runner {
         self.used_runs.insert(start.job.run.as_str().to_owned());self.used_fences.insert(start.job.reservation);
         let evidence=BTreeSet::from([live.evidence]);
         self.active=Some(Active{start:start.clone(),harness:h,phase:Phase::Starting,live,process:None,turn:None,ticket:None,
-            tool_evidence:BTreeSet::new(),evidence});
+            tool_evidence:BTreeSet::new(),evidence,artifacts:Vec::new(),artifact_bytes:0,completion:None});
         // All preconditions above ensure this transition is legal. If an
         // invariant ever fails retain the pin and require explicit cleanup.
         if let Err(e)=self.supervisor.start(supervisor::Lease{generation,expires_at:start.lease.deadline_ms}){
@@ -255,14 +261,18 @@ impl Runner {
     pub fn observe(&mut self,now:u64,c:&mut control::Coordinator,m:&mut sync::Mirror,r:ToolReceipt,l:&Live)->Result<(),Error>{
         self.revalidate(now,c,m,&r.intent.start,l)?;let a=self.running()?;
         if a.ticket.as_ref().is_none_or(|(i,_)|i!=&r.intent){return Err(Error::Stale);}
-        if !r.read_only_verified||!valid(r.result_sha256)||r.bytes>1024*1024||a.tool_evidence.contains(r.evidence.as_str()){
+        if !r.read_only_verified||!valid(r.result_sha256)||r.bytes>1024*1024||a.tool_evidence.contains(r.evidence.as_str())
+            ||a.artifact_bytes.checked_add(r.bytes).is_none_or(|n|n>8*1024*1024){
             self.stop_active(true)?;return Err(Error::Evidence);
         }
         let (_,ticket)=a.ticket.take().ok_or(Error::State)?;
         let elapsed=Self::elapsed(a,now)?;
         a.harness.observe(elapsed,ticket,agent::Observation{outcome:agent::Outcome::Success,
             revision:r.intent.start.job.snapshot,evidence:Some(r.evidence.clone())})?;
-        a.tool_evidence.insert(r.evidence.as_str().to_owned());Ok(())
+        a.tool_evidence.insert(r.evidence.as_str().to_owned());
+        a.artifact_bytes+=r.bytes;
+        a.artifacts.push(ToolArtifact{call_id:r.intent.id,request_sha256:r.intent.request.fingerprint,
+            result_sha256:r.result_sha256,bytes:r.bytes,evidence:r.evidence});Ok(())
     }
     pub fn cancel(&mut self,now:u64,c:&mut control::Coordinator,m:&mut sync::Mirror,start:&Start)->Result<(),Error>{
         self.advance(now,c,m)?;
@@ -273,28 +283,46 @@ impl Runner {
         if self.active.as_ref().is_none_or(|a|&a.start!=start){return Err(Error::Stale);}
         self.stop_active(true)
     }
-    /// Completion and teardown share a single receipt. A late successful
-    /// harness cannot become accepted after disconnect/revoke/expiry.
-    /// Uncertain cleanup releases no resource until positively reconciled.
+    /// Review the completed protocol while the reservation is still
+    /// active. Return metadata and a stop intent, not the result body.
+    /// No assumption that cleanup can occur while retaining authority.
+    pub fn prepare_completion(&mut self,now:u64,c:&mut control::Coordinator,m:&mut sync::Mirror,
+        start:&Start,live:&Live,evidence:Hash)->Result<CompletionReview,Error>{
+        self.revalidate(now,c,m,start,live)?;
+        let a=self.running()?;
+        if a.harness.state()!=RunState::Completed||!a.harness.usage_known()||a.harness.needs_reconciliation()
+            ||a.turn.is_some()||a.ticket.is_some(){return Err(Error::State);}
+        if !valid(evidence)||a.evidence.contains(&evidence){return Err(Error::Evidence);}
+        let review=CompletionReview{start:start.clone(),process:a.process.ok_or(Error::State)?,
+            result_sha256:digest(a.harness.final_text().ok_or(Error::State)?.as_bytes()),
+            confirmed_tokens:a.harness.confirmed_tokens(),evidence};
+        self.stop_active(false)?;
+        let a=self.active.as_mut().ok_or(Error::State)?;
+        a.evidence.insert(evidence);a.completion=Some(review.clone());Ok(review)
+    }
+    /// Cleanup follows pre-release completion review. The live reservation
+    /// need not still exist now. Lost/expired/revoked/cancelled work cannot
+    /// publish a success, even after the protocol had completed.
     pub fn finish(&mut self,now:u64,c:&mut control::Coordinator,m:&mut sync::Mirror,
-        cleanup:Cleanup,live:Option<&Live>)->Result<ResultRecord,Error>{
+        cleanup:Cleanup)->Result<ResultRecord,Error>{
         self.advance(now,c,m)?;
         let a=self.active.as_ref().ok_or(Error::State)?;
-        if a.start!=cleanup.start||cleanup.pin_release.lease!=a.start.lease{return Err(Error::Stale);}
+        if a.start!=cleanup.start||cleanup.pin_release.lease!=a.start.lease||cleanup.process!=a.process{return Err(Error::Stale);}
         if !cleanup.tree_absent||!cleanup.reservation_released||!cleanup.effects_resolved
             ||!cleanup.pin_release.resources_released||!valid(cleanup.evidence)
-            ||cleanup.evidence==cleanup.pin_release.evidence||a.evidence.contains(&cleanup.evidence){return Err(Error::Evidence);}
-        let completed=a.phase==Phase::Running&&a.harness.state()==RunState::Completed;
-        if completed{
-            self.revalidate(now,c,m,&cleanup.start,live.ok_or(Error::Denied)?)?;
-        }else if matches!(a.phase,Phase::Starting|Phase::Running)&&!terminal(a.harness.state()){return Err(Error::State);}
+            ||cleanup.evidence==cleanup.pin_release.evidence||a.evidence.contains(&cleanup.evidence)
+            ||a.evidence.contains(&cleanup.pin_release.evidence){return Err(Error::Evidence);}
+        if matches!(a.phase,Phase::Starting|Phase::Running){
+            if a.harness.state()==RunState::Completed||!terminal(a.harness.state()){return Err(Error::State);}
+            self.stop_active(false)?;
+        }
         let a=self.active.as_ref().ok_or(Error::State)?;
-        let eligible=completed&&a.phase==Phase::Running&&a.harness.usage_known()&&!a.harness.needs_reconciliation();
+        if !matches!(self.supervisor.state(),supervisor::State::Stopping(id)|supervisor::State::Uncertain(id) if id==a.start.generation){
+            return Err(Error::State);
+        }
+        let eligible=a.phase==Phase::Stopping&&a.completion.is_some();
         let state=if eligible{RunState::Completed}else if a.phase==Phase::Unknown{RunState::Interrupted}
             else if a.harness.state()==RunState::Failed{RunState::Failed}else{RunState::Cancelled};
-        // Stop intent precedes release; if release fails retain the job and
-        // suppress success on a later cleanup. Never claim replay is safe.
-        if matches!(a.phase,Phase::Starting|Phase::Running){self.stop_active(false)?;}
         m.release(now,cleanup.pin_release)?;
         self.supervisor.confirmed_absent(cleanup.start.generation)?;
         let a=self.active.take().ok_or(Error::State)?;
@@ -302,6 +330,7 @@ impl Runner {
         let result_sha256=text.as_ref().map(|s|digest(s.as_bytes()));
         Ok(ResultRecord{start:a.start,final_state:state,text,result_sha256,
             confirmed_tokens:a.harness.confirmed_tokens(),usage_known:a.harness.usage_known(),
-            tool_evidence:a.harness.records().iter().map(|r|r.evidence.clone()).collect(),cleanup_evidence:cleanup.evidence})
+            tool_evidence:a.harness.records().iter().map(|r|r.evidence.clone()).collect(),
+            artifacts:a.artifacts,completion:a.completion,cleanup_evidence:cleanup.evidence})
     }
 }
