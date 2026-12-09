@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 adquisición remota directa CAS (ADR-075): probe HEAD ETag fuerte/tamaño, callback de transporte worker, SQLite lab v8 ledger de transferencias por scope/activación/plan/intento, parciales recuperables, cuotas por observación, publicación GGUF directa en CAS y admisión explícita, abandon/discard terminal. 5 pruebas Rust y 2 SQL escritas, no ejecutadas.
+- [ ] F03 residual: reservas de transferencia persistentes/físicas, worker/orquestación HTTP real y retries, auth/gated/IPv6/egress OS, pruebas servidor y crash, reconciliación de parciales huérfanos y refs staged, retención/backups y runtime/gates. Ver `docs/evidence/f03-remote-transfer/closure.md`.
+
 - [x] F03 catálogo remoto y transporte público (ADR-074): adaptadores HF search/detail pin de commit/LFS y Ollama manifest/blob, filtros, selección explícita de pesos, caché offline privada ETag/304, cliente reqwest opcional TLS sin auth/proxy, allowlist exacta y DNS IPv4 pin, redirecciones manuales, pasos Range/If-Range/ETag, reintento acotado y publicación verificada vía Store legacy. 8 pruebas de integración Rust y 3 unitarias HTTP escritas, no ejecutadas.
 - [ ] F03 residual: validación API real/lockfile y TLS, DNS IPv6/egress OS, auth/gated y licencia de upstream, obtención segura inicial de ETag fuerte, caché integrada y CAS compartido directo, servidor simulado 200/206/416/redirect, UI, backups/retención y runtime/gates. Ver `docs/evidence/f03-remote-catalog/closure.md`.
 

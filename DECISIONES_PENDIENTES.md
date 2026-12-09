@@ -672,3 +672,7 @@ D27/D28/D17: no fusionar generaciones, no liberar/reutilizar pin/hold existente;
 ## F03 — Catálogo remoto/HTTP (ADR-074)
 
 D29/D30/D31/D32: feature opt-in reqwest 0.12.15 workspace blocking/rustls-tls, sin credenciales ni auth automática. Metadata HF API y Ollama registro sólo por modelo/tag explícito (sin scraping); no catálogo global Ollama inventado. Host revisa licencia y fuente y proporciona ETag fuerte observado; descubrimiento inicial, auth/scopes y gated pendientes. CDN por nombre exacto aprobado, IPv4 conservador sin DNS mixto/IPv6; signed URLs sólo efímeras, sin proxy ni egress OS. Límites defensivos caché 256 registros/64 MiB, metadata 2 MiB. Staging legacy conserva partials; ingreso a CAS compartido separado. Sin nuevos permisos ni gasto; lockfile, auditoría TLS, APIs y A1–A5 intactos.
+
+## F03 — Transferencias remotas directas (ADR-075)
+
+D29/D30/D27/D28: ledger lab v8 sin secretos, HEAD con ETag fuerte y tamaño exacto sin GET fallback, intento explícito, offset observado no checkpoint autenticado, cuota pico comprobada por paso (no reserva persistente/física). Publicación staged directa y admisión separada; cleanup sólo partial terminal. Pendiente política de reservas multi-job, reconciliación de parciales/refs staged tras crash, worker blocking y auth/egress integrados, retención/backup/runtime. A1–A5 intactos.

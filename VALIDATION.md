@@ -44,6 +44,8 @@ F03 reconciliación y selección de biblioteca (ADR-073): 7 pruebas Rust y 3 SQL
 
 F03 catálogo remoto/transporte (ADR-074): 8 pruebas integración Rust y 3 unitarias HTTP escritas, no ejecutadas; feature remote-http-lab añade reqwest workspace blocking/rustls, resolución transitiva pendiente. Sin llamadas a proveedores, sin validación TLS/API. F01/v12 y CAS lab v7 intactos.
 
+F03 adquisición directa CAS (ADR-075): 5 pruebas Rust y 2 SQL independientes escritas, no ejecutadas. SQLite lab v8; F01/v12 intacto. Sin solicitudes reales ni worker integrado.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

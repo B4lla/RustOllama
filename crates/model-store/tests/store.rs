@@ -994,6 +994,123 @@ mod shared_cas_tests{
         Ok(())
     }
 
+
+    fn remote_fixture(bytes:&[u8])->Result<(ai_model_store::remote::DownloadPlan,Vec<u8>,ai_model_store::acquisition::Review),Box<dyn std::error::Error>>{
+        use ai_model_store::{remote::{Query,download_plan},acquisition::Review};
+        let rev="a".repeat(40);
+        let q=Query::HuggingFaceRevision{repo:"owner/model".into(),revision:rev.clone()};
+        let raw=serde_json::to_vec(&serde_json::json!({"id":"owner/model","sha":rev,"private":false,"gated":false,
+            "cardData":{"license":"mit"},"siblings":[{"rfilename":"model.gguf","size":bytes.len(),"lfs":{"sha256":sha(bytes),"size":bytes.len()}}]}))?;
+        let review=Review{download_confirmed:true,license_reviewed:true,source_verified:true};
+        Ok((download_plan(&q,&raw,"model.gguf","\"strong\"",review,"mit",true)?,raw,review))
+    }
+    fn transfer_response(status:u16,len:u64,range:Option<String>)->ai_model_store::acquisition::Response{
+        ai_model_store::acquisition::Response{status,etag:Some("\"strong\"".into()),content_range:range,content_length:Some(len),
+            identity_encoding:true,transport_verified:true}
+    }
+    #[tokio::test]
+    async fn remote_transfer_resume_publish_direct_and_admit()->Test{
+        use ai_model_store::{acquisition::Progress,shared::TransferPhase};
+        let d=setup()?;let s=scope("a");let data=fixture("remote");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let v=cas.create_shared_catalog(&s,1,true).await?;
+        let o=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?;
+        assert_eq!(o,cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?);
+        let id=o.transfer.id;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        let n=data.len()/2;
+        assert_eq!(cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&transfer_response(200,data.len() as u64,None),&data[..n], |_|true).await?,
+            Progress::Incomplete{offset:n as u64});
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        assert_eq!(req.offset,n as u64);
+        let range=format!("bytes {}-{}/{}",n,data.len()-1,data.len());
+        assert_eq!(cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&transfer_response(206,(data.len()-n) as u64,Some(range)),&data[n..], |_|true).await?,
+            Progress::Complete{offset:data.len() as u64});
+        let pair=cas.publish_remote_transfer(&s,&id,&raw,review,&v.revision,3,4096,caps(),|_,_|true).await?;
+        assert_eq!(pair.weights.sha256,p.spec.sha256);
+        assert_eq!(cas.remote_transfer(&s,&id).await?.transfer.phase,TransferPhase::Published);
+        assert_eq!(cas.shared_catalog(&s).await?.model_count,0);
+        let v=cas.admit_remote_transfer(&s,&id,&v.revision,4,true).await?;
+        assert_eq!(v.model_count,1);
+        assert_eq!(cas.admit_remote_transfer(&s,&id,&v.revision,4,true).await?,v);
+        cas.discard_remote_partial(&s,&id,data.len() as u64,true).await?;
+        assert!(!cas.remote_transfer(&s,&id).await?.partial_present);
+        assert!(cas.remote_transfer(&scope("wrong"),&id).await.is_err());
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.shared_catalog(&s).await?,v);Ok(())
+    }
+    #[tokio::test]
+    async fn remote_transfer_corruption_and_overlong_body_fail_closed()->Test{
+        let d=setup()?;let s=scope("a");let data=fixture("remote");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?.transfer.id;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        let resp=transfer_response(200,data.len() as u64,None);
+        let mut long=data.clone();long.push(1);
+        assert!(matches!(cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&resp,long.as_slice(), |_|true).await,Err(Error::Protocol)));
+        assert_eq!(cas.remote_transfer(&s,&id).await?.partial_bytes,0);
+        let mut bad=data.clone();bad[0]^=1;
+        cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&resp,bad.as_slice(), |_|true).await?;
+        assert!(matches!(cas.publish_remote_transfer(&s,&id,&raw,review,&v.revision,3,4096,caps(),|_,_|true).await,Err(Error::Integrity)));
+        assert_eq!(cas.shared_catalog(&s).await?,v);assert_eq!(cas.maintenance_inventory().await?.live_refs,0);Ok(())
+    }
+    #[tokio::test]
+    async fn remote_transfer_abandon_cleanup_and_new_attempt()->Test{
+        use ai_model_store::shared::TransferPhase;
+        let d=setup()?;let s=scope("a");let data=fixture("remote");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?.transfer.id;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&transfer_response(200,data.len() as u64,None),&data[..3], |_|true).await?;
+        assert!(cas.discard_remote_partial(&s,&id,3,true).await.is_err());
+        assert!(cas.abandon_remote_transfer(&s,&id,2,3,true).await.is_err());
+        let o=cas.abandon_remote_transfer(&s,&id,3,3,true).await?;
+        assert_eq!(o.transfer.phase,TransferPhase::Abandoned);
+        assert!(cas.remote_transfer_request(&s,&id,&raw,review,caps()).await.is_err());
+        cas.discard_remote_partial(&s,&id,3,true).await?;
+        cas.discard_remote_partial(&s,&id,0,true).await?;
+        let new=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"second",4,caps()).await?;
+        assert_ne!(new.transfer.id,id);
+        assert_eq!(cas.remote_transfers(&s,None,1).await?.transfers.len(),1);
+        assert!(cas.remote_transfers(&s,None,1).await?.next.is_some());Ok(())
+    }
+    #[tokio::test]
+    async fn remote_transfer_stale_request_review_and_quota()->Test{
+        let d=setup()?;let s=scope("a");let data=fixture("remote");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let tiny=CasLimits{max_blob_bytes:65536,max_library_bytes:100,free_margin_bytes:0};
+        assert!(matches!(cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,tiny).await,Err(Error::Quota)));
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?.transfer.id;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        let resp=transfer_response(200,data.len() as u64,None);
+        cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&resp,&data[..3], |_|true).await?;
+        assert!(matches!(cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&resp,data.as_slice(), |_|true).await,Err(Error::Stale)));
+        let mut denied=review;denied.download_confirmed=false;
+        assert!(cas.remote_transfer_request(&s,&id,&raw,denied,caps()).await.is_err());
+        assert!(cas.remote_transfer_request(&s,&id,b"wrong",review,caps()).await.is_err());
+        assert!(cas.remote_transfer_request(&s,&id,&raw,review,tiny).await.is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn remote_transfer_v7_upgrade_never_infers_jobs()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v3.sql"),include_str!("../../persistence/labs/f03/shared_cas_v4.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v5.sql"),include_str!("../../persistence/labs/f03/shared_cas_v6.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v7.sql")]{sqlx::raw_sql(sql).execute(&mut conn).await?;}
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v7(d.path()).await?;
+        assert!(cas.remote_transfers(&scope("a"),None,10).await?.transfers.is_empty());Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

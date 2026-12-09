@@ -4,7 +4,7 @@
 use super::{Query,Endpoint,DownloadPlan,download_plan,parse,cache_etag,MAX_METADATA};
 use super::cache::{CatalogCache,Cached};
 use crate::{Store,Error,Result,Imported,Limits,acquisition::{self,Review,StagingLimits,Progress,Decision}};
-use reqwest::{Url,blocking::{Client,Response as HttpResponse},header::{self,HeaderMap,HeaderValue},redirect::Policy};
+use reqwest::{Method,Url,blocking::{Client,Response as HttpResponse},header::{self,HeaderMap,HeaderValue},redirect::Policy};
 use std::{collections::BTreeSet,io::Read,net::{IpAddr,Ipv4Addr,SocketAddr,ToSocketAddrs},time::Duration};
 
 const MAX_REDIRECTS:usize=4;
@@ -67,7 +67,7 @@ fn one(headers:&HeaderMap,name:header::HeaderName)->Result<Option<String>>{
     if iter.next().is_some(){return Err(Error::Protocol);}Ok(v)
 }
 fn identity(h:&HeaderMap)->Result<bool>{Ok(one(h,header::CONTENT_ENCODING)?.is_none_or(|s|s.eq_ignore_ascii_case("identity")))}
-fn send(endpoint:&Endpoint,policy:&Egress,headers:&HeaderMap,redirects:bool)->Result<HttpResponse>{
+fn send_method(endpoint:&Endpoint,policy:&Egress,headers:&HeaderMap,redirects:bool,method:Method)->Result<HttpResponse>{
     policy.validate()?;
     let mut url=Url::parse(&endpoint.url()).map_err(|_|Error::Protocol)?;
     for hop in 0..=MAX_REDIRECTS{
@@ -75,7 +75,7 @@ fn send(endpoint:&Endpoint,policy:&Egress,headers:&HeaderMap,redirects:bool)->Re
         let (c,addrs)=client(&host,policy)?;
         // Headers constructed internally only: no Authorization, Cookie or
         // Referer. Signed redirect query is ephemeral; redact reqwest errors.
-        let r=c.get(url.clone()).headers(headers.clone()).header(header::ACCEPT_ENCODING,"identity")
+        let r=c.request(method.clone(),url.clone()).headers(headers.clone()).header(header::ACCEPT_ENCODING,"identity")
             .send().map_err(|_|Error::Protocol)?;
         if r.remote_addr().is_none_or(|a|!addrs.contains(&a)){return Err(Error::Protocol);}
         if !matches!(r.status().as_u16(),301|302|303|307|308){return Ok(r);}
@@ -87,6 +87,41 @@ fn send(endpoint:&Endpoint,policy:&Egress,headers:&HeaderMap,redirects:bool)->Re
         url=next;
     }
     Err(Error::Protocol)
+}
+fn send(endpoint:&Endpoint,policy:&Egress,headers:&HeaderMap,redirects:bool)->Result<HttpResponse>{
+    send_method(endpoint,policy,headers,redirects,Method::GET)
+}
+/// HEAD only, no fallback to an unbounded GET. Strong validator and exact
+/// length must match the selected immutable artifact. No body is stored.
+pub fn discover_download_plan(query:&Query,metadata:&[u8],name:&str,license:&str,review:Review,policy:&Egress)->Result<DownloadPlan>{
+    if !review.download_confirmed||!review.license_reviewed||!review.source_verified{return Err(Error::State);}
+    let s=super::select(query,metadata,name)?;
+    // Validate license and artifact consent before any network request.
+    let _=download_plan(query,metadata,name,"\"probe\"",review,license,true)?;
+    let mut headers=HeaderMap::new();headers.insert(header::ACCEPT,HeaderValue::from_static("application/octet-stream"));
+    let r=send_method(&s.endpoint,policy,&headers,true,Method::HEAD)?;
+    let observed=response(&r)?;
+    if observed.status!=200||!observed.identity_encoding||observed.content_range.is_some()||
+        observed.content_length!=s.artifact.bytes{return Err(Error::Protocol);}
+    let etag=observed.etag.ok_or(Error::Protocol)?;
+    download_plan(query,metadata,name,&etag,review,license,true)
+}
+/// Worker-only bounded response ownership. Callback may feed a local
+/// transfer ledger with a borrowed reader, e.g. via a dedicated executor.
+/// The response is dropped outside that executor. Never call on UI or
+/// inside an async runtime. Caller must obtain and recheck exact offset.
+pub fn with_download_response<T>(plan:&DownloadPlan,metadata:&[u8],license:&str,review:Review,policy:&Egress,
+    request:&acquisition::Request,consume:impl FnOnce(&acquisition::Response,&mut dyn Read)->Result<T>)->Result<T>{
+    let fresh=download_plan(&plan.selection.query,metadata,&plan.selection.artifact.name,&plan.spec.etag,review,license,true)?;
+    if &fresh!=plan||fresh.spec.request(request.offset)?!=*request||request.verify_only{return Err(Error::Stale);}
+    let mut headers=HeaderMap::new();headers.insert(header::ACCEPT,HeaderValue::from_static("application/octet-stream"));
+    if let Some(range)=&request.range{headers.insert(header::RANGE,value(range)?);}
+    if let Some(tag)=&request.if_range{headers.insert(header::IF_RANGE,value(tag)?);}
+    let mut r=send(&fresh.selection.endpoint,policy,&headers,true)?;
+    let observed=response(&r)?;
+    // Host decides transient/restart outcomes from headers; only a Receive
+    // decision can be consumed by the CAS receive API.
+    consume(&observed,&mut r)
 }
 fn body(mut r:HttpResponse)->Result<Vec<u8>>{
     if !identity(r.headers())?||r.content_length().is_some_and(|n|n>MAX_METADATA as u64){return Err(Error::Limit);}
