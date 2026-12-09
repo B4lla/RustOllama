@@ -77,7 +77,13 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
-| Sync distribuido / tests remotos | No iniciado | N/D |
+| Sync distribuido / tests remotos | Manifests/revisiones/deltas, mirror staging y leases, perfiles exactos y stale de resultados | 17 pruebas escritas, no ejecutadas; sin CAS, watcher, red, ejecución, sandbox ni persistencia |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+Endurecimiento: incarnation local monotónica del mirror incluida en stage/lease, no durable; abort/expiry/revoke mantienen stage incierta hasta reconciliación exacta de publicación y cleanup, ocultan head y bloquean nuevas etapas/pins. ResultView distingue head del mirror y head autoritativo suministrado por host; sin fuente actual conocida no certifica revisión. Tres pruebas adicionales escritas, no ejecutadas. El host debe autenticar y obtener la revisión autoritativa en el momento de consulta y reconciliar durablemente tras reinicio.
+
+F19b RemoteRunner: integración lógica del Harness real con control, supervisor y pin de Mirror, local-only read/search, modelo/backend exacto, límites y cleanup. 14 pruebas escritas, no ejecutadas; sin runtime/red/OS enforcement.
+
+Endurecimiento F19b: prepare_completion verifica resultado del Harness y autoridad/reserva activa antes de parada, conserva digest/proceso/evidencia/usage; finish exige cleanup de ese proceso y pin/reserva/efectos sin requerir reserva aún activa. Pérdida, vencimiento o cancelación invalidan completion incluso durante teardown; resultado tardío no acredita éxito. Artefactos de herramientas retienen hash de request/result, bytes y evidence, cap 8 MiB total. Tres pruebas adicionales escritas, no ejecutadas; host sigue responsable de verificar permiso vivo entre efectos, identidad, materialización, redacción y release físico.

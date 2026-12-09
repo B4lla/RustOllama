@@ -33,3 +33,16 @@ Sustituir `<checkpoint-sha256>` por su valor antes de ejecutar. En Windows, eleg
 ## Alcance no cubierto
 
 No hay proyecto persistente/multi-root, watcher, .gitignore, búsqueda global/regex, lectura streaming de archivo grande, editor, undo de buffer, diffs/hunks, patch unificado, create/move/delete, snapshot coherente multiarchivo, sync remota, CAS de workspace ni leases. Los nombres excluidos son una precaución limitada, no detección de secretos. No se permite cargar checkpoints en prompts ni transferirlos. La identidad de la raíz es su path canónico en este prototipo, no un ID de autorización persistente. El directorio de control puede acumular archivos; no hay cuota global ni GC. Resolver F01 antes de integrar, y F04b/c sólo según dependencias de PLAN.md.
+
+## F04b/F19c/F19d — contrato de revisiones remotas
+
+`sync::Manifest` no es captura de filesystem: usa root IDs lógicos y metadata completa del host, portable ASCII, sin links, paths filtrados, orden canónico y hash. F04 captura local se adaptará tras integrar PR correspondiente. `Revision` liga scope/epoch, sequence/parent, evidencia y manifest. `Delta` genera puts/tombstones exactos; rename se expresa como remove+put, CAS puede reutilizar bytes. No deducir deletes de captura parcial. `Mirror` stage única, recibos scoped CAS por blob único y publicación explícita tras verificar manifest y pins; head anterior visible hasta confirmación. Rescan explícito tras gaps. Pin del head por job, no liberar con timeout ni revoke; host debe efectuar CAS y limpieza. Abort/expiry retiene stage incierta y oculta head hasta reconciliación explícita de publicación.
+
+`sync::remote_tests` aprueba perfil por hash, exige entorno OS/arch/executable/toolchain/lockfile y aislamiento/offline/reservas verificados por host. Cwd lógico, sin shell implícita, env allowlist restringida. Lease fija revisión; Job no usa LLM. Report exacto y release confirmado, logs/JUnit/coverage como referencias acotadas. Exit cero sin casos ejecutados no es success; cancel/lost/expiry no certifican resultado tardío. Stale se recalcula frente a head autoritativo observado por host; mirror puede ir atrasado. Sin procesos reales, I/O, network, CAS, watcher, materialización, sandbox ni persistencia.
+
+```sh
+cargo test --locked -p ai-workspace --test sync
+cargo clippy --locked -p ai-workspace --all-targets -- -D warnings
+```
+
+Endurecimiento: incarnation local monotónica del mirror incluida en stage/lease, no durable; abort/expiry/revoke mantienen stage incierta hasta reconciliación exacta de publicación y cleanup, ocultan head y bloquean nuevas etapas/pins. ResultView distingue head del mirror y head autoritativo suministrado por host; sin fuente actual conocida no certifica revisión. Tres pruebas adicionales escritas, no ejecutadas. El host debe autenticar y obtener la revisión autoritativa en el momento de consulta y reconciliar durablemente tras reinicio.

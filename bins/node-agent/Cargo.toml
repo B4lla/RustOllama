@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+ai-agent-core = { path = "../../crates/agent-core" }
+ai-domain = { path = "../../crates/domain" }
+ai-tool-broker = { path = "../../crates/tool-broker" }
+ai-workspace = { path = "../../crates/workspace" }
