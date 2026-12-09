@@ -84,4 +84,6 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 
 Endurecimiento: reserva ligada también a scope/parent, evidence exacta de candidato, worker, backend y quality policy; cancel individual sin detener tareas independientes; advance aplica vencimiento de reserva aun sin expire explícito, conserva slot hasta release. Tres pruebas adicionales escritas, no ejecutadas.
 
-F15c/d gateway sobre Coordinator: JSON v1, local-only, admission por sesión/review, await event-driven, export range revisado, preguntas deduplicadas por intención/spec y pausa selectiva. 10 pruebas adicionales escritas sin ejecutar; sin transporte ni efectos reales.
+F15c/d gateway sobre Coordinator: JSON v1, local-only, admission por sesión/review, await event-driven, export range revisado, preguntas deduplicadas por intención/spec y pausa selectiva. 13 pruebas adicionales escritas sin ejecutar; sin transporte ni efectos reales.
+
+Endurecimiento F15c/d: instancia monotónica local en handles/admission/answer, rechaza reviews de gateway anterior; respuesta válida deja resume pendiente hasta receipt exacto de contexto materializado, deadline original sin extensión y cancelación selectiva si expira. Notificación de pérdida conserva reserva y blocking surface no abre otro job hasta cleanup. Export range incluye sesión/handle/result/artefact evidence/expiry y deniega digest ambiguo. Tres pruebas adicionales escritas, no ejecutadas; host sigue responsable de materializar contexto, autenticar, persistir y efectuar parada/transferencia.

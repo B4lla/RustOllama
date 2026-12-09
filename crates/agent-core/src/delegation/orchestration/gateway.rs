@@ -7,7 +7,8 @@ use crate::{Revision,tools::{ToolKind,digest},delegation::{self as d,Access,Mode
 use ai_domain::{EvidenceId,RunId};
 use ai_tool_broker::Scope;
 use serde::{Deserialize,Serialize};
-use std::collections::{BTreeMap,BTreeSet};
+use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
+static NEXT_INSTANCE:AtomicU64=AtomicU64::new(1);
 
 type Hash=[u8;32];
 const MAX_WIRE:usize=32*1024;
@@ -85,14 +86,14 @@ impl Submission {
 pub struct AgentView {pub id:String,pub role:Role,pub model:String,pub isolated_write:bool,pub tools:Vec<ToolKind>}
 #[derive(Debug,Clone)]
 pub struct Admission {
-    pub session:Session,pub submission:Hash,pub evidence:EvidenceId,
+    pub session:Session,pub instance:u64,pub submission:Hash,pub evidence:EvidenceId,
     pub expires_ms:u64,pub user_confirmed:bool,
     /// Host, not model, classifies the exact task as low-risk and checks
     /// source selection, requirements, redaction and allowed local tools.
     pub low_risk_reviewed:bool,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Handle {pub epoch:Hash,pub request:String,pub task:String}
+pub struct Handle {pub epoch:Hash,pub instance:u64,pub request:String,pub task:String}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Status {pub handle:Handle,pub state:State,pub waiting_for_user:bool}
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -111,11 +112,14 @@ pub struct Question {
 pub struct QuestionView {pub id:u64,pub intent:Hash,pub spec:Hash,pub tasks:Vec<Handle>,pub expires_ms:u64}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Answer {
-    pub session:Session,pub question:u64,pub spec:Hash,pub answer_sha256:Hash,
+    pub session:Session,pub instance:u64,pub question:u64,pub spec:Hash,pub answer_sha256:Hash,
     pub evidence:EvidenceId,pub user_confirmed:bool,pub preconditions_confirmed:bool,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Resume {pub task:Handle,pub checkpoint:Hash,pub answer_sha256:Hash,pub dispatch:Option<Dispatch>}
+pub struct Resume {pub task:Handle,pub question:u64,pub checkpoint:Hash,pub answer_sha256:Hash,
+    pub dispatch:Option<Dispatch>,pub expires_ms:u64}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ResumeReceipt {pub resume:Resume,pub evidence:EvidenceId,pub context_materialized:bool}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ExportReview {
     pub session:Session,pub task:Handle,pub result_evidence:EvidenceId,
@@ -123,15 +127,18 @@ pub struct ExportReview {
     pub expires_ms:u64,pub explicitly_authorized:bool,pub redaction_verified:bool,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct ArtifactRange {pub artifact:Hash,pub offset:u64,pub bytes:u64,pub evidence:EvidenceId}
+pub struct ArtifactRange {pub session:Session,pub task:Handle,pub result_evidence:EvidenceId,
+    pub artifact:Hash,pub artifact_evidence:EvidenceId,pub offset:u64,pub bytes:u64,
+    pub evidence:EvidenceId,pub expires_ms:u64}
 struct Submitted {hash:Hash,handles:Vec<Handle>}
 struct PendingQuestion {view:QuestionView,requests:Vec<Question>}
 pub struct Gateway {
-    coordinator:Coordinator,session:Session,closed:bool,
+    coordinator:Coordinator,session:Session,instance:u64,closed:bool,
     requests:BTreeMap<String,Submitted>,handles:BTreeMap<String,Handle>,
     profiles:BTreeSet<String>,task_profiles:BTreeMap<String,String>,
     evidence:BTreeSet<String>,questions:BTreeMap<u64,PendingQuestion>,
     answered_intents:BTreeSet<Hash>,next_question:u64,waits:BTreeMap<String,Wait>,
+    resume_pending:BTreeMap<String,Resume>,
 }
 impl Gateway {
     pub fn new(coordinator:Coordinator,session:Session,profiles:BTreeSet<String>)->Result<Self,Error>{
@@ -140,10 +147,12 @@ impl Gateway {
             ||session.epoch!=coordinator.epoch||session.expires_ms==0||session.expires_ms>dag.limits.deadline_ms
             ||![session.provider,session.account,session.thread,session.native_session,session.snapshot,session.policy_revision,session.epoch].into_iter().all(valid)
             ||profiles.len()>64||profiles.iter().any(|p|!d::id_ok(p)){return Err(Error::Invalid);}
-        Ok(Self{coordinator,session,closed:false,requests:BTreeMap::new(),handles:BTreeMap::new(),profiles,
+        let instance=NEXT_INSTANCE.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
+        Ok(Self{coordinator,session,instance,closed:false,requests:BTreeMap::new(),handles:BTreeMap::new(),profiles,
             task_profiles:BTreeMap::new(),evidence:BTreeSet::new(),questions:BTreeMap::new(),
-            answered_intents:BTreeSet::new(),next_question:0,waits:BTreeMap::new()})
+            answered_intents:BTreeSet::new(),next_question:0,waits:BTreeMap::new(),resume_pending:BTreeMap::new()})
     }
+    pub fn instance(&self)->u64{self.instance}
     fn scope(&self)->&Scope{&self.session.scope}
     fn check(&self,live:&Live,now:u64)->Result<(),Error>{
         if self.closed||self.session.mode==Mode::Off{return Err(Error::Denied);}
@@ -164,7 +173,7 @@ impl Gateway {
         if self.handles.get(&h.task)!=Some(h){return Err(Error::Scope);}Ok(())
     }
     fn waiting(&self,id:&str)->bool{
-        self.questions.values().any(|q|q.requests.iter().any(|r|r.task.task==id))
+        self.resume_pending.contains_key(id)||self.questions.values().any(|q|q.requests.iter().any(|r|r.task.task==id))
     }
     pub fn advance(&mut self,now:u64)->Result<Vec<Dispatch>,Error>{
         self.coordinator.advance(now)?;
@@ -175,6 +184,11 @@ impl Gateway {
                 self.answered_intents.insert(q.view.intent);
                 for r in q.requests {self.coordinator.cancel(&self.session.scope,&self.session.parent,&r.task.task)?;}
             }
+        }
+        let expired_resumes:Vec<_>=self.resume_pending.iter().filter(|(_,r)|now>=r.expires_ms).map(|(id,_)|id.clone()).collect();
+        for id in expired_resumes {
+            self.resume_pending.remove(&id);
+            self.coordinator.cancel(&self.session.scope,&self.session.parent,&id)?;
         }
         Ok(self.coordinator.expire(&self.session.scope,&self.session.parent,now)?)
     }
@@ -195,7 +209,7 @@ impl Gateway {
     }
     pub fn submit(&mut self,now:u64,live:&Live,s:Submission,a:Admission)->Result<Vec<Handle>,Error>{
         self.live(live,now)?;let hash=s.fingerprint()?;
-        if a.session!=self.session||s.snapshot!=self.session.snapshot||a.submission!=hash
+        if a.session!=self.session||a.instance!=self.instance||s.snapshot!=self.session.snapshot||a.submission!=hash
             ||now>=a.expires_ms||a.expires_ms>live.valid_until_ms{return Err(Error::Stale);}
         if let Some(old)=self.requests.get(&s.request_id){
             return if old.hash==hash{Ok(old.handles.clone())}else{Err(Error::Conflict)};
@@ -203,7 +217,7 @@ impl Gateway {
         self.fresh(&a.evidence)?;
         if self.requests.len()>=MAX_CALLS{return Err(Error::Limit);}
         if self.session.surface==Surface::Blocking && (s.tasks.len()!=1||self.handles.values().any(|h|
-            self.coordinator.state(self.scope(),&self.session.parent,&h.task).is_ok_and(|s|!terminal(s)))){return Err(Error::Busy);}
+            self.coordinator.state(self.scope(),&self.session.parent,&h.task).is_ok_and(|s|!terminal(s)||s==State::Unknown))){return Err(Error::Busy);}
         let mut tasks=Vec::new();let mut profiles=Vec::new();
         for t in &s.tasks{
             let agent=self.coordinator.dag.registry.get(&t.agent).ok_or(Error::Denied)?;
@@ -219,7 +233,7 @@ impl Gateway {
         let auto=self.session.mode==Mode::AutoLowRisk&&a.low_risk_reviewed&&tasks.iter().all(|t|
             t.access==Access::ReadOnly&&t.tools.iter().all(|k|matches!(k,ToolKind::Read|ToolKind::Search)));
         if !a.user_confirmed&&!auto{return Err(Error::Denied);}
-        let handles:Vec<_>=tasks.iter().map(|t|Handle{epoch:self.session.epoch,request:s.request_id.clone(),task:t.id.clone()}).collect();
+        let handles:Vec<_>=tasks.iter().map(|t|Handle{epoch:self.session.epoch,instance:self.instance,request:s.request_id.clone(),task:t.id.clone()}).collect();
         self.coordinator.submit_batch(&self.session.scope,&self.session.parent,tasks)?;
         for h in &handles{self.handles.insert(h.task.clone(),h.clone());}
         self.task_profiles.extend(profiles);
@@ -292,13 +306,16 @@ impl Gateway {
         let a=self.aggregate_local(std::slice::from_ref(&r.task))?;
         let reference=a.results.first().ok_or(Error::State)?;
         if reference.result_evidence!=r.result_evidence{return Err(Error::Stale);}
-        let artifact=reference.artifacts.iter().find(|a|a.digest==r.artifact).ok_or(Error::Denied)?;
+        let mut matches=reference.artifacts.iter().filter(|a|a.digest==r.artifact);
+        let artifact=matches.next().ok_or(Error::Denied)?;
+        if matches.next().is_some(){return Err(Error::Conflict);}
         // Patches and test/source contents require the same review; patch
         // export is deliberately disabled in this initial gateway.
         if artifact.kind==ArtifactKind::Patch||!(1..=MAX_RANGE).contains(&r.bytes)
             ||r.offset.checked_add(r.bytes).is_none_or(|end|end>artifact.bytes){return Err(Error::Denied);}
         self.remember(r.evidence.clone());
-        Ok(ArtifactRange{artifact:r.artifact,offset:r.offset,bytes:r.bytes,evidence:r.evidence})
+        Ok(ArtifactRange{session:r.session,task:r.task,result_evidence:r.result_evidence,
+            artifact:r.artifact,artifact_evidence:artifact.evidence.clone(),offset:r.offset,bytes:r.bytes,evidence:r.evidence,expires_ms:r.expires_ms})
     }
     /// Consolidate exact same intent/spec for this session and revision.
     /// Queued jobs remain queued; running jobs must have a safe point and
@@ -331,7 +348,7 @@ impl Gateway {
     }
     pub fn answer(&mut self,now:u64,live:&Live,a:Answer)->Result<Vec<Resume>,Error>{
         self.live(live,now)?;
-        if a.session!=self.session||!a.user_confirmed||!a.preconditions_confirmed||!valid(a.answer_sha256){return Err(Error::Denied);}
+        if a.session!=self.session||a.instance!=self.instance||!a.user_confirmed||!a.preconditions_confirmed||!valid(a.answer_sha256){return Err(Error::Denied);}
         self.fresh(&a.evidence)?;
         let q=self.questions.get(&a.question).ok_or(Error::Stale)?;
         if q.view.spec!=a.spec||now>=q.view.expires_ms{return Err(Error::Stale);}
@@ -344,25 +361,55 @@ impl Gateway {
         }
         let q=self.questions.remove(&a.question).ok_or(Error::State)?;
         self.answered_intents.insert(q.view.intent);self.remember(a.evidence);
-        Ok(q.requests.into_iter().map(|r|Resume{task:r.task,checkpoint:r.checkpoint,answer_sha256:a.answer_sha256,dispatch:r.dispatch}).collect())
+        let expires_ms=q.view.expires_ms;
+        let resumes:Vec<_>=q.requests.into_iter().map(|r|Resume{task:r.task,question:a.question,
+            checkpoint:r.checkpoint,answer_sha256:a.answer_sha256,dispatch:r.dispatch,expires_ms}).collect();
+        for r in &resumes{self.resume_pending.insert(r.task.task.clone(),r.clone());}
+        Ok(resumes)
+    }
+    /// A valid answer is not yet a resumed task. Require a second exact
+    /// host receipt that the context/checkpoint includes this answer.
+    pub fn confirm_resume(&mut self,now:u64,live:&Live,r:ResumeReceipt)->Result<(),Error>{
+        self.live(live,now)?;self.handle(&r.resume.task)?;
+        let id=&r.resume.task.task;
+        if self.resume_pending.get(id)!=Some(&r.resume){return Err(Error::Stale);}
+        if !r.context_materialized{return Err(Error::Denied);}
+        self.fresh(&r.evidence)?;
+        let state=self.coordinator.state(self.scope(),&self.session.parent,id)?;
+        if now>=r.resume.expires_ms||!matches!((state,&r.resume.dispatch),(State::Queued,None)|(State::Running,Some(_)))
+            ||r.resume.dispatch.as_ref().is_some_and(|d|self.coordinator.dispatches.get(id)!=Some(d)){
+            return Err(Error::Stale);
+        }
+        self.resume_pending.remove(id);self.remember(r.evidence);Ok(())
     }
     pub fn cancel(&mut self,now:u64,live:&Live,h:&Handle,confirmed:bool)->Result<Option<Dispatch>,Error>{
         self.live(live,now)?;self.handle(h)?;if !confirmed{return Err(Error::Denied);}
-        // A cancelled member must not poison answers to independent
-        // members of the same consolidated question.
+        self.remove_waiting(h);
+        Ok(self.coordinator.cancel(&self.session.scope,&self.session.parent,&h.task)?)
+    }
+    fn remove_waiting(&mut self,h:&Handle){
+        self.resume_pending.remove(&h.task);
+        // A cancelled or lost member must not poison independent members.
         let empty:Vec<_>=self.questions.iter_mut().filter_map(|(id,q)|{
             q.requests.retain(|r|&r.task!=h);q.view.tasks.retain(|t|t!=h);
             q.requests.is_empty().then_some(*id)
         }).collect();
         for id in empty{if let Some(q)=self.questions.remove(&id){self.answered_intents.insert(q.view.intent);}}
-        Ok(self.coordinator.cancel(&self.session.scope,&self.session.parent,&h.task)?)
+    }
+    /// Host-side notification after authenticated worker loss. Holds the
+    /// existing reservation; no late result or automatic retry.
+    pub fn lost(&mut self,now:u64,dispatch:&Dispatch)->Result<(),Error>{
+        self.advance(now)?;
+        let h=self.handles.get(&dispatch.reservation.task).ok_or(Error::Stale)?.clone();
+        self.coordinator.lost(&self.session.scope,&self.session.parent,dispatch)?;
+        self.remove_waiting(&h);Ok(())
     }
     /// Host-side cleanup remains available after session revocation.
     pub fn confirm_stop(&mut self,release:Release,completion:Completion)->Result<(),Error>{
         Ok(self.coordinator.confirm_stop(&self.session.scope,&self.session.parent,release,completion)?)
     }
     pub fn close(&mut self)->Result<Vec<Dispatch>,Error>{
-        self.closed=true;self.questions.clear();self.waits.clear();
+        self.closed=true;self.questions.clear();self.waits.clear();self.resume_pending.clear();
         Ok(self.coordinator.cancel_all(&self.session.scope,&self.session.parent)?)
     }
 }
