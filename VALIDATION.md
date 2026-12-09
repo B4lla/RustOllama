@@ -66,6 +66,8 @@ F03 Linux y rotación reversible (ADR-084): 2 Rust escritas, no ejecutadas. Secr
 
 F03 purga local y cápsula de clave (ADR-085): 3 Rust escritas, no ejecutadas; CLI preview/purge/resume y simulación de interrupción en fixture; intent/receipt y AEAD reutilizados, sin operación real ni borrado seguro. Pendiente crash/ACL, inventario externo y custodia independiente. CAS v10/F01 v12 intactos.
 
+F03/F19 data plane CAS (ADR-086): 4 Rust escritas, no ejecutadas; TLS 1.3 mTLS/SPKI y ledger one-shot, no certificado/socket/transfer real, sin pairing/gRPC, resolver Cargo.lock/MSRV/aws-lc-rs y auditar dependencias.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

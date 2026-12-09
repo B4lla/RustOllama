@@ -312,6 +312,14 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Read the route of an exact active model lease. Used by the CAS data-plane
+    /// approval adapter; control authentication alone never authorizes data.
+    pub fn model_data_endpoint(&self,lease:DataLease)->Result<Endpoint,Error>{
+        self.validate_data(lease)?;
+        if lease.objective!=Objective::Model{return Err(Error::Denied);}
+        Ok(self.online(lease.session)?.routes.get(&lease.route).ok_or(Error::Unknown)?.endpoint)
+    }
+
     /// Host must confirm physical transfer stopped; timeout is not confirmation.
     /// Exact epoch/lease fencing is required in the eventual transport adapter.
     pub fn confirmed_stopped(&mut self, lease: DataLease) -> Result<(), Error> {

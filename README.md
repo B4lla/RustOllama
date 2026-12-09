@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-086, F03/F19 laboratorio sin ejecución:** data plane de réplica CAS en node-agent con TLS 1.3 mutuo y SPKI, grants persistentes de un uso, streaming verificado de referencia de modelo/manifest y ACK, sin listener o pairing automático. Ver `docs/evidence/f03-cas-data-plane/closure.md`.
+
 - **ADR-085, F03 laboratorio sin ejecución:** purga explícita y recuperable de backups archivados con dependencias protegidas e historial conservado; cápsula cifrada de recuperación de clave. CLI de purga con confirmación exacta; sin revocación, secure erase ni CLI de cápsulas. Ver `docs/evidence/f03-backup-purge/closure.md`.
 
 - **ADR-084, F03 laboratorio sin ejecución:** daemon Linux opt-in Secret Service, CLI compartida Windows/Linux, rotación reversible de backups verificados y revisión de dependencias de claves. No purge ni revocación. Ver `docs/evidence/f03-backup-rotation/closure.md`.

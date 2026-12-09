@@ -172,7 +172,42 @@ fn nodes(source:&SharedCas,dst:&SharedCas,src_node:&NodeRegistry,dst_node:&NodeR
     src_node.check(source)?;dst_node.check(dst)?;
     if src_node.binding.node_id==dst_node.binding.node_id{return Err(Error::Scope);}Ok(())
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+pub enum ReplicaDestination{Missing,AlreadyPresent}
+fn replica_key(key:&RefKey)->Result<()>{
+    key.validate()?;
+    match key.namespace{
+        super::Namespace::Model=>require_id(&key.id),
+        super::Namespace::Artifact=>require_id(key.id.strip_prefix("manifest-").ok_or(Error::Scope)?),
+        _=>Err(Error::Scope),
+    }
+}
 impl SharedCas{
+    /// Platform-local path binding for an explicitly authorized data-plane
+    /// grant. Not a portable node identity or a secret.
+    pub fn replica_root_sha256(&self)->String{root_hash(self)}
+    pub fn check_replica_ledger_root(&self,ledger:&Path)->Result<()>{
+        crate::private_dir(ledger)?;distinct(&self.root,&ledger.canonicalize()?)
+    }
+    /// Exact model/manifest ref only. Never grant a hash-only read, revive
+    /// a retired reference or clear a physical purge tombstone.
+    pub async fn replica_destination(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<ReplicaDestination>{
+        replica_key(key)?;scope.key()?;payload.validate()?;number(created_ms)?;
+        self.require_recovery_idle(&payload.sha256).await?;
+        if self.active_reservation(scope,key).await?.is_some(){return Err(Error::Busy);}
+        if let Some(r)=self.lookup(scope,key).await?{
+            if r.retired_ms.is_some()||r.payload!=*payload||r.created_ms!=created_ms{return Err(Error::Stale);}
+            let _verified=self.read_verified(scope,key).await?;
+            return Ok(ReplicaDestination::AlreadyPresent);
+        }
+        Ok(ReplicaDestination::Missing)
+    }
+    pub async fn replica_source(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<super::Verified<'_>>{
+        replica_key(key)?;payload.validate()?;
+        let r=self.live(scope,key).await?;
+        if r.payload!=*payload||r.created_ms!=created_ms{return Err(Error::Stale);}
+        self.read_verified(scope,key).await
+    }
     /// Compare only explicitly selected keys in one exact scope. This is a
     /// bounded metadata observation, not a proof of equality of whole roots
     /// or byte integrity. No implicit enumeration of other owner scopes.

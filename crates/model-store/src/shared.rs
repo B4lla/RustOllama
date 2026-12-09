@@ -50,7 +50,7 @@ pub use backup::sealed::authority::{MultiAuthorityReview,PeerAuthorityReview,Mul
 pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict,RestoreReview,RetentionEntry,RetentionPlan,retention_preview};
 pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};
 pub use staging_review::{StagingKind,StagingEntry,StagingReview};
-pub use replication::{NodeRegistry,NodeBinding,ReplicationPlan,ReplicationItem,ReplicationAction,RetirementReceipt,ReplicaObservation};
+pub use replication::{NodeRegistry,NodeBinding,ReplicationPlan,ReplicationItem,ReplicationAction,RetirementReceipt,ReplicaObservation,ReplicaDestination};
 pub use download_queue::{DownloadJob,JobState,JobOutcome,JobClaim,QueueUsage,JobPage,JobControl};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");

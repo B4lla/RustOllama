@@ -12,3 +12,17 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+# Explicit data-plane laboratory; default node-agent remains inventory-only.
+ai-model-store = { path = "../../crates/model-store", optional = true, features = ["shared-cas-lab"] }
+rustls = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[features]
+cas-replication-lab = ["dep:ai-model-store", "dep:rustls", "dep:sha2", "dep:getrandom", "dep:fs2", "dep:tempfile"]
+
+[dev-dependencies]
+tokio.workspace = true
