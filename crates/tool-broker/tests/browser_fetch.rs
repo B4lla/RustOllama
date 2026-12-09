@@ -164,3 +164,37 @@ fn isolated_host_receipt_and_distinct_profile_required() {
     assert_eq!(pool.ready(2,b::Ready{launch:l.clone(),host:[21;32],evidence:[9;32],isolation_verified:false}),Err(b::Error::Evidence));
     assert_eq!(pool.views()[0].phase,b::Phase::Unknown);
 }
+
+#[test]
+fn effect_intent_exposes_exact_redirect_url_and_approval_expiry() {
+    let p=remote();let mut x=fetch(&p);
+    let i=x.preview(&p,P,1).unwrap();assert_eq!(i.url,URL);
+    let policy=Policy::new(vec![Rule{scope:scope(),action:Action::Network,decision:Decision::Ask,fingerprint:Some(i.request.fingerprint)}]);
+    let a=policy.approve(&i.request,1,3).unwrap();
+    let mut forged=i.clone();forged.url="https://example.org/".into();
+    assert_eq!(x.authorize(&p,P,&policy,&forged,Some(a),1),Err(f::Error::Stale));
+    let a=policy.approve(&i.request,1,3).unwrap();
+    x.authorize(&p,P,&policy,&i,Some(a),1).unwrap();
+    assert_eq!(x.revalidate(&p,P,&policy,2),Ok(()));
+    assert_eq!(x.revalidate(&p,P,&policy,3),Err(f::Error::Stale));
+    assert_eq!(x.phase(),f::Phase::Unknown);
+}
+#[test]
+fn broker_revocation_invalidates_active_effect() {
+    let p=remote();let mut x=fetch(&p);get(&mut x,&p,1,2);
+    assert_eq!(x.revalidate(&p,P,&Policy::default(),2),Err(f::Error::Denied));
+    assert_eq!(x.phase(),f::Phase::Unknown);
+}
+#[test]
+fn browser_active_revocation_and_retired_host_identity() {
+    let mut p=remote();let mut pool=b::Pool::new(scope(),0).unwrap();
+    let l=ready(&mut pool,b::Mode::Remote,20);
+    load(&mut pool,&p,&l,3,b::Move::New,Some(URL),None,10);
+    p.set_enabled(false);
+    assert_eq!(pool.revalidate(4,l.tab,&p,None,P),Err(b::Error::Denied));
+    assert_eq!(pool.views()[0].phase,b::Phase::Unknown);
+    pool.exited(&l,[11;32],true).unwrap();
+    let next=pool.open(5,open(b::Mode::Remote,22),true).unwrap();
+    assert_eq!(pool.ready(6,b::Ready{launch:next,host:[21;32],evidence:[12;32],isolation_verified:true}),Err(b::Error::Evidence));
+    assert_eq!(pool.views()[0].phase,b::Phase::Unknown);
+}

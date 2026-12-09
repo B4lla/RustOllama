@@ -67,13 +67,13 @@ struct Entry {
 }
 pub struct Pool {
     scope:Scope,instance:u64,now:u64,next:u64,entries:BTreeMap<Tab,Entry>,
-    profiles:BTreeSet<Hash>,
+    profiles:BTreeSet<Hash>,hosts:BTreeSet<Hash>,
 }
 impl Pool {
     pub fn new(scope:Scope,now:u64)->Result<Self,Error> {
         if scope.conversation.is_none() { return Err(Error::Scope); }
         let instance=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
-        Ok(Self{scope,instance,now,next:0,entries:BTreeMap::new(),profiles:BTreeSet::new()})
+        Ok(Self{scope,instance,now,next:0,entries:BTreeMap::new(),profiles:BTreeSet::new(),hosts:BTreeSet::new()})
     }
     pub fn advance(&mut self,now:u64)->Result<(),Error> {
         if now<self.now { return Err(Error::Clock); }
@@ -108,12 +108,13 @@ impl Pool {
     }
     pub fn ready(&mut self,now:u64,r:Ready)->Result<(),Error> {
         self.advance(now)?;
-        if self.entries.values().any(|e|e.host==Some(r.host)) { return Err(Error::Denied); }
+        let reused=self.hosts.contains(&r.host);
         let e=self.entries.get_mut(&r.launch.tab).ok_or(Error::Stale)?;
         if e.launch!=r.launch||e.phase!=Phase::Starting { return Err(Error::Stale); }
-        if !r.isolation_verified||!valid(r.host)||!valid(r.evidence)||r.evidence==e.last_evidence {
+        if reused||!r.isolation_verified||!valid(r.host)||!valid(r.evidence)||r.evidence==e.last_evidence {
             e.phase=Phase::Unknown;return Err(Error::Evidence);
         }
+        self.hosts.insert(r.host);
         e.host=Some(r.host);e.phase=Phase::Ready;e.last_evidence=r.evidence;Ok(())
     }
     fn target(scope:&Scope,e:&Entry,url:&str,remote:&RemotePolicy,preview:Option<&Preview>,now:u64)->Result<(),Error> {
@@ -154,6 +155,23 @@ impl Pool {
         e.sequence=e.sequence.checked_add(1).ok_or(Error::Limit)?;
         let n=Navigation{tab,sequence:e.sequence,host:e.host.ok_or(Error::State)?,url:target,movement,policy_revision};
         e.pending=Some(n.clone());e.phase=Phase::Navigating;Ok(n)
+    }
+    /// Recheck live authority while a host is active. A policy change
+    /// requests quarantine; the adapter must physically stop traffic.
+    pub fn revalidate(&mut self,now:u64,tab:Tab,remote:&RemotePolicy,preview:Option<&Preview>,policy_revision:Hash)->Result<(),Error> {
+        self.advance(now)?;
+        let e=self.entries.get_mut(&tab).ok_or(Error::Stale)?;
+        if !matches!(e.phase,Phase::Ready|Phase::Navigating) { return Err(Error::State); }
+        let target=e.pending.as_ref().map(|p|p.url.as_str()).or_else(||e.cursor.and_then(|i|e.history.get(i)).map(String::as_str));
+        let mode_valid=match &e.launch.review.mode {
+            Mode::Remote=>remote.enabled&&remote.scope==self.scope,
+            Mode::Local(p)=>preview==Some(p)&&p.isolated_loopback&&now<p.expires_ms,
+        };
+        if !mode_valid||policy_revision!=e.launch.review.policy_revision
+            ||target.is_some_and(|url|Self::target(&self.scope,e,url,remote,preview,now).is_err()) {
+            e.phase=Phase::Unknown;return Err(Error::Denied);
+        }
+        Ok(())
     }
     pub fn loaded(&mut self,now:u64,r:Loaded,remote:&RemotePolicy,preview:Option<&Preview>,policy_revision:Hash)->Result<(),Error> {
         self.advance(now)?;

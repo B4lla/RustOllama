@@ -30,3 +30,5 @@ El subconjunto actual rechaza HTTP, puertos explícitos, IP literales, IDN, IPv6
 cargo test --locked -p ai-tool-broker --test browser_fetch --test web_policy
 cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
 ```
+
+Endurecimiento: Intent expone URL exacta y revalida approval expiry durante efecto; revalidate permite detectar revocación del broker antes de continuar. Browser revalidate comprueba modo/target y autoridad viva, conserva identidades de host retiradas dentro de pool y cuarentena ante reuse. Tres pruebas adicionales escritas, no ejecutadas. El adapter debe invocar revalidate y garantizar parada física/atomicidad de revocación con transporte; no garantía OS ni persistencia.

@@ -36,6 +36,8 @@ pub struct Intent {
     pub effect:Effect,
     pub deadline_ms:u64,
     pub peer:Option<SocketAddr>,
+    /// Exact reviewed URL; adapter must not recover it from model input.
+    pub url:String,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Phase { NeedDns,Resolving,NeedGet,Connecting,Receiving,Done,Failed,Unknown }
@@ -87,6 +89,7 @@ pub enum Progress { Redirect,Document(Document) }
 pub struct Fetch {
     scope:Scope,instance:u64,policy_revision:Hash,policy:Hash,deadline:u64,now:u64,
     url:String,hop:u8,visited:BTreeSet<String>,budget:BodyBudget,state:State,evidence:BTreeSet<Hash>,
+    approval_expires:Option<u64>,active_request:Option<Request>,
 }
 impl Fetch {
     pub fn new(policy:&RemotePolicy,scope:Scope,url:String,policy_revision:Hash,now:u64,ttl:u64)->Result<Self,Error> {
@@ -95,7 +98,8 @@ impl Fetch {
         let instance=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
         let deadline=now.checked_add(ttl).ok_or(Error::Limit)?;
         Ok(Self{scope,instance,policy_revision,policy:policy_hash(policy),deadline,now,
-            visited:BTreeSet::from([url.clone()]),url,hop:0,budget:policy.body_budget(),state:State::NeedDns,evidence:BTreeSet::new()})
+            visited:BTreeSet::from([url.clone()]),url,hop:0,budget:policy.body_budget(),state:State::NeedDns,evidence:BTreeSet::new(),
+            approval_expires:None,active_request:None})
     }
     pub fn phase(&self)->Phase {
         match self.state { State::NeedDns=>Phase::NeedDns,State::Resolving(_)=>Phase::Resolving,
@@ -114,7 +118,8 @@ impl Fetch {
         if now<self.now { return Err(Error::Clock); }
         self.now=now;
         if matches!(self.state,State::Done|State::Failed|State::Unknown) { return Err(Error::State); }
-        if now>=self.deadline||revision!=self.policy_revision||policy_hash(policy)!=self.policy
+        if now>=self.deadline||self.approval_expires.is_some_and(|end|now>=end)
+            ||revision!=self.policy_revision||policy_hash(policy)!=self.policy
             ||policy.check_target(&self.scope,&self.url,self.hop).is_err() {
             self.interrupt_state();return Err(Error::Stale);
         }
@@ -126,7 +131,7 @@ impl Fetch {
         field(&mut h,&[self.hop,match effect{Effect::Dns=>1,Effect::Get=>2}]);
         field(&mut h,&self.deadline.to_be_bytes());
         Intent{request:Request{scope:self.scope.clone(),action:Action::Network,fingerprint:h.finalize().into()},
-            fetch:self.instance,hop:self.hop,effect,deadline_ms:self.deadline,peer}
+            fetch:self.instance,hop:self.hop,effect,deadline_ms:self.deadline,peer,url:self.url.clone()}
     }
     pub fn preview(&mut self,policy:&RemotePolicy,revision:Hash,now:u64)->Result<Intent,Error> {
         self.check_live(policy,revision,now)?;
@@ -142,10 +147,25 @@ impl Fetch {
         reviewed:&Intent,approval:Option<Approval>,now:u64)->Result<Intent,Error> {
         let intent=self.preview(policy,revision,now)?;
         if &intent!=reviewed { return Err(Error::Stale); }
+        let expires=approval.as_ref().map(|a|a.expires_ms);
         let a=broker.authorize(&intent.request,approval,now).map_err(|_|Error::Denied)?;
         if !a.matches(&intent.request,now) { return Err(Error::Denied); }
+        self.approval_expires=expires;
+        self.active_request=Some(intent.request.clone());
         self.state=match intent.effect { Effect::Dns=>State::Resolving(intent.clone()),Effect::Get=>State::Connecting(intent.clone()) };
         Ok(intent)
+    }
+    /// Called by the supervised adapter before continuing an effect.
+    /// No grant renewal, no automatic retry. Real transport must serialize
+    /// revocation with send/receive and stop blocked operations separately.
+    pub fn revalidate(&mut self,policy:&RemotePolicy,revision:Hash,broker:&Policy,now:u64)->Result<(),Error> {
+        self.check_live(policy,revision,now)?;
+        let Some(request)=&self.active_request else { return Err(Error::State); };
+        let decision=broker.decide(request);
+        if decision==crate::Decision::Deny||decision==crate::Decision::Ask&&self.approval_expires.is_none() {
+            self.interrupt_state();return Err(Error::Denied);
+        }
+        Ok(())
     }
     fn evidence(&mut self,evidence:Hash)->Result<(),Error> {
         if !nonzero(evidence)||!self.evidence.insert(evidence) { self.interrupt_state();return Err(Error::Evidence); }
@@ -158,7 +178,8 @@ impl Fetch {
         self.evidence(r.evidence)?;
         let result=policy.plan_hop(&self.scope,&self.url,self.hop,&r.answers,r.selected);
         match result {
-            Ok(p)=>{ self.state=State::NeedGet{peer:p.peer(),request:p.request().clone()};Ok(()) },
+            Ok(p)=>{ self.state=State::NeedGet{peer:p.peer(),request:p.request().clone()};
+                self.approval_expires=None;self.active_request=None;Ok(()) },
             Err(e)=>{self.state=State::Failed;Err(e.into())}
         }
     }
@@ -206,6 +227,7 @@ impl Fetch {
         if !matches!(&self.state,State::Receiving{start,..} if &start.intent==intent) { return Err(Error::Stale); }
         if !complete_and_closed { self.interrupt_state();return Err(Error::Transport); }
         self.evidence(evidence)?;
+        self.approval_expires=None;self.active_request=None;
         let State::Receiving{start,body}=std::mem::replace(&mut self.state,State::Failed) else { return Err(Error::State); };
         match start.kind {
             ResponseKind::Redirect(url)=>{
