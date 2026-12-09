@@ -1,0 +1,223 @@
+#![allow(clippy::unwrap_used,clippy::expect_used)]
+use ai_provider_gateway::{self as p,credential_broker as c};
+use ai_domain::{ConversationId,EvidenceId,JobId,OwnerId,WorkspaceId,RunId,Version,Support};
+fn ev(id:&str)->EvidenceId { EvidenceId::parse(id).unwrap() }
+fn scope(chat:&str)->p::Scope { p::Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("ws").unwrap(),
+    project:None,conversation:ConversationId::parse(chat).unwrap()} }
+fn account(name:&str)->p::AccountKey { p::AccountKey{owner:scope("chat").owner,provider:p::ProviderId::parse("fixture").unwrap(),
+    account:p::AccountId::parse(name).unwrap()} }
+fn access()->c::Access {
+    c::Access{node:c::Node{id:[1;32],epoch:1,certificate_spki:[2;32]},job:c::Job{id:JobId::parse("job").unwrap(),
+        run:RunId::parse("run").unwrap(),scope:scope("chat"),revision:[3;32],fence:1,deadline_ms:500},
+        credential:c::CredentialRef{id:[4;32],generation:1,account:account("git"),service:c::Service::Git},
+        operation:c::Operation::Git(c::GitOperation{action:c::GitAction::Fetch,repository:[5;32],remote:[6;32],
+            parameters:[7;32],push_precondition:None}),policy_revision:[8;32],
+        limits:c::Limits{max_result_bytes:1024,effect_ms:100}}
+}
+fn live(a:&c::Access)->c::Live { c::Live{access:a.clone(),evidence:ev("live"),observed_ms:0,valid_until_ms:200,
+    authenticated_peer:true,node_online:true,job_active:true,credential_current:true,principal_ready:true,target_reviewed:true,provider:None} }
+fn broker()->c::Broker { c::Broker::new([10;32],0).unwrap() }
+fn issue(b:&mut c::Broker,a:&c::Access,l:&c::Live,id:&str,nonce:u8)->c::Grant {
+    let r=b.review(1,a.clone(),l,ev(id),20).unwrap();b.issue(2,r,l,[nonce;32],true,false).unwrap()
+}
+fn result(g:c::Grant)->c::ResultMetadata { c::ResultMetadata{grant:g,outcome:c::Outcome::Completed,evidence:ev("result"),
+    result_sha256:[20;32],result_bytes:5,tokens:None,zero_additional_cost:true,redaction_verified:true,effects_resolved:true} }
+#[test]
+fn exact_grant_single_use_and_audience() {
+    let mut b=broker();let a=access();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
+    let mut other=a.node;other.epoch=2;
+    assert!(matches!(b.redeem(3,g,other,&l),Err(c::Error::Scope)));
+    assert_eq!(b.phase(&g),Some(c::Phase::Issued));
+    let d=b.redeem(3,g,a.node,&l).unwrap();assert_eq!(d.access(),&a);
+    assert!(matches!(b.redeem(3,g,a.node,&l),Err(c::Error::State)));
+    b.finish(4,d,result(g),&l).unwrap();assert_eq!(b.phase(&g),Some(c::Phase::Completed));
+    assert_eq!(b.records().len(),3);
+}
+#[test]
+fn cross_job_target_scope_or_credential_change_revokes_grant() {
+    for case in 0..5 {
+        let mut b=broker();let a=access();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
+        let mut wrong=l.clone();
+        match case {
+            0=>wrong.access.job.scope=scope("other"),
+            1=>wrong.access.job.fence=2,
+            2=>wrong.access.credential.generation=2,
+            3=>wrong.access.policy_revision=[99;32],
+            _=>if let c::Operation::Git(ref mut git)=wrong.access.operation {git.remote=[99;32];},
+        }
+        assert!(matches!(b.redeem(3,g,a.node,&wrong),Err(c::Error::Stale)));
+        assert_eq!(b.phase(&g),Some(c::Phase::Revoked));
+    }
+}
+#[test]
+fn push_requires_exact_precondition_and_extra_confirmation() {
+    let mut b=broker();let mut a=access();
+    if let c::Operation::Git(ref mut g)=a.operation {g.action=c::GitAction::Push;}
+    assert_eq!(b.review(1,a.clone(),&live(&a),ev("review"),20),Err(c::Error::Invalid));
+    if let c::Operation::Git(ref mut g)=a.operation {g.push_precondition=Some([33;32]);}
+    let l=live(&a);let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();
+    assert_eq!(b.issue(2,r.clone(),&l,[11;32],true,false),Err(c::Error::Denied));
+    assert_eq!(b.issue(2,r.clone(),&l,[11;32],false,true),Err(c::Error::Denied));
+    assert!(b.issue(2,r,&l,[11;32],true,true).is_ok());
+}
+#[test]
+fn expiry_nonce_and_review_replay_and_new_broker_instance() {
+    let mut b=broker();let a=access();let l=live(&a);
+    let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();
+    let mut other=broker();assert_eq!(other.issue(2,r.clone(),&l,[11;32],true,false),Err(c::Error::Stale));
+    let g=b.issue(2,r.clone(),&l,[11;32],true,false).unwrap();
+    assert_eq!(b.issue(2,r,&l,[12;32],true,false),Err(c::Error::Evidence));
+    b.advance(21).unwrap();assert_eq!(b.phase(&g),Some(c::Phase::Expired));
+    assert!(matches!(b.redeem(21,g,a.node,&l),Err(c::Error::State)));
+    let r=b.review(22,a,&l,ev("new"),20).unwrap();
+    assert_eq!(b.issue(22,r,&l,[11;32],true,false),Err(c::Error::Evidence));
+}
+#[test]
+fn revocation_and_uncertain_effect_hold_account_across_rotated_locator() {
+    let mut b=broker();let a=access();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
+    let _d=b.redeem(3,g,a.node,&l).unwrap();
+    assert_eq!(b.revoke_node(4,a.node.id).unwrap(),vec![g]);assert_eq!(b.stop_required(),vec![g]);
+    let mut next=a.clone();next.node.id=[31;32];next.credential.id=[32;32];next.credential.generation=2;
+    next.job.id=JobId::parse("other-job").unwrap();let nl=live(&next);
+    let r=b.review(5,next.clone(),&nl,ev("next"),20).unwrap();
+    assert_eq!(b.issue(5,r.clone(),&nl,[12;32],true,false),Err(c::Error::Busy));
+    assert_eq!(b.reconcile(5,&g,ev("reconciled"),false,true,true),Err(c::Error::Evidence));
+    b.reconcile(5,&g,ev("reconciled"),true,true,true).unwrap();
+    assert_eq!(b.phase(&g),Some(c::Phase::Reconciled));
+    assert!(b.issue(5,r,&nl,[12;32],true,false).is_ok());
+    assert_eq!(b.review(5,a,&l,ev("revoked"),20),Err(c::Error::Denied));
+}
+#[test]
+fn unavailable_principal_denies_and_never_resurrects_issued_grants() {
+    let mut b=broker();let a=access();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
+    b.set_available(3,false,false).unwrap();
+    assert_eq!(b.phase(&g),Some(c::Phase::Revoked));
+    assert_eq!(b.review(3,a.clone(),&l,ev("offline"),20),Err(c::Error::Offline));
+    assert_eq!(b.set_available(3,true,false),Err(c::Error::Denied));
+    b.set_available(3,true,true).unwrap();
+    assert!(matches!(b.redeem(4,g,a.node,&l),Err(c::Error::State)));
+}
+#[test]
+fn deadline_or_revocation_during_effect_is_unknown_not_retry() {
+    let mut b=broker();let a=access();let mut l=live(&a);l.valid_until_ms=40;
+    let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    b.advance(40).unwrap();assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    assert_eq!(b.finish(40,d,result(g),&l),Err(c::Error::State));
+    let mut b=broker();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
+    let d=b.redeem(3,g,a.node,&l).unwrap();let mut l=live(&a);l.credential_current=false;
+    assert_eq!(b.revalidate(4,&d,&l),Err(c::Error::Denied));assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+}
+#[test]
+fn missing_redaction_cleanup_or_oversized_result_holds_effect() {
+    for case in 0..3 {
+        let mut b=broker();let a=access();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
+        let d=b.redeem(3,g,a.node,&l).unwrap();let mut r=result(g);
+        if case==0 { r.redaction_verified=false; } else if case==1 {r.effects_resolved=false;} else {r.result_bytes=1025;}
+        assert_eq!(b.finish(4,d,r,&l),Err(c::Error::Evidence));assert_eq!(b.stop_required(),vec![g]);
+    }
+}
+fn native(billing:p::Billing)->(c::Access,c::Live) {
+    let mut a=access();a.credential.account=account("provider");a.credential.service=c::Service::NativeProvider;
+    let model=p::ModelId::parse("model").unwrap();
+    let profile=p::AccountSnapshot{key:a.credential.account.clone(),scope:a.job.scope.clone(),state:p::AccountState::Active,
+        billing,valid_until_ms:200};
+    let negotiated=p::Negotiated{account:profile.key.clone(),model:model.clone(),revision:p::NegotiationId::parse("rev").unwrap(),
+        contract:Version::V1,valid_until_ms:200,capabilities:p::Capabilities{agent:Support::Supported,..p::Capabilities::default()},efforts:vec![]};
+    let binding=p::Binding::admit(p::Selection{scope:profile.scope.clone(),account:profile.key.clone(),model,
+        mode:p::Mode::NativeAgent,effort:None},&profile,&negotiated,0).unwrap();
+    let thread=p::ThreadBinding::new(p::ThreadId::parse("thread").unwrap(),binding,p::ThreadOrigin::New).unwrap();
+    a.operation=c::Operation::Native(Box::new(c::NativeOperation{thread,request_sha256:[42;32],max_tokens:100}));
+    let mut l=live(&a);l.provider=Some(c::ProviderLive{profile,negotiated,native_use_authorized:true,zero_additional_cost_confirmed:true});
+    (a,l)
+}
+#[test]
+fn a2_blocks_api_unknown_and_unapproved_native_use() {
+    for billing in [p::Billing::Api,p::Billing::Unknown,p::Billing::Local] {
+        let (a,l)=native(billing);assert_eq!(broker().review(1,a,&l,ev("review"),20),Err(c::Error::Budget));
+    }
+    let (a,mut l)=native(p::Billing::Subscription);l.provider.as_mut().unwrap().native_use_authorized=false;
+    assert_eq!(broker().review(1,a,&l,ev("review"),20),Err(c::Error::Budget));
+}
+#[test]
+fn provider_binding_and_usage_are_exact_no_paid_fallback() {
+    let (a,l)=native(p::Billing::Subscription);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);
+    let d=b.redeem(3,g,a.node,&l).unwrap();let mut r=result(g);r.tokens=Some(101);
+    assert_eq!(b.finish(4,d,r,&l),Err(c::Error::Evidence));assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    assert_eq!(b.reconcile(5,&g,ev("reconcile"),true,true,false),Err(c::Error::Evidence));
+    b.reconcile(5,&g,ev("reconcile"),true,true,true).unwrap();
+    let (a,l)=native(p::Billing::Subscription);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let mut changed=l.clone();
+    changed.provider.as_mut().unwrap().profile.state=p::AccountState::Revoked;
+    assert!(matches!(b.redeem(3,g,a.node,&changed),Err(c::Error::Stale)));
+}
+#[test]
+fn credential_and_job_revocation_latch_before_first_issue() {
+    let mut b=broker();let a=access();let l=live(&a);
+    b.revoke_credential(1,a.credential.id).unwrap();
+    assert_eq!(b.review(1,a.clone(),&l,ev("review"),20),Err(c::Error::Denied));
+    let mut b=broker();b.revoke_job(1,&a.job.id).unwrap();
+    assert_eq!(b.review(1,a,&l,ev("review"),20),Err(c::Error::Denied));
+}
+#[test]
+fn unpaired_or_unreviewed_host_observation_does_not_authorize() {
+    let a=access();let mut l=live(&a);l.authenticated_peer=false;
+    assert_eq!(broker().review(1,a.clone(),&l,ev("review"),20),Err(c::Error::Denied));
+    l.authenticated_peer=true;l.target_reviewed=false;
+    assert_eq!(broker().review(1,a,&l,ev("review"),20),Err(c::Error::Denied));
+}
+
+#[test]
+fn revoked_account_cannot_be_reopened_via_new_locator() {
+    let a=access();let l=live(&a);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let _d=b.redeem(3,g,a.node,&l).unwrap();
+    assert_eq!(b.revoke_account(4,&a.credential.account).unwrap(),vec![g]);
+    b.reconcile(5,&g,ev("reconciled"),true,true,true).unwrap();
+    let mut next=a.clone();next.credential.id=[55;32];next.credential.generation=2;
+    assert_eq!(b.review(6,next.clone(),&live(&next),ev("new"),20),Err(c::Error::Denied));
+}
+#[test]
+fn locator_account_and_generation_do_not_alias_after_completion() {
+    let a=access();let l=live(&a);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    b.finish(4,d,result(g),&l).unwrap();
+    let mut changed=a.clone();changed.credential.account=account("other");
+    assert_eq!(b.review(5,changed.clone(),&live(&changed),ev("new"),20),Err(c::Error::Stale));
+    changed=a.clone();changed.credential.generation=2;
+    let cl=live(&changed);let r=b.review(5,changed,&cl,ev("rotate"),20).unwrap();
+    let g=b.issue(5,r,&cl,[12;32],true,false).unwrap();
+    b.interrupt(6,&g).unwrap();
+    assert_eq!(b.review(7,a,&l,ev("old"),20),Err(c::Error::Stale));
+}
+#[test]
+fn stale_observation_cannot_extend_live_lease_and_finish_revalidates() {
+    let a=access();let mut l=live(&a);l.valid_until_ms=30;let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    let mut changed=l.clone();changed.valid_until_ms=60;
+    assert_eq!(b.revalidate(4,&d,&changed),Err(c::Error::Stale));
+    assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    let mut b=broker();let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    let mut changed=l.clone();changed.observed_ms=4;changed.evidence=ev("fresh");changed.valid_until_ms=50;
+    b.revalidate(4,&d,&changed).unwrap();
+    changed.credential_current=false;
+    assert_eq!(b.finish(5,d,result(g),&changed),Err(c::Error::Denied));
+    assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+}
+#[test]
+fn native_unknown_cost_blocks_other_accounts_globally() {
+    let (a,l)=native(p::Billing::Subscription);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);
+    let d=b.redeem(3,g,a.node,&l).unwrap();let mut r=result(g);r.tokens=Some(20);r.zero_additional_cost=false;
+    assert_eq!(b.finish(4,d,r,&l),Err(c::Error::Evidence));
+    let (mut next,mut nl)=native(p::Billing::Subscription);
+    next.job.id=JobId::parse("different-job").unwrap();next.credential.id=[60;32];next.credential.account=account("other");
+    let provider=nl.provider.as_mut().unwrap();provider.profile.key=next.credential.account.clone();
+    provider.negotiated.account=next.credential.account.clone();
+    if let c::Operation::Native(n)=&mut next.operation {
+        let mut selection=n.thread.binding().selection().clone();selection.account=next.credential.account.clone();
+        let binding=p::Binding::admit(selection,&provider.profile,&provider.negotiated,5).unwrap();
+        n.thread=p::ThreadBinding::new(p::ThreadId::parse("other-thread").unwrap(),binding,p::ThreadOrigin::New).unwrap();
+    }
+    nl.access=next.clone();let r=b.review(5,next,&nl,ev("other-review"),20).unwrap();
+    assert_eq!(b.issue(5,r,&nl,[12;32],true,false),Err(c::Error::Busy));
+}

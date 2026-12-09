@@ -1,6 +1,7 @@
 //! F12 laboratory: identity-pinned routing and normalized event metadata.
 //! No adapter is launched, no credentials are accepted, and no effect is authorized.
 //! Inputs must come from an authenticated host, not from model/provider payloads.
+pub mod credential_broker;
 use ai_domain::{ConversationId, EvidenceId, Id, Observation, OwnerId, ProjectId, RunId, Support, Version, WorkspaceId};
 
 macro_rules! id_kind {
