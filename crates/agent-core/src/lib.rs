@@ -6,6 +6,7 @@ pub mod skills;
 pub mod delegation;
 pub mod memory;
 pub mod scheduler;
+pub mod questions;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
@@ -83,6 +84,7 @@ pub struct Harness {
     tested_revision: Option<Revision>,
     reconcile: bool,
     final_text: Option<String>,
+    questions: questions::Gate,
 }
 impl Harness {
     pub fn new(run: RunId, scope: Scope, revision: Revision, limits: Limits,
@@ -93,7 +95,7 @@ impl Harness {
         Ok(Self { run, scope, limits, enabled, test_profiles, state: RunState::Queued,
             elapsed: 0, steps: 0, calls: 0, tokens: 0, usage_known: true, turn: None, pending: None,
             revision, repetitions: BTreeMap::new(), events: vec![Event { sequence: 1, elapsed_ms: 0, state: RunState::Queued, failure: None }],
-            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None })
+            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None, questions: questions::Gate::default() })
     }
     pub fn state(&self) -> RunState { self.state }
     pub fn events(&self) -> &[Event] { &self.events }
@@ -116,6 +118,7 @@ impl Harness {
         if self.state == RunState::RunningTool { self.reconcile = true; }
         if self.turn.take().is_some() { self.usage_known = false; }
         self.pending = None;
+        self.questions.abandon(questions::Status::Failed);
         self.transition(RunState::Failed, Some(failure));
         Error::Terminal(failure)
     }
@@ -123,6 +126,7 @@ impl Harness {
         if self.terminal() { return Err(Error::State); }
         if elapsed_ms < self.elapsed { return Err(Error::Clock); }
         self.elapsed = elapsed_ms;
+        if self.questions.expire(elapsed_ms) { return Err(self.stop(Failure::Deadline)); }
         if elapsed_ms >= self.limits.deadline_ms { return Err(self.stop(Failure::Deadline)); }
         Ok(())
     }
@@ -137,7 +141,7 @@ impl Harness {
     /// Trusted tokenizer/adapter must enforce these exact budgets before inference.
     pub fn begin_model(&mut self, elapsed_ms: u64, prompt_tokens: u64, max_output: u64) -> Result<Turn, Error> {
         self.clock(elapsed_ms)?;
-        if self.state != RunState::Model || self.turn.is_some() { return Err(Error::State); }
+        if self.state != RunState::Model || self.turn.is_some() || self.questions.blocked() { return Err(Error::State); }
         if self.steps >= self.limits.model_steps { return Err(self.stop(Failure::ModelBudget)); }
         if prompt_tokens == 0 || max_output == 0 || prompt_tokens.checked_add(max_output).is_none_or(|n| n > self.limits.total_tokens - self.tokens) {
             return Err(self.stop(Failure::TokenBudget));
@@ -248,6 +252,8 @@ impl Harness {
         if self.state == RunState::RunningTool { self.reconcile = true; }
         if self.turn.take().is_some() { self.usage_known = false; }
         self.pending = None;
+        self.questions.set_now(elapsed_ms);
+        self.questions.abandon(questions::Status::Cancelled);
         self.transition(RunState::Cancelled, None);
         Ok(())
     }

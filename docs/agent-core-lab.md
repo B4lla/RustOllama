@@ -45,3 +45,12 @@ cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ```
 
 Las pruebas cubren orden, rechazo de schema/rutas, canonicalización, permisos, aprobación cruzada/caducidad, repeticiones, stale revision, presupuesto, cancelación y resultados ambiguos. No hay benchmark ni prueba de modelo real. Para aceptar F06 se necesita un agente real con modelo local que lea, modifique, pruebe y registre evidencia en un proyecto descartable, después de resolver F02/F04/F05, integración persistente y sandbox.
+
+## F06c — preguntas y pausa del harness
+
+`questions::Spec::parse` recibe JSON declarativo v1, deny unknown fields y validación semántica. Tipos single/multi/text/number (entero i64)/boolean/path/model/node; selector de recursos por IDs opacos del host, no rutas arbitrarias. Recomendaciones no rellenan respuestas, Delegate es intención explícita revisada por host y no autorización. No tipo de credencial, no escáner de secretos; host debe evitar solicitudes sensibles. `Harness::ask_user` consume el turno y usage exactos, crea request con scope/run/turn/revision/policy/instance y TTL limitado al plazo original, no inicia modelo ni tool. `question` expone overlay pending/answered; RunState sigue Model por compatibilidad y begin_model queda bloqueado. `answer_question` aplica edits atómicos con version y last-idempotency exacta; submit sólo todos required, los opcionales pueden omitirse, sin respuesta predeterminada. `resume_question` verifica version, preconditions revisadas, revision y policy vigentes; devuelve únicamente IDs y valores tipados, no grants ni presentación. Drift/expiry termina ejecución, cancel_question cancela el harness; otros jobs requieren F15d. Historial metadata acotado, no cuerpos persistidos. No auth, durable journal, recovery, renderer, scheduler, SDK/callback ni liberación física de recursos. No usar texto de pregunta/respuesta como instrucciones privilegiadas.
+
+```sh
+cargo test --locked -p ai-agent-core --test questions --test harness
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```
