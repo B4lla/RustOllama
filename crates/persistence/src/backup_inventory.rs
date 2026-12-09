@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–39 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–40 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -119,6 +119,11 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 39, name: "remote_workspace_grant_revoke", columns: &["owner_id","grant_id","evidence_hash","recorded_ms"] },
     TableSpec { since: 39, name: "remote_workspace_claim", columns: &["owner_id","grant_id","sequence","ordinal","chunk_no","chunk_hash","bytes","recorded_ms"] },
     TableSpec { since: 39, name: "remote_workspace_claim_end", columns: &["owner_id","grant_id","sequence","outcome","evidence_hash","recorded_ms"] },
+    TableSpec { since: 40, name: "broker_git_account", columns: &["owner_id","account_id","epoch","host","vault_ref","review_hash","bound_ms","revoked_ms"] },
+    TableSpec { since: 40, name: "credential_broker_grant", columns: &["owner_id","grant_id","run_id","task_id","attempt_id","session_id","project_id","node_id","node_epoch","channel_hash","nonce_hash","operation","account_id","account_epoch","installation_id","revision_no","call_id","target_hash","request_hash","policy_hash","parent_grants_hash","approval_hash","actor_ref","grant_hash","request_bytes","max_result_bytes","token_budget","issued_ms","expires_ms"] },
+    TableSpec { since: 40, name: "credential_broker_revoke", columns: &["owner_id","grant_id","evidence_hash","recorded_ms"] },
+    TableSpec { since: 40, name: "credential_broker_claim", columns: &["owner_id","grant_id","request_hash","recorded_ms"] },
+    TableSpec { since: 40, name: "credential_broker_end", columns: &["owner_id","grant_id","outcome","result_hash","result_bytes","reported_tokens","evidence_hash","recorded_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -703,6 +708,35 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (39, "trigger", "remote_workspace_claim_end_no_delete"),
     (39, "trigger", "remote_claim_snapshot_release_guard"),
     (39, "trigger", "remote_claim_receive_end_guard"),
+    (40, "table", "broker_git_account"),
+    (40, "index", "broker_git_account_live"),
+    (40, "trigger", "broker_git_account_birth"),
+    (40, "table", "credential_broker_grant"),
+    (40, "table", "credential_broker_revoke"),
+    (40, "table", "credential_broker_claim"),
+    (40, "table", "credential_broker_end"),
+    (40, "view", "broker_running_job"),
+    (40, "view", "credential_broker_live"),
+    (40, "trigger", "credential_broker_grant_birth"),
+    (40, "trigger", "credential_broker_claim_birth"),
+    (40, "trigger", "credential_broker_revoke_birth"),
+    (40, "trigger", "credential_broker_end_birth"),
+    (40, "trigger", "broker_git_account_revoke"),
+    (40, "trigger", "broker_git_account_no_delete"),
+    (40, "trigger", "broker_resource_release_guard"),
+    (40, "trigger", "broker_node_revoke_clock"),
+    (40, "trigger", "broker_provider_revoke_clock"),
+    (40, "trigger", "broker_connector_revoke_clock"),
+    (40, "trigger", "credential_broker_grant_no_update"),
+    (40, "trigger", "credential_broker_grant_no_delete"),
+    (40, "trigger", "credential_broker_revoke_no_update"),
+    (40, "trigger", "credential_broker_revoke_no_delete"),
+    (40, "trigger", "credential_broker_claim_no_update"),
+    (40, "trigger", "credential_broker_claim_no_delete"),
+    (40, "trigger", "credential_broker_end_no_update"),
+    (40, "trigger", "credential_broker_end_no_delete"),
+    (40, "trigger", "broker_connector_dispatch_guard"),
+    (40, "trigger", "broker_connector_terminal_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

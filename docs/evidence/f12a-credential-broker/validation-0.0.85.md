@@ -1,0 +1,3 @@
+# Validación — 0.0.85 / F19–F19e–F12a
+
+Desarrollo sin ejecución. v39 incorpora pairing review durable, grants scoped para workspace, claim y reconciliación, revocación y guard de leases; wrappers local CAS. Seis tests nuevos escritos (cinco contratos y rollback); fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias. Inventario estático: 119 tablas, 39 migraciones, seis tablas/un view/21 triggers nuevos. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f19-node-authority/validation-0.0.84.md. Ver ADR-087.

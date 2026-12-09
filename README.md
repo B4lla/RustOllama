@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.85 · identidad y permisos remotos persistentes, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.86 · Credential Broker y autorizaciones de operación, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.86 F12a/F19e/F17b: v40 broker central offline, referencia opaca de cuenta Git/epoch, consultas tipadas PR, provider turn sólo cuenta suscripción/sesión/capability fijadas, connector read con schema/args/exposición/aprobación previa. Review digest de política read/network/credential y parent grants, grant exacto por intento/nodo/canal/nonce y presupuesto, claim único, reserva de dispatch connector atómica, revocación y recuperación/reconciliación de efecto incierto; no libera lease con claim pendiente. Cinco tests escritos, no ejecutados; ADR-088. Sin vault real, autenticación, login, proxy ni ejecución externa.
 
 - 0.0.85 F19/F19e/F12a base: v39 challenge y decisión de pairing durable con caducidad/rate limit, epoch y recibo atómicos, grants de workspace scoped por snapshot/job/plan/nodo/canal/dirección, presupuesto, claims secuenciales y reconciliación persistente; wrappers de lectura y staging CAS v38, revocación y guard de release ante claims inciertos. Seis tests escritos, no ejecutados; ADR-087. Sin PKI, mTLS, autenticación efectiva, vault ni proxy de credenciales.
 

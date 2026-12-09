@@ -17,7 +17,7 @@ pub struct ConnectorCallSpec{
     pub environment:ConnectorEnvironment,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-struct Candidate{spec:ConnectorCallSpec,scope:PreferenceScope,object:String,hash:[u8;32],bytes:u64,action:ToolAction}
+pub(super) struct Candidate{spec:ConnectorCallSpec,scope:PreferenceScope,object:String,hash:[u8;32],bytes:u64,action:ToolAction}
 fn env(s:&str)->Result<ConnectorEnvironment>{
     match s{"development"=>Ok(ConnectorEnvironment::Development),"test"=>Ok(ConnectorEnvironment::Test),"production"=>Ok(ConnectorEnvironment::Production),_=>Err(StoreError::Integrity)}
 }
@@ -46,7 +46,7 @@ fn check_candidate(d:&ToolIntent,spec:&ConnectorCallSpec,c:&Candidate)->Result<(
     if d.account_epoch!=Some(spec.catalog.account.epoch)||d.schema_hash!=c.hash||d.action!=c.action||&c.spec!=spec{return Err(StoreError::AuthorityTransition);}
     Ok(())
 }
-async fn checked_payload(db:&Instance,uid:u32,d:&ToolIntent,spec:&ConnectorCallSpec,args:&str,now:u64)->Result<(String,Candidate)>{
+pub(super) async fn checked_payload(db:&Instance,uid:u32,d:&ToolIntent,spec:&ConnectorCallSpec,args:&str,now:u64)->Result<(String,Candidate)>{
     validate_intent(d)?;
     if now<d.created_ms||now>=d.deadline_ms{return Err(StoreError::AuthorityTransition);}
     let mut tx=db.pool.begin().await?;
@@ -63,7 +63,7 @@ async fn check_policy(tx:&mut Transaction<'_,Sqlite>,uid:u32,d:&ToolIntent,now:u
     let p=evaluate_on(tx,uid,&d.session,d.action,d.target_hash,now).await?;
     Ok(if p.decision==PolicyDecision::Deny{ReviewReadiness::Denied}else if p.hash!=d.policy_hash||p.workspace_revision!=d.workspace_revision{ReviewReadiness::Stale}else{ReviewReadiness::AwaitingDecision})
 }
-async fn active_review(tx:&mut Transaction<'_,Sqlite>,uid:u32,owner:&str,d:&ToolIntent,spec:&ConnectorCallSpec,c:&Candidate,now:u64)->Result<(ReviewReadiness,Option<String>)>{
+pub(super) async fn active_review(tx:&mut Transaction<'_,Sqlite>,uid:u32,owner:&str,d:&ToolIntent,spec:&ConnectorCallSpec,c:&Candidate,now:u64)->Result<(ReviewReadiness,Option<String>)>{
     if !exact_intent(tx,owner,d).await?||!exact_binding(tx,owner,d,spec).await?{return Err(StoreError::AuthorityTransition);}
     let row:(String,String,i64,Option<String>,Option<String>,Option<i64>,Option<i64>)=sqlx::query_as("SELECT s.state,r.state,r.last_ms,a.approval_id,a.decision,a.issued_ms,a.expires_ms FROM tool_call_intent i JOIN tool_call_status s USING(owner_id,call_id) JOIN run r ON r.owner_id=i.owner_id AND r.run_id=i.run_id LEFT JOIN tool_approval a USING(owner_id,call_id) WHERE i.owner_id=? AND i.call_id=?")
         .bind(owner).bind(&d.call_id).fetch_one(&mut **tx).await?;

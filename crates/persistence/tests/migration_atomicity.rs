@@ -2,7 +2,7 @@ use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError}
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::{error::Error, path::Path};
 
-const MIGRATIONS: [&str; 39] = [
+const MIGRATIONS: [&str; 40] = [
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
     include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
@@ -37,6 +37,7 @@ const MIGRATIONS: [&str; 39] = [
     include_str!("../migrations/0037_test_managed_lifecycle.sql"),
     include_str!("../migrations/0038_workspace_receive.sql"),
     include_str!("../migrations/0039_node_workspace_authority.sql"),
+    include_str!("../migrations/0040_credential_broker.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -67,14 +68,14 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
 }
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..39 {
+    for version in 1..40 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 39);
+        assert_eq!(db.status().await?.schema_version, 40);
         assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
         db.close().await;
     }
@@ -398,5 +399,18 @@ async fn v38_to_v39_conflict_preserves_legacy_schema()->TestResult{
     let version:i64=sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;assert_eq!(version,38);
     let sentinel:String=sqlx::query_scalar("SELECT sentinel FROM remote_workspace_claim_end").fetch_one(&pool).await?;assert_eq!(sentinel,"keep");
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('node_pairing_challenge','remote_workspace_grant','remote_workspace_claim')").fetch_one(&pool).await?;assert_eq!(n,0);
+    pool.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn v39_to_v40_conflict_preserves_legacy_schema()->TestResult{
+    let dir=private_dir()?;legacy(dir.path(),39).await?;let pool=connect(dir.path(),false).await?;
+    sqlx::query("CREATE TABLE credential_broker_end(sentinel TEXT)").execute(&pool).await?;
+    sqlx::query("INSERT INTO credential_broker_end VALUES('keep')").execute(&pool).await?;pool.close().await;
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool=connect(dir.path(),false).await?;
+    let version:i64=sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;assert_eq!(version,39);
+    let sentinel:String=sqlx::query_scalar("SELECT sentinel FROM credential_broker_end").fetch_one(&pool).await?;assert_eq!(sentinel,"keep");
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('broker_git_account','credential_broker_grant','credential_broker_claim')").fetch_one(&pool).await?;assert_eq!(n,0);
     pool.close().await;Ok(())
 }
