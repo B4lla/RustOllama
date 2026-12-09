@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Historial F16 normalizado (laboratorio) | SQLite lab v2, revisión inmutable, intentos, proyección y eventos en misma transacción que CAS, migración baseline y lectura paginada | 4 pruebas Rust y 5 SQL independientes escritas, no ejecutadas; sin grant_ref ni revisión editable de producto |
 | Scheduler F16 durable (laboratorio) | Checkpoint JSON v1, scope/estado/leases, CAS exacto, recuperación Unknown, adaptador SQLx opcional aislado | 8 pruebas Rust y 2 SQL escritas, sin ejecución; no integración ni fencing físico |
 | Observación de cola de mantenimiento | Snapshot coherente y páginas de ventanas, CLI offline y resumen supervisor | 3 pruebas Rust escritas; sin ejecución ni autorización de dispatch |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |

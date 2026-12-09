@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 almacenamiento normalizado de laboratorio v2: migración explícita de checkpoint v1 con baseline, proyección de job/revisión/ocurrencia/intento, historial de generaciones y cambios, operación/rechazo, CAS transaccional y guard de identidades/terminales, lectura paginada y verificación de coherencia. 4 pruebas Rust y 5 SQL independientes escritas, no ejecutadas (ADR-056).
+- [ ] F16 almacenamiento de producto: integración F01, revisiones editables con política sobre ocurrencias, grant_ref y revocación, retención y cuota, idempotencia externa, fencing físico multi-host, cifrado/backup/restauración autenticados; comprobar rendimiento y ejecutar validación real. Ver `docs/evidence/f16-normalized-journal/closure.md`.
+
 - [x] F16 laboratorio de persistencia del scheduler: checkpoint versionado y acotado, scope exacto, estado/pausa/ocurrencias/intentos/lease retenidos, CAS y publicación antes de devolver transiciones, poison ante error o cancelación de I/O, recuperación Unknown y adaptador SQLx opt-in en DB aislada. 8 pruebas Rust y 2 SQL independientes escritas, no ejecutadas (ADR-055).
 - [ ] F16 aceptación y producto: compilar y validar checkpoint/SQLx, crash real y durabilidad; normalización job/revision/occurrence/attempt/grant_ref, fencing epoch multi-host, historial, CAS cifrado, tombstones y reconciliación autenticada, calendario/TZDB, broker y daemon. No integrar hasta superar F01/F06/F12/F15. Ver `docs/evidence/f16-durable-scheduler/closure.md`.
 

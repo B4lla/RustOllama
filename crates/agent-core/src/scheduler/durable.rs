@@ -20,6 +20,39 @@ pub enum DurableError {
     Missing, Poisoned, GenerationExhausted,
 }
 
+/// Metadata about a scheduler transition, never a permission or evidence of
+/// physical execution. The store may persist it alongside the checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Initialize, Restore, Register, Advance, Pause, Claim, Start, Renew,
+    RejectBeforeDispatch, Cancel, Reconcile, Unspecified,
+}
+impl Operation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize", Self::Restore => "restore",
+            Self::Register => "register", Self::Advance => "advance",
+            Self::Pause => "pause", Self::Claim => "claim", Self::Start => "start",
+            Self::Renew => "renew", Self::RejectBeforeDispatch => "reject_before_dispatch",
+            Self::Cancel => "cancel", Self::Reconcile => "reconcile",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitMetadata { pub operation: Operation, pub rejection: Option<Error> }
+impl CommitMetadata {
+    pub const fn rejection_code(self) -> Option<&'static str> {
+        match self.rejection {
+            None => None, Some(Error::Invalid) => Some("invalid"),
+            Some(Error::Scope) => Some("scope"), Some(Error::Duplicate) => Some("duplicate"),
+            Some(Error::Missing) => Some("missing"), Some(Error::Clock) => Some("clock"),
+            Some(Error::State) => Some("state"), Some(Error::Denied) => Some("denied"),
+            Some(Error::Limit) => Some("limit"), Some(Error::Stale) => Some("stale"),
+        }
+    }
+}
+
 /// The trusted store must compare exact old bytes (None means absent), write
 /// atomically and acknowledge only after commit. Any error is treated as
 /// uncertain: the caller must discard its live scheduler and reopen the store.
@@ -29,6 +62,11 @@ pub trait CheckpointStore {
     async fn load(&mut self) -> Result<Option<Vec<u8>>, StoreFailure>;
     async fn compare_and_swap(&mut self, expected: Option<&[u8]>, replacement: &[u8])
         -> Result<(), StoreFailure>;
+    /// Backward-compatible hook for stores that support a durable journal.
+    async fn commit(&mut self, expected: Option<&[u8]>, replacement: &[u8], _metadata: CommitMetadata)
+        -> Result<(), StoreFailure> {
+        self.compare_and_swap(expected, replacement).await
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -133,7 +171,7 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         -> Result<Self, DurableError> {
         let state = Scheduler::new(scope, now, parallel).map_err(DurableError::Scheduler)?;
         let bytes = encode(&state, 1)?;
-        store.compare_and_swap(None, &bytes).await.map_err(DurableError::Store)?;
+        store.commit(None, &bytes, CommitMetadata { operation: Operation::Initialize, rejection: None }).await.map_err(DurableError::Store)?;
         Ok(Self { store, state, generation: 1, bytes, poisoned: false })
     }
 
@@ -144,13 +182,14 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         let previous = store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
         let (mut state, generation) = decode(&scope, &previous)?;
         state.recover(&scope).map_err(DurableError::Scheduler)?;
-        match state.advance(now) {
-            Ok(()) | Err(Error::Clock) => {},
+        let rejection = match state.advance(now) {
+            Ok(()) => None,
+            Err(Error::Clock) => Some(Error::Clock),
             Err(e) => return Err(DurableError::Scheduler(e)),
-        }
+        };
         let generation = generation.checked_add(1).ok_or(DurableError::GenerationExhausted)?;
         let bytes = encode(&state, generation)?;
-        store.compare_and_swap(Some(&previous), &bytes).await.map_err(DurableError::Store)?;
+        store.commit(Some(&previous), &bytes, CommitMetadata { operation: Operation::Restore, rejection }).await.map_err(DurableError::Store)?;
         Ok(Self { store, state, generation, bytes, poisoned: false })
     }
 
@@ -160,7 +199,7 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     pub fn generation(&self) -> Result<u64, DurableError> { self.healthy()?; Ok(self.generation) }
     pub fn into_store(self) -> S { self.store }
 
-    async fn transition<T>(&mut self, change: impl FnOnce(&mut Scheduler) -> Result<T, Error>)
+    async fn transition<T>(&mut self, operation: Operation, change: impl FnOnce(&mut Scheduler) -> Result<T, Error>)
         -> Result<T, DurableError> {
         self.healthy()?;
         let generation = self.generation.checked_add(1).ok_or(DurableError::GenerationExhausted)?;
@@ -170,7 +209,7 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         // Fail closed on cancellation of this future as well as store error:
         // the transaction might have committed without a response.
         self.poisoned = true;
-        self.store.compare_and_swap(Some(&self.bytes), &bytes).await.map_err(DurableError::Store)?;
+        self.store.commit(Some(&self.bytes), &bytes, CommitMetadata { operation, rejection: result.as_ref().err().copied() }).await.map_err(DurableError::Store)?;
         self.state = next;
         self.bytes = bytes;
         self.generation = generation;
@@ -188,34 +227,34 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         self.healthy()?; self.state.next_wakeup(scope).map_err(DurableError::Scheduler)
     }
     pub async fn register(&mut self, scope: &Scope, job: Job) -> Result<(), DurableError> {
-        self.transition(|q| q.register(scope, job)).await
+        self.transition(Operation::Register, |q| q.register(scope, job)).await
     }
     pub async fn advance(&mut self, now: u64) -> Result<(), DurableError> {
-        self.transition(|q| q.advance(now)).await
+        self.transition(Operation::Advance, |q| q.advance(now)).await
     }
     pub async fn pause(&mut self, scope: &Scope, job: &str, paused: bool) -> Result<(), DurableError> {
-        self.transition(|q| q.pause(scope, job, paused)).await
+        self.transition(Operation::Pause, |q| q.pause(scope, job, paused)).await
     }
     pub async fn claim(&mut self, scope: &Scope, job: &str, due: u64, worker: &str, lease_ms: u64, auth: &Authorization)
         -> Result<Lease, DurableError> {
-        self.transition(|q| q.claim(scope, job, due, worker, lease_ms, auth)).await
+        self.transition(Operation::Claim, |q| q.claim(scope, job, due, worker, lease_ms, auth)).await
     }
     pub async fn start(&mut self, scope: &Scope, lease: &Lease, auth: &Authorization) -> Result<(), DurableError> {
-        self.transition(|q| q.start(scope, lease, auth)).await
+        self.transition(Operation::Start, |q| q.start(scope, lease, auth)).await
     }
     pub async fn renew(&mut self, scope: &Scope, lease: &Lease, lease_ms: u64, auth: &Authorization)
         -> Result<(), DurableError> {
-        self.transition(|q| q.renew(scope, lease, lease_ms, auth)).await
+        self.transition(Operation::Renew, |q| q.renew(scope, lease, lease_ms, auth)).await
     }
     pub async fn reject_before_dispatch(&mut self, scope: &Scope, lease: &Lease) -> Result<(), DurableError> {
-        self.transition(|q| q.reject_before_dispatch(scope, lease)).await
+        self.transition(Operation::RejectBeforeDispatch, |q| q.reject_before_dispatch(scope, lease)).await
     }
     pub async fn cancel(&mut self, scope: &Scope, job: &str, due: u64) -> Result<(), DurableError> {
-        self.transition(|q| q.cancel(scope, job, due)).await
+        self.transition(Operation::Cancel, |q| q.cancel(scope, job, due)).await
     }
     pub async fn reconcile(&mut self, scope: &Scope, lease: &Lease, outcome: Outcome, released: bool)
         -> Result<(), DurableError> {
-        self.transition(|q| q.reconcile(scope, lease, outcome, released)).await
+        self.transition(Operation::Reconcile, |q| q.reconcile(scope, lease, outcome, released)).await
     }
     /// Recovery needs the exact retained lease even when the previous host
     /// died before returning it. Scope and release evidence are host inputs.

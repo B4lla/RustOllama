@@ -6,6 +6,8 @@ Incremento posterior sobre 0.0.51: observación de cola (ADR-054). Tres pruebas 
 
 F16 laboratorio adicional (ADR-055): 8 pruebas Rust nuevas (2 con feature SQLx) y 2 SQL independientes escritas, no ejecutadas. Sin validación de producto.
 
+F16 esquema aislado v2 (ADR-056): 4 pruebas Rust y 5 SQL independientes escritas, sin ejecución; el test previo de CAS SQLx se adapta al wire válido. Migración de laboratorio, no F01.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

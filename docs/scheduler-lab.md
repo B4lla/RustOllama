@@ -41,3 +41,12 @@ cargo test --locked -p ai-agent-core --test scheduler_durable
 cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_durable
 python -B scripts/validation/f16_checkpoint_contract.py
 ```
+
+## Proyección normalizada e historial v2 (ADR-056)
+
+El adaptador SQLx instala v2 en una DB vacía; `upgrade(conn, scope)` migra explícitamente v1 (nunca automáticamente al abrir). Se conserva el wire JSON v1 y se deriva una proyección relacional de trabajos, revisión inmutable, ocurrencias e intentos. El CAS, la generación con operación/rechazo, las filas y eventos de cambios se confirman juntos. Los IDs terminales se conservan; una migración sólo registra una baseline observada y no inventa intentos anteriores ni workers desconocidos. `history`, `occurrence_history`, `attempts`, `jobs`, `revision`, `occurrences` y `pause_history` son lecturas de scope exacto, acotadas (64 por página, 16 intentos), no permisos. No hay revisión editable ni grants persistidos, ni auditoría autenticada. Los límites de fecha/generación SQL son i64; la proyección exige JSON SQLite. Coste de verificación y retención sin medir; no habilitar en producto.
+
+```sh
+cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_durable
+python -B scripts/validation/f16_projection_contract.py
+```
