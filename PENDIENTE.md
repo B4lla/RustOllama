@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 control de ejecución lab (ADR-059): modo opt-in sin bypass legacy por job, grant_ref exacto revocable, fencing lógico por epoch/lease/sesión, heartbeat 5 s y expiry 20 s, reloj monotónico suministrado, cuarentena, reserva agregada conservadora de tokens/tiempo, bloqueo gasto extra/desconocido y efectos externos/destructivos, prioridad interactiva al claim/start, retry pre-dispatch con evidencia y jitter acotado, wire v3 y guard CAS. 13 pruebas Rust escritas, no ejecutadas.
+- [ ] F16 seguridad producto: broker/identidad/grant auténticos, binding de autorización efectiva por tool, reloj y worker físicos, cuotas agregadas entre jobs/hosts y métricas reales, releases verificadas, idempotencia externa, integración daemon/runner/UI, normalización e historial de grants y migración de producto. Ver `docs/evidence/f16-execution-control/closure.md`.
+
 - [x] F16 continuidad temporal lab (ADR-058): wire v2 con RRULE/TZDB/ventana/cursor y linaje explícito, ampliación de horizonte por revisión/cursor sin sobrescribir configuración, recuperación manual de one-shot missed sin intentos, conservación de terminales, metadatos consultables y CAS/SQL guards. 11 pruebas Rust escritas, no ejecutadas.
 - [ ] F16 aceptación/producto: renovación automática/retención y horizonte rodante, RRULE/linaje normalizados y eventos específicos, edición bajo mismo ID, migración TZDB, revisión de permisos efectivos, reloj monotónico y fencing, daemon/UI. Pruebas y lockfile pendientes. Ver `docs/evidence/f16-timeline/closure.md`.
 
@@ -157,7 +160,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 laboratorio: `ai-tool-broker::connectors`, semillas offline, manifiestos revisados, bindings explícitos por cuenta/recurso, expiry, modos, invalidación y preflight sin autorización; `ai-model-store::compatibility` para ajuste con evidencia exacta; preferencias portables tipadas de tema/idioma. 17 tests escritos, no ejecutados.
 - [ ] F17 producto/F17a/F17b: F03/F10/F12 abiertas; catálogo persistente y filtros, descarga/instalación real, OAuth/vault, scopes/grants, discovery, MCP y proxy, lifecycle y auditoría, catálogo de skills/extensiones, ajustes completos y borrado confirmado, UI y aceptación de cinco conectores. D133–D141.
 
-- [x] F18 laboratorio: binario one-shot local, CPU/AVX2/FMA, memoria kernel y cgroups v2 visibles, pools no aditivos y contrato puro de lease; 12 tests escritos, no ejecutados.
+- [x] F18 laboratorio: binario one-shot local, CPU/AVX2/FMA, memoria kernel y cgroups v2 visibles, pools no aditivos y contrato puro de lease; 13 tests escritos, no ejecutados.
 - [ ] F18 producto/F18a: F02 abierta; completar APIs Windows/Linux, hardware, backends, recursos, instalación limitada Windows y Debian LXC, supervisor real, medición y aceptación. D142–D150.
 
 - [x] F19 laboratorio: registro en memoria de huellas, desafíos consumibles, epochs, heartbeats y métricas opcionales, rutas tipadas con mediciones bidireccionales, TTL y selección por objetivo, lease independiente y cuarentena exacta. 14 tests escritos, no ejecutados.

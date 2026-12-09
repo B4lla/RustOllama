@@ -4,6 +4,7 @@
 use super::{Authorization, Entry, Error, Job, Lease, Outcome, Record, ReplacementPreview, Scheduler, State, id_ok};
 use crate::Revision;
 use super::timeline::{CalendarPlan, Lineage, ManualRecovery, TimelineInfo};
+use super::control::{Budget, ClaimRequest, ClockSample, Control, ControlInfo, Fence, GrantRef, LiveEvidence, TokenUsage};
 #[cfg(feature="scheduler-lab-calendar")]
 use super::timeline::{CalendarDraft, HorizonUpdate};
 use ai_tool_broker::Scope;
@@ -15,6 +16,7 @@ pub mod sqlite;
 
 const LEGACY_VERSION: u32 = 1;
 const TIMELINE_VERSION: u32 = 2;
+const CONTROL_VERSION: u32 = 3;
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,8 @@ struct JobWire {
     plan: Option<CalendarPlan>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     lineage: Option<Lineage>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    control: Option<Control>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,11 +108,12 @@ struct Wire {
 }
 
 fn encode(q: &Scheduler, generation: u64) -> Result<Vec<u8>, DurableError> {
-    let version=if q.jobs.values().any(|e|e.plan.is_some()||e.lineage.is_some()){TIMELINE_VERSION}else{LEGACY_VERSION};
+    let version=if q.jobs.values().any(|e|e.control.is_some()){CONTROL_VERSION}
+        else if q.jobs.values().any(|e|e.plan.is_some()||e.lineage.is_some()){TIMELINE_VERSION}else{LEGACY_VERSION};
     let wire = Wire { version, generation, scope: ScopeWire::from(&q.scope),
         observed_ms: q.now, parallel: q.parallel, clock_blocked: q.clock_blocked,
         jobs: q.jobs.values().map(|e| JobWire { job: e.job.clone(), paused: e.paused,
-            records: e.records.values().cloned().collect(), plan:e.plan.clone(), lineage:e.lineage.clone() }).collect() };
+            records: e.records.values().cloned().collect(), plan:e.plan.clone(), lineage:e.lineage.clone(), control:e.control.clone() }).collect() };
     let bytes = serde_json::to_vec(&wire).map_err(|_| DurableError::InvalidCheckpoint)?;
     if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
     Ok(bytes)
@@ -118,8 +123,9 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
     use DurableError::InvalidCheckpoint as Bad;
     if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
     let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Bad)?;
-    if !matches!(wire.version,LEGACY_VERSION|TIMELINE_VERSION) || wire.generation == 0 || wire.jobs.len() > 128
-        || ((wire.version==TIMELINE_VERSION)!=wire.jobs.iter().any(|e|e.plan.is_some()||e.lineage.is_some())) {
+    let expected_version=if wire.jobs.iter().any(|e|e.control.is_some()){CONTROL_VERSION}
+        else if wire.jobs.iter().any(|e|e.plan.is_some()||e.lineage.is_some()){TIMELINE_VERSION}else{LEGACY_VERSION};
+    if wire.version!=expected_version || wire.generation == 0 || wire.jobs.len() > 128 {
         return Err(Bad);
     }
     if wire.scope != ScopeWire::from(scope) { return Err(DurableError::Scheduler(Error::Scope)); }
@@ -167,8 +173,9 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
             }
             if records.insert(occurrence.due_ms, r).is_some() { return Err(Bad); }
         }
+        if let Some(c)=&e.control{c.validate(&e.job,&records,wire.observed_ms,wire.clock_blocked).map_err(|_|Bad)?;}
         let id = e.job.id.clone();
-        if q.jobs.insert(id, Entry { job: e.job, paused: e.paused, records, plan:e.plan, lineage:e.lineage }).is_some() {
+        if q.jobs.insert(id, Entry { job: e.job, paused: e.paused, records, plan:e.plan, lineage:e.lineage, control:e.control }).is_some() {
             return Err(Bad);
         }
     }
@@ -278,6 +285,39 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     }
     pub async fn recover_missed(&mut self,scope:&Scope,id:&str,expected:Revision,request:ManualRecovery)->Result<Lineage,DurableError>{
         self.transition(Operation::Register,|q|q.recover_missed(scope,id,expected,request)).await
+    }
+    pub fn control_info(&self,scope:&Scope,id:&str)->Result<ControlInfo,DurableError>{
+        self.healthy()?;self.state.control_info(scope,id).map_err(DurableError::Scheduler)
+    }
+    pub fn heartbeat_due(&self,scope:&Scope,f:&Fence)->Result<u64,DurableError>{
+        self.healthy()?;self.state.heartbeat_due(scope,f).map_err(DurableError::Scheduler)
+    }
+    pub async fn enable_control(&mut self,scope:&Scope,id:&str,revision:Revision,budget:Budget)->Result<(),DurableError>{
+        self.transition(Operation::Register,|q|q.enable_control(scope,id,revision,budget)).await
+    }
+    pub async fn add_grant_ref(&mut self,scope:&Scope,id:&str,g:GrantRef)->Result<(),DurableError>{
+        self.transition(Operation::Register,|q|q.add_grant_ref(scope,id,g)).await
+    }
+    pub async fn revoke_grant_ref(&mut self,scope:&Scope,id:&str,grant:&str)->Result<(),DurableError>{
+        self.transition(Operation::Cancel,|q|q.revoke_grant_ref(scope,id,grant)).await
+    }
+    pub async fn controlled_claim(&mut self,scope:&Scope,request:ClaimRequest)->Result<Fence,DurableError>{
+        self.transition(Operation::Claim,|q|q.controlled_claim(scope,request)).await
+    }
+    pub async fn observe_control(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample)->Result<State,DurableError>{
+        self.transition(Operation::Advance,|q|q.observe_control(scope,f,clock)).await
+    }
+    pub async fn controlled_start(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence)->Result<(),DurableError>{
+        self.transition(Operation::Start,|q|q.controlled_start(scope,f,clock,evidence)).await
+    }
+    pub async fn controlled_heartbeat(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence,usage:TokenUsage)->Result<(),DurableError>{
+        self.transition(Operation::Renew,|q|q.controlled_heartbeat(scope,f,clock,evidence,usage)).await
+    }
+    pub async fn controlled_reject(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,released:bool,no_dispatch:bool,jitter_ms:u64)->Result<(),DurableError>{
+        self.transition(Operation::RejectBeforeDispatch,|q|q.controlled_reject(scope,f,clock,released,no_dispatch,jitter_ms)).await
+    }
+    pub async fn controlled_reconcile(&mut self,scope:&Scope,f:&Fence,outcome:Outcome,released:bool)->Result<(),DurableError>{
+        self.transition(Operation::Reconcile,|q|q.controlled_reconcile(scope,f,outcome,released)).await
     }
     pub async fn advance(&mut self, now: u64) -> Result<(), DurableError> {
         self.transition(Operation::Advance, |q| q.advance(now)).await

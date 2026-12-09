@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Control de ejecución F16 (laboratorio) | Grant_ref revocable, epoch y sesión, heartbeat/expiry, reserva conservadora, coste 0 adicional, retry pre-dispatch, wire v3 | 13 pruebas Rust escritas, no ejecutadas; sin broker real ni fencing físico |
 | Continuidad temporal F16 (laboratorio) | RRULE/TZDB y cursor persistidos, append acotado, linaje de reemplazo y missed manual, lectura de checkpoint verificado | 11 pruebas Rust escritas, no ejecutadas; sin timer, retención, permisos o migración TZDB |
 | Calendario F16 (laboratorio) | RRULE acotado, IANA/DST mediante feature opcional, preview/materialización, gracia explícita y reprogramación atómica de pendientes con nuevo ID | 18 pruebas Rust escritas, sin ejecución; sin renovación automática, linaje, UI o permisos reales |
 | Historial F16 normalizado (laboratorio) | SQLite lab v2, revisión inmutable, intentos, proyección y eventos en misma transacción que CAS, migración baseline y lectura paginada | 4 pruebas Rust y 5 SQL independientes escritas, no ejecutadas; sin grant_ref ni revisión editable de producto |

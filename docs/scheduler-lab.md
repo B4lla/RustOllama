@@ -70,3 +70,13 @@ cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler
 ```sh
 cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_timeline
 ```
+
+## Control de ejecución (ADR-059)
+
+`enable_control` activa un modo irreversible por job antes de cualquier intento. `add_grant_ref` registra una referencia no secreta del host, exacta por revisión/política/target/ocurrencia/ventana; `revoke_grant_ref` conserva tombstone y pide cancelación. Las APIs legacy de claim/start/renew/reject/reconcile no funcionan en ese job. `controlled_claim`, `controlled_start`, `controlled_heartbeat`, `observe_control`, `controlled_reject`, `controlled_reconcile` usan fence exacto (lease, epoch, grant, sesión). El host debe suministrar reloj UTC y elapsed monotónico; 5 s hint, 20 s expiry; un cambio de sesión, rollback o timeout de lease pone Unknown, conserva slot. Restore conserva token y cuarentena. Expiry/revocación, límite runtime o tokens y evidencia desconocida solicitan cancelación. `heartbeat_due` es sólo sugerencia de evento, no timer. Se exige cuenta/broker vigente y evidencia coste adicional cero, efecto model-only/read-only; externo/destructivo/unknown bloqueados, y trabajo interactivo tiene prioridad en claim/start. No hay autenticación del host ni enforcement de tool real.
+
+Reserva conservadora completa de max_tokens/max_runtime por intento, no reembolso incluso tras no-dispatch. Presupuesto por job, no global; no consumo real. Retry sólo Claimed con evidencia host de no-dispatch y release, hasta 2 retries, backoff exponencial y jitter host acotado dentro de ventana original. El fence no detiene un proceso remoto; sólo reconciliación con release afirmado permite reutilizar slot. Wire v3 con control y lectura v1/v2, SQLite lab v2 guarda metadatos en checkpoint y rechaza quitar control/revertir revocación. Sin grants normalizados, timer ni integración. Reemplazo/recuperación manual de controlados se bloquea por presupuesto y autorización no transferibles.
+
+```sh
+cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_control
+```

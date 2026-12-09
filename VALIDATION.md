@@ -12,6 +12,8 @@ F16 calendario y reprogramación (ADR-057): 18 pruebas Rust nuevas escritas (12 
 
 F16 continuidad temporal (ADR-058): 11 pruebas Rust nuevas escritas, no ejecutadas (calendario, linaje, missed manual, wire legacy y SQLx). Wire v2 opcional; esquema lab SQLite sigue v2, producto F01 v12 intacto.
 
+F16 control de ejecución (ADR-059): 13 pruebas Rust nuevas escritas, no ejecutadas; wire v3 opt-in, esquema lab SQLite v2 intacto. No prueba seguridad ni fencing físico.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

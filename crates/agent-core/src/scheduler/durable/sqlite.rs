@@ -205,6 +205,11 @@ impl<'a> SqliteCheckpointStore<'a>{
             let by_id:std::collections::BTreeMap<&str,&super::JobWire>=next.jobs.iter().map(|j|(j.job.id.as_str(),j)).collect();
             for before in &prev.jobs {
                 let after=by_id.get(before.job.id.as_str()).ok_or(StoreFailure::Invalid)?;
+                if !(match (&before.control,&after.control){
+                    (None,None)=>true,
+                    (None,Some(_))=>before.records.iter().all(|r|r.attempt==0),
+                    (Some(a),Some(b))=>a.can_evolve(b),_=>false,
+                }) {return Err(StoreFailure::Invalid);}
                 if before.lineage!=after.lineage || !(match (&before.plan,&after.plan) {
                     (None,None)=>true,
                     (Some(a),Some(b))=>a.can_extend_to(b),

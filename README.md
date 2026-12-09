@@ -627,3 +627,5 @@ F16 lab v2 (ADR-056): proyección normalizada e historial transaccional, migraci
 F16 calendario lab (ADR-057): feature `scheduler-lab-calendar`, RRULE acotado y preview IANA/DST; RunOnce con gracia explícita y reprogramación de pendientes a un nuevo ID/revisión inicialmente pausado. Sin integración de producto, sin ejecución ni lockfile resuelto. Ver `docs/scheduler-lab.md`.
 
 F16 continuidad temporal (ADR-058): wire v2 para calendario/linaje, ampliación explícita del horizonte y recuperación manual de one-shot perdido sin intentos. El historial conserva la revisión inicial; metadatos en checkpoint verificado, no migración F01 ni ejecución real.
+
+F16 ejecución controlada (ADR-059): modo explícito por job, referencias revocables, fencing lógico, heartbeats monotónicos, presupuesto agregado conservador y recuperación Unknown; wire v3, sin integración real ni nuevas dependencias.

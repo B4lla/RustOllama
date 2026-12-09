@@ -180,7 +180,7 @@ impl Scheduler {
                 let parent=self.jobs.get(&link.predecessor).ok_or(Error::Invalid)?;
                 if !parents.insert(link.predecessor.as_str()) || link.predecessor==*id
                     || parent.job.revision!=link.predecessor_revision
-                    || e.job.revision==parent.job.revision || !parent.paused
+                    || e.job.revision==parent.job.revision || !parent.paused || parent.control.is_some()
                     || parent.records.values().any(|r|r.state==State::Pending||r.state.occupies_slot()){
                     return Err(Error::Invalid);
                 }
@@ -287,7 +287,7 @@ impl Scheduler {
         if self.clock_blocked{return Err(Error::Clock);}
         let e=self.jobs.get(id).ok_or(Error::Missing)?;
         if e.job.revision!=expected{return Err(Error::Stale);}
-        if self.has_successor(id)||e.job.recurring||e.job.missed!=Missed::Skip
+        if self.has_successor(id)||e.control.is_some()||e.job.recurring||e.job.missed!=Missed::Skip
             || e.lineage.as_ref().is_some_and(|l|l.kind==LinkKind::ManualMissed)
             || e.records.len()!=1||!e.records.values().all(|r|r.attempt==0 && matches!(r.state,State::Skipped|State::Expired)){
             return Err(Error::State);
@@ -303,7 +303,7 @@ impl Scheduler {
         let link=Lineage{predecessor:id.into(),predecessor_revision:expected,kind:LinkKind::ManualMissed};
         let records=[(occurrence.due_ms,pending(occurrence))].into_iter().collect();
         self.jobs.get_mut(id).ok_or(Error::Missing)?.paused=true;
-        self.jobs.insert(job.id.clone(),Entry{job,paused:true,records,plan:None,lineage:Some(link.clone())});
+        self.jobs.insert(job.id.clone(),Entry{job,paused:true,records,plan:None,lineage:Some(link.clone()),control:None});
         Ok(link)
     }
 }
