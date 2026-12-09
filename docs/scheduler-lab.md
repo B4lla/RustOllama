@@ -80,3 +80,13 @@ Reserva conservadora completa de max_tokens/max_runtime por intento, no reembols
 ```sh
 cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_control
 ```
+
+## Coordinador y ciclo de vida (ADR-060)
+
+`enable_coordinator` fija presupuesto compartido por scope exacto y bloquea rutas legacy. Suma reservas completas de todos los jobs controlados, sin refund/reset; no acepta historial legacy con intentos. `coordinator_plan` recibe inventario completo, estado broker/interactivo y ofertas exactas por worker/sesión/job/ocurrencia/grant. Selección por orden de ready y preferencia host, saltando bloqueados, modelo/cuenta exactos. El plan devuelve máximo un claim, atención de cancel/heartbeat/deadline/lost/reconcile y próximo evento UTC o demora monotónica relativa, o espera externa. `claim_selected` revalida generación e inventario fresco; una llamada directa controlled_claim se deniega; la ruta coordinada compara identidad estable y utiliza el reloj y evidencia nuevos; ningún plan autoriza efectos.
+
+`worker_lost` cuarentena fence exacto, no libera. `drain` bloquea claims/start pero permite terminar/reconciliar activos, UI close no implica drain. Restore drena y pone activos Unknown; resume requiere cero slots. Wire v4 almacena política, v1-v3 se leen; guard SQL impide quitar/cambiar cap. No hay autenticación de inventario, cuotas entre scopes, timer/IPC ni daemon físico. Sin integración de producto.
+
+```sh
+cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_coordinator
+```

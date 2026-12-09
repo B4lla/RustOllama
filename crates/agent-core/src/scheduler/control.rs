@@ -36,7 +36,7 @@ pub struct LiveEvidence {
     pub effect:Effect,pub interactive_waiting:bool,
 }
 impl LiveEvidence {
-    fn permits(self,target:&Target)->bool{
+    pub(super) fn permits(self,target:&Target)->bool{
         self.account_valid && self.broker_valid
             && matches!(self.effect,Effect::ModelOnly|Effect::ReadOnly)
             && matches!((target,self.cost),(Target::Local{..},CostEvidence::LocalNoExtra)
@@ -82,16 +82,21 @@ impl Control {
             ||job.max_attempts>3{return Err(Error::Invalid);}
         Ok(Self{budget,charged_tokens:0,charged_runtime_ms:0,epoch:0,grants:BTreeMap::new(),active:None})
     }
-    fn remaining(&self,job:&Job)->bool{
+    pub(super) fn remaining(&self,job:&Job)->bool{
         self.charged_tokens.checked_add(job.max_tokens).is_some_and(|v|v<=self.budget.total_tokens)
             && self.charged_runtime_ms.checked_add(job.max_runtime_ms).is_some_and(|v|v<=self.budget.total_runtime_ms)
     }
-    fn grant(&self,id:&str,due:u64,now:u64)->Result<&GrantRef,Error>{
+    pub(super) fn grant(&self,id:&str,due:u64,now:u64)->Result<&GrantRef,Error>{
         let g=self.grants.get(id).ok_or(Error::Denied)?;
         if g.revoked||g.reference.due_ms!=due||now<g.reference.valid_from_ms||now>=g.reference.valid_until_ms{
             return Err(Error::Denied);
         }
         Ok(&g.reference)
+    }
+    pub(super) fn charges(&self)->(u64,u64){(self.charged_tokens,self.charged_runtime_ms)}
+    pub(super) fn active_fence(&self)->Option<&Fence>{self.active.as_ref().map(|a|&a.fence)}
+    pub(super) fn active_deadline(&self)->Option<(u64,u64,Option<u64>)>{
+        self.active.as_ref().map(|a|(a.last_mono,a.heartbeat_until,a.runtime_until))
     }
     pub(super) fn eligible(&self,job:&Job,due:u64,now:u64)->bool{
         self.remaining(job)&&self.grants.keys().any(|id|self.grant(id,due,now).is_ok())
@@ -218,11 +223,18 @@ impl Scheduler {
     /// uncertain usage; it is not a measurement of actual consumption.
     pub fn controlled_claim(&mut self,scope:&Scope,request:ClaimRequest)->Result<Fence,Error>{
         self.check(scope)?;
+        if self.shared.is_some(){return Err(Error::Denied);}
+        self.controlled_claim_inner(scope,request)
+    }
+    pub(super) fn controlled_claim_inner(&mut self,scope:&Scope,request:ClaimRequest)->Result<Fence,Error>{
+        self.check(scope)?;
         if !id_ok(&request.clock.session){return Err(Error::Invalid);}
         self.advance(request.clock.wall_ms)?;
         let e=self.jobs.get(&request.job).ok_or(Error::Missing)?;
         let c=e.control.as_ref().ok_or(Error::State)?;
         if !request.evidence.permits(&e.job.target)||request.evidence.interactive_waiting{return Err(Error::Denied);}
+        if self.shared.as_ref().is_some_and(|p|p.draining){return Err(Error::State);}
+        if !self.shared_allows(&e.job){return Err(Error::Limit);}
         if !c.remaining(&e.job){return Err(Error::Limit);}
         if c.active.is_some(){return Err(Error::State);}
         let g=c.grant(&request.grant,request.due_ms,self.now)?;
@@ -239,7 +251,7 @@ impl Scheduler {
             heartbeat_until,runtime_until:None,tokens:0});
         Ok(fence)
     }
-    fn exact_fence(&self,f:&Fence)->Result<(),Error>{
+    pub(super) fn exact_fence(&self,f:&Fence)->Result<(),Error>{
         let c=self.jobs.get(&f.lease.job).ok_or(Error::Missing)?.control.as_ref().ok_or(Error::State)?;
         if c.active.as_ref().is_none_or(|a|a.fence!=*f){return Err(Error::Stale);}
         Ok(())
@@ -278,6 +290,7 @@ impl Scheduler {
     }
     pub fn controlled_start(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence)->Result<(),Error>{
         if self.observe_control(scope,f,clock)?!=State::Claimed{return Err(Error::State);}
+        if self.shared.as_ref().is_some_and(|p|p.draining){self.request_cancel(f);return Err(Error::State);}
         let auth=match self.fresh_auth(scope,f,evidence){
             Ok(a)=>a,Err(e)=>{self.request_cancel(f);return Err(e);}
         };

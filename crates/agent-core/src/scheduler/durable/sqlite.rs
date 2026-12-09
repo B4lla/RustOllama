@@ -200,6 +200,13 @@ impl<'a> SqliteCheckpointStore<'a>{
             let (prev,scope)=wire(previous)?;
             if scope!=next_scope || prev.parallel!=next.parallel || next.observed_ms<prev.observed_ms
                 || prev.generation.checked_add(1)!=Some(next.generation){return Err(StoreFailure::Invalid);}
+            if !(match (&prev.shared,&next.shared){
+                (None,None)=>true,
+                (None,Some(_))=>prev.jobs.iter().all(|j|j.records.iter().all(|r|!r.state.occupies_slot()
+                    &&(j.control.is_some()||r.attempt==0))),
+                (Some(a),Some(b))=>a.budget==b.budget,
+                _=>false,
+            }) {return Err(StoreFailure::Invalid);}
             // Existing calendar definitions and lineage are immutable. Only a
             // forward horizon cursor is allowed; SQL separately guards records.
             let by_id:std::collections::BTreeMap<&str,&super::JobWire>=next.jobs.iter().map(|j|(j.job.id.as_str(),j)).collect();

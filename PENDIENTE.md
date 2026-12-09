@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 coordinador lab (ADR-060): presupuesto compartido persistente por scope, selección determinista por inventario/target/evidencia, plan de atención y timer UTC/monotónico, replan y CAS por generación, pérdida de worker en cuarentena, drain/resume y restore conservador. 10 pruebas Rust escritas, no ejecutadas; wire v4.
+- [ ] F16 coordinador producto: autenticación de inventario y broker, adaptador OS/IPC y worker físico, cuotas entre scopes/hosts, timer real, suspensión, cierre UI/daemon, notificación, retención y aceptación F01/F06/F12/F15. Ver `docs/evidence/f16-coordinator/closure.md`.
+
 - [x] F16 control de ejecución lab (ADR-059): modo opt-in sin bypass legacy por job, grant_ref exacto revocable, fencing lógico por epoch/lease/sesión, heartbeat 5 s y expiry 20 s, reloj monotónico suministrado, cuarentena, reserva agregada conservadora de tokens/tiempo, bloqueo gasto extra/desconocido y efectos externos/destructivos, prioridad interactiva al claim/start, retry pre-dispatch con evidencia y jitter acotado, wire v3 y guard CAS. 13 pruebas Rust escritas, no ejecutadas.
 - [ ] F16 seguridad producto: broker/identidad/grant auténticos, binding de autorización efectiva por tool, reloj y worker físicos, cuotas agregadas entre jobs/hosts y métricas reales, releases verificadas, idempotencia externa, integración daemon/runner/UI, normalización e historial de grants y migración de producto. Ver `docs/evidence/f16-execution-control/closure.md`.
 

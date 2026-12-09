@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub mod durable;
 pub mod timeline;
 pub mod control;
+pub mod coordinator;
+use coordinator::SharedPolicy;
 use control::Control;
 use timeline::{CalendarPlan, Lineage, LinkKind};
 #[cfg(feature = "scheduler-lab-calendar")]
@@ -117,7 +119,7 @@ pub struct ReplacementPreview {
 /// Finite calendar horizon; host resolves TZ IANA/DST outside this module.
 /// Each (job ID, UTC due) remains reserved until the instance is dropped.
 #[derive(Clone)]
-pub struct Scheduler { scope: Scope, now: u64, parallel: usize, clock_blocked: bool, jobs: BTreeMap<String, Entry> }
+pub struct Scheduler { scope: Scope, now: u64, parallel: usize, clock_blocked: bool, jobs: BTreeMap<String, Entry>, shared: Option<SharedPolicy> }
 fn id_ok(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) }
 fn text_ok(s: &str) -> bool { !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) }
 impl Job {
@@ -145,7 +147,7 @@ impl Job {
 impl Scheduler {
     pub fn new(scope: Scope, now: u64, parallel: usize) -> Result<Self, Error> {
         if !(1..=32).contains(&parallel) { return Err(Error::Limit); }
-        Ok(Self { scope, now, parallel, clock_blocked: false, jobs: BTreeMap::new() })
+        Ok(Self { scope, now, parallel, clock_blocked: false, jobs: BTreeMap::new(), shared: None })
     }
     fn check(&self, scope: &Scope) -> Result<(), Error> { if self.scope != *scope { Err(Error::Scope) } else { Ok(()) } }
     pub fn register(&mut self, scope: &Scope, job: Job) -> Result<(), Error> {
@@ -281,13 +283,14 @@ impl Scheduler {
     pub fn ready(&self, scope: &Scope) -> Result<Vec<(String, u64)>, Error> {
         self.check(scope)?;
         if self.clock_blocked { return Err(Error::Clock); }
+        if self.shared.as_ref().is_some_and(|p|p.draining){return Ok(Vec::new());}
         let occupied = self.jobs.values().flat_map(|e| e.records.values()).filter(|r| r.state.occupies_slot()).count();
         if occupied >= self.parallel { return Ok(Vec::new()); }
         let mut candidates = Vec::new();
         for (id, e) in &self.jobs {
-            if e.paused || e.records.values().any(|r| r.state.occupies_slot()) { continue; }
+            if e.paused || e.records.values().any(|r| r.state.occupies_slot()) || !self.shared_allows(&e.job) { continue; }
             for r in e.records.values() {
-                if r.state == State::Pending && r.retry_at <= self.now && e.control.as_ref().is_none_or(|c|c.eligible(&e.job,r.occurrence.due_ms,self.now)) { candidates.push((r.retry_at, id.clone(), r.occurrence.due_ms)); }
+                if r.state == State::Pending && r.retry_at <= self.now && e.control.as_ref().map_or(self.shared.is_none(),|c|c.eligible(&e.job,r.occurrence.due_ms,self.now)) { candidates.push((r.retry_at, id.clone(), r.occurrence.due_ms)); }
             }
         }
         candidates.sort();
@@ -307,7 +310,7 @@ impl Scheduler {
     }
     pub fn claim(&mut self, scope: &Scope, job: &str, due: u64, worker: &str, lease_ms: u64, auth: &Authorization) -> Result<Lease, Error> {
         self.check(scope)?;
-        if self.jobs.get(job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
+        if self.shared.is_some() || self.jobs.get(job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
         self.claim_inner(scope, job, due, worker, lease_ms, auth)
     }
     fn claim_inner(&mut self, scope: &Scope, job: &str, due: u64, worker: &str, lease_ms: u64, auth: &Authorization) -> Result<Lease, Error> {
@@ -336,7 +339,7 @@ impl Scheduler {
     }
     pub fn start(&mut self, scope: &Scope, lease: &Lease, auth: &Authorization) -> Result<(), Error> {
         self.check(scope)?;
-        if self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
+        if self.shared.is_some() || self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
         self.start_inner(scope, lease, auth)
     }
     fn start_inner(&mut self, scope: &Scope, lease: &Lease, auth: &Authorization) -> Result<(), Error> {
@@ -360,7 +363,7 @@ impl Scheduler {
     /// quarantined lease cannot be resurrected. Runtime deadline never extends.
     pub fn renew(&mut self, scope: &Scope, lease: &Lease, lease_ms: u64, auth: &Authorization) -> Result<(), Error> {
         self.check(scope)?;
-        if self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
+        if self.shared.is_some() || self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
         self.renew_inner(scope, lease, lease_ms, auth)
     }
     fn renew_inner(&mut self, scope: &Scope, lease: &Lease, lease_ms: u64, auth: &Authorization) -> Result<(), Error> {
@@ -381,7 +384,7 @@ impl Scheduler {
     /// releases the worker. Never retry a Running or Unknown execution.
     pub fn reject_before_dispatch(&mut self, scope: &Scope, lease: &Lease) -> Result<(), Error> {
         self.check(scope)?;
-        if self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
+        if self.shared.is_some() || self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
         self.reject_before_dispatch_inner(scope, lease)
     }
     fn reject_before_dispatch_inner(&mut self, scope: &Scope, lease: &Lease) -> Result<(), Error> {
@@ -421,7 +424,7 @@ impl Scheduler {
     /// Host must prove worker exit/release and outcome for this exact lease.
     pub fn reconcile(&mut self, scope: &Scope, lease: &Lease, outcome: Outcome, released: bool) -> Result<(), Error> {
         self.check(scope)?;
-        if self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
+        if self.shared.is_some() || self.jobs.get(&lease.job).is_some_and(|e|e.control.is_some()){return Err(Error::Denied);}
         self.reconcile_inner(scope, lease, outcome, released)
     }
     fn reconcile_inner(&mut self, scope: &Scope, lease: &Lease, outcome: Outcome, released: bool) -> Result<(), Error> {

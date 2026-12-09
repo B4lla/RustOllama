@@ -14,6 +14,8 @@ F16 continuidad temporal (ADR-058): 11 pruebas Rust nuevas escritas, no ejecutad
 
 F16 control de ejecución (ADR-059): 13 pruebas Rust nuevas escritas, no ejecutadas; wire v3 opt-in, esquema lab SQLite v2 intacto. No prueba seguridad ni fencing físico.
 
+F16 coordinador (ADR-060): 10 pruebas Rust nuevas escritas, no ejecutadas; wire v4 opt-in, esquema SQLite lab v2 y F01 intactos. Sin daemon, timer o worker físico.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

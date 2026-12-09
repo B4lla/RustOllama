@@ -17,6 +17,8 @@ pub mod sqlite;
 const LEGACY_VERSION: u32 = 1;
 const TIMELINE_VERSION: u32 = 2;
 const CONTROL_VERSION: u32 = 3;
+const COORDINATOR_VERSION: u32 = 4;
+use super::coordinator::{SharedPolicy,SharedInfo,Inventory,Planned};
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,13 +107,16 @@ struct JobWire {
 struct Wire {
     version: u32, generation: u64, scope: ScopeWire, observed_ms: u64,
     parallel: usize, clock_blocked: bool, jobs: Vec<JobWire>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    shared: Option<SharedPolicy>,
 }
 
 fn encode(q: &Scheduler, generation: u64) -> Result<Vec<u8>, DurableError> {
-    let version=if q.jobs.values().any(|e|e.control.is_some()){CONTROL_VERSION}
+    let version=if q.shared.is_some(){COORDINATOR_VERSION}
+        else if q.jobs.values().any(|e|e.control.is_some()){CONTROL_VERSION}
         else if q.jobs.values().any(|e|e.plan.is_some()||e.lineage.is_some()){TIMELINE_VERSION}else{LEGACY_VERSION};
     let wire = Wire { version, generation, scope: ScopeWire::from(&q.scope),
-        observed_ms: q.now, parallel: q.parallel, clock_blocked: q.clock_blocked,
+        observed_ms: q.now, parallel: q.parallel, clock_blocked: q.clock_blocked, shared:q.shared.clone(),
         jobs: q.jobs.values().map(|e| JobWire { job: e.job.clone(), paused: e.paused,
             records: e.records.values().cloned().collect(), plan:e.plan.clone(), lineage:e.lineage.clone(), control:e.control.clone() }).collect() };
     let bytes = serde_json::to_vec(&wire).map_err(|_| DurableError::InvalidCheckpoint)?;
@@ -123,7 +128,8 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
     use DurableError::InvalidCheckpoint as Bad;
     if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
     let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Bad)?;
-    let expected_version=if wire.jobs.iter().any(|e|e.control.is_some()){CONTROL_VERSION}
+    let expected_version=if wire.shared.is_some(){COORDINATOR_VERSION}
+        else if wire.jobs.iter().any(|e|e.control.is_some()){CONTROL_VERSION}
         else if wire.jobs.iter().any(|e|e.plan.is_some()||e.lineage.is_some()){TIMELINE_VERSION}else{LEGACY_VERSION};
     if wire.version!=expected_version || wire.generation == 0 || wire.jobs.len() > 128 {
         return Err(Bad);
@@ -131,6 +137,7 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
     if wire.scope != ScopeWire::from(scope) { return Err(DurableError::Scheduler(Error::Scope)); }
     let mut q = Scheduler::new(scope.clone(), wire.observed_ms, wire.parallel).map_err(|_| Bad)?;
     q.clock_blocked = wire.clock_blocked;
+    q.shared=wire.shared;
     let mut workers = BTreeSet::new();
     let mut occupied = 0usize;
     for e in wire.jobs {
@@ -181,6 +188,7 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
     }
     if occupied > q.parallel { return Err(Bad); }
     q.validate_lineage().map_err(|_|Bad)?;
+    q.validate_shared().map_err(|_|Bad)?;
     Ok((q, wire.generation))
 }
 
@@ -208,6 +216,7 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         let previous = store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
         let (mut state, generation) = decode(&scope, &previous)?;
         state.recover(&scope).map_err(DurableError::Scheduler)?;
+        if let Some(p)=state.shared.as_mut(){p.draining=true;}
         let rejection = match state.advance(now) {
             Ok(()) => None,
             Err(Error::Clock) => Some(Error::Clock),
@@ -285,6 +294,30 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     }
     pub async fn recover_missed(&mut self,scope:&Scope,id:&str,expected:Revision,request:ManualRecovery)->Result<Lineage,DurableError>{
         self.transition(Operation::Register,|q|q.recover_missed(scope,id,expected,request)).await
+    }
+    pub fn shared_info(&self,scope:&Scope)->Result<SharedInfo,DurableError>{
+        self.healthy()?;self.state.shared_info(scope).map_err(DurableError::Scheduler)
+    }
+    pub fn coordinator_plan(&self,scope:&Scope,input:&Inventory)->Result<Planned,DurableError>{
+        self.healthy()?;
+        Ok(Planned{generation:self.generation,plan:self.state.coordinator_plan(scope,input).map_err(DurableError::Scheduler)?})
+    }
+    pub async fn enable_coordinator(&mut self,scope:&Scope,budget:Budget)->Result<(),DurableError>{
+        self.transition(Operation::Register,|q|q.enable_coordinator(scope,budget)).await
+    }
+    pub async fn drain(&mut self,scope:&Scope)->Result<(),DurableError>{
+        self.transition(Operation::Pause,|q|q.drain(scope)).await
+    }
+    pub async fn resume_coordinator(&mut self,scope:&Scope)->Result<(),DurableError>{
+        self.transition(Operation::Pause,|q|q.resume_coordinator(scope)).await
+    }
+    pub async fn worker_lost(&mut self,scope:&Scope,f:&Fence)->Result<(),DurableError>{
+        self.transition(Operation::Advance,|q|q.worker_lost(scope,f)).await
+    }
+    pub async fn claim_selected(&mut self,scope:&Scope,generation:u64,selected:&ClaimRequest,input:&Inventory)->Result<Fence,DurableError>{
+        self.healthy()?;
+        if generation!=self.generation{return Err(DurableError::Scheduler(Error::Stale));}
+        self.transition(Operation::Claim,|q|q.claim_selected(scope,selected,input)).await
     }
     pub fn control_info(&self,scope:&Scope,id:&str)->Result<ControlInfo,DurableError>{
         self.healthy()?;self.state.control_info(scope,id).map_err(DurableError::Scheduler)
