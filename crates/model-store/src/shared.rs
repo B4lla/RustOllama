@@ -15,6 +15,7 @@ mod catalog;
 mod transfer;
 mod download_queue;
 mod backup;
+mod snapshot;
 mod staging_review;
 #[cfg(feature="remote-worker-lab")]
 pub mod download_worker;
@@ -27,6 +28,8 @@ pub use catalog::reconciliation::{MetadataChoice,MetadataKind,MetadataAction,Met
 pub use catalog::routing::{LibraryEndpoint,LibrarySelection,SelectionPlan,SelectionAction};
 pub use transfer::{RemoteTransfer,TransferPhase,RemoteTransferPage,TransferObservation,PublicationReview};
 pub use backup::{BackupPlan,BackupReceipt};
+pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict,RestoreReview,RetentionEntry,RetentionPlan,retention_preview};
+pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};
 pub use staging_review::{StagingKind,StagingEntry,StagingReview};
 pub use download_queue::{DownloadJob,JobState,JobOutcome,JobClaim,QueueUsage,JobPage,JobControl};
 
@@ -40,6 +43,7 @@ const V6:&str=include_str!("../../persistence/labs/f03/shared_cas_v6.sql");
 const V7:&str=include_str!("../../persistence/labs/f03/shared_cas_v7.sql");
 const V8:&str=include_str!("../../persistence/labs/f03/shared_cas_v8.sql");
 const V9:&str=include_str!("../../persistence/labs/f03/shared_cas_v9.sql");
+const V10:&str=include_str!("../../persistence/labs/f03/shared_cas_v10.sql");
 pub const MAX_ROWS:i64=16384;
 pub const MAX_PAGE:u32=64;
 
@@ -171,6 +175,10 @@ async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
         ("trigger","cas_remote_transfer_no_delete"),("trigger","cas_remote_transfer_transition")]);}
     if want>=9{expected.extend([("table","cas_download_job"),("index","cas_download_one_running"),
         ("trigger","cas_download_job_insert"),("trigger","cas_download_job_transition"),("trigger","cas_download_job_no_delete")]);}
+    if want>=10{expected.extend([("table","cas_snapshot"),("table","cas_snapshot_member"),("index","cas_snapshot_member_ref"),
+        ("trigger","cas_snapshot_insert"),("trigger","cas_snapshot_transition"),("trigger","cas_snapshot_no_delete"),
+        ("trigger","cas_snapshot_member_insert"),("trigger","cas_snapshot_member_no_update"),("trigger","cas_snapshot_member_no_delete"),
+        ("trigger","cas_snapshot_protect_ref")]);}
     expected.sort_unstable();
     if actual.iter().map(|(a,b)|(a.as_str(),b.as_str())).collect::<Vec<_>>()!=expected{return Err(Error::Schema);}
     let bad:Option<(String,Option<i64>,String,i64)>=sqlx::query_as("PRAGMA foreign_key_check").fetch_optional(&mut *conn).await.map_err(db)?;
@@ -192,6 +200,7 @@ async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
     if want>=7{catalog::reconciliation::check(&mut *conn).await?;catalog::routing::check(&mut *conn).await?;}
     if want>=8{transfer::check(&mut *conn).await?;}
     if want>=9{download_queue::check(&mut *conn).await?;}
+    if want>=10{snapshot::check(&mut *conn).await?;}
     Ok(())
 }
 fn disk_blobs(root:&Path)->Result<BTreeMap<String,u64>>{
@@ -247,7 +256,9 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         #[cfg(unix)]File::open(&root)?.sync_all()?;
         Ok(Self{_lock:lock,root,conn})
     }
@@ -271,10 +282,12 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
-    /// Explicit v2 -> v9. No filesystem operation is inferred or executed.
+    /// Explicit v2 -> v10. No filesystem operation is inferred or executed.
     pub async fn upgrade_v2(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
@@ -292,10 +305,12 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
-    /// Explicit v3 -> v9. Preserve all recovery intents, history and refs;
+    /// Explicit v3 -> v10. Preserve all recovery intents, history and refs;
     /// no physical removal occurs during migration.
     pub async fn upgrade_v3(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
@@ -313,10 +328,12 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
-    /// Explicit v4 -> v9. No catalog inferred from a copied archive.
+    /// Explicit v4 -> v10. No catalog inferred from a copied archive.
     pub async fn upgrade_v4(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
@@ -331,7 +348,9 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     /// Explicit v5 -> v6. No new members or catalogs inferred.
@@ -347,7 +366,9 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     /// Explicit v6 -> v7. No metadata merge or library selection inferred.
@@ -361,7 +382,9 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     /// Explicit v7 -> v8. No transfer or authorization inferred.
@@ -373,7 +396,9 @@ impl SharedCas{
         sqlx::raw_sql(V8).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     /// Explicit v8 -> v9. Existing transfers are not enqueued automatically.
@@ -383,13 +408,25 @@ impl SharedCas{
         let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
         schema(&mut tx,8).await?;
         sqlx::raw_sql(V9).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,9).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
+        Ok(Self{_lock:lock,root,conn})
+    }
+    /// Explicit v9 -> v10. No snapshot inferred from historical refs.
+    pub async fn upgrade_v9(root:&Path)->Result<Self>{
+        let (root,lock)=lock(root)?;check_root(&root,false)?;
+        existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
+        let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
+        schema(&mut tx,9).await?;
+        sqlx::raw_sql(V10).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,10).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     pub async fn open(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
-        let mut conn=connect(&root).await?;schema(&mut conn,9).await?;
+        let mut conn=connect(&root).await?;schema(&mut conn,10).await?;
         let integrity:String=sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&mut conn).await.map_err(db)?;
         if integrity!="ok"{return Err(Error::Integrity);}
         Ok(Self{_lock:lock,root,conn})
@@ -521,8 +558,11 @@ impl SharedCas{
         let r=self.live(scope,key).await?;
         if r.payload!=*expected||now_ms<r.created_ms{return Err(Error::Stale);}
         let s=scope.key()?;
-        let protected:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_catalog_member WHERE scope=? AND namespace=? AND ref_id=?)")
-            .bind(&s).bind(key.namespace.as_str()).bind(&key.id).fetch_one(&mut self.conn).await.map_err(db)?;
+        let protected:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_catalog_member WHERE scope=? AND namespace=? AND ref_id=?)
+            OR EXISTS(SELECT 1 FROM cas_snapshot_member m JOIN cas_snapshot s ON s.scope=m.scope AND s.id=m.snapshot_id
+            WHERE m.scope=? AND m.namespace=? AND m.ref_id=? AND (s.released_ms IS NULL OR s.released_ms>?))")
+            .bind(&s).bind(key.namespace.as_str()).bind(&key.id).bind(&s).bind(key.namespace.as_str()).bind(&key.id)
+            .bind(number(now_ms)?).fetch_one(&mut self.conn).await.map_err(db)?;
         if protected!=0{return Err(Error::Busy);}
         let blocked:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_lease WHERE scope=? AND namespace=? AND ref_id=? AND (released_ms IS NULL OR released_ms>?))")
             .bind(&s).bind(key.namespace.as_str()).bind(&key.id).bind(number(now_ms)?).fetch_one(&mut self.conn).await.map_err(db)?;

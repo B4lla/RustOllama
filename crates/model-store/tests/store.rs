@@ -1359,6 +1359,112 @@ mod shared_cas_tests{
         assert!(matches!(cas.preview_backup(3,16*1024*1024,|_,_|true).await,Err(Error::Busy)));Ok(())
     }
 
+
+    #[tokio::test]
+    async fn storage_snapshot_protects_refs_until_explicit_release()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;let s=scope("a");
+        let a=key(Namespace::Attachment,"a");let b=key(Namespace::Revision,"b");let p=payload(b"same");
+        cas.put(&s,&a,&p,1,caps(),b"same".as_slice(), |_|true).await?;
+        cas.put(&s,&b,&p,2,caps(),b"same".as_slice(), |_|true).await?;
+        let plan=cas.preview_snapshot(&s,"snapshot",&[b.clone(),a.clone()],3,|_,_|true).await?;
+        assert!(cas.create_snapshot(&s,&plan,false,|_,_|true).await.is_err());
+        let snap=cas.create_snapshot(&s,&plan,true,|_,_|true).await?;
+        assert_eq!(cas.create_snapshot(&s,&plan,true,|_,_|true).await?,snap);
+        assert!(matches!(cas.retire(&s,&a,&p,4,true).await,Err(Error::Busy)));
+        assert!(cas.snapshot(&scope("wrong"),&plan.snapshot_id).await.is_err());
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.snapshot(&s,&plan.snapshot_id).await?,snap);
+        let released=cas.release_snapshot(&s,&snap,5,true).await?;
+        assert_eq!(released.released_ms,Some(5));
+        assert!(cas.retire(&s,&a,&p,4,true).await.is_err());
+        cas.retire(&s,&a,&p,6,true).await?;
+        assert!(cas.create_snapshot(&s,&plan,true,|_,_|true).await.is_err());
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.snapshot(&s,&plan.snapshot_id).await?,released);Ok(())
+    }
+    #[tokio::test]
+    async fn storage_snapshot_rejects_stale_preview_and_corruption()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;let s=scope("a");
+        let a=key(Namespace::Attachment,"a");let p=payload(b"same");
+        cas.put(&s,&a,&p,1,caps(),b"same".as_slice(), |_|true).await?;
+        let plan=cas.preview_snapshot(&s,"snapshot",&[a.clone()],2,|_,_|true).await?;
+        let path=d.path().join("blobs").join(&p.sha256[..2]).join(&p.sha256);
+        fs::write(&path,b"evil")?;
+        assert!(cas.create_snapshot(&s,&plan,true,|_,_|true).await.is_err());
+        assert!(cas.snapshots(&s,None,10).await?.snapshots.is_empty());Ok(())
+    }
+    #[tokio::test]
+    async fn storage_incremental_backup_reuses_base_and_restores_current_snapshot()->Test{
+        let d=setup()?;let b=setup()?;let delta=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=key(Namespace::Attachment,"a");let z=key(Namespace::Attachment,"z");
+        cas.put(&s,&a,&payload(b"one"),1,caps(),b"one".as_slice(), |_|true).await?;
+        let base=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        cas.export_backup(b.path(),&base,32*1024*1024,0,true,|_,_|true).await?;
+        cas.put(&s,&z,&payload(b"two"),3,caps(),b"two".as_slice(), |_|true).await?;
+        let snap=cas.preview_snapshot(&s,"kept",&[z.clone()],4,|_,_|true).await?;
+        let snap=cas.create_snapshot(&s,&snap,true,|_,_|true).await?;
+        let p=cas.preview_incremental_backup(b.path(),5,32*1024*1024,|_,_|true).await?;
+        assert_eq!(p.reused.len(),1);assert_eq!(p.added.len(),1);
+        assert_eq!(p.stored_bytes,p.current.database.bytes+3);
+        let rec=cas.export_incremental_backup(b.path(),delta.path(),&p,32*1024*1024,0,true,|_,_|true).await?;
+        assert_eq!(SharedCas::verify_incremental_backup(b.path(),delta.path(),32*1024*1024,|_,_|true).await?,rec);
+        let review=cas.preview_incremental_restore_against(b.path(),delta.path(),32*1024*1024,|_,_|true).await?;
+        assert!(review.known_tombstones_preserved);
+        let mut restored=cas.restore_incremental_against(b.path(),delta.path(),target.path(),&review,32*1024*1024,0,true,|_,_|true).await?;
+        assert_eq!(restored.snapshot(&s,&snap.plan.snapshot_id).await?,snap);
+        let mut bytes=Vec::new();restored.read_verified(&s,&z).await?.read_to_end(&mut bytes)?;assert_eq!(bytes,b"two");
+        assert!(matches!(restored.retire(&s,&z,&payload(b"two"),6,true).await,Err(Error::Busy)));Ok(())
+    }
+    #[tokio::test]
+    async fn storage_incremental_restore_rejects_later_retirement()->Test{
+        let d=setup()?;let b=setup()?;let delta=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=key(Namespace::Attachment,"a");let p=payload(b"one");
+        cas.put(&s,&a,&p,1,caps(),b"one".as_slice(), |_|true).await?;
+        let base=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        cas.export_backup(b.path(),&base,32*1024*1024,0,true,|_,_|true).await?;
+        let plan=cas.preview_incremental_backup(b.path(),3,32*1024*1024,|_,_|true).await?;
+        cas.export_incremental_backup(b.path(),delta.path(),&plan,32*1024*1024,0,true,|_,_|true).await?;
+        let before=cas.preview_incremental_restore_against(b.path(),delta.path(),32*1024*1024,|_,_|true).await?;
+        cas.retire(&s,&a,&p,4,true).await?;
+        let after=cas.preview_incremental_restore_against(b.path(),delta.path(),32*1024*1024,|_,_|true).await?;
+        assert!(!after.known_tombstones_preserved);assert_eq!(after.conflicts.len(),1);
+        assert!(!cas.preview_full_restore_against(b.path(),32*1024*1024,|_,_|true).await?.known_tombstones_preserved);
+        assert!(cas.restore_incremental_against(b.path(),delta.path(),target.path(),&before,32*1024*1024,0,true,|_,_|true).await.is_err());
+        assert!(!target.path().join("index.sqlite").exists());Ok(())
+    }
+    #[test]
+    fn storage_retention_preserves_dependencies_and_manual_holds()->Test{
+        use ai_model_store::shared::{RetentionEntry,retention_preview};
+        let root="a".repeat(64);let day=86_400_000;
+        let mut entries:Vec<_>=(0..60_u64).map(|d|RetentionEntry{backup_sha256:sha(&d.to_le_bytes()),source_root_sha256:root.clone(),
+            recorded_ms:d*day,base_sha256:None,manually_protected:d==1}).collect();
+        let base=entries[0].backup_sha256.clone();let manual=entries[1].backup_sha256.clone();
+        entries[59].base_sha256=Some(base.clone());
+        let p=retention_preview(&entries,60*day)?;
+        assert!(p.keep.contains(&base)&&p.keep.contains(&manual));
+        assert!(p.dependency_protected.contains(&base));assert!(!p.deletion_authorized);
+        assert!(!p.candidates.is_empty());assert_eq!(p.keep.len()+p.candidates.len(),entries.len());
+        entries.remove(0);assert!(retention_preview(&entries,60*day).is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn storage_snapshot_v9_upgrade_does_not_infer_membership()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v3.sql"),include_str!("../../persistence/labs/f03/shared_cas_v4.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v5.sql"),include_str!("../../persistence/labs/f03/shared_cas_v6.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v7.sql"),include_str!("../../persistence/labs/f03/shared_cas_v8.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v9.sql")]{sqlx::raw_sql(sql).execute(&mut conn).await?;}
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v9(d.path()).await?;
+        assert!(cas.snapshots(&scope("a"),None,10).await?.snapshots.is_empty());Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

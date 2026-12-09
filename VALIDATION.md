@@ -50,6 +50,8 @@ F03 gestor persistente (ADR-076): 6 pruebas Rust y 3 SQL independientes escritas
 
 F03 coordinación y backup (ADR-077): 8 pruebas Rust nuevas escritas, no ejecutadas; esquema CAS lab v9 y F01/v12 intactos. Backup sólo quiescente local plaintext, sin prueba de restore/crash/ACL real.
 
+F03 snapshots/backup diferencial/retención (ADR-078): 6 Rust y 2 SQL independientes escritas, no ejecutadas. CAS lab v10; F01/v12 intacto. Verificación de full v9 compatible, restore v10; diferencial exige autoridad local explícita, sin reconciliación autenticada, cifrado ni ejecución.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

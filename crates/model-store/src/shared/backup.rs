@@ -8,7 +8,8 @@ use std::{collections::BTreeMap,fs::{self,File},io::{self,Read,Write},path::{Pat
 use tempfile::NamedTempFile;
 
 const VERSION:u32=1;
-const SCHEMA_VERSION:i64=9;
+pub(super) mod incremental;
+const SCHEMA_VERSION:i64=10;
 const MAX_MANIFEST:u64=4*1024*1024;
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +25,7 @@ fn hash_plan(p:&BackupPlan)->Result<String>{
         &p.database,&p.blobs,p.total_bytes,p.plaintext,p.routing_reactivated))?))
 }
 fn validate(p:&BackupPlan,max_bytes:u64)->Result<()>{
-    if p.version!=VERSION||p.schema_version!=SCHEMA_VERSION||!p.plaintext||p.routing_reactivated||p.blobs.len()>MAX_ROWS as usize{return Err(Error::Schema);}
+    if p.version!=VERSION||!matches!(p.schema_version,9|SCHEMA_VERSION)||!p.plaintext||p.routing_reactivated||p.blobs.len()>MAX_ROWS as usize{return Err(Error::Schema);}
     require_id(&p.source_root_sha256)?;p.database.validate()?;number(p.recorded_ms)?;
     if p.database.bytes==0||p.blobs.windows(2).any(|w|w[0].sha256>=w[1].sha256){return Err(Error::Integrity);}
     for b in &p.blobs{b.validate()?;}
@@ -36,8 +37,9 @@ fn blob_path(root:&Path,sha:&str)->Result<PathBuf>{
     require_id(sha)?;let d=root.join("blobs").join(&sha[..2]);private_dir(&d)?;
     Ok(d.join(sha))
 }
-async fn quiescent(conn:&mut SqliteConnection)->Result<()>{
-    schema(conn,SCHEMA_VERSION).await?;
+async fn quiescent(conn:&mut SqliteConnection,version:i64)->Result<()>{
+    if !matches!(version,9|SCHEMA_VERSION){return Err(Error::Schema);}
+    schema(conn,version).await?;
     let integrity:String=sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&mut *conn).await.map_err(db)?;
     if integrity!="ok"{return Err(Error::Integrity);}
     let busy:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_lease WHERE released_ms IS NULL)
@@ -48,18 +50,23 @@ async fn quiescent(conn:&mut SqliteConnection)->Result<()>{
         .fetch_one(&mut *conn).await.map_err(db)?;
     if busy!=0{return Err(Error::Busy);}Ok(())
 }
-async fn expected_blobs(conn:&mut SqliteConnection,root:&Path)->Result<Vec<Payload>>{
+async fn registered_blobs(conn:&mut SqliteConnection)->Result<Vec<Payload>>{
     // Preserve all registered bytes, including retired-but-not-purged
     // history; terminal purge tombstones remain in the database.
     let rows:Vec<(String,i64)>=sqlx::query_as("SELECT b.sha256,b.bytes FROM cas_blob b
         WHERE NOT EXISTS(SELECT 1 FROM cas_recovery o WHERE o.sha256=b.sha256 AND o.kind='retired' AND o.phase='completed')
         ORDER BY b.sha256 LIMIT 16385").fetch_all(&mut *conn).await.map_err(db)?;
     if rows.len()>MAX_ROWS as usize{return Err(Error::Limit);}
-    let mut blobs=Vec::new();let mut expected=BTreeMap::new();
+    let mut blobs=Vec::new();
     for (sha,n) in rows{
         let p=Payload{sha256:sha,bytes:unsigned(n)?};p.validate()?;
-        expected.insert(p.sha256.clone(),p.bytes);blobs.push(p);
+        blobs.push(p);
     }
+    Ok(blobs)
+}
+async fn expected_blobs(conn:&mut SqliteConnection,root:&Path)->Result<Vec<Payload>>{
+    let blobs=registered_blobs(conn).await?;
+    let expected:BTreeMap<_,_>=blobs.iter().map(|b|(b.sha256.clone(),b.bytes)).collect();
     if expected!=disk_blobs(root)?{return Err(Error::Integrity);}Ok(blobs)
 }
 fn fingerprint(path:&Path,max:u64,progress:impl FnMut(u64)->bool)->Result<Payload>{
@@ -110,7 +117,7 @@ async fn verify_locked(root:&Path,max_bytes:u64,mut progress:impl FnMut(usize,u6
     verify(&root.join("index.sqlite"),&p.database,|n|progress(0,n))?;
     let opts=SqliteConnectOptions::new().filename(root.join("index.sqlite")).read_only(true).create_if_missing(false).foreign_keys(true);
     let mut conn=SqliteConnection::connect_with(&opts).await.map_err(db)?;
-    quiescent(&mut conn).await?;
+    quiescent(&mut conn,p.schema_version).await?;
     if expected_blobs(&mut conn,root).await?!=p.blobs{return Err(Error::Integrity);}
     conn.close().await.map_err(db)?;
     for (i,b) in p.blobs.iter().enumerate(){verify(&blob_path(root,&b.sha256)?,b,|n|progress(i+1,n))?;}
@@ -120,7 +127,7 @@ impl SharedCas{
     /// Review all immutable bytes and the quiescent DELETE-journal database.
     /// Reject even empty staging files; no hidden cleanup or auto-quiesce.
     pub async fn preview_backup(&mut self,at:u64,max_bytes:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<BackupPlan>{
-        quiescent(&mut self.conn).await?;
+        quiescent(&mut self.conn,SCHEMA_VERSION).await?;
         if fs::read_dir(self.root.join("staging"))?.next().is_some()||regular(&self.root.join("index.sqlite-journal"))?.is_some(){return Err(Error::Busy);}
         let blobs=expected_blobs(&mut self.conn,&self.root).await?;
         let size=existing(&self.root.join("index.sqlite"))?.len();
@@ -165,7 +172,9 @@ impl SharedCas{
         private_dir(bundle)?;private_dir(destination)?;let src=bundle.canonicalize()?;let dst=destination.canonicalize()?;separate(&src,&dst)?;
         let (src,_source_lock)=lock(&src)?;let (dst,dest_lock)=lock(&dst)?;empty_locked(&dst)?;
         let p=verify_locked(&src,max_bytes,&mut progress).await?;
-        if p.plan_sha256!=expected_sha256{return Err(Error::Stale);}capacity(&dst,&p,margin)?;
+        if p.plan_sha256!=expected_sha256{return Err(Error::Stale);}
+        if p.schema_version!=SCHEMA_VERSION{return Err(Error::Schema);}
+        capacity(&dst,&p,margin)?;
         ensure_dir(&dst.join("blobs"))?;ensure_dir(&dst.join("staging"))?;
         // Publish the index last. A cancelled or interrupted blob copy
         // must never leave a normally openable, incomplete CAS root.
@@ -176,7 +185,7 @@ impl SharedCas{
         copy_exact(&src.join("index.sqlite"),&dst.join("index.sqlite"),&p.database,|n|progress(0,n))?;
         verify(&dst.join("index.sqlite"),&p.database,|_|true)?;
         let mut conn=connect(&dst).await?;
-        quiescent(&mut conn).await?;
+        quiescent(&mut conn,p.schema_version).await?;
         if expected_blobs(&mut conn,&dst).await?!=p.blobs{return Err(Error::Integrity);}
         Ok(Self{_lock:dest_lock,root:dst,conn})
     }

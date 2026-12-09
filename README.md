@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-078, F03 laboratorio sin ejecución:** SQLite CAS aislado v10, snapshots protegidos/release explícito, backup diferencial con base completa, revisión de tombstones y restore diferencial guardado, propuesta de rotación con dependencias. Sin cifrado ni replicación real. Ver `docs/evidence/f03-snapshots-incremental/closure.md`.
+
 - **ADR-077, F03 laboratorio sin ejecución:** coordinación de presupuestos entre escritores CAS, guard de claim, revisión y reconciliación de publicaciones interrumpidas, inventario de staging y descarte confirmado de parciales no registrados, backup quiescente verificable y restore a raíz vacía. CAS v9 sin nueva migración. Ver `docs/evidence/f03-storage-backup/closure.md`.
 
 - **ADR-076, F03 laboratorio sin ejecución:** SQLite CAS aislado v9, cola persistente de descargas, presupuesto lógico, claims revisionados, pausa/retry/cancel y recuperación explícita; worker HTTPS de un paso fuera de UI bajo feature opcional. Sin daemon ni reservas físicas. Ver `docs/evidence/f03-download-queue/closure.md`.

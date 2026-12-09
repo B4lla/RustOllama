@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 snapshots, backup diferencial y retención (ADR-078): SQLite lab v10, snapshots exact-scope de refs verificadas con protección/release y journal, diferencial de DB completa + blobs nuevos contra base full verificada, restore diferencial a raíz vacía con revisión de tombstones de autoridad/base, propuesta de rotación 7 días/4 semanas UTC y protección de dependencias. 6 Rust y 2 SQL escritas, no ejecutadas.
+- [ ] F03 residual: cifrado obligatorio de producto y backup programado, reconciliación autoritativa de tombstones entre nodos, restore full guardado/integración de política (API full anterior sólo archivo aislado), política de liberación de miembros de catálogo, identidad/autenticación, leases físicas, daemon/runtime, validación de gates. Ver `docs/evidence/f03-snapshots-incremental/closure.md`.
+
 - [x] F03 coordinación de capacidad, reconciliación y backup quiescente (ADR-077): presupuestos de cola incluidos en put/reserve/repair/transfer, crédito interno exact-scope/intento para publicación, guard de claim, revisión y cierre de publicaciones completas sin recopy, inventario staging y descarte explícito de partial no registrado, backup local plaintext verificable y restore a raíz vacía. 8 Rust escritas, no ejecutadas; CAS lab v9 sin nueva migración.
 - [ ] F03 residual: reserva física/volumen y límites compartidos entre roots/procesos no cooperantes, cleanup de temporales/recovery y política de retención histórica, backups cifrados/incrementales y reconciliación entre nodos, integración daemon/runtime/identidad/auth/egress OS, gates de producto. Ver `docs/evidence/f03-storage-backup/closure.md`.
 
