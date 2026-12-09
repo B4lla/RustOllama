@@ -30,7 +30,7 @@ fn exact_grant_single_use_and_audience() {
     assert_eq!(b.phase(&g),Some(c::Phase::Issued));
     let d=b.redeem(3,g,a.node,&l).unwrap();assert_eq!(d.access(),&a);
     assert!(matches!(b.redeem(3,g,a.node,&l),Err(c::Error::State)));
-    b.finish(4,d,result(g)).unwrap();assert_eq!(b.phase(&g),Some(c::Phase::Completed));
+    b.finish(4,d,result(g),&l).unwrap();assert_eq!(b.phase(&g),Some(c::Phase::Completed));
     assert_eq!(b.records().len(),3);
 }
 #[test]
@@ -102,7 +102,7 @@ fn deadline_or_revocation_during_effect_is_unknown_not_retry() {
     let mut b=broker();let a=access();let mut l=live(&a);l.valid_until_ms=40;
     let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
     b.advance(40).unwrap();assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
-    assert_eq!(b.finish(40,d,result(g)),Err(c::Error::State));
+    assert_eq!(b.finish(40,d,result(g),&l),Err(c::Error::State));
     let mut b=broker();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
     let d=b.redeem(3,g,a.node,&l).unwrap();let mut l=live(&a);l.credential_current=false;
     assert_eq!(b.revalidate(4,&d,&l),Err(c::Error::Denied));assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
@@ -113,7 +113,7 @@ fn missing_redaction_cleanup_or_oversized_result_holds_effect() {
         let mut b=broker();let a=access();let l=live(&a);let g=issue(&mut b,&a,&l,"review",11);
         let d=b.redeem(3,g,a.node,&l).unwrap();let mut r=result(g);
         if case==0 { r.redaction_verified=false; } else if case==1 {r.effects_resolved=false;} else {r.result_bytes=1025;}
-        assert_eq!(b.finish(4,d,r),Err(c::Error::Evidence));assert_eq!(b.stop_required(),vec![g]);
+        assert_eq!(b.finish(4,d,r,&l),Err(c::Error::Evidence));assert_eq!(b.stop_required(),vec![g]);
     }
 }
 fn native(billing:p::Billing)->(c::Access,c::Live) {
@@ -143,7 +143,7 @@ fn provider_binding_and_usage_are_exact_no_paid_fallback() {
     let (a,l)=native(p::Billing::Subscription);let mut b=broker();
     let g=issue(&mut b,&a,&l,"review",11);
     let d=b.redeem(3,g,a.node,&l).unwrap();let mut r=result(g);r.tokens=Some(101);
-    assert_eq!(b.finish(4,d,r),Err(c::Error::Evidence));assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    assert_eq!(b.finish(4,d,r,&l),Err(c::Error::Evidence));assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
     assert_eq!(b.reconcile(5,&g,ev("reconcile"),true,true,false),Err(c::Error::Evidence));
     b.reconcile(5,&g,ev("reconcile"),true,true,true).unwrap();
     let (a,l)=native(p::Billing::Subscription);let mut b=broker();
@@ -165,4 +165,59 @@ fn unpaired_or_unreviewed_host_observation_does_not_authorize() {
     assert_eq!(broker().review(1,a.clone(),&l,ev("review"),20),Err(c::Error::Denied));
     l.authenticated_peer=true;l.target_reviewed=false;
     assert_eq!(broker().review(1,a,&l,ev("review"),20),Err(c::Error::Denied));
+}
+
+#[test]
+fn revoked_account_cannot_be_reopened_via_new_locator() {
+    let a=access();let l=live(&a);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let _d=b.redeem(3,g,a.node,&l).unwrap();
+    assert_eq!(b.revoke_account(4,&a.credential.account).unwrap(),vec![g]);
+    b.reconcile(5,&g,ev("reconciled"),true,true,true).unwrap();
+    let mut next=a.clone();next.credential.id=[55;32];next.credential.generation=2;
+    assert_eq!(b.review(6,next.clone(),&live(&next),ev("new"),20),Err(c::Error::Denied));
+}
+#[test]
+fn locator_account_and_generation_do_not_alias_after_completion() {
+    let a=access();let l=live(&a);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    b.finish(4,d,result(g),&l).unwrap();
+    let mut changed=a.clone();changed.credential.account=account("other");
+    assert_eq!(b.review(5,changed.clone(),&live(&changed),ev("new"),20),Err(c::Error::Stale));
+    changed=a.clone();changed.credential.generation=2;
+    let cl=live(&changed);let r=b.review(5,changed,&cl,ev("rotate"),20).unwrap();
+    let g=b.issue(5,r,&cl,[12;32],true,false).unwrap();
+    b.interrupt(6,&g).unwrap();
+    assert_eq!(b.review(7,a,&l,ev("old"),20),Err(c::Error::Stale));
+}
+#[test]
+fn stale_observation_cannot_extend_live_lease_and_finish_revalidates() {
+    let a=access();let mut l=live(&a);l.valid_until_ms=30;let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    let mut changed=l.clone();changed.valid_until_ms=60;
+    assert_eq!(b.revalidate(4,&d,&changed),Err(c::Error::Stale));
+    assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    let mut b=broker();let g=issue(&mut b,&a,&l,"review",11);let d=b.redeem(3,g,a.node,&l).unwrap();
+    let mut changed=l.clone();changed.observed_ms=4;changed.evidence=ev("fresh");changed.valid_until_ms=50;
+    b.revalidate(4,&d,&changed).unwrap();
+    changed.credential_current=false;
+    assert_eq!(b.finish(5,d,result(g),&changed),Err(c::Error::Denied));
+    assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+}
+#[test]
+fn native_unknown_cost_blocks_other_accounts_globally() {
+    let (a,l)=native(p::Billing::Subscription);let mut b=broker();
+    let g=issue(&mut b,&a,&l,"review",11);
+    let d=b.redeem(3,g,a.node,&l).unwrap();let mut r=result(g);r.tokens=Some(20);r.zero_additional_cost=false;
+    assert_eq!(b.finish(4,d,r,&l),Err(c::Error::Evidence));
+    let (mut next,mut nl)=native(p::Billing::Subscription);
+    next.job.id=JobId::parse("different-job").unwrap();next.credential.id=[60;32];next.credential.account=account("other");
+    let provider=nl.provider.as_mut().unwrap();provider.profile.key=next.credential.account.clone();
+    provider.negotiated.account=next.credential.account.clone();
+    if let c::Operation::Native(n)=&mut next.operation {
+        let mut selection=n.thread.binding().selection().clone();selection.account=next.credential.account.clone();
+        let binding=p::Binding::admit(selection,&provider.profile,&provider.negotiated,5).unwrap();
+        n.thread=p::ThreadBinding::new(p::ThreadId::parse("other-thread").unwrap(),binding,p::ThreadOrigin::New).unwrap();
+    }
+    nl.access=next.clone();let r=b.review(5,next,&nl,ev("other-review"),20).unwrap();
+    assert_eq!(b.issue(5,r,&nl,[12;32],true,false),Err(c::Error::Busy));
 }

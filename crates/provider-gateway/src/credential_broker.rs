@@ -18,6 +18,10 @@ const MAX_TOKENS:u64=1_000_000;
 static NEXT:AtomicU64=AtomicU64::new(1);
 
 fn valid(h:Hash)->bool { h!=[0;32] }
+type AccountIndex=(String,String,String);
+fn account_index(a:&AccountKey)->AccountIndex {
+    (a.owner.as_str().to_owned(),a.provider.as_str().to_owned(),a.account.as_str().to_owned())
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Clock,Invalid,Scope,Denied,Stale,Limit,Busy,Offline,State,Evidence,Budget }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -167,12 +171,15 @@ pub struct Audit {
 struct Entry {
     grant:Grant,review:Review,phase:Phase,
     effect_deadline:Option<u64>,live_deadline:u64,
+    observed_ms:u64,live_evidence:EvidenceId,
 }
 pub struct Broker {
     epoch:Hash,instance:u64,now:u64,available:bool,next:u64,
     entries:BTreeMap<u64,Entry>,nonces:BTreeSet<Hash>,
     revoked_nodes:BTreeSet<Hash>,revoked_credentials:BTreeSet<Hash>,
-    revoked_jobs:BTreeSet<String>,evidence:BTreeSet<String>,audit:Vec<Audit>,
+    revoked_jobs:BTreeSet<String>,revoked_accounts:BTreeSet<AccountIndex>,
+    locator_accounts:BTreeMap<Hash,(AccountIndex,Service,u64)>,
+    evidence:BTreeSet<String>,audit:Vec<Audit>,
 }
 impl Broker {
     pub fn new(epoch:Hash,now:u64)->Result<Self,Error> {
@@ -180,6 +187,7 @@ impl Broker {
         let instance=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
         Ok(Self{epoch,instance,now,available:true,next:0,entries:BTreeMap::new(),nonces:BTreeSet::new(),
             revoked_nodes:BTreeSet::new(),revoked_credentials:BTreeSet::new(),revoked_jobs:BTreeSet::new(),
+            revoked_accounts:BTreeSet::new(),locator_accounts:BTreeMap::new(),
             evidence:BTreeSet::new(),audit:Vec::new()})
     }
     fn audit(entry:&Entry,now:u64,evidence:Option<EvidenceId>,result:Option<(u64,Hash)>)->Audit {
@@ -209,7 +217,11 @@ impl Broker {
     fn preflight(&self,access:&Access,live:&Live)->Result<(),Error> {
         if !self.available { return Err(Error::Offline); }
         if self.revoked_nodes.contains(&access.node.id)||self.revoked_credentials.contains(&access.credential.id)
-            ||self.revoked_jobs.contains(access.job.id.as_str()) { return Err(Error::Denied); }
+            ||self.revoked_jobs.contains(access.job.id.as_str())
+            ||self.revoked_accounts.contains(&account_index(&access.credential.account)) { return Err(Error::Denied); }
+        if self.locator_accounts.get(&access.credential.id).is_some_and(|(account,service,generation)|
+            *account!=account_index(&access.credential.account)||*service!=access.credential.service
+                ||access.credential.generation<*generation) { return Err(Error::Stale); }
         check(access,live,self.now)
     }
     /// Review is host-side and exact, not approval. No allocation, no I/O.
@@ -241,7 +253,10 @@ impl Broker {
         self.next=self.next.checked_add(1).ok_or(Error::Limit)?;
         let grant=Grant{broker_epoch:self.epoch,incarnation:self.instance,id:self.next,nonce,audience:r.access.node,expires_ms:r.expires_ms};
         self.nonces.insert(nonce);self.evidence.insert(r.evidence.as_str().to_owned());
-        let entry=Entry{grant,review:r,phase:Phase::Issued,effect_deadline:None,live_deadline:live.valid_until_ms};
+        self.locator_accounts.insert(r.access.credential.id,(account_index(&r.access.credential.account),
+            r.access.credential.service,r.access.credential.generation));
+        let entry=Entry{grant,review:r,phase:Phase::Issued,effect_deadline:None,live_deadline:live.valid_until_ms,
+            observed_ms:live.observed_ms,live_evidence:live.evidence.clone()};
         self.audit.push(Self::audit(&entry,now,Some(entry.review.evidence.clone()),None));
         self.entries.insert(grant.id,entry);Ok(grant)
     }
@@ -253,6 +268,11 @@ impl Broker {
             // changing job, or selecting the same account on another node.
             if a.credential.account==access.credential.account||a.credential.id==access.credential.id
                 ||a.job.id==access.job.id { return Err(Error::Busy); }
+            // Conservative global A2 gate: one native operation at a time.
+            // Unknown cost must not be bypassed by selecting another account.
+            if matches!(&a.operation,Operation::Native(_))&&matches!(&access.operation,Operation::Native(_)) {
+                return Err(Error::Busy);
+            }
         }
         Ok(())
     }
@@ -265,7 +285,8 @@ impl Broker {
         if e.phase!=Phase::Issued { return Err(Error::State); }
         if authenticated!=g.audience { return Err(Error::Scope); }
         let access=e.review.access.clone();
-        let checked=self.preflight(&access,live).and_then(|_|self.check_conflict(&access,Some(g.id)));
+        let checked=self.preflight(&access,live).and_then(|_|Self::check_observation(e,live))
+            .and_then(|_|self.check_conflict(&access,Some(g.id)));
         if let Err(err)=checked {
             self.transition(g.id,Phase::Revoked,None,None)?;return Err(err);
         }
@@ -274,8 +295,21 @@ impl Broker {
         if deadline<=now { return Err(Error::Stale); }
         let e=self.entries.get_mut(&g.id).ok_or(Error::State)?;
         e.effect_deadline=Some(deadline);e.live_deadline=live.valid_until_ms.min(deadline);
+        e.observed_ms=live.observed_ms;e.live_evidence=live.evidence.clone();
         self.transition(g.id,Phase::Dispatched,Some(live.evidence.clone()),None)?;
         Ok(Dispatch{grant:g,access,deadline_ms:deadline})
+    }
+    fn check_observation(e:&Entry,live:&Live)->Result<(),Error> {
+        if live.observed_ms<e.observed_ms
+            ||(live.observed_ms==e.observed_ms&&live.evidence!=e.live_evidence)
+            ||(live.observed_ms>e.observed_ms&&live.evidence==e.live_evidence) {
+            return Err(Error::Stale);
+        }
+        // Same observation may be checked until expiry, but may not extend
+        // its original validity even if a caller changes a timestamp.
+        if live.observed_ms==e.observed_ms&&live.valid_until_ms>e.live_deadline
+            && e.effect_deadline.is_none_or(|d|e.live_deadline<d) { return Err(Error::Stale); }
+        Ok(())
     }
     /// Revalidate exact authenticated observations before continuing. A
     /// missed live deadline is uncertainty, not a renewable expired lease.
@@ -283,16 +317,18 @@ impl Broker {
         self.advance(now)?;
         let e=self.entries.get(&d.grant.id).filter(|e|e.grant==d.grant).ok_or(Error::Stale)?;
         if e.phase!=Phase::Dispatched||e.review.access!=d.access { return Err(Error::State); }
-        if let Err(err)=self.preflight(&d.access,live) {
+        if let Err(err)=self.preflight(&d.access,live).and_then(|_|Self::check_observation(e,live)) {
             self.transition(d.grant.id,Phase::Unknown,None,None)?;return Err(err);
         }
-        self.entries.get_mut(&d.grant.id).ok_or(Error::State)?.live_deadline=live.valid_until_ms.min(d.deadline_ms);
+        let e=self.entries.get_mut(&d.grant.id).ok_or(Error::State)?;
+        e.live_deadline=live.valid_until_ms.min(d.deadline_ms);
+        e.observed_ms=live.observed_ms;e.live_evidence=live.evidence.clone();
         Ok(())
     }
     /// Completion carries only redacted metadata. Invalid/unknown effect
     /// retains an account/job hold until explicitly reconciled.
-    pub fn finish(&mut self,now:u64,d:Dispatch,r:ResultMetadata)->Result<(),Error> {
-        self.advance(now)?;
+    pub fn finish(&mut self,now:u64,d:Dispatch,r:ResultMetadata,live:&Live)->Result<(),Error> {
+        self.revalidate(now,&d,live)?;
         let e=self.entries.get(&d.grant.id).filter(|e|e.grant==d.grant).ok_or(Error::Stale)?;
         if e.phase!=Phase::Dispatched||e.review.access!=d.access { return Err(Error::State); }
         if r.grant!=d.grant {
@@ -347,6 +383,13 @@ impl Broker {
         self.advance(now)?;
         if self.revoked_jobs.len()>=MAX_REVOCATIONS&&!self.revoked_jobs.contains(job.as_str()) { return Err(Error::Limit); }
         self.revoked_jobs.insert(job.as_str().to_owned());self.revoke_matching(|a|&a.job.id==job)
+    }
+    /// Account logout/revocation is independent of locator or generation.
+    pub fn revoke_account(&mut self,now:u64,account:&AccountKey)->Result<Vec<Grant>,Error> {
+        self.advance(now)?;
+        let key=account_index(account);
+        if self.revoked_accounts.len()>=MAX_REVOCATIONS&&!self.revoked_accounts.contains(&key) { return Err(Error::Limit); }
+        self.revoked_accounts.insert(key);self.revoke_matching(|a|&a.credential.account==account)
     }
     /// Principal unavailable: fail closed for credentials. This does not
     /// cancel unrelated local/no-secret jobs outside this broker.

@@ -37,3 +37,5 @@ F01/F06/F07 siguen abiertas. No integrar el producto hasta superarlas. F12a (Cre
 cargo test --locked -p ai-provider-gateway --test credential_broker --test gateway
 cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
 ```
+
+Endurecimiento: revocación latched por AccountKey independiente del locator/generation; mapping de locator a cuenta/servicio y generación monotónica durante epoch, incluso tras completar; observación live monotónica y evidencia nueva para extender lease; finish revalida autoridad antes de aceptar resultado. Gate A2 global conservador: una operación nativa activa o incierta impide otras cuentas nativas hasta reconciliar, sin bloqueo de Git independiente. Cuatro pruebas adicionales escritas, no ejecutadas. El host debe autenticar identidad nativa (aliases internos no son identidad real), persistir latches y asegurar cero coste en el adapter oficial. No mide ni garantiza facturación real.
