@@ -437,3 +437,29 @@ async fn receive_limits_clock_revocation_and_expiry_fail_closed()->TestResult{
     assert!(db.list_snapshot_leases(UID,&s.workspace,None,10).await?.records[0].released_ms.is_none());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn wire_manifest_offer_and_parts_bind_exact_receive_plan()->TestResult{
+    use sha2::{Digest,Sha256};
+    let (dir,mut db,p,s,root,mut limits,_)=receive_fixture().await?;
+    limits.chunk_bytes=128;limits.max_chunks=128;
+    let plan=db.begin_workspace_receive(UID,&p,&s,&root,&[2],limits,107).await?;
+    let offer=db.describe_workspace_receive(UID,&p,&s,&root,limits,plan.digest,108).await?;
+    assert_eq!(offer.plan,plan);assert!(offer.manifest_bytes>0);assert!(offer.manifest_chunks>0);
+    let mut bytes=Vec::new();
+    for index in 0..offer.manifest_chunks{
+        let c=db.read_workspace_receive_manifest_chunk(UID,&p,&s,&root,limits,plan.digest,index,108).await?;
+        assert_eq!(c.ordinal,0);assert_eq!(c.index,index);assert_eq!(c.offset,bytes.len() as u64);
+        assert_eq!(c.hash,<[u8;32]>::from(Sha256::digest(c.bytes())));
+        bytes.extend_from_slice(c.bytes());
+    }
+    assert_eq!(bytes.len() as u64,offer.manifest_bytes);assert_eq!(<[u8;32]>::from(Sha256::digest(&bytes)),plan.snapshot.manifest_hash);
+    assert!(db.read_workspace_receive_manifest_chunk(UID,&p,&s,&root,limits,plan.digest,offer.manifest_chunks,108).await.is_err());
+    assert!(db.describe_workspace_receive(UID+1,&p,&s,&root,limits,plan.digest,108).await.is_err());
+    assert!(db.describe_workspace_receive(UID,&p,&s,&root,limits,H,108).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.describe_workspace_receive(UID,&p,&s,&root,limits,plan.digest,109).await?,offer);
+    db.cancel_workspace_receive(UID,&p,&s.id,plan.digest,H,110).await?;
+    assert!(db.describe_workspace_receive(UID,&p,&s,&root,limits,plan.digest,111).await.is_err());
+    db.close().await;Ok(())
+}

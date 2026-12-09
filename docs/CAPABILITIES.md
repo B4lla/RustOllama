@@ -1,4 +1,4 @@
-# Matriz de capacidades · recepción incremental y snapshots aislados/0.0.83
+# Matriz de capacidades · protocolo y control de flujo de nodos/0.0.84
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -108,10 +108,12 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Programación / automatizaciones | Contrato puro de ocurrencias, leases y recuperación; experimento SQL aislado | 13 tests Rust escritos; SQLite independiente PASS; sin TZDB, daemon, ejecución, persistencia integrada ni notificaciones |
 | Marketplace / preferencias | Contrato offline de conectores, ajuste por evidencia y formato tipado tema/idioma | 17 tests escritos; no Rust, UI, OAuth, MCP, instalación real ni importación persistente |
 | Node Agent | Diagnóstico local one-shot, CPU y cgroup v2 visible, contrato de lease puro | 12 tests Rust escritos; observación Python independiente; sin Windows real, aceleradores, supervisor OS ni instalación |
-| Plano de control / rutas | Registro y contratos en memoria; sin transporte ni auth | 14 tests escritos, no ejecutados; sin pairing físico, mTLS ni telemetría real |
+| Plano de control / rutas | Registro y contratos en memoria, objective Workspace y claim exclusivo de lease por canal | Sin pairing físico, mTLS ni telemetría real |
+| Protocolo workspace v1.0 | Protobuf offline, negociación, fences y secuencias, offer/need/ACK/cancel/finish, slots y manifest SHA-256, descriptor CAS | 7 tests IPC/persistence escritos; sin gRPC, auth, bootstrap remoto ni red |
+| Adapter workspace Node Agent | Canal limitado al lease, crédito scoped, freeze ante pérdida de ruta, cleanup explícito | 2 tests escritos, no ejecutados; sin cese físico, runner ni crash recovery |
 | Inferencia distribuida / RPC | Contrato offline de evidencia de placement, tráfico y comparaciones; sin RPC activo | 15 tests escritos, oráculo aritmético sintético; sin Rust, inferencia física, cache ni calidad validada |
 | Benchmark y planificación / memoria | Ranking offline de recibos y ledger de pools; sin I/O | 16 tests Rust escritos, no ejecutados; oráculo sintético; sin matriz física, persistencia, scheduler ni reservas reales |
-| Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
+| Transporte avanzado / optimizaciones | Contratos offline de medición comparativa, créditos scoped y cola con control/data independiente, prioridad bulk y cleanup | 4 tests nuevos escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
 | Sync distribuido / tests remotos | No iniciado | N/D |

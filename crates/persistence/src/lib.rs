@@ -104,7 +104,7 @@ pub use delegation_fan_in::{FanInLimits,DependencyBundle};
 pub use delegation_workflow::{DelegatedQuestionInput,DelegationCancellation,DelegationPlanEntry};
 pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
 pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
-pub use workspace_receive::{WorkspaceReceiveLimits,WorkspaceReceivePlan,ReceiveBlob,ReceiveChunk,ReceiveProgress,ReceiveOutcome,MaterializedWorkspace};
+pub use workspace_receive::{WorkspaceReceiveLimits,WorkspaceReceivePlan,WorkspaceReceiveOffer,ReceiveBlob,ReceiveChunk,ReceiveProgress,ReceiveOutcome,MaterializedWorkspace};
 pub use workspace_manifest::{WorkspaceManifestLimits,WorkspaceFile,WorkspaceRootFence,VerifiedWorkspaceManifest,WorkspaceChangeKind,WorkspaceChange,WorkspaceDeltaPlan,OverlayDisposition,OverlayFileReview,WorkspaceOverlayReview};
 pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
 pub use test_input_review::TestInputReview;

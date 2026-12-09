@@ -708,3 +708,8 @@ Perfil defensivo: output opaco máx 1 MiB, límites físicos y edad máxima de i
 ### 0.0.83 — ADR-085
 
 Perfil defensivo de recepción local: una sesión de plan por snapshot, chunk máximo 1 MiB, 65536 slots, límites de manifest/archivo explícitos, dedup por hash y reuso scoped explícito. No sustitución de chunk corrupto/replay distinto, no retry automático. Copia temporal privada y receipt verified_local no equivalen a receipt remoto ni permiso de ejecución; ejecutable Unix y rechazo no Unix. Bootstrap remoto, identidad, protocolo, eficiencia, backpressure, reparación, GC y crash cleanup pendientes. A1–A5 intactas; D212+ abiertas.
+
+
+### 0.0.84 — ADR-086
+
+Perfil de laboratorio v1.0 protobuf estricto y separado de gRPC/mTLS de D152; cinco capabilities baseline, chunk payload max 256 KiB menos 512 bytes, páginas need max 128, negotiated minima. Control/data seq independientes, nonce/grant host, table slots revisada y ACK declarados. Cola strict priority FIFO, control reservado, scope tickets y claim exclusivo de lease. No fairness, RSS, interoperabilidad, grant auténtico, bootstrap remoto, ACK durable ni transporte verificados. No nueva versión de dependencia externa; lockfile pendiente. A1–A5 intactas; D212+ abiertas.

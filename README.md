@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.83 · recepción incremental y snapshots aislados, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.84 · protocolo y control de flujo de nodos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.84 F19/F19a/F19c/F23: perfil protobuf workspace v1.0, negociación de capabilities/cotas, frames acotados antes de allocation, fence de sesión/lease/grant declarado y plan, secuencias independientes, offer/need/ACK/cancel/finish y manifest assembler, slots exactos, source descriptor CAS v38, créditos de control separados y scheduler bulk, adapter Node Agent con claim exclusivo de lease y cleanup explícito. 13 tests escritos, no ejecutados; ADR-086. No gRPC/mTLS, bootstrap remoto ni red real.
 
 - 0.0.83 F04b/F19a/F19c: v38 journal de recepción local ligado a snapshot/manifest/root, candidatos únicos por hash y reuso CAS explícito, lectura de chunks verificada, recepción fuera de orden y replay exacto, reanudación durable con lista de huecos y rehash, materialización privada por copia con hash final de todos los archivos y receipt local separado de transfer remoto. Cuatro tests escritos, no ejecutados; ADR-085. Sin red, autenticación, runner ni escritura sobre workspace live.
 

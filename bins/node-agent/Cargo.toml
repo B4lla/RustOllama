@@ -12,3 +12,5 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+ai-ipc = { path = "../../crates/ipc" }
+ai-performance = { path = "../../crates/performance" }

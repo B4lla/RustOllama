@@ -28,6 +28,12 @@ pub struct WorkspaceReceivePlan{
     pub snapshot:WorkspaceSnapshot,pub snapshot_id:String,pub digest:[u8;32],pub limits:WorkspaceReceiveLimits,
     pub logical_bytes:u64,pub receive_bytes:u64,pub chunks:u64,pub blobs:Vec<ReceiveBlob>,pub created_ms:u64,
 }
+/// Host-facing wire offer inputs. Plan identity and manifest bytes are
+/// verified locally; this descriptor grants no permission to export.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct WorkspaceReceiveOffer{
+    pub plan:WorkspaceReceivePlan,pub manifest_bytes:u64,pub manifest_chunks:u64,
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ReceiveOutcome{Receiving,VerifiedLocal,Cancelled}
 /// No Debug or serialization of the payload.
@@ -166,9 +172,37 @@ fn progress(st:&State)->Result<ReceiveProgress>{
     Ok(ReceiveProgress{plan:st.plan.clone(),outcome:st.end.map_or(ReceiveOutcome::Receiving,|e|e.0),received_chunks:st.chunks.len() as u64,received_bytes:bytes,missing})
 }
 impl Instance{
-    async fn verify_receive_manifest(&self,uid:u32,p:&ProjectId,s:&SnapshotDraft,root:&WorkspaceRootFence,m:&VerifiedWorkspaceManifest)->Result<()>{
+    async fn receive_manifest_bytes(&self,uid:u32,p:&ProjectId,s:&SnapshotDraft,root:&WorkspaceRootFence,m:&VerifiedWorkspaceManifest)->Result<Vec<u8>>{
         let bytes=self.read_cas_bytes(uid,&PreferenceScope::Workspace(s.workspace.clone()),&CasObject{namespace:CasNamespace::Revision,id:m.manifest.id.clone()},m.manifest.hash,MAX_MANIFEST).await?;
-        if bytes!=encode(p,&s.workspace,&m.snapshot.head,root,&m.files)?{return Err(StoreError::SyncTransition);}Ok(())
+        if bytes!=encode(p,&s.workspace,&m.snapshot.head,root,&m.files)?{return Err(StoreError::SyncTransition);}Ok(bytes)
+    }
+    async fn verify_receive_manifest(&self,uid:u32,p:&ProjectId,s:&SnapshotDraft,root:&WorkspaceRootFence,m:&VerifiedWorkspaceManifest)->Result<()>{
+        self.receive_manifest_bytes(uid,p,s,root,m).await?;Ok(())
+    }
+    /// Export only descriptor metadata for a live exact receive plan. Host
+    /// maps these fields to the negotiated wire profile and must reject a
+    /// mismatched chunk size or grant; no network or new remote plan here.
+    pub async fn describe_workspace_receive(&self,uid:u32,p:&ProjectId,s:&SnapshotDraft,root:&WorkspaceRootFence,limits:WorkspaceReceiveLimits,expected:[u8;32],now:u64)->Result<WorkspaceReceiveOffer>{
+        let mut tx=self.pool.begin().await?;let st=state_on(&mut tx,uid,p,s,root,limits,expected,now).await?;
+        if st.end.is_some(){return Err(StoreError::SyncTransition);}tx.commit().await?;
+        let bytes=self.receive_manifest_bytes(uid,p,s,root,&st.manifest).await?;
+        let manifest_bytes=bytes.len() as u64;let manifest_chunks=count(manifest_bytes,limits.chunk_bytes);
+        let mut tx=self.pool.begin().await?;if state_on(&mut tx,uid,p,s,root,limits,expected,now).await?!=st{return Err(StoreError::SyncTransition);}tx.commit().await?;
+        Ok(WorkspaceReceiveOffer{plan:st.plan,manifest_bytes,manifest_chunks})
+    }
+    /// Ordinal zero is the exact canonical manifest, not an ordinary file
+    /// or staged v38 chunk. Verify complete bytes before returning one part.
+    /// No implicit share/permission or cross-database import.
+    pub async fn read_workspace_receive_manifest_chunk(&self,uid:u32,p:&ProjectId,s:&SnapshotDraft,root:&WorkspaceRootFence,limits:WorkspaceReceiveLimits,expected:[u8;32],index:u64,now:u64)->Result<ReceiveChunk>{
+        let mut tx=self.pool.begin().await?;let st=state_on(&mut tx,uid,p,s,root,limits,expected,now).await?;
+        if st.end.is_some(){return Err(StoreError::SyncTransition);}tx.commit().await?;
+        let bytes=self.receive_manifest_bytes(uid,p,s,root,&st.manifest).await?;
+        let offset=index.checked_mul(limits.chunk_bytes).ok_or(StoreError::IntegerRange)?;
+        if offset>=bytes.len() as u64{return Err(StoreError::SyncTransition);}
+        let end=offset.checked_add(limits.chunk_bytes).ok_or(StoreError::IntegerRange)?.min(bytes.len() as u64);
+        let data=bytes[usize::try_from(offset).map_err(|_|StoreError::IntegerRange)?..usize::try_from(end).map_err(|_|StoreError::IntegerRange)?].to_vec();
+        let mut tx=self.pool.begin().await?;if state_on(&mut tx,uid,p,s,root,limits,expected,now).await?!=st{return Err(StoreError::SyncTransition);}tx.commit().await?;
+        Ok(ReceiveChunk{ordinal:0,index,offset,hash:Sha256::digest(&data).into(),bytes:data})
     }
     async fn verify_reuse(&self,uid:u32,s:&SnapshotDraft,m:&VerifiedWorkspaceManifest,plan:&WorkspaceReceivePlan)->Result<()>{
         for b in &plan.blobs{if b.reuse{

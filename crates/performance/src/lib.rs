@@ -2,6 +2,7 @@
 pub mod experiments;
 pub mod planning;
 pub mod transport;
+pub mod traffic;
 
 use std::{
     fs::{self, File},
