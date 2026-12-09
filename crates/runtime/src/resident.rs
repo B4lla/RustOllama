@@ -134,6 +134,7 @@ pub struct Start {
     pub request_id: u64,
     pub key: Key,
     pub reservation: Memory,
+    pub reservation_evidence: Digest,
     pub deadline_ms: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,20 +179,25 @@ impl State {
 struct Runner {
     key: Key,
     reservation: Memory,
+    reservation_evidence: Digest,
     state: State,
     last_health_ms: Option<u64>,
     last_health_evidence: Option<Digest>,
     last_health_sequence: u64,
     /// Retained even when a pending or active request becomes uncertain.
     last_request_id: u64,
+    uncertain_resources: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunnerView {
     pub runner: RunnerId,
     pub key: Key,
     pub reservation: Memory,
+    pub reservation_evidence: Digest,
     pub phase: Phase,
     pub uncertain: Option<Uncertain>,
+    /// Remains true through subsequent stop attempts until physical exit.
+    pub uncertain_resources: bool,
     pub last_request_id: u64,
     pub last_health_ms: Option<u64>,
 }
@@ -262,7 +268,10 @@ impl Pool {
                     if r.last_health_ms.is_none_or(|t| now - t > self.policy.health_max_age_ms) => Some(Uncertain::HealthExpired),
                 _ => None,
             };
-            if let Some(reason) = reason { r.state = State::Quarantined { reason }; }
+            if let Some(reason) = reason {
+                r.state = State::Quarantined { reason };
+                r.uncertain_resources = true;
+            }
         }
         Ok(())
     }
@@ -305,9 +314,11 @@ impl Pool {
     }
     pub fn views(&self) -> Vec<RunnerView> {
         self.runners.iter().map(|(id, r)| RunnerView {
-            runner: self.handle(*id), key: r.key, reservation: r.reservation, phase: r.state.phase(),
+            runner: self.handle(*id), key: r.key, reservation: r.reservation,
+            reservation_evidence: r.reservation_evidence, phase: r.state.phase(),
             uncertain: match r.state { State::Quarantined { reason } => Some(reason), _ => None },
             last_request_id: r.last_request_id, last_health_ms: r.last_health_ms,
+            uncertain_resources: r.uncertain_resources,
         }).collect()
     }
     pub fn queued(&self) -> usize { self.queue.len() }
@@ -340,7 +351,11 @@ impl Pool {
         let deadline_ms = self.now.checked_add(self.policy.stop_timeout_ms).ok_or(Error::Overflow)?;
         self.next_stop = self.next_stop.checked_add(1).ok_or(Error::Overflow)?;
         let stop = Stop { runner: handle, attempt: self.next_stop, deadline_ms };
-        self.runner_mut(handle)?.state = State::Stopping { stop };
+        let runner = self.runner_mut(handle)?;
+        if matches!(runner.state, State::Starting { .. } | State::Busy { .. }) {
+            runner.uncertain_resources = true;
+        }
+        runner.state = State::Stopping { stop };
         Ok(stop)
     }
     fn idle_lru(&self, only_expired: bool, device: Option<Digest>) -> Option<u64> {
@@ -365,6 +380,13 @@ impl Pool {
         };
         let q = *self.queue.get(index).ok_or(Error::State)?;
         let blocked = |reason| Ok(Dispatch::Blocked { request_id: q.id, reason });
+        // Once a runner is uncertain its actual resource use can exceed
+        // the recorded reservation. Block every new start/lease until a
+        // trusted adapter establishes physical release. Existing leases
+        // are not magically cancelled by this metadata transition.
+        if self.runners.values().any(|r| r.uncertain_resources) {
+            return blocked(Blocked::AwaitingExit);
+        }
         let Some(budget) = self.fresh_budget() else { return blocked(Blocked::BudgetStale); };
         // Impossible even with every managed runner released. Do not evict
         // an unrelated warm model for a request that cannot fit.
@@ -396,10 +418,12 @@ impl Pool {
             self.next_id = self.next_id.checked_add(1).ok_or(Error::Overflow)?;
             let id = self.next_id;
             let start = Start { runner: self.handle(id), request_id: q.id,
-                key: q.request.key, reservation: q.request.memory, deadline_ms };
+                key: q.request.key, reservation: q.request.memory,
+                reservation_evidence: q.request.reservation_evidence, deadline_ms };
             self.runners.insert(id, Runner { key: q.request.key, reservation: q.request.memory,
+                reservation_evidence: q.request.reservation_evidence,
                 state: State::Starting { work: q, deadline_ms },
-                last_health_ms: None, last_health_evidence: None, last_health_sequence: 0, last_request_id: q.id });
+                last_health_ms: None, last_health_evidence: None, last_health_sequence: 0, last_request_id: q.id, uncertain_resources: false });
             self.queue.remove(index).ok_or(Error::State)?;
             return Ok(Dispatch::Start(start));
         }
@@ -417,7 +441,7 @@ impl Pool {
             used.checked_add(q.request.memory.vram).is_none_or(|n| n > cap)
         });
         if let Some(id) = self.idle_lru(false, device) { return Ok(Dispatch::Stop(self.make_stop(id)?)); }
-        blocked(if self.runners.values().any(|r| r.state.phase() == Phase::Quarantined) {
+        blocked(if self.runners.values().any(|r| r.uncertain_resources) {
             Blocked::AwaitingExit
         } else { Blocked::Capacity })
     }
@@ -438,12 +462,16 @@ impl Pool {
         let r = *self.runner(start.runner)?;
         let State::Starting { work, deadline_ms } = r.state else { return Err(Error::State); };
         if start.request_id != work.id || start.key != r.key || start.reservation != r.reservation
+            || start.reservation_evidence != r.reservation_evidence
             || start.deadline_ms != deadline_ms || observation.runner != start.runner { return Err(Error::Stale); }
         if !Self::health_check(&r, observation) {
-            self.runner_mut(start.runner)?.state = State::Quarantined { reason: Uncertain::ObservationMismatch };
+            let r = self.runner_mut(start.runner)?;
+            r.state = State::Quarantined { reason: Uncertain::ObservationMismatch };
+            r.uncertain_resources = true;
             return Err(Error::Evidence);
         }
-        let ready_budget = match self.fresh_budget() { Some(b) => self.fits(b, None)?, None => false };
+        let ready_budget = !self.runners.values().any(|r| r.uncertain_resources)
+            && match self.fresh_budget() { Some(b) => self.fits(b, None)?, None => false };
         let lease = Lease { runner: start.runner, request_id: work.id,
             deadline_ms: now.checked_add(work.request.lease_ms).ok_or(Error::Overflow)? };
         let r = self.runner_mut(start.runner)?;
@@ -464,6 +492,7 @@ impl Pool {
         if observation.sequence <= r.last_health_sequence || r.last_health_evidence == Some(observation.evidence) { return Err(Error::Stale); }
         if !Self::health_check(r, observation) {
             r.state = State::Quarantined { reason: Uncertain::ObservationMismatch };
+            r.uncertain_resources = true;
             return Err(Error::Evidence);
         }
         Self::update_health(r, now, observation);
@@ -478,11 +507,13 @@ impl Pool {
         if lease != active { return Err(Error::Stale); }
         if outcome == Finish::Ambiguous {
             r.state = State::Quarantined { reason: Uncertain::RuntimeFailure };
+            r.uncertain_resources = true;
             return Ok(());
         }
         let valid = observation.filter(|h| h.runner == lease.runner && Self::health_check(r, *h));
         let Some(health) = valid else {
             r.state = State::Quarantined { reason: Uncertain::ObservationMismatch };
+            r.uncertain_resources = true;
             return Err(Error::Evidence);
         };
         let keep_until_ms = now.checked_add(keep_alive_ms).ok_or(Error::Overflow)?;
@@ -520,8 +551,10 @@ impl Pool {
         let r = *self.runner(exit.runner)?;
         if !exit.resources_released || !nonzero(exit.evidence) { return Err(Error::Evidence); }
         let view = RunnerView { runner: exit.runner, key: r.key, reservation: r.reservation,
-            phase: r.state.phase(), last_request_id: r.last_request_id, last_health_ms: r.last_health_ms,
-            uncertain: match r.state { State::Quarantined { reason } => Some(reason), _ => None } };
+            reservation_evidence: r.reservation_evidence, phase: r.state.phase(),
+            last_request_id: r.last_request_id, last_health_ms: r.last_health_ms,
+            uncertain: match r.state { State::Quarantined { reason } => Some(reason), _ => None },
+            uncertain_resources: r.uncertain_resources };
         self.runners.remove(&exit.runner.id).ok_or(Error::Stale)?;
         Ok(view)
     }

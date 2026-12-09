@@ -50,7 +50,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, binding lógico local sólo para resumen; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
 | GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |
 | Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |
-| Pool residente F02 (lab) | Cola/prioridades/aging, reservas RAM/VRAM dedicada, warm reuse, LRU/keep-alive, leases, health y cuarentena con liberación explícita | 16 Rust nuevas escritas no ejecutadas; sin supervisor físico, CAS leases, integración, API ni métricas |
+| Pool residente F02 (lab) | Cola/prioridades/aging, reservas RAM/VRAM dedicada, warm reuse, LRU/keep-alive, leases, health y cuarentena con liberación explícita | 19 Rust nuevas escritas no ejecutadas; sin supervisor físico, CAS leases, integración, API ni métricas |
 | Arc / NPU | Contratos offline F22: observación y backend efectivo, fallback, comparación, caché y RAM compartida | 16 tests escritos; no Rust, detección Intel, runtime, conversión ni mediciones físicas |
 | Gateway multiproveedor | Contrato puro de routing, capacidades, binding, eventos y atribución de uso | 16 tests escritos, Rust no ejecutado; sin adapters ni cuentas reales |
 | Codex app-server | Laboratorio de clasificación JSON y lifecycle con binding, referencias y correlación; no adapter real | 17 tests escritos; fixture sintético independiente; sin Rust, binario, schema fijado, login ni RPC real |
@@ -82,3 +82,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+Endurecimiento: cualquier runner con recursos inciertos bloquea nuevas starts/leases incluso tras emitir stop, hasta liberación física confirmada; un ready concurrente no concede lease. La evidencia de reserva se conserva y se vincula al start exacto. Los leases ya activos requieren supervisión real; el pool no los cancela físicamente.

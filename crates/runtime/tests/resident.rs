@@ -248,3 +248,44 @@ fn ambiguous_finish_never_requeues_or_releases() {
     assert_eq!(p.reserved().unwrap().ram, 30); exit(&mut p, 3, s.runner);
     assert_eq!(p.dispatch(3), Ok(Dispatch::Idle));
 }
+
+#[test]
+fn quarantine_blocks_other_models_even_after_stop_intent_until_release() {
+    let mut p = pool(100, 100);
+    let r = req(20, None, 10, 0, Priority::Interactive);
+    let (a, l) = load(&mut p, 1, r); finish(&mut p, 2, a, l, 2);
+    let (b, l) = load(&mut p, 3, req(21, Some(GPU), 10, 10, Priority::Interactive));
+    p.finish(4, l, Finish::Ambiguous, None).unwrap();
+    let id = p.enqueue(5, r).unwrap();
+    assert_eq!(p.dispatch(5), Ok(Dispatch::Blocked { request_id: id, reason: Blocked::AwaitingExit }));
+    p.stop_idle_or_uncertain(6, b.runner).unwrap();
+    assert!(p.views().iter().any(|v| v.runner == b.runner && v.uncertain_resources));
+    assert_eq!(p.dispatch(6), Ok(Dispatch::Blocked { request_id: id, reason: Blocked::AwaitingExit }));
+    exit(&mut p, 7, b.runner);
+    let Dispatch::Lease(warm) = p.dispatch(7).unwrap() else { panic!("expected warm reuse") };
+    assert_eq!(warm.runner, a.runner);
+}
+#[test]
+fn already_starting_other_runner_does_not_grant_during_quarantine() {
+    let mut p = pool(100, 100);
+    let (a, l) = load(&mut p, 1, req(20, None, 10, 0, Priority::Interactive));
+    p.enqueue(2, req(21, None, 10, 0, Priority::Interactive)).unwrap();
+    let b = start(&mut p, 2);
+    p.finish(3, l, Finish::Ambiguous, None).unwrap();
+    assert_eq!(p.report_ready(4, b, health(b, 1)), Ok(Ready::BudgetChanged));
+    assert_eq!(p.reserved().unwrap().ram, 20);
+    assert_eq!(p.views()[1].phase, Phase::Idle);
+    exit(&mut p, 5, a.runner);
+}
+#[test]
+fn start_preserves_exact_reservation_evidence() {
+    let mut p = pool(100, 100);
+    let r = req(20, None, 10, 0, Priority::Interactive);
+    p.enqueue(1, r).unwrap();
+    let s = start(&mut p, 1);
+    assert_eq!(s.reservation_evidence, r.reservation_evidence);
+    let mut changed = s; changed.reservation_evidence = [9; 32];
+    assert_eq!(p.report_ready(2, changed, health(s, 1)), Err(Error::Stale));
+    assert_eq!(p.views()[0].reservation_evidence, r.reservation_evidence);
+    ready(&mut p, s, 2);
+}
