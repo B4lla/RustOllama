@@ -2,6 +2,8 @@
 //! A scope and head are not credentials. The source remains authoritative
 //! for product cutover; no runtime binding or metadata deletion.
 pub(super) mod admission;
+pub(super) mod reconciliation;
+pub(super) mod routing;
 use super::{SharedCas,Scope,RefKey,Namespace,Payload,Reference,Store,MigrationPlan,Error,Result,db,number,unsigned,digest,MAX_ROWS,MAX_PAGE};
 use crate::catalog::{CatalogSeed,State,ReferenceHead,ReferenceSnapshot,ReferenceEvent,Change};
 use serde::{Deserialize,Serialize};
@@ -31,7 +33,8 @@ pub struct CatalogActivation{
     pub source_retained:bool,pub cutover_authorized:bool,
     pub native:bool,
 }
-#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogRevision{
     pub scope_sha256:String,pub activation_sha256:String,pub head:ReferenceHead,
     pub membership_sha256:Option<String>,

@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-073, F03 laboratorio sin ejecución:** SQLite CAS aislado v7, reconciliación explícita de tags/pins/holds con archivo de linaje y batch atómico, selección lógica reversible de biblioteca por revisión y bytes verificados. No cambia ruta real del runtime. Ver `docs/evidence/f03-reconciliation/closure.md`.
+
 - **ADR-072, F03 laboratorio sin ejecución:** SQLite CAS aislado v6, creación nativa, staging y admisión verificados por lotes, revisión encadenada de membresía y paginación, merge copy-only de modelos seleccionados entre raíces del mismo scope con colisiones visibles. Sin sobrescritura de metadatos ni cutover. Ver `docs/evidence/f03-catalog-admission/closure.md`.
 
 - **ADR-071, F03 laboratorio sin ejecución:** SQLite CAS aislado v5, activación confirmada de migración verificada, catálogo por scope con replay exacto, protección conservadora de miembros, tags/rollback/pins/holds con revisión de head, resolución verificada y preview de cutover. No merge ni cambio de rutas de producto. Ver `docs/evidence/f03-semantic-catalog/closure.md`.

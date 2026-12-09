@@ -664,3 +664,7 @@ D27/D28/D17: activación única por scope en laboratorio, sin fusión implícita
 ## F03 — Catálogo nativo y merge (ADR-072)
 
 D27/D28/D17: lote defensivo hasta 64 modelos, admisión append-only con protección conservadora; merge de contenido seleccionado mismo scope y raíces separadas. Conflictos activos de nombres informativos; no se decide preferencia por origen/destino ni se transfieren IDs terminales, metadatos o leases. Pendiente política explícita para merge de linaje, pin/hold, liberación de protección, reintroducción y cambio de ruta reversible. No se modifican A1–A5.
+
+## F03 — Reconciliación y selección (ADR-073)
+
+D27/D28/D17: no fusionar generaciones, no liberar/reutilizar pin/hold existente; decisiones explícitas por nombre y copia previa de contenido. Registro de selección en raíz coordinadora separada, hash de ruta canónica local dependiente de plataforma, sin identidad portátil ni autorización. Rollback sólo a revisión histórica exacta verificada; refresh explícito para drift en mismo catálogo. Pendiente política runtime, migración/relocación de raíces, retención, backup y fencing real. No se modifican A1–A5.

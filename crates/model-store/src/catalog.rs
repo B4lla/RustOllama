@@ -370,6 +370,9 @@ impl State{
     pub(crate) fn catalog_snapshot(&self)->ReferenceSnapshot{
         ReferenceSnapshot{head:self.head(),tags:self.tags.clone(),pins:self.pins.clone(),holds:self.holds.clone(),retained:self.retained.clone()}
     }
+    pub(crate) fn catalog_identity_used(&self,key:&str,pin:bool)->bool{
+        if pin{self.used_pins.contains(key)}else{self.used_holds.contains(key)}
+    }
     pub(crate) fn catalog_events(&self,after:u64,limit:usize)->Vec<ReferenceEvent>{
         self.events.iter().filter(|e|e.generation>after).take(limit).cloned().collect()
     }

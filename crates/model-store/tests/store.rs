@@ -861,6 +861,139 @@ mod shared_cas_tests{
         Ok(())
     }
 
+
+    async fn routed_catalog(cas:&mut SharedCas,s:&Scope,b:&[u8])->Result<(ai_model_store::shared::SharedCatalogView,ai_model_store::shared::ModelPair),Box<dyn std::error::Error>>{
+        let v=cas.create_shared_catalog(s,1,true).await?;
+        let p=cas.stage_catalog_model(s,&v.revision,&native_manifest(b)?,b,2,caps(),true,|_,_|true).await?;
+        let a=cas.preview_catalog_admission(s,&v.revision,&[p.manifest_id.clone()],3).await?;
+        Ok((cas.admit_catalog_models(s,&a,true).await?,p))
+    }
+    #[tokio::test]
+    async fn catalog_reconciliation_explicit_adopt_rename_and_archive()->Test{
+        use ai_model_store::{catalog::Change,shared::{MetadataChoice,MetadataKind,MetadataAction}};
+        let a=setup()?;let b=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let (av,x)=routed_catalog(&mut src,&s,b"x").await?;let (bv,y)=routed_catalog(&mut dst,&s,b"y").await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:x.manifest_id.clone()},4,true).await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::Pin{key:"p".into(),manifest:x.manifest_id.clone()},5,true).await?;
+        let bv=dst.change_shared_catalog(&s,&bv.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:y.manifest_id.clone()},4,true).await?;
+        let bv=dst.change_shared_catalog(&s,&bv.revision,Change::Pin{key:"p".into(),manifest:y.manifest_id.clone()},5,true).await?;
+        let merge=src.preview_catalog_merge(&mut dst,&s,&av.revision,&bv.revision,&[x.manifest_id.clone()],6).await?;
+        let bv=src.merge_catalog_models(&mut dst,&s,&merge,caps(),true,|_,_|true).await?;
+        let choices=[MetadataChoice{kind:MetadataKind::Tag,source_name:"main".into(),action:MetadataAction::AdoptSource},
+            MetadataChoice{kind:MetadataKind::Pin,source_name:"p".into(),action:MetadataAction::Rename("imported".into())}];
+        let plan=src.preview_metadata_reconciliation(&mut dst,&s,&av.revision,&bv.revision,&choices,7).await?;
+        assert!(matches!(src.reconcile_metadata(&mut dst,&s,&plan,false).await,Err(Error::State)));
+        let receipt=src.reconcile_metadata(&mut dst,&s,&plan,true).await?;
+        assert_eq!(receipt.last_generation-receipt.first_generation,1);
+        assert_eq!(receipt.view.snapshot.pins.get("p"),Some(&y.manifest_id));
+        assert_eq!(receipt.view.snapshot.pins.get("imported"),Some(&x.manifest_id));
+        assert_eq!(dst.resolve_shared_tag(&s,&receipt.view.revision,"main").await?.key.id,x.manifest_id);
+        assert!(!receipt.runtime_leases_transferred);assert_eq!(src.shared_catalog(&s).await?,av);
+        dst.close().await?;let mut dst=SharedCas::open(b.path()).await?;
+        assert_eq!(dst.metadata_receipt(&s,&plan.plan_sha256).await?,receipt);
+        assert!(dst.metadata_receipt(&scope("wrong"),&plan.plan_sha256).await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_reconciliation_refuses_terminal_identity_and_stale_plan()->Test{
+        use ai_model_store::{catalog::Change,shared::{MetadataChoice,MetadataKind,MetadataAction}};
+        let a=setup()?;let b=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let (av,x)=routed_catalog(&mut src,&s,b"x").await?;let (bv,y)=routed_catalog(&mut dst,&s,b"y").await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::Pin{key:"p".into(),manifest:x.manifest_id.clone()},4,true).await?;
+        let bv=dst.change_shared_catalog(&s,&bv.revision,Change::Pin{key:"p".into(),manifest:y.manifest_id.clone()},4,true).await?;
+        let bv=dst.change_shared_catalog(&s,&bv.revision,Change::Unpin{key:"p".into(),expected:y.manifest_id},5,true).await?;
+        let adopt=[MetadataChoice{kind:MetadataKind::Pin,source_name:"p".into(),action:MetadataAction::AdoptSource}];
+        assert!(matches!(src.preview_metadata_reconciliation(&mut dst,&s,&av.revision,&bv.revision,&adopt,6).await,Err(Error::Exists)));
+        let rename=[MetadataChoice{kind:MetadataKind::Pin,source_name:"p".into(),action:MetadataAction::Rename("new".into())}];
+        assert!(matches!(src.preview_metadata_reconciliation(&mut dst,&s,&av.revision,&bv.revision,&rename,6).await,Err(Error::Missing)));
+        let merge=src.preview_catalog_merge(&mut dst,&s,&av.revision,&bv.revision,&[x.manifest_id],6).await?;
+        let bv=src.merge_catalog_models(&mut dst,&s,&merge,caps(),true,|_,_|true).await?;
+        let plan=src.preview_metadata_reconciliation(&mut dst,&s,&av.revision,&bv.revision,&rename,7).await?;
+        let mut forged=plan.clone();forged.source_lineage_sha256=sha(b"wrong");
+        assert!(matches!(src.reconcile_metadata(&mut dst,&s,&forged,true).await,Err(Error::Stale)));
+        assert_eq!(dst.shared_catalog(&s).await?,bv);Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_reconciliation_multi_choice_failure_is_atomic()->Test{
+        use ai_model_store::{catalog::Change,shared::{MetadataChoice,MetadataKind,MetadataAction}};
+        let a=setup()?;let b=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let (av,x)=routed_catalog(&mut src,&s,b"x").await?;let (bv,_)=routed_catalog(&mut dst,&s,b"y").await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:x.manifest_id.clone()},4,true).await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::Hold{key:"h".into(),manifest:x.manifest_id.clone()},5,true).await?;
+        let merge=src.preview_catalog_merge(&mut dst,&s,&av.revision,&bv.revision,&[x.manifest_id],6).await?;
+        let bv=src.merge_catalog_models(&mut dst,&s,&merge,caps(),true,|_,_|true).await?;
+        let choices=[MetadataChoice{kind:MetadataKind::Tag,source_name:"main".into(),action:MetadataAction::AdoptSource},
+            MetadataChoice{kind:MetadataKind::Hold,source_name:"h".into(),action:MetadataAction::Rename("bad/key".into())}];
+        assert!(src.preview_metadata_reconciliation(&mut dst,&s,&av.revision,&bv.revision,&choices,7).await.is_err());
+        assert_eq!(dst.shared_catalog(&s).await?,bv);Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_selection_switch_and_rollback_preserve_both_libraries()->Test{
+        use ai_model_store::shared::SelectionAction;
+        let a=setup()?;let b=setup()?;let c=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let mut ctl=SharedCas::initialize(c.path()).await?;
+        let (av,_)=routed_catalog(&mut src,&s,b"x").await?;let (bv,_)=routed_catalog(&mut dst,&s,b"y").await?;
+        let p=ctl.preview_library_selection(&s,None,SelectionAction::Initialize,None,&mut src,&av.revision,None,4,|_,_,_|true).await?;
+        assert!(matches!(ctl.select_library(&s,&p,None,&mut src,false,|_,_,_|true).await,Err(Error::State)));
+        let first=ctl.select_library(&s,&p,None,&mut src,true,|_,_,_|true).await?;
+        let p=ctl.preview_library_selection(&s,Some(&first),SelectionAction::Switch,Some(&mut src),&mut dst,&bv.revision,None,5,|_,_,_|true).await?;
+        let second=ctl.select_library(&s,&p,Some(&mut src),&mut dst,true,|_,_,_|true).await?;
+        let p=ctl.preview_library_selection(&s,Some(&second),SelectionAction::Rollback,Some(&mut dst),&mut src,&av.revision,Some(1),6,|_,_,_|true).await?;
+        let third=ctl.select_library(&s,&p,Some(&mut dst),&mut src,true,|_,_,_|true).await?;
+        assert_eq!(third.plan.target,first.plan.target);assert!(!third.plan.runtime_routing_authorized);
+        assert_eq!(src.shared_catalog(&s).await?,av);assert_eq!(dst.shared_catalog(&s).await?,bv);
+        ctl.close().await?;let mut ctl=SharedCas::open(c.path()).await?;
+        assert_eq!(ctl.library_selection(&s).await?,Some(third));assert!(ctl.library_selection(&scope("wrong")).await?.is_none());Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_selection_requires_refresh_after_revision_drift()->Test{
+        use ai_model_store::{catalog::Change,shared::SelectionAction};
+        let a=setup()?;let b=setup()?;let c=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let mut ctl=SharedCas::initialize(c.path()).await?;
+        let (av,x)=routed_catalog(&mut src,&s,b"x").await?;let (bv,_)=routed_catalog(&mut dst,&s,b"y").await?;
+        let p=ctl.preview_library_selection(&s,None,SelectionAction::Initialize,None,&mut src,&av.revision,None,4,|_,_,_|true).await?;
+        let first=ctl.select_library(&s,&p,None,&mut src,true,|_,_,_|true).await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:x.manifest_id},5,true).await?;
+        assert!(matches!(ctl.preview_library_selection(&s,Some(&first),SelectionAction::Switch,Some(&mut src),&mut dst,&bv.revision,None,6,|_,_,_|true).await,Err(Error::Stale)));
+        let p=ctl.preview_library_selection(&s,Some(&first),SelectionAction::Refresh,None,&mut src,&av.revision,None,6,|_,_,_|true).await?;
+        let second=ctl.select_library(&s,&p,None,&mut src,true,|_,_,_|true).await?;
+        assert_eq!(second.plan.target.revision,av.revision);
+        let p=ctl.preview_library_selection(&s,Some(&second),SelectionAction::Switch,Some(&mut src),&mut dst,&bv.revision,None,7,|_,_,_|true).await?;
+        assert!(matches!(ctl.select_library(&s,&p,Some(&mut src),&mut dst,true,|_,_,_|false).await,Err(Error::Cancelled)));
+        assert_eq!(ctl.library_selection(&s).await?,Some(second));Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_selection_corrupt_target_never_commits()->Test{
+        use ai_model_store::shared::SelectionAction;
+        let a=setup()?;let c=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut ctl=SharedCas::initialize(c.path()).await?;
+        let (v,pair)=routed_catalog(&mut src,&s,b"x").await?;
+        let p=ctl.preview_library_selection(&s,None,SelectionAction::Initialize,None,&mut src,&v.revision,None,4,|_,_,_|true).await?;
+        let hash=&pair.weights.sha256;fs::write(a.path().join("blobs").join(&hash[..2]).join(hash),b"y")?;
+        assert!(matches!(ctl.select_library(&s,&p,None,&mut src,true,|_,_,_|true).await,Err(Error::Integrity)));
+        assert!(ctl.library_selection(&s).await?.is_none());Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_selection_v6_upgrade_starts_without_selection()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v3.sql"),include_str!("../../persistence/labs/f03/shared_cas_v4.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v5.sql"),include_str!("../../persistence/labs/f03/shared_cas_v6.sql")]{sqlx::raw_sql(sql).execute(&mut conn).await?;}
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v6(d.path()).await?;
+        assert!(cas.library_selection(&scope("a")).await?.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

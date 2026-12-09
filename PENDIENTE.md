@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 reconciliación de metadatos y selección reversible (ADR-073): SQLite lab v7, decisiones por tag/pin/hold conservar/adoptar/renombrar, batch transaccional y recibo de linaje, claves terminales protegidas, journal lógico de selección inicial/cambio/refresh/rollback con verificación de raíces y revisiones. 7 Rust y 3 SQL escritas, no ejecutadas.
+- [ ] F03 residual: resolución de política de retención/reintroducción, autenticación e identidad portátil de nodos, cutover efectivo de runtime y fencing físico, backups y reconciliación de tombstones, catálogo remoto/HTTP y gates de producto. Ver `docs/evidence/f03-reconciliation/closure.md`.
+
 - [x] F03 catálogo nativo/admisión/merge de modelos (ADR-072): SQLite lab v6, seed vacío confirmado, staging de manifiesto/pesos, lotes de hasta 64 pares, journal hash encadenado intercalado con eventos, revisión de membresía, paginación, copy-only entre raíces del mismo scope, conflictos de tags/pins/holds visibles sin aplicarlos. 6 pruebas Rust y 3 SQL escritas, no ejecutadas.
 - [ ] F03 residual: fusión explícita de metadatos/linaje y resolución de nombres, liberación de protección histórica, reintroducción, cutover/rollback de producto, snapshots y leases reales, backups y reconciliación, catálogo remoto/HTTP y gates. Ver `docs/evidence/f03-catalog-admission/closure.md`.
 
