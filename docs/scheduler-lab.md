@@ -50,3 +50,13 @@ El adaptador SQLx instala v2 en una DB vacía; `upgrade(conn, scope)` migra expl
 cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_durable
 python -B scripts/validation/f16_projection_contract.py
 ```
+
+## Calendario y reprogramación (ADR-057)
+
+Feature `scheduler-lab-calendar` opt-in: DTSTART local exacto `YYYY-MM-DDTHH:MM:SS`, zona IANA, one-shot explícito o RRULE uppercase `FREQ=DAILY|WEEKLY|MONTHLY`, `INTERVAL`, `COUNT` o `UNTIL` UTC, `BYDAY` semanal simple y `BYMONTHDAY` mensual único positivo. WKST lunes, anchor debe coincidir; no soporta RRULE completo. Días de mes inválidos y gaps omitidos no consumen COUNT; solapamiento primera UTC por defecto, opciones explícitas Reject/Last. Preview [from,to), límite 128 y scan 36.600 días desde DTSTART; truncamiento visible, materialización rechaza truncamiento y vacío. El preview informa tanto del paquete fijado como de la release embebida `IANA_TZDB_VERSION`; no garantiza que sea la más reciente. Las reglas futuras pueden requerir una actualización. La regla original no se persiste ni se renueva automáticamente.
+
+`Missed::RunOnceWithin { grace_ms }` opt-in, deadline inicial max(latest_start,due+grace), limitado por expiración; coalesce sólo la última ocurrencia vencida, revalida al start y no extiende retries. `Skip` sigue disponible; `RunOnce` legacy no se ofrece por `fill_job`, y los one-shot nuevos sólo aceptan Skip (RunOnce manual queda pendiente). `preview_replacement`/`replace_pending` exigen scope, revisión esperada, nuevo ID/revisión y futuras fechas, sin leases activas/Unknown; preservan terminales y cancelan pendientes, nuevo job pausado y sin grants. CAS durable registra alta y cambios antiguos en una generación. No es edición bajo el mismo ID ni linaje persistido. Sin ejecución ni permisos reales.
+
+```sh
+cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_calendar --test scheduler_reschedule --test scheduler --test scheduler_durable
+```

@@ -6,12 +6,31 @@ use ai_tool_broker::Scope;
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 pub mod durable;
+#[cfg(feature = "scheduler-lab-calendar")]
+pub mod calendar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Invalid, Scope, Duplicate, Missing, Clock, State, Denied, Limit, Stale }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub enum Missed { Skip, RunOnce }
+pub enum Missed {
+    Skip,
+    /// Legacy lab contract, retained for wire compatibility. New calendar
+    /// consumers should select an explicit grace or Skip.
+    RunOnce,
+    RunOnceWithin { grace_ms: u64 },
+}
+impl Missed {
+    fn coalesces(self) -> bool { !matches!(self, Self::Skip) }
+    fn first_deadline(self, o: Occurrence) -> Option<u64> {
+        match self {
+            Self::Skip => Some(o.latest_start_ms),
+            Self::RunOnce => None,
+            Self::RunOnceWithin { grace_ms } =>
+                Some(o.latest_start_ms.max(o.due_ms.saturating_add(grace_ms))),
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Context { Live, Snapshot(Revision) }
@@ -81,6 +100,13 @@ struct Record {
 }
 #[derive(Clone)]
 struct Entry { job: Job, paused: bool, records: BTreeMap<u64, Record> }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementPreview {
+    pub old_job: String, pub old_revision: Revision,
+    pub new_job: String, pub new_revision: Revision,
+    pub cancel_pending: Vec<u64>, pub retain_terminal: Vec<u64>,
+    pub new_occurrences: Vec<u64>,
+}
 /// Finite calendar horizon; host resolves TZ IANA/DST outside this module.
 /// Each (job ID, UTC due) remains reserved until the instance is dropped.
 #[derive(Clone)]
@@ -97,6 +123,11 @@ impl Job {
         id_ok(&self.id) && self.revision != [0; 32] && self.policy != [0; 32] && self.prompt != [0; 32]
             && !matches!(self.context, Context::Snapshot(r) if r == [0; 32])
             && target_ok && cost_ok && text_ok(&self.timezone) && self.expires_ms > now
+            && !matches!(self.missed, Missed::RunOnceWithin { grace_ms: 0 })
+            && (match self.missed {
+                Missed::RunOnceWithin { grace_ms } => self.occurrences.iter().all(|o| o.due_ms.checked_add(grace_ms).is_some()),
+                _ => true,
+            })
             && self.max_tokens > 0 && self.max_runtime_ms > 0
             && (1..=16).contains(&self.max_attempts) && self.retry_delay_ms > 0
             && (1..=128).contains(&self.occurrences.len()) && (self.recurring || self.occurrences.len() == 1)
@@ -121,6 +152,55 @@ impl Scheduler {
         self.refresh();
         Ok(())
     }
+    /// Conservative laboratory reschedule: a fresh ID and revision, future
+    /// dates only, no active/uncertain lease. Retain all old identities.
+    /// No grant is copied; the replacement starts paused.
+    pub fn preview_replacement(&self, scope: &Scope, old: &str, expected: Revision, new: &Job)
+        -> Result<ReplacementPreview, Error> {
+        self.check(scope)?;
+        if self.clock_blocked { return Err(Error::Clock); }
+        let entry = self.jobs.get(old).ok_or(Error::Missing)?;
+        if entry.job.revision != expected { return Err(Error::Stale); }
+        if !new.valid(self.now) || new.id == old || new.revision == expected
+            || new.occurrences.iter().any(|o| o.due_ms <= self.now) { return Err(Error::Invalid); }
+        if self.jobs.contains_key(&new.id) { return Err(Error::Duplicate); }
+        if self.jobs.len() >= 128 { return Err(Error::Limit); }
+        if entry.records.values().any(|r| r.state.occupies_slot()) { return Err(Error::State); }
+        let mut cancel_pending = Vec::new();
+        let mut retain_terminal = Vec::new();
+        for r in entry.records.values() {
+            if r.state == State::Pending { cancel_pending.push(r.occurrence.due_ms); }
+            else { retain_terminal.push(r.occurrence.due_ms); }
+        }
+        // No repeated replacement of an already retired job and no replay of
+        // old terminal dates, including manually cancelled future dates.
+        if cancel_pending.is_empty() || new.occurrences.iter().any(|o| retain_terminal.binary_search(&o.due_ms).is_ok()) {
+            return Err(Error::State);
+        }
+        Ok(ReplacementPreview { old_job: old.into(), old_revision: expected,
+            new_job: new.id.clone(), new_revision: new.revision, cancel_pending,
+            retain_terminal, new_occurrences: new.occurrences.iter().map(|o| o.due_ms).collect() })
+    }
+
+    /// Recompute the preview at application; no partial mutation on rejection.
+    /// This is atomic in memory and through DurableScheduler, not authorization.
+    pub fn replace_pending(&mut self, scope: &Scope, old: &str, expected: Revision, new: Job)
+        -> Result<ReplacementPreview, Error> {
+        let preview = self.preview_replacement(scope, old, expected, &new)?;
+        // Both existing and new entries are known, distinct and validated.
+        let records = new.occurrences.iter().map(|&o| (o.due_ms, Record {
+            occurrence: o, state: State::Pending, attempt: 0, retry_at: o.due_ms,
+            lease: None, lease_until: 0, run_until: 0,
+        })).collect();
+        let entry = self.jobs.get_mut(old).ok_or(Error::Missing)?;
+        entry.paused = true;
+        for r in entry.records.values_mut() {
+            if r.state == State::Pending { r.state = State::Cancelled; }
+        }
+        self.jobs.insert(new.id.clone(), Entry { job: new, paused: true, records });
+        Ok(preview)
+    }
+
     /// Advance wall clock supplied by host. Backwards time fails closed; the
     /// production host must use monotonic deadlines and handle clock changes.
     pub fn advance(&mut self, now: u64) -> Result<(), Error> {
@@ -138,11 +218,13 @@ impl Scheduler {
                 match r.state {
                     State::Pending if now >= entry.job.expires_ms => r.state = State::Expired,
                     State::Pending if r.occurrence.due_ms <= now && r.attempt == 0 => {
-                        if (entry.job.missed == Missed::Skip && now > r.occurrence.latest_start_ms)
-                            || (entry.job.missed == Missed::RunOnce && Some(r.occurrence.due_ms) != latest_due) { r.state = State::Skipped; }
+                        if entry.job.missed.first_deadline(r.occurrence).is_some_and(|end| now > end)
+                            || (entry.job.missed.coalesces() && Some(r.occurrence.due_ms) != latest_due) {
+                            r.state = State::Skipped;
+                        }
                     }
                     State::Pending if r.attempt > 0 && now > r.occurrence.latest_start_ms => r.state = State::Expired,
-                    State::Pending if entry.job.missed == Missed::RunOnce && r.occurrence.due_ms <= now && Some(r.occurrence.due_ms) != latest_due => r.state = State::Skipped,
+                    State::Pending if entry.job.missed.coalesces() && r.occurrence.due_ms <= now && Some(r.occurrence.due_ms) != latest_due => r.state = State::Skipped,
                     State::Claimed | State::Running | State::CancelRequested if now >= r.lease_until => r.state = State::Unknown,
                     State::Claimed if now >= entry.job.expires_ms => r.state = State::CancelRequested,
                     State::Running if now >= r.run_until || now >= entry.job.expires_ms => r.state = State::CancelRequested,
@@ -169,9 +251,9 @@ impl Scheduler {
                         consider(e.job.expires_ms);
                         consider(r.occurrence.due_ms);
                         if !e.paused { consider(r.retry_at); }
-                        if e.job.missed == Missed::Skip || r.attempt > 0 {
-                            if let Some(t) = r.occurrence.latest_start_ms.checked_add(1) { consider(t); }
-                        }
+                        let end = if r.attempt > 0 { Some(r.occurrence.latest_start_ms) }
+                            else { e.job.missed.first_deadline(r.occurrence) };
+                        if let Some(t) = end.and_then(|v| v.checked_add(1)) { consider(t); }
                     }
                     State::Claimed => { consider(r.lease_until); consider(e.job.expires_ms); }
                     State::CancelRequested => consider(r.lease_until),
@@ -242,9 +324,12 @@ impl Scheduler {
         if e.paused || !Self::authorized(scope, e, auth, self.now) { return Err(Error::Denied); }
         let deadline = self.now.checked_add(e.job.max_runtime_ms).ok_or(Error::Invalid)?.min(e.job.expires_ms).min(auth.valid_until_ms);
         let missed = e.job.missed;
+        let latest_due = e.records.range(..=self.now).next_back().map(|(due,_)| *due);
         let r = Self::record_mut(e, lease)?;
         if r.state != State::Claimed { return Err(Error::State); }
-        if self.now > r.occurrence.latest_start_ms && (r.attempt > 1 || missed == Missed::Skip) { return Err(Error::Denied); }
+        let end = if r.attempt > 1 { Some(r.occurrence.latest_start_ms) } else { missed.first_deadline(r.occurrence) };
+        if end.is_some_and(|end| self.now > end)
+            || (missed.coalesces() && latest_due != Some(r.occurrence.due_ms)) { return Err(Error::Denied); }
         r.run_until = deadline; r.state = State::Running;
         Ok(())
     }

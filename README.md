@@ -623,3 +623,5 @@ Con el daemon detenido, `cargo run --locked -p ai-daemon -- lab-check-queue DIRE
 El scheduler de laboratorio admite estado persistido, CAS exacto y recuperación conservadora de leases. Feature opcional `scheduler-lab-sqlite`, sólo DB descartable sin datos sensibles. No añade una migración F01 ni habilita automatizaciones. Código y tests sin ejecución. Ver `docs/scheduler-lab.md`, ADR-055 y `docs/evidence/f16-durable-scheduler/closure.md`.
 
 F16 lab v2 (ADR-056): proyección normalizada e historial transaccional, migración explícita v1 y páginas de historial de generaciones/ocurrencias e intentos. Sólo DB descartable; no modificación del esquema F01. Sin ejecución. Ver `docs/scheduler-lab.md` y `docs/evidence/f16-normalized-journal/closure.md`.
+
+F16 calendario lab (ADR-057): feature `scheduler-lab-calendar`, RRULE acotado y preview IANA/DST; RunOnce con gracia explícita y reprogramación de pendientes a un nuevo ID/revisión inicialmente pausado. Sin integración de producto, sin ejecución ni lockfile resuelto. Ver `docs/scheduler-lab.md`.

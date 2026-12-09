@@ -1,7 +1,8 @@
 //! F16 isolated write-ahead checkpoint protocol. No provider, worker, grant,
 //! or product database integration. A successful commit is necessary but not
 //! sufficient authority to dispatch; a trusted host must fence actual workers.
-use super::{Authorization, Entry, Error, Job, Lease, Outcome, Record, Scheduler, State, id_ok};
+use super::{Authorization, Entry, Error, Job, Lease, Outcome, Record, ReplacementPreview, Scheduler, State, id_ok};
+use crate::Revision;
 use ai_tool_broker::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,6 +229,18 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     }
     pub async fn register(&mut self, scope: &Scope, job: Job) -> Result<(), DurableError> {
         self.transition(Operation::Register, |q| q.register(scope, job)).await
+    }
+    pub fn preview_replacement(&self, scope: &Scope, old: &str, expected: Revision, new: &Job)
+        -> Result<ReplacementPreview, DurableError> {
+        self.healthy()?;
+        self.state.preview_replacement(scope, old, expected, new).map_err(DurableError::Scheduler)
+    }
+    /// One registration transaction also retires the old pending occurrences.
+    /// Existing v2 history records register plus both IDs' changed rows in the
+    /// same generation; no explicit revision lineage field is claimed.
+    pub async fn replace_pending(&mut self, scope: &Scope, old: &str, expected: Revision, new: Job)
+        -> Result<ReplacementPreview, DurableError> {
+        self.transition(Operation::Register, |q| q.replace_pending(scope, old, expected, new)).await
     }
     pub async fn advance(&mut self, now: u64) -> Result<(), DurableError> {
         self.transition(Operation::Advance, |q| q.advance(now)).await

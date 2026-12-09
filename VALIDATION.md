@@ -8,6 +8,8 @@ F16 laboratorio adicional (ADR-055): 8 pruebas Rust nuevas (2 con feature SQLx) 
 
 F16 esquema aislado v2 (ADR-056): 4 pruebas Rust y 5 SQL independientes escritas, sin ejecución; el test previo de CAS SQLx se adapta al wire válido. Migración de laboratorio, no F01.
 
+F16 calendario y reprogramación (ADR-057): 18 pruebas Rust nuevas escritas (12 calendario, 6 reprogramación/gracia, incluida una con SQLx). No ejecutadas; dependencias opcionales chrono/chrono-tz candidatas fijadas, lockfile pendiente.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |
@@ -15,4 +17,4 @@ F16 esquema aislado v2 (ADR-056): 4 pruebas Rust y 5 SQL independientes escritas
 | Migraciones/compatibilidad | Matriz legacy ampliada a v11, fixtures de esquema/manifiesto/inventario actualizados; no ejecutados |
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
-La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Los incrementos hasta ADR-056 no añadían crates externos; ADR-057 añade dos dependencias opcionales, no resueltas ni compiladas.
