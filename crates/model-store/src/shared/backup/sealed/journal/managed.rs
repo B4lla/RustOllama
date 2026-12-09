@@ -174,6 +174,17 @@ impl BackupManager{
             p.scratch_sha256!=root_hash(scratch)||p.journal_sha256!=root_hash(&journal.root){return Err(Error::Stale);}
         Ok(())
     }
+    /// Evaluate current slot using only the verified journal and exact
+    /// configured roots. An unresolved claim never becomes a new job.
+    pub fn due(&self,source:&SharedCas,journal:&BackupJournal,parent:&Path,scratch:&Path,p:&ManagedBackupPolicy,at:u64)->Result<BackupDue>{
+        let parent=path(parent)?;let scratch=path(scratch)?;self.check(source,journal,&parent,&scratch,p)?;
+        if at<p.recorded_ms{return Err(Error::Stale);}
+        let v=journal.view()?;
+        if v.active.is_some(){return Err(Error::Busy);}
+        let last=v.runs.iter().filter(|r|r.source_root_sha256==p.source_root_sha256).filter_map(|r|match &r.state{
+            BackupRunState::Verified{capture_ms,..}=>Some(*capture_ms),_=>None}).max();
+        backup_due(p.settings.schedule,at,last)
+    }
     fn intent(&self,id:&str)->Result<Intent>{
         let i:Intent=read(&self.root.join(intent_name(id)?))?;valid_intent(&i)?;
         if i.run_id!=id{return Err(Error::Integrity);}Ok(i)

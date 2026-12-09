@@ -704,3 +704,7 @@ D17/D27/D28/A4: registro externo de identidad local ligado al hash de ruta, ID 2
 ## F03 — Gestión local de backups (ADR-082)
 
 D17/A4: política append-only en directorio separado, bind inmutable de hashes de root/parent/scratch/journal, schedule UTC y key ID activo revisables sin claim pendiente, límites explícitos. Broker abstracto separa propósito de cifrar/leer; no custodia OS ni revocación. Dispatch explícito full/delta en directorio determinista por run ID, intent antes de I/O y recibo sólo tras review real; fallos conservan claim y bytes. Inventario de retención exige parent dedicado y recibos/ciphertext verificados, extras/fallos/ausencias bloquean; mantener dependencias y claves, ninguna eliminación. Integración daemon, revocación y política de borrado aplicable pendientes. A1–A5 intactos.
+
+## F03 — Consumidor daemon Windows (ADR-083)
+
+D17/A4: feature Windows explícita, keyring =3.6.3 windows-native, clave aleatoria y ID aleatorio sin sobrescribir intencionalmente, usuario Windows actual; no export/delete/fallback/auto-provision. Directorios privados preexistentes y ACL responsabilidad del operador hasta validación. Comandos offline y servicio foreground opt-in de backups full diarios, un paso manual puede elegir base delta, chequeo cada 30s y parada cooperativa en worker dedicado; no auto-retry, no habilitar serve normal ni instalar servicio. No integrar DB de producto o autorizar NAS. Linux/backend de servicio, recuperación/revocación de claves, ACL, lockfile y gates pendientes. A1–A5 intactos.

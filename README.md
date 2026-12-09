@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-083, F03 laboratorio sin ejecución:** consumidor ai-daemon Windows `windows-cas-backup-lab`, broker de credenciales Windows, configuración/step/recover y servicio foreground cifrado full por slot con cancelación cooperativa. Ver `docs/evidence/f03-daemon-backup/closure.md`.
+
 - **ADR-082, F03 laboratorio sin ejecución:** gestión local de backups cifrados: política versionada, contrato broker, despacho full/delta, intent duradero y recuperación de recibos, inventario de retención con verificación de ciphertext. Sin daemon, backend OS ni borrado aplicado. Ver `docs/evidence/f03-managed-backups/closure.md`.
 
 - **ADR-081, F03 laboratorio sin ejecución:** registro de identidad local, comparación y copia exact-scope, reconciliación transaccional de retiradas idénticas, restauración cifrada multi-autoridad full/delta. Consolidación de pendientes de almacenamiento/backup. Sin red, autenticación de nodos ni purgado. Ver `docs/evidence/f03-replication/closure.md`.

@@ -60,6 +60,8 @@ F03 reconciliación local/múltiples autoridades (ADR-081): 6 Rust escritas, no 
 
 F03 gestión local de backups (ADR-082): política versionada, broker abstracto, dispatch/recovery y retención verificada; 2 Rust escritas, no ejecutadas. CAS v10/F01 v12 intactos; sin backend OS, daemon ni borrado.
 
+F03 consumidor Windows ai-daemon (ADR-083): feature windows-cas-backup-lab con keyring 3.6.3 windows-native; 2 pruebas de parser escritas, no ejecutadas. Sin validación Windows Credential Manager, ACL, lockfile, service account, runtime ni activación de producto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

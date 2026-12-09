@@ -21,6 +21,7 @@ getrandom = "=0.3.2"
 sha2 = "=0.10.8"
 chacha20poly1305 = "=0.10.1"
 zeroize = "=1.8.1"
+keyring = { version = "=3.6.3", default-features = false }
 chrono = { version = "=0.4.41", default-features = false, features = ["std"] }
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
 prost = "=0.13.5"

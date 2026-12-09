@@ -15,6 +15,15 @@ tokio.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 fs2.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+ai-model-store = { path = "../../crates/model-store", optional = true, features = ["encrypted-backup-lab"] }
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
+zeroize = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+
+[features]
+windows-cas-backup-lab = ["dep:ai-model-store", "dep:keyring", "dep:zeroize", "dep:getrandom"]
+
 [dev-dependencies]
 tempfile.workspace = true
 

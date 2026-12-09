@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Daemon CAS cifrado Windows (laboratorio opt-in) | Broker Windows-native, alta de clave, policy/step/recovery y servicio foreground diario | 2 pruebas escritas, no ejecutadas; sin ACL validada, backend Linux, autostart ni producto |
 | Gestión local de backups F03 (laboratorio) | Política durable, broker abstracto, dispatch full/delta, recuperación de recibo, inventario de retención verificado | 2 Rust escritas, no ejecutadas; sin backend OS, daemon o borrado aplicado |
 | Reconciliación de bibliotecas F03 (laboratorio) | Binding local, preview exact-scope, copia revisada, lote de retiradas lógicas, restore cifrado multi-autoridad | 6 Rust escritas, no ejecutadas; sin autenticación remota, purga, replicación de red ni integración de producto |
 | Diferencial cifrado y journal F03 (laboratorio) | Delta AEAD con base y clave independientes, restore guardado, claim/recibo append-only y dependencias de claves | 4 Rust escritas, no ejecutadas; sin broker OS, daemon, retención aplicada ni autoridad distribuida |
