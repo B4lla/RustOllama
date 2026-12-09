@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–40 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–41 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -124,6 +124,11 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 40, name: "credential_broker_revoke", columns: &["owner_id","grant_id","evidence_hash","recorded_ms"] },
     TableSpec { since: 40, name: "credential_broker_claim", columns: &["owner_id","grant_id","request_hash","recorded_ms"] },
     TableSpec { since: 40, name: "credential_broker_end", columns: &["owner_id","grant_id","outcome","result_hash","result_bytes","reported_tokens","evidence_hash","recorded_ms"] },
+    TableSpec { since: 41, name: "cas_quota_revision", columns: &["owner_id","scope_kind","scope_id","revision_no","max_logical_bytes","max_refs","max_total_bytes","max_staging_bytes","max_blob_bytes","max_entries","min_free_bytes","actor_ref","evidence_hash","recorded_ms"] },
+    TableSpec { since: 41, name: "cas_retirement_receipt", columns: &["owner_id","scope_kind","scope_id","namespace","object_id","blob_hash","created_ms","retired_ms"] },
+    TableSpec { since: 41, name: "cas_orphan_mark", columns: &["owner_id","mark_id","hash","bytes","preview_hash","marked_ms","eligible_ms"] },
+    TableSpec { since: 41, name: "cas_orphan_sweep", columns: &["owner_id","mark_id","review_hash","evidence_hash","recorded_ms"] },
+    TableSpec { since: 41, name: "cas_orphan_end", columns: &["owner_id","mark_id","outcome","evidence_hash","recorded_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -737,6 +742,37 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (40, "trigger", "credential_broker_end_no_delete"),
     (40, "trigger", "broker_connector_dispatch_guard"),
     (40, "trigger", "broker_connector_terminal_guard"),
+    (41, "table", "cas_quota_revision"),
+    (41, "view", "cas_quota_current"),
+    (41, "view", "cas_quota_usage"),
+    (41, "trigger", "cas_quota_revision_birth"),
+    (41, "trigger", "cas_quota_ref_guard"),
+    (41, "table", "cas_retirement_receipt"),
+    (41, "trigger", "cas_retirement_receipt_birth"),
+    (41, "trigger", "cas_retirement_capture"),
+    (41, "table", "cas_orphan_mark"),
+    (41, "index", "cas_orphan_mark_hash"),
+    (41, "table", "cas_orphan_sweep"),
+    (41, "table", "cas_orphan_end"),
+    (41, "view", "cas_orphan_pending"),
+    (41, "trigger", "cas_orphan_mark_birth"),
+    (41, "trigger", "cas_orphan_sweep_birth"),
+    (41, "trigger", "cas_orphan_end_birth"),
+    (41, "trigger", "cas_orphan_adoption_guard"),
+    (41, "trigger", "cas_quota_revision_no_update"),
+    (41, "trigger", "cas_quota_revision_no_delete"),
+    (41, "trigger", "cas_retirement_receipt_no_update"),
+    (41, "trigger", "cas_retirement_receipt_no_delete"),
+    (41, "trigger", "cas_orphan_mark_no_update"),
+    (41, "trigger", "cas_orphan_mark_no_delete"),
+    (41, "trigger", "cas_orphan_sweep_no_update"),
+    (41, "trigger", "cas_orphan_sweep_no_delete"),
+    (41, "trigger", "cas_orphan_end_no_update"),
+    (41, "trigger", "cas_orphan_end_no_delete"),
+    (41, "trigger", "cas_retirement_receipt_duplicate"),
+    (41, "trigger", "cas_orphan_mark_duplicate"),
+    (41, "trigger", "cas_orphan_sweep_duplicate"),
+    (41, "trigger", "cas_orphan_end_duplicate"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

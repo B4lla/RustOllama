@@ -22,7 +22,7 @@ async fn preflight_counts_tombstones_and_never_authorizes() -> TestResult {
     db.delete_conversation(42, &chat, 101).await?;
     db.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.sqlite_schema, 40);
+    assert_eq!(report.sqlite_schema, 41);
     assert!(report.sqlite_allocated_bytes > 0);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(report.fixture_blocked);
@@ -57,7 +57,7 @@ async fn fixture_inventory_stays_unknown_for_cas_even_if_sqlite_empty() -> TestR
     let dir = private_dir()?;
     Instance::initialize(dir.path()).await?.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.tables.len(), 124);
+    assert_eq!(report.tables.len(), 129);
     assert!(!report.fixture_blocked);
     assert_eq!(report.cas, CasInventory::Unknown);
     assert!(!report.backup_authorized());

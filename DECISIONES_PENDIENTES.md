@@ -723,3 +723,8 @@ Perfil defensivo pairing/grant: nonce hash de alta entropía aportado por host, 
 ### 0.0.86 — ADR-088
 
 Perfil restrictivo offline broker PR read GitHub/GitLab (namespace simple), provider subscription-only, connector read; intento remoto v34/v39 exacto y policy read/network/credential, grant one-shot, TTL máximo 5 min y output metadata máx 1 MiB. Reserva tokens conservadora sin refund, ningún uso API de pago. Approval/nonce host declarados, no bearer, no vault ni auth, no raw cuerpo o URL. Vault OS, adapters, política de targets y egress, redacción/denial audit y ejecución física pendientes. A1–A5 intactas.
+
+
+### 0.0.87 — ADR-089
+
+Perfil explícito CAS: cuota lógica global/exact scope por referencia y cuota física de pico committed+staging, free margin ajustable sin default. Retención manual por creación, receipts v41, no backfill. GC de nunca registrados con dry-run/mark/24h/review/intent/observación; tracked CAS y staging no se eliminan. Sin garantía de power-loss/secure erase, reloj autenticado, LRU automático, quota de DB/telemetry, multi-volume o backup cifrado. A4 intacta.

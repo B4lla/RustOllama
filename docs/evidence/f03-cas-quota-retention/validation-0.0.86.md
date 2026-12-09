@@ -1,0 +1,3 @@
+# Validación — 0.0.86 / F12a–F19e–F17b
+
+Desarrollo sin ejecución. v40 incorpora registro de cuenta Git opaca, grant exacto de operación por intento remoto, revisión y revalidación de políticas, claim único, coordinación de intent/approval connector, revocación y reconciliación. Cinco tests nuevos escritos (cuatro contratos y rollback); fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias. Inventario estático: 124 tablas, 40 migraciones, cinco tablas/dos views/un índice/21 triggers nuevos. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f12a-credential-broker/validation-0.0.85.md. Ver ADR-088.

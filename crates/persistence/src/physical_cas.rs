@@ -26,12 +26,12 @@ pub struct CasAuditLimits {pub max_entries:usize,pub max_verify_bytes:u64}
 pub struct CasAudit {
     pub tracked:u64,pub verified:u64,pub missing:u64,pub corrupt:u64,
     pub untracked:u64,pub untracked_bytes:u64,pub staging_entries:u64,pub staging_bytes:u64,
-    pub physical_bytes:u64,pub verified_bytes:u64,
+    pub physical_bytes:u64,pub verified_bytes:u64,pub pending_sweeps:u64,
 }
 impl CasAudit {
     /// Clean means agreement for this bounded observational scan, not backup
     /// authorization, authenticated content, or permission to delete.
-    pub fn clean(&self)->bool {self.missing==0&&self.corrupt==0&&self.untracked==0&&self.staging_entries==0}
+    pub fn clean(&self)->bool {self.missing==0&&self.corrupt==0&&self.untracked==0&&self.staging_entries==0&&self.pending_sweeps==0}
 }
 struct Layout {blobs:PathBuf,staging:PathBuf}
 fn check_entries(n:usize)->Result<()> {
@@ -156,6 +156,7 @@ pub(super) async fn put_physical_ref_on<R:Read,F:FnMut(u64)->bool,T,I:FnOnce(&Pa
         let metadata:Option<(i64,i64)>=sqlx::query_as("SELECT bytes,committed_ms FROM cas_blob WHERE hash=?")
             .bind(expected.hash.as_slice()).fetch_optional(&mut **tx).await?;
         if metadata.is_some_and(|(b,t)|b!=size||t<0||t>at)||retry&&metadata.is_none(){return Err(StoreError::CasTransition);}
+        let persistent=crate::cas_retention::quota_on(tx,owner,scope,expected,now,retry).await?;
         let l=layout(directory,true)?.ok_or(StoreError::Integrity)?;
         let (entries,committed)=scan_blobs(&l,limits.max_entries)?;
         let existing=entries.get(&expected.hash).copied();
@@ -169,6 +170,13 @@ pub(super) async fn put_physical_ref_on<R:Read,F:FnMut(u64)->bool,T,I:FnOnce(&Pa
         // never silently clear another interrupted operation's bytes.
         let (staged_count,staged_bytes)=scan_staging(&l,limits.max_entries)?;
         if staged_count>=limits.max_entries as u64||checked_add(staged_bytes,expected.bytes)?>limits.max_committed_bytes{return Err(StoreError::CasLimit);}
+        if let Some(q)=persistent{
+            let peak=checked_add(checked_add(committed,staged_bytes)?,expected.bytes)?;
+            let peak_entries=checked_add(checked_add(entries.len() as u64,staged_count)?,1)?;
+            let free_required=checked_add(q.min_free_bytes,expected.bytes)?;
+            if expected.bytes>q.max_blob_bytes||peak>q.max_total_bytes||checked_add(staged_bytes,expected.bytes)?>q.max_staging_bytes
+                ||peak_entries>u64::from(q.max_entries)||fs2::available_space(&l.staging)?<free_required{return Err(StoreError::CasLimit);}
+        }
         let mut staged=tempfile::NamedTempFile::new_in(&l.staging)?;
         copy_exact(input,staged.as_file_mut(),expected,progress)?;
         staged.as_file().sync_all()?;
@@ -297,7 +305,8 @@ impl Instance {
             Some(l)=>{let (p,b)=scan_blobs(l,limits.max_entries)?;let (s,sb)=scan_staging(l,limits.max_entries)?;(p,b,s,sb)},
             None=>(BTreeMap::new(),0,0,0),
         };
-        let mut report=CasAudit{tracked:rows.len() as u64,physical_bytes:total,staging_entries:stage,staging_bytes:stage_bytes,..CasAudit::default()};
+        let pending:i64=sqlx::query_scalar("SELECT count(*) FROM cas_orphan_pending").fetch_one(&mut *tx).await?;
+        let mut report=CasAudit{tracked:rows.len() as u64,physical_bytes:total,staging_entries:stage,staging_bytes:stage_bytes,pending_sweeps:uint(pending)?,..CasAudit::default()};
         let mut work=0;
         for (hash,size) in rows {
             let hash=decode_hash(hash)?;let size=uint(size)?;
@@ -319,5 +328,132 @@ impl Instance {
         report.untracked=physical.len() as u64;
         for bytes in physical.values(){report.untracked_bytes=checked_add(report.untracked_bytes,*bytes)?;}
         tx.commit().await?;Ok(report)
+    }
+}
+
+use crate::cas_retention::{CasCleanupPreview,CasOrphanCandidate,CasOrphanMark,CasOrphanStatus,CasOrphanState,CAS_ORPHAN_GRACE_MS,orphan_preview,orphan_review,orphan_status_on,never_tracked};
+/// Sweep only inside the private CAS layout; unknown staging may represent
+/// a failed publication, so refuse to delete until separately reconciled.
+fn orphan_path(dir:&Path,blob:VerifiedBlob,limits:CasAuditLimits,require_present:bool)->Result<(Layout,PathBuf,bool)>{
+    check_entries(limits.max_entries)?;
+    if blob.bytes>limits.max_verify_bytes{return Err(StoreError::CasLimit);}
+    let l=layout(dir,false)?.ok_or(StoreError::CasBlobMissing)?;
+    let (count,_)=scan_staging(&l,limits.max_entries)?;
+    if count!=0{return Err(StoreError::CasTransition);}
+    let path=l.blobs.join(name(&blob.hash));let present=regular_if_exists(&path)?;
+    if require_present&&!present{return Err(StoreError::CasBlobMissing);}
+    if present{verify_path(&path,blob,io::sink())?;}
+    Ok((l,path,present))
+}
+impl Instance{
+    /// Bounded dry-run: verify untracked files by their name/hash, distinguish
+    /// them from tracked unreferenced metadata which remains protected.
+    /// No unlink, tombstone, or implicit permission to sweep.
+    pub async fn preview_cas_cleanup(&self,uid:u32,limits:CasAuditLimits)->Result<CasCleanupPreview>{
+        check_entries(limits.max_entries)?;
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let tracked:Vec<(Vec<u8>,i64,i64)>=sqlx::query_as("SELECT b.hash,b.bytes,EXISTS(SELECT 1 FROM cas_ref r WHERE r.blob_hash=b.hash) FROM cas_blob b ORDER BY b.hash LIMIT ?")
+            .bind(limits.max_entries as i64+1).fetch_all(&mut *tx).await?;
+        if tracked.len()>limits.max_entries{return Err(StoreError::CasLimit);}
+        let (mut physical,stage,stage_bytes)=match layout(&self.directory,false)?{
+            Some(l)=>{let (p,_)=scan_blobs(&l,limits.max_entries)?;let (s,b)=scan_staging(&l,limits.max_entries)?;(p,s,b)},
+            None=>(BTreeMap::new(),0,0),
+        };
+        let mut unreferenced=0;let mut unreferenced_bytes=0;
+        for (hash,bytes,referenced) in tracked{
+            let _=physical.remove(&decode_hash(hash)?);
+            if referenced==0{unreferenced+=1;unreferenced_bytes=checked_add(unreferenced_bytes,uint(bytes)?)?;}
+        }
+        let mut candidates=Vec::new();let mut verified=0;
+        if !physical.is_empty(){
+            let l=layout(&self.directory,false)?.ok_or(StoreError::Integrity)?;
+            for (hash,bytes) in physical{
+                verified=checked_add(verified,bytes)?;if verified>limits.max_verify_bytes{return Err(StoreError::CasLimit);}
+                let pending:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_orphan_mark m LEFT JOIN cas_orphan_end e USING(owner_id,mark_id) WHERE m.hash=? AND e.mark_id IS NULL)")
+                    .bind(hash.as_slice()).fetch_one(&mut *tx).await?;
+                if pending!=0{continue;}
+                let blob=VerifiedBlob{hash,bytes};verify_path(&l.blobs.join(name(&hash)),blob,io::sink())?;
+                candidates.push(CasOrphanCandidate{blob,preview_hash:orphan_preview(&owner,blob)});
+            }
+        }
+        tx.commit().await?;Ok(CasCleanupPreview{candidates,tracked_unreferenced:unreferenced,tracked_unreferenced_bytes:unreferenced_bytes,staging_entries:stage,staging_bytes:stage_bytes})
+    }
+    /// Mark a specifically reviewed, still untracked physical file. Grace
+    /// starts from this observation, never from mtime or a guessed age.
+    pub async fn mark_cas_orphan(&mut self,uid:u32,id:&str,c:&CasOrphanCandidate,now:u64,limits:CasAuditLimits)->Result<CasOrphanMark>{
+        if !valid_id(id){return Err(StoreError::CasTransition);}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        if c.preview_hash!=orphan_preview(&owner,c.blob){return Err(StoreError::CasTransition);}
+        never_tracked(&mut tx,c.blob).await?;orphan_path(&self.directory,c.blob,limits,true)?;
+        let eligible_ms=now.checked_add(CAS_ORPHAN_GRACE_MS).ok_or(StoreError::IntegerRange)?;
+        sqlx::query("INSERT INTO cas_orphan_mark VALUES(?,?,?,?,?,?,?)")
+            .bind(&owner).bind(id).bind(c.blob.hash.as_slice()).bind(int(c.blob.bytes)?).bind(c.preview_hash.as_slice()).bind(int(now)?).bind(int(eligible_ms)?).execute(&mut *tx).await?;
+        tx.commit().await?;Ok(CasOrphanMark{id:id.into(),candidate:c.clone(),marked_ms:now,eligible_ms})
+    }
+    pub async fn cas_orphan_status(&self,uid:u32,id:&str)->Result<CasOrphanStatus>{
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let s=orphan_status_on(&mut tx,&owner,id).await?;tx.commit().await?;Ok(s)
+    }
+    /// Bounded recovery listing of all retained marks, including unresolved.
+    pub async fn list_cas_orphan_status(&self,uid:u32,after:Option<&str>,limit:u32)->Result<Vec<CasOrphanStatus>>{
+        if !(1..=64).contains(&limit)||after.is_some_and(|s|!valid_id(s)){return Err(StoreError::CasTransition);}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let ids:Vec<String>=sqlx::query_scalar("SELECT mark_id FROM cas_orphan_mark WHERE owner_id=? AND mark_id>? ORDER BY mark_id LIMIT ?").bind(&owner).bind(after.unwrap_or("")).bind(i64::from(limit)).fetch_all(&mut *tx).await?;
+        let mut records=Vec::new();for id in ids{records.push(orphan_status_on(&mut tx,&owner,&id).await?);}
+        tx.commit().await?;Ok(records)
+    }
+    pub async fn review_cas_orphan_sweep(&self,uid:u32,m:&CasOrphanMark,now:u64,limits:CasAuditLimits)->Result<[u8;32]>{
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let s=orphan_status_on(&mut tx,&owner,&m.id).await?;
+        if s.mark!=*m||s.state!=CasOrphanState::Marked||now<m.eligible_ms{return Err(StoreError::CasTransition);}
+        never_tracked(&mut tx,m.candidate.blob).await?;orphan_path(&self.directory,m.candidate.blob,limits,true)?;
+        let digest=orphan_review(&owner,m);tx.commit().await?;Ok(digest)
+    }
+    /// Explicit manual sweep. Commit the intent before unlink; failure
+    /// leaves an unresolved claim and blocks adoption, never retries.
+    /// Absence receipt is observational, not secure erase/power-loss proof.
+    pub async fn sweep_cas_orphan(&mut self,uid:u32,m:&CasOrphanMark,review:[u8;32],evidence:[u8;32],now:u64,limits:CasAuditLimits)->Result<CasOrphanStatus>{
+        if !valid_hash(&evidence){return Err(StoreError::CasTransition);}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let s=orphan_status_on(&mut tx,&owner,&m.id).await?;
+        if s.mark!=*m||s.state!=CasOrphanState::Marked||now<m.eligible_ms||review!=orphan_review(&owner,m){return Err(StoreError::CasTransition);}
+        never_tracked(&mut tx,m.candidate.blob).await?;orphan_path(&self.directory,m.candidate.blob,limits,true)?;
+        sqlx::query("INSERT INTO cas_orphan_sweep VALUES(?,?,?,?,?)").bind(&owner).bind(&m.id).bind(review.as_slice()).bind(evidence.as_slice()).bind(int(now)?).execute(&mut *tx).await?;
+        tx.commit().await?;
+        // Exclusive Instance lease and &mut writer. No guarantee against a
+        // hostile same-UID process mutating the filesystem or raw database.
+        let mut tx=self.pool.begin().await?;
+        let s=orphan_status_on(&mut tx,&owner,&m.id).await?;
+        if s.mark!=*m||s.state!=CasOrphanState::SweepPending{return Err(StoreError::CasTransition);}
+        never_tracked(&mut tx,m.candidate.blob).await?;
+        let (l,path,_)=orphan_path(&self.directory,m.candidate.blob,limits,true)?;
+        fs::remove_file(&path)?;sync_published_parent(&l.blobs)?;
+        if regular_if_exists(&path)?{return Err(StoreError::SourceChanged);}
+        sqlx::query("INSERT INTO cas_orphan_end VALUES(?,?,'absence_observed',?,?)").bind(&owner).bind(&m.id).bind(evidence.as_slice()).bind(int(now)?).execute(&mut *tx).await?;
+        let status=orphan_status_on(&mut tx,&owner,&m.id).await?;tx.commit().await?;Ok(status)
+    }
+    /// Cancel a mark even if the file was adopted or became corrupt.
+    /// A claimed sweep cannot be cancelled without reconciliation.
+    pub async fn cancel_cas_orphan_mark(&mut self,uid:u32,m:&CasOrphanMark,evidence:[u8;32],now:u64)->Result<()>{
+        if !valid_hash(&evidence){return Err(StoreError::CasTransition);}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let s=orphan_status_on(&mut tx,&owner,&m.id).await?;
+        if s.mark!=*m||s.state!=CasOrphanState::Marked{return Err(StoreError::CasTransition);}
+        sqlx::query("INSERT INTO cas_orphan_end VALUES(?,?,'cancelled',?,?)").bind(&owner).bind(&m.id).bind(evidence.as_slice()).bind(int(now)?).execute(&mut *tx).await?;
+        tx.commit().await?;Ok(())
+    }
+    /// Explicit post-crash observation. Never unlink during recovery.
+    /// Retained exact bytes permit a new mark after a fresh grace period.
+    pub async fn reconcile_cas_orphan_sweep(&mut self,uid:u32,m:&CasOrphanMark,evidence:[u8;32],now:u64,limits:CasAuditLimits)->Result<CasOrphanStatus>{
+        if !valid_hash(&evidence){return Err(StoreError::CasTransition);}
+        let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Global).await?;
+        let s=orphan_status_on(&mut tx,&owner,&m.id).await?;
+        if s.mark!=*m||s.state!=CasOrphanState::SweepPending||s.sweep_ms.map_or(true,|t|t>now){return Err(StoreError::CasTransition);}
+        never_tracked(&mut tx,m.candidate.blob).await?;
+        let (l,_,present)=orphan_path(&self.directory,m.candidate.blob,limits,false)?;
+        if !present{sync_published_parent(&l.blobs)?;}
+        let outcome=if present{"retained"}else{"absence_observed"};
+        sqlx::query("INSERT INTO cas_orphan_end VALUES(?,?,?,?,?)").bind(&owner).bind(&m.id).bind(outcome).bind(evidence.as_slice()).bind(int(now)?).execute(&mut *tx).await?;
+        let status=orphan_status_on(&mut tx,&owner,&m.id).await?;tx.commit().await?;Ok(status)
     }
 }
