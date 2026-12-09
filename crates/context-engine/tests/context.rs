@@ -158,7 +158,8 @@ fn scope_is_part_of_fingerprint() {
 fn policy() -> Policy { Policy {mode:Mode::Percent(75),cooldown_ms:100,min_reduction:10,max_attempts:2} }
 #[test]
 fn thresholds_respect_window_and_reserve() {
-    assert_eq!(policy().threshold(budget()),Ok(Some(750)));
+    assert_eq!(policy().threshold(budget()),Ok(Some(660)));
+    assert_eq!(Policy{mode:Mode::Percent(100),..policy()}.threshold(budget()),Ok(Some(880)));
     let p = Policy {mode:Mode::Absolute(400_000),..policy()};
     assert_eq!(p.threshold(budget()),Err(Error::Invalid));
     assert_eq!(p.threshold(Budget {window:500_000,output_reserve:50_000,margin:1000}),Ok(Some(400_000)));

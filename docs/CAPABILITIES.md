@@ -56,7 +56,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Claude Agent SDK | Contrato host-side de query API, permiso, correlación, cancelación y uso | 14 tests escritos; sin Rust, SDK, sidecar, login ni autorización efectiva |
 | Otros proveedores / Credential Broker / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
-| Contexto/compactación local | Ledger, selección opt-in por dependencias, ranking, pins/exclude/restore/undo, grants referenciales locales y caché exacta de fragmentos | 13 pruebas nuevas escritas, no ejecutadas; sin tokenizer, ensamblado, persistencia ni UI |
+| Contexto/compactación local | Ledger, selección opt-in por dependencias, ranking, pins/exclude/restore/undo, grants referenciales locales y caché exacta de fragmentos | 18 pruebas nuevas escritas, no ejecutadas; sin tokenizer, ensamblado, persistencia ni UI |
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
@@ -81,3 +81,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+F07a integración: summary preview/commit reutiliza Ledger, exige fuentes History contiguas elegibles y sin dependencias de retenidos, preserva confidencialidad, unifica undo y permite ExpandSummary posterior si caben originales y no rompe dependencias; rechaza duplicar originales junto a su resumen. AssemblyReview liga además hash de prompt serializado, count medido/evidence y ventana de validez. D57 R2: Percent sobre entrada efectiva (window - output reserve - margin), no ventana bruta; test anterior actualizado. Cinco pruebas adicionales escritas, no ejecutadas; sin generación o verificación semántica de resúmenes ni integración de proveedores.

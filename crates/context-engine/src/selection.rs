@@ -15,7 +15,7 @@ static NEXT:AtomicU64=AtomicU64::new(1);
 fn nonzero(h:Hash)->bool { h!=[0;32] }
 fn optional(item:&Item,hint:&Hint)->bool {
     hint.may_exclude&&!item.critical&&!item.pinned&&matches!(item.category,
-        Category::History|Category::File|Category::Attachment|Category::Memory)
+        Category::History|Category::File|Category::Attachment|Category::Memory|Category::Summary)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Priority { Low,Normal,High }
@@ -45,7 +45,7 @@ fn validate_hint(item:&Item,h:&Hint,preceding:&BTreeSet<String>,turn:u64)->Resul
     Ok(())
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Availability { Active,Archived,Stale,Protected }
+pub enum Availability { Active,Archived,Summarized,Stale,Protected }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Ranked {
     pub id:String,pub category:Category,pub availability:Availability,
@@ -53,7 +53,7 @@ pub struct Ranked {
     pub estimated_tokens:Option<u64>,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum Change { Exclude(String),Restore(String),Pin(String),Unpin(String) }
+pub enum Change { Exclude(String),Restore(String),Pin(String),Unpin(String),ExpandSummary(String) }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Review {
     pub base:Hash,pub instance:u64,pub revision:Hash,pub policy_revision:Hash,
@@ -71,13 +71,25 @@ impl Preview {
 }
 #[derive(Debug,Clone)]
 pub struct Event {
+    pub summary:Option<String>,
     pub before:Hash,pub after:Hash,pub before_tokens:Option<u64>,pub after_tokens:u64,
     pub excluded:Vec<String>,pub restored:Vec<String>,pub evidence:EvidenceId,pub undo:bool,
+}
+/// Private candidate from the existing summary engine, bound to this
+/// session and its reviewed selection state.
+#[derive(Debug)]
+pub struct SummaryPreview {
+    review:Review,inner:super::Preview,hint:Hint,position:usize,
+}
+impl SummaryPreview {
+    pub fn snapshot(&self)->&Snapshot { self.inner.snapshot() }
+    pub fn summary(&self)->Option<&Item> { self.inner.summary() }
 }
 struct Undo { active:Vec<String>,pins:BTreeMap<String,bool> }
 /// Ordered immutable originals remain in the existing Ledger. This wrapper
 /// deliberately protects non-optional categories and all tool call/results,
-/// even closed ones. No automatic summary or deletion of original content.
+/// even closed ones. Reviewed summaries reuse Ledger; no automatic summary
+/// generation or deletion of original content.
 pub struct Session {
     ledger:Ledger,instance:u64,workspace_revision:Hash,policy_revision:Hash,
     turn:u64,order:Vec<String>,hints:BTreeMap<String,Hint>,
@@ -117,7 +129,22 @@ impl Session {
     fn active_set(&self)->BTreeSet<String> { self.ledger.current.active.iter().cloned().collect() }
     /// Close all active dependencies in one pass over the exact ordered DAG.
     /// No implicit restore or removal: caller must review the entire change.
+    fn covered(&self,active:&BTreeSet<String>)->Result<BTreeSet<String>,Error> {
+        let mut covered=BTreeSet::new();
+        for id in active {
+            let item=self.ledger.items.get(id).ok_or(Error::Missing)?;
+            if item.category==Category::Summary {
+                for source in &item.sources {
+                    if active.contains(source)||!covered.insert(source.clone())
+                        ||self.ledger.items.get(source).is_none_or(|i|i.category!=Category::History)
+                        ||self.stale(source)? { return Err(Error::Protected); }
+                }
+            }
+        }
+        Ok(covered)
+    }
     fn validate_active(&self,active:&BTreeSet<String>,pins:&BTreeMap<String,bool>)->Result<(),Error> {
+        self.covered(active)?;
         for id in &self.order {
             let item=self.ledger.items.get(id).ok_or(Error::Missing)?;
             let h=self.hints.get(id).ok_or(Error::Missing)?;
@@ -126,7 +153,7 @@ impl Session {
                 if self.stale(id)? { return Err(Error::Stale); }
                 if h.dependencies.iter().any(|d|!active.contains(d)) { return Err(Error::Protected); }
             } else if pinned||item.critical||!h.may_exclude||!matches!(item.category,
-                Category::History|Category::File|Category::Attachment|Category::Memory) {
+                Category::History|Category::File|Category::Attachment|Category::Memory|Category::Summary) {
                 return Err(Error::Protected);
             }
         }
@@ -140,6 +167,10 @@ impl Session {
             ||terms.iter().collect::<BTreeSet<_>>().len()!=terms.len() { return Err(Error::Invalid); }
         let query:BTreeSet<_>=terms.iter().collect();
         let active=self.active_set();
+        // Ranking is useful even for a stale snapshot; do not make the
+        // UI depend on successful prompt admission.
+        let covered:BTreeSet<_>=active.iter().filter_map(|id|self.ledger.items.get(id))
+            .filter(|item|item.category==Category::Summary).flat_map(|item|item.sources.iter().cloned()).collect();
         let mut required=BTreeSet::new();
         for id in self.order.iter().rev() {
             let item=self.ledger.items.get(id).ok_or(Error::Missing)?;
@@ -154,13 +185,13 @@ impl Session {
             let h=self.hints.get(id).ok_or(Error::Missing)?;
             let availability=if self.stale(id)? { Availability::Stale }
                 else if required.contains(id) { Availability::Protected }
-                else if active.contains(id) { Availability::Active } else { Availability::Archived };
+                else if active.contains(id) { Availability::Active } else if covered.contains(id) { Availability::Summarized } else { Availability::Archived };
             rows.push(Ranked{id:id.clone(),category:item.category,availability,
                 matches:h.terms.iter().filter(|s|query.contains(s)).count(),priority:h.priority,
                 last_used_turn:h.last_used_turn,estimated_tokens:super::amount(&item.tokens)});
         }
         rows.sort_by(|a,b| {
-            let tier=|r:&Ranked|match r.availability { Availability::Protected=>0,Availability::Active|Availability::Archived=>1,Availability::Stale=>2 };
+            let tier=|r:&Ranked|match r.availability { Availability::Protected=>0,Availability::Active|Availability::Archived|Availability::Summarized=>1,Availability::Stale=>2 };
             tier(a).cmp(&tier(b)).then_with(||b.matches.cmp(&a.matches))
                 .then_with(||b.priority.cmp(&a.priority)).then_with(||b.last_used_turn.cmp(&a.last_used_turn))
         });
@@ -197,18 +228,26 @@ impl Session {
         let mut active=self.active_set();let mut pins=BTreeMap::new();
         let mut selections=BTreeSet::new();
         for change in &review.changes {
-            let id=match change { Change::Exclude(id)|Change::Restore(id)|Change::Pin(id)|Change::Unpin(id)=>id };
+            let id=match change { Change::Exclude(id)|Change::Restore(id)|Change::Pin(id)|Change::Unpin(id)|Change::ExpandSummary(id)=>id };
             let item=self.ledger.items.get(id).ok_or(Error::Missing)?;
             let hint=self.hints.get(id).ok_or(Error::Missing)?;
             match change {
                 Change::Exclude(_)=>{
                     if !selections.insert(id.clone())||!active.remove(id) { return Err(Error::Invalid); }
-                    if item.critical||!hint.may_exclude||!matches!(item.category,Category::History|Category::File|Category::Attachment|Category::Memory) {
+                    if item.critical||!hint.may_exclude||!matches!(item.category,Category::History|Category::File|Category::Attachment|Category::Memory|Category::Summary) {
                         return Err(Error::Protected);
                     }
                 },
                 Change::Restore(_)=>{
                     if !selections.insert(id.clone())||!active.insert(id.clone()) { return Err(Error::Invalid); }
+                },
+                Change::ExpandSummary(_)=>{
+                    if item.category!=Category::Summary||!selections.insert(id.clone())||!active.remove(id) {
+                        return Err(Error::Invalid);
+                    }
+                    for source in &item.sources {
+                        if !selections.insert(source.clone())||!active.insert(source.clone()) { return Err(Error::Protected); }
+                    }
                 },
                 Change::Pin(_)|Change::Unpin(_)=>{
                     let pin=matches!(change,Change::Pin(_));
@@ -246,12 +285,69 @@ impl Session {
             let item=self.ledger.items.get_mut(id).ok_or(Error::Missing)?;
             old_pins.insert(id.clone(),item.pinned);item.pinned=*pin;
         }
-        let event=Event{before:self.current().fingerprint(),after:p.next.fingerprint(),before_tokens,after_tokens,
+        let event=Event{summary:None,before:self.current().fingerprint(),after:p.next.fingerprint(),before_tokens,after_tokens,
             excluded:p.excluded,restored:p.restored,evidence:p.review.evidence,undo:p.undo};
         let previous=std::mem::replace(&mut self.ledger.current,p.next);
         self.undo=if p.undo { None } else { Some(Undo{active:previous.active,pins:old_pins}) };
         self.ledger.undo=None;self.ledger.receipt=Some(after);self.events.push(event.clone());
         Ok(event)
+    }
+    /// Reuse the legacy contiguous-history summary review. Additional
+    /// dependency checks ensure no retained item loses a prerequisite.
+    /// The host reviews summary content, confidentiality and semantic
+    /// retention independently; this module never generates the summary.
+    pub fn preview_summary(&self,summary:Item,evidence:EvidenceId,activity:Activity)->Result<SummaryPreview,Error> {
+        idle(activity)?;
+        if !nonzero(summary.content) { return Err(Error::Invalid); }
+        let review=Review{base:self.current().fingerprint(),instance:self.instance,revision:self.workspace_revision,
+            policy_revision:self.policy_revision,changes:Vec::new(),evidence:evidence.clone()};
+        self.check_review(&review)?;
+        self.validate_active(&self.active_set(),&BTreeMap::new())?;
+        let sources:BTreeSet<_>=summary.sources.iter().cloned().collect();
+        let first=summary.sources.first().ok_or(Error::Invalid)?;
+        let position=self.order.iter().position(|id|id==first).ok_or(Error::Missing)?;
+        let mut dependencies=BTreeSet::new();
+        let mut revision=None;
+        let mut priority=Priority::Low;
+        let mut last_used_turn=0;
+        for id in &summary.sources {
+            let item=self.ledger.items.get(id).ok_or(Error::Missing)?;
+            let h=self.hints.get(id).ok_or(Error::Missing)?;
+            if !optional(item,h)||item.category!=Category::History||self.stale(id)? { return Err(Error::Protected); }
+            if h.revision.is_some() { revision=h.revision; }
+            priority=priority.max(h.priority);last_used_turn=last_used_turn.max(h.last_used_turn);
+            dependencies.extend(h.dependencies.iter().filter(|d|!sources.contains(*d)).cloned());
+        }
+        for id in self.current().active() {
+            if !sources.contains(id)&&self.hints.get(id).ok_or(Error::Missing)?.dependencies.iter().any(|d|sources.contains(d)) {
+                return Err(Error::Protected);
+            }
+        }
+        if dependencies.len()>MAX_DEPS { return Err(Error::Capacity); }
+        let hint=Hint{id:summary.id.clone(),content:summary.content,revision,priority,last_used_turn,
+            dependencies:dependencies.into_iter().collect(),terms:Vec::new(),may_exclude:true,evidence};
+        let inner=self.ledger.preview(summary,review.evidence.clone(),activity)?;
+        Ok(SummaryPreview{review,inner,hint,position})
+    }
+    /// Single commit path through Ledger for summary insertion, with one
+    /// unified undo target. Original sources remain immutable and may be
+    /// expanded explicitly later, even after append invalidates undo.
+    pub fn commit_summary(&mut self,p:SummaryPreview,after:Receipt,min_reduction:u64,
+        confirmed:bool,activity:Activity)->Result<Event,Error> {
+        idle(activity)?;self.check_review(&p.review)?;
+        if !confirmed { return Err(Error::Protected); }
+        if self.events.len()>=MAX_ITEMS { return Err(Error::Capacity); }
+        if !nonzero(after.serialized_prompt) { return Err(Error::Invalid); }
+        let summary=p.inner.summary().ok_or(Error::Missing)?;
+        let id=summary.id.clone();let sources=summary.sources.clone();
+        let previous=self.current().active.clone();
+        let e=self.ledger.commit(p.inner,after,min_reduction,activity)?;
+        self.order.insert(p.position,id.clone());self.hints.insert(id.clone(),p.hint);
+        self.undo=Some(Undo{active:previous,pins:BTreeMap::new()});
+        self.ledger.undo=None;
+        let event=Event{summary:Some(id.clone()),before:e.before,after:e.after,before_tokens:Some(e.before_tokens),
+            after_tokens:e.after_tokens,excluded:sources,restored:vec![id],evidence:p.review.evidence,undo:false};
+        self.events.push(event.clone());Ok(event)
     }
     /// Append never discards later messages on undo. Keep dependency order
     /// even if a predecessor was archived; assembly will require recovery.
@@ -293,7 +389,8 @@ pub struct Grant {
 pub struct AssemblyReview {
     pub scope:Scope,pub instance:u64,pub snapshot:Hash,pub workspace_revision:Hash,
     pub policy_revision:Hash,pub binding:Binding,pub grants:Vec<Grant>,
-    pub evidence:EvidenceId,pub expires_ms:u64,
+    pub serialized_prompt:Hash,pub input_tokens:u64,pub count_evidence:EvidenceId,
+    pub evidence:EvidenceId,pub issued_ms:u64,pub expires_ms:u64,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Reference { pub id:String,pub content:Hash,pub category:Category,pub origin:EvidenceId }
@@ -308,7 +405,7 @@ impl Session {
     /// atomically with dispatch; no plaintext is retained by this module.
     pub fn admit_local(&self,r:&AssemblyReview,now:u64,confirmed:bool,activity:Activity)->Result<Assembly,Error> {
         idle(activity)?;
-        if !confirmed||now>=r.expires_ms||r.expires_ms-now>60_000 { return Err(Error::Protected); }
+        if !confirmed||now<r.issued_ms||now>=r.expires_ms||r.expires_ms.saturating_sub(r.issued_ms)>60_000 { return Err(Error::Protected); }
         if r.scope!=self.ledger.scope||r.instance!=self.instance||r.snapshot!=self.current().fingerprint()
             ||r.workspace_revision!=self.workspace_revision||r.policy_revision!=self.policy_revision
             ||r.binding!=self.ledger.binding { return Err(Error::Stale); }
@@ -325,6 +422,10 @@ impl Session {
         let receipt=self.ledger.receipt.as_ref().ok_or(Error::UnknownCount)?;
         let input_tokens=measured(receipt,self.current())?;
         if !nonzero(receipt.serialized_prompt)||input_tokens>self.ledger.budget.input_limit()? { return Err(Error::OverBudget); }
+        if receipt.serialized_prompt!=r.serialized_prompt||input_tokens!=r.input_tokens
+            ||!matches!(&receipt.total,ai_domain::Observation::Measured{evidence,..} if evidence==&r.count_evidence) {
+            return Err(Error::Stale);
+        }
         Ok(Assembly{snapshot:r.snapshot,serialized_prompt:receipt.serialized_prompt,input_tokens,
             output_reserve:self.ledger.budget.output_reserve,references})
     }

@@ -140,7 +140,8 @@ fn revision_change_marks_file_stale_and_requires_explicit_exclusion() {
 }
 fn assembly(s:&s::Session)->s::AssemblyReview {
     s::AssemblyReview{scope:scope("chat"),instance:s.instance(),snapshot:s.current().fingerprint(),
-        workspace_revision:R,policy_revision:P,binding:binding(),evidence:ev("assembly"),expires_ms:50,
+        workspace_revision:R,policy_revision:P,binding:binding(),serialized_prompt:[20;32],input_tokens:800,
+        count_evidence:ev("count"),evidence:ev("assembly"),issued_ms:0,expires_ms:50,
         grants:s.current().active().iter().map(|id|s::Grant{id:id.clone(),content:s.item(id).unwrap().content,
             evidence:ev(&format!("grant-{id}"))}).collect()}
 }
@@ -190,4 +191,57 @@ fn cache_lru_and_binding_invalidation() {
     assert_eq!(cache.len(),2);assert_eq!(cache.get(&a,binding(),[11;32]).unwrap(),Observation::Unknown);
     let mut b=binding();b.template_and_tools=[99;32];cache.retain_binding(&a,b).unwrap();
     assert!(cache.is_empty());
+}
+
+fn summary(id:&str,sources:&[&str])->c::Item {
+    let mut i=item(id,c::Category::Summary,30);
+    i.sources=sources.iter().map(|x|(*x).into()).collect();i
+}
+#[test]
+fn summary_reuses_ledger_and_unified_undo_without_duplicate_originals() {
+    let mut s=fixture();count(&mut s,800);
+    let p=s.preview_summary(summary("sum",&["old"]),ev("summary-review"),c::Activity::Idle).unwrap();
+    let r=receipt(p.snapshot(),700);
+    let e=s.commit_summary(p,r,10,true,c::Activity::Idle).unwrap();
+    assert_eq!(e.summary.as_deref(),Some("sum"));
+    assert_eq!(s.rank(&[]).unwrap().iter().find(|r|r.id=="old").unwrap().availability,s::Availability::Summarized);
+    assert_eq!(s.preview(s.review(vec![restore("old")],ev("bad")).unwrap(),c::Activity::Idle).unwrap_err(),c::Error::Protected);
+    let p=s.preview_undo(ev("undo"),c::Activity::Idle).unwrap();commit(&mut s,p,800);
+    assert!(s.current().active().contains(&"old".into()));assert!(!s.current().active().contains(&"sum".into()));
+}
+#[test]
+fn summary_expansion_after_append_restores_sources_in_original_order() {
+    let mut s=fixture();count(&mut s,800);
+    let p=s.preview_summary(summary("sum",&["old"]),ev("summary-review"),c::Activity::Idle).unwrap();
+    let r=receipt(p.snapshot(),700);s.commit_summary(p,r,10,true,c::Activity::Idle).unwrap();
+    let i=item("new",c::Category::User,18);let h=hint(&i,None,&[],&[],false);s.append(i,h,3,c::Activity::Idle).unwrap();
+    assert_eq!(s.preview_undo(ev("undo"),c::Activity::Idle).unwrap_err(),c::Error::Missing);
+    let p=preview(&s,vec![s::Change::ExpandSummary("sum".into())],"expand");commit(&mut s,p,850);
+    assert_eq!(s.current().active(),&["policy","old","base","dependent","file","call","result","objective","new"]);
+}
+#[test]
+fn summary_cannot_remove_live_dependencies_or_widen_confidentiality() {
+    let s=fixture();
+    assert_eq!(s.preview_summary(summary("sum",&["base"]),ev("bad"),c::Activity::Idle).unwrap_err(),c::Error::Protected);
+    let mut a=summary("sum",&["old"]);a.confidentiality=c::Confidentiality::ExportAuthorized;
+    assert_eq!(s.preview_summary(a,ev("bad"),c::Activity::Idle).unwrap_err(),c::Error::Protected);
+}
+#[test]
+fn summary_expansion_cannot_remove_a_newly_required_dependency() {
+    let mut s=fixture();count(&mut s,800);
+    let p=s.preview_summary(summary("sum",&["old"]),ev("summary-review"),c::Activity::Idle).unwrap();
+    let r=receipt(p.snapshot(),700);s.commit_summary(p,r,10,true,c::Activity::Idle).unwrap();
+    let i=item("new",c::Category::User,18);let h=hint(&i,None,&["sum"],&[],false);s.append(i,h,3,c::Activity::Idle).unwrap();
+    let r=s.review(vec![s::Change::ExpandSummary("sum".into())],ev("expand")).unwrap();
+    assert_eq!(s.preview(r,c::Activity::Idle).unwrap_err(),c::Error::Protected);
+}
+#[test]
+fn assembly_review_pins_rendered_prompt_and_count_evidence() {
+    let mut s=fixture();count(&mut s,800);let a=assembly(&s);
+    assert!(s.admit_local(&a,1,true,c::Activity::Idle).is_ok());
+    let mut r=receipt(s.current(),800);r.serialized_prompt=[99;32];s.record_count(r).unwrap();
+    assert_eq!(s.admit_local(&a,1,true,c::Activity::Idle),Err(c::Error::Stale));
+    let mut r=receipt(s.current(),800);r.total=Observation::Measured{value:800,evidence:ev("new-count")};s.record_count(r).unwrap();
+    assert_eq!(s.admit_local(&a,1,true,c::Activity::Idle),Err(c::Error::Stale));
+    count(&mut s,801);assert_eq!(s.admit_local(&a,1,true,c::Activity::Idle),Err(c::Error::Stale));
 }
