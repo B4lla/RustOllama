@@ -83,3 +83,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
 
 Endurecimiento: reserva ligada también a scope/parent, evidence exacta de candidato, worker, backend y quality policy; cancel individual sin detener tareas independientes; advance aplica vencimiento de reserva aun sin expire explícito, conserva slot hasta release. Tres pruebas adicionales escritas, no ejecutadas.
+
+F15c/d gateway sobre Coordinator: JSON v1, local-only, admission por sesión/review, await event-driven, export range revisado, preguntas deduplicadas por intención/spec y pausa selectiva. 10 pruebas adicionales escritas sin ejecutar; sin transporte ni efectos reales.

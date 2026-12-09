@@ -1,6 +1,7 @@
 //! F15a/F15b coordinator over the existing DAG. No I/O, network, model,
 //! process, memory allocation authority or authentication. Never accept host
 //! observations, reservation receipts or reviews directly from a model.
+pub mod gateway;
 use super::{Access, Completion, Delegation, Error as DagError, Model, Placement, ResultRecord, State, Task};
 use crate::{Revision, tools::ToolKind};
 use ai_domain::{EvidenceId, RunId};
