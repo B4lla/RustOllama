@@ -181,3 +181,76 @@ impl ToolRegistry {
         Ok(schema)
     }
 }
+
+
+/// Exact immutable set of schemas selected for a single model turn.
+/// Contents are not serialized into a prompt here; bytes are not tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptTool {
+    pub descriptor: ToolDescriptor,
+    pub handle: Handle,
+    pub schema: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSnapshot {
+    scope: Scope,
+    revision: u64,
+    turn: u64,
+    tools: Vec<PromptTool>,
+    schema_bytes: usize,
+    max_bytes: usize,
+}
+impl PromptSnapshot {
+    pub fn turn(&self) -> u64 { self.turn }
+    pub fn tools(&self) -> &[PromptTool] { &self.tools }
+    pub fn schema_bytes(&self) -> usize { self.schema_bytes }
+}
+impl ToolRegistry {
+    pub(crate) fn exact_descriptor(&mut self, handle: &Handle, scope: &Scope,
+        descriptor: &ToolDescriptor, now: u64) -> Result<(), Error> {
+        self.check_call(handle, now)?;
+        if &self.scope != scope || handle.key != descriptor.key
+            || self.entries.get(&handle.key).is_none_or(|(d, _)| d != descriptor) {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+    /// Materialize all AlwaysExposed and explicitly discovered OnDemand
+    /// schemas, in stable key order, without including Off tools. All
+    /// input schema bodies are supplied by the trusted host on demand.
+    pub fn snapshot(&mut self, turn: u64, supplied: Vec<(Handle, String)>,
+        max_bytes: usize, now: u64) -> Result<PromptSnapshot, Error> {
+        self.fresh(now)?;
+        if turn == 0 || max_bytes == 0 || max_bytes > 256 * 1024 || supplied.len() > MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
+        let mut tools = BTreeMap::new();
+        let mut bytes = 0_usize;
+        for (handle, schema) in supplied {
+            self.describe(&handle, &schema, now)?;
+            crate::schema::Schema::parse(&schema).map_err(|_| Error::Invalid)?;
+            bytes = bytes.checked_add(schema.len()).ok_or(Error::Limit)?;
+            if bytes > max_bytes { return Err(Error::Limit); }
+            let descriptor = self.entries.get(&handle.key).ok_or(Error::Unavailable)?.0.clone();
+            if tools.insert(handle.key.clone(), PromptTool { descriptor, handle, schema }).is_some() {
+                return Err(Error::Duplicate);
+            }
+        }
+        if self.entries.iter().any(|(k, (_, mode))| *mode == ToolExposureMode::AlwaysExposed && !tools.contains_key(k)) {
+            return Err(Error::Unavailable);
+        }
+        Ok(PromptSnapshot { scope: self.scope.clone(), revision: self.revision, turn,
+            tools: tools.into_values().collect(), schema_bytes: bytes, max_bytes })
+    }
+    pub fn check_snapshot(&mut self, snapshot: &PromptSnapshot, now: u64) -> Result<(), Error> {
+        self.fresh(now)?;
+        if snapshot.scope != self.scope || snapshot.revision != self.revision { return Err(Error::Stale); }
+        // Public presentation fields must not become an alternative source
+        // of authority; recheck every body, key, and aggregate on use.
+        let rebuilt = self.snapshot(snapshot.turn,
+            snapshot.tools.iter().map(|t| (t.handle.clone(), t.schema.clone())).collect(),
+            snapshot.max_bytes, now)?;
+        if rebuilt != *snapshot { return Err(Error::Integrity); }
+        Ok(())
+    }
+}

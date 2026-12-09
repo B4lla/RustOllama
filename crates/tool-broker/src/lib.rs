@@ -2,6 +2,7 @@
 pub mod toolset;
 pub mod connectors;
 pub mod web_policy;
+pub mod schema;
 
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
 

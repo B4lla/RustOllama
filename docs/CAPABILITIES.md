@@ -62,7 +62,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
 | Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
 | Adjuntos, MIME, PDF, vision, OCR y retrieval híbrido | No integrado | N/D |
-| Skills / toolset lazy | Catálogos puros, selección exacta por scope, revisión/hash y gate de exposición, TTL tools | 14 tests escritos; fixture independiente; Rust no ejecutado |
+| Skills / toolset lazy | Catálogos, selección exacta, snapshot por turno, subconjunto schema/args canónicos, gate F10/F17 Ask y reconciliación | 12 pruebas nuevas escritas, no ejecutadas; sin transporte ni tokenizer |
 | Agent Skills YAML/Studio, AGENTS.md, comandos y MCP runtime | No integrado; no parsing, transporte ni efectos | N/D |
 | Política de acceso web | Laboratorio puro: Off, allowlist, DNS/GET separados, peer, redirects y caps | 10 tests escritos; fixture SHA-256 independiente; sin Rust, red ni SSRF real |
 | Search/fetch/preview localhost/WebView2 | No integrado; no DNS, HTTP, navegador o IPC | N/D |

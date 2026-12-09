@@ -1,0 +1,159 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use ai_domain::{ConversationId, OwnerId, WorkspaceId, RunId, EvidenceId};
+use ai_tool_broker::{Action, Decision, Policy, Rule, Scope,
+    connectors::{self as c, invocation as i}, schema, toolset::*};
+use sha2::{Digest,Sha256};
+const SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":8},"count":{"type":"integer","minimum":1,"maximum":4}},"required":["name"],"additionalProperties":false}"#;
+fn scope(chat: &str) -> Scope {
+    Scope { owner: OwnerId::parse("owner").unwrap(),workspace: WorkspaceId::parse("workspace").unwrap(),
+        project: None,conversation: Some(ConversationId::parse(chat).unwrap()) }
+}
+fn fixture() -> (c::ConnectorManager,ToolRegistry,c::Binding,ToolDescriptor) {
+    let s = scope("chat");
+    let mut m = c::ConnectorManager::new(s.clone(),[1;32]).unwrap();
+    let b = c::Binding { key: c::AccountKey { connector:"stripe".into(),account:"a".into() },
+        manifest_sha256:[2;32],target_sha256:[3;32],environment:c::Environment::Test,policy_revision:1 };
+    let d = ToolDescriptor { key:ToolKey {connector:"stripe".into(),account:"a".into(),name:"fixture".into(),version:"v1".into()},
+        description:"Synthetic tool".into(),schema_sha256:Sha256::digest(SCHEMA.as_bytes()).into(),action:Action::Write };
+    m.install_reviewed(c::Manifest {connector:"stripe".into(),version:"v1".into(),manifest_sha256:[2;32],transport:c::Transport::RemoteHttp}).unwrap();
+    m.observe_connection(b.clone(),vec![d.clone()],1,100).unwrap();
+    m.select(&b,&d.key,ToolExposureMode::OnDemand,2).unwrap();
+    let mut r = ToolRegistry::new(s).unwrap(); r.replace(vec![d.clone()],1,100).unwrap();
+    r.select(&d.key,ToolExposureMode::OnDemand,2).unwrap();
+    (m,r,b,d)
+}
+fn gate(m: &c::ConnectorManager, run: &str) -> i::Gate { i::Gate::new(m,RunId::parse(run).unwrap()) }
+fn prepare(g:&mut i::Gate,m:&mut c::ConnectorManager,r:&mut ToolRegistry,b:&c::Binding,d:&ToolDescriptor,now:u64,args:&str) -> Result<i::Review,i::Error> {
+    let e=m.exposure(b,&d.key,now).unwrap();
+    let h=r.search("fixture",1,now).unwrap().remove(0).handle;
+    g.prepare(m,r,e,h,b,SCHEMA,args,now,20)
+}
+fn policy(review:&i::Review,decision:Decision)->Policy {
+    Policy::new(vec![Rule {scope:review.request.scope.clone(),action:review.request.action,decision,
+        fingerprint:Some(review.request.fingerprint)}])
+}
+fn ev(id:&str)->EvidenceId { EvidenceId::parse(id).unwrap() }
+#[test]
+fn schema_canonicalizes_keys_and_validates_unicode_and_integer_bounds() {
+    let s=schema::Schema::parse(SCHEMA).unwrap();
+    let a=s.arguments(r#"{"name":"é","count":2}"#).unwrap();
+    let b=s.arguments(r#" { "count":2,"name":"é" } "#).unwrap();
+    assert_eq!(a.canonical(),r#"{"count":2,"name":"é"}"#); assert_eq!(a.sha256(),b.sha256());
+    for x in [r#"{}"#,r#"{"name":""}"#,r#"{"name":"x","count":5}"#,r#"{"name":"x","count":"2"}"#,
+        r#"{"name":"x","extra":0}"#,r#"{"name":"x","name":"y"}"#,r#"{"name":"x","count":1.0}"#] {
+        assert!(s.arguments(x).is_err(),"{x}");
+    }
+}
+#[test]
+fn unsupported_schema_features_and_duplicate_keys_fail_closed() {
+    for s in [r#"{"type":"object","properties":{}}"#,r#"{"type":"object","properties":{},"additionalProperties":true}"#,
+        r#"{"type":"object","properties":{},"additionalProperties":false,"$ref":"https://example.invalid"}"#,
+        r#"{"type":"object","properties":{"a":{"type":"string","pattern":"x"}},"additionalProperties":false}"#,
+        r#"{"type":"object","type":"object","properties":{},"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{},"required":["unknown"],"additionalProperties":false}"#] {
+        assert!(schema::Schema::parse(s).is_err(),"{s}");
+    }
+}
+#[test]
+fn nested_objects_and_arrays_are_strict() {
+    let s=schema::Schema::parse(r#"{"type":"object","properties":{"items":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}"#).unwrap();
+    assert!(s.arguments(r#"{"items":[{"ok":true}]}"#).is_ok());
+    for x in [r#"{"items":[]}"#,r#"{"items":[{"ok":true,"x":1}]}"#,r#"{"items":[{"ok":1}]}"#,r#"{"items":[{"ok":true,"ok":false}]}"#] {
+        assert!(s.arguments(x).is_err());
+    }
+}
+#[test]
+fn lazy_prompt_snapshot_is_exact_and_off_revokes() {
+    let (_,mut r,_,d)=fixture();
+    assert!(r.snapshot(1,vec![],1024,3).unwrap().tools().is_empty());
+    let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+    assert!(r.snapshot(2,vec![(h.clone(),SCHEMA.into())],1,3).is_err());
+    let snap=r.snapshot(2,vec![(h,SCHEMA.into())],1024,3).unwrap();
+    assert_eq!(snap.schema_bytes(),SCHEMA.len()); assert_eq!(snap.tools().len(),1);
+    r.check_snapshot(&snap,3).unwrap();
+    r.select(&d.key,ToolExposureMode::Off,4).unwrap();
+    assert_eq!(r.check_snapshot(&snap,4),Err(ai_tool_broker::toolset::Error::Stale));
+}
+#[test]
+fn all_always_exposed_schemas_are_required() {
+    let (_,mut r,_,d)=fixture();
+    r.select(&d.key,ToolExposureMode::AlwaysExposed,3).unwrap();
+    assert!(r.snapshot(1,vec![],1024,3).is_err());
+    let h=r.prompt_entries(3).unwrap().remove(0).handle;
+    assert!(r.snapshot(1,vec![(h.clone(),SCHEMA.into()),(h,SCHEMA.into())],1024,3).is_err());
+}
+#[test]
+fn exact_approval_and_single_use_dispatch() {
+    let (mut m,mut r,b,d)=fixture(); let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let pol=policy(&p,Decision::Ask); let a=pol.approve(&p.request,3,10).unwrap();
+    let t=g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4).unwrap();
+    assert_eq!(t.canonical_arguments(),r#"{"name":"x"}"#);
+    let a=pol.approve(&p.request,4,10).unwrap();
+    assert!(g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4).is_err());
+    g.finish(t,i::Outcome::Completed,b"fixture",ev("out"),true,5).unwrap();
+    assert_eq!(g.records().len(),1); assert_eq!(g.phase(),i::Phase::Idle);
+    let p2=prepare(&mut g,&mut m,&mut r,&b,&d,6,r#"{"name":"x"}"#).unwrap();
+    assert_ne!(p.request.fingerprint,p2.request.fingerprint);
+}
+#[test]
+fn allow_rule_cannot_bypass_ask_policy() {
+    let (mut m,mut r,b,d)=fixture(); let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let a=policy(&p,Decision::Ask).approve(&p.request,3,10).unwrap();
+    assert!(matches!(g.dispatch(&mut m,&mut r,&b,&p,&policy(&p,Decision::Allow),a,4),Err(i::Error::Denied)));
+    assert_eq!(g.phase(),i::Phase::Idle);
+}
+#[test]
+fn off_or_target_change_invalidates_pending_approval() {
+    for case in 0..2 {
+        let (mut m,mut r,mut b,d)=fixture(); let mut g=gate(&m,"run");
+        let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+        let pol=policy(&p,Decision::Ask); let a=pol.approve(&p.request,3,10).unwrap();
+        if case==0 { r.select(&d.key,ToolExposureMode::Off,4).unwrap(); } else { b.target_sha256=[9;32]; }
+        assert!(matches!(g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4),Err(i::Error::Stale)));
+        assert_eq!(g.phase(),i::Phase::Idle);
+    }
+}
+#[test]
+fn cross_run_approval_cannot_be_replayed() {
+    let (mut m,mut r,b,d)=fixture(); let mut g=gate(&m,"run"); let mut other=gate(&m,"other");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let q=prepare(&mut other,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    assert_ne!(p.request.fingerprint,q.request.fingerprint);
+    let a=policy(&p,Decision::Ask).approve(&p.request,3,10).unwrap();
+    assert!(matches!(other.dispatch(&mut m,&mut r,&b,&q,&policy(&q,Decision::Ask),a,4),Err(i::Error::Denied)));
+}
+#[test]
+fn interruption_and_reconciliation_never_mark_success() {
+    let (mut m,mut r,b,d)=fixture(); let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let pol=policy(&p,Decision::Ask); let a=pol.approve(&p.request,3,10).unwrap();
+    let t=g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4).unwrap();
+    g.interrupt(5).unwrap(); assert_eq!(g.phase(),i::Phase::Unknown);
+    assert_eq!(g.finish(t,i::Outcome::Completed,b"late",ev("late"),true,6),Err(i::Error::State));
+    assert_eq!(prepare(&mut g,&mut m,&mut r,&b,&d,6,r#"{"name":"x"}"#),Err(i::Error::State));
+    assert_eq!(g.reconcile(&p,ev("review"),false,true,6),Err(i::Error::Evidence));
+    g.reconcile(&p,ev("review"),true,true,6).unwrap();
+    assert_eq!(g.records()[0].outcome,i::Outcome::Ambiguous);
+    assert_eq!(g.phase(),i::Phase::Idle);
+}
+#[test]
+fn live_revocation_and_expiry_keep_unknown_effects() {
+    let (mut m,mut r,b,d)=fixture(); let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let pol=policy(&p,Decision::Ask); let a=pol.approve(&p.request,3,10).unwrap();
+    let _t=g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4).unwrap();
+    m.disconnect(&b.key).unwrap();
+    assert_eq!(g.revalidate(&mut m,&mut r,&b,&pol,5),Err(i::Error::Denied));
+    assert_eq!(g.uncertain(),Some(&p));
+}
+#[test]
+fn bounded_output_and_unknown_cleanup_do_not_certify_effect() {
+    let (mut m,mut r,b,d)=fixture(); let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let pol=policy(&p,Decision::Ask); let a=pol.approve(&p.request,3,10).unwrap();
+    let t=g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4).unwrap();
+    assert_eq!(g.finish(t,i::Outcome::Completed,&vec![0;i::MAX_OUTPUT_BYTES+1],ev("out"),true,5),Err(i::Error::Evidence));
+    assert_eq!(g.phase(),i::Phase::Unknown); assert!(g.records().is_empty());
+}

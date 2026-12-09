@@ -1,0 +1,9 @@
+# ADR-054 — Schema, snapshot e invocación F10b/F17b
+
+Estado: laboratorio independiente sin ejecución. Numeración concurrente a reconciliar; F03/F06/F07/F10/F12 abiertas.
+
+- Reutilizar ToolRegistry, ConnectorManager y Policy. Subconjunto deliberadamente cerrado de JSON Schema: object adicional false, array/items, string, integer i64, bool y null, límites básicos y description. Rechazar desconocido, refs, regex, unions, floats, defaults, coerción y duplicados JSON. Caps 64 KiB, 128 members, 4096 nodos, profundidad 16 y schema 8; canonicalización de args sorted keys local, no RFC 8785. No afirmar compatibilidad MCP general. Dos aristas workspace serde/serde_json, sin nuevas versiones directas; lockfile/auditoría pendientes.
+- Snapshot de turno con schemas AlwaysExposed completos y OnDemand explícitos, exact hashes/handles, max bytes agregado 256 KiB; Off/revisión invalida; no medir tokens ni auto transferir a proveedor.
+- Gate exacto con exposición F17 + descriptor F10, scope/epoch/run/call/revisions/manifest/target/env/policy/action/schema/args/deadline. A3 Ask para todas las llamadas; Policy::Ask y Approval específico, consumido incluso fallo; broad Allow no basta. Ticket lineal no credencial IPC. Host debe autenticar/revalidar y persistir antes del efecto.
+- Una llamada activa por gate, 128 intentos, TTL <=60s y expiry de cuenta; revocación o cancel/timeout/EOF postdispatch Unknown, no replay, bloqueo de nuevas llamadas hasta conciliación. Output metadata/hash acotado y evidencia única, no cuerpo. Reconciliación explícita no certifica éxito. No autoridad física, aislamiento, transporte, OAuth, vault, proxy, UI, durable journal ni idempotencia remota.
+- 12 pruebas Rust escritas, no ejecutadas. Pendientes: identidad de instancia y registro durable, atomicidad dispatch/revoke, integración F05/F06/F07/F12, MCP SDK/release/schema real, transporte y OAuth oficiales de cada conector, seguridad y medición de recursos/tokens.
