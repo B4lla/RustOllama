@@ -44,9 +44,11 @@ pub struct ManagedBackupReceipt{
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct ManagedRetentionReview{
     pub policy_sha256:String,pub journal_head:Option<String>,pub verified_bundles:usize,
+    pub archived_bundles:Vec<String>,pub reviewed_ms:u64,pub review_sha256:String,
     pub plan:RetentionPlan,pub required_key_ids:Vec<String>,pub deletion_authorized:bool,
 }
 pub struct BackupManager{root:PathBuf,_lock:File}
+pub(in crate::shared) mod rotation;
 fn root_hash(p:&Path)->String{digest(p.as_os_str().as_encoded_bytes())}
 fn path(p:&Path)->Result<PathBuf>{private_dir(p)?;Ok(p.canonicalize()?)}
 fn key(broker:&mut impl BackupKeyBroker,id:&str,purpose:BackupKeyPurpose)->Result<BackupKey>{
@@ -298,15 +300,20 @@ impl BackupManager{
         broker:&mut impl BackupKeyBroker,manual_holds:&[String],now:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<ManagedRetentionReview>{
         let parent=path(parent)?;let scratch=path(scratch)?;self.check(source,journal,&parent,&scratch,p)?;
         let (_parent,_lock)=lock(&parent)?;
+        self.review_retention_locked(journal,&parent,p,broker,manual_holds,now,&mut progress)
+    }
+    fn review_retention_locked(&self,journal:&BackupJournal,parent:&Path,p:&ManagedBackupPolicy,
+        broker:&mut impl BackupKeyBroker,manual_holds:&[String],now:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<ManagedRetentionReview>{
         let v=journal.view()?;if v.active.is_some(){return Err(Error::Busy);}
-        let mut known=BTreeSet::new();let mut entries=Vec::new();
+        let mut known=BTreeSet::new();let mut entries=Vec::new();let mut archived_bundles=Vec::new();
+        let mut all_ids=BTreeSet::new();
         let held:BTreeSet<&str>=manual_holds.iter().map(String::as_str).collect();
         if held.len()!=manual_holds.len()||held.len()>512{return Err(Error::Limit);}
         for r in v.runs.iter().filter(|r|r.source_root_sha256==p.source_root_sha256){
             let BackupRunState::Verified{bundle_id,logical_sha256,base_bundle_id,base_key_id,capture_ms}=&r.state else{continue;};
             let intent=self.intent(&r.run_id)?;
             if intent.logical_sha256!=*logical_sha256||intent.key_id!=r.key_id||intent.recorded_ms!=*capture_ms{return Err(Error::Integrity);}
-            let name=directory_name(&r.run_id)?;let bundle=parent.join(&name);
+            let (name,bundle,archived)=rotation::locate(parent,&r.run_id)?;
             let k=key(broker,&r.key_id,BackupKeyPurpose::Read)?;
             match &intent.mode{
                 ManagedBackupMode::Full=>{
@@ -317,7 +324,8 @@ impl BackupManager{
                 ManagedBackupMode::Differential{base_run_id}=>{
                     let old=self.base_run(&v,&p.source_root_sha256,base_run_id)?;
                     let old_key=key(broker,&old.key_id,BackupKeyPurpose::Read)?;
-                    let base=parent.join(directory_name(base_run_id)?);
+                    let (_,base,base_archived)=rotation::locate(parent,base_run_id)?;
+                    if !archived&&base_archived{return Err(Error::Integrity);}
                     let b=SharedCas::verify_encrypted_delta(&base,&bundle,&old_key,&k,p.settings.max_plaintext_bytes,&mut progress)?;
                     if &b.bundle_id!=bundle_id||&b.plan.plan_sha256!=logical_sha256||b.plan.logical.current.source_root_sha256!=p.source_root_sha256||
                         b.plan.logical.current.recorded_ms!=*capture_ms||base_bundle_id.as_ref()!=Some(&b.plan.base_bundle_id)||base_key_id.as_ref()!=Some(&b.plan.base_key_id){
@@ -326,20 +334,24 @@ impl BackupManager{
                 },
             }
             if !known.insert(name){return Err(Error::Integrity);}
-            entries.push(RetentionEntry{backup_sha256:bundle_id.clone(),source_root_sha256:p.source_root_sha256.clone(),recorded_ms:*capture_ms,
-                base_sha256:base_bundle_id.clone(),manually_protected:held.contains(bundle_id.as_str())});
-            if entries.len()>512{return Err(Error::Limit);}
+            if !all_ids.insert(bundle_id.clone())||all_ids.len()>512{return Err(Error::Limit);}
+            if archived{archived_bundles.push(bundle_id.clone());}
+            else{entries.push(RetentionEntry{backup_sha256:bundle_id.clone(),source_root_sha256:p.source_root_sha256.clone(),recorded_ms:*capture_ms,
+                base_sha256:base_bundle_id.clone(),manually_protected:held.contains(bundle_id.as_str())});}
         }
         for e in fs::read_dir(&parent)?{
             let e=e?;let name=e.file_name().into_string().map_err(|_|Error::UnsafePath)?;
             if name=="shared-cas.lock"{existing(&e.path())?;continue;}
             private_dir(&e.path())?;if !known.remove(&name){return Err(Error::State);}
         }
-        if !known.is_empty()||manual_holds.iter().any(|id|!entries.iter().any(|e|&e.backup_sha256==id)){return Err(Error::Missing);}
+        if !known.is_empty()||manual_holds.iter().any(|id|!all_ids.contains(id)){return Err(Error::Missing);}
+        if entries.is_empty(){return Err(Error::State);}
+        archived_bundles.sort();
         let plan=retention_preview(&entries,now)?;
         let mut required=journal.required_key_ids()?;
         if !required.contains(&p.settings.active_key_id){required.push(p.settings.active_key_id.clone());required.sort();}
-        Ok(ManagedRetentionReview{policy_sha256:p.policy_sha256.clone(),journal_head:v.head,verified_bundles:entries.len(),
+        let review_sha256=digest(&serde_json::to_vec(&("rust-ai-managed-retention-v2",&p.policy_sha256,&v.head,now,&plan,&archived_bundles,&required))?);
+        Ok(ManagedRetentionReview{policy_sha256:p.policy_sha256.clone(),journal_head:v.head,verified_bundles:entries.len(),archived_bundles,reviewed_ms:now,review_sha256,
             plan,required_key_ids:required,deletion_authorized:false})
     }
 }

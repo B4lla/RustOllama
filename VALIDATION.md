@@ -62,6 +62,8 @@ F03 gestión local de backups (ADR-082): política versionada, broker abstracto,
 
 F03 consumidor Windows ai-daemon (ADR-083): feature windows-cas-backup-lab con keyring 3.6.3 windows-native; 2 pruebas de parser escritas, no ejecutadas. Sin validación Windows Credential Manager, ACL, lockfile, service account, runtime ni activación de producto.
 
+F03 Linux y rotación reversible (ADR-084): 2 Rust escritas, no ejecutadas. Secret Service requiere sesión D-Bus/servicio y dependencias de sistema; no fallback. Retirada mediante rename cooperativo no libera disco, no revoca claves; Windows rename bajo lock pendiente. CAS v10/F01 v12 intactos.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

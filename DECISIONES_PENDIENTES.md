@@ -708,3 +708,7 @@ D17/A4: política append-only en directorio separado, bind inmutable de hashes d
 ## F03 — Consumidor daemon Windows (ADR-083)
 
 D17/A4: feature Windows explícita, keyring =3.6.3 windows-native, clave aleatoria y ID aleatorio sin sobrescribir intencionalmente, usuario Windows actual; no export/delete/fallback/auto-provision. Directorios privados preexistentes y ACL responsabilidad del operador hasta validación. Comandos offline y servicio foreground opt-in de backups full diarios, un paso manual puede elegir base delta, chequeo cada 30s y parada cooperativa en worker dedicado; no auto-retry, no habilitar serve normal ni instalar servicio. No integrar DB de producto o autorizar NAS. Linux/backend de servicio, recuperación/revocación de claves, ACL, lockfile y gates pendientes. A1–A5 intactos.
+
+## F03 — Secret Service y rotación reversible (ADR-084)
+
+D17/A4: Linux usa keyring 3.6.3 sync-secret-service+crypto-rust, sesión D-Bus y servicio del usuario, no fallback headless ni export. Rotación retira candidatos verificados mediante rename reversible en el mismo parent, no borra bytes, conserva recibos y todas las claves, base activa no puede retirarse si depende un delta activo. Reactivar base antes del delta; límites de inventario se mantienen. Review exacto y confirmación explícita, CLI review 5 minutos. No liberar espacio ni destruir claves hasta contrato de purge, autoridad y recuperación aprobados; no asumir permisos de servicio ni ACL. A1–A5 intactos.

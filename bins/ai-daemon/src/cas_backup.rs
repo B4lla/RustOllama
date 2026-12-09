@@ -1,4 +1,4 @@
-//! Explicit Windows CAS backup laboratory entry points. No product DB,
+//! Explicit Windows/Linux CAS backup laboratory entry points. No product DB,
 //! IPC privileges, auto-start, network, automatic credential deletion or
 //! fallback credential store. Synchronous OS and file work runs on one
 //! dedicated blocking worker with its own single-thread async runtime.
@@ -9,17 +9,21 @@ use zeroize::Zeroizing;
 use super::stop_signals::StopSignals;
 
 const SERVICE:&str="RustAI.CAS.Backup.Lab.v1";
-const HELP:&str="Windows CAS backup laboratory (disposable/private CAS only):
+const HELP:&str="Windows/Linux CAS backup laboratory (disposable/private CAS only):
   ai-daemon lab-cas-key-create --confirm
   ai-daemon lab-cas-backup-configure <cas> <manager> <journal> <parent> <scratch> <expected-policy-sha|new> <key-id> <on|off> <minute-utc> <max-bytes> <margin-bytes> --confirm-scratch
   ai-daemon lab-cas-backup-status <cas> <manager> <journal> <parent> <scratch>
+  ai-daemon lab-cas-backup-retention <cas> <manager> <journal> <parent> <scratch> [hold-bundle-id ...]
+  ai-daemon lab-cas-backup-archive <cas> <manager> <journal> <parent> <scratch> <bundle-id> <review-sha> <reviewed-ms> --confirm [hold-bundle-id ...]
+  ai-daemon lab-cas-backup-reactivate <cas> <manager> <journal> <parent> <scratch> <bundle-id> <review-sha> <reviewed-ms> --confirm [hold-bundle-id ...]
+  ai-daemon lab-cas-key-dependencies <cas> <manager> <journal> <parent> <scratch> <key-id>
   ai-daemon lab-cas-backup-step <cas> <manager> <journal> <parent> <scratch> <full|base-run-id> --confirm
   ai-daemon lab-cas-backup-recover <cas> <manager> <journal> <parent> <scratch> --confirm
   ai-daemon lab-cas-backup-fail <cas> <manager> <journal> <parent> <scratch> <expected-run-id> --confirm
   ai-daemon lab-serve-cas-backups <cas> <manager> <journal> <parent> <scratch> --confirm
   All roots must already exist, be distinct and have operator-verified private ACLs.
   Foreground service uses full backups only, stops on any error or unresolved claim.
-  Keys are stored in the current Windows user's credential manager. No export or delete.
+  Keys are stored in the current user's native credential store (Windows Credential Manager or Linux Secret Service). No export or delete.
 ";
 const POLL:Duration=Duration::from_secs(30);
 fn invalid()->Error{Error::State}
@@ -32,11 +36,11 @@ fn ascii_id(id:&str)->Result<()>{
 }
 fn entry(id:&str)->Result<keyring::Entry>{
     ascii_id(id)?;
-    // Compile only with windows-native; no mock/default cross-platform path.
+    // Compile only with a real platform backend; no fallback or mock.
     keyring::Entry::new(SERVICE,id).map_err(|_|Error::State)
 }
-struct WindowsBroker;
-impl BackupKeyBroker for WindowsBroker{
+struct OsBroker;
+impl BackupKeyBroker for OsBroker{
     fn load(&mut self,id:&str,_purpose:BackupKeyPurpose)->Result<BackupKey>{
         let raw=Zeroizing::new(entry(id)?.get_secret().map_err(|e|match e{
             keyring::Error::NoEntry=>Error::Missing,_=>Error::State,
@@ -82,8 +86,14 @@ impl Roots{
         let mut dirs=Vec::new();
         for p in [&self.cas,&self.manager,&self.journal,&self.parent,&self.scratch]{
             let m=std::fs::symlink_metadata(p)?;
-            use std::os::windows::fs::MetadataExt;
-            if !m.is_dir()||m.file_type().is_symlink()||m.file_attributes()&0x400!=0{return Err(Error::UnsafePath);}
+            if !m.is_dir()||m.file_type().is_symlink(){return Err(Error::UnsafePath);}
+            #[cfg(windows)] {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes()&0x400!=0{return Err(Error::UnsafePath);}
+            }
+            #[cfg(target_os="linux")] {
+                ai_ipc::linux::checked_directory(p).map_err(|_|Error::UnsafePath)?;
+            }
             dirs.push(p.canonicalize()?);
         }
         for (i,p) in dirs.iter().enumerate(){for q in &dirs[i+1..]{
@@ -103,6 +113,11 @@ fn mode(a:&OsString)->Result<ManagedBackupMode>{
 }
 enum Command{
     Configure{expected:String,settings:BackupPolicySettings},Status,Step(ManagedBackupMode),Recover,Fail(String),Serve,
+    Retention(Vec<String>),Rotate{bundle:String,review:String,reviewed_ms:u64,holds:Vec<String>,archive:bool},KeyDependencies(String),
+}
+fn holds(args:&[OsString])->Result<Vec<String>>{
+    if args.len()>512{return Err(Error::Limit);}
+    args.iter().map(|a|{let s=str_arg(a)?;ascii_id(s)?;Ok(s.to_owned())}).collect()
 }
 fn parse(cmd:&str,args:&[OsString])->Result<(Roots,Command)>{
     let roots=Roots::parse(args)?;let tail=&args[5..];
@@ -115,6 +130,12 @@ fn parse(cmd:&str,args:&[OsString])->Result<(Roots,Command)>{
                 active_key_id:key,max_plaintext_bytes:num(max)?,free_margin_bytes:num(margin)?,plaintext_scratch_authorized:true}}
         },
         ("lab-cas-backup-status",[])=>Command::Status,
+        ("lab-cas-backup-retention",rest)=>Command::Retention(holds(rest)?),
+        ("lab-cas-backup-archive"|"lab-cas-backup-reactivate",[bundle,review,reviewed,confirm,rest @ ..]) if confirm=="--confirm"=>{
+            let bundle=str_arg(bundle)?;let review=str_arg(review)?;ascii_id(bundle)?;ascii_id(review)?;
+            Command::Rotate{bundle:bundle.into(),review:review.into(),reviewed_ms:num(reviewed)?,holds:holds(rest)?,archive:cmd=="lab-cas-backup-archive"}
+        },
+        ("lab-cas-key-dependencies",[id])=>{let id=str_arg(id)?;ascii_id(id)?;Command::KeyDependencies(id.into())},
         ("lab-cas-backup-step",[m,c]) if c=="--confirm"=>Command::Step(mode(m)?),
         ("lab-cas-backup-recover",[c]) if c=="--confirm"=>Command::Recover,
         ("lab-cas-backup-fail",[id,c]) if c=="--confirm"=>{let id=str_arg(id)?;ascii_id(id)?;Command::Fail(id.into())},
@@ -133,10 +154,10 @@ async fn step(roots:&Roots,mode:ManagedBackupMode,stop:&AtomicBool)->Result<bool
     let p=require_policy(&manager)?;let at=now()?;
     match manager.due(&cas,&journal,&roots.parent,&roots.scratch,&p,at)?{
         BackupDue::Due{..}=>{},
-        _=>return Ok(false),
+        _=>{cas.close().await?;return Ok(false);},
     }
     check_stop(stop)?;
-    let mut broker=WindowsBroker;
+    let mut broker=OsBroker;
     let r=manager.dispatch(&mut cas,&journal,&roots.parent,&roots.scratch,&p,&journal.view()?,mode,&mut broker,at,
         ||now().map_or(0,|t|t),true,|_,_|!stop.load(Ordering::Acquire)).await?;
     // Receipt is durable; print only opaque identifier, no key material or paths.
@@ -165,7 +186,7 @@ async fn action(roots:Roots,cmd:Command,stop:Arc<AtomicBool>)->Result<()>{
                     let old=manager.policy()?;
                     if old.as_ref().map(|p|p.policy_sha256.as_str()).unwrap_or("new")!=expected{return Err(Error::Stale);}
                     // Verify availability without printing or persisting secret.
-                    let _key=WindowsBroker.load(&settings.active_key_id,BackupKeyPurpose::Encrypt)?;
+                    let _key=OsBroker.load(&settings.active_key_id,BackupKeyPurpose::Encrypt)?;
                     let p=manager.configure(&cas,&journal,&roots.parent,&roots.scratch,old.as_ref(),settings,now()?,true)?;
                     println!("cas_backup_policy={} revision={}",p.policy_sha256,p.revision);
                 },
@@ -178,8 +199,34 @@ async fn action(roots:Roots,cmd:Command,stop:Arc<AtomicBool>)->Result<()>{
                         Err(e)=>return Err(e),
                     }
                 },
+                Command::Retention(holds)=>{
+                    let p=require_policy(&manager)?;let mut broker=OsBroker;
+                    let review=manager.review_retention(&cas,&journal,&roots.parent,&roots.scratch,&p,&mut broker,&holds,now()?,|_,_|!stop.load(Ordering::Acquire))?;
+                    println!("review={} reviewed_ms={} active={} archived={}",review.review_sha256,review.reviewed_ms,review.verified_bundles,review.archived_bundles.len());
+                    for id in &review.plan.candidates{println!("candidate={id}");}
+                    for id in &review.archived_bundles{println!("archived={id}");}
+                },
+                Command::Rotate{bundle,review,reviewed_ms,holds,archive}=>{
+                    let p=require_policy(&manager)?;let mut broker=OsBroker;
+                    let current=now()?;
+                    if reviewed_ms>current||current-reviewed_ms>300_000{return Err(Error::Stale);}
+                    let fresh=manager.review_retention(&cas,&journal,&roots.parent,&roots.scratch,&p,&mut broker,&holds,reviewed_ms,|_,_|!stop.load(Ordering::Acquire))?;
+                    if fresh.review_sha256!=review{return Err(Error::Stale);}
+                    check_stop(&stop)?;
+                    let receipt=if archive{
+                        manager.archive_backup(&cas,&journal,&roots.parent,&roots.scratch,&p,&fresh,&bundle,&mut broker,&holds,true,|_,_|!stop.load(Ordering::Acquire))?
+                    }else{
+                        manager.reactivate_backup(&cas,&journal,&roots.parent,&roots.scratch,&p,&fresh,&bundle,&mut broker,&holds,true,|_,_|!stop.load(Ordering::Acquire))?
+                    };
+                    println!("bundle={} archived={} physical_deletion=false",receipt.bundle_id,receipt.archived);
+                },
+                Command::KeyDependencies(id)=>{
+                    let p=require_policy(&manager)?;
+                    let r=manager.review_key_dependency(&journal,&p,&id)?;
+                    println!("key_id={} active_policy={} active_claim={} direct_runs={} dependent_runs={} destruction_authorized=false",r.key_id,r.active_policy,r.active_claim,r.direct_runs.len(),r.dependent_runs.len());
+                },
                 Command::Recover=>{
-                    let p=require_policy(&manager)?;let mut broker=WindowsBroker;
+                    let p=require_policy(&manager)?;let mut broker=OsBroker;
                     let r=manager.recover_completed(&mut cas,&journal,&roots.parent,&roots.scratch,&p,&journal.view()?,
                         &mut broker,now()?,true,|_,_|!stop.load(Ordering::Acquire)).await?;
                     println!("cas_backup=recovered run={}",r.run_id);
@@ -207,7 +254,7 @@ pub(crate) async fn run(args:&[OsString])->std::result::Result<bool,Box<dyn std:
         let id=tokio::task::spawn_blocking(create_key).await??;
         println!("cas_backup_key_id={id}");return Ok(true);
     }
-    if !matches!(cmd,"lab-cas-backup-configure"|"lab-cas-backup-status"|"lab-cas-backup-step"|"lab-cas-backup-recover"|"lab-cas-backup-fail"|"lab-serve-cas-backups"){return Ok(false);}
+    if !matches!(cmd,"lab-cas-backup-configure"|"lab-cas-backup-status"|"lab-cas-backup-step"|"lab-cas-backup-recover"|"lab-cas-backup-fail"|"lab-serve-cas-backups"|"lab-cas-backup-retention"|"lab-cas-backup-archive"|"lab-cas-backup-reactivate"|"lab-cas-key-dependencies"){return Ok(false);}
     let (roots,command)=parse(cmd,&args[1..])?;
     let mut signals=StopSignals::register()?;
     let stop=Arc::new(AtomicBool::new(false));let worker_stop=Arc::clone(&stop);
@@ -238,6 +285,14 @@ mod tests{
         a.push("extra".into());assert!(parse("lab-cas-backup-step",&a).is_err());
         assert!(parse("lab-serve-cas-backups",&dirs()).is_err());
         Ok(())
+    }
+    #[test]
+    fn retention_commands_require_review_and_confirmation()->Result<()>{
+        let mut a=dirs();a.push("a".repeat(64).into());a.push("b".repeat(64).into());a.push("1".into());
+        assert!(parse("lab-cas-backup-archive",&a).is_err());
+        a.push("--confirm".into());
+        assert!(matches!(parse("lab-cas-backup-archive",&a)?.1,Command::Rotate{archive:true,..}));
+        a.push("../bad".into());assert!(parse("lab-cas-backup-reactivate",&a).is_err());Ok(())
     }
     #[test]
     fn backup_key_id_and_base_are_not_paths()->Result<()>{

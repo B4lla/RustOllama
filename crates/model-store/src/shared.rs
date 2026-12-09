@@ -40,6 +40,8 @@ pub use backup::sealed::journal::{BackupJournal,BackupRun,BackupRunState,BackupJ
 pub use backup::sealed::journal::managed::{BackupManager,ManagedBackupPolicy,BackupPolicySettings,ManagedBackupMode,
     BackupKeyBroker,BackupKeyPurpose,ManagedBackupReceipt,ManagedRetentionReview};
 #[cfg(feature="encrypted-backup-lab")]
+pub use backup::sealed::journal::managed::rotation::{RotationReceipt,KeyDependencyReview};
+#[cfg(feature="encrypted-backup-lab")]
 pub use backup::sealed::authority::{MultiAuthorityReview,PeerAuthorityReview,MultiDeltaAuthorityReview,PeerDeltaAuthorityReview};
 pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict,RestoreReview,RetentionEntry,RetentionPlan,retention_preview};
 pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};

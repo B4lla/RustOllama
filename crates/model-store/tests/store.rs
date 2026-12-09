@@ -1790,6 +1790,39 @@ mod shared_cas_tests{
         assert!(done.journal.active.is_none());Ok(())
     }
 
+
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_managed_rotation_archives_only_reviewed_candidates_and_keeps_keys()->Test{
+        use ai_model_store::shared::{BackupManager,BackupJournal,BackupPolicySettings,BackupSchedule,ManagedBackupMode,BackupRunState};
+        let d=setup()?;let jr=setup()?;let mr=setup()?;let parent=setup()?;let scratch=setup()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let journal=BackupJournal::open(jr.path())?;
+        let manager=BackupManager::open(mr.path())?;let mut broker=FixtureBackupBroker;
+        let settings=BackupPolicySettings{schedule:BackupSchedule{enabled:true,minute_utc:0},active_key_id:"old".into(),
+            max_plaintext_bytes:32*1024*1024,free_margin_bytes:0,plaintext_scratch_authorized:true};
+        let p=manager.configure(&cas,&journal,parent.path(),scratch.path(),None,settings,1,true)?;
+        let day=86_400_000;
+        for i in 0..10_u64{
+            manager.dispatch(&mut cas,&journal,parent.path(),scratch.path(),&p,&journal.view()?,ManagedBackupMode::Full,
+                &mut broker,i*day+2,||i*day+3,true,|_,_|true).await?;
+        }
+        let review=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],10*day,|_,_|true)?;
+        let bundle=review.plan.candidates.first().ok_or("candidate")?.clone();
+        assert!(manager.archive_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&bundle,&mut broker,&[],false,|_,_|true).is_err());
+        let receipt=manager.archive_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&bundle,&mut broker,&[],true,|_,_|true)?;
+        assert!(!receipt.physical_deletion_performed);
+        assert!(parent.path().join(format!("retired-{}",receipt.run_id)).exists());
+        let after=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],10*day,|_,_|true)?;
+        assert_eq!(after.verified_bundles,9);assert!(after.archived_bundles.contains(&bundle));
+        let dep=manager.review_key_dependency(&journal,&p,"old")?;
+        assert!(dep.required_by_journal&&!dep.destruction_authorized);
+        assert!(dep.direct_runs.contains(&receipt.run_id));
+        assert!(manager.archive_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&bundle,&mut broker,&[],true,|_,_|true).is_err());
+        manager.reactivate_backup(&cas,&journal,parent.path(),scratch.path(),&p,&after,&bundle,&mut broker,&[],true,|_,_|true)?;
+        assert_eq!(manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],10*day,|_,_|true)?.verified_bundles,10);
+        assert!(journal.view()?.runs.iter().all(|r|matches!(&r.state,BackupRunState::Verified{..})));Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
