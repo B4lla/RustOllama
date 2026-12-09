@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 continuidad temporal lab (ADR-058): wire v2 con RRULE/TZDB/ventana/cursor y linaje explícito, ampliación de horizonte por revisión/cursor sin sobrescribir configuración, recuperación manual de one-shot missed sin intentos, conservación de terminales, metadatos consultables y CAS/SQL guards. 11 pruebas Rust escritas, no ejecutadas.
+- [ ] F16 aceptación/producto: renovación automática/retención y horizonte rodante, RRULE/linaje normalizados y eventos específicos, edición bajo mismo ID, migración TZDB, revisión de permisos efectivos, reloj monotónico y fencing, daemon/UI. Pruebas y lockfile pendientes. Ver `docs/evidence/f16-timeline/closure.md`.
+
 - [x] F16 lógica temporal lab: feature opcional de calendario, RRULE diario/semanal/mensual y one-shot, IANA y DST explícito, preview UTC con COUNT/UNTIL globales, materialización acotada, gracia RunOnce explícita, reprogramación atómica con ID/revisión nuevos y pausa inicial; persistencia conjunta con retiro de pendientes anteriores. 18 pruebas Rust nuevas escritas, no ejecutadas (ADR-057).
 - [ ] F16 calendario/edición producto: resolver lockfile con chrono/chrono-tz fijados y probar DST/fixtures; persistir regla/TZDB/linaje y renovación de horizonte, política de revisión editable bajo mismo ID, RunOnce manual de missed one-shot, fencing monotónico, UI y permisos reales. No se cierra F16. Ver `docs/evidence/f16-calendar/closure.md`.
 

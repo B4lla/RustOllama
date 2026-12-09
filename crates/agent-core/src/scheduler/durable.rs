@@ -3,6 +3,9 @@
 //! sufficient authority to dispatch; a trusted host must fence actual workers.
 use super::{Authorization, Entry, Error, Job, Lease, Outcome, Record, ReplacementPreview, Scheduler, State, id_ok};
 use crate::Revision;
+use super::timeline::{CalendarPlan, Lineage, ManualRecovery, TimelineInfo};
+#[cfg(feature="scheduler-lab-calendar")]
+use super::timeline::{CalendarDraft, HorizonUpdate};
 use ai_tool_broker::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "scheduler-lab-sqlite")]
 pub mod sqlite;
 
-const VERSION: u32 = 1;
+const LEGACY_VERSION: u32 = 1;
+const TIMELINE_VERSION: u32 = 2;
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +89,13 @@ impl From<&Scope> for ScopeWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JobWire { job: Job, paused: bool, records: Vec<Record> }
+struct JobWire {
+    job: Job, paused: bool, records: Vec<Record>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    plan: Option<CalendarPlan>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    lineage: Option<Lineage>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
@@ -94,10 +104,11 @@ struct Wire {
 }
 
 fn encode(q: &Scheduler, generation: u64) -> Result<Vec<u8>, DurableError> {
-    let wire = Wire { version: VERSION, generation, scope: ScopeWire::from(&q.scope),
+    let version=if q.jobs.values().any(|e|e.plan.is_some()||e.lineage.is_some()){TIMELINE_VERSION}else{LEGACY_VERSION};
+    let wire = Wire { version, generation, scope: ScopeWire::from(&q.scope),
         observed_ms: q.now, parallel: q.parallel, clock_blocked: q.clock_blocked,
         jobs: q.jobs.values().map(|e| JobWire { job: e.job.clone(), paused: e.paused,
-            records: e.records.values().cloned().collect() }).collect() };
+            records: e.records.values().cloned().collect(), plan:e.plan.clone(), lineage:e.lineage.clone() }).collect() };
     let bytes = serde_json::to_vec(&wire).map_err(|_| DurableError::InvalidCheckpoint)?;
     if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
     Ok(bytes)
@@ -107,7 +118,8 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
     use DurableError::InvalidCheckpoint as Bad;
     if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
     let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Bad)?;
-    if wire.version != VERSION || wire.generation == 0 || wire.jobs.len() > 128 {
+    if !matches!(wire.version,LEGACY_VERSION|TIMELINE_VERSION) || wire.generation == 0 || wire.jobs.len() > 128
+        || ((wire.version==TIMELINE_VERSION)!=wire.jobs.iter().any(|e|e.plan.is_some()||e.lineage.is_some())) {
         return Err(Bad);
     }
     if wire.scope != ScopeWire::from(scope) { return Err(DurableError::Scheduler(Error::Scope)); }
@@ -118,11 +130,16 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
     for e in wire.jobs {
         // Expired jobs must remain as tombstones. Validate static configuration
         // independently of the checkpoint wall clock (registration rejects expiry).
-        if !e.job.valid(0) || e.records.len() != e.job.occurrences.len() { return Err(Bad); }
+        if !e.job.valid(0) {return Err(Bad);}
+        let expected=match &e.plan {
+            Some(p)=>p.validate(&e.job).map_err(|_|Bad)?,
+            None=>e.job.occurrences.clone(),
+        };
+        if e.records.len()!=expected.len() || expected.len()>128{return Err(Bad);}
         let mut records = BTreeMap::new();
         let mut active_for_job = false;
         // Exact calendar order also rejects duplicate or substituted occurrence IDs.
-        for (r, occurrence) in e.records.into_iter().zip(&e.job.occurrences) {
+        for (r, occurrence) in e.records.into_iter().zip(&expected) {
             if r.occurrence != *occurrence || r.attempt > e.job.max_attempts
                 || r.retry_at < occurrence.due_ms
                 || (r.attempt == 0 && r.retry_at != occurrence.due_ms)
@@ -151,11 +168,12 @@ fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError>
             if records.insert(occurrence.due_ms, r).is_some() { return Err(Bad); }
         }
         let id = e.job.id.clone();
-        if q.jobs.insert(id, Entry { job: e.job, paused: e.paused, records }).is_some() {
+        if q.jobs.insert(id, Entry { job: e.job, paused: e.paused, records, plan:e.plan, lineage:e.lineage }).is_some() {
             return Err(Bad);
         }
     }
     if occupied > q.parallel { return Err(Bad); }
+    q.validate_lineage().map_err(|_|Bad)?;
     Ok((q, wire.generation))
 }
 
@@ -235,12 +253,31 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         self.healthy()?;
         self.state.preview_replacement(scope, old, expected, new).map_err(DurableError::Scheduler)
     }
-    /// One registration transaction also retires the old pending occurrences.
-    /// Existing v2 history records register plus both IDs' changed rows in the
-    /// same generation; no explicit revision lineage field is claimed.
+    /// One registration transaction retires the old pending occurrences
+    /// and records the explicit predecessor in the checkpoint.
     pub async fn replace_pending(&mut self, scope: &Scope, old: &str, expected: Revision, new: Job)
         -> Result<ReplacementPreview, DurableError> {
         self.transition(Operation::Register, |q| q.replace_pending(scope, old, expected, new)).await
+    }
+    pub fn timeline(&self,scope:&Scope,id:&str)->Result<TimelineInfo,DurableError>{
+        self.healthy()?;self.state.timeline(scope,id).map_err(DurableError::Scheduler)
+    }
+    #[cfg(feature="scheduler-lab-calendar")]
+    pub async fn register_calendar(&mut self,scope:&Scope,job:Job,draft:CalendarDraft,missed:super::Missed)->Result<(),DurableError>{
+        self.transition(Operation::Register,|q|q.register_calendar(scope,job,draft,missed)).await
+    }
+    #[cfg(feature="scheduler-lab-calendar")]
+    pub async fn replace_calendar(&mut self,scope:&Scope,old:&str,expected:Revision,job:Job,draft:CalendarDraft,missed:super::Missed)
+        ->Result<ReplacementPreview,DurableError>{
+        self.transition(Operation::Register,|q|q.replace_calendar(scope,old,expected,job,draft,missed)).await
+    }
+    #[cfg(feature="scheduler-lab-calendar")]
+    pub async fn extend_horizon(&mut self,scope:&Scope,id:&str,expected:Revision,expected_through:u64,through:u64)
+        ->Result<HorizonUpdate,DurableError>{
+        self.transition(Operation::Register,|q|q.extend_horizon(scope,id,expected,expected_through,through)).await
+    }
+    pub async fn recover_missed(&mut self,scope:&Scope,id:&str,expected:Revision,request:ManualRecovery)->Result<Lineage,DurableError>{
+        self.transition(Operation::Register,|q|q.recover_missed(scope,id,expected,request)).await
     }
     pub async fn advance(&mut self, now: u64) -> Result<(), DurableError> {
         self.transition(Operation::Advance, |q| q.advance(now)).await

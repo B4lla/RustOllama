@@ -6,6 +6,8 @@ use ai_tool_broker::Scope;
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 pub mod durable;
+pub mod timeline;
+use timeline::{CalendarPlan, Lineage, LinkKind};
 #[cfg(feature = "scheduler-lab-calendar")]
 pub mod calendar;
 
@@ -99,7 +101,10 @@ struct Record {
     run_until: u64,
 }
 #[derive(Clone)]
-struct Entry { job: Job, paused: bool, records: BTreeMap<u64, Record> }
+struct Entry {
+    job: Job, paused: bool, records: BTreeMap<u64, Record>,
+    plan: Option<CalendarPlan>, lineage: Option<Lineage>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplacementPreview {
     pub old_job: String, pub old_revision: Revision,
@@ -148,7 +153,7 @@ impl Scheduler {
         if self.jobs.contains_key(&job.id) { return Err(Error::Duplicate); }
         if self.jobs.len() >= 128 { return Err(Error::Limit); }
         let records = job.occurrences.iter().map(|&o| (o.due_ms, Record { occurrence: o, state: State::Pending, attempt: 0, retry_at: o.due_ms, lease: None, lease_until: 0, run_until: 0 })).collect();
-        self.jobs.insert(job.id.clone(), Entry { job, paused: false, records });
+        self.jobs.insert(job.id.clone(), Entry { job, paused: false, records, plan: None, lineage: None });
         self.refresh();
         Ok(())
     }
@@ -161,6 +166,7 @@ impl Scheduler {
         if self.clock_blocked { return Err(Error::Clock); }
         let entry = self.jobs.get(old).ok_or(Error::Missing)?;
         if entry.job.revision != expected { return Err(Error::Stale); }
+        if self.has_successor(old) { return Err(Error::State); }
         if !new.valid(self.now) || new.id == old || new.revision == expected
             || new.occurrences.iter().any(|o| o.due_ms <= self.now) { return Err(Error::Invalid); }
         if self.jobs.contains_key(&new.id) { return Err(Error::Duplicate); }
@@ -174,7 +180,8 @@ impl Scheduler {
         }
         // No repeated replacement of an already retired job and no replay of
         // old terminal dates, including manually cancelled future dates.
-        if cancel_pending.is_empty() || new.occurrences.iter().any(|o| retain_terminal.binary_search(&o.due_ms).is_ok()) {
+        if cancel_pending.is_empty() || new.occurrences.iter().any(|o|
+            retain_terminal.binary_search(&o.due_ms).is_ok() || self.ancestor_has_due(old, o.due_ms)) {
             return Err(Error::State);
         }
         Ok(ReplacementPreview { old_job: old.into(), old_revision: expected,
@@ -197,7 +204,8 @@ impl Scheduler {
         for r in entry.records.values_mut() {
             if r.state == State::Pending { r.state = State::Cancelled; }
         }
-        self.jobs.insert(new.id.clone(), Entry { job: new, paused: true, records });
+        self.jobs.insert(new.id.clone(), Entry { job: new, paused: true, records, plan: None,
+            lineage: Some(Lineage { predecessor: old.into(), predecessor_revision: expected, kind: LinkKind::Replacement }) });
         Ok(preview)
     }
 
@@ -283,6 +291,7 @@ impl Scheduler {
     }
     pub fn pause(&mut self, scope: &Scope, job: &str, paused: bool) -> Result<(), Error> {
         self.check(scope)?;
+        if !paused && self.has_successor(job) { return Err(Error::State); }
         self.jobs.get_mut(job).ok_or(Error::Missing)?.paused = paused;
         self.refresh();
         Ok(())

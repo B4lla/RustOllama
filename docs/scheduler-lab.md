@@ -60,3 +60,13 @@ Feature `scheduler-lab-calendar` opt-in: DTSTART local exacto `YYYY-MM-DDTHH:MM:
 ```sh
 cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_calendar --test scheduler_reschedule --test scheduler --test scheduler_durable
 ```
+
+## Continuidad temporal persistente (ADR-058)
+
+`timeline::CalendarDraft` y `register_calendar`/`replace_calendar` guardan DTSTART, RRULE, zona, política DST, proveedor/TZDB, ventana y cursor. `extend_horizon` exige revisión y cursor esperados, sin lease activa/Unknown ni trabajo retirado; calcula desde DTSTART (COUNT global), añade filas sin cambiar revisión/configuración inicial y admite segmentos vacíos. El total permanece limitado a 128 ocurrencias por job; no hay poda ni timer. Se aplica Skip/gracia al observar fechas vencidas. `timeline` devuelve plan y linaje, sucesor y contador. La metadata es wire v2, preserva lectura de v1 legacy; con feature calendario desactivado o TZDB distinta se rechaza restore de planes. SQL v2 mantiene revisión original y proyecta nuevas ocurrencias, verifica evolución de metadata en CAS. No normaliza plan/linaje ni crea eventos de operación específicos.
+
+`recover_missed` permite crear manualmente un nuevo one-shot pausado si el original Skip está Skipped/Expired sin intentos. Nueva identidad y revisión, fechas explícitas futuras, configuración heredada pero no grants. El padre permanece terminal y retirado; se rechazan duplicados, activos, intentados, Cancelled y Unknown. Linaje de reemplazos también persistido; sin forks/ciclos ni reutilización de fechas ancestrales. No infiere vínculos de checkpoints antiguos. No es autorización, servicio de producto ni exactamente una vez de efectos externos.
+
+```sh
+cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_timeline
+```

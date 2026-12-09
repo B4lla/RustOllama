@@ -200,6 +200,17 @@ impl<'a> SqliteCheckpointStore<'a>{
             let (prev,scope)=wire(previous)?;
             if scope!=next_scope || prev.parallel!=next.parallel || next.observed_ms<prev.observed_ms
                 || prev.generation.checked_add(1)!=Some(next.generation){return Err(StoreFailure::Invalid);}
+            // Existing calendar definitions and lineage are immutable. Only a
+            // forward horizon cursor is allowed; SQL separately guards records.
+            let by_id:std::collections::BTreeMap<&str,&super::JobWire>=next.jobs.iter().map(|j|(j.job.id.as_str(),j)).collect();
+            for before in &prev.jobs {
+                let after=by_id.get(before.job.id.as_str()).ok_or(StoreFailure::Invalid)?;
+                if before.lineage!=after.lineage || !(match (&before.plan,&after.plan) {
+                    (None,None)=>true,
+                    (Some(a),Some(b))=>a.can_extend_to(b),
+                    _=>false,
+                }) {return Err(StoreFailure::Invalid);}
+            }
             let count=sqlx::query("UPDATE scheduler_lab_checkpoint SET payload=? WHERE singleton=1 AND payload=?")
                 .bind(replacement).bind(previous).execute(&mut *tx).await.map_err(unavailable)?.rows_affected();
             if count!=1{return Err(StoreFailure::Conflict);}
@@ -314,6 +325,18 @@ impl<'a> SqliteCheckpointStore<'a>{
             .collect::<Result<Vec<_>,StoreFailure>>()?;
         tx.commit().await.map_err(unavailable)?;
         Ok(finish_page(records,limit,|r|r.generation))
+    }
+
+    /// Verified timeline metadata from the checkpoint (not normalized SQL).
+    pub async fn timeline(&mut self,scope:&Scope,job:&str)->Result<super::TimelineInfo,StoreFailure>{
+        let mut tx=self.conn.begin().await.map_err(unavailable)?;
+        check_schema(&mut tx,2).await?;
+        let bytes=load_payload(&mut tx).await?.ok_or(StoreFailure::Invalid)?;
+        verify(&mut tx,Some(&bytes)).await?;
+        let (state,_)=decode(scope,&bytes).map_err(|_|StoreFailure::Invalid)?;
+        let info=state.timeline(scope,job).map_err(|_|StoreFailure::Invalid)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(info)
     }
 
     pub async fn attempts(&mut self,scope:&Scope,job:&str,due:u64)->Result<Vec<AttemptRecord>,StoreFailure>{

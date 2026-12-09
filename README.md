@@ -625,3 +625,5 @@ El scheduler de laboratorio admite estado persistido, CAS exacto y recuperación
 F16 lab v2 (ADR-056): proyección normalizada e historial transaccional, migración explícita v1 y páginas de historial de generaciones/ocurrencias e intentos. Sólo DB descartable; no modificación del esquema F01. Sin ejecución. Ver `docs/scheduler-lab.md` y `docs/evidence/f16-normalized-journal/closure.md`.
 
 F16 calendario lab (ADR-057): feature `scheduler-lab-calendar`, RRULE acotado y preview IANA/DST; RunOnce con gracia explícita y reprogramación de pendientes a un nuevo ID/revisión inicialmente pausado. Sin integración de producto, sin ejecución ni lockfile resuelto. Ver `docs/scheduler-lab.md`.
+
+F16 continuidad temporal (ADR-058): wire v2 para calendario/linaje, ampliación explícita del horizonte y recuperación manual de one-shot perdido sin intentos. El historial conserva la revisión inicial; metadatos en checkpoint verificado, no migración F01 ni ejecución real.
