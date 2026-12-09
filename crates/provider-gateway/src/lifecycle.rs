@@ -179,6 +179,21 @@ pub struct Retired {
     pub exit_evidence: EvidenceId,
     pub reconciliation: Option<EvidenceId>,
 }
+// Identity history survives worker exit within this epoch. Bounded by
+// admitted run IDs; not a replacement for durable account/vault registry.
+type AccountIndex = (String, String, String);
+fn account_index(key: &AccountKey) -> AccountIndex {
+    (key.owner.as_str().to_owned(), key.provider.as_str().to_owned(), key.account.as_str().to_owned())
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProfileIdentity {
+    surface: Surface, release: Digest, root: Digest, native: Digest,
+}
+impl ProfileIdentity {
+    fn from_review(r: &AccessReview) -> Self {
+        Self { surface: r.surface, release: r.release, root: r.profile_root, native: r.native_identity }
+    }
+}
 pub struct Pool {
     epoch: Digest,
     limits: Limits,
@@ -190,12 +205,16 @@ pub struct Pool {
     // restart or resume this thread until trusted reconciliation.
     retired: BTreeMap<u64, Retired>,
     seen_runs: BTreeSet<String>,
+    profiles: BTreeMap<AccountIndex, ProfileIdentity>,
+    threads: BTreeMap<String, ThreadBinding>,
+    revoked: BTreeSet<AccountIndex>,
 }
 impl Pool {
     pub fn new(epoch: Digest, limits: Limits, now_ms: u64) -> Result<Self, Error> {
         if !nonzero(epoch) || !limits.valid() { return Err(Error::Invalid); }
         Ok(Self { epoch, limits, now: now_ms, next_worker: 0, next_stop: 0, workers: BTreeMap::new(),
-            retired: BTreeMap::new(), seen_runs: BTreeSet::new() })
+            retired: BTreeMap::new(), seen_runs: BTreeSet::new(), profiles: BTreeMap::new(),
+            threads: BTreeMap::new(), revoked: BTreeSet::new() })
     }
     fn handle(&self, id: u64) -> WorkerId { WorkerId { epoch: self.epoch, id } }
     fn worker(&self, id: WorkerId) -> Result<&Worker, Error> {
@@ -219,7 +238,7 @@ impl Pool {
                 State::Running(l) if now >= l.deadline_ms => Some(Uncertain::RunExpired),
                 State::Stopping(s) if now >= s.deadline_ms => Some(Uncertain::StopExpired),
                 State::Starting(_) | State::Running(_) | State::Idle { .. }
-                    if now >= w.review.expires_at_ms => Some(Uncertain::Revoked),
+                    if now >= w.review.expires_at_ms || now >= w.review.binding.valid_until_ms => Some(Uncertain::Revoked),
                 _ => None,
             };
             if let Some(reason) = reason { Self::quarantine(w, reason); }
@@ -240,13 +259,12 @@ impl Pool {
             && a.surface == b.surface && a.release == b.release
     }
     fn isolation(&self, review: &AccessReview) -> Result<(), Error> {
-        for w in self.workers.values() {
-            let same_account = w.review.binding.selection().account == review.binding.selection().account;
-            // Do not share roots or native identity across distinct account
-            // IDs. Same account must retain exactly the same profile.
-            if same_account && !Self::same_profile(&w.review, review)
-                || !same_account && (w.review.profile_root == review.profile_root
-                    || w.review.native_identity == review.native_identity) {
+        let key = account_index(&review.binding.selection().account);
+        let candidate = ProfileIdentity::from_review(review);
+        if self.revoked.contains(&key) { return Err(Error::Denied); }
+        for (account, profile) in &self.profiles {
+            if account == &key && profile != &candidate
+                || account != &key && (profile.root == candidate.root || profile.native == candidate.native) {
                 return Err(Error::Isolation);
             }
         }
@@ -263,6 +281,9 @@ impl Pool {
         if self.seen_runs.contains(run.as_str()) { return Err(Error::Stale); }
         if self.seen_runs.len() >= MAX_RUN_IDS { return Err(Error::Limit); }
         self.isolation(&review)?;
+        if self.threads.get(thread.id().as_str()).is_some_and(|prior| prior != &thread) {
+            return Err(Error::Stale);
+        }
         // Identity collisions may remain after physical worker termination.
         // Never reuse an unresolved thread or auto-switch account.
         if self.retired.values().any(|r| r.thread.id() == thread.id() && r.reconciliation.is_none()) {
@@ -280,7 +301,7 @@ impl Pool {
             if !matches!(current.state, State::Idle { until_ms } if now < until_ms) || current.uncertain {
                 return Err(Error::State);
             }
-            let deadline_ms = now.checked_add(self.limits.run_ms).ok_or(Error::Overflow)?.min(review.expires_at_ms);
+            let deadline_ms = now.checked_add(self.limits.run_ms).ok_or(Error::Overflow)?.min(review.expires_at_ms).min(review.binding.valid_until_ms);
             let lease = Lease { worker, run: run.clone(), deadline_ms };
             let current = self.worker_mut(worker)?;
             current.review = review;
@@ -292,9 +313,11 @@ impl Pool {
         if self.workers.len() >= self.limits.workers { return Err(Error::Limit); }
         self.next_worker = self.next_worker.checked_add(1).ok_or(Error::Overflow)?;
         let worker = self.handle(self.next_worker);
-        let deadline_ms = now.checked_add(self.limits.startup_ms).ok_or(Error::Overflow)?.min(review.expires_at_ms);
+        let deadline_ms = now.checked_add(self.limits.startup_ms).ok_or(Error::Overflow)?.min(review.expires_at_ms).min(review.binding.valid_until_ms);
         let start = Start { worker, run: run.clone(), deadline_ms, surface: review.surface,
             release: review.release, profile_root: review.profile_root };
+        self.profiles.insert(account_index(&review.binding.selection().account), ProfileIdentity::from_review(&review));
+        self.threads.insert(thread.id().as_str().to_owned(), thread.clone());
         self.workers.insert(worker.id, Worker {
             thread, review, state: State::Starting(start.clone()), last_run: run.clone(),
             last_sequence: 0, last_evidence: None, uncertain: false,
@@ -328,7 +351,7 @@ impl Pool {
             Self::quarantine(self.worker_mut(start.worker)?, Uncertain::IdentityMismatch);
             return Err(Error::Evidence);
         }
-        let deadline_ms = now.checked_add(self.limits.run_ms).ok_or(Error::Overflow)?.min(w.review.expires_at_ms);
+        let deadline_ms = now.checked_add(self.limits.run_ms).ok_or(Error::Overflow)?.min(w.review.expires_at_ms).min(w.review.binding.valid_until_ms);
         let lease = Lease { worker: start.worker, run: start.run.clone(), deadline_ms };
         let w = self.worker_mut(start.worker)?;
         Self::record(w, obs);
@@ -366,7 +389,7 @@ impl Pool {
             Self::quarantine(w, Uncertain::IdentityMismatch);
             return Err(Error::Evidence);
         };
-        let until_ms = now.checked_add(idle_ms).ok_or(Error::Overflow)?.min(w.review.expires_at_ms);
+        let until_ms = now.checked_add(idle_ms).ok_or(Error::Overflow)?.min(w.review.expires_at_ms).min(w.review.binding.valid_until_ms);
         Self::record(w, obs);
         w.state = State::Idle { until_ms };
         Ok(())
@@ -414,6 +437,14 @@ impl Pool {
     /// explicit. In-flight native effects may already have occurred.
     pub fn revoke(&mut self, now: u64, account: &AccountKey) -> Result<Vec<WorkerId>, Error> {
         self.advance(now)?;
+        let key = account_index(account);
+        if !self.revoked.contains(&key) && self.revoked.len() >= MAX_RUN_IDS {
+            return Err(Error::Limit);
+        }
+        // Latch revocation even after the last worker is gone. This lab
+        // has no authenticated re-enrollment; a new reconciled epoch is
+        // required rather than trusting a formerly valid snapshot.
+        self.revoked.insert(key);
         let mut affected = Vec::new();
         for (id, w) in &mut self.workers {
             if &w.review.binding.selection().account == account {

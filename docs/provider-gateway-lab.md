@@ -41,3 +41,5 @@ F01/F06/F07 siguen abiertas. No integrar el producto hasta superarlas. F12a (Cre
 cargo test --locked -p ai-provider-gateway --test lifecycle --test framing
 cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
 ```
+
+Endurecimiento: registro in-memory de perfil/cuenta y thread/binding exacto retenido durante todo el epoch, incluso tras salida limpia; revocación latched por cuenta, incluso sin worker; deadlines limitados por expiry de binding y review. No re-enrollment automático ni cambios de perfil/release/thread binding dentro del epoch; recuperación autenticada y registro durable pendientes. Tres pruebas adicionales escritas, no ejecutadas.

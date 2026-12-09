@@ -11,4 +11,6 @@
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
 
-F12/F12a shared lifecycle/framing: 17 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. No transporte real, SDK, login, vault, persistencia, permisos efectivos ni gasto. Ver `docs/evidence/f12-provider-lifecycle/closure.md`.
+F12/F12a shared lifecycle/framing: 20 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. No transporte real, SDK, login, vault, persistencia, permisos efectivos ni gasto. Ver `docs/evidence/f12-provider-lifecycle/closure.md`.
+
+Endurecimiento: registro in-memory de perfil/cuenta y thread/binding exacto retenido durante todo el epoch, incluso tras salida limpia; revocación latched por cuenta, incluso sin worker; deadlines limitados por expiry de binding y review. No re-enrollment automático ni cambios de perfil/release/thread binding dentro del epoch; recuperación autenticada y registro durable pendientes. Tres pruebas adicionales escritas, no ejecutadas.

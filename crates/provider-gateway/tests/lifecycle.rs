@@ -168,3 +168,36 @@ fn expired_review_and_worker_limit_are_fail_closed() {
     assert_eq!(p.admit(2, run("r2"), g.0.clone(), g.1.clone(), &g.2, &g.3, true), Err(l::Error::Limit));
     assert_eq!(p.admit(100, run("r2"), g.0, g.1, &g.2, &g.3, true), Err(l::Error::Stale));
 }
+
+#[test]
+fn clean_exit_does_not_forget_profile_or_thread_identity() {
+    let mut p = pool(); let f = fixture();
+    let s = start(&mut p, 1, "r1", &f); let lease = ready(&mut p, 2, &s, &f);
+    p.finish(3, &lease, l::Outcome::Completed, Some(obs(s.worker, 2, &f.1))).unwrap();
+    p.stop(4, s.worker).unwrap(); release(&mut p, 5, s.worker);
+    let g = inputs("b", "other", "other-thread", Billing::Subscription, 4, 6);
+    assert_eq!(p.admit(6, run("r2"), g.0, g.1, &g.2, &g.3, true), Err(l::Error::Isolation));
+    let g = inputs("b", "chat", "thread", Billing::Subscription, 7, 6);
+    assert_eq!(p.admit(6, run("r2"), g.0, g.1, &g.2, &g.3, true), Err(l::Error::Stale));
+    start(&mut p, 6, "r2", &f);
+}
+#[test]
+fn revocation_latches_even_without_live_workers() {
+    let mut p = pool(); let f = fixture();
+    assert!(p.revoke(1, &f.2.key).unwrap().is_empty());
+    assert_eq!(p.admit(2, run("r1"), f.0, f.1, &f.2, &f.3, true), Err(l::Error::Denied));
+    let g = inputs("b", "other", "other-thread", Billing::Subscription, 7, 6);
+    start(&mut p, 3, "r2", &g);
+}
+#[test]
+fn binding_expiry_caps_start_and_run_deadlines() {
+    let mut p = pool(); let mut f = fixture();
+    f.2.valid_until_ms = 8;
+    let b = Binding::admit(f.1.binding.selection().clone(), &f.2, &f.3, 0).unwrap();
+    f.0 = ThreadBinding::new(f.0.id().clone(), b.clone(), ThreadOrigin::New).unwrap();
+    f.1.binding = b;
+    let s = start(&mut p, 1, "r1", &f); assert_eq!(s.deadline_ms, 8);
+    let lease = ready(&mut p, 2, &s, &f); assert_eq!(lease.deadline_ms, 8);
+    p.advance(8).unwrap();
+    assert_eq!(p.views()[0].uncertainty, Some(l::Uncertain::RunExpired));
+}
