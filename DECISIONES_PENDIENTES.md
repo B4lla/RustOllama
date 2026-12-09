@@ -660,3 +660,7 @@ D27/D28/D17: en laboratorio el hash purgado queda bloqueado permanentemente, sin
 ## F03 — Catálogo semántico (ADR-071)
 
 D27/D28/D17: activación única por scope en laboratorio, sin fusión implícita; preservación permanente de todos los miembros copiados hasta definir política de retención/rollback. Límites 64 catálogos, 8 MiB seed y 4 KiB evento son defensivos. Falta aprobación de admisión posterior, liberación de protección, cutover y rollback de producto, auth, leases y backups. A1–A5 intactas.
+
+## F03 — Catálogo nativo y merge (ADR-072)
+
+D27/D28/D17: lote defensivo hasta 64 modelos, admisión append-only con protección conservadora; merge de contenido seleccionado mismo scope y raíces separadas. Conflictos activos de nombres informativos; no se decide preferencia por origen/destino ni se transfieren IDs terminales, metadatos o leases. Pendiente política explícita para merge de linaje, pin/hold, liberación de protección, reintroducción y cambio de ruta reversible. No se modifican A1–A5.

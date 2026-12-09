@@ -314,7 +314,7 @@ mod tests{
 /// including released pin/hold identities; do not reconstruct it from a
 /// summary that has lost historical identities.
 #[cfg(feature="shared-cas-lab")]
-#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[derive(Debug,Clone,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CatalogSeed{
     initial_tags:BTreeMap<String,Vec<TagVersion>>,

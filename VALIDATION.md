@@ -38,6 +38,8 @@ F03 GC de registrados retirados (ADR-070): 5 pruebas Rust y 3 SQL independientes
 
 F03 catálogo semántico (ADR-071): 6 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v5; F01/v12 intacto. Sin activación de producto ni cambios de rutas reales.
 
+F03 catálogo nativo/admisión/merge (ADR-072): 6 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v6; F01/v12 intacto. Sin publicación ni routing de modelos reales.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

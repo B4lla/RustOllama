@@ -734,6 +734,133 @@ mod shared_cas_tests{
         Ok(())
     }
 
+
+    fn native_manifest(b:&[u8])->Result<Vec<u8>,Box<dyn std::error::Error>>{
+        let old=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let mut m=src.import(&f,None,None,limits(), |_|true)?.manifest;
+        m.blob_sha256=sha(b);m.bytes=b.len() as u64;
+        Ok(serde_json::to_vec(&m)?)
+    }
+    #[tokio::test]
+    async fn catalog_admission_native_batch_and_membership_revision_survive_reopen()->Test{
+        use ai_model_store::catalog::Change;
+        let d=setup()?;let s=scope("a");let mut cas=SharedCas::initialize(d.path()).await?;
+        let empty=cas.create_shared_catalog(&s,1,true).await?;
+        assert!(empty.activation.native);assert_eq!(empty.model_count,0);
+        let a=cas.stage_catalog_model(&s,&empty.revision,&native_manifest(b"a")?,b"a".as_slice(),2,caps(),true,|_,_|true).await?;
+        let b=cas.stage_catalog_model(&s,&empty.revision,&native_manifest(b"b")?,b"b".as_slice(),3,caps(),true,|_,_|true).await?;
+        let plan=cas.preview_catalog_admission(&s,&empty.revision,&[b.manifest_id.clone(),a.manifest_id.clone()],4).await?;
+        assert!(matches!(cas.admit_catalog_models(&s,&plan,false).await,Err(Error::State)));
+        let v=cas.admit_catalog_models(&s,&plan,true).await?;
+        assert_eq!((v.model_count,v.protected_references),(2,4));assert_eq!(v.revision.head,empty.revision.head);
+        assert!(v.revision.membership_sha256.is_some());
+        assert!(matches!(cas.admit_catalog_models(&s,&plan,true).await,Err(Error::Stale)));
+        let page=cas.shared_catalog_models(&s,&v.revision,None,1).await?;
+        assert_eq!(page.models.len(),1);assert!(page.next.is_some());
+        let second=cas.shared_catalog_models(&s,&v.revision,page.next.as_deref(),1).await?;
+        assert_eq!(second.models.len(),1);assert!(second.next.is_none());
+        let v=cas.change_shared_catalog(&s,&v.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:a.manifest_id.clone()},5,true).await?;
+        assert_eq!(cas.resolve_shared_tag(&s,&v.revision,"main").await?.key.id,a.manifest_id);
+        assert!(matches!(cas.retire(&s,&key(Namespace::Model,&a.manifest_id),&a.weights,6,true).await,Err(Error::Busy)));
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.create_shared_catalog(&s,1,true).await?,v);
+        assert!(matches!(cas.create_shared_catalog(&s,2,true).await,Err(Error::Exists)));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_admission_cancelled_staging_retry_and_stale_plan()->Test{
+        let d=setup()?;let s=scope("a");let mut cas=SharedCas::initialize(d.path()).await?;
+        let v=cas.create_shared_catalog(&s,1,true).await?;
+        let raw=native_manifest(b"data")?;
+        assert!(matches!(cas.stage_catalog_model(&s,&v.revision,&raw,b"data".as_slice(),2,caps(),true,|i,_|i==0).await,Err(Error::Cancelled)));
+        assert_eq!(cas.shared_catalog(&s).await?.model_count,0);
+        let p=cas.stage_catalog_model(&s,&v.revision,&raw,b"data".as_slice(),3,caps(),true,|_,_|true).await?;
+        assert_eq!((p.weights_created_ms,p.manifest_created_ms),(2,3));
+        let plan=cas.preview_catalog_admission(&s,&v.revision,&[p.manifest_id.clone()],4).await?;
+        let mut forged=plan.clone();forged.plan_sha256=sha(b"wrong");
+        assert!(matches!(cas.admit_catalog_models(&s,&forged,true).await,Err(Error::Stale)));
+        assert!(cas.preview_catalog_admission(&scope("wrong"),&v.revision,&[p.manifest_id.clone()],4).await.is_err());
+        let hash=&p.weights.sha256;let path=d.path().join("blobs").join(&hash[..2]).join(hash);
+        fs::write(&path,b"bad!")?;
+        assert!(matches!(cas.admit_catalog_models(&s,&plan,true).await,Err(Error::Integrity)));
+        assert_eq!(cas.shared_catalog(&s).await?.model_count,0);Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_admission_between_events_preserves_replay_boundary()->Test{
+        use ai_model_store::catalog::Change;
+        let d=setup()?;let s=scope("a");let mut cas=SharedCas::initialize(d.path()).await?;
+        let v=cas.create_shared_catalog(&s,1,true).await?;
+        let a=cas.stage_catalog_model(&s,&v.revision,&native_manifest(b"a")?,b"a".as_slice(),2,caps(),true,|_,_|true).await?;
+        let p=cas.preview_catalog_admission(&s,&v.revision,&[a.manifest_id.clone()],3).await?;
+        let v=cas.admit_catalog_models(&s,&p,true).await?;
+        let v=cas.change_shared_catalog(&s,&v.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:a.manifest_id.clone()},4,true).await?;
+        let b=cas.stage_catalog_model(&s,&v.revision,&native_manifest(b"b")?,b"b".as_slice(),5,caps(),true,|_,_|true).await?;
+        let p=cas.preview_catalog_admission(&s,&v.revision,&[b.manifest_id.clone()],6).await?;
+        let v=cas.admit_catalog_models(&s,&p,true).await?;
+        let change=Change::SetTag{tag:"main".into(),expected:Some(a.manifest_id),manifest:b.manifest_id};
+        assert!(matches!(cas.change_shared_catalog(&s,&v.revision,change.clone(),5,true).await,Err(Error::Stale)));
+        let v=cas.change_shared_catalog(&s,&v.revision,change,7,true).await?;
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.shared_catalog(&s).await?,v);Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_admission_merge_reports_collisions_and_never_overwrites_metadata()->Test{
+        use ai_model_store::{catalog::Change,shared::CollisionKind};
+        let a=setup()?;let b=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let av=src.create_shared_catalog(&s,1,true).await?;let bv=dst.create_shared_catalog(&s,1,true).await?;
+        let x=src.stage_catalog_model(&s,&av.revision,&native_manifest(b"x")?,b"x".as_slice(),2,caps(),true,|_,_|true).await?;
+        let y=dst.stage_catalog_model(&s,&bv.revision,&native_manifest(b"y")?,b"y".as_slice(),2,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_admission(&s,&av.revision,&[x.manifest_id.clone()],3).await?;let av=src.admit_catalog_models(&s,&p,true).await?;
+        let p=dst.preview_catalog_admission(&s,&bv.revision,&[y.manifest_id.clone()],3).await?;let bv=dst.admit_catalog_models(&s,&p,true).await?;
+        let av=src.change_shared_catalog(&s,&av.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:x.manifest_id.clone()},4,true).await?;
+        let bv=dst.change_shared_catalog(&s,&bv.revision,Change::SetTag{tag:"main".into(),expected:None,manifest:y.manifest_id.clone()},4,true).await?;
+        let p=src.preview_catalog_merge(&mut dst,&s,&av.revision,&bv.revision,&[x.manifest_id.clone()],5).await?;
+        assert_eq!(p.collisions.len(),1);assert_eq!(p.collisions[0].kind,CollisionKind::Tag);
+        assert!(matches!(src.merge_catalog_models(&mut dst,&s,&p,caps(),false,|_,_|true).await,Err(Error::State)));
+        assert!(matches!(src.merge_catalog_models(&mut dst,&s,&p,caps(),true,|i,_|i==0).await,Err(Error::Cancelled)));
+        assert_eq!(dst.shared_catalog(&s).await?,bv);
+        assert_eq!(src.preview_catalog_merge(&mut dst,&s,&av.revision,&bv.revision,&[x.manifest_id.clone()],5).await?,p);
+        let merged=src.merge_catalog_models(&mut dst,&s,&p,caps(),true,|_,_|true).await?;
+        assert_eq!(merged.model_count,2);assert_eq!(merged.snapshot,bv.snapshot);assert_eq!(src.shared_catalog(&s).await?,av);
+        let p=src.preview_catalog_merge(&mut dst,&s,&av.revision,&merged.revision,&[x.manifest_id.clone()],6).await?;
+        assert_eq!(p.already_member,vec![x.manifest_id]);assert!(!p.metadata_imported&&!p.cutover_authorized);
+        assert_eq!(src.merge_catalog_models(&mut dst,&s,&p,caps(),true,|_,_|true).await?,merged);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_admission_adds_models_to_migrated_catalog()->Test{
+        let old=setup()?;let new=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let _m=src.import(&f,None,None,limits(), |_|true)?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await?;
+        let v=src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?;
+        let pair=dst.stage_catalog_model(&s,&v.revision,&native_manifest(b"new")?,b"new".as_slice(),21,caps(),true,|_,_|true).await?;
+        let a=dst.preview_catalog_admission(&s,&v.revision,&[pair.manifest_id],22).await?;
+        let v=dst.admit_catalog_models(&s,&a,true).await?;
+        assert_eq!(v.model_count,2);
+        let cut=src.preview_catalog_cutover(&mut dst,&s,&plan,&v.revision,|_,_|true).await?;
+        assert!(!cut.target_matches_source&&!cut.cutover_authorized);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn catalog_admission_v5_upgrade_preserves_empty_state()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v3.sql"),include_str!("../../persistence/labs/f03/shared_cas_v4.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v5.sql")]{sqlx::raw_sql(sql).execute(&mut conn).await?;}
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v5(d.path()).await?;
+        assert_eq!(cas.create_shared_catalog(&scope("a"),1,true).await?.model_count,0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
