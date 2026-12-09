@@ -8,7 +8,7 @@
 - `advance` aplica expiraciones, missed runs, timeout y pérdida de lease; `ready` devuelve candidatos ordenados y `next_wakeup` una transición futura. El host debe reevaluar tras señales de capacidad, política, suspensión y reloj; no se implementa un bucle.
 - `Skip`: descarta pendientes iniciales después de `latest_start_ms`. `RunOnce`: conserva la última ocurrencia vencida para un único catch-up, hasta expiración; nunca revive una terminal. Pausar detiene nuevas reclamaciones y despachos, no detiene procesos ya activos. Los reintentos son antes del despacho y deben quedar dentro de la ventana original.
 - Claim reserva slot por job/worker y genera clave `(job, due_ms, attempt, worker)` dentro de la instancia. Start y renew revalidan scope, revisión, target y preaprobación vigente. La expiración conocida de cuenta acota el deadline de ejecución. Revocaciones posteriores requieren cancelación de host; no existe broker efectivo.
-- Timeout o cancelación no demuestran fin; lease vencida o recuperación pone activos en Unknown. Mantener slot hasta reconciliar con identidad exacta y confirmación de liberación. Resultado incierto no se reintenta. Los estados de ocurrencias permanecen hasta descartar la instancia: no hay persistencia ni recarga del horizonte en Rust.
+- Timeout o cancelación no demuestran fin; lease vencida o recuperación pone activos en Unknown. Mantener slot hasta reconciliar con identidad exacta y confirmación de liberación. Resultado incierto no se reintenta. En la máquina pura los estados permanecen hasta descartar la instancia; el adaptador durable de ADR-055 añade persistencia y recarga del horizonte en el laboratorio.
 - El tiempo usado es UTC ms suministrado por host. Un retroceso detectado bloquea nuevos despachos hasta recuperar la marca previa; no reemplaza reloj monotónico ni comprueba autenticidad de fechas. El host debe cancelar/limitar ejecución real aun si el reloj de pared retrocede.
 
 ## Experimento SQL independiente
@@ -29,3 +29,15 @@ cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ## Gates
 
 F01/F06/F12/F15 deben aceptarse antes de conectar al daemon. Se necesitan TZ IANA/DST y política de horas ambiguas/inexistentes, calendario recurrente, cálculo de horizonte, reloj monotónico, persistencia/migraciones, leases con fencing durable, idempotencia de efectos, historial/retención, revisión de operaciones destructivas, runner, vault, límites reales, UI/tray, notificaciones y pruebas de reinicio/suspensión reales. D124–D132 recogen incertidumbres. No se programa ninguna automatización real.
+
+## Checkpoint transaccional aislado (ADR-055)
+
+`durable::DurableScheduler` conserva configuración y estados completos del horizonte en un checkpoint JSON v1 de máximo 16 MiB, con scope exacto y generación. Cada transición escribe mediante compare-and-swap de bytes completos antes de entregar resultados; una escritura incierta, conflicto o cancelación de futuro en vuelo envenena la instancia. Al reabrir, todos los leases activos pasan a Unknown y se persisten antes de devolver el scheduler. `uncertain_leases` facilita reconciliación por evidencia externa; no autoriza ni verifica liberación física. No guarda `Authorization`, prompts ni secretos, pero los IDs/metadatos no están cifrados: sólo fixtures.
+
+El feature `scheduler-lab-sqlite` habilita un adaptador SQLx para una conexión dedicada descartable; no altera el esquema F01 ni modifica el daemon. El SQL `crates/persistence/labs/f16/checkpoint.sql` es exclusivo del laboratorio, con marca y versión propias. No usar la DB de producto. No hay deduplicación de efectos externos ni protección contra rollback de una copia antigua, fencing multi-host, historial normalizado o cifrado. Ver ADR-055 y validación diferida.
+
+```sh
+cargo test --locked -p ai-agent-core --test scheduler_durable
+cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_durable
+python -B scripts/validation/f16_checkpoint_contract.py
+```

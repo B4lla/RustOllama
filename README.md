@@ -617,3 +617,7 @@ El historial distingue `legacy_snapshot` de eventos registrados; no reconstruye 
 ### Observación de cola de mantenimiento (incremento sobre 0.0.51)
 
 Con el daemon detenido, `cargo run --locked -p ai-daemon -- lab-check-queue DIRECTORIO` muestra recuentos de ventanas futuras, vencidas, elegibles y jobs activos, más candidato y próxima ventana, en una sola observación. Elegible no significa autorizado; no materializa expiraciones. `cargo run --locked -p ai-daemon -- lab-list-check-windows DIRECTORIO [after-job]` devuelve hasta 16 ventanas, incluidas terminales. Usar `next_job` como cursor cuando exista; cada página es independiente. Sin cambio de esquema ni nueva dependencia. Ver ADR-054 y la ruta de validación diferida; sin compilación.
+
+### F16 — checkpoint durable aislado
+
+El scheduler de laboratorio admite estado persistido, CAS exacto y recuperación conservadora de leases. Feature opcional `scheduler-lab-sqlite`, sólo DB descartable sin datos sensibles. No añade una migración F01 ni habilita automatizaciones. Código y tests sin ejecución. Ver `docs/scheduler-lab.md`, ADR-055 y `docs/evidence/f16-durable-scheduler/closure.md`.

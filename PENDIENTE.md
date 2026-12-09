@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 laboratorio de persistencia del scheduler: checkpoint versionado y acotado, scope exacto, estado/pausa/ocurrencias/intentos/lease retenidos, CAS y publicación antes de devolver transiciones, poison ante error o cancelación de I/O, recuperación Unknown y adaptador SQLx opt-in en DB aislada. 8 pruebas Rust y 2 SQL independientes escritas, no ejecutadas (ADR-055).
+- [ ] F16 aceptación y producto: compilar y validar checkpoint/SQLx, crash real y durabilidad; normalización job/revision/occurrence/attempt/grant_ref, fencing epoch multi-host, historial, CAS cifrado, tombstones y reconciliación autenticada, calendario/TZDB, broker y daemon. No integrar hasta superar F01/F06/F12/F15. Ver `docs/evidence/f16-durable-scheduler/closure.md`.
+
 - [x] F01 observación coherente de cola sobre v12: snapshot de elegibilidad temporal y candidato en una consulta, inventario paginado de ventanas incluidas terminales, CLI offline y resumen final del supervisor con un solo instante UTC. 3 pruebas Rust escritas, no ejecutadas (ADR-054).
 - [ ] Validación diferida de este incremento: SQLx/Rust, CLI, supervisor y límites; sin cierre de F01 ni scheduler de producto. Ver `docs/evidence/f01-queue-observation/closure.md`.
 

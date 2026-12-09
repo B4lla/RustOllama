@@ -4,6 +4,8 @@
 
 Incremento posterior sobre 0.0.51: observación de cola (ADR-054). Tres pruebas Rust adicionales escritas, no ejecutadas; consultar `docs/evidence/f01-queue-observation/closure.md`.
 
+F16 laboratorio adicional (ADR-055): 8 pruebas Rust nuevas (2 con feature SQLx) y 2 SQL independientes escritas, no ejecutadas. Sin validación de producto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

@@ -4,20 +4,28 @@
 use crate::Revision;
 use ai_tool_broker::Scope;
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+pub mod durable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Invalid, Scope, Duplicate, Missing, Clock, State, Denied, Limit, Stale }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Missed { Skip, RunOnce }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Context { Live, Snapshot(Revision) }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Target { Local { model: String }, Provider { model: String, account: String } }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoneyLimit { pub currency: String, pub micros: u64 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Occurrence { pub due_ms: u64, pub latest_start_ms: u64 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
     pub id: String,
     pub revision: Revision,
@@ -38,12 +46,14 @@ pub struct Job {
     pub retry_delay_ms: u64,
     pub notify_local: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum State { Pending, Claimed, Running, CancelRequested, Unknown, Succeeded, Failed, Skipped, Cancelled, Expired }
 impl State {
     fn occupies_slot(self) -> bool { matches!(self, Self::Claimed | Self::Running | Self::CancelRequested | Self::Unknown) }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lease { pub job: String, pub due_ms: u64, pub attempt: u32, pub worker: String }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome { Success, Failure, Cancelled }
@@ -58,6 +68,8 @@ pub struct Authorization {
     pub preapproved: bool,
     pub valid_until_ms: u64,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Record {
     occurrence: Occurrence,
     state: State,
@@ -67,9 +79,11 @@ struct Record {
     lease_until: u64,
     run_until: u64,
 }
+#[derive(Clone)]
 struct Entry { job: Job, paused: bool, records: BTreeMap<u64, Record> }
 /// Finite calendar horizon; host resolves TZ IANA/DST outside this module.
 /// Each (job ID, UTC due) remains reserved until the instance is dropped.
+#[derive(Clone)]
 pub struct Scheduler { scope: Scope, now: u64, parallel: usize, clock_blocked: bool, jobs: BTreeMap<String, Entry> }
 fn id_ok(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) }
 fn text_ok(s: &str) -> bool { !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) }

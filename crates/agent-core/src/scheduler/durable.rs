@@ -1,0 +1,228 @@
+//! F16 isolated write-ahead checkpoint protocol. No provider, worker, grant,
+//! or product database integration. A successful commit is necessary but not
+//! sufficient authority to dispatch; a trusted host must fence actual workers.
+use super::{Authorization, Entry, Error, Job, Lease, Outcome, Record, Scheduler, State, id_ok};
+use ai_tool_broker::Scope;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(feature = "scheduler-lab-sqlite")]
+pub mod sqlite;
+
+const VERSION: u32 = 1;
+pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreFailure { Conflict, Unavailable, Invalid }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableError {
+    Scheduler(Error), Store(StoreFailure), InvalidCheckpoint, TooLarge,
+    Missing, Poisoned, GenerationExhausted,
+}
+
+/// The trusted store must compare exact old bytes (None means absent), write
+/// atomically and acknowledge only after commit. Any error is treated as
+/// uncertain: the caller must discard its live scheduler and reopen the store.
+/// This trait cannot prove filesystem durability, authenticity or exclusivity.
+#[allow(async_fn_in_trait)]
+pub trait CheckpointStore {
+    async fn load(&mut self) -> Result<Option<Vec<u8>>, StoreFailure>;
+    async fn compare_and_swap(&mut self, expected: Option<&[u8]>, replacement: &[u8])
+        -> Result<(), StoreFailure>;
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ScopeWire {
+    owner: String, workspace: String, project: Option<String>, conversation: Option<String>,
+}
+impl From<&Scope> for ScopeWire {
+    fn from(s: &Scope) -> Self {
+        Self { owner: s.owner.as_str().into(), workspace: s.workspace.as_str().into(),
+            project: s.project.as_ref().map(|id| id.as_str().into()),
+            conversation: s.conversation.as_ref().map(|id| id.as_str().into()) }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobWire { job: Job, paused: bool, records: Vec<Record> }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+    version: u32, generation: u64, scope: ScopeWire, observed_ms: u64,
+    parallel: usize, clock_blocked: bool, jobs: Vec<JobWire>,
+}
+
+fn encode(q: &Scheduler, generation: u64) -> Result<Vec<u8>, DurableError> {
+    let wire = Wire { version: VERSION, generation, scope: ScopeWire::from(&q.scope),
+        observed_ms: q.now, parallel: q.parallel, clock_blocked: q.clock_blocked,
+        jobs: q.jobs.values().map(|e| JobWire { job: e.job.clone(), paused: e.paused,
+            records: e.records.values().cloned().collect() }).collect() };
+    let bytes = serde_json::to_vec(&wire).map_err(|_| DurableError::InvalidCheckpoint)?;
+    if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
+    Ok(bytes)
+}
+
+fn decode(scope: &Scope, bytes: &[u8]) -> Result<(Scheduler, u64), DurableError> {
+    use DurableError::InvalidCheckpoint as Bad;
+    if bytes.len() > MAX_CHECKPOINT_BYTES { return Err(DurableError::TooLarge); }
+    let wire: Wire = serde_json::from_slice(bytes).map_err(|_| Bad)?;
+    if wire.version != VERSION || wire.generation == 0 || wire.jobs.len() > 128 {
+        return Err(Bad);
+    }
+    if wire.scope != ScopeWire::from(scope) { return Err(DurableError::Scheduler(Error::Scope)); }
+    let mut q = Scheduler::new(scope.clone(), wire.observed_ms, wire.parallel).map_err(|_| Bad)?;
+    q.clock_blocked = wire.clock_blocked;
+    let mut workers = BTreeSet::new();
+    let mut occupied = 0usize;
+    for e in wire.jobs {
+        // Expired jobs must remain as tombstones. Validate static configuration
+        // independently of the checkpoint wall clock (registration rejects expiry).
+        if !e.job.valid(0) || e.records.len() != e.job.occurrences.len() { return Err(Bad); }
+        let mut records = BTreeMap::new();
+        let mut active_for_job = false;
+        // Exact calendar order also rejects duplicate or substituted occurrence IDs.
+        for (r, occurrence) in e.records.into_iter().zip(&e.job.occurrences) {
+            if r.occurrence != *occurrence || r.attempt > e.job.max_attempts
+                || r.retry_at < occurrence.due_ms
+                || (r.attempt == 0 && r.retry_at != occurrence.due_ms)
+                || r.run_until > e.job.expires_ms
+                || (r.state == State::Pending && (r.attempt >= e.job.max_attempts
+                    || r.run_until != 0
+                    || (r.attempt > 0 && r.retry_at > occurrence.latest_start_ms)))
+                || (r.state == State::Running && r.run_until == 0)
+                || (matches!(r.state, State::Failed | State::Succeeded) && r.attempt == 0) {
+                return Err(Bad);
+            }
+            if r.state.occupies_slot() {
+                let lease = r.lease.as_ref().ok_or(Bad)?;
+                if active_for_job || r.attempt == 0 || lease.job != e.job.id
+                    || lease.due_ms != occurrence.due_ms || lease.attempt != r.attempt
+                    || !id_ok(&lease.worker) || r.lease_until <= occurrence.due_ms
+                    || !workers.insert(lease.worker.clone())
+                    || (r.state == State::Claimed && r.run_until != 0) {
+                    return Err(Bad);
+                }
+                active_for_job = true;
+                occupied += 1;
+            } else if r.lease.is_some() {
+                return Err(Bad);
+            }
+            if records.insert(occurrence.due_ms, r).is_some() { return Err(Bad); }
+        }
+        let id = e.job.id.clone();
+        if q.jobs.insert(id, Entry { job: e.job, paused: e.paused, records }).is_some() {
+            return Err(Bad);
+        }
+    }
+    if occupied > q.parallel { return Err(Bad); }
+    Ok((q, wire.generation))
+}
+
+/// Exact state is private. Every transition, even a rejected clock advance
+/// that sets the rollback guard, is persisted before returning its result.
+/// No public mutation closure: external effects belong outside this adapter.
+/// Ready/state are observations, not authorizations or claims.
+pub struct DurableScheduler<S> {
+    store: S, state: Scheduler, generation: u64, bytes: Vec<u8>, poisoned: bool,
+}
+impl<S: CheckpointStore> DurableScheduler<S> {
+    /// Explicit new scope; never overwrites an existing checkpoint.
+    pub async fn initialize(mut store: S, scope: Scope, now: u64, parallel: usize)
+        -> Result<Self, DurableError> {
+        let state = Scheduler::new(scope, now, parallel).map_err(DurableError::Scheduler)?;
+        let bytes = encode(&state, 1)?;
+        store.compare_and_swap(None, &bytes).await.map_err(DurableError::Store)?;
+        Ok(Self { store, state, generation: 1, bytes, poisoned: false })
+    }
+
+    /// On every reopen all occupied leases become Unknown BEFORE exposing
+    /// any candidate. A backwards wall clock stays blocked at the saved mark.
+    /// No grant, prompt, or worker is restored from this checkpoint.
+    pub async fn restore(mut store: S, scope: Scope, now: u64) -> Result<Self, DurableError> {
+        let previous = store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
+        let (mut state, generation) = decode(&scope, &previous)?;
+        state.recover(&scope).map_err(DurableError::Scheduler)?;
+        match state.advance(now) {
+            Ok(()) | Err(Error::Clock) => {},
+            Err(e) => return Err(DurableError::Scheduler(e)),
+        }
+        let generation = generation.checked_add(1).ok_or(DurableError::GenerationExhausted)?;
+        let bytes = encode(&state, generation)?;
+        store.compare_and_swap(Some(&previous), &bytes).await.map_err(DurableError::Store)?;
+        Ok(Self { store, state, generation, bytes, poisoned: false })
+    }
+
+    fn healthy(&self) -> Result<(), DurableError> {
+        if self.poisoned { Err(DurableError::Poisoned) } else { Ok(()) }
+    }
+    pub fn generation(&self) -> Result<u64, DurableError> { self.healthy()?; Ok(self.generation) }
+    pub fn into_store(self) -> S { self.store }
+
+    async fn transition<T>(&mut self, change: impl FnOnce(&mut Scheduler) -> Result<T, Error>)
+        -> Result<T, DurableError> {
+        self.healthy()?;
+        let generation = self.generation.checked_add(1).ok_or(DurableError::GenerationExhausted)?;
+        let mut next = self.state.clone();
+        let result = change(&mut next);
+        let bytes = encode(&next, generation)?;
+        // Fail closed on cancellation of this future as well as store error:
+        // the transaction might have committed without a response.
+        self.poisoned = true;
+        self.store.compare_and_swap(Some(&self.bytes), &bytes).await.map_err(DurableError::Store)?;
+        self.state = next;
+        self.bytes = bytes;
+        self.generation = generation;
+        self.poisoned = false;
+        result.map_err(DurableError::Scheduler)
+    }
+
+    pub fn state(&self, scope: &Scope, job: &str, due: u64) -> Result<State, DurableError> {
+        self.healthy()?; self.state.state(scope, job, due).map_err(DurableError::Scheduler)
+    }
+    pub fn ready(&self, scope: &Scope) -> Result<Vec<(String, u64)>, DurableError> {
+        self.healthy()?; self.state.ready(scope).map_err(DurableError::Scheduler)
+    }
+    pub fn next_wakeup(&self, scope: &Scope) -> Result<Option<u64>, DurableError> {
+        self.healthy()?; self.state.next_wakeup(scope).map_err(DurableError::Scheduler)
+    }
+    pub async fn register(&mut self, scope: &Scope, job: Job) -> Result<(), DurableError> {
+        self.transition(|q| q.register(scope, job)).await
+    }
+    pub async fn advance(&mut self, now: u64) -> Result<(), DurableError> {
+        self.transition(|q| q.advance(now)).await
+    }
+    pub async fn pause(&mut self, scope: &Scope, job: &str, paused: bool) -> Result<(), DurableError> {
+        self.transition(|q| q.pause(scope, job, paused)).await
+    }
+    pub async fn claim(&mut self, scope: &Scope, job: &str, due: u64, worker: &str, lease_ms: u64, auth: &Authorization)
+        -> Result<Lease, DurableError> {
+        self.transition(|q| q.claim(scope, job, due, worker, lease_ms, auth)).await
+    }
+    pub async fn start(&mut self, scope: &Scope, lease: &Lease, auth: &Authorization) -> Result<(), DurableError> {
+        self.transition(|q| q.start(scope, lease, auth)).await
+    }
+    pub async fn renew(&mut self, scope: &Scope, lease: &Lease, lease_ms: u64, auth: &Authorization)
+        -> Result<(), DurableError> {
+        self.transition(|q| q.renew(scope, lease, lease_ms, auth)).await
+    }
+    pub async fn reject_before_dispatch(&mut self, scope: &Scope, lease: &Lease) -> Result<(), DurableError> {
+        self.transition(|q| q.reject_before_dispatch(scope, lease)).await
+    }
+    pub async fn cancel(&mut self, scope: &Scope, job: &str, due: u64) -> Result<(), DurableError> {
+        self.transition(|q| q.cancel(scope, job, due)).await
+    }
+    pub async fn reconcile(&mut self, scope: &Scope, lease: &Lease, outcome: Outcome, released: bool)
+        -> Result<(), DurableError> {
+        self.transition(|q| q.reconcile(scope, lease, outcome, released)).await
+    }
+    /// Recovery needs the exact retained lease even when the previous host
+    /// died before returning it. Scope and release evidence are host inputs.
+    pub fn uncertain_leases(&self, scope: &Scope) -> Result<Vec<Lease>, DurableError> {
+        self.healthy()?;
+        self.state.check(scope).map_err(DurableError::Scheduler)?;
+        Ok(self.state.jobs.values().flat_map(|e| e.records.values())
+            .filter(|r| r.state == State::Unknown).filter_map(|r| r.lease.clone()).collect())
+    }
+}
