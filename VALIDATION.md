@@ -1,3 +1,3 @@
-# Validación — 0.0.79 / F06c–F15d–F15a
+# Validación — 0.0.80 / F16
 
-Desarrollo sin ejecución. v35 gates, resume y cancelación del DAG, fingerprint v2, planner offline. Cuatro tests nuevos escritos (tres contratos y rollback), fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias. Se corrigió expectativa antigua del recuento de tablas del inventario (102 en v34 según allowlist, 105 en v35). Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f06-f15-question-workflow/validation-0.0.78.md. Ver ADR-081.
+Desarrollo sin ejecución. Revisión temporal, cierre explícito de missed y preflight de payload local; dos tests Rust nuevos escritos, no ejecutados. Sin nuevo SQL ni dependencia. No se ejecutó Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f16-schedule-review/validation-0.0.79.md. Ver ADR-082.

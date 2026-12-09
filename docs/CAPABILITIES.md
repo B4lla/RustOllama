@@ -1,9 +1,10 @@
-# Matriz de capacidades · coordinación de preguntas y DAG/0.0.79
+# Matriz de capacidades · revisión scheduler y coordinación DAG/0.0.80
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Review scheduler v16 | Ventanas, propuestas missed, wakeup, cierre exacto y preflight local CAS | Dos tests escritos; no timer, RRULE, grants ni dispatch |
 | Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
 | Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |
 | Question Broker v17 | Alta, respuestas versionadas, idempotencia exacta, cancelación, expiry y páginas | 3 pruebas Rust escritas; sin payload validado ni reanudación |

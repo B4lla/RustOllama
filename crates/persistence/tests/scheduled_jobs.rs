@@ -159,3 +159,76 @@ async fn expired_attempt_quarantine_keeps_slot_and_pending_expiry_is_bounded() -
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn timing_review_distinguishes_skip_run_once_and_manual_missed()->TestResult{
+    use ai_persistence::ScheduleWindow;
+    let (dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Global;
+    let skip=JobId::parse("skip")?;let once=JobId::parse("once")?;let catchup=JobId::parse("catchup")?;
+    let mut recurring=draft();recurring.rule=ScheduleRule::Recurring("FREQ=DAILY".into());
+    db.create_schedule_draft(UID,&scope,&skip,&recurring,&[occurrence(200,"s1"),occurrence(300,"s2")],110).await?;
+    db.create_schedule_draft(UID,&scope,&once,&draft(),&[occurrence(200,"once1")],110).await?;
+    recurring.missed=MissedPolicy::RunOnce;
+    db.create_schedule_draft(UID,&scope,&catchup,&recurring,&[
+        PlannedOccurrence{due_ms:200,latest_start_ms:210,expires_ms:500,idempotency_key:"r1".into()},
+        PlannedOccurrence{due_ms:205,latest_start_ms:215,expires_ms:500,idempotency_key:"r2".into()}],110).await?;
+    let at=db.review_schedule_timing(UID,&scope,&skip,1,210).await?;
+    assert_eq!(at.entries[0].window,ScheduleWindow::DueWindow);assert_eq!(at.next_wakeup_ms,Some(211));assert!(at.paused);
+    let at=db.review_schedule_timing(UID,&scope,&skip,1,211).await?;
+    assert_eq!(at.entries[0].window,ScheduleWindow::SkipCandidate);
+    assert_eq!(db.list_schedule_occurrences(UID,&scope,&skip,None,10).await?.records[0].state,ScheduledState::Pending);
+    assert!(db.close_reviewed_missed_occurrences(UID,&scope,&skip,1,212,at.digest).await.is_err());
+    let closed=db.close_reviewed_missed_occurrences(UID,&scope,&skip,1,211,at.digest).await?;
+    assert_eq!((closed.skipped,closed.expired),(1,0));
+    assert!(db.close_reviewed_missed_occurrences(UID,&scope,&skip,1,211,at.digest).await.is_err());
+    let manual=db.review_schedule_timing(UID,&scope,&once,1,211).await?;
+    assert_eq!(manual.entries[0].window,ScheduleWindow::MissedManual);
+    assert_eq!(db.close_reviewed_missed_occurrences(UID,&scope,&once,1,211,manual.digest).await?.skipped,0);
+    let run_once=db.review_schedule_timing(UID,&scope,&catchup,1,216).await?;
+    assert_eq!(run_once.entries.iter().map(|e|e.window).collect::<Vec<_>>(),vec![ScheduleWindow::Superseded,ScheduleWindow::CatchUpReview]);
+    assert_eq!(db.close_reviewed_missed_occurrences(UID,&scope,&catchup,1,216,run_once.digest).await?.skipped,1);
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert!(db.review_schedule_timing(UID,&scope,&catchup,1,215).await.is_err());
+    assert_eq!(db.review_schedule_timing(UID,&scope,&catchup,1,216).await?.entries[1].window,ScheduleWindow::CatchUpReview);
+    let expired=db.review_schedule_timing(UID,&scope,&catchup,1,500).await?;
+    assert_eq!(db.close_reviewed_missed_occurrences(UID,&scope,&catchup,1,500,expired.digest).await?.expired,1);
+    assert!(db.list_scheduled_jobs(UID,&scope,None,10).await?.records.iter().all(|j|j.paused));
+    assert_eq!(db.list_schedule_occurrences(UID,&scope,&catchup,None,10).await?.records[1].state,ScheduledState::Expired);
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn schedule_payload_preflight_rejects_missing_corrupt_provider_and_stale_review()->TestResult{
+    use ai_persistence::{CasPhysicalLimits,VerifiedBlob};
+    use sha2::{Digest,Sha256};
+    let (dir,mut db)=fixture().await?;
+    let scope=PreferenceScope::Global;let job=JobId::parse("physical")?;
+    let bytes=b"local prompt";let hash:[u8;32]=Sha256::digest(bytes).into();
+    let limits=CasPhysicalLimits{max_blob_bytes:65536,max_committed_bytes:262144,max_entries:32};
+    db.import_cas_bytes(UID,&scope,&CasObject{namespace:CasNamespace::Artifact,id:"physical-prompt".into()},VerifiedBlob{hash,bytes:bytes.len() as u64},105,false,limits,bytes.as_slice(),|_|true).await?;
+    let mut d=draft();d.prompt=ScheduleArtifact{id:"physical-prompt".into(),hash};
+    db.create_schedule_draft(UID,&scope,&job,&d,&[occurrence(200,"p1")],110).await?;
+    let review=db.review_schedule_timing(UID,&scope,&job,1,120).await?;
+    let proof=db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,100,0).await?;
+    assert_eq!(proof.prompt_bytes,bytes.len() as u64);assert_eq!(proof.snapshot_bytes,None);
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,121,review.digest,None,100,0).await.is_err());
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,1,0).await.is_err());
+    let filename=hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    let blob=dir.path().join("cas-v1/blobs").join(filename);
+    std::fs::write(&blob,b"wrong")?;
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,100,0).await.is_err());
+    std::fs::write(&blob,bytes)?;
+    let legacy=JobId::parse("legacy")?;
+    db.create_schedule_draft(UID,&scope,&legacy,&draft(),&[occurrence(200,"legacy1")],110).await?;
+    let legacy_review=db.review_schedule_timing(UID,&scope,&legacy,1,120).await?;
+    assert!(db.verify_schedule_payload(UID,&scope,&legacy,1,120,legacy_review.digest,None,100,0).await.is_err());
+    let provider=JobId::parse("provider")?;d.target=ScheduleTarget::Provider{model:"model".into(),account:"account".into()};
+    db.create_schedule_draft(UID,&scope,&provider,&d,&[occurrence(200,"provider1")],110).await?;
+    let provider_review=db.review_schedule_timing(UID,&scope,&provider,1,120).await?;
+    assert!(db.verify_schedule_payload(UID,&scope,&provider,1,120,provider_review.digest,None,100,0).await.is_err());
+    assert!(db.verify_schedule_payload(UID+1,&scope,&job,1,120,review.digest,None,100,0).await.is_err());
+    db.cancel_schedule_occurrence(UID,&scope,&job,1,200,121).await?;
+    assert!(db.verify_schedule_payload(UID,&scope,&job,1,120,review.digest,None,100,0).await.is_err());
+    db.close().await;Ok(())
+}

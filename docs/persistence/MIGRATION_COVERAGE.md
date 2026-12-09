@@ -1,4 +1,4 @@
-# Inventario de persistencia SQL (0.0.79)
+# Inventario de persistencia SQL (0.0.80)
 
 Autoridad: PLAN.md V6 y RESOLUCION_DECISIONES_RUST_AI_V6_APROBADA.md R2. Este inventario separa DDL, productores/consumidores y aceptación. No hay migraciones ejecutadas para esta entrega. Las 35 migraciones forman una única cadena aditiva; no se reescriben 1–34. Inventario estático: 100 tablas en v33, 102 en v34, 105 en v35. Nuevas tablas sin backfill automático; consumidores offline, sin endpoints de producto. 0.0.57 añade consumidor Rust offline de autoría/lectura v16; 0.0.58 incorpora recovery conservador v16 y autoría/respuestas v17; 0.0.59 consume v14/v15 para metadata CAS, referencias, leases y revisiones; 0.0.60 consume v18 para declaraciones, intents, review, retirada y auditoría; 0.0.61 consume v19/v20 para ledger, compact/undo declarados, adjuntos, derivados y rangos; 0.0.62 consume v21/v22 para extensiones, skills, catálogo connector, cuentas, capabilities, bindings y usage; 0.0.63 consume v23/v24 para nodos, reservas lógicas, DAG y memoria por consentimiento declarado; 0.0.64 consume v25/v26 para raíces, deltas, snapshots, reviews y jobs de test. Primera ronda con al menos un consumidor Rust offline por esquema v14–26, no cobertura total de tablas/operaciones. 0.0.65 añade CAS físico integrado con v14, sin DDL nuevo. Metadata-only no prueba existencia física. Sin efectos físicos. Sin armar, despachar ni reanudar. Las operaciones de laboratorio previas permanecen limitadas.
 
@@ -58,3 +58,5 @@ v32 agrega connector_call_binding y vista/guard de identidad vigente para nuevas
 v33 agrega delegated_placement y guards de identidad/capacidad declarada, resultado y exclusión por nodo. Consume v23/v24 sin reescribir historial. No backfill de intentos legacy, no ejecución remota.
 
 V34 añade delegated_input_receipt y context_delegated_binding. V35 agrega delegation_cancel, delegated_question_gate y delegated_question_resume; guard de transiciones positivas, view de readiness, consumidores locales. No backfill ni efectos físicos. F16 permanece sin arming/dispatch.
+
+0.0.80 consume v16 para revisión temporal, cierre de missed explícito por digest y preflight físico local; no DDL nuevo, no arming/dispatch.

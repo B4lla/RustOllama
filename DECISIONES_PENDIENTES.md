@@ -688,3 +688,8 @@ Formato de fingerprint interno v1 y límites técnicos heredados de fan-in; lím
 ### 0.0.79 — ADR-081
 
 Límites defensivos: 16 preguntas por task, 64 KiB por spec/answer, 128 preguntas managed por run. WaitingForUser derivado para queued; running no se pausa. Resume sólo declara revisión del dato completo, no autoriza efectos. Planner intra-run por sucesores directos/plazo/ordinal es criterio provisional; sin fairness global ni arming F16. Cancelación por DAG completo no cambia run padre, no libera leases. Sin backfill legacy. A1–A5 intactas.
+
+
+### 0.0.80 — ADR-082
+
+D125–D131: preview y cierre metadata-only con ventanas UTC explícitas, latest inclusivo, expiry exclusivo, one-shot missed manual y RunOnce sólo última due. Catch-up fuera de ventana no se admite; no se inventa gracia, reloj monotónico ni ejecución desatendida. Preflight local de draft pausado, límite defensivo 64 KiB de prompt, snapshot no interpretado. A1–A5 intactas.

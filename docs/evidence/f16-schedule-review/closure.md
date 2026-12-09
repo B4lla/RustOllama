@@ -1,0 +1,5 @@
+# F16 — revisión offline 0.0.80
+
+Preview exacto de revisión viva y hasta 128 ocurrencias con clock host, estado/ventana independientes, próximo wakeup estrictamente futuro; RunOnce selecciona última due incluso terminal para no revivir anteriores. Una vez pasada latest_start, one-shot muestra missed manual, recurring Skip propone cierre, RunOnce último muestra catch-up review (no reserva fuera de ventana v16). Cierre explícito y transaccional sólo de propuestas pending, digest exacto y timestamp, no afecta intentos activos. Preflight de prompt CAS UTF-8 local y snapshot opcional físico, scope y workspace exactos, sin devolver plaintext o armar.
+
+Pruebas escritas, no ejecutadas: `cargo test -p ai-persistence --test scheduled_jobs --test nodes_delegation_memory --test question_broker --test migration_atomicity`; `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace --locked`; `cargo build --workspace --locked`. Resolver lockfile antes de comandos locked. Pendiente fixtures de snapshot/workspace y active/unknown, RRULE y reloj real. No aceptación F16.

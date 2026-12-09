@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.79: coordinación de preguntas y DAG (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.80: revisión scheduler y coordinación DAG (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.80 F16: revisión temporal por job/revisión viva exacta, ventanas, intentos, missed/Skip/RunOnce y próximo wakeup, propuesta de cierre de pending por digest y reloj exactos, recheck transaccional; preflight físico local de prompt UTF-8 y snapshot CAS opcional, revalidación de workspace/metadata. Dos tests escritos, no ejecutados; ADR-082. Sin nueva migración (v35).
+- [ ] Residual: no arming/dispatch, RRULE/TZDB/DST, extensión horizonte, integración scheduler daemon/DAG, grant/runtime, catch-up fuera de latest_start v16, reserva y stop reales, reloj monotónico/watermark durable sin mutación, costes y prioridad global, UI/notificaciones. Review no constituye permiso ni prueba de manifest semántico. No se cierran gates.
+- [ ] Validación 0.0.80: Rust/SQLx, revisión temporal, límites, corrupción/legacy, snapshot/workspace y regresiones, lockfile, SHA256SUMS global y reconciliación PR #2/#4. Ver ADR-082 y docs/evidence/f16-schedule-review/closure.md.
 
 - [x] 0.0.79 F06c/F15d/F15a: v35 gates exactos de preguntas locales sobre queued read-only, bloqueo selectivo, receipt de revisión/resume idempotente y relectura CAS de spec/answer en reserva/inicio/resultado, fingerprint v2 sin cambiar v1 para tareas sin preguntas, planificación declarativa intra-run, cancelación atómica del DAG con rechazo de resultados sin revisar y cierre de preguntas managed, conservación de leases y unknown. Cuatro tests escritos, no ejecutados; ADR-081.
 - [ ] Residual: no suspensión de procesos, checkpoint físico, preguntas tipadas/validación semántica, auth ni consentimiento, provider callbacks, tareas running no se pausan, no integración F16 de ocurrencias/arming/dispatch, prioridad entre runs, TaskSpec físico, retry ni UI. Respuesta es dato no confiable local-only; los blockers legacy siguen labels, no se adoptan. No aceptación de fases.
