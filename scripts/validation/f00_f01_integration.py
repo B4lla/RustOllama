@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class Integration(unittest.TestCase):
     def test_all_legacy_sql_migration_paths(self):
-        for version in range(1, 35):
+        for version in range(1, 36):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 db = sqlite3.connect(Path(tmp) / 'fixture.sqlite3')
                 try:
@@ -20,13 +20,13 @@ class Integration(unittest.TestCase):
                     db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(1, version + 1)) + f'\nPRAGMA user_version={version};\nCOMMIT;')
                     db.execute("INSERT INTO setting VALUES(0,'global','language','es')")
                     db.commit()
-                    db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(version + 1, 36)) + '\nPRAGMA user_version=35;')
+                    db.executescript('BEGIN;\n' + '\n'.join(migration(i) for i in range(version + 1, 37)) + '\nPRAGMA user_version=36;')
                     self.assertEqual(db.execute('PRAGMA integrity_check(1)').fetchone(), ('ok',))
                     self.assertIsNone(db.execute('PRAGMA foreign_key_check').fetchone())
-                    for q in ['journal_integrity','history_integrity','session_integrity','catalog_integrity','run_session_integrity','owner_preference_integrity','maintenance_history_integrity','maintenance_window_integrity','maintenance_cancel_reason_integrity','cas_metadata_integrity','revision_metadata_integrity','scheduler_metadata_integrity','question_metadata_integrity','tool_authority_integrity','context_ledger_integrity','retrieval_metadata_integrity','extension_catalog_integrity','provider_metadata_integrity','node_resource_integrity','delegation_memory_integrity','workspace_sync_integrity','test_job_integrity','model_weight_binding_integrity','retrieval_workspace_binding_integrity','context_attachment_binding_integrity','context_compaction_policy_integrity','connector_schema_binding_integrity','connector_call_binding_integrity','delegated_placement_integrity','delegated_inputs_context_integrity','delegation_workflow_integrity']:
+                    for q in ['journal_integrity','history_integrity','session_integrity','catalog_integrity','run_session_integrity','owner_preference_integrity','maintenance_history_integrity','maintenance_window_integrity','maintenance_cancel_reason_integrity','cas_metadata_integrity','revision_metadata_integrity','scheduler_metadata_integrity','question_metadata_integrity','tool_authority_integrity','context_ledger_integrity','retrieval_metadata_integrity','extension_catalog_integrity','provider_metadata_integrity','node_resource_integrity','delegation_memory_integrity','workspace_sync_integrity','test_job_integrity','model_weight_binding_integrity','retrieval_workspace_binding_integrity','context_attachment_binding_integrity','context_compaction_policy_integrity','connector_schema_binding_integrity','connector_call_binding_integrity','delegated_placement_integrity','delegated_inputs_context_integrity','delegation_workflow_integrity','workspace_manifest_integrity']:
                         self.assertEqual(db.execute(sql(q)).fetchone(), (0,))
                     db.commit()
-                    self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (35,))
+                    self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (36,))
                     self.assertEqual(db.execute('SELECT value FROM setting').fetchone(), ('es',))
                 finally:
                     db.close()

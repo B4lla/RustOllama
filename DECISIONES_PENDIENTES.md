@@ -693,3 +693,8 @@ Límites defensivos: 16 preguntas por task, 64 KiB por spec/answer, 128 pregunta
 ### 0.0.80 — ADR-082
 
 D125–D131: preview y cierre metadata-only con ventanas UTC explícitas, latest inclusivo, expiry exclusivo, one-shot missed manual y RunOnce sólo última due. Catch-up fuera de ventana no se admite; no se inventa gracia, reloj monotónico ni ejecución desatendida. Preflight local de draft pausado, límite defensivo 64 KiB de prompt, snapshot no interpretado. A1–A5 intactas.
+
+
+### 0.0.81 — ADR-083
+
+Perfil defensivo de manifest v1 una raíz, ASCII portable, 4096 archivos, manifest 4 MiB, límites explícitos. No normalización Unicode, multi-root, symlink, rename inferido ni adopción de legacy. Delta candidato por hash no prueba cache miss remoto. Preview overlay file-level sin apply. Test preflight local distingue bytes lógicos y receipt remoto declarado, stale por head exacto; no autorización ni ejecución. A1–A5 intactas; gates físicos y decisiones D212+ abiertas.

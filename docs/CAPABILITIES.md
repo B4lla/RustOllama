@@ -1,4 +1,4 @@
-# Matriz de capacidades · revisión scheduler y coordinación DAG/0.0.80
+# Matriz de capacidades · manifiestos físicos y revisión de sync/test/0.0.81
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
@@ -32,6 +32,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Proveedores v22 | Cuenta/epoch, capabilities, binding thread/turn y uso observado | Pruebas escritas; sin login, API facturable ni autenticidad de receipts |
 | Nodos y recursos v23 | Epoch, inventario sellado, dominio compartido, reserva/release lógica y páginas | Pruebas escritas; sin pairing, medición ni fencing físico |
 | Delegación y memoria v24 | Presupuesto, DAG/edges/sellos, cancelación y recovery, consentimiento y memoria con TTL/tombstone | Pruebas escritas; sin dispatch, review, consentimiento autenticado ni retrieval semántico |
+| Workspace manifest v36 | Publicación atómica de refs CAS físicas/raíz, retención, delta dedup y review overlay file-level | Tres contratos y rollback escritos junto con test preflight; sin watcher, transporte, apply ni grants |
+| Test input review | Snapshot fijado, perfil CAS local, receipt remoto declarado y stale | Sin prueba remota, admisión, runner ni resultado físico |
 | Sync y patches v25 | Raíces/delta, snapshots, receipts declarados, bundle/review y estado histórico de aplicación | Pruebas escritas; sin transferencia física, grants ni apply |
 | Test jobs v26 | Perfil/job, idempotencia, cancelación, recovery y lectura de resultados | Pruebas escritas; sin runner, admission, attempt o result writer |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
@@ -48,7 +50,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Comparación de journals de restore | Inventarios completos acotados, prefijo exacto, cuarentena determinista y baseline legacy; integridad/allowlist en misma transacción por DB | 3 tests nuevos y 1 ampliado, sin ejecutar; sin linaje autenticado, fusión o autorización |
 | Logs operativos locales | Linux serve-ipc, JSONL de eventos fijos, slots privados, rotación y expiración bajo lease; sin contenido ni auditoría | 4 comprobaciones independientes PASS; 7 tests Rust escritos, no ejecutados; Windows/disco/crash pendientes |
 | Diagnóstico de almacenamiento | Linux offline, rutas privadas, metadatos de estado, espacio, clasificación de montaje y candidato no autorizado | 4 comprobaciones independientes PASS; 6 tests Rust escritos, sin ejecutar; localidad física, Windows y A4 pendientes |
-| Inventario SQLite de backup | Preflight read-only bajo lease, recuentos/bytes lógicos y allowlist de objetos/columnas v1–v35 integrada en guard de fixtures; CAS unknown | 3 tests nuevos y smoke ampliado, no ejecutados; cifrado/vault/CAS pendientes |
+| Inventario SQLite de backup | Preflight read-only bajo lease, recuentos/bytes lógicos y allowlist de objetos/columnas v1–v36 integrada en guard de fixtures; CAS unknown | 3 tests nuevos y smoke ampliado, no ejecutados; cifrado/vault/CAS pendientes |
 | Verificación de fuente / publicación | SHA-256 streaming antes/después, leases en ambos directorios, cierre de origen antes de publicar; sync padre Linux con error de durabilidad incierta | 2 tests nuevos y 1 ampliado, sin ejecutar; sin autenticidad, Windows fsync, cuotas ni evidencia de crash |
 | Handshake de worker fijo | Confirmaciones exactas, S para abrir, R para recuperar/claim, deadline común, stdout acotado y señal durante espera | 1 test de subproceso nuevo, no ejecutado; sin identidad app, scheduler ni aislamiento OS |
 | Scheduler de mantenimiento fijo | SQLite v12, ventana UTC inmutable, selección/claim, cancelación de vencidos y timer supervisado opt-in de una espera; guard de backup/restore/audit | 4 pruebas Rust y 3 SQL nuevas escritas, no ejecutadas; sin recurrencias, auth, servicio residente ni scheduler de agentes |

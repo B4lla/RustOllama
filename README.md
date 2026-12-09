@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.80 · revisión scheduler y coordinación DAG, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.81 · manifiestos físicos y revisión de sync/test, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.81 F04b/F08a/F19c/F19d: v36 manifiestos de una raíz portable sobre refs físicas CAS, publicación atómica de revisión+manifest+lineage y retención, delta por contenido deduplicado, preview de merge de tres vías por archivo, preflight de test sobre snapshot fijado y perfil físico con receipt remoto declarado y estado stale. Cuatro tests escritos, no ejecutados; ADR-083. Sin transferencias, apply ni ejecución de tests remotos.
 
 - 0.0.80 F16/D125–D131: revisión temporal exacta de revisión/ocurrencias, propuestas Skip/RunOnce/manual y próximo wakeup, cierre explícito de missed por digest con CAS de metadata, preflight físico de prompt local y snapshot opcional. Dos tests escritos, no ejecutados; sin nuevo SQL ni arming/dispatch; ADR-082.
 

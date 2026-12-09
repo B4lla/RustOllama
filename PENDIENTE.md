@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.80: revisión scheduler y coordinación DAG (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.81: manifiestos físicos y revisión de sync/test (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.81 F04b/F08a/F19c/F19d: v36 manifest v1 serializado y ligado a owner/project/workspace/root revision/epoch/seq, refs CAS físicas retenidas con FK, head+manifest+files+binding transaccionales, validación de rutas portables y límites, lectura histórica exacta bajo root fence vigente, diff add/update/delete y candidatos deduplicados por hash, preview merge de tres vías por archivo y detección de conflictos/collisions, test preflight de snapshot fijado y perfil CAS con receipt remoto declarado, stale explícito cuando avanza head. Cuatro tests escritos, no ejecutados; ADR-083.
+- [ ] Residual: captura/watchers de FS activo, multi-root, Unicode/symlink/metadata avanzada, buffers/overlay materializado, delta durable de este perfil, inventario worker real/chunk resume/mTLS, grants y auth, patch bundle físico/apply/hunks y rollback, test admission/runner/resultado físico, dual lease/reconcile y UI. Preflight no verifica transferencia remota ni contenido semántico del perfil. Sin adopción de legacy ni cierre de fases. Root policy drift invalida lecturas managed anteriores; retención/GC y permiso explícito para adopción quedan pendientes.
+- [ ] Validación 0.0.81: Rust/SQLx, matriz legacy v1–35, rutas, hash/corrupción, rollback/retención, merge/conflicts, snapshot stale y regresiones, lockfile, SHA256SUMS global y reconciliación PR #2/#4. Ver ADR-083 y docs/evidence/f04-f19-workspace-manifest/closure.md.
 
 - [x] 0.0.80 F16: revisión temporal por job/revisión viva exacta, ventanas, intentos, missed/Skip/RunOnce y próximo wakeup, propuesta de cierre de pending por digest y reloj exactos, recheck transaccional; preflight físico local de prompt UTF-8 y snapshot CAS opcional, revalidación de workspace/metadata. Dos tests escritos, no ejecutados; ADR-082. Sin nueva migración (v35).
 - [ ] Residual: no arming/dispatch, RRULE/TZDB/DST, extensión horizonte, integración scheduler daemon/DAG, grant/runtime, catch-up fuera de latest_start v16, reserva y stop reales, reloj monotónico/watermark durable sin mutación, costes y prioridad global, UI/notificaciones. Review no constituye permiso ni prueba de manifest semántico. No se cierran gates.

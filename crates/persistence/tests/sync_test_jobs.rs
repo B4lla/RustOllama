@@ -106,3 +106,111 @@ async fn recovery_keeps_both_leases_for_active_test() -> TestResult {
     assert!(db.cancel_test_draft(UID,&p,"a",171).await.is_err());
     db.close().await;Ok(())
 }
+
+fn manifest_limits()->WorkspaceManifestLimits{WorkspaceManifestLimits{max_files:32,max_file_bytes:65536,max_total_bytes:262144}}
+fn manifest_cas_limits()->CasPhysicalLimits{CasPhysicalLimits{max_blob_bytes:65536,max_committed_bytes:262144,max_entries:64}}
+async fn physical_file(db:&mut Instance,w:&WorkspaceId,path:&str,id:&str,bytes:&[u8],now:u64)->std::result::Result<WorkspaceFile,Box<dyn Error>>{
+    use sha2::{Digest,Sha256};
+    let sha256:[u8;32]=Sha256::digest(bytes).into();
+    db.import_cas_bytes(UID,&PreferenceScope::Workspace(w.clone()),&CasObject{namespace:CasNamespace::Artifact,id:id.into()},VerifiedBlob{hash:sha256,bytes:bytes.len() as u64},now,false,manifest_cas_limits(),bytes,|_|true).await?;
+    Ok(WorkspaceFile{path:path.into(),object_id:id.into(),sha256,bytes:bytes.len() as u64,executable:false})
+}
+async fn root_fence(db:&mut Instance,p:&ProjectId)->std::result::Result<WorkspaceRootFence,Box<dyn Error>>{
+    db.append_project_root(UID,p,0,&RootDraft{id:"root".into(),identity_hash:H,policy_hash:H,review_ref:"review".into(),retired:false},102).await?;
+    Ok(WorkspaceRootFence{root_id:"root".into(),revision:1,identity_hash:H,policy_hash:H})
+}
+#[tokio::test]
+async fn managed_manifest_retains_exact_files_and_rejects_bad_paths_and_corruption()->TestResult{
+    let (dir,mut db,w,p)=fixture().await?;
+    let root=root_fence(&mut db,&p).await?;let limits=manifest_limits();
+    let a=physical_file(&mut db,&w,"src/a.rs","file-a",b"fn a() {}",103).await?;
+    let empty=physical_file(&mut db,&w,"src/empty.rs","file-empty",b"",103).await?;
+    let head=db.workspace_revision_head(UID,&w).await?.ok_or(StoreError::Integrity)?;
+    assert!(db.read_workspace_manifest(UID,&p,&w,"r1",&root,104,limits).await.is_err());
+    for path in ["../escape","a/../b","a\\b","C:/file","src/.env","src/CON.txt","src/key.pem","node_modules/a","src/name.","/root","src/naïve"]{
+        let mut bad=a.clone();bad.path=path.into();
+        assert!(db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"managed-r2",&[bad],104,limits,manifest_cas_limits()).await.is_err());
+    }
+    let mut alias=a.clone();alias.path="Src/b.rs".into();
+    assert!(db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"managed-r2",&[alias,a.clone()],104,limits,manifest_cas_limits()).await.is_err());
+    let mut parent=a.clone();parent.path="src".into();
+    assert!(db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"managed-r2",&[parent,a.clone()],104,limits,manifest_cas_limits()).await.is_err());
+    assert_eq!(db.workspace_revision_head(UID,&w).await?,Some(head.clone()));
+    let m=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"managed-r2",&[a.clone(),empty.clone()],104,limits,manifest_cas_limits()).await?;
+    assert_eq!(m.total_bytes,a.bytes);assert_eq!(m.files.len(),2);
+    assert!(db.tombstone_cas_reference(UID,&PreferenceScope::Workspace(w.clone()),&CasObject{namespace:CasNamespace::Artifact,id:a.object_id.clone()},a.sha256,105).await.is_err());
+    assert!(db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r3",false,"managed-r3",&[a.clone()],105,limits,manifest_cas_limits()).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.read_workspace_manifest(UID,&p,&w,"r2",&root,105,limits).await?,m);
+    assert!(db.read_workspace_manifest(UID+1,&p,&w,"r2",&root,105,limits).await.is_err());
+    let blob=dir.path().join("cas-v1/blobs").join(a.sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
+    std::fs::write(&blob,b"tampered")?;
+    assert!(db.read_workspace_manifest(UID,&p,&w,"r2",&root,105,limits).await.is_err());
+    std::fs::write(&blob,b"fn a() {}")?;
+    db.append_project_root(UID,&p,1,&RootDraft{id:"root".into(),identity_hash:H,policy_hash:[8;32],review_ref:"review2".into(),retired:false},106).await?;
+    assert!(db.read_workspace_manifest(UID,&p,&w,"r2",&root,107,limits).await.is_err());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn delta_and_overlay_review_preserve_local_changes_without_writing()->TestResult{
+    let (_dir,mut db,w,p)=fixture().await?;
+    let root=root_fence(&mut db,&p).await?;let limits=manifest_limits();
+    let a=physical_file(&mut db,&w,"a.rs","a",b"base-a",103).await?;
+    let b=physical_file(&mut db,&w,"b.rs","b",b"base-b",103).await?;
+    let local=physical_file(&mut db,&w,"a.rs","local-a",b"local-a",103).await?;
+    let remote=physical_file(&mut db,&w,"b.rs","remote-b",b"remote-b",103).await?;
+    let conflicting=physical_file(&mut db,&w,"a.rs","remote-a",b"remote-a",103).await?;
+    let mut duplicate=local.clone();duplicate.path="c.rs".into();
+    let head=db.workspace_revision_head(UID,&w).await?.ok_or(StoreError::Integrity)?;
+    let base=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"m2",&[a.clone(),b.clone()],104,limits,manifest_cas_limits()).await?;
+    let current=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&base.snapshot.head),"r3",false,"m3",&[local.clone(),b.clone(),duplicate.clone()],105,limits,manifest_cas_limits()).await?;
+    let delta=db.plan_workspace_delta(UID,&p,&w,&root,"r2","r3",106,limits).await?;
+    assert_eq!(delta.changes.iter().map(|c|c.kind).collect::<Vec<_>>(),vec![WorkspaceChangeKind::Modified,WorkspaceChangeKind::Added]);
+    assert_eq!(delta.candidate_blobs.len(),1);assert_eq!(delta.candidate_bytes,local.bytes);
+    let review=db.review_workspace_overlay(UID,&p,&w,&root,"r2",&current.snapshot.head,&[a.clone(),remote.clone()],106,limits).await?;
+    assert_eq!(review.entries.iter().map(|e|e.disposition).collect::<Vec<_>>(),vec![OverlayDisposition::LocalOnly,OverlayDisposition::RemoteOnly,OverlayDisposition::LocalOnly]);
+    assert_eq!(review.merged,Some(vec![local.clone(),remote.clone(),duplicate]));
+    let conflict=db.review_workspace_overlay(UID,&p,&w,&root,"r2",&current.snapshot.head,&[conflicting,remote],106,limits).await?;
+    assert!(conflict.merged.is_none());assert_eq!(conflict.entries[0].disposition,OverlayDisposition::Conflict);
+    assert!(db.review_workspace_overlay(UID,&p,&w,&root,"r2",&base.snapshot.head,&[a,b],106,limits).await.is_err());
+    assert_eq!(db.workspace_revision_head(UID,&w).await?,Some(current.snapshot.head));
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn review_remote_test_input_keeps_pinned_revision_when_primary_edits()->TestResult{
+    use sha2::{Digest,Sha256};
+    let (dir,mut db,w,p)=fixture().await?;
+    let root=root_fence(&mut db,&p).await?;let limits=manifest_limits();
+    let a=physical_file(&mut db,&w,"a.rs","file-a",b"old",103).await?;
+    let next=physical_file(&mut db,&w,"a.rs","file-next",b"new",103).await?;
+    let head=db.workspace_revision_head(UID,&w).await?.ok_or(StoreError::Integrity)?;
+    let m=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"m2",&[a.clone()],104,limits,manifest_cas_limits()).await?;
+    let profile_bytes=b"reviewed profile";let profile_hash:[u8;32]=Sha256::digest(profile_bytes).into();
+    db.import_cas_bytes(UID,&PreferenceScope::Project(p.clone()),&CasObject{namespace:CasNamespace::Artifact,id:"physical-profile".into()},VerifiedBlob{hash:profile_hash,bytes:profile_bytes.len() as u64},104,false,manifest_cas_limits(),profile_bytes.as_slice(),|_|true).await?;
+    let mut pr=profile();pr.profile=ScheduleArtifact{id:"physical-profile".into(),hash:profile_hash};
+    db.append_test_profile(UID,&p,0,&pr,105).await?;
+    let mut j=job(&w,"job");j.revision_id="r2".into();db.record_test_job(UID,&p,&j,106).await?;
+    let node=db.record_node_epoch(UID,"node",0,H,"review",107,300).await?;
+    let mut s=snapshot(&w,&node);s.revision="r2".into();s.bytes=m.total_bytes;s.acquired_ms=108;
+    db.record_snapshot_lease(UID,&s).await?;
+    let receipt=TransferDraft{id:"receipt".into(),manifest_hash:m.snapshot.manifest_hash,bytes_received:s.bytes,status:TransferStatus::Verified,evidence_hash:H};
+    assert!(db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Linux,TestArch::X86_64,109,limits,100).await.is_err());
+    db.record_transfer_receipt(UID,&s,&receipt,109).await?;
+    let proof=db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Linux,TestArch::X86_64,110,limits,100).await?;
+    assert!(!proof.stale);assert_eq!(proof.snapshot,m.snapshot);assert_eq!(proof.profile_bytes,profile_bytes.len() as u64);
+    assert!(db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Windows,TestArch::X86_64,110,limits,100).await.is_err());
+    let current=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&m.snapshot.head),"r3",false,"m3",&[next],111,limits,manifest_cas_limits()).await?;
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    let proof=db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Linux,TestArch::X86_64,112,limits,100).await?;
+    assert!(proof.stale);assert_eq!(proof.snapshot,m.snapshot);assert_eq!(proof.current,current.snapshot);
+    assert!(!db.list_test_jobs(UID,&p,None,10).await?.records[0].has_attempt);
+    let blob=dir.path().join("cas-v1/blobs").join(profile_hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
+    std::fs::write(&blob,b"tampered")?;
+    assert!(db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Linux,TestArch::X86_64,112,limits,100).await.is_err());
+    std::fs::write(&blob,profile_bytes)?;
+    db.record_snapshot_release(UID,&s,H,113).await?;
+    assert!(db.review_test_inputs(UID,&p,"job",&s,&receipt,&root,TestOs::Linux,TestArch::X86_64,114,limits,100).await.is_err());
+    db.close().await;Ok(())
+}
