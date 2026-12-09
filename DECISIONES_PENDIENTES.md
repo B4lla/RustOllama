@@ -652,3 +652,7 @@ D27/D28: journal v3 intención antes de efectos, reparación de ref viva por ope
 ## F03 — Verificación de migración (ADR-069)
 
 D27/D28: el archivo semántico conserva el replay de origen bajo un scope seleccionado; no autoriza activar tags/pins/holds ni cambiar el origen. Falta política de colisiones, ownership, cutover, GC de registrados, autenticidad, backup y validación física. Sin decisiones nuevas de producto.
+
+## F03 — GC registrado (ADR-070)
+
+D27/D28/D17: en laboratorio el hash purgado queda bloqueado permanentemente, sin inferir política de reintroducción de producto ni autoridad de restore. Pendientes retención de backups, tombstones autenticados entre nodos, pins/snapshots reales, ACL/TOCTOU y recuperación física; no hay autorización para borrar datos reales ni modificación de A1–A5.

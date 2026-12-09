@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 GC de registrados retirados (ADR-070): migración aislada v4, dry-run 24h global, journal reutilizado con kind retired, cuarentena/restore/purge confirmados y recuperación por fingerprints, tombstone físico terminal que conserva todas las referencias y bloquea reintroducción, inventario separado de ausencias esperadas y anomalías. 5 pruebas Rust y 3 SQL independientes escritas, no ejecutadas.
+- [ ] F03 residual: política de reintroducción autorizada, reconciliación de tombstones entre backups/nodos, activación semántica y cutover, protección pins/snapshots/leases reales, autenticación, ACL/TOCTOU/crash y F01/F02. Ver `docs/evidence/f03-retired-gc/closure.md`.
+
 - [x] F03 verificación de migración CAS (ADR-069): comprobación exact-scope de referencias vivas, timestamp y contenido SHA-256, deduplicación de lectura física, cancelación, archivo determinista de semántica legacy (tags/linaje, pins, holds y retenidos) después de revisar copia completa; revalidación independiente y reintento sin activar ni borrar. 3 pruebas Rust escritas, no ejecutadas.
 - [ ] F03 residual: activación semántica y cutover con política autorizada, GC de registrados/tombstones, autenticación, leases físicas, backup cifrado y aceptación F00/F01/F02. Archivo no es activación ni credencial. Ver `docs/evidence/f03-migration-verification/closure.md`.
 

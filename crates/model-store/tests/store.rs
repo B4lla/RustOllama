@@ -814,6 +814,132 @@ mod shared_cas_tests{
         assert!(matches!(cas.prepare_orphan(&plan,&p.sha256,"no",true).await,Err(Error::State)));
         assert_eq!(cas.maintenance_inventory().await?.physical_blobs,1);Ok(())
     }
+
+    #[tokio::test]
+    async fn registered_gc_purge_preserves_tombstones_and_fences_hash()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=scope("a");let b=scope("b");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&a,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.put(&b,&k,&p,2,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&a,&k,&p,3,true).await?;
+        assert!(cas.cleanup_mark(4).await?.eligible.is_empty());
+        let l=cas.acquire(&b,&k,"lease",5).await?;
+        assert!(matches!(cas.retire(&b,&k,&p,6,true).await,Err(Error::Busy)));
+        cas.release(&b,&l,7,true).await?;cas.retire(&b,&k,&p,8,true).await?;
+        cas.cleanup_mark(9).await?;let now=9+GRACE_MS;let plan=cas.cleanup_mark(now).await?;
+        assert!(matches!(cas.prepare_retired(&plan,&p.sha256,"gc",false).await,Err(Error::State)));
+        let o=cas.prepare_retired(&plan,&p.sha256,"gc",true).await?;
+        assert!(matches!(cas.quarantine_orphan(&o,now,true).await,Err(Error::State)));
+        let new=key(Namespace::Attachment,"new");
+        assert!(matches!(cas.put(&a,&new,&p,now,caps(),b"data".as_slice(), |_|true).await,Err(Error::Busy)));
+        assert!(matches!(cas.reserve(&a,&new,"r",&p,now,caps()).await,Err(Error::Busy)));
+        let q=cas.quarantine_retired(&o,now+1,true).await?;
+        assert_eq!(cas.maintenance_inventory().await?.pending_retirements,vec![p.clone()]);
+        assert!(matches!(cas.purge_retired(&q,now+2,false).await,Err(Error::State)));
+        let done=cas.purge_retired(&q,now+2,true).await?;assert_eq!(done.phase,Phase::Completed);
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        let inv=cas.maintenance_inventory().await?;assert_eq!(inv.purged_blobs,vec![p.clone()]);
+        assert_eq!((inv.physical_blobs,inv.registered_blobs,inv.retired_refs,inv.staging_bytes),(0,1,2,0));
+        assert!(inv.missing_or_wrong_size.is_empty());
+        assert_eq!(cas.reference(&a,&k).await?.retired_ms,Some(3));
+        assert_eq!(cas.reference(&b,&k).await?.retired_ms,Some(8));
+        assert!(cas.cleanup_mark(now+3).await?.eligible.is_empty());
+        assert!(matches!(cas.put(&a,&new,&p,now+3,caps(),b"data".as_slice(), |_|true).await,Err(Error::State)));
+        assert!(matches!(cas.reserve(&b,&new,"r",&p,now+3,caps()).await,Err(Error::State)));
+        assert!(cas.read_verified(&a,&k).await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn registered_gc_restore_and_cancel_require_fresh_grace()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Artifact,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&s,&k,&p,2,true).await?;cas.cleanup_mark(3).await?;
+        let now=3+GRACE_MS;let plan=cas.cleanup_mark(now).await?;
+        let o=cas.prepare_retired(&plan,&p.sha256,"cancel",true).await?;
+        assert_eq!(cas.cancel_recovery(&o,now+1,true).await?.phase,Phase::Cancelled);
+        assert!(cas.cleanup_mark(now+1).await?.eligible.is_empty());
+        let later=now+1+GRACE_MS;let plan=cas.cleanup_mark(later).await?;
+        let o=cas.prepare_retired(&plan,&p.sha256,"restore",true).await?;
+        let q=cas.quarantine_retired(&o,later+1,true).await?;
+        assert_eq!(cas.restore_retired(&q,later+2,true).await?.phase,Phase::Restored);
+        assert!(cas.cleanup_mark(later+2).await?.eligible.is_empty());
+        assert_eq!(cas.reference(&s,&k).await?.retired_ms,Some(2));
+        let next=key(Namespace::Revision,"next");
+        assert!(cas.put(&s,&next,&p,later+3,caps(),b"data".as_slice(), |_|true).await?.reused_blob);
+        assert!(cas.cleanup_mark(later+4).await?.eligible.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn registered_gc_reconciles_rename_and_unlink_boundaries()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&s,&k,&p,2,true).await?;cas.cleanup_mark(3).await?;
+        let now=3+GRACE_MS;let plan=cas.cleanup_mark(now).await?;
+        let o=cas.prepare_retired(&plan,&p.sha256,"crash",true).await?;
+        let path=d.path().join("blobs").join(&p.sha256[..2]).join(&p.sha256);
+        let saved=d.path().join("staging").join(format!("recovery-{}.old",sha(b"crash")));
+        fs::rename(&path,&saved)?;cas.close().await?;
+        let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.quarantine_retired(&o,now+1,true).await?.phase,Phase::Quarantined);
+        cas.close().await?;
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).foreign_keys(true)).await?;
+        sqlx::query("UPDATE cas_recovery SET phase='purge_intent',updated_ms=? WHERE id='crash'").bind((now+2) as i64).execute(&mut conn).await?;
+        conn.close().await?;fs::remove_file(&saved)?;
+        let mut cas=SharedCas::open(d.path()).await?;let pending=cas.recovery_operation("crash").await?;
+        assert_eq!(cas.purge_retired(&pending,now+3,true).await?.phase,Phase::Completed);
+        fs::write(&path,b"data")?; // unexpected external reappearance must not silently revive
+        assert_eq!(cas.maintenance_inventory().await?.missing_or_wrong_size,vec![p.clone()]);
+        assert!(matches!(cas.cleanup_mark(now+4).await,Err(Error::Integrity)));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn registered_gc_rejects_stale_preview_and_corrupted_quarantine()->Test{
+        use ai_model_store::shared::GRACE_MS;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&s,&k,&p,2,true).await?;cas.cleanup_mark(3).await?;
+        let now=3+GRACE_MS;let plan=cas.cleanup_mark(now).await?;
+        let new=key(Namespace::Artifact,"other");
+        cas.put(&s,&new,&p,now,caps(),b"data".as_slice(), |_|true).await?;
+        assert!(matches!(cas.prepare_retired(&plan,&p.sha256,"gc",true).await,Err(Error::Stale)));
+        cas.retire(&s,&new,&p,now+1,true).await?;cas.cleanup_mark(now+1).await?;
+        let now=now+1+GRACE_MS;let plan=cas.cleanup_mark(now).await?;
+        let o=cas.prepare_retired(&plan,&p.sha256,"gc",true).await?;
+        let q=cas.quarantine_retired(&o,now+1,true).await?;
+        let saved=d.path().join("staging").join(format!("recovery-{}.old",sha(b"gc")));
+        fs::write(&saved,b"bad!")?;
+        assert!(matches!(cas.purge_retired(&q,now+2,true).await,Err(Error::Integrity)));
+        assert!(saved.exists());assert_eq!(cas.recovery_operation("gc").await?,q);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn registered_gc_v3_upgrade_preserves_existing_recovery_journal()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),include_str!("../../persistence/labs/f03/shared_cas_v3.sql")]{
+            sqlx::raw_sql(sql).execute(&mut conn).await?;
+        }
+        let (p,path)=orphan(d.path(),b"orphan")?;
+        sqlx::query("INSERT INTO cas_recovery VALUES('old',?,6,'orphan',?,6,'prepared',1,1)").bind(&p.sha256).bind(&p.sha256).execute(&mut conn).await?;
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v3(d.path()).await?;let old=cas.recovery_operation("old").await?;
+        assert_eq!(old.phase,Phase::Prepared);assert_eq!(old.payload,p);
+        assert_eq!(cas.cancel_recovery(&old,2,true).await?.phase,Phase::Cancelled);
+        assert!(path.exists());cas.cleanup_mark(2).await?;
+        assert_eq!(cas.cleanup_mark(2+GRACE_MS).await?.eligible.len(),1);Ok(())
+    }
+
     #[tokio::test]
     async fn untouched_intent_cancel_keeps_bytes_and_rejects_reuse()->Test{
         use ai_model_store::shared::{Phase,GRACE_MS};

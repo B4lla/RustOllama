@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-070, F03 laboratorio sin ejecución:** SQLite CAS aislado v4, upgrade explícito desde v1/v2/v3, GC registrado retirado bajo dry-run 24h, cuarentena reversible y purge confirmado, journal de tombstones físicos e inventario diferenciado. No GC automático ni reintroducción de hashes purgados. Ver `docs/evidence/f03-retired-gc/closure.md`.
+
 - **ADR-069, F03 laboratorio sin ejecución:** verificación completa de copia CAS y archivo determinista de tags/linaje/pins/holds/retenidos, exact-scope y revalidación de bytes. No hay activación ni cutover. Ver `docs/evidence/f03-migration-verification/closure.md`.
 
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.

@@ -19,6 +19,7 @@ const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");
 const APP:i64=1380143937;
 const V2:&str=include_str!("../../persistence/labs/f03/shared_cas_v2.sql");
 const V3:&str=include_str!("../../persistence/labs/f03/shared_cas_v3.sql");
+const V4:&str=include_str!("../../persistence/labs/f03/shared_cas_v4.sql");
 pub const MAX_ROWS:i64=16384;
 pub const MAX_PAGE:u32=64;
 
@@ -71,6 +72,10 @@ pub struct Inventory{
     pub registered_blobs:u64,pub physical_blobs:u64,pub physical_bytes:u64,pub unregistered:Vec<Payload>,
     pub missing_or_wrong_size:Vec<Payload>,pub live_refs:u64,pub retired_refs:u64,pub active_leases:u64,
     pub staging_bytes:u64,pub deletion_authorized:bool,
+    /// Terminal logical deletion; bytes must be absent from the active blob tree.
+    pub purged_blobs:Vec<Payload>,
+    /// Registered removals awaiting explicit reconciliation (not confirmed deletion).
+    pub pending_retirements:Vec<Payload>,
 }
 pub struct SharedCas{conn:SqliteConnection,root:PathBuf,_lock:File}
 fn lock(root:&Path)->Result<(PathBuf,File)>{
@@ -121,12 +126,13 @@ async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
             ("trigger","cas_reservation_insert"),("trigger","cas_reservation_close"),("trigger","cas_mark_ref"),
             ("trigger","cas_mark_blob"),("trigger","cas_mark_reservation")]);
     }
-    if want==3{
+    if want>=3{
         expected.extend([("table","cas_recovery"),("index","cas_recovery_active_blob"),
             ("trigger","cas_recovery_no_delete"),("trigger","cas_recovery_insert"),("trigger","cas_recovery_transition"),
             ("trigger","cas_recovery_block_blob"),("trigger","cas_recovery_block_ref"),("trigger","cas_recovery_block_reservation"),
             ("trigger","cas_recovery_block_lease"),("trigger","cas_recovery_invalidate_mark")]);
     }
+    if want>=4{expected.push(("index","cas_recovery_retired_tombstone"));}
     expected.sort_unstable();
     if actual.iter().map(|(a,b)|(a.as_str(),b.as_str())).collect::<Vec<_>>()!=expected{return Err(Error::Schema);}
     let bad:Option<(String,Option<i64>,String,i64)>=sqlx::query_as("PRAGMA foreign_key_check").fetch_optional(&mut *conn).await.map_err(db)?;
@@ -143,7 +149,7 @@ async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
         .fetch_one(&mut *conn).await.map_err(db)?;
     if bad!=0{return Err(Error::Integrity);}
     if want>=2{maintenance::check(&mut *conn).await?;}
-    if want==3{recovery::check(&mut *conn).await?;}
+    if want>=3{recovery::check(&mut *conn,want>=4).await?;}
     Ok(())
 }
 fn disk_blobs(root:&Path)->Result<BTreeMap<String,u64>>{
@@ -187,7 +193,9 @@ impl SharedCas{
         sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,2).await?;
         sqlx::raw_sql(V3).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,3).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,3).await?;
+        sqlx::raw_sql(V4).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,4).await?;tx.commit().await.map_err(db)?;
         #[cfg(unix)]File::open(&root)?.sync_all()?;
         Ok(Self{_lock:lock,root,conn})
     }
@@ -199,22 +207,37 @@ impl SharedCas{
         schema(&mut tx,1).await?;sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,2).await?;
         sqlx::raw_sql(V3).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,3).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,3).await?;
+        sqlx::raw_sql(V4).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,4).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
-    /// Explicit v2 -> v3. No filesystem operation is inferred or executed.
+    /// Explicit v2 -> v4. No filesystem operation is inferred or executed.
     pub async fn upgrade_v2(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
         let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
         schema(&mut tx,2).await?;sqlx::raw_sql(V3).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,3).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,3).await?;
+        sqlx::raw_sql(V4).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,4).await?;tx.commit().await.map_err(db)?;
+        Ok(Self{_lock:lock,root,conn})
+    }
+    /// Explicit v3 -> v4. Preserve all recovery intents, history and refs;
+    /// no physical removal occurs during migration.
+    pub async fn upgrade_v3(root:&Path)->Result<Self>{
+        let (root,lock)=lock(root)?;check_root(&root,false)?;
+        existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
+        let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
+        schema(&mut tx,3).await?;
+        sqlx::raw_sql(V4).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,4).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     pub async fn open(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
-        let mut conn=connect(&root).await?;schema(&mut conn,3).await?;
+        let mut conn=connect(&root).await?;schema(&mut conn,4).await?;
         let integrity:String=sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&mut conn).await.map_err(db)?;
         if integrity!="ok"{return Err(Error::Integrity);}
         Ok(Self{_lock:lock,root,conn})
@@ -372,9 +395,23 @@ impl SharedCas{
         let rows:Vec<(String,i64)>=sqlx::query_as("SELECT sha256,bytes FROM cas_blob ORDER BY sha256 LIMIT 16385")
             .fetch_all(&mut self.conn).await.map_err(db)?;
         if rows.len()>MAX_ROWS as usize{return Err(Error::Limit);}
+        let retired:Vec<(String,String)>=sqlx::query_as("SELECT sha256,phase FROM cas_recovery WHERE kind='retired' AND phase IN ('prepared','quarantined','purge_intent','completed') ORDER BY sha256")
+            .fetch_all(&mut self.conn).await.map_err(db)?;
+        let retired:BTreeMap<_,_>=retired.into_iter().collect();
         let mut registered=BTreeMap::new();let mut missing=Vec::new();
+        let mut purged_blobs=Vec::new();let mut pending_retirements=Vec::new();
         for (sha,n) in rows{let p=Payload{sha256:sha,bytes:unsigned(n)?};p.validate()?;
-            if physical.get(&p.sha256)!=Some(&p.bytes){missing.push(p.clone());}registered.insert(p.sha256,p.bytes);}
+            match retired.get(&p.sha256).map(String::as_str){
+                Some("completed")=>{
+                    purged_blobs.push(p.clone());
+                    // Unexpected reappearance is an anomaly, not an orphan or a new candidate.
+                    if physical.contains_key(&p.sha256){missing.push(p.clone());}
+                }
+                Some(_)=>pending_retirements.push(p.clone()),
+                None=>if physical.get(&p.sha256)!=Some(&p.bytes){missing.push(p.clone());},
+            }
+            registered.insert(p.sha256,p.bytes);
+        }
         let unregistered=physical.iter().filter(|(h,_)|!registered.contains_key(*h))
             .map(|(h,n)|Payload{sha256:h.clone(),bytes:*n}).collect();
         let (live,retired):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE retired_ms IS NULL),count(*) FILTER(WHERE retired_ms IS NOT NULL) FROM cas_ref")
@@ -382,7 +419,7 @@ impl SharedCas{
         let leases:i64=sqlx::query_scalar("SELECT count(*) FROM cas_lease WHERE released_ms IS NULL").fetch_one(&mut self.conn).await.map_err(db)?;
         Ok(Inventory{registered_blobs:registered.len() as u64,physical_blobs:physical.len() as u64,physical_bytes,unregistered,
             missing_or_wrong_size:missing,live_refs:unsigned(live)?,retired_refs:unsigned(retired)?,active_leases:unsigned(leases)?,
-            staging_bytes:staging_bytes(&self.root)?,deletion_authorized:false})
+            staging_bytes:staging_bytes(&self.root)?,deletion_authorized:false,purged_blobs,pending_retirements})
     }
     pub async fn transfer_plan(&mut self,scope:&Scope,key:&RefKey)->Result<TransferPlan>{
         let r=self.live(scope,key).await?;

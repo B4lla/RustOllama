@@ -34,6 +34,8 @@ F03 recuperación CAS (ADR-068): 7 pruebas Rust escritas, no ejecutadas. SQLite 
 
 F03 verificación de migración (ADR-069): 3 pruebas Rust escritas, no ejecutadas. Sin nuevo esquema, dependencias, activación semántica ni cutover.
 
+F03 GC de registrados retirados (ADR-070): 5 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v4; F01/v12 intacto. No se ha eliminado ningún dato de usuario.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

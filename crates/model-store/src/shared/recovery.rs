@@ -1,6 +1,6 @@
 //! Explicit local operator recovery. Trusted quiescent root, cooperative lock.
-//! No secure erase, real runtime proof, automatic purge or auth. Only never
-//! registered orphans may be removed; registered metadata remains immutable.
+//! No secure erase, real runtime proof, automatic purge or auth. Registered
+//! retired blobs use a separate explicit removal path; metadata remains immutable.
 use super::{SharedCas,Scope,RefKey,Payload,Limits,Error,Result,db,number,unsigned,id,digest,
     disk_blobs,staging_bytes,sum,MAX_ROWS,MAX_PAGE};
 use crate::{regular,existing,verify_file,copy_hash,ensure_dir,publish};
@@ -10,7 +10,10 @@ use std::{fs::{self,File},io::{self,Read},path::{Path,PathBuf}};
 use tempfile::NamedTempFile;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
-pub enum OperationKind{Repair,Orphan}
+pub enum OperationKind{Repair,Orphan,Retired}
+impl OperationKind{
+    fn name(self)->&'static str{match self{Self::Repair=>"repair",Self::Orphan=>"orphan",Self::Retired=>"retired"}}
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 pub enum Phase{Prepared,Quarantined,PurgeIntent,Completed,Restored,Cancelled}
 impl Phase{
@@ -33,10 +36,10 @@ fn parse(row:Row)->Result<Operation>{
     id(&operation)?;let payload=Payload{sha256:sha,bytes:unsigned(bytes)?};payload.validate()?;
     let old=match(old,old_bytes){(Some(sha),Some(n))=>{let p=Payload{sha256:sha,bytes:unsigned(n)?};p.validate()?;Some(p)},
         (None,None)=>None,_=>return Err(Error::Integrity)};
-    let kind=match kind.as_str(){"repair"=>OperationKind::Repair,"orphan"=>OperationKind::Orphan,_=>return Err(Error::Integrity)};
+    let kind=match kind.as_str(){"repair"=>OperationKind::Repair,"orphan"=>OperationKind::Orphan,"retired"=>OperationKind::Retired,_=>return Err(Error::Integrity)};
     Ok(Operation{id:operation,payload,kind,old,phase:Phase::parse(&phase)?,created_ms:unsigned(created)?,updated_ms:unsigned(updated)?})
 }
-pub(super) async fn check(conn:&mut SqliteConnection)->Result<()>{
+pub(super) async fn check(conn:&mut SqliteConnection,v4:bool)->Result<()>{
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM cas_recovery").fetch_one(&mut *conn).await.map_err(db)?;
     if n>MAX_ROWS{return Err(Error::Limit);}
     let bad:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_recovery o WHERE
@@ -45,7 +48,20 @@ pub(super) async fn check(conn:&mut SqliteConnection)->Result<()>{
         OR (o.phase IN ('prepared','quarantined','purge_intent') AND EXISTS(SELECT 1 FROM cas_reservation q WHERE q.sha256=o.sha256 AND q.closed_ms IS NULL))
         OR (o.phase IN ('prepared','quarantined','purge_intent') AND EXISTS(SELECT 1 FROM cas_ref r JOIN cas_lease l ON r.scope=l.scope AND r.namespace=l.namespace AND r.id=l.ref_id WHERE r.sha256=o.sha256 AND l.released_ms IS NULL)))")
         .fetch_one(&mut *conn).await.map_err(db)?;
-    if bad!=0{return Err(Error::Integrity);}Ok(())
+    if bad!=0{return Err(Error::Integrity);}
+    if v4{
+        let invalid:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_recovery o WHERE o.kind='retired'
+            AND (NOT EXISTS(SELECT 1 FROM cas_blob b WHERE b.sha256=o.sha256 AND b.bytes=o.bytes AND b.registered_ms<=o.created_ms)
+              OR NOT EXISTS(SELECT 1 FROM cas_ref r WHERE r.sha256=o.sha256)
+              OR (o.phase IN ('prepared','quarantined','purge_intent','completed') AND (
+                  EXISTS(SELECT 1 FROM cas_ref r WHERE r.sha256=o.sha256 AND (r.retired_ms IS NULL OR r.retired_ms>o.created_ms))
+                  OR EXISTS(SELECT 1 FROM cas_ref r JOIN cas_lease l ON r.scope=l.scope AND r.namespace=l.namespace AND r.id=l.ref_id
+                     WHERE r.sha256=o.sha256 AND (l.released_ms IS NULL OR l.released_ms>o.created_ms))
+                  OR EXISTS(SELECT 1 FROM cas_reservation q WHERE q.sha256=o.sha256 AND (q.closed_ms IS NULL OR q.closed_ms>o.created_ms))
+              ))))").fetch_one(&mut *conn).await.map_err(db)?;
+        if invalid!=0{return Err(Error::Integrity);}
+    }
+    Ok(())
 }
 fn fingerprint(path:&Path,max:u64)->Result<Option<Payload>>{
     let Some(meta)=regular(path)? else{return Ok(None);};
@@ -71,7 +87,10 @@ impl SharedCas{
     pub(super) async fn require_recovery_idle(&mut self,sha:&str)->Result<()>{
         let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_recovery WHERE sha256=? AND phase IN ('prepared','quarantined','purge_intent'))")
             .bind(sha).fetch_one(&mut self.conn).await.map_err(db)?;
-        if n!=0{return Err(Error::Busy);}Ok(())
+        if n!=0{return Err(Error::Busy);}
+        let purged:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_recovery WHERE sha256=? AND kind='retired' AND phase='completed')")
+            .bind(sha).fetch_one(&mut self.conn).await.map_err(db)?;
+        if purged!=0{return Err(Error::State);}Ok(())
     }
     pub(super) async fn has_pending_recovery(&mut self)->Result<bool>{
         let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_recovery WHERE phase IN ('prepared','quarantined','purge_intent'))")
@@ -130,7 +149,7 @@ impl SharedCas{
             .bind(number(now_ms)?).execute(&mut *tx).await.map_err(db)?;
         sqlx::query("INSERT INTO cas_recovery VALUES(?,?,?,?,?,?,'prepared',?,?)")
             .bind(operation).bind(&o.payload.sha256).bind(number(o.payload.bytes)?)
-            .bind(if kind==OperationKind::Repair{"repair"}else{"orphan"})
+            .bind(kind.name())
             .bind(o.old.as_ref().map(|p|p.sha256.as_str())).bind(o.old.as_ref().map(|p|number(p.bytes)).transpose()?)
             .bind(number(now_ms)?).bind(number(now_ms)?).execute(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
@@ -141,6 +160,11 @@ impl SharedCas{
         let o=self.recovery_operation(&expected.id).await?;
         if o!=*expected||now_ms<o.updated_ms{return Err(Error::Stale);}
         self.no_holds(&o.payload.sha256,now_ms).await?;
+        if o.kind==OperationKind::Retired{
+            let blocked:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_ref WHERE sha256=? AND (retired_ms IS NULL OR retired_ms>?))")
+                .bind(&o.payload.sha256).bind(number(o.created_ms)?).fetch_one(&mut self.conn).await.map_err(db)?;
+            if blocked!=0{return Err(Error::Busy);}
+        }
         Ok(o)
     }
     async fn transition_recovery(&mut self,o:&Operation,phase:Phase,now_ms:u64)->Result<Operation>{
@@ -220,8 +244,7 @@ impl SharedCas{
         self.transition_recovery(&o,Phase::Completed,now_ms).await
     }
     /// Fresh whole-root grace plan must match at the exact reviewed instant.
-    /// Only unregistered candidates may enter purge protocol. Registered
-    /// retired blobs retain their physical data pending tombstone design.
+    /// This API is exclusively for never-registered orphans.
     pub async fn prepare_orphan(&mut self,plan:&super::CleanupPlan,sha:&str,operation:&str,confirmed:bool)->Result<Operation>{
         if !confirmed{return Err(Error::State);}
         let fresh=self.cleanup_mark(plan.observed_ms).await?;
@@ -230,10 +253,28 @@ impl SharedCas{
         if c.kind!=super::CandidateKind::Unregistered{return Err(Error::State);}
         self.insert_intent(operation,c.payload.clone(),Some(c.payload.clone()),OperationKind::Orphan,plan.observed_ms).await
     }
+    /// Begin explicit removal of a registered blob only when every reference
+    /// is terminal and all scopes/leases/reservations pass the 24h dry run.
+    pub async fn prepare_retired(&mut self,plan:&super::CleanupPlan,sha:&str,operation:&str,confirmed:bool)->Result<Operation>{
+        if !confirmed{return Err(Error::State);}
+        let fresh=self.cleanup_mark(plan.observed_ms).await?;
+        if &fresh!=plan{return Err(Error::Stale);}
+        let c=fresh.eligible.iter().find(|c|c.payload.sha256==sha).ok_or(Error::Missing)?;
+        if c.kind!=super::CandidateKind::RetiredOnly{return Err(Error::State);}
+        self.insert_intent(operation,c.payload.clone(),Some(c.payload.clone()),OperationKind::Retired,plan.observed_ms).await
+    }
     pub async fn quarantine_orphan(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
+        if expected.kind!=OperationKind::Orphan{return Err(Error::State);}
+        self.quarantine_removal(expected,now_ms,confirmed).await
+    }
+    pub async fn quarantine_retired(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
+        if expected.kind!=OperationKind::Retired{return Err(Error::State);}
+        self.quarantine_removal(expected,now_ms,confirmed).await
+    }
+    async fn quarantine_removal(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
         if !confirmed{return Err(Error::State);}
         let o=self.current_operation(expected,now_ms).await?;
-        if o.kind!=OperationKind::Orphan||o.phase!=Phase::Prepared{return Err(Error::State);}
+        if o.kind==OperationKind::Repair||o.phase!=Phase::Prepared{return Err(Error::State);}
         let path=self.path(&o.payload.sha256)?;let (q,stage)=self.recovery_paths(&o);
         if regular(&stage)?.is_some(){return Err(Error::Integrity);}
         let current=fingerprint(&path,o.payload.bytes)?;let saved=fingerprint(&q,o.payload.bytes)?;
@@ -248,9 +289,18 @@ impl SharedCas{
     /// Restore instead of purging, including crash after rename. No reference
     /// created; next cleanup scan starts a fresh grace period.
     pub async fn restore_orphan(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
+        if expected.kind!=OperationKind::Orphan{return Err(Error::State);}
+        self.restore_removal(expected,now_ms,confirmed).await
+    }
+    /// Restore bytes only; retired references remain retired.
+    pub async fn restore_retired(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
+        if expected.kind!=OperationKind::Retired{return Err(Error::State);}
+        self.restore_removal(expected,now_ms,confirmed).await
+    }
+    async fn restore_removal(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
         if !confirmed{return Err(Error::State);}
         let o=self.current_operation(expected,now_ms).await?;
-        if o.kind!=OperationKind::Orphan||o.phase!=Phase::Quarantined{return Err(Error::State);}
+        if o.kind==OperationKind::Repair||o.phase!=Phase::Quarantined{return Err(Error::State);}
         let path=self.path(&o.payload.sha256)?;let (q,stage)=self.recovery_paths(&o);
         if regular(&stage)?.is_some(){return Err(Error::Integrity);}
         match(fingerprint(&path,o.payload.bytes)?.as_ref(),fingerprint(&q,o.payload.bytes)?.as_ref()){
@@ -263,11 +313,21 @@ impl SharedCas{
     }
     /// A separate explicit confirmation is mandatory after quarantine.
     /// Durable purge_intent precedes unlink. Recovery may observe absence,
-    /// not attest secure erase. No registered blob or corrupt repair removed.
+    /// not attest secure erase. This API never removes registered blobs.
     pub async fn purge_orphan(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
+        if expected.kind!=OperationKind::Orphan{return Err(Error::State);}
+        self.purge_removal(expected,now_ms,confirmed).await
+    }
+    /// Completion is the immutable physical tombstone; every old reference,
+    /// lease and reservation remains in SQLite. No automatic reintroduction.
+    pub async fn purge_retired(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
+        if expected.kind!=OperationKind::Retired{return Err(Error::State);}
+        self.purge_removal(expected,now_ms,confirmed).await
+    }
+    async fn purge_removal(&mut self,expected:&Operation,now_ms:u64,confirmed:bool)->Result<Operation>{
         if !confirmed{return Err(Error::State);}
         let mut o=self.current_operation(expected,now_ms).await?;
-        if o.kind!=OperationKind::Orphan||!matches!(o.phase,Phase::Quarantined|Phase::PurgeIntent){return Err(Error::State);}
+        if o.kind==OperationKind::Repair||!matches!(o.phase,Phase::Quarantined|Phase::PurgeIntent){return Err(Error::State);}
         let path=self.path(&o.payload.sha256)?;let (q,stage)=self.recovery_paths(&o);
         if regular(&path)?.is_some()||regular(&stage)?.is_some(){return Err(Error::Integrity);}
         if o.phase==Phase::Quarantined{

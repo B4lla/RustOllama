@@ -1,4 +1,4 @@
-//! Trusted operator maintenance of the isolated CAS. No deletion, OS
+//! Trusted operator maintenance of the isolated CAS. Dry-run only here; no OS
 //! reservation, authentication, runtime lease proof or background timer.
 use super::{SharedCas,Scope,RefKey,Payload,Limits,Receipt,Error,Result,db,number,unsigned,id,digest,
     disk_blobs,staging_bytes,sum,MAX_ROWS};
@@ -119,7 +119,7 @@ impl SharedCas{
             UNION SELECT r.sha256 FROM cas_lease l JOIN cas_ref r ON l.scope=r.scope AND l.namespace=r.namespace AND l.ref_id=r.id
                 WHERE l.released_ms IS NULL OR l.released_ms>?
             UNION SELECT sha256 FROM cas_reservation WHERE closed_ms IS NULL OR closed_ms>?
-            UNION SELECT sha256 FROM cas_blob WHERE registered_ms>?")
+            UNION SELECT sha256 FROM cas_blob b WHERE registered_ms>? OR NOT EXISTS(SELECT 1 FROM cas_ref r WHERE r.sha256=b.sha256)")
             .bind(now).bind(now).bind(now).bind(now).fetch_all(&mut self.conn).await.map_err(db)?;
         let protected:std::collections::BTreeSet<_>=protected.into_iter().collect();
         let orphan:std::collections::BTreeSet<_>=inventory.unregistered.iter().map(|p|p.sha256.as_str()).collect();
