@@ -93,6 +93,8 @@ impl Control {
         }
         Ok(&g.reference)
     }
+    #[cfg(feature="scheduler-lab-sqlite")]
+    pub(super) fn grant_count(&self)->usize{self.grants.len()}
     pub(super) fn charges(&self)->(u64,u64){(self.charged_tokens,self.charged_runtime_ms)}
     pub(super) fn active_fence(&self)->Option<&Fence>{self.active.as_ref().map(|a|&a.fence)}
     pub(super) fn active_deadline(&self)->Option<(u64,u64,Option<u64>)>{

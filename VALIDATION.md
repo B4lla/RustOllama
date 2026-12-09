@@ -18,6 +18,8 @@ F16 coordinador (ADR-060): 10 pruebas Rust nuevas escritas, no ejecutadas; wire 
 
 F16 metadatos (ADR-061): 5 pruebas Rust y 3 SQL independientes nuevas escritas, no ejecutadas. Esquema SQLite lab v3, wire v1–v4 intacto; F01/v12 intacto.
 
+F16 mantenimiento y archivo (ADR-062): 8 pruebas Rust escritas, no ejecutadas; exportación lógica, umbral de admisión host y renovación por evento. Wire v1–v4 y SQLite lab v3 intactos.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

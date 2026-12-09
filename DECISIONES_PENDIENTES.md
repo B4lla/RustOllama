@@ -620,3 +620,7 @@ D129–D130: cap compartido de reservas lifetime para un scope exacto, sin refun
 ### F16 — ADR-061: metadatos normalizados lab
 
 SQLite lab v3 (no wire v3 ni F01), tablas separadas con JSON exacto y columnas generadas tipadas; campos numéricos indexados limitados a i64, falla cerrado fuera de rango. Eventos por entidad y detalle de operación; migración v2 explícita con baseline de metadata en última generación, no reconstrucción de eventos anteriores. Sin retención, cuotas de journal, migración TZDB, autenticidad ni DB producto; A1–A5 intactas.
+
+### F16 — ADR-062: mantenimiento y archivo lógico
+
+D124/D126: política host de lead/lookahead explícita, sin defaults ni persistencia, una extensión por evento con CAS. Mantener cap total 128 y tombstones; no poda ni horizonte rodante ilimitado. Archivo lógico paginado con límite defensivo y digest SHA-256 no autenticado, no backup físico ni prueba de entrega. Umbral host opt-in de filas y bytes de payload histórico, sólo nueva admisión; no cuota física, no bloquea seguridad, se reaplica al abrir. Falta política de retención/rotación autenticada, archivo cifrado, tombstones y compactación real, cuota persistente y daemon. A1–A5 intactas.

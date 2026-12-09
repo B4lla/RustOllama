@@ -22,7 +22,7 @@ use super::coordinator::{SharedPolicy,SharedInfo,Inventory,Planned};
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreFailure { Conflict, Unavailable, Invalid }
+pub enum StoreFailure { Conflict, Unavailable, Invalid, Quota }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurableError {
     Scheduler(Error), Store(StoreFailure), InvalidCheckpoint, TooLarge,
@@ -335,6 +335,17 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     pub async fn extend_horizon(&mut self,scope:&Scope,id:&str,expected:Revision,expected_through:u64,through:u64)
         ->Result<HorizonUpdate,DurableError>{
         self.transition(Operation::ExtendHorizon,|q|q.extend_horizon(scope,id,expected,expected_through,through)).await
+    }
+    #[cfg(feature="scheduler-lab-calendar")]
+    pub fn renewal_plan(&self,scope:&Scope,policy:super::maintenance::RenewalPolicy)->Result<super::maintenance::PlannedRenewal,DurableError>{
+        self.healthy()?;
+        Ok(super::maintenance::PlannedRenewal{generation:self.generation,plan:self.state.renewal_plan(scope,policy).map_err(DurableError::Scheduler)?})
+    }
+    #[cfg(feature="scheduler-lab-calendar")]
+    pub async fn renew_selected(&mut self,scope:&Scope,generation:u64,policy:super::maintenance::RenewalPolicy,selected:&super::maintenance::RenewalCandidate)->Result<HorizonUpdate,DurableError>{
+        self.healthy()?;
+        if generation!=self.generation{return Err(DurableError::Scheduler(Error::Stale));}
+        self.transition(Operation::ExtendHorizon,|q|q.renew_selected(scope,policy,selected)).await
     }
     pub async fn recover_missed(&mut self,scope:&Scope,id:&str,expected:Revision,request:ManualRecovery)->Result<Lineage,DurableError>{
         self.transition(Operation::RecoverMissed,|q|q.recover_missed(scope,id,expected,request)).await

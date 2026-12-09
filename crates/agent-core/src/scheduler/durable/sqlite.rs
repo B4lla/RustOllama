@@ -5,6 +5,9 @@ use ai_tool_broker::Scope;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
+mod archive;
+pub use archive::{AdmissionLimits, ArchiveBoundary, ArchiveCursor, ArchivePage, ArchiveRecord, ArchiveVerifier, JournalUsage};
+
 const APPLICATION_ID: i64 = 0x52534c42;
 const V1: &str = include_str!("../../../../persistence/labs/f16/checkpoint.sql");
 const V2: &str = include_str!("../../../../persistence/labs/f16/checkpoint_v2.sql");
@@ -218,7 +221,7 @@ fn finish_page<T>(mut records:Vec<T>,limit:u32,key:impl Fn(&T)->u64)->HistoryPag
     let next=if records.len()>limit as usize {let _=records.pop();records.last().map(key)} else {None};
     HistoryPage{records,next}
 }
-pub struct SqliteCheckpointStore<'a>{conn:&'a mut SqliteConnection}
+pub struct SqliteCheckpointStore<'a>{conn:&'a mut SqliteConnection,limits:Option<AdmissionLimits>}
 impl<'a> SqliteCheckpointStore<'a>{
     pub async fn install(conn:&'a mut SqliteConnection)->Result<Self,StoreFailure>{
         let mut tx=conn.begin().await.map_err(unavailable)?;
@@ -229,7 +232,7 @@ impl<'a> SqliteCheckpointStore<'a>{
         install_meta(&mut tx,None).await?;
         verify(&mut tx,None).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Self{conn})
+        Ok(Self{conn,limits:None})
     }
 
     /// Explicit migration of an existing lab v1. A baseline records only
@@ -253,7 +256,7 @@ impl<'a> SqliteCheckpointStore<'a>{
         install_meta(&mut tx,baseline).await?;
         verify(&mut tx,bytes.as_deref()).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Self{conn})
+        Ok(Self{conn,limits:None})
     }
     /// Explicit v2 -> v3; do not reconstruct metadata history before migration.
     pub async fn upgrade_v2(conn:&'a mut SqliteConnection,scope:&Scope)->Result<Self,StoreFailure>{
@@ -267,7 +270,7 @@ impl<'a> SqliteCheckpointStore<'a>{
         install_meta(&mut tx,baseline).await?;
         verify(&mut tx,bytes.as_deref()).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Self{conn})
+        Ok(Self{conn,limits:None})
     }
     pub async fn open(conn:&'a mut SqliteConnection)->Result<Self,StoreFailure>{
         let mut tx=conn.begin().await.map_err(unavailable)?;
@@ -275,7 +278,7 @@ impl<'a> SqliteCheckpointStore<'a>{
         let bytes=load_payload(&mut tx).await?;
         verify(&mut tx,bytes.as_deref()).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Self{conn})
+        Ok(Self{conn,limits:None})
     }
     async fn write(&mut self,expected:Option<&[u8]>,replacement:&[u8],meta:CommitMetadata)->Result<(),StoreFailure>{
         let (next,next_scope)=wire(replacement)?;
@@ -284,8 +287,10 @@ impl<'a> SqliteCheckpointStore<'a>{
         let old=load_payload(&mut tx).await?;
         if old.as_deref()!=expected{return Err(StoreFailure::Conflict);}
         verify(&mut tx,old.as_deref()).await?;
+        let mut admission_growth=false;
         let source=if let Some(previous)=old.as_deref(){
             let (prev,scope)=wire(previous)?;
+            admission_growth=archive::grows_admission(&prev,&next);
             if scope!=next_scope || prev.parallel!=next.parallel || next.observed_ms<prev.observed_ms
                 || prev.generation.checked_add(1)!=Some(next.generation){return Err(StoreFailure::Invalid);}
             if !(match (&prev.shared,&next.shared){
@@ -323,6 +328,12 @@ impl<'a> SqliteCheckpointStore<'a>{
             "initial"
         };
         project(&mut tx,replacement,&next,source,meta.operation.as_str(),meta.rejection_code(),Some(meta.operation.detail())).await?;
+        if admission_growth {
+            if let Some(limits)=self.limits{
+                let usage=archive::journal_usage(&mut tx).await?;
+                if !limits.permits(usage){return Err(StoreFailure::Quota);}
+            }
+        }
         tx.commit().await.map_err(unavailable)
     }
 

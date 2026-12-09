@@ -252,7 +252,7 @@ impl Scheduler {
     /// preconditions; no dates are removed, regenerated differently, or
     /// implicitly granted. Empty segments advance coverage without inventing jobs.
     #[cfg(feature="scheduler-lab-calendar")]
-    pub fn extend_horizon(&mut self,scope:&Scope,id:&str,expected:Revision,expected_through:u64,through:u64)
+    pub fn preview_horizon(&self,scope:&Scope,id:&str,expected:Revision,expected_through:u64,through:u64)
         ->Result<HorizonUpdate,Error>{
         self.check(scope)?;
         if self.clock_blocked{return Err(Error::Clock);}
@@ -270,12 +270,20 @@ impl Scheduler {
         if !all.starts_with(&previous)||all.len()>128{return Err(Error::Invalid);}
         let added=all[previous.len()..].to_vec();
         if added.iter().any(|o|o.due_ms<expected_through||self.ancestor_has_due(id,o.due_ms)){return Err(Error::Invalid);}
-        let mut next=plan.clone();next.through_ms=through;
+        Ok(HorizonUpdate{previous_through_ms:expected_through,through_ms:through,added})
+    }
+
+    /// Apply only after validating the exact unchanged prefix.
+    #[cfg(feature="scheduler-lab-calendar")]
+    pub fn extend_horizon(&mut self,scope:&Scope,id:&str,expected:Revision,expected_through:u64,through:u64)
+        ->Result<HorizonUpdate,Error>{
+        let update=self.preview_horizon(scope,id,expected,expected_through,through)?;
         let e=self.jobs.get_mut(id).ok_or(Error::Missing)?;
-        for o in &added{e.records.insert(o.due_ms,pending(*o));}
+        let mut next=e.plan.clone().ok_or(Error::State)?;next.through_ms=through;
+        for o in &update.added{e.records.insert(o.due_ms,pending(*o));}
         e.plan=Some(next);
         self.refresh();
-        Ok(HorizonUpdate{previous_through_ms:expected_through,through_ms:through,added})
+        Ok(update)
     }
 
     /// A missed one-shot with NO attempt can be explicitly rescheduled once
