@@ -86,7 +86,7 @@ fn valid_target(t:&Target)->bool{
     }
 }
 impl Inventory {
-    fn validate(&self)->Result<BTreeMap<&str,&Worker>,Error>{
+    pub(super) fn validate(&self)->Result<BTreeMap<&str,&Worker>,Error>{
         if self.workers.len()>MAX_WORKERS||self.offers.len()>MAX_OFFERS{return Err(Error::Limit);}
         let mut workers=BTreeMap::new();
         for w in &self.workers{

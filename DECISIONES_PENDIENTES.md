@@ -624,3 +624,7 @@ SQLite lab v3 (no wire v3 ni F01), tablas separadas con JSON exacto y columnas g
 ### F16 — ADR-062: mantenimiento y archivo lógico
 
 D124/D126: política host de lead/lookahead explícita, sin defaults ni persistencia, una extensión por evento con CAS. Mantener cap total 128 y tombstones; no poda ni horizonte rodante ilimitado. Archivo lógico paginado con límite defensivo y digest SHA-256 no autenticado, no backup físico ni prueba de entrega. Umbral host opt-in de filas y bytes de payload histórico, sólo nueva admisión; no cuota física, no bloquea seguridad, se reaplica al abrir. Falta política de retención/rotación autenticada, archivo cifrado, tombstones y compactación real, cuota persistente y daemon. A1–A5 intactas.
+
+### F16 — ADR-063: presentación sin framework
+
+D131: ADR-001/F00a abierto y sin shell nativo; no seleccionar GPUI/Floem ni añadir dependencias sin evidencia. Contratos Rust de presentación reutilizables, datos acotados, referencia de autorización no equivale a permiso, inventario host no autenticado, revisión CAS sólo lab, mensajes genéricos sin entrega. Falta render real, foco/accesibilidad, traducciones, IPC autenticado y notificación OS con dedup. A1–A5 intactas.

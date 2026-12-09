@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 pub mod durable;
 pub mod timeline;
+pub mod presentation;
 #[cfg(feature="scheduler-lab-calendar")]
 pub mod maintenance;
 pub mod control;

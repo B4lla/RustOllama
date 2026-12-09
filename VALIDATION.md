@@ -20,6 +20,8 @@ F16 metadatos (ADR-061): 5 pruebas Rust y 3 SQL independientes nuevas escritas, 
 
 F16 mantenimiento y archivo (ADR-062): 8 pruebas Rust escritas, no ejecutadas; exportación lógica, umbral de admisión host y renovación por evento. Wire v1–v4 y SQLite lab v3 intactos.
 
+F16 presentación (ADR-063): 8 pruebas Rust escritas, no ejecutadas. Sin shell gráfico, integración IPC ni notificación OS; ADR-001 abierto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

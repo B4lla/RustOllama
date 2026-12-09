@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 presentación Rust independiente del framework (ADR-063): listado filtrado, detalle y calendario paginados, estados de referencia y worker, editor RRULE simplificado y preview DST, revisión de pausa/reanudación/cancelación con CAS, historial acotado y mensajes genéricos. 8 pruebas Rust escritas, no ejecutadas.
+- [ ] F16 UI gráfica: ADR-001/F00a sigue abierto, no existe shell nativo en repo; renderizar cuando se valide framework, binding IPC autenticado, guard de permisos, traducciones/accesibilidad y notificación OS con dedup. Ver `docs/evidence/f16-presentation/closure.md`.
+
 - [x] F16 mantenimiento de horizonte y archivo lógico lab (ADR-062): preview de renovación por evento con política explícita, replan y CAS por generación, próximos eventos y motivos de bloqueo, exportación de prefijo de journal paginada y huellas SHA-256, medición lógica y umbral opt-in de admisión sin bloquear transiciones de seguridad. 8 pruebas Rust escritas, no ejecutadas.
 - [ ] F16 retención residual: persistir política de renovación/cuota en configuración de producto, timer real, archivo autenticado/cifrado, rotación y eliminación autorizada con tombstones, horizonte rodante >128, cuota física y validación. Ver `docs/evidence/f16-maintenance-archive/closure.md`.
 

@@ -296,6 +296,40 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         result.map_err(DurableError::Scheduler)
     }
 
+    pub fn ui_jobs(&self,scope:&Scope,filter:super::presentation::Filter,after:Option<&str>,limit:u32,inventory:Option<&Inventory>)
+        ->Result<super::presentation::Observed<super::presentation::JobList>,DurableError>{
+        self.healthy()?;Ok(super::presentation::Observed{generation:self.generation,value:self.state.ui_jobs(scope,filter,after,limit,inventory).map_err(DurableError::Scheduler)?})
+    }
+    pub fn ui_detail(&self,scope:&Scope,id:&str,after:Option<u64>,limit:u32,inventory:Option<&Inventory>)
+        ->Result<super::presentation::Observed<super::presentation::JobDetail>,DurableError>{
+        self.healthy()?;Ok(super::presentation::Observed{generation:self.generation,value:self.state.ui_detail(scope,id,after,limit,inventory).map_err(DurableError::Scheduler)?})
+    }
+    pub fn ui_calendar(&self,scope:&Scope,from:u64,to:u64,after:Option<&super::presentation::CalendarCursor>,limit:u32)
+        ->Result<super::presentation::Observed<super::presentation::CalendarPage>,DurableError>{
+        self.healthy()?;Ok(super::presentation::Observed{generation:self.generation,value:self.state.ui_calendar(scope,from,to,after,limit).map_err(DurableError::Scheduler)?})
+    }
+    pub fn ui_review(&self,scope:&Scope,id:&str,revision:Revision,action:super::presentation::UiAction)
+        ->Result<super::presentation::Observed<super::presentation::ActionReview>,DurableError>{
+        self.healthy()?;Ok(super::presentation::Observed{generation:self.generation,value:self.state.ui_review(scope,id,revision,action).map_err(DurableError::Scheduler)?})
+    }
+    /// Lab-only mutation after a trusted host's explicit confirmation.
+    /// Neither the review nor this method authenticates the host.
+    pub async fn ui_apply_review(&mut self,scope:&Scope,review:&super::presentation::Observed<super::presentation::ActionReview>,confirmed:bool)
+        ->Result<(),DurableError>{
+        use super::presentation::UiAction;
+        self.healthy()?;
+        if !confirmed{return Err(DurableError::Scheduler(Error::Denied));}
+        if review.generation!=self.generation{return Err(DurableError::Scheduler(Error::Stale));}
+        let a=&review.value;
+        if self.state.ui_review(scope,&a.job,a.revision,a.action.clone()).map_err(DurableError::Scheduler)?!=*a{
+            return Err(DurableError::Scheduler(Error::Stale));
+        }
+        match &a.action{
+            UiAction::Pause=>self.pause(scope,&a.job,true).await,
+            UiAction::Resume=>self.pause(scope,&a.job,false).await,
+            UiAction::RequestCancel{due_ms}=>self.cancel(scope,&a.job,*due_ms).await,
+        }
+    }
     pub fn state(&self, scope: &Scope, job: &str, due: u64) -> Result<State, DurableError> {
         self.healthy()?; self.state.state(scope, job, due).map_err(DurableError::Scheduler)
     }

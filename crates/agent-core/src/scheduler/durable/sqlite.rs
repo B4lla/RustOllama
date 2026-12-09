@@ -375,6 +375,27 @@ impl<'a> SqliteCheckpointStore<'a>{
         Ok(finish_page(records,limit,|r|r.generation))
     }
 
+    /// UI history includes only state transitions, not raw records, worker
+    /// IDs, grant references or prompt/configuration. Pinned to a generation.
+    pub async fn ui_occurrence_history(&mut self,scope:&Scope,job:&str,due:u64,through:u64,after:u64,limit:u32)
+        ->Result<HistoryPage<OccurrenceEvent>,StoreFailure>{
+        if !super::id_ok(job)||through==0||after>through||limit>super::super::presentation::MAX_PAGE{return Err(StoreFailure::Invalid);}
+        let limit_sql=page_limit(limit)?;
+        let mut tx=self.conn.begin().await.map_err(unavailable)?;
+        verify_scope(&mut tx,scope).await?;
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scheduler_lab_generation WHERE generation=?)")
+            .bind(signed(through)?).fetch_one(&mut *tx).await.map_err(unavailable)?;
+        if exists!=1{return Err(StoreFailure::Invalid);}
+        let rows:Vec<(i64,String,i64)>=sqlx::query_as(
+            "SELECT generation,state,attempt FROM scheduler_lab_occurrence_event WHERE job_id=? AND due_ms=? AND generation>? AND generation<=? ORDER BY generation LIMIT ?")
+            .bind(job).bind(signed(due)?).bind(signed(after)?).bind(signed(through)?).bind(limit_sql)
+            .fetch_all(&mut *tx).await.map_err(unavailable)?;
+        let records=rows.into_iter().map(|(g,state,a)|Ok(OccurrenceEvent{generation:unsigned(g)?,state,attempt:attempt_no(a)?}))
+            .collect::<Result<Vec<_>,StoreFailure>>()?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(finish_page(records,limit,|r|r.generation))
+    }
+
     /// Exact-scope observation in one read transaction. No authorization.
     /// Pagination is keyset by generation; newly committed events may appear.
     pub async fn history(&mut self,scope:&Scope,after:u64,limit:u32)->Result<HistoryPage<GenerationEvent>,StoreFailure>{
