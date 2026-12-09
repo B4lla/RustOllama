@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 catálogo local y referencias (ADR-064): journal append-only de tags versionados/rollback/pin/hold con CAS de cabeza, compatibilidad tags legacy, catálogo paginado, inventario de blobs/metadata/staging y preview de huérfanos sin borrar. 9 pruebas Rust nuevas escritas, no ejecutadas.
+- [ ] F03 residual: CAS general SQLite y owner/scope, autenticidad/anti-rollback, leases de runtime reales, pin/hold de producto, GC con grace y tombstones, migración multi-volumen, Ollama/HF y descarga, validación F01/F02. Ver `docs/evidence/f03-catalog/closure.md`.
+
 - [x] F16 presentación Rust independiente del framework (ADR-063): listado filtrado, detalle y calendario paginados, estados de referencia y worker, editor RRULE simplificado y preview DST, revisión de pausa/reanudación/cancelación con CAS, historial acotado y mensajes genéricos. 8 pruebas Rust escritas, no ejecutadas.
 - [ ] F16 UI gráfica: ADR-001/F00a sigue abierto, no existe shell nativo en repo; renderizar cuando se valide framework, binding IPC autenticado, guard de permisos, traducciones/accesibilidad y notificación OS con dedup. Ver `docs/evidence/f16-presentation/closure.md`.
 

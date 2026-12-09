@@ -1,6 +1,7 @@
 //! Standalone, offline CAS laboratory. Private trusted directory, one cooperating
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod compatibility;
+pub mod catalog;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -15,7 +16,7 @@ const SCHEMA: u32 = 1;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error), Json(serde_json::Error), UnsafePath, Busy, InvalidId, InvalidTag,
-    Limit, Quota, Cancelled, Integrity, Exists, Schema,
+    Limit, Quota, Cancelled, Integrity, Exists, Schema, Stale, Missing, State,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -173,7 +174,7 @@ impl Store {
             Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => return Err(Error::Busy),
             Err(e) => return Err(e.into()),
         }
-        for name in ["blobs", "manifests", "tags", "staging"] { ensure_dir(&root.join(name))?; }
+        for name in ["blobs", "manifests", "tags", "staging", "references"] { ensure_dir(&root.join(name))?; }
         Ok(Self { _lock: lock, root })
     }
     fn blob(&self, id: &str) -> Result<PathBuf> { require_id(id)?; Ok(self.root.join("blobs").join(id)) }
@@ -251,17 +252,22 @@ impl Store {
     /// Create-only tag. Updating/deleting references waits for lease/GC design.
     pub fn tag(&self, tag: &str, id: &str) -> Result<()> {
         let path = self.tag_path(tag)?;
-        if regular(&path)?.is_some() { return Err(Error::Exists); }
+        if regular(&path)?.is_some() || self.catalog_tag(tag)?.is_some() { return Err(Error::Exists); }
+        let summary=self.reference_summary()?;
+        // Freeze the legacy baseline after the first event. A later tag
+        // creation is a journal event, not an edit to the baseline.
+        if summary.head.generation!=0{
+            self.change_reference(&summary.head,catalog::Change::SetTag{tag:tag.into(),expected:None,manifest:id.into()})?;
+            return Ok(());
+        }
+        if summary.tags>=catalog::MAX_INVENTORY{return Err(Error::Limit);}
         self.verify(id)?;
         let mut temp = NamedTempFile::new_in(self.root.join("staging"))?;
         temp.write_all(id.as_bytes())?;
         publish(temp, &path)
     }
     pub fn resolve_tag(&self, tag: &str) -> Result<String> {
-        let bytes = read_record(&self.tag_path(tag)?)?;
-        let id = String::from_utf8(bytes).map_err(|_| Error::InvalidId)?;
-        self.inspect(&id)?;
-        Ok(id)
+        self.catalog_tag(tag)?.and_then(|v|v.current).ok_or(Error::Missing)
     }
     /// Enumerate at most `max` manifests, rejecting rather than returning an incomplete list.
     pub fn list(&self, max: usize) -> Result<Vec<String>> {

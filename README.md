@@ -161,7 +161,7 @@ En PowerShell, usar un directorio con ACL privada revisada, rutas del ejecutable
 
 `ai-gguf-format` comparte el lector de cabecera con F02 y añade extracción acotada de metadatos declarados. `ai-model-store` añade CAS SHA-256, importación desde archivo local, deduplicación, cuota explícita de blobs confirmados, manifiestos inmutables y tags create-only; `model-store-probe` ofrece importación, inspección, verificación, listado limitado y referencias. El CLI no carga modelos, no descarga nada ni modifica el origen. Los caps son provisionales y la cuota no incluye staging. No se ha compilado.
 
-Comandos y límites: `docs/model-store-lab.md`. Ver ADR-004 y decisiones D27–D32. F03 no está cerrada, no se integra con F02 hasta resolver gates, no existe catálogo online, GC, pin, traslado ni rollback.
+Comandos y límites: `docs/model-store-lab.md`. Ver ADR-004 y decisiones D27–D32. F03 no está cerrada, no se integra con F02 hasta resolver gates; ADR-064 añade catálogo local, pin/hold y rollback de laboratorio, no catálogo online, GC ni traslado.
 
 
 ## Nuevo: laboratorio de archivos locales (F04)
@@ -637,3 +637,5 @@ F16 metadatos (ADR-061): SQLite lab v3 con proyección de calendario/linaje/cont
 F16 mantenimiento (ADR-062): planificación de renovación por evento, archivo lógico con frontera fija, huellas por página y umbral de admisión opcional. Sin eliminación ni timer real.
 
 F16 presentación (ADR-063): capa Rust sin framework para automatizaciones, editor simplificado, calendario, historial y revisión de acciones. ADR-001 abierto; no shell gráfico.
+
+F03 catálogo local (ADR-064): referencias versionadas, rollback, pin/hold de laboratorio, inventario y preview de huérfanos sin eliminación. Ver `docs/model-store-lab.md`.

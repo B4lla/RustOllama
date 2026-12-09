@@ -157,3 +157,123 @@ fn rejects_symlink_source_and_blob_directory() -> Test {
     symlink(d.path(), d.path().join("blobs"))?;
     assert!(matches!(Store::open(d.path()), Err(Error::UnsafePath))); Ok(())
 }
+
+#[test]
+fn versioned_tags_legacy_and_rollback_survive_reopen() -> Test {
+    use ai_model_store::catalog::Change;
+    let d=setup()?;let file=model(d.path())?;
+    let s=Store::open(d.path())?;
+    let a=s.import(&file,None,None,limits(), |_|true)?;
+    fs::write(&file,fixture("second"))?;
+    let b=s.import(&file,None,None,limits(), |_|true)?;
+    s.tag("model",&a.manifest_sha256)?;
+    let head=s.reference_summary()?.head;
+    let updated=s.change_reference(&head,Change::SetTag{tag:"model".into(),expected:Some(a.manifest_sha256.clone()),manifest:b.manifest_sha256.clone()})?;
+    assert_eq!(s.resolve_tag("model")?,b.manifest_sha256);
+    assert!(matches!(s.change_reference(&head,Change::Rollback{tag:"model".into(),expected:b.manifest_sha256.clone(),to_generation:0}),Err(Error::Stale)));
+    drop(s);let s=Store::open(d.path())?;
+    let rolled=s.change_reference(&updated.head,Change::Rollback{tag:"model".into(),expected:b.manifest_sha256.clone(),to_generation:0})?;
+    assert_eq!(s.resolve_tag("model")?,a.manifest_sha256);
+    let history=s.catalog_tag("model")?.ok_or("missing tag")?.history;
+    assert_eq!(history.len(),3);assert_eq!(history[2].rollback_to,Some(0));
+    assert_eq!(s.reference_events(&rolled.head,0,1)?.len(),1);
+    assert!(s.cleanup_preview()?.unreferenced_manifests.is_empty());Ok(())
+}
+#[test]
+fn versioned_new_tag_cannot_be_shadowed_by_legacy() -> Test{
+    use ai_model_store::catalog::Change;
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,None,None,limits(), |_|true)?;
+    s.change_reference(&s.reference_summary()?.head,Change::SetTag{tag:"new".into(),expected:None,manifest:a.manifest_sha256.clone()})?;
+    assert!(matches!(s.tag("new",&a.manifest_sha256),Err(Error::Exists)));
+    assert_eq!(s.resolve_tag("new")?,a.manifest_sha256);Ok(())
+}
+#[test]
+fn pin_and_hold_tombstones_and_exact_release() -> Test{
+    use ai_model_store::catalog::{Change,CatalogFilter};
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,None,None,limits(), |_|true)?;
+    let mut h=s.reference_summary()?.head;
+    for change in [Change::Pin{key:"p".into(),manifest:a.manifest_sha256.clone()},Change::Hold{key:"h".into(),manifest:a.manifest_sha256.clone()}]{
+        h=s.change_reference(&h,change)?.head;
+    }
+    let p=s.catalog_page(&h,&CatalogFilter{pinned_only:true,..CatalogFilter::default()},None,1)?;
+    assert!(p.rows[0].pinned&&p.rows[0].held&&!p.rows[0].hash_verified&&!p.rows[0].runtime_validated);
+    assert!(matches!(s.change_reference(&h,Change::Release{key:"h".into(),expected:"0".repeat(64)}),Err(Error::Stale)));
+    h=s.change_reference(&h,Change::Release{key:"h".into(),expected:a.manifest_sha256.clone()})?.head;
+    h=s.change_reference(&h,Change::Unpin{key:"p".into(),expected:a.manifest_sha256.clone()})?.head;
+    assert!(matches!(s.change_reference(&h,Change::Hold{key:"h".into(),manifest:a.manifest_sha256.clone()}),Err(Error::Exists)));
+    assert!(s.cleanup_preview()?.unreferenced_manifests.is_empty());Ok(())
+}
+#[test]
+fn journal_gap_or_changed_parent_fails_closed() -> Test{
+    use ai_model_store::catalog::Change;
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,None,None,limits(), |_|true)?;
+    let h=s.change_reference(&s.reference_summary()?.head,Change::Pin{key:"p".into(),manifest:a.manifest_sha256.clone()})?.head;
+    s.change_reference(&h,Change::Hold{key:"h".into(),manifest:a.manifest_sha256.clone()})?;
+    let first=d.path().join("references/00000000000000000001.json");
+    let bytes=fs::read(&first)?;let mut v:serde_json::Value=serde_json::from_slice(&bytes)?;v["change"]["Pin"]["key"]="q".into();
+    fs::write(&first,serde_json::to_vec(&v)?)?;
+    assert!(matches!(s.reference_summary(),Err(Error::Integrity)));
+    fs::remove_file(first)?;assert!(matches!(s.cleanup_preview(),Err(Error::Integrity)));Ok(())
+}
+#[test]
+fn inventory_dedup_orphan_and_missing_blob_are_distinct() -> Test{
+    use ai_model_store::catalog::{CatalogFilter,BlobObservation};
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,Some("one"),None,limits(), |_|true)?;
+    let b=s.import(&file,Some("two"),None,limits(), |_|true)?;
+    let orphan="f".repeat(64);fs::write(d.path().join("blobs").join(&orphan),b"orphan")?;
+    let i=s.inventory()?;assert_eq!(i.manifests,2);assert_eq!(i.blobs.iter().find(|b|b.sha256==a.manifest.blob_sha256).ok_or("blob")?.manifest_count,2);
+    assert_eq!(i.orphan_blob_bytes,6);
+    let p=s.cleanup_preview()?;assert_eq!(p.orphan_blobs[0].sha256,orphan);assert_eq!(p.unreferenced_manifests.len(),2);assert!(!p.deletion_authorized);
+    assert!(d.path().join("blobs").join(orphan).exists());
+    fs::remove_file(d.path().join("blobs").join(&a.manifest.blob_sha256))?;
+    let h=s.reference_summary()?.head;let p=s.catalog_page(&h,&CatalogFilter::default(),None,64)?;
+    assert!(p.rows.iter().all(|r|r.observation==BlobObservation::Missing));
+    assert!(matches!(s.cleanup_preview(),Err(Error::Integrity)));
+    assert_eq!(s.inventory()?.missing_or_mismatched_manifests.len(),2);assert_ne!(a.manifest_sha256,b.manifest_sha256);Ok(())
+}
+#[test]
+fn legacy_baseline_bound_and_new_create_only_tags_use_journal() -> Test{
+    use ai_model_store::catalog::Change;
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,None,None,limits(), |_|true)?;
+    let empty=s.reference_summary()?.head;
+    s.tag("old",&a.manifest_sha256)?;
+    let baseline=s.reference_summary()?.head;
+    assert_eq!(baseline.generation,0);assert_ne!(baseline,empty);
+    assert!(matches!(s.change_reference(&empty,Change::Pin{key:"p".into(),manifest:a.manifest_sha256.clone()}),Err(Error::Stale)));
+    s.change_reference(&baseline,Change::Pin{key:"p".into(),manifest:a.manifest_sha256.clone()})?;
+    s.tag("new",&a.manifest_sha256)?;
+    assert!(!d.path().join("tags/tag-new").exists());
+    assert_eq!(s.catalog_tag("new")?.ok_or("missing")?.generation,2);
+    fs::remove_file(d.path().join("tags/tag-old"))?;
+    assert!(matches!(s.reference_summary(),Err(Error::Integrity)));Ok(())
+}
+#[test]
+fn corrupt_target_never_advances_reference_head() -> Test{
+    use ai_model_store::catalog::Change;
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,None,None,limits(), |_|true)?;
+    let h=s.reference_summary()?.head;
+    fs::write(d.path().join("blobs").join(&a.manifest.blob_sha256),b"corrupt")?;
+    assert!(matches!(s.change_reference(&h,Change::SetTag{tag:"bad".into(),expected:None,manifest:a.manifest_sha256}),Err(Error::Integrity)));
+    assert_eq!(s.reference_summary()?.head,h);Ok(())
+}
+#[test]
+fn catalogue_pages_filter_and_stale_reference_head() -> Test{
+    use ai_model_store::catalog::{Change,CatalogFilter};
+    let d=setup()?;let file=model(d.path())?;let s=Store::open(d.path())?;
+    let a=s.import(&file,Some("one"),None,limits(), |_|true)?;
+    s.import(&file,Some("two"),None,limits(), |_|true)?;
+    let h=s.reference_summary()?.head;
+    let p=s.catalog_page(&h,&CatalogFilter::default(),None,1)?;
+    let p2=s.catalog_page(&h,&CatalogFilter::default(),p.next.as_deref(),1)?;
+    assert_ne!(p.rows[0].manifest_sha256,p2.rows[0].manifest_sha256);assert!(p2.next.is_none());
+    let receipt=s.change_reference(&h,Change::SetTag{tag:"selected".into(),expected:None,manifest:a.manifest_sha256})?;
+    assert!(matches!(s.catalog_page(&h,&CatalogFilter::default(),None,1),Err(Error::Stale)));
+    let p=s.catalog_page(&receipt.head,&CatalogFilter{tagged_only:true,architecture:Some("llama".into()),pinned_only:false},None,64)?;
+    assert_eq!(p.rows.len(),1);Ok(())
+}

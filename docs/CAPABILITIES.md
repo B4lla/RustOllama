@@ -56,7 +56,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Archivos de workspace | Laboratorio offline: listado, lectura, búsqueda, replace/rollback por hash | Rust no ejecutado; sin sandbox ni edición concurrente segura |
 | Workspaces y proyectos lógicos | Catálogo por owner, referencia de chat/sesión, retirada terminal, sin rutas ni permisos | 9 tests SQL PASS; 4 tests Rust escritos, sin ejecutar; sin integración de settings o filesystem |
 | Workspaces reales / snapshots / editor | No integrado | N/D |
-| Catálogo / descargas / Ollama import / rollback | No iniciado | N/D |
+| Catálogo local / rollback | Journal append-only de referencias, tags versionados, pin/hold lab, catálogo e inventario, preview sin GC | 9 Rust escritas, sin ejecución; no descarga, Ollama import, GC ni lease real |
+| Catálogo remoto / descargas / Ollama import | No iniciado | N/D |
 | Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, binding lógico local sólo para resumen; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
 | GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |
 | Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |

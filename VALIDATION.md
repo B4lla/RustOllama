@@ -22,6 +22,8 @@ F16 mantenimiento y archivo (ADR-062): 8 pruebas Rust escritas, no ejecutadas; e
 
 F16 presentación (ADR-063): 8 pruebas Rust escritas, no ejecutadas. Sin shell gráfico, integración IPC ni notificación OS; ADR-001 abierto.
 
+F03 catálogo y referencias (ADR-064): 9 pruebas Rust escritas, no ejecutadas; laboratorio privado, no descarga, GC ni runtime.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

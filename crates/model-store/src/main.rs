@@ -1,4 +1,4 @@
-use ai_model_store::{Limits, Store};
+use ai_model_store::{Limits, Store,catalog::{CatalogFilter,Change,ReferenceHead}};
 use std::{error::Error, path::Path, process::ExitCode};
 
 const HELP: &str = "Offline laboratory (private existing directory; no runtime activation)\n\
@@ -8,7 +8,13 @@ model-store-probe verify ROOT MANIFEST_SHA256\n\
 model-store-probe list ROOT MAX_COUNT\n\
 model-store-probe tag ROOT TAG MANIFEST_SHA256\n\
 model-store-probe resolve ROOT TAG\n\
-model-store-probe usage ROOT";
+model-store-probe usage ROOT\n\
+model-store-probe references ROOT\n\
+model-store-probe catalog ROOT LIMIT [AFTER|-]\n\
+model-store-probe tag-history ROOT TAG\n\
+model-store-probe inventory ROOT\n\
+model-store-probe cleanup-preview ROOT\n\
+model-store-probe change-reference ROOT GENERATION HEAD_SHA256|- CHANGE_JSON";
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args_os().skip(1)
@@ -23,10 +29,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     let limits = match (command, args.len()) {
         ("import", 6..=8) => Some(Limits { max_import_bytes: args[3].parse()?,
             max_committed_blob_bytes: args[4].parse()?, metadata_bytes: args[5].parse()? }),
-        ("inspect" | "verify" | "list" | "resolve", 3) | ("tag", 4) | ("usage", 2) => None,
+        ("inspect" | "verify" | "list" | "resolve" | "tag-history", 3) | ("tag", 4) | ("usage" | "references" | "inventory" | "cleanup-preview", 2) | ("catalog",3..=4) | ("change-reference",5) => None,
         _ => return Err(HELP.into()),
     };
     let count = if command == "list" { Some(args[2].parse::<usize>()?) } else { None };
+    let change=if command=="change-reference"{
+        let head=ReferenceHead{generation:args[2].parse()?,sha256:if args[3]=="-"{None}else{Some(args[3].clone())}};
+        Some((head,serde_json::from_str::<Change>(&args[4])?))
+    }else{None};
+    let catalog_limit=if command=="catalog"{Some(args[2].parse::<usize>()?)}else{None};
     let store = Store::open(Path::new(&args[1]))?;
     let result = match command {
         "import" => {
@@ -42,6 +53,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         "tag" => { store.tag(&args[2], &args[3])?; serde_json::json!({"created": true}) }
         "resolve" => serde_json::json!({"manifest_sha256": store.resolve_tag(&args[2])?}),
         "usage" => serde_json::json!({"committed_blob_bytes": store.committed_bytes()?}),
+        "references"=>serde_json::to_value(store.reference_summary()?)?,
+        "catalog"=>serde_json::to_value(store.catalog_page(&store.reference_summary()?.head,&CatalogFilter::default(),args.get(3).map(String::as_str).filter(|s|*s!="-"),catalog_limit.ok_or("missing limit")?)?)?,
+        "tag-history"=>serde_json::to_value(store.catalog_tag(&args[2])?)?,
+        "inventory"=>serde_json::to_value(store.inventory()?)?,
+        "cleanup-preview"=>serde_json::to_value(store.cleanup_preview()?)?,
+        "change-reference"=>{let (head,change)=change.ok_or("missing change")?;serde_json::to_value(store.change_reference(&head,change)?)?},
         _ => return Err(HELP.into()),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);

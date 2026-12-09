@@ -32,3 +32,17 @@ Windows: crear directorio privado en el perfil con `New-Item -ItemType Directory
 4. F02: validar carga real de modelos CPU/CUDA con archivos de origen en un entorno autorizado y contrastar metadata con runtime. No enlazar CAS al runtime sin contrato de leases/owner, ACL y F02/F01 aceptadas. No marcar aceptación F03 sin descarga/cancelación/reanudación/borrado seguro de dos modelos como requiere PLAN.md.
 
 Las pruebas escritas generan bytes sintéticos sin tensores reales. No descargar automáticamente fixtures ni modelos de terceros. La cancelación de la biblioteca es cooperativa en copia, el CLI no enlaza todavía Ctrl+C ni rollback de publicación. La salida JSON sólo declara el resultado confirmado al terminar una operación; errores de crash podrían dejar staging/huérfanos. No se exponen rutas del blob para ejecución.
+
+## Catálogo y referencias (ADR-064)
+
+`references/` almacena eventos JSON create-only numerados y encadenados por hash. El tag legacy es versión 0 y el baseline completo se liga al hash inicial; tras primer evento los nuevos tags se crean en journal. Se reserva capacidad para liberar todos los pins/holds activos; `change_reference` exige cabeza y target previos, rollback añade versión nueva y verifica blob; pin/hold y release tienen ID exacto no reutilizable. Hold no es lease de runtime ni prueba de liberación. `catalog_page` filtra arquitectura declarada, pin y tag, comprueba sólo presencia/tamaño, no hash ni compatibilidad. `inventory` cuenta blobs deduplicados, staging y huérfanos; `cleanup_preview` sólo propone inspección, no borra. Todo manifest conserva blob y el histórico protege manifests. No autenticación, anti-truncación, cuota física o GC. Las páginas CLI abren un lock por invocación; no son snapshot entre invocaciones. La cabeza cubre referencias, no altas de manifests; no mutar catálogo entre páginas.
+
+```sh
+cargo run --locked -p ai-model-store --bin model-store-probe -- references .model-lab
+cargo run --locked -p ai-model-store --bin model-store-probe -- catalog .model-lab 32
+cargo run --locked -p ai-model-store --bin model-store-probe -- inventory .model-lab
+cargo run --locked -p ai-model-store --bin model-store-probe -- cleanup-preview .model-lab
+cargo run --locked -p ai-model-store --bin model-store-probe -- tag-history .model-lab first
+```
+
+Para cambios, `change-reference ROOT GENERATION HEAD_SHA256|- CHANGE_JSON` requiere copiar cabeza actual y proporcionar operación JSON explícita (p. ej. SetTag, Rollback, Pin, Unpin, Hold, Release). No ejecutar cambios de referencias con consumidores reales; no se integra con runtime. No borrar archivos journal manualmente.

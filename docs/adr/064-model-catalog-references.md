@@ -1,0 +1,8 @@
+# ADR-064 — Catálogo y referencias locales F03 lab
+
+Estado: escrito, no compilado ni ejecutado. Continúa ADR-004 sin integrar producto. D27/D28, F01/F02 y F00 abiertos.
+
+- Journal de eventos JSON create-only bajo lock cooperativo existente. Generación contigua, hash previo, CAS cabeza y target, máximo 4096 eventos. Detecta gaps/corrupción intermedia, no autenticidad ni truncación de sufijo; no sustituye SQLite de producto. Tags legacy versión 0 y baseline completo ligado al primer hash, congelado después del primer evento; nuevos tags/rollback append-only, verificación completa del blob antes de publicar referencia. No sobrescribir ni borrar.
+- Pin/hold y release exactos con IDs tombstone no reutilizables; reservar capacidad de un evento de liberación por pin/hold activo; hold es referencia lab, no lease de runtime ni prueba de release. Histórico conserva manifest, todo manifest protege blob. Ningún consumidor de runtime.
+- Catálogo acotado y filtrado por arquitectura declarada/pin/tag; presencia y tamaño no son hash verificado, licencia auténtica o runtime compatible. Inventario dedup de bytes confirmados/staging y huérfanos; preview de candidatos sin GC, edad ni permiso de borrar. Corrupción o ausencia detectada bloquea preview. 4096 entradas por directorio, 64 filas/página, caps defensivos no medidos. CLI local explícito.
+- Faltan CAS general por scope SQLite, autenticidad/anti-rollback, migración, leases/GC real con 24h grace, cuotas físicas, descarga y Ollama/HF, traslado, Windows ACL, validación F01/F02 y modelos reales. 9 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias nuevas.

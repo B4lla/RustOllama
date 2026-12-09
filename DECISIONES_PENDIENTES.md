@@ -628,3 +628,7 @@ D124/D126: política host de lead/lookahead explícita, sin defaults ni persiste
 ### F16 — ADR-063: presentación sin framework
 
 D131: ADR-001/F00a abierto y sin shell nativo; no seleccionar GPUI/Floem ni añadir dependencias sin evidencia. Contratos Rust de presentación reutilizables, datos acotados, referencia de autorización no equivale a permiso, inventario host no autenticado, revisión CAS sólo lab, mensajes genéricos sin entrega. Falta render real, foco/accesibilidad, traducciones, IPC autenticado y notificación OS con dedup. A1–A5 intactas.
+
+### F03 — ADR-064: catálogo local y referencias
+
+D27/D28: journal JSON append-only bajo lock existente, cadena SHA-256 sin autenticidad ni anti-truncación, CAS cabeza/target, tags legacy como versión 0 con hash de baseline y congelación, rollback como nuevo evento, capacidad reservada para release, pin/hold con IDs no reutilizables y release afirmado por host. Cap defensivo 4096 eventos/entradas, 64 filas/página. Histórico protege manifest, todo manifest protege blob, preview sin gracia ni eliminación. Pendientes CAS general SQLite/owner, lease físico, GC con grace y tombstones, autenticidad/anti-rollback, migración, cuota física, descarga y runtime. Sin cambios A1–A5.
