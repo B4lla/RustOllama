@@ -149,7 +149,7 @@ async fn verify_record(conn:&mut SqliteConnection,scope:&str,plan_hash_db:&str,f
     }
     Ok(r)
 }
-pub(super) async fn check(conn:&mut SqliteConnection)->Result<()>{
+pub(in crate::shared) async fn check(conn:&mut SqliteConnection)->Result<()>{
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM cas_catalog_reconcile").fetch_one(&mut *conn).await.map_err(db)?;
     if n>MAX_RECEIPTS{return Err(Error::Limit);}
     // Iterate one potentially large record at a time.

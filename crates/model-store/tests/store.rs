@@ -1607,6 +1607,131 @@ mod shared_cas_tests{
         assert!(BackupJournal::open(j.path()).is_err());Ok(())
     }
 
+
+    #[tokio::test]
+    async fn replication_node_binding_is_explicit_stable_and_not_portable()->Test{
+        use ai_model_store::shared::NodeRegistry;
+        let a=setup()?;let b=setup()?;let registry=setup()?;
+        let src=SharedCas::initialize(a.path()).await?;let dst=SharedCas::initialize(b.path()).await?;
+        let id="a".repeat(64);
+        assert!(NodeRegistry::initialize(registry.path(),&src,&id,1,false).is_err());
+        let n=NodeRegistry::initialize(registry.path(),&src,&id,1,true)?;
+        let expected=n.binding().clone();drop(n);
+        assert!(NodeRegistry::open(registry.path(),&dst).is_err());
+        let n=NodeRegistry::open(registry.path(),&src)?;assert_eq!(n.binding(),&expected);
+        assert!(NodeRegistry::open(registry.path(),&src).is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn replication_copy_exact_scope_and_refuse_destination_tombstone()->Test{
+        use ai_model_store::shared::{NodeRegistry,ReplicationAction};
+        let a=setup()?;let b=setup()?;let na=setup()?;let nb=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let n=NodeRegistry::initialize(na.path(),&src,&"a".repeat(64),1,true)?;
+        let m=NodeRegistry::initialize(nb.path(),&dst,&"b".repeat(64),1,true)?;
+        let k=key(Namespace::Attachment,"a");let p=payload(b"data");
+        src.put(&s,&k,&p,2,caps(),b"data".as_slice(), |_|true).await?;
+        let review=src.preview_replication(&mut dst,&n,&m,&s,&[k.clone()],3).await?;
+        assert_eq!(review.items[0].action,ReplicationAction::CopyMissing);assert!(!review.bytes_verified);
+        assert!(src.replicate_missing(&mut dst,&n,&m,&scope("other"),&review,&k,caps(),true, |_|true).await.is_err());
+        assert!(src.replicate_missing(&mut dst,&n,&m,&s,&review,&k,caps(),false, |_|true).await.is_err());
+        let rec=src.replicate_missing(&mut dst,&n,&m,&s,&review,&k,caps(),true, |_|true).await?;
+        assert_eq!(rec.reference.created_ms,2);assert_eq!(rec.reference.payload,p);
+        assert!(src.replicate_missing(&mut dst,&n,&m,&s,&review,&k,caps(),true, |_|true).await.is_err());
+        dst.retire(&s,&k,&p,4,true).await?;
+        let review=src.preview_replication(&mut dst,&n,&m,&s,&[k.clone()],5).await?;
+        assert_eq!(review.items[0].action,ReplicationAction::DestinationRetired);
+        assert!(src.replicate_missing(&mut dst,&n,&m,&s,&review,&k,caps(),true, |_|true).await.is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn replication_atomic_retirement_respects_snapshot_and_original_time()->Test{
+        use ai_model_store::shared::{NodeRegistry,ReplicationAction};
+        let a=setup()?;let b=setup()?;let na=setup()?;let nb=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let n=NodeRegistry::initialize(na.path(),&src,&"a".repeat(64),1,true)?;
+        let m=NodeRegistry::initialize(nb.path(),&dst,&"b".repeat(64),1,true)?;
+        let k=key(Namespace::Attachment,"a");let z=key(Namespace::Revision,"z");let p=payload(b"data");
+        for key in [&k,&z]{
+            src.put(&s,key,&p,2,caps(),b"data".as_slice(), |_|true).await?;
+            dst.put(&s,key,&p,2,caps(),b"data".as_slice(), |_|true).await?;
+        }
+        let snap=dst.preview_snapshot(&s,"held",&[z.clone()],3,|_,_|true).await?;
+        let snap=dst.create_snapshot(&s,&snap,true,|_,_|true).await?;
+        src.retire(&s,&k,&p,5,true).await?;src.retire(&s,&z,&p,5,true).await?;
+        let keys=[k.clone(),z.clone()];
+        let blocked=src.preview_replication(&mut dst,&n,&m,&s,&keys,6).await?;
+        assert!(blocked.items.iter().any(|i|i.action==ReplicationAction::Protected));
+        assert!(src.reconcile_retirements(&mut dst,&n,&m,&s,&blocked,true).await.is_err());
+        assert_eq!(dst.reference(&s,&k).await?.retired_ms,None);
+        dst.release_snapshot(&s,&snap,4,true).await?;
+        let review=src.preview_replication(&mut dst,&n,&m,&s,&keys,7).await?;
+        assert!(review.items.iter().all(|i|i.action==ReplicationAction::RetireIdentical));
+        assert!(src.reconcile_retirements(&mut dst,&n,&m,&s,&blocked,true).await.is_err());
+        let rec=src.reconcile_retirements(&mut dst,&n,&m,&s,&review,true).await?;
+        assert!(!rec.physical_deletion_performed);assert_eq!(rec.retired.len(),2);
+        assert_eq!(dst.reference(&s,&z).await?.retired_ms,Some(5));
+        assert_eq!(dst.maintenance_inventory().await?.physical_blobs,1);
+        let review=src.preview_replication(&mut dst,&n,&m,&s,&keys,8).await?;
+        assert!(review.items.iter().all(|i|i.action==ReplicationAction::IdenticalRetired));Ok(())
+    }
+    #[tokio::test]
+    async fn replication_conflicts_missing_history_and_duplicate_node_ids()->Test{
+        use ai_model_store::shared::{NodeRegistry,ReplicationAction};
+        let a=setup()?;let b=setup()?;let na=setup()?;let nb=setup()?;let s=scope("a");
+        let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let n=NodeRegistry::initialize(na.path(),&src,&"a".repeat(64),1,true)?;
+        let m=NodeRegistry::initialize(nb.path(),&dst,&"b".repeat(64),1,true)?;
+        let k=key(Namespace::Attachment,"a");let z=key(Namespace::Revision,"z");
+        src.put(&s,&k,&payload(b"one"),2,caps(),b"one".as_slice(), |_|true).await?;
+        dst.put(&s,&k,&payload(b"two"),2,caps(),b"two".as_slice(), |_|true).await?;
+        src.put(&s,&z,&payload(b"one"),2,caps(),b"one".as_slice(), |_|true).await?;
+        src.retire(&s,&z,&payload(b"one"),3,true).await?;
+        let p=src.preview_replication(&mut dst,&n,&m,&s,&[k.clone(),z.clone()],4).await?;
+        assert!(p.items.iter().any(|i|i.action==ReplicationAction::IdentityConflict));
+        assert!(p.items.iter().any(|i|i.action==ReplicationAction::MissingTombstone));
+        assert!(src.reconcile_retirements(&mut dst,&n,&m,&s,&p,true).await.is_err());
+        let nc=setup()?;let duplicate=NodeRegistry::initialize(nc.path(),&dst,&"a".repeat(64),1,true)?;
+        assert!(src.preview_replication(&mut dst,&n,&duplicate,&s,&[k],4).await.is_err());Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_multi_authority_full_blocks_peer_only_tombstone()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let a=setup()?;let b=setup()?;let bundle=setup()?;let scratch=setup()?;let dst=setup()?;let s=scope("a");
+        let mut primary=SharedCas::initialize(a.path()).await?;let mut peer=SharedCas::initialize(b.path()).await?;
+        let k=key(Namespace::Attachment,"a");let p=payload(b"data");
+        primary.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        peer.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        let key=BackupKey::from_key_material("key",Zeroizing::new([7;32]))?;
+        let plan=primary.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        primary.export_encrypted_backup(bundle.path(),&plan,&key,32*1024*1024,0,true,|_,_|true).await?;
+        let first=primary.preview_multi_authority_restore(&mut [&mut peer],bundle.path(),scratch.path(),&key,32*1024*1024,true,|_,_|true).await?;
+        assert!(first.all_known_tombstones_preserved);
+        peer.retire(&s,&k,&p,3,true).await?;
+        let blocked=primary.preview_multi_authority_restore(&mut [&mut peer],bundle.path(),scratch.path(),&key,32*1024*1024,true,|_,_|true).await?;
+        assert!(blocked.primary.authority.known_tombstones_preserved);
+        assert!(!blocked.all_known_tombstones_preserved);
+        assert!(primary.restore_encrypted_multi_authority(&mut [&mut peer],bundle.path(),scratch.path(),dst.path(),&key,&first,32*1024*1024,0,true,|_,_|true).await.is_err());
+        assert!(!dst.path().join("index.sqlite").exists());Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_multi_authority_delta_exact_review_and_restore()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let a=setup()?;let b=setup()?;let base=setup()?;let delta=setup()?;let scratch=setup()?;let dst=setup()?;let s=scope("a");
+        let mut primary=SharedCas::initialize(a.path()).await?;let mut peer=SharedCas::initialize(b.path()).await?;
+        let k=key(Namespace::Attachment,"a");let p=payload(b"data");
+        primary.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        let key=BackupKey::from_key_material("key",Zeroizing::new([7;32]))?;
+        let plan=primary.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        primary.export_encrypted_backup(base.path(),&plan,&key,32*1024*1024,0,true,|_,_|true).await?;
+        let plan=primary.preview_encrypted_delta(base.path(),&key,&key,3,32*1024*1024,|_,_|true).await?;
+        primary.export_encrypted_delta(base.path(),delta.path(),scratch.path(),&key,&key,&plan,32*1024*1024,0,true,|_,_|true).await?;
+        let review=primary.preview_multi_delta_authority_restore(&mut [&mut peer],base.path(),delta.path(),scratch.path(),&key,&key,32*1024*1024,true,|_,_|true).await?;
+        assert!(review.all_known_tombstones_preserved);
+        let mut restored=primary.restore_encrypted_delta_multi_authority(&mut [&mut peer],base.path(),delta.path(),scratch.path(),dst.path(),&key,&key,&review,32*1024*1024,0,true,|_,_|true).await?;
+        assert_eq!(restored.reference(&s,&k).await?.payload,p);Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

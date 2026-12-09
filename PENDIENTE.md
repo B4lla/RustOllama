@@ -4,6 +4,15 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+### F03 — consolidación del bloque de almacenamiento/backups (ADR-081)
+
+- [x] Identidad local persistente de biblioteca en registro separado, comparación exact-scope de referencias/tombstones, copia de una referencia viva revisada y retirada lógica de un lote de identidades idénticas en transacción.
+- [x] Revisión y restauración cifrada completa/diferencial frente a varias autoridades locales bloqueadas; no unión, no purgado físico, no reintroducción de tombstones conocidos. 6 Rust escritas, no ejecutadas; CAS lab v10 intacto.
+- [ ] **Desarrollo residual de producto** (no repetir ADR-064–081): custodia OS/broker y ciclo de vida de claves, política persistente de programación + daemon, retención aplicada (incluyendo bases/rotación), autenticación e identidad portátil de nodos, transporte y autoridad de borrado distribuida, liberación de miembros históricos de catálogo, integración runtime/leases físicas y política de cuota por volumen. No decidir reintroducción ni autoridad remota sin contrato aprobado.
+- [ ] **Validación y gates**: resolver lockfile, compilación/test/clippy, auditoría crypto/ACL/crash/TOCTOU/TLS/OS/restore, reconciliación entre PRs y F00/F01/F02. Ver `docs/evidence/f03-replication/closure.md`. El bloque local queda consolidado, no F03 de producto cerrado.
+
+Los residuales históricos de ADR previos documentan su estado original; esta consolidación sustituye los ya desarrollados (catálogo remoto, HTTP público, backup local full/delta cifrado, restore guardado, snapshots y journal) como lista de trabajo actual. No confundir desarrollo con aceptación.
+
 - [x] F03 diferencial cifrado y journal de backups (ADR-080): base full autenticada + delta cifrado de índice y nuevos blobs, claves independientes, restore actual sin unión y tombstones base/autoridad, journal append-only separado con claims, reintentos manuales acotados, recibos verificados y dependencias de claves. 4 pruebas Rust escritas, no ejecutadas; CAS lab v10 intacto.
 - [ ] F03 residual: custodia OS/broker, rotación completa de bases y revocación segura, daemon y política persistente de programación, reconciliación distribuida autenticada, retención aplicada y limpieza de temporales crash, validación criptográfica/runtime/gates. Ver `docs/evidence/f03-encrypted-delta-journal/closure.md`.
 

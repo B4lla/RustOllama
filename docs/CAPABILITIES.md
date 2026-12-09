@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Reconciliación de bibliotecas F03 (laboratorio) | Binding local, preview exact-scope, copia revisada, lote de retiradas lógicas, restore cifrado multi-autoridad | 6 Rust escritas, no ejecutadas; sin autenticación remota, purga, replicación de red ni integración de producto |
 | Diferencial cifrado y journal F03 (laboratorio) | Delta AEAD con base y clave independientes, restore guardado, claim/recibo append-only y dependencias de claves | 4 Rust escritas, no ejecutadas; sin broker OS, daemon, retención aplicada ni autoridad distribuida |
 | Backup cifrado F03 (laboratorio) | Full streaming AEAD, manifest cifrado, clave externa, restore full guardado y slot diario puro | 8 Rust escritas, no ejecutadas; sin custodia OS, diferencial cifrado, programación real ni autoridad distribuida |
 | Snapshots y backup diferencial F03 (laboratorio) | Protección de referencias y release, delta con base verificada, preview tombstones, restore diferencial guardado, propuesta de rotación con bases protegidas | 8 pruebas escritas, no ejecutadas; sin cifrado, borrado automático, replicación de nodos ni producto |

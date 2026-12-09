@@ -17,6 +17,7 @@ mod download_queue;
 mod backup;
 mod snapshot;
 mod staging_review;
+mod replication;
 #[cfg(feature="remote-worker-lab")]
 pub mod download_worker;
 pub use recovery::{Operation,OperationKind,Phase,RecoveryPage};
@@ -35,9 +36,12 @@ pub use backup::sealed::{BackupKey,EncryptedBackup,EncryptedRestoreReview};
 pub use backup::sealed::delta::{EncryptedDeltaPlan,EncryptedDelta,EncryptedDeltaReview};
 #[cfg(feature="encrypted-backup-lab")]
 pub use backup::sealed::journal::{BackupJournal,BackupRun,BackupRunState,BackupJournalView,BackupFailure};
+#[cfg(feature="encrypted-backup-lab")]
+pub use backup::sealed::authority::{MultiAuthorityReview,PeerAuthorityReview,MultiDeltaAuthorityReview,PeerDeltaAuthorityReview};
 pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict,RestoreReview,RetentionEntry,RetentionPlan,retention_preview};
 pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};
 pub use staging_review::{StagingKind,StagingEntry,StagingReview};
+pub use replication::{NodeRegistry,NodeBinding,ReplicationPlan,ReplicationItem,ReplicationAction,RetirementReceipt,ReplicaObservation};
 pub use download_queue::{DownloadJob,JobState,JobOutcome,JobClaim,QueueUsage,JobPage,JobControl};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");

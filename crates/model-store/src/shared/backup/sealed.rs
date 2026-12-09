@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use std::collections::BTreeSet;
 pub(in crate::shared) mod delta;
 pub(in crate::shared) mod journal;
+pub(in crate::shared) mod authority;
 
 const MAGIC:&[u8;8]=b"RAICAS01";
 const HEADER:usize=32;

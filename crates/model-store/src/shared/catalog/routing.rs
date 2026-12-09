@@ -74,7 +74,7 @@ async fn history(conn:&mut SqliteConnection,scope:&str)->Result<Vec<LibrarySelec
         result.push(LibrarySelection{plan:p,selection_sha256:hash});
     }Ok(result)
 }
-pub(super) async fn check(conn:&mut SqliteConnection)->Result<()>{
+pub(in crate::shared) async fn check(conn:&mut SqliteConnection)->Result<()>{
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM cas_library_selection").fetch_one(&mut *conn).await.map_err(db)?;
     if n>MAX_ROWS{return Err(Error::Limit);}
     let scopes:Vec<String>=sqlx::query_scalar("SELECT DISTINCT scope FROM cas_library_selection").fetch_all(&mut *conn).await.map_err(db)?;

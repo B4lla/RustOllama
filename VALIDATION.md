@@ -56,6 +56,8 @@ F03 backup cifrado y full guardado (ADR-079): 8 Rust escritas, no ejecutadas. Fe
 
 F03 diferencial cifrado y journal (ADR-080): 4 Rust escritas, no ejecutadas; CAS lab v10/F01 v12 intactos, sin dependencia nueva. Journal separado no sustituye scheduler persistente de producto; sin custodia real ni replicación.
 
+F03 reconciliación local/múltiples autoridades (ADR-081): 6 Rust escritas, no ejecutadas; CAS lab v10/F01 v12 intactos. Corregida visibilidad de checks de catálogo. Sin replicación por red, autoridad autenticada ni prueba de ejecución.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

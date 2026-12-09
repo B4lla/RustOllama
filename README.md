@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-081, F03 laboratorio sin ejecución:** registro de identidad local, comparación y copia exact-scope, reconciliación transaccional de retiradas idénticas, restauración cifrada multi-autoridad full/delta. Consolidación de pendientes de almacenamiento/backup. Sin red, autenticación de nodos ni purgado. Ver `docs/evidence/f03-replication/closure.md`.
+
 - **ADR-080, F03 laboratorio sin ejecución:** backup diferencial cifrado sobre base full exacta, claves independientes y restore protegido, journal persistente separado con claims/recibos verificados, inventario de dependencias de claves. Sin custodia OS ni daemon. Ver `docs/evidence/f03-encrypted-delta-journal/closure.md`.
 
 - **ADR-079, F03 laboratorio sin ejecución:** backup full cifrado directamente por frames XChaCha20-Poly1305, manifest/DB/blobs autenticados, key material externo, restore full guardado y revisión de tombstones, cálculo de slot diario. Sin custodia OS ni scheduler/backup diferencial cifrado. Ver `docs/evidence/f03-encrypted-backup/closure.md`.
