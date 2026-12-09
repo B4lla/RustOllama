@@ -10,3 +10,5 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+F04/F04b/F08a (ADR-054 workspace review): 12 pruebas Rust escritas (una Unix-only), no ejecutadas. Manifiestos, búsqueda global, diff, patch por rangos y merge preview sin dependencias nuevas. No se declaran fases cerradas. Ver `docs/evidence/f04-workspace-review/closure.md`.

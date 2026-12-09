@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, fs::{self, File, Metadata, OpenOptions}, io::{self, Read, Write}, path::{Component, Path, PathBuf}};
 
+mod patch;
+mod tree;
+pub use patch::{RangeEdit, Patch, Hunk, PatchReview, MergeInput, MergeOutcome, merge_preview};
+pub use tree::{Manifest, ManifestFile, FileKind, TreeHit, TreeSearch, ChangeKind, Change, RenameHint, ManifestDiff, compare_manifests, MAX_TREE_BYTES};
+
 // Provisional laboratory bounds, not product defaults or measured budgets.
 pub const MAX_FILE: usize = 1024 * 1024;
 pub const MAX_ENTRIES: usize = 4096;

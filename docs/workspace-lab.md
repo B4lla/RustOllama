@@ -32,4 +32,22 @@ Sustituir `<checkpoint-sha256>` por su valor antes de ejecutar. En Windows, eleg
 
 ## Alcance no cubierto
 
-No hay proyecto persistente/multi-root, watcher, .gitignore, búsqueda global/regex, lectura streaming de archivo grande, editor, undo de buffer, diffs/hunks, patch unificado, create/move/delete, snapshot coherente multiarchivo, sync remota, CAS de workspace ni leases. Los nombres excluidos son una precaución limitada, no detección de secretos. No se permite cargar checkpoints en prompts ni transferirlos. La identidad de la raíz es su path canónico en este prototipo, no un ID de autorización persistente. El directorio de control puede acumular archivos; no hay cuota global ni GC. Resolver F01 antes de integrar, y F04b/c sólo según dependencias de PLAN.md.
+No hay proyecto persistente/multi-root, watcher, .gitignore, búsqueda regex, lectura streaming de archivo grande, editor, undo de buffer, patch unificado, create/move/delete, snapshot coherente multiarchivo, sync remota, CAS de workspace ni leases. El incremento posterior añade búsqueda global literal, manifiestos de metadatos, diff, patch por rangos y merge conservador en memoria. Los nombres excluidos son una precaución limitada, no detección de secretos. No se permite cargar checkpoints en prompts ni transferirlos. La identidad de la raíz es su path canónico en este prototipo, no un ID de autorización persistente. El directorio de control puede acumular archivos; no hay cuota global ni GC. Resolver F01 antes de integrar, y F04b/c sólo según dependencias de PLAN.md.
+
+## Revisión local ampliada (F04/F04b/F08a)
+
+Con las mismas rutas de laboratorio:
+
+```sh
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" manifest
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" search-tree dos 10
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" review-patch < patch.json
+# Usar el review_sha256 devuelto, sólo tras revisar los hunks:
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" apply-patch "$REVIEW" --confirm < patch.json
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" compare-manifests < comparison.json
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" merge-preview < merge.json
+```
+
+El JSON de patch es {"path":"file.txt","expected_sha256":"HASH_REAL","edits":[{"start":0,"end":3,"replacement":"one"}]}; los offsets son bytes del original, no caracteres ni offsets del texto ya editado. Sustituir HASH_REAL por el SHA-256 actual. Comparación recibe {"base":MANIFEST_ANTERIOR,"target":MANIFEST_NUEVO}; merge recibe {"base_sha256":"HASH_BASE","base":"abc","local":"Abc","incoming":"abC"} con hash real del base. El merge devuelve texto candidato o conflicto y nunca escribe el proyecto; para aplicar se revisa un patch nuevo contra el contenido local vigente.
+
+Los manifiestos no son snapshots atómicos ni almacenan los blobs; no usarlos como input autorizado de pruebas remotas. Excluidos no se enumeran; unobserved indica archivos no observados (por ejemplo enlaces o grandes) y bloquea diff de borrado. Sin Git obligatorio, sin auto-rename ni resolución automática de conflictos. El JSON y los hunks pueden contener código local: no enviar ni persistir fuera del laboratorio.

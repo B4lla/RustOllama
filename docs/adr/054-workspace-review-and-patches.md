@@ -1,0 +1,13 @@
+# ADR-054 — Revisión local F04/F04b y parches F08a
+
+Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependencias de producto abiertas. Rama independiente; el número ADR puede requerir reconciliación al integrar PRs paralelas.
+
+## Observación y revisión
+- Un módulo tree en ai-workspace reutiliza filtros y resolución de ADR-005; recorrido sin Git, globalmente acotado a 4096 entradas (incluye directorios/excluidos), 64 niveles y 64 MiB de archivos de hasta 1 MiB. El límite se rechaza, no se disfraza de revisión completa. Nombres excluidos por política no se devuelven. Nombres ambiguos, enlaces, archivos especiales y grandes se contabilizan como no observados; colisiones de lowercase rechazan la captura. No es un oráculo completo de equivalencias Windows.
+- Manifest v1 metadata-only, orden determinista, hash de raíz canónica/política/entradas y contadores; tipo text/binary según UTF-8 sin NUL, bytes y SHA-256. No autoriza acceso, no contiene blobs, no usa mtime como igualdad. Comparación de mismo root/policy y observaciones sin unobserved; add/remove/modify, candidatos rename por hash único entre cambios, no prueba de rename. Integridad hash no es autenticación.
+- Search-tree literal devuelve referencias path/hash/línea/byte, revalida hash del archivo antes de citar, límite global y señal de truncación. Excluded/unobserved/binary explícitos; no buscar secretos excluidos. Captura en copia quiescente; no snapshot atómico, ni revalidación global al final. No usar para ejecutar tests sobre revisión supuestamente coherente.
+
+## Parches y merge
+- Patch exacto de un archivo: 256 edits ordenados por offsets UTF-8 del original, no solapamiento, no rangos ambiguos ni NUL; salida e inserciones acotadas a 1 MiB. Preview contiene hunks exactos, línea y pre/post hashes. Review ID liga raíz, patch y hash resultante. Aplicar requiere confirmación explícita, nueva revisión y replace/rollback de ADR-005 (checkpoint plaintext). No escribir si hash diverge, no usar sobre proyecto vivo ni asumir CAS atómico OS.
+- Merge preview puro: base hash comprobado, si una parte no cambia o ambas coinciden se conserva resultado; si cambios se separan por envolventes UTF-8, combina; solapamiento/inserción ambigua devuelve conflicto tipado, sin conflict markers ni aplicación. Es conservador y puede rechazar cambios realmente independientes; no diff granular multi-hunk ni rebase.
+- No nuevo CAS de producto, esquema, dependencia, watcher, runtime ni permiso. CLI local explícita con stdin JSON acotado. Gates: root multi-owner/portable, contención por handles, ACL y buffers, ignore/secretos, CAS compartido y snapshots transaccionales, journal/cancelación y recuperación, merge granular, F19c, UI/daemon y pruebas OS.

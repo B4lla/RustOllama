@@ -1,5 +1,5 @@
-use ai_workspace::{Error, MAX_FILE, Workspace};
-use serde::Serialize;
+use ai_workspace::{Error, MAX_FILE, Workspace, Patch, MergeInput, Manifest, merge_preview, compare_manifests};
+use serde::{Serialize, Deserialize};
 use std::{io::{self, Read}, path::Path, process::ExitCode};
 
 const USAGE: &str = "Offline laboratory ONLY; use a private, quiescent copy without secrets.\n\
@@ -8,7 +8,13 @@ workspace-probe <absolute-root> <absolute-control-dir> read <relative-file> <byt
 workspace-probe <absolute-root> <absolute-control-dir> search <relative-file> <literal> <max-matches>\n\
 workspace-probe <absolute-root> <absolute-control-dir> replace <relative-file> <expected-sha256> < new.txt\n\
 workspace-probe <absolute-root> <absolute-control-dir> rollback <checkpoint-sha256>\n\
-Existing UTF-8 files only; one control directory per root; no hostile concurrent writers.\n\
+workspace-probe <absolute-root> <absolute-control-dir> manifest\n\
+workspace-probe <absolute-root> <absolute-control-dir> search-tree <literal> <max-matches>\n\
+workspace-probe <absolute-root> <absolute-control-dir> compare-manifests < comparison.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> review-patch < patch.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> apply-patch <review-sha256> --confirm < patch.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> merge-preview < merge.json\n\
+Existing UTF-8 edits only; one control directory per root; no hostile concurrent writers.\n\
 Checkpoints contain plaintext source. No sandbox, agent or daemon integration.";
 
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
@@ -16,6 +22,16 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
     println!();
     Ok(())
 }
+const MAX_JSON: usize = 24 * MAX_FILE;
+fn input_json<T: serde::de::DeserializeOwned>() -> Result<T, Box<dyn std::error::Error>> {
+    let mut raw = Vec::new();
+    io::stdin().lock().take(MAX_JSON as u64 + 1).read_to_end(&mut raw)?;
+    if raw.len() > MAX_JSON { return Err(Error::Limit.into()); }
+    Ok(serde_json::from_slice(&raw)?)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Comparison { base: Manifest, target: Manifest }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args == ["--help"] { println!("{USAGE}"); return Ok(()); }
@@ -27,7 +43,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shape: Vec<&str> = command.iter().map(String::as_str).collect();
     match shape.as_slice() {
         ["list"] | ["list", _] | ["read", _, _, _] | ["search", _, _, _]
-        | ["replace", _, _] | ["rollback", _] => {},
+        | ["replace", _, _] | ["rollback", _] | ["manifest"] | ["search-tree", _, _]
+        | ["compare-manifests"] | ["review-patch"] | ["apply-patch", _, "--confirm"] | ["merge-preview"] => {},
         _ => return Err("invalid command; use --help".into()),
     }
     let workspace = Workspace::open(Path::new(root), Path::new(control))?;
@@ -43,6 +60,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             emit(&workspace.replace(file, expected, &input)?)
         }
         ["rollback", checkpoint] => emit(&workspace.rollback(checkpoint)?),
+        ["manifest"] => emit(&workspace.manifest()?),
+        ["search-tree", needle, limit] => emit(&workspace.search_tree(needle, limit.parse()?)?),
+        ["compare-manifests"] => {
+            let input: Comparison = input_json()?;
+            emit(&compare_manifests(&input.base, &input.target)?)
+        }
+        ["review-patch"] => {
+            let patch: Patch = input_json()?;
+            emit(&workspace.review_patch(&patch)?)
+        }
+        ["apply-patch", review, "--confirm"] => {
+            let patch: Patch = input_json()?;
+            emit(&workspace.apply_patch(&patch, review, true)?)
+        }
+        ["merge-preview"] => {
+            let input: MergeInput = input_json()?;
+            emit(&merge_preview(&input)?)
+        }
         _ => Err("invalid command".into()),
     }
 }
