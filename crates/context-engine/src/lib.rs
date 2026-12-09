@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod policy;
 pub mod retrieval;
+pub mod selection;
+pub mod token_cache;
 pub type Hash = [u8; 32];
 pub const MAX_ITEMS: usize = 4096;
 

@@ -1,0 +1,8 @@
+# ADR-054 — Selección de contexto y caché F07a
+
+Estado: laboratorio independiente sin ejecución. Numeración concurrente a reconciliar; F06/F06a/F01 abiertas.
+
+- Reutilizar Ledger, encapsular originales en Session opt-in (sin summaries previos). Hints exactos host con hash/revision/priority/terms/recency/dependencies backward-only. Ranking exact match, prioridad, recencia, orden estable; proteger instrucciones, decisiones, tool call/result, evidencias, pins, critical y dependencias. Sin BM25/FTS5 ni clasificación semántica.
+- Review/preview para exclude/restore/pin/unpin explícitos, candidato de mismo orden original, exact scope/instance/snapshot/revision/policy, commit confirmado con recuento medido y fit; reducción real si exclusion-only y before medido, undo con nuevo recuento. Append/revision/policy/rebind invalidan previews/undo; stale reference no se relabela; stale protected bloquea assembly. Historial metadata acotado, no cuerpos ni eliminación. Integrar legacy summary/undo después; no segunda autoridad.
+- Local assembly reference-only, exact grants para todos activos en orden, expiración y receipt medido; host verifica identidad, redaction, permisos, content y dispatch. No export/cloud. Caché LRU por scope/model/tokenizer/template+tools/serialized fragment hash, measured only, Estimated al recuperar para atribución, conflicto de count denegado. No tokenizer, sum final ni KV/usage.
+- 13 pruebas Rust escritas no ejecutadas, sin deps/migraciones. Límites provisionales. Pendiente integración de compactación por resumen, retención/evals, BM25/FTS5, live leases, journal, tokenizer/template y UI; F07b native capabilities y semántica D57. No afirmar fase cerrada.
