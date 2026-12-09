@@ -48,6 +48,8 @@ class RetiredGc(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM cas_blob").fetchone(), (1,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("DELETE FROM cas_recovery")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT OR REPLACE INTO cas_recovery VALUES('gc',?,4,'retired',?,4,'prepared',?,?)", (HASH,HASH,3+GRACE,3+GRACE))
 
     def test_restored_bytes_allow_new_identity_not_old_tombstone(self):
         self.retire()

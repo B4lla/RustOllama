@@ -31,6 +31,7 @@ CREATE TRIGGER cas_recovery_no_delete BEFORE DELETE ON cas_recovery
 BEGIN SELECT RAISE(ABORT,'recovery history retained'); END;
 CREATE TRIGGER cas_recovery_insert BEFORE INSERT ON cas_recovery
 WHEN NEW.phase<>'prepared' OR NEW.created_ms<>NEW.updated_ms
+ OR EXISTS(SELECT 1 FROM cas_recovery WHERE id=NEW.id)
  OR (NEW.kind='repair' AND NOT EXISTS(SELECT 1 FROM cas_blob WHERE sha256=NEW.sha256 AND bytes=NEW.bytes))
  OR (NEW.kind='orphan' AND EXISTS(SELECT 1 FROM cas_blob WHERE sha256=NEW.sha256))
  OR EXISTS(SELECT 1 FROM cas_recovery WHERE sha256=NEW.sha256 AND kind='retired' AND phase='completed')
@@ -67,7 +68,7 @@ BEGIN SELECT RAISE(ABORT,'recovery active or retired tombstone'); END;
 CREATE TRIGGER cas_recovery_block_lease BEFORE INSERT ON cas_lease
 WHEN EXISTS(SELECT 1 FROM cas_ref r JOIN cas_recovery o USING(sha256)
  WHERE r.scope=NEW.scope AND r.namespace=NEW.namespace AND r.id=NEW.ref_id
- AND o.(phase IN ('prepared','quarantined','purge_intent') OR (kind='retired' AND phase='completed')))
+ AND (o.phase IN ('prepared','quarantined','purge_intent') OR (o.kind='retired' AND o.phase='completed')))
 BEGIN SELECT RAISE(ABORT,'recovery active or retired tombstone'); END;
 CREATE TRIGGER cas_recovery_invalidate_mark AFTER INSERT ON cas_recovery
 BEGIN DELETE FROM cas_mark WHERE sha256=NEW.sha256; END;
