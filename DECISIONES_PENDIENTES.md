@@ -656,3 +656,7 @@ D27/D28: el archivo semántico conserva el replay de origen bajo un scope selecc
 ## F03 — GC registrado (ADR-070)
 
 D27/D28/D17: en laboratorio el hash purgado queda bloqueado permanentemente, sin inferir política de reintroducción de producto ni autoridad de restore. Pendientes retención de backups, tombstones autenticados entre nodos, pins/snapshots reales, ACL/TOCTOU y recuperación física; no hay autorización para borrar datos reales ni modificación de A1–A5.
+
+## F03 — Catálogo semántico (ADR-071)
+
+D27/D28/D17: activación única por scope en laboratorio, sin fusión implícita; preservación permanente de todos los miembros copiados hasta definir política de retención/rollback. Límites 64 catálogos, 8 MiB seed y 4 KiB evento son defensivos. Falta aprobación de admisión posterior, liberación de protección, cutover y rollback de producto, auth, leases y backups. A1–A5 intactas.

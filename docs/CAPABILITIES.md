@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Catálogo semántico CAS F03 (laboratorio) | Seed/replay legado, activación exact-scope, protección de miembros, cambios tag/pin/hold/rollback, resolución verificada y preview de cutover | 6 Rust y 3 SQL escritas, no ejecutadas; sin merge/admisión posterior, runtime ni cutover real |
 | GC registrado F03 (laboratorio) | Grace 24h, intención, cuarentena/restauración/purge, tombstone y bloqueo de reintroducción, inventario | 5 Rust y 3 SQL escritas, no ejecutadas; sin auth, GC automático, backup ni evidencia OS |
 | Verificación de migración CAS F03 (laboratorio) | Revalidación de referencias exact-scope y bytes, archivo semántico determinista y verificación independiente | 3 pruebas Rust escritas, no ejecutadas; sin activación, cutover, autenticación ni lease física |
 | Presentación F16 (laboratorio) | Listado, detalle, calendario, formulario RRULE/DST, revisión de acciones, historial y aviso genérico | 8 Rust escritas, no ejecutadas; sin render gráfico, IPC o notificación OS |

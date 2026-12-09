@@ -35,7 +35,8 @@ pub enum Change{
 pub struct ReferenceEvent{
     pub version:u32,pub generation:u64,pub previous_sha256:Option<String>,pub change:Change,
 }
-#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceHead{pub generation:u64,pub sha256:Option<String>}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct ReferenceReceipt{pub head:ReferenceHead,pub event:ReferenceEvent}
@@ -44,7 +45,7 @@ pub struct ReferenceSummary{
     pub head:ReferenceHead,pub tags:usize,pub pins:usize,pub holds:usize,
 }
 #[derive(Default)]
-struct State{
+pub(crate) struct State{
     head:Option<String>,generation:u64,
     tags:BTreeMap<String,Vec<TagVersion>>,
     pins:BTreeMap<String,String>,holds:BTreeMap<String,String>,
@@ -80,8 +81,8 @@ impl State{
         usize::try_from(generation).ok().and_then(|n|n.checked_add(self.pins.len())).and_then(|n|n.checked_add(self.holds.len())).is_some_and(|n|n<=MAX_EVENTS)
             &&self.tags.len()<=MAX_INVENTORY
     }
-    fn head(&self)->ReferenceHead{ReferenceHead{generation:self.generation,sha256:self.head.clone()}}
-    fn current(&self,tag:&str)->Option<&str>{self.tags.get(tag).and_then(|h|h.last()).map(|v|v.manifest.as_str())}
+    pub(crate) fn head(&self)->ReferenceHead{ReferenceHead{generation:self.generation,sha256:self.head.clone()}}
+    pub(crate) fn current(&self,tag:&str)->Option<&str>{self.tags.get(tag).and_then(|h|h.last()).map(|v|v.manifest.as_str())}
     fn apply(&mut self,change:&Change,g:u64)->Result<()>{
         match change{
             Change::SetTag{tag,expected,manifest}=>{
@@ -306,5 +307,76 @@ mod tests{
         assert!(!s.within_capacity(MAX_EVENTS as u64));
         s.apply(&Change::Release{key:"h".into(),expected:id},MAX_EVENTS as u64).unwrap_or_else(|e|panic!("{e}"));
         assert!(s.within_capacity(MAX_EVENTS as u64));
+    }
+}
+
+/// Exact legacy baseline and raw event records. Preserve the hash chain,
+/// including released pin/hold identities; do not reconstruct it from a
+/// summary that has lost historical identities.
+#[cfg(feature="shared-cas-lab")]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogSeed{
+    initial_tags:BTreeMap<String,Vec<TagVersion>>,
+    events:Vec<String>,
+}
+#[cfg(feature="shared-cas-lab")]
+impl Store{
+    pub(crate) fn catalog_seed(&self)->Result<CatalogSeed>{
+        let state=self.references()?;
+        let initial_tags=state.tags.iter().filter_map(|(tag,versions)|{
+            versions.first().filter(|v|v.generation==0).map(|v|(tag.clone(),vec![v.clone()]))
+        }).collect();
+        let mut events=Vec::new();
+        for event in &state.events{
+            let raw=read_record(&self.root.join("references").join(event_name(event.generation)))?;
+            events.push(String::from_utf8(raw).map_err(|_|Error::Integrity)?);
+        }
+        let seed=CatalogSeed{initial_tags,events};
+        if State::from_catalog_seed(&seed)?.catalog_snapshot()!=state.catalog_snapshot(){return Err(Error::Integrity);}
+        Ok(seed)
+    }
+}
+#[cfg(feature="shared-cas-lab")]
+impl State{
+    pub(crate) fn from_catalog_seed(seed:&CatalogSeed)->Result<Self>{
+        if seed.initial_tags.len()>MAX_INVENTORY||seed.events.len()>MAX_EVENTS{return Err(Error::Limit);}
+        let mut state=Self::default();
+        for (tag,versions) in &seed.initial_tags{
+            tag_ok(tag)?;
+            let [v]=versions.as_slice() else{return Err(Error::Integrity);};
+            require_id(&v.manifest)?;
+            if v.generation!=0||v.rollback_to.is_some(){return Err(Error::Integrity);}
+            state.retained.insert(v.manifest.clone());
+            state.tags.insert(tag.clone(),versions.clone());
+        }
+        if !state.tags.is_empty(){
+            state.head=Some(digest(&serde_json::to_vec(&("rust-ai-model-reference-baseline-v1",&state.tags))?));
+        }
+        for raw in &seed.events{state.replay_catalog_event(raw)?;}
+        Ok(state)
+    }
+    pub(crate) fn replay_catalog_event(&mut self,raw:&str)->Result<()>{
+        if raw.len() as u64>RECORD_MAX||self.events.len()>=MAX_EVENTS{return Err(Error::Limit);}
+        let event:ReferenceEvent=serde_json::from_str(raw)?;
+        if event.version!=VERSION||self.generation.checked_add(1)!=Some(event.generation)||event.previous_sha256!=self.head{
+            return Err(Error::Integrity);
+        }
+        self.apply(&event.change,event.generation)?;
+        if !self.within_capacity(event.generation){return Err(Error::Limit);}
+        self.head=Some(digest(raw.as_bytes()));self.generation=event.generation;self.events.push(event);
+        Ok(())
+    }
+    pub(crate) fn catalog_snapshot(&self)->ReferenceSnapshot{
+        ReferenceSnapshot{head:self.head(),tags:self.tags.clone(),pins:self.pins.clone(),holds:self.holds.clone(),retained:self.retained.clone()}
+    }
+    pub(crate) fn catalog_events(&self,after:u64,limit:usize)->Vec<ReferenceEvent>{
+        self.events.iter().filter(|e|e.generation>after).take(limit).cloned().collect()
+    }
+    pub(crate) fn append_catalog_event(&mut self,change:Change)->Result<String>{
+        let generation=self.generation.checked_add(1).ok_or(Error::Limit)?;
+        let raw=serde_json::to_string(&ReferenceEvent{version:VERSION,generation,previous_sha256:self.head.clone(),change})?;
+        self.replay_catalog_event(&raw)?;
+        Ok(raw)
     }
 }

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 activación semántica CAS (ADR-071): SQLite lab v5, seed legacy exacto con eventos y claves terminales, activación confirmada por scope/plan/hash, protección permanente conservadora de todos los miembros y archivos, tags/rollback/pins/holds editables con CAS de head, replay y páginas, resolución por bytes verificados, preview de cutover sin efectos. 6 pruebas Rust y 3 SQL escritas, no ejecutadas.
+- [ ] F03 residual: admisión posterior de modelos y catálogo nuevo/merge, política de liberación de protección histórica y reintroducción, cutover efectivo con rollback, protección de snapshots/runtime reales, reconciliación backup/nodos, cliente HTTP/catalogs y F00/F01/F02. Ver `docs/evidence/f03-semantic-catalog/closure.md`.
+
 - [x] F03 GC de registrados retirados (ADR-070): migración aislada v4, dry-run 24h global, journal reutilizado con kind retired, cuarentena/restore/purge confirmados y recuperación por fingerprints, tombstone físico terminal que conserva todas las referencias y bloquea reintroducción, inventario separado de ausencias esperadas y anomalías. 5 pruebas Rust y 3 SQL independientes escritas, no ejecutadas.
 - [ ] F03 residual: política de reintroducción autorizada, reconciliación de tombstones entre backups/nodos, activación semántica y cutover, protección pins/snapshots/leases reales, autenticación, ACL/TOCTOU/crash y F01/F02. Ver `docs/evidence/f03-retired-gc/closure.md`.
 

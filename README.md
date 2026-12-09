@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-071, F03 laboratorio sin ejecución:** SQLite CAS aislado v5, activación confirmada de migración verificada, catálogo por scope con replay exacto, protección conservadora de miembros, tags/rollback/pins/holds con revisión de head, resolución verificada y preview de cutover. No merge ni cambio de rutas de producto. Ver `docs/evidence/f03-semantic-catalog/closure.md`.
+
 - **ADR-070, F03 laboratorio sin ejecución:** SQLite CAS aislado v4, upgrade explícito desde v1/v2/v3, GC registrado retirado bajo dry-run 24h, cuarentena reversible y purge confirmado, journal de tombstones físicos e inventario diferenciado. No GC automático ni reintroducción de hashes purgados. Ver `docs/evidence/f03-retired-gc/closure.md`.
 
 - **ADR-069, F03 laboratorio sin ejecución:** verificación completa de copia CAS y archivo determinista de tags/linaje/pins/holds/retenidos, exact-scope y revalidación de bytes. No hay activación ni cutover. Ver `docs/evidence/f03-migration-verification/closure.md`.

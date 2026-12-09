@@ -36,6 +36,8 @@ F03 verificación de migración (ADR-069): 3 pruebas Rust escritas, no ejecutada
 
 F03 GC de registrados retirados (ADR-070): 5 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v4; F01/v12 intacto. No se ha eliminado ningún dato de usuario.
 
+F03 catálogo semántico (ADR-071): 6 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v5; F01/v12 intacto. Sin activación de producto ni cambios de rutas reales.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

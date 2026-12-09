@@ -589,6 +589,151 @@ mod shared_cas_tests{
         Ok(())
     }
 
+
+    #[tokio::test]
+    async fn semantic_catalog_activation_preserves_history_and_protects_all_copy_members()->Test{
+        use ai_model_store::catalog::Change;
+        let old=setup()?;let new=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let a=src.import(&f,Some("a"),None,limits(), |_|true)?;
+        let b=src.import(&f,Some("b"),None,limits(), |_|true)?;
+        src.tag("main",&a.manifest_sha256)?;
+        src.change_reference(&src.reference_summary()?.head,Change::SetTag{tag:"main".into(),expected:Some(a.manifest_sha256.clone()),manifest:b.manifest_sha256.clone()})?;
+        src.change_reference(&src.reference_summary()?.head,Change::Pin{key:"p".into(),manifest:a.manifest_sha256.clone()})?;
+        src.change_reference(&src.reference_summary()?.head,Change::Hold{key:"snapshot".into(),manifest:b.manifest_sha256.clone()})?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        assert!(src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await.is_err());
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await?;
+        assert!(matches!(src.activate_shared_catalog(&mut dst,&s,&plan,&p,false,|_,_|true).await,Err(Error::State)));
+        let v=src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?;
+        assert_eq!(v.snapshot,src.reference_snapshot()?);
+        assert_eq!(p.protected_references,plan.items.len()+2);
+        let resolved=dst.resolve_shared_tag(&s,&v.revision,"main").await?;
+        assert_eq!(resolved.key.id,b.manifest_sha256);
+        for i in &plan.items{
+            assert!(matches!(dst.retire(&s,&i.key,&i.payload,21,true).await,Err(Error::Busy)));
+        }
+        assert!(dst.shared_catalog(&scope("wrong")).await.is_err());
+        dst.close().await?;let mut dst=SharedCas::open(new.path()).await?;
+        assert_eq!(dst.shared_catalog(&s).await?,v);
+        let page=dst.shared_catalog_events(&s,&v.revision,0,2).await?;
+        assert_eq!(page.events.len(),2);assert_eq!(page.next,Some(2));
+        let next=dst.shared_catalog_events(&s,&v.revision,2,2).await?;
+        assert_eq!(next.events.len(),1);assert!(next.next.is_none());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn semantic_catalog_changes_cas_rollback_and_terminal_pin_identity()->Test{
+        use ai_model_store::catalog::Change;
+        let old=setup()?;let new=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let a=src.import(&f,Some("a"),None,limits(), |_|true)?;
+        let b=src.import(&f,Some("b"),None,limits(), |_|true)?;
+        src.tag("main",&a.manifest_sha256)?;
+        src.change_reference(&src.reference_summary()?.head,Change::Pin{key:"released".into(),manifest:a.manifest_sha256.clone()})?;
+        src.change_reference(&src.reference_summary()?.head,Change::Unpin{key:"released".into(),expected:a.manifest_sha256.clone()})?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await?;
+        let v=src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?;
+        assert!(matches!(dst.change_shared_catalog(&s,&v.revision,Change::Pin{key:"released".into(),manifest:a.manifest_sha256.clone()},21,true).await,Err(Error::Exists)));
+        let change=Change::SetTag{tag:"main".into(),expected:Some(a.manifest_sha256.clone()),manifest:b.manifest_sha256.clone()};
+        assert!(matches!(dst.change_shared_catalog(&s,&v.revision,change.clone(),21,false).await,Err(Error::State)));
+        let updated=dst.change_shared_catalog(&s,&v.revision,change,21,true).await?;
+        assert!(matches!(dst.resolve_shared_tag(&s,&v.revision,"main").await,Err(Error::Stale)));
+        let rolled=dst.change_shared_catalog(&s,&updated.revision,Change::Rollback{tag:"main".into(),expected:b.manifest_sha256.clone(),to_generation:0},22,true).await?;
+        assert_eq!(dst.resolve_shared_tag(&s,&rolled.revision,"main").await?.key.id,a.manifest_sha256);
+        let pin=dst.change_shared_catalog(&s,&rolled.revision,Change::Pin{key:"fresh".into(),manifest:b.manifest_sha256.clone()},23,true).await?;
+        assert_eq!(pin.snapshot.pins.get("fresh"),Some(&b.manifest_sha256));
+        let unpin=dst.change_shared_catalog(&s,&pin.revision,Change::Unpin{key:"fresh".into(),expected:b.manifest_sha256.clone()},24,true).await?;
+        assert!(!unpin.snapshot.pins.contains_key("fresh"));
+        assert!(unpin.snapshot.retained.contains(&b.manifest_sha256));
+        assert_eq!(src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?,unpin);
+        assert_eq!(src.resolve_tag("main")?,a.manifest_sha256);
+        dst.close().await?;let mut dst=SharedCas::open(new.path()).await?;
+        assert_eq!(dst.shared_catalog(&s).await?,unpin);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn semantic_catalog_cutover_preview_detects_divergence_and_source_drift()->Test{
+        use ai_model_store::catalog::Change;
+        let old=setup()?;let new=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let m=src.import(&f,None,None,limits(), |_|true)?;
+        src.tag("main",&m.manifest_sha256)?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await?;
+        let v=src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?;
+        let cut=src.preview_catalog_cutover(&mut dst,&s,&plan,&v.revision,|_,_|true).await?;
+        assert!(cut.target_matches_source&&cut.source_retained&&!cut.cutover_authorized);
+        let v=dst.change_shared_catalog(&s,&v.revision,Change::Hold{key:"h".into(),manifest:m.manifest_sha256.clone()},21,true).await?;
+        assert!(!src.preview_catalog_cutover(&mut dst,&s,&plan,&v.revision,|_,_|true).await?.target_matches_source);
+        assert!(matches!(src.preview_catalog_activation(&mut dst,&s,&plan,10,22,|_,_|true).await,Err(Error::Exists)));
+        src.tag("later",&m.manifest_sha256)?;
+        assert!(matches!(src.preview_catalog_cutover(&mut dst,&s,&plan,&v.revision,|_,_|true).await,Err(Error::Stale)));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn semantic_catalog_scope_conflict_cancel_and_corruption_fail_closed()->Test{
+        use ai_model_store::catalog::Change;
+        let old=setup()?;let new=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let m=src.import(&f,None,None,limits(), |_|true)?;
+        src.tag("main",&m.manifest_sha256)?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let other=scope("b");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await?;
+        assert!(src.activate_shared_catalog(&mut dst,&other,&plan,&p,true,|_,_|true).await.is_err());
+        assert!(matches!(src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|false).await,Err(Error::Cancelled)));
+        assert!(matches!(dst.shared_catalog(&s).await,Err(Error::Missing)));
+        let v=src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?;
+        let mut invalid=v.revision.clone();invalid.scope_sha256=sha(b"wrong");
+        assert!(matches!(dst.change_shared_catalog(&s,&invalid,Change::Pin{key:"p".into(),manifest:m.manifest_sha256.clone()},21,true).await,Err(Error::Stale)));
+        let hash=&m.manifest.blob_sha256;let path=new.path().join("blobs").join(&hash[..2]).join(hash);
+        let mut bytes=fs::read(&path)?;bytes[0]^=1;fs::write(&path,bytes)?;
+        assert!(matches!(dst.resolve_shared_tag(&s,&v.revision,"main").await,Err(Error::Integrity)));
+        assert!(matches!(dst.change_shared_catalog(&s,&v.revision,Change::Pin{key:"p".into(),manifest:m.manifest_sha256.clone()},21,true).await,Err(Error::Integrity)));
+        assert_eq!(dst.shared_catalog(&s).await?,v);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn semantic_catalog_rejects_nonmember_and_retains_archives_against_gc()->Test{
+        use ai_model_store::{catalog::Change,shared::GRACE_MS};
+        let old=setup()?;let new=setup()?;let f=model(old.path())?;let src=Store::open(old.path())?;
+        let m=src.import(&f,None,None,limits(), |_|true)?;
+        let plan=src.shared_migration_plan()?;let s=scope("a");let mut dst=SharedCas::initialize(new.path()).await?;
+        src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let report=src.archive_shared_semantics(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        let p=src.preview_catalog_activation(&mut dst,&s,&plan,10,20,|_,_|true).await?;
+        let v=src.activate_shared_catalog(&mut dst,&s,&plan,&p,true,|_,_|true).await?;
+        assert!(matches!(dst.retire(&s,&report.semantic_artifact,&report.semantic_payload,21,true).await,Err(Error::Busy)));
+        assert!(dst.change_shared_catalog(&s,&v.revision,Change::Pin{key:"bad".into(),manifest:sha(b"unknown")},21,true).await.is_err());
+        let v=dst.change_shared_catalog(&s,&v.revision,Change::Pin{key:"good".into(),manifest:m.manifest_sha256},22,true).await?;
+        assert!(v.snapshot.pins.contains_key("good"));
+        dst.cleanup_mark(23).await?;
+        assert!(dst.cleanup_mark(23+GRACE_MS).await?.eligible.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn semantic_catalog_v4_upgrade_never_infers_activation()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true)).await?;
+        for sql in [include_str!("../../persistence/labs/f03/shared_cas.sql"),include_str!("../../persistence/labs/f03/shared_cas_v2.sql"),
+            include_str!("../../persistence/labs/f03/shared_cas_v3.sql"),include_str!("../../persistence/labs/f03/shared_cas_v4.sql")]{
+            sqlx::raw_sql(sql).execute(&mut conn).await?;
+        }
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v4(d.path()).await?;
+        assert!(matches!(cas.shared_catalog(&scope("a")).await,Err(Error::Missing)));
+        cas.close().await?;SharedCas::open(d.path()).await?.close().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
