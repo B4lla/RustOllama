@@ -40,7 +40,7 @@ fn invalid_sizes_and_schema() {
     assert_eq!(BackupManifest::new(34, zero, CasInventory::VerifiedEmpty), Err(ManifestError::EmptyPayload));
     assert_eq!(BackupManifest::new(34, db, CasInventory::Included(zero)), Err(ManifestError::EmptyPayload));
     assert_eq!(BackupManifest::new(34, huge, CasInventory::Included(db)), Err(ManifestError::SizeOverflow));
-    for schema in [-1, 0, 32, 34] {
+    for schema in [-1, 0, 33, 35] {
         assert_eq!(BackupManifest::new(schema, db, CasInventory::VerifiedEmpty), Err(ManifestError::UnsupportedSchema));
     }
 }
@@ -92,7 +92,7 @@ fn parser_rejects_duplicates_missing_and_malformed() -> TestResult {
 #[test]
 fn parser_revalidates_semantics() -> TestResult {
     let base: Value = serde_json::from_slice(&fixture()?.to_lab_json()?)?;
-    for (field, replacement, expected) in [("version", json!(2), ManifestError::UnsupportedVersion), ("sqlite_schema", json!(32), ManifestError::UnsupportedSchema), ("cas", json!("unknown"), ManifestError::UnknownCas)] {
+    for (field, replacement, expected) in [("version", json!(2), ManifestError::UnsupportedVersion), ("sqlite_schema", json!(33), ManifestError::UnsupportedSchema), ("cas", json!("unknown"), ManifestError::UnknownCas)] {
         let mut value = base.clone(); value[field] = replacement;
         assert_eq!(BackupManifest::parse_lab_json(&serde_json::to_vec(&value)?), Err(expected));
     }

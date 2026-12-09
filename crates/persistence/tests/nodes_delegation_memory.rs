@@ -252,8 +252,20 @@ async fn reservation_binds_exact_fan_in_and_revalidates_after_reopen()->TestResu
     assert!(db.list_resource_reservations(UID,"node",None,10).await?.records.iter().all(|l|l.released_ms.is_some()));
     let b=db.reserve_agent_attempt_with_inputs(UID,&s,&r,"b",&f,&p,"b1","l2",114,140,60,limits,inputs.digest).await?;
     db.close().await;let mut db=Instance::open(dir.path()).await?;
+    let filename=hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    let blob=dir.path().join("cas-v1/blobs").join(filename);
+    std::fs::write(&blob,b"tampered")?;
+    assert!(db.record_agent_started(UID,&s,&r,&b,&f,115).await.is_err());
+    assert_eq!(db.list_delegated_tasks(UID,&s,&r,0,10).await?.records[1].state,DelegatedState::Reserved);
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records.iter().any(|l|l.released_ms.is_none()));
+    std::fs::write(&blob,b"analysis")?;
     db.record_agent_started(UID,&s,&r,&b,&f,115).await?;
-    let h=db.record_agent_result(UID,&s,&r,&b,&f,&DelegatedResultDraft{artifact_id:"artifact-b".into(),tokens:6,release_evidence:H},"combined",116,physical_limits()).await?;
+    let result=DelegatedResultDraft{artifact_id:"artifact-b".into(),tokens:6,release_evidence:H};
+    std::fs::write(&blob,b"tampered")?;
+    assert!(db.record_agent_result(UID,&s,&r,&b,&f,&result,"combined",116,physical_limits()).await.is_err());
+    assert_eq!(db.list_delegated_tasks(UID,&s,&r,0,10).await?.records[1].state,DelegatedState::Running);
+    std::fs::write(&blob,b"analysis")?;
+    let h=db.record_agent_result(UID,&s,&r,&b,&f,&result,"combined",116,physical_limits()).await?;
     db.review_agent_result(UID,&s,&r,&b,&f,h,true,H,117).await?;
     assert_eq!(db.read_agent_result(UID,&s,&r,"b",h,true,100).await?.text(),"combined");
     db.close().await;Ok(())
