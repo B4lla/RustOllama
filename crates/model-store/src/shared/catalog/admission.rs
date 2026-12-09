@@ -101,7 +101,7 @@ async fn reviewed_pair(cas:&mut SharedCas,scope:&Scope,id:&str)->Result<ModelPai
 fn same_content(a:&ModelPair,b:&ModelPair)->bool{
     a.manifest_id==b.manifest_id&&a.weights==b.weights&&a.manifest==b.manifest
 }
-async fn stage_reference(cas:&mut SharedCas,scope:&Scope,key:&RefKey,payload:&Payload,at:u64,limits:Limits,source:impl Read,
+async fn stage_reference(cas:&mut SharedCas,scope:&Scope,key:&RefKey,payload:&Payload,at:u64,limits:Limits,transfer_credit:Option<&str>,source:impl Read,
     progress:impl FnMut(u64)->bool)->Result<Reference>{
     // Existing refs must match; never revive a retired key or overwrite a
     // conflicting payload. Reuse its original timestamp for idempotent retry.
@@ -109,7 +109,7 @@ async fn stage_reference(cas:&mut SharedCas,scope:&Scope,key:&RefKey,payload:&Pa
         Some(r) if r.retired_ms.is_none()&&r.payload==*payload&&r.created_ms<=at=>r.created_ms,
         Some(_)=>return Err(Error::Stale),None=>at,
     };
-    Ok(cas.put(scope,key,payload,created,limits,source,progress).await?.reference)
+    Ok(cas.put_inner(scope,key,payload,created,limits,None,transfer_credit,source,progress).await?.reference)
 }
 impl SharedCas{
     /// Empty native seed. Repeating the same creation returns the latest view;
@@ -135,8 +135,12 @@ impl SharedCas{
     /// admit a member, validate GGUF tensors, or claim publisher authenticity.
     /// On cancellation an earlier committed ref may remain, visible and retryable.
     pub async fn stage_catalog_model(&mut self,scope:&Scope,expected:&CatalogRevision,manifest_bytes:&[u8],weights:impl Read,
-        at:u64,limits:Limits,confirmed:bool,mut progress:impl FnMut(usize,u64)->bool)->Result<ModelPair>{
+        at:u64,limits:Limits,confirmed:bool,progress:impl FnMut(usize,u64)->bool)->Result<ModelPair>{
         if !confirmed{return Err(Error::State);}
+        self.stage_catalog_model_inner(scope,expected,manifest_bytes,weights,at,limits,None,progress).await
+    }
+    pub(in crate::shared) async fn stage_catalog_model_inner(&mut self,scope:&Scope,expected:&CatalogRevision,manifest_bytes:&[u8],weights:impl Read,
+        at:u64,limits:Limits,transfer_credit:Option<&str>,mut progress:impl FnMut(usize,u64)->bool)->Result<ModelPair>{
         let current=load(&mut self.conn,&scope.key()?).await?.ok_or(Error::Missing)?;
         if &current.revision()!=expected||at<current.last_ms{return Err(Error::Stale);}
         if manifest_bytes.is_empty()||manifest_bytes.len() as u64>crate::RECORD_MAX{return Err(Error::Limit);}
@@ -151,8 +155,8 @@ impl SharedCas{
         for (k,p) in [(&w,&wp),(&m,&mp)]{
             if let Some(r)=self.lookup(scope,k).await?{if r.retired_ms.is_some()||r.payload!=*p||r.created_ms>at{return Err(Error::Stale);}}
         }
-        stage_reference(self,scope,&w,&wp,at,limits,weights,|n|progress(0,n)).await?;
-        stage_reference(self,scope,&m,&mp,at,limits,manifest_bytes,|n|progress(1,n)).await?;
+        stage_reference(self,scope,&w,&wp,at,limits,transfer_credit,weights,|n|progress(0,n)).await?;
+        stage_reference(self,scope,&m,&mp,at,limits,transfer_credit,manifest_bytes,|n|progress(1,n)).await?;
         reviewed_pair(self,scope,&id).await
     }
     pub async fn shared_catalog_models(&mut self,scope:&Scope,expected:&CatalogRevision,after:Option<&str>,limit:u32)->Result<ModelPage>{
@@ -279,7 +283,7 @@ impl SharedCas{
             for (part,(key,payload)) in [(&w,&p.weights),(&m,&p.manifest)].into_iter().enumerate(){
                 if !progress(index*2+part,0){return Err(Error::Cancelled);}
                 let reader=self.read_verified(scope,key).await?;
-                stage_reference(dst,scope,key,payload,plan.recorded_ms,limits,reader,|n|progress(index*2+part,n)).await?;
+                stage_reference(dst,scope,key,payload,plan.recorded_ms,limits,None,reader,|n|progress(index*2+part,n)).await?;
             }
             pending.push(p.manifest_id.clone());
         }

@@ -680,3 +680,7 @@ D29/D30/D27/D28: ledger lab v8 sin secretos, HEAD con ETag fuerte y tamaño exac
 ## F03 — Gestor persistente de descargas (ADR-076)
 
 D29/D30/D27/D28: cola explícita por scope, prioridad 0–100, un claim por raíz, presupuesto futuro conservador 2×bytes+manifest menos partial observado; sólo coordinación de cola, otros escritores pueden consumir espacio. Retry 3 transitorios/no-progreso, 1s base y jitter host 0–1s; no retry automático de errores de I/O o integridad. Reconciliación explícita tras reinicio, no iniciar red ni publicar; worker sin daemon, caller dedicado. Pendiente política global de reservas y prioridades, cancelación fuera del hilo, auth/egress, retención/backups y runtime. A1–A5 intactos.
+
+## F03 — Coordinación, reconciliación y backup (ADR-077)
+
+D27/D28/D29/D30: preservar presupuestos de cola en escritores cooperantes de una raíz, crédito privado sólo para intento exacto; sin reserva OS, política global multivolumen ni protección frente a escritores externos. Partial sin ledger sólo descarte confirmado por fingerprint, desconocidos/recovery sin borrado automático. Backup local quiescente plaintext con consentimiento específico por export, incluye DB y blobs registrados no purgados, sin staging/leases/trabajos activos, restaura sólo raíz vacía. SHA-256 prueba integridad, no autenticidad. No reactivar routing ligado a path. Pendiente cifrado/backup live/incremental, identidad portátil, retención/reintroducción, reconciliación de nodos y política de volumen. A1–A5 intactos.

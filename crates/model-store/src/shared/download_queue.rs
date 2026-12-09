@@ -101,6 +101,9 @@ impl SharedCas{
     pub async fn download_job(&mut self,scope:&Scope,id:&str)->Result<DownloadJob>{
         load(&mut self.conn,&scope.key()?,id).await?.ok_or(Error::Missing)
     }
+    pub(super) async fn optional_download_job(&mut self,scope:&Scope,id:&str)->Result<Option<DownloadJob>>{
+        load(&mut self.conn,&scope.key()?,id).await
+    }
     async fn exact_job(&mut self,scope:&Scope,expected:&DownloadJob,at:u64)->Result<DownloadJob>{
         let j=self.download_job(scope,&expected.transfer_id).await?;
         if &j!=expected||at<j.updated_ms{return Err(Error::Stale);}Ok(j)
@@ -117,7 +120,12 @@ impl SharedCas{
     /// Whole-root operator-only accounting. Subtract observed partial from
     /// fixed peak budget; bytes already on disk are counted in staging.
     /// No promise against unrelated raw CAS writes or external disk usage.
-    pub async fn download_queue_usage(&mut self)->Result<QueueUsage>{
+    pub async fn download_queue_usage(&mut self)->Result<QueueUsage>{self.queue_usage_except(None).await}
+    pub(super) async fn queue_future_except(&mut self,exclude:Option<(&Scope,&str)>)->Result<u64>{
+        Ok(self.queue_usage_except(exclude).await?.reserved_future_bytes)
+    }
+    async fn queue_usage_except(&mut self,exclude:Option<(&Scope,&str)>)->Result<QueueUsage>{
+        let excluded=exclude.map(|(scope,id)|scope.key().map(|s|(s,id))).transpose()?;
         let rows:Vec<(String,String,i64)>=sqlx::query_as("SELECT scope,transfer_id,budget_bytes FROM cas_download_job
             WHERE state NOT IN ('published','cancelled') ORDER BY scope,transfer_id LIMIT 4097")
             .fetch_all(&mut self.conn).await.map_err(db)?;
@@ -128,6 +136,7 @@ impl SharedCas{
             let o=self.remote_transfer(&scope,id).await?;
             if unsigned(*b)?!=budget(o.transfer.plan.spec.bytes)?{return Err(Error::Integrity);}
             // Until reconciled, terminal transfer retains its job budget.
+            if excluded.as_ref().is_some_and(|(key,transfer)|key==s&&*transfer==id.as_str()){continue;}
             future=future.checked_add(unsigned(*b)?.checked_sub(o.partial_bytes).ok_or(Error::Integrity)?).ok_or(Error::Limit)?;
         }
         Ok(QueueUsage{jobs:rows.len() as u64,reserved_future_bytes:future,

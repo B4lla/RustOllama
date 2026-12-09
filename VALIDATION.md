@@ -48,6 +48,8 @@ F03 adquisición directa CAS (ADR-075): 5 pruebas Rust y 2 SQL independientes es
 
 F03 gestor persistente (ADR-076): 6 pruebas Rust y 3 SQL independientes escritas, no ejecutadas. SQLite lab v9; feature remote-worker-lab usa Tokio/reqwest existentes. F01/v12 intacto. Sin worker real ejecutado ni red.
 
+F03 coordinación y backup (ADR-077): 7 pruebas Rust nuevas escritas, no ejecutadas; esquema CAS lab v9 y F01/v12 intactos. Backup sólo quiescente local plaintext, sin prueba de restore/crash/ACL real.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

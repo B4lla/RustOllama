@@ -204,7 +204,7 @@ impl SharedCas{
             if fingerprint(&q,max)?!=o.old{return Err(Error::Integrity);}
             return Err(Error::State);
         }
-        let reserved=self.reservation_usage().await?.bytes;
+        let reserved=self.reservation_usage().await?.bytes.checked_add(self.queue_future_except(None).await?).ok_or(Error::Limit)?;
         let need=reserved.checked_add(o.payload.bytes).ok_or(Error::Limit)?;
         if limits.max_blob_bytes==0||limits.max_library_bytes==0||o.payload.bytes>limits.max_blob_bytes
             ||sum(disk_blobs(&self.root)?.values().copied())?.checked_add(staging_bytes(&self.root)?)

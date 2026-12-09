@@ -1221,6 +1221,126 @@ mod shared_cas_tests{
         assert_eq!(cas.download_queue_usage().await?.jobs,0);Ok(())
     }
 
+
+    #[tokio::test]
+    async fn storage_coordination_protects_queue_budget_from_raw_put_and_reserve()->Test{
+        let d=setup()?;let s=scope("a");let data=fixture("coordination");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?.transfer.id;
+        let j=cas.enqueue_download(&s,&id,10,3,caps(),true).await?;
+        let tight=CasLimits{max_blob_bytes:65536,max_library_bytes:j.budget_bytes,free_margin_bytes:0};
+        let k=key(Namespace::Attachment,"other");let p=payload(b"other");
+        assert!(matches!(cas.put(&s,&k,&p,4,tight,b"other".as_slice(), |_|true).await,Err(Error::Quota)));
+        assert!(matches!(cas.reserve(&s,&k,"res",&p,4,tight).await,Err(Error::Quota)));
+        let claim=cas.claim_download(&s,&j,&raw,review,4,tight).await?;
+        let response=transfer_response(200,data.len() as u64,None);
+        let progress=cas.receive_remote_transfer(&s,&id,&raw,review,tight,&claim.request,&response,data.as_slice(), |_|true).await?;
+        let j=cas.finish_download(&s,&claim,ai_model_store::shared::JobOutcome::Received(progress),5,0).await?;
+        assert_eq!(j.state,ai_model_store::shared::JobState::Ready);
+        let pair=cas.publish_remote_transfer(&s,&id,&raw,review,&v.revision,6,4096,tight,|_,_|true).await?;
+        assert_eq!(pair.weights.sha256,sha(&data));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn storage_coordination_enqueued_transfer_cannot_bypass_claim()->Test{
+        let d=setup()?;let s=scope("a");let data=fixture("coordination");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?.transfer.id;
+        let j=cas.enqueue_download(&s,&id,10,3,caps(),true).await?;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        assert!(matches!(cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&transfer_response(200,data.len() as u64,None),data.as_slice(), |_|true).await,Err(Error::Busy)));
+        let _claim=cas.claim_download(&s,&j,&raw,review,4,caps()).await?;
+        assert!(matches!(cas.abandon_remote_transfer(&s,&id,0,5,true).await,Err(Error::Busy)));Ok(())
+    }
+    #[tokio::test]
+    async fn storage_coordination_recovers_publication_without_recopy()->Test{
+        let d=setup()?;let s=scope("a");let data=fixture("recover");
+        let (p,raw,review)=remote_fixture(&data)?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let v=cas.create_shared_catalog(&s,1,true).await?;
+        let id=cas.prepare_remote_transfer(&s,&v.revision,&p,&raw,"mit",review,"first",2,caps()).await?.transfer.id;
+        let req=cas.remote_transfer_request(&s,&id,&raw,review,caps()).await?;
+        cas.receive_remote_transfer(&s,&id,&raw,review,caps(),&req,&transfer_response(200,data.len() as u64,None),data.as_slice(), |_|true).await?;
+        let empty=cas.preview_remote_publication(&s,&id,&raw,review,&v.revision,3,4096,|_,_|true).await?;
+        assert!(empty.weights.is_none()&&empty.manifest.is_none());
+        assert!(cas.reconcile_remote_publication(&s,&empty,&raw,review,4096,true,|_,_|true).await.is_err());
+        let meta=ai_gguf_format::read_metadata(data.as_slice(),4096)?;
+        let manifest=ai_model_store::Manifest{schema:1,blob_sha256:sha(&data),bytes:data.len() as u64,metadata:meta,
+            source:Some(format!("remote-plan:{}",p.plan_sha256)),matched_expected_checksum:true};
+        let m=serde_json::to_vec(&manifest)?;
+        let pair=cas.stage_catalog_model(&s,&v.revision,&m,data.as_slice(),3,caps(),true,|_,_|true).await?;
+        assert_eq!(pair.manifest_id,empty.manifest_id);
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        let now=cas.preview_remote_publication(&s,&id,&raw,review,&v.revision,4,4096,|_,_|true).await?;
+        assert!(now.weights.is_some()&&now.manifest.is_some());
+        assert!(cas.reconcile_remote_publication(&s,&empty,&raw,review,4096,true,|_,_|true).await.is_err());
+        let o=cas.reconcile_remote_publication(&s,&now,&raw,review,4096,true,|_,_|true).await?;
+        assert_eq!(o.transfer.manifest_id,Some(pair.manifest_id));assert_eq!(cas.shared_catalog(&s).await?,v);Ok(())
+    }
+    #[tokio::test]
+    async fn storage_coordination_staging_review_exact_orphan_discard()->Test{
+        use ai_model_store::shared::StagingKind;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let name=format!("remote-{}.partial","a".repeat(64));
+        let path=d.path().join("staging").join(&name);
+        fs::write(&path,b"orphan")?;fs::write(d.path().join("staging").join("unknown"),b"temp")?;
+        let review=cas.review_staging(100,|_,_|true).await?;
+        assert_eq!(review.untracked_bytes,10);assert!(!review.deletion_authorized);
+        let p=review.entries.iter().find(|e|e.name==name).ok_or("entry")?;
+        assert_eq!(p.kind,StagingKind::UntrackedPartial);
+        assert!(cas.discard_untracked_partial(p,false, |_|true).await.is_err());
+        fs::write(&path,b"change")?;
+        assert!(cas.discard_untracked_partial(p,true, |_|true).await.is_err());
+        fs::write(&path,b"orphan")?;
+        cas.discard_untracked_partial(p,true, |_|true).await?;
+        assert!(!path.exists());assert!(d.path().join("staging").join("unknown").exists());Ok(())
+    }
+    #[tokio::test]
+    async fn storage_backup_roundtrip_preserves_scope_refs_and_catalog()->Test{
+        let d=setup()?;let b=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let (v,pair)=routed_catalog(&mut cas,&s,b"fixture").await?;
+        let plan=cas.preview_backup(5,16*1024*1024,|_,_|true).await?;
+        assert!(plan.plaintext);assert!(!plan.routing_reactivated);
+        assert!(cas.export_backup(b.path(),&plan,16*1024*1024,0,false,|_,_|true).await.is_err());
+        let receipt=cas.export_backup(b.path(),&plan,16*1024*1024,0,true,|_,_|true).await?;
+        assert_eq!(SharedCas::verify_backup(b.path(),16*1024*1024,|_,_|true).await?,receipt);
+        let mut restored=SharedCas::restore_backup(b.path(),target.path(),&plan.plan_sha256,16*1024*1024,0,true,|_,_|true).await?;
+        assert_eq!(restored.shared_catalog(&s).await?,v);
+        let key=key(Namespace::Model,&pair.manifest_id);
+        let mut bytes=Vec::new();restored.read_verified(&s,&key).await?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes,b"fixture");assert!(restored.read_verified(&scope("wrong"),&key).await.is_err());
+        assert_eq!(cas.shared_catalog(&s).await?,v);Ok(())
+    }
+    #[tokio::test]
+    async fn storage_backup_blocks_busy_root_and_corrupted_bundle()->Test{
+        let d=setup()?;let b=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let (_v,pair)=routed_catalog(&mut cas,&s,b"fixture").await?;
+        let k=key(Namespace::Model,&pair.manifest_id);
+        let lease=cas.acquire(&s,&k,"busy",5).await?;
+        assert!(matches!(cas.preview_backup(6,16*1024*1024,|_,_|true).await,Err(Error::Busy)));
+        cas.release(&s,&lease,6,true).await?;
+        let plan=cas.preview_backup(7,16*1024*1024,|_,_|true).await?;
+        cas.export_backup(b.path(),&plan,16*1024*1024,0,true,|_,_|true).await?;
+        let h=&pair.weights.sha256;
+        fs::write(b.path().join("blobs").join(&h[..2]).join(h),b"corrupt")?;
+        assert!(SharedCas::verify_backup(b.path(),16*1024*1024,|_,_|true).await.is_err());
+        assert!(SharedCas::restore_backup(b.path(),target.path(),&plan.plan_sha256,16*1024*1024,0,true,|_,_|true).await.is_err());
+        assert!(!target.path().join("index.sqlite").exists());Ok(())
+    }
+    #[tokio::test]
+    async fn storage_backup_rejects_stale_plan_and_even_empty_staging()->Test{
+        let d=setup()?;let b=setup()?;let s=scope("a");let mut cas=SharedCas::initialize(d.path()).await?;
+        let plan=cas.preview_backup(1,16*1024*1024,|_,_|true).await?;
+        cas.put(&s,&key(Namespace::Attachment,"new"),&payload(b"new"),2,caps(),b"new".as_slice(), |_|true).await?;
+        assert!(matches!(cas.export_backup(b.path(),&plan,16*1024*1024,0,true,|_,_|true).await,Err(Error::Stale)));
+        assert!(!b.path().join("manifest.json").exists());
+        fs::write(d.path().join("staging").join("empty"),b"")?;
+        assert!(matches!(cas.preview_backup(3,16*1024*1024,|_,_|true).await,Err(Error::Busy)));Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

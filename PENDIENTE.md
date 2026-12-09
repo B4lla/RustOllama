@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 coordinación de capacidad, reconciliación y backup quiescente (ADR-077): presupuestos de cola incluidos en put/reserve/repair/transfer, crédito interno exact-scope/intento para publicación, guard de claim, revisión y cierre de publicaciones completas sin recopy, inventario staging y descarte explícito de partial no registrado, backup local plaintext verificable y restore a raíz vacía. 7 Rust escritas, no ejecutadas; CAS lab v9 sin nueva migración.
+- [ ] F03 residual: reserva física/volumen y límites compartidos entre roots/procesos no cooperantes, cleanup de temporales/recovery y política de retención histórica, backups cifrados/incrementales y reconciliación entre nodos, integración daemon/runtime/identidad/auth/egress OS, gates de producto. Ver `docs/evidence/f03-storage-backup/closure.md`.
+
 - [x] F03 gestor persistente de descargas (ADR-076): SQLite lab v9, cola por scope/prioridad, presupuesto lógico persistente, claim único por raíz y revisión, estados pausa/retry/ready/blocked/cancel, backoff persistente, recuperación explícita de claims y cierre, worker HTTPS de un paso opt-in en hilo dedicado. 6 Rust y 3 SQL escritas, no ejecutadas.
 - [ ] F03 residual: reservas físicas y coordinación de todos los escritores CAS, control de worker/daemon y cancelación fuera del hilo, reconciliación de parciales huérfanos y staged refs, auth/egress OS, pruebas servidor y crash, retención/backups y runtime/gates. Ver `docs/evidence/f03-download-queue/closure.md`.
 

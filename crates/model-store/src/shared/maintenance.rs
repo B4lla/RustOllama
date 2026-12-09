@@ -65,7 +65,7 @@ impl SharedCas{
         let used:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_reservation WHERE scope=? AND id=?)")
             .bind(&scope_key).bind(reservation_id).fetch_one(&mut self.conn).await.map_err(db)?;
         if used!=0{return Err(Error::Exists);}
-        let active=self.reservation_usage().await?.bytes;
+        let active=self.reservation_usage().await?.bytes.checked_add(self.queue_future_except(None).await?).ok_or(Error::Limit)?;
         let need=active.checked_add(payload.bytes).ok_or(Error::Limit)?;
         let physical=sum(disk_blobs(&self.root)?.values().copied())?;
         if limits.max_blob_bytes==0||limits.max_library_bytes==0||payload.bytes>limits.max_blob_bytes
@@ -78,7 +78,7 @@ impl SharedCas{
     }
     pub async fn reserved_put(&mut self,scope:&Scope,res:&Reservation,now_ms:u64,limits:Limits,source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
         if self.active_reservation(scope,&res.key).await?.as_ref()!=Some(res){return Err(Error::Stale);}
-        self.put_inner(scope,&res.key,&res.payload,now_ms,limits,Some(res),source,progress).await
+        self.put_inner(scope,&res.key,&res.payload,now_ms,limits,Some(res),None,source,progress).await
     }
     /// Cancel only the exact active reservation. Nothing is physically removed.
     pub async fn cancel_reservation(&mut self,scope:&Scope,res:&Reservation,now_ms:u64,confirmed:bool)->Result<()>{

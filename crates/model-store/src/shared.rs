@@ -14,6 +14,8 @@ mod recovery;
 mod catalog;
 mod transfer;
 mod download_queue;
+mod backup;
+mod staging_review;
 #[cfg(feature="remote-worker-lab")]
 pub mod download_worker;
 pub use recovery::{Operation,OperationKind,Phase,RecoveryPage};
@@ -23,7 +25,9 @@ pub use catalog::{CatalogActivation,CatalogRevision,SharedCatalogView,SharedCata
 pub use catalog::admission::{AdmissionPlan,ModelPair,ModelPage,MergePlan,MergeCollision,CollisionKind};
 pub use catalog::reconciliation::{MetadataChoice,MetadataKind,MetadataAction,MetadataDecision,MetadataPlan,MetadataReceipt};
 pub use catalog::routing::{LibraryEndpoint,LibrarySelection,SelectionPlan,SelectionAction};
-pub use transfer::{RemoteTransfer,TransferPhase,RemoteTransferPage,TransferObservation};
+pub use transfer::{RemoteTransfer,TransferPhase,RemoteTransferPage,TransferObservation,PublicationReview};
+pub use backup::{BackupPlan,BackupReceipt};
+pub use staging_review::{StagingKind,StagingEntry,StagingReview};
 pub use download_queue::{DownloadJob,JobState,JobOutcome,JobClaim,QueueUsage,JobPage,JobControl};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");
@@ -429,10 +433,10 @@ impl SharedCas{
     /// Crash after publish leaves an unregistered file, never a dangling ref.
     pub async fn put(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64,limits:Limits,
         source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
-        self.put_inner(scope,key,payload,created_ms,limits,None,source,progress).await
+        self.put_inner(scope,key,payload,created_ms,limits,None,None,source,progress).await
     }
     async fn put_inner(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64,limits:Limits,
-        reservation:Option<&Reservation>,source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
+        reservation:Option<&Reservation>,transfer_credit:Option<&str>,source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
         let scope_key=scope.key()?;key.validate()?;payload.validate()?;let created=number(created_ms)?;
         self.require_recovery_idle(&payload.sha256).await?;
         let active=self.active_reservation(scope,key).await?;
@@ -440,7 +444,8 @@ impl SharedCas{
         if let Some(res)=reservation{
             if &res.payload!=payload||created_ms<res.created_ms{return Err(Error::Stale);}
         }
-        let reserved=self.reservation_usage().await?.bytes.checked_sub(reservation.map_or(0,|r|r.payload.bytes)).ok_or(Error::Integrity)?;
+        let reserved=self.reservation_usage().await?.bytes.checked_sub(reservation.map_or(0,|r|r.payload.bytes)).ok_or(Error::Integrity)?
+            .checked_add(self.queue_future_except(transfer_credit.map(|id|(scope,id))).await?).ok_or(Error::Limit)?;
         if limits.max_blob_bytes==0||limits.max_library_bytes==0||payload.bytes>limits.max_blob_bytes{return Err(Error::Quota);}
         let prior=self.lookup(scope,key).await?;
         if let Some(r)=&prior{
