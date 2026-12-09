@@ -20,3 +20,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 17 tests escritos (12 + 3 + 2), no ejecutados por ausencia de Cargo. No se conectan cuentas, no se realizan llamadas de red, no se inicia MCP ni se modifica SQLite. El catálogo no está persistido, la UI, instalación real, rollback de paquetes, skills/extensiones y ajustes restantes están pendientes.
+
+## Gate de invocación F17b (sin transporte)
+
+`connectors::invocation::Gate` une preflight F17 y handle/schema F10, scope, epoch, run, secuencia de llamada, revisión, cuenta/target/env/manifest/policy, args canónicos y deadline. A3 Ask incluso lecturas: Policy::Ask exacto + Approval válido y consumible; Allow no autoriza. `dispatch` devuelve ticket lineal y args para futuro adapter, no ejecuta. `revalidate` antes de efectos host; cambios de exposure/target/policy, timeout o interrupt durante efecto => Unknown. `finish` sólo con outcome terminal verificado por host y efectos resueltos, conserva metadata y hash de output <=256 KiB, no logs ni secretos. `reconcile` explícito nunca convierte ambigüedad en éxito ni repite acción. Una llamada activa, 128 intentos por gate, 60s TTL candidato. No autentica ni persiste, no cierra carreras con transporte ni impone permisos OS. Debe integrarse con journal, vault, proxy y revocación real. No se conectó ningún proveedor.
+
+```sh
+cargo test --locked -p ai-tool-broker --test invocation --test toolset --test connectors
+cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
+```
+
+Endurecimiento: incarnaciones locales monotónicas de ToolRegistry y Gate, ligadas a handles/snapshots/fingerprint (no durables), rechazo de reconstrucciones con misma revisión; preview exacto de binding/descriptor/args antes de aprobación; TTL limitado también por catálogo. Tres pruebas adicionales escritas, no ejecutadas. El host debe impedir múltiples gates para una misma ejecución real y persistir la identidad antes de dispatch; no hay garantía de exclusión ni anti-replay tras reinicio.

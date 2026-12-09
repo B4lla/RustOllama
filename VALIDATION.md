@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+F10b/F17b invocation: 15 pruebas Rust escritas, no ejecutadas. Dos aristas Cargo locales al workspace serde/serde_json ya fijados; lockfile no resuelto. Subconjunto de schema, snapshots y gate Ask puros; no OAuth, MCP, transporte, credenciales, ejecución ni autorización física. Ver `docs/evidence/f10b-f17-invocation/closure.md`.
+
+Endurecimiento: incarnaciones locales monotónicas de ToolRegistry y Gate, ligadas a handles/snapshots/fingerprint (no durables), rechazo de reconstrucciones con misma revisión; preview exacto de binding/descriptor/args antes de aprobación; TTL limitado también por catálogo. Tres pruebas adicionales escritas, no ejecutadas. El host debe impedir múltiples gates para una misma ejecución real y persistir la identidad antes de dispatch; no hay garantía de exclusión ni anti-replay tras reinicio.
