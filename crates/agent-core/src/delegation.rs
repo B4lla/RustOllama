@@ -1,5 +1,6 @@
 //! F15 laboratory, single supervisor, no I/O. Host must authenticate callers,
 //! enforce F05 and isolate worktrees. IDs and evidence are correlation only.
+pub mod orchestration;
 use crate::{Revision, tools::ToolKind};
 use ai_domain::{EvidenceId, RunId};
 use ai_tool_broker::Scope;

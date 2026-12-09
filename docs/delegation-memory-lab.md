@@ -27,3 +27,12 @@ cargo test --workspace --locked
 ## Pendiente
 
 Integrar runner local/mock y harness real, budgets en ejecución, autorización dinámica y verificación; modelo pequeño real y evidencia. F15a scheduler/leases y F19b ejecución remota real, F15b routing, F15c gateway autorizado, F15d orquestación/preguntas/contexto; worktrees, conflictos, persistencia, memoria con consentimiento durable, UI y pruebas de seguridad. D115–D123. No se ha ejecutado inferencia, no se ha conectado proveedor ni transferido información.
+
+## Coordinador F15a y selección F15b
+
+`delegation::orchestration::Coordinator` encapsula DAG vacío. `submit_batch` admite tareas en orden de dependencias y revierte todas las altas del batch si falla. `plan` filtra candidatos host por modelo exacto del agente, policy/quality, snapshot, contexto, herramientas, freshness, capacidad y tiempo total estimado; remote-first y fallback local explícito, principal protegido, manual sin fallback. No selecciona cloud ni calcula RAM compartida. `start` recalcula plan, exige reserva externa exacta, fence único y confirmación; si falla, host debe reconciliar/release la reserva externa. No inicia modelo. `revalidate/expire/lost/cancel_all` retienen slots y devuelven intents/rechazos, no señales. `report/confirm_stop` requieren release físico y efectos resueltos; resultado sólo del run activo, sin replay. Artefactos y evidence únicos y acotados, patch sólo IsolatedWrite. `review` exige confirmación y referencias exactas; `aggregate` sólo accepted y snapshot común, no inyecta resúmenes ni fusiona patches. El host autentica datos y evidencia. Ver ADR y evidencia. Sin integración de ledger ni autoridad real.
+
+```sh
+cargo test --locked -p ai-agent-core --test orchestration --test delegation
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```
