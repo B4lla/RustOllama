@@ -1465,6 +1465,70 @@ mod shared_cas_tests{
         assert!(cas.snapshots(&scope("a"),None,10).await?.snapshots.is_empty());Ok(())
     }
 
+
+    #[tokio::test]
+    async fn storage_full_guard_rejects_later_retirement_and_allows_exact_restore()->Test{
+        let d=setup()?;let b=setup()?;let target=setup()?;let blocked=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let k=key(Namespace::Attachment,"a");let p=payload(b"fixture");
+        cas.put(&s,&k,&p,1,caps(),b"fixture".as_slice(), |_|true).await?;
+        let plan=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        cas.export_backup(b.path(),&plan,32*1024*1024,0,true,|_,_|true).await?;
+        let review=cas.preview_full_restore_against(b.path(),32*1024*1024,|_,_|true).await?;
+        let mut restored=cas.restore_full_against(b.path(),target.path(),&review,32*1024*1024,0,true,|_,_|true).await?;
+        let mut bytes=Vec::new();restored.read_verified(&s,&k).await?.read_to_end(&mut bytes)?;assert_eq!(bytes,b"fixture");
+        cas.retire(&s,&k,&p,3,true).await?;
+        assert!(cas.restore_full_against(b.path(),blocked.path(),&review,32*1024*1024,0,true,|_,_|true).await.is_err());
+        assert!(!blocked.path().join("index.sqlite").exists());Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_encrypted_roundtrip_and_private_key_selection()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let d=setup()?;let b=setup()?;let scratch=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let k=key(Namespace::Attachment,"a");let data=b"encrypted fixture";let p=payload(data);
+        cas.put(&s,&k,&p,1,caps(),data.as_slice(), |_|true).await?;
+        let plan=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        let key=BackupKey::from_key_material("key-1",Zeroizing::new([7;32]))?;
+        assert!(cas.export_encrypted_backup(b.path(),&plan,&key,32*1024*1024,0,false,|_,_|true).await.is_err());
+        let report=cas.export_encrypted_backup(b.path(),&plan,&key,32*1024*1024,0,true,|_,_|true).await?;
+        assert!(report.authenticated_frames&&report.sqlite_semantics_checked);assert!(!b.path().join("index.sqlite").exists());
+        assert!(!b.path().join("manifest.json").exists());
+        let wrong=BackupKey::from_key_material("key-1",Zeroizing::new([8;32]))?;
+        assert!(SharedCas::verify_encrypted_backup(b.path(),&wrong,32*1024*1024,|_,_|true).is_err());
+        let observed=SharedCas::verify_encrypted_backup(b.path(),&key,32*1024*1024,|_,_|true)?;
+        assert_eq!(report.bundle_id,observed.bundle_id);assert!(!observed.sqlite_semantics_checked);
+        assert!(cas.preview_encrypted_restore_against(b.path(),scratch.path(),&key,32*1024*1024,false,|_,_|true).await.is_err());
+        let review=cas.preview_encrypted_restore_against(b.path(),scratch.path(),&key,32*1024*1024,true,|_,_|true).await?;
+        assert!(review.authority.known_tombstones_preserved);
+        let mut restored=cas.restore_encrypted_against(b.path(),target.path(),&key,&review,32*1024*1024,0,true,|_,_|true).await?;
+        let mut bytes=Vec::new();restored.read_verified(&s,&k).await?.read_to_end(&mut bytes)?;assert_eq!(bytes,data);
+        assert!(!review.backup.routing_reactivated);Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_encrypted_rejects_swapped_objects_and_stale_authority()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let d=setup()?;let b=setup()?;let scratch=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let k=key(Namespace::Attachment,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        let key=BackupKey::from_key_material("key-1",Zeroizing::new([7;32]))?;
+        let plan=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        cas.export_encrypted_backup(b.path(),&plan,&key,32*1024*1024,0,true,|_,_|true).await?;
+        let review=cas.preview_encrypted_restore_against(b.path(),scratch.path(),&key,32*1024*1024,true,|_,_|true).await?;
+        cas.retire(&s,&k,&p,3,true).await?;
+        assert!(cas.restore_encrypted_against(b.path(),target.path(),&key,&review,32*1024*1024,0,true,|_,_|true).await.is_err());
+        assert!(!target.path().join("index.sqlite").exists());
+        let a=b.path().join("object-00000.enc");let z=b.path().join("object-00001.enc");
+        let original=fs::read(&z)?;fs::copy(&a,&z)?;
+        assert!(SharedCas::verify_encrypted_backup(b.path(),&key,32*1024*1024,|_,_|true).is_err());
+        fs::write(&z,&original)?;
+        let mut tampered=original;tampered[35]^=1;fs::write(&z,tampered)?;
+        assert!(SharedCas::verify_encrypted_backup(b.path(),&key,32*1024*1024,|_,_|true).is_err());Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

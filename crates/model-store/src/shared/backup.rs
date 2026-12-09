@@ -9,6 +9,9 @@ use tempfile::NamedTempFile;
 
 const VERSION:u32=1;
 pub(super) mod incremental;
+pub(super) mod schedule;
+#[cfg(feature="encrypted-backup-lab")]
+pub(super) mod sealed;
 const SCHEMA_VERSION:i64=10;
 const MAX_MANIFEST:u64=4*1024*1024;
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]

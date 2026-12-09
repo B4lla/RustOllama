@@ -44,7 +44,7 @@ fn derive(base:&BackupPlan,current:&BackupPlan,max_bytes:u64)->Result<Incrementa
     p.plan_sha256=delta_hash(&p)?;Ok(p)
 }
 fn delta_receipt(p:IncrementalPlan)->IncrementalReceipt{IncrementalReceipt{plan:p,source_retained:true,base_required:true,routing_reactivated:false}}
-async fn readonly(path:&Path)->Result<SqliteConnection>{
+pub(super) async fn readonly(path:&Path)->Result<SqliteConnection>{
     existing(path)?;
     SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true).create_if_missing(false).foreign_keys(true)).await.map_err(db)
 }
@@ -94,7 +94,7 @@ async fn tombstones(authority:&mut SqliteConnection,candidate:&mut SqliteConnect
         if found==0{conflicts.push(RestoreConflict::PurgeTombstoneMissing{sha256:sha});}
     }Ok(conflicts)
 }
-async fn review_restore(authority:&mut SharedCas,candidate:&Path,version:i64,backup_sha:&str,mut progress:impl FnMut(u64)->bool)->Result<RestoreReview>{
+pub(super) async fn review_restore(authority:&mut SharedCas,candidate:&Path,version:i64,backup_sha:&str,mut progress:impl FnMut(u64)->bool)->Result<RestoreReview>{
     require_id(backup_sha)?;
     // Authority may have active jobs/leases but must be a cooperating locked
     // valid root. No claim that it contains all deletions across all nodes.
@@ -160,6 +160,30 @@ impl SharedCas{
         let (root,_l)=lock(bundle)?;separate(&self.root,&root)?;
         let p=verify_locked(&root,max_bytes,&mut progress).await?;
         review_restore(self,&root.join("index.sqlite"),p.schema_version,&p.plan_sha256,|n|progress(0,n)).await
+    }
+    /// Guarded full restore with authority and source locks held through
+    /// publication. Legacy archive-only restore is not a product activation.
+    pub async fn restore_full_against(&mut self,bundle:&Path,destination:&Path,expected:&RestoreReview,max_bytes:u64,margin:u64,
+        confirmed:bool,mut progress:impl FnMut(usize,u64)->bool)->Result<Self>{
+        if !confirmed||!expected.known_tombstones_preserved{return Err(Error::State);}
+        private_dir(bundle)?;private_dir(destination)?;
+        let src=bundle.canonicalize()?;let dst=destination.canonicalize()?;
+        separate(&self.root,&src)?;separate(&self.root,&dst)?;separate(&src,&dst)?;
+        let (src,_sl)=lock(&src)?;let (dst,dest_lock)=lock(&dst)?;empty_locked(&dst)?;
+        let p=verify_locked(&src,max_bytes,&mut progress).await?;
+        if p.schema_version!=SCHEMA_VERSION{return Err(Error::Schema);}
+        let fresh=review_restore(self,&src.join("index.sqlite"),p.schema_version,&p.plan_sha256,|n|progress(0,n)).await?;
+        if &fresh!=expected||!fresh.known_tombstones_preserved{return Err(Error::Stale);}
+        capacity(&dst,&p,margin)?;ensure_dir(&dst.join("blobs"))?;ensure_dir(&dst.join("staging"))?;
+        for (i,b) in p.blobs.iter().enumerate(){
+            copy_exact(&blob_path(&src,&b.sha256)?,&create_blob_dir(&dst,&b.sha256)?,b,|n|progress(i+1,n))?;
+        }
+        #[cfg(unix)]{File::open(dst.join("blobs"))?.sync_all()?;File::open(&dst)?.sync_all()?;}
+        copy_exact(&src.join("index.sqlite"),&dst.join("index.sqlite"),&p.database,|n|progress(0,n))?;
+        let mut conn=connect(&dst).await?;
+        quiescent(&mut conn,SCHEMA_VERSION).await?;
+        if expected_blobs(&mut conn,&dst).await?!=p.blobs{return Err(Error::Integrity);}
+        Ok(Self{_lock:dest_lock,root:dst,conn})
     }
     pub async fn preview_incremental_restore_against(&mut self,base:&Path,delta:&Path,max_bytes:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<RestoreReview>{
         private_dir(base)?;private_dir(delta)?;

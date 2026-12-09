@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 backup completo cifrado y restauración guardada (ADR-079): feature opt-in XChaCha20-Poly1305 por frames, manifest/DB/blobs cifrados directamente, key material externo zeroizado, verificación autenticada y revisión/restauración full contra tombstones, decisión de slot diario UTC sin daemon. 8 pruebas Rust escritas, no ejecutadas; CAS lab v10 intacto.
+- [ ] F03 residual: cifrado diferencial, custodia durable de claves OS/broker, rotación y revocación verificadas, integración scheduler y retención, crash/ACL y scratch plaintext, autoridad distribuida de tombstones, política de liberación de catálogo, identidad/autenticación, leases físicas y gates. Ver `docs/evidence/f03-encrypted-backup/closure.md`.
+
 - [x] F03 snapshots, backup diferencial y retención (ADR-078): SQLite lab v10, snapshots exact-scope de refs verificadas con protección/release y journal, diferencial de DB completa + blobs nuevos contra base full verificada, restore diferencial a raíz vacía con revisión de tombstones de autoridad/base, propuesta de rotación 7 días/4 semanas UTC y protección de dependencias. 6 Rust y 2 SQL escritas, no ejecutadas.
 - [ ] F03 residual: cifrado obligatorio de producto y backup programado, reconciliación autoritativa de tombstones entre nodos, restore full guardado/integración de política (API full anterior sólo archivo aislado), política de liberación de miembros de catálogo, identidad/autenticación, leases físicas, daemon/runtime, validación de gates. Ver `docs/evidence/f03-snapshots-incremental/closure.md`.
 

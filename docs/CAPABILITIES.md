@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Backup cifrado F03 (laboratorio) | Full streaming AEAD, manifest cifrado, clave externa, restore full guardado y slot diario puro | 8 Rust escritas, no ejecutadas; sin custodia OS, diferencial cifrado, programación real ni autoridad distribuida |
 | Snapshots y backup diferencial F03 (laboratorio) | Protección de referencias y release, delta con base verificada, preview tombstones, restore diferencial guardado, propuesta de rotación con bases protegidas | 8 pruebas escritas, no ejecutadas; sin cifrado, borrado automático, replicación de nodos ni producto |
 | Coordinación CAS y backup F03 (laboratorio) | Presupuestos entre escritores cooperantes, reconciliación de publicación, revisión de staging, backup quiescente y restore verificado a raíz vacía | 8 Rust escritas, no ejecutadas; sin reserva física, cifrado, backup live, runtime ni gates |
 | Gestor de descargas F03 (laboratorio) | Cola persistente, presupuesto lógico, claim/revisión, pausa/retry/cancel/reconcile, worker HTTPS one-step opt-in | 9 pruebas escritas, no ejecutadas; sin daemon, reservas físicas, auth o integración de producto |

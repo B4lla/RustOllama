@@ -28,6 +28,9 @@ pub use catalog::reconciliation::{MetadataChoice,MetadataKind,MetadataAction,Met
 pub use catalog::routing::{LibraryEndpoint,LibrarySelection,SelectionPlan,SelectionAction};
 pub use transfer::{RemoteTransfer,TransferPhase,RemoteTransferPage,TransferObservation,PublicationReview};
 pub use backup::{BackupPlan,BackupReceipt};
+pub use backup::schedule::{BackupSchedule,BackupDue,backup_due};
+#[cfg(feature="encrypted-backup-lab")]
+pub use backup::sealed::{BackupKey,EncryptedBackup,EncryptedRestoreReview};
 pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict,RestoreReview,RetentionEntry,RetentionPlan,retention_preview};
 pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};
 pub use staging_review::{StagingKind,StagingEntry,StagingReview};

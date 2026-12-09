@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-079, F03 laboratorio sin ejecución:** backup full cifrado directamente por frames XChaCha20-Poly1305, manifest/DB/blobs autenticados, key material externo, restore full guardado y revisión de tombstones, cálculo de slot diario. Sin custodia OS ni scheduler/backup diferencial cifrado. Ver `docs/evidence/f03-encrypted-backup/closure.md`.
+
 - **ADR-078, F03 laboratorio sin ejecución:** SQLite CAS aislado v10, snapshots protegidos/release explícito, backup diferencial con base completa, revisión de tombstones y restore diferencial guardado, propuesta de rotación con dependencias. Sin cifrado ni replicación real. Ver `docs/evidence/f03-snapshots-incremental/closure.md`.
 
 - **ADR-077, F03 laboratorio sin ejecución:** coordinación de presupuestos entre escritores CAS, guard de claim, revisión y reconciliación de publicaciones interrumpidas, inventario de staging y descarte confirmado de parciales no registrados, backup quiescente verificable y restore a raíz vacía. CAS v9 sin nueva migración. Ver `docs/evidence/f03-storage-backup/closure.md`.
