@@ -54,3 +54,5 @@ Las pruebas cubren orden, rechazo de schema/rutas, canonicalización, permisos, 
 cargo test --locked -p ai-agent-core --test questions --test harness
 cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ```
+
+Endurecimiento: revisión de delegación ligada al SHA-256 exacto de Question (incluye texto/opciones/recomendación), selector de recursos exige OptionItem completo igual a catálogo host, key incorpora SHA-256 de spec tipada. El límite de 32 ediciones permite un submit final sin ediciones si todos required ya están completos. Tres pruebas adicionales escritas, no ejecutadas; hashes no autentican ni sustituyen grants.

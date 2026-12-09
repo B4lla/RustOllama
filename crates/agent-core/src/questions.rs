@@ -6,6 +6,7 @@ use crate::{Harness,Revision,Usage,Failure,Error as HarnessError};
 use ai_domain::{EvidenceId,OwnerId,RunId,RunState};
 use ai_tool_broker::Scope;
 use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
 
 const MAX_WIRE:usize=32*1024;
@@ -69,8 +70,9 @@ pub struct Spec { pub version:u32,pub reason:String,pub questions:Vec<Question> 
 /// cannot authorize arbitrary paths/models/nodes or deem its own question safe.
 #[derive(Debug,Default)]
 pub struct ReviewPolicy {
-    pub resources:BTreeMap<Resource,BTreeSet<String>>,
-    pub delegable:BTreeSet<String>,
+    pub resources:BTreeMap<Resource,BTreeMap<String,OptionItem>>,
+    /// Exact reviewed question fingerprints, not blanket permission by ID.
+    pub delegable:BTreeMap<String,Revision>,
 }
 impl Kind {
     fn options(&self)->Option<&[OptionItem]> {
@@ -92,7 +94,7 @@ impl Kind {
                 if !id(&o.id)||!text(&o.label,256)||o.description.as_ref().is_some_and(|s|!text(s,512))
                     ||!seen.insert(o.id.as_str()) { return Err(Error::Invalid); }
                 if let Some(resource)=self.resource() {
-                    if !policy.resources.get(&resource).is_some_and(|ids|ids.contains(&o.id)) {
+                    if policy.resources.get(&resource).and_then(|items|items.get(&o.id))!=Some(o) {
                         return Err(Error::Denied);
                     }
                 }
@@ -134,7 +136,7 @@ impl Spec {
         for q in &spec.questions {
             if !id(&q.id)||!ids.insert(q.id.as_str())||!text(&q.prompt,1024) { return Err(Error::Invalid); }
             q.kind.validate(policy)?;
-            if q.allow_delegate && (!policy.delegable.contains(&q.id)
+            if q.allow_delegate && (policy.delegable.get(&q.id)!=Some(&q.fingerprint()?)
                 ||!matches!(q.kind,Kind::Single{..}|Kind::Boolean)) { return Err(Error::Denied); }
             if let Some(r)=&q.recommendation {
                 if !text(&r.reason,512)||!q.kind.accepts(&r.value) { return Err(Error::Invalid); }
@@ -144,6 +146,14 @@ impl Spec {
     }
 }
 impl Question {
+    /// Version-local digest of all typed presentation and constraints.
+    /// A host reviews this exact question before enabling delegation.
+    pub fn fingerprint(&self)->Result<Revision,Error> {
+        let bytes=serde_json::to_vec(self).map_err(|_|Error::Invalid)?;
+        if bytes.len()>MAX_WIRE { return Err(Error::Limit); }
+        let mut h=Sha256::new();h.update(b"rustollama-question-v1\0");h.update(bytes);
+        Ok(h.finalize().into())
+    }
     fn accepts(&self,value:&Value)->bool {
         match value { Value::Delegate=>self.allow_delegate,_=>self.kind.accepts(value) }
     }
@@ -170,7 +180,7 @@ impl Context {
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Key {
     pub scope:Scope,pub run:RunId,pub turn:u32,pub revision:Revision,
-    pub policy_revision:Revision,pub incarnation:u64,
+    pub policy_revision:Revision,pub spec_sha256:Revision,pub incarnation:u64,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Status { Pending,Answered,Resumed,Cancelled,Expired,Invalidated,Failed }
@@ -252,7 +262,9 @@ impl Gate {
         }
         if a.used_keys.contains(&update.idempotency_key)||update.expected_version!=a.version { return Err(Error::Stale); }
         if a.status!=Status::Pending { return Err(Error::State); }
-        if a.used_keys.len()>=MAX_EDITS { return Err(Error::Limit); }
+        if a.used_keys.len()>=MAX_EDITS && !(a.used_keys.len()==MAX_EDITS&&update.submit&&update.edits.is_empty()) {
+            return Err(Error::Limit);
+        }
         if update.edits.is_empty()&&!update.submit { return Err(Error::Invalid); }
         let mut seen=BTreeSet::new();
         let mut next=a.values.clone();
@@ -328,8 +340,10 @@ impl Harness {
         let expires_ms=elapsed_ms.checked_add(context.ttl_ms).ok_or(Error::Limit)?.min(self.limits.deadline_ms);
         let incarnation=NEXT_REQUEST.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
             .map_err(|_|Error::Limit)?;
+        let spec_bytes=serde_json::to_vec(&spec).map_err(|_|Error::Invalid)?;
+        let mut hash=Sha256::new();hash.update(b"rustollama-question-spec-v1\0");hash.update(spec_bytes);
         let key=Key{scope:self.scope.clone(),run:self.run.clone(),turn:turn_id,revision:self.revision,
-            policy_revision:context.policy_revision,incarnation};
+            policy_revision:context.policy_revision,spec_sha256:hash.finalize().into(),incarnation};
         let request=Request{key:key.clone(),spec,created_ms:elapsed_ms,expires_ms,
             blocking_tasks:context.blocking_tasks,provider_request:context.provider_request};
         if let Err(e)=self.questions.open(request) { self.stop(Failure::InvalidText);return Err(e); }

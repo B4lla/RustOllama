@@ -78,6 +78,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
 | Sync distribuido / tests remotos | No iniciado | N/D |
-| Respuestas visuales y preguntas V6 | F06c ask_user v1, borrador/respuesta/reanudación tipados, pausa, límites y correlación; no renderer integrado | 14 pruebas nuevas escritas, no ejecutadas; sin UI, persistencia, proveedor ni ejecución |
+| Respuestas visuales y preguntas V6 | F06c ask_user v1, borrador/respuesta/reanudación tipados, pausa, límites y correlación; no renderer integrado | 17 pruebas nuevas escritas, no ejecutadas; sin UI, persistencia, proveedor ni ejecución |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+Endurecimiento: revisión de delegación ligada al SHA-256 exacto de Question (incluye texto/opciones/recomendación), selector de recursos exige OptionItem completo igual a catálogo host, key incorpora SHA-256 de spec tipada. El límite de 32 ediciones permite un submit final sin ediciones si todos required ya están completos. Tres pruebas adicionales escritas, no ejecutadas; hashes no autentican ni sustituyen grants.

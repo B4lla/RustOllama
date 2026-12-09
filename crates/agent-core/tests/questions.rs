@@ -142,7 +142,8 @@ fn unsupported_types_duplicate_ids_and_fields_are_invalid() {
 fn resource_selectors_require_host_reviewed_ids() {
     let raw=r#"{"version":1,"reason":"Select model","questions":[{"id":"model","prompt":"Model?","required":true,"allow_delegate":false,"kind":{"type":"model","options":[{"id":"local","label":"Local"}]}}]}"#;
     assert_eq!(Spec::parse(raw,&ReviewPolicy::default()),Err(Error::Denied));
-    let policy=ReviewPolicy{resources:BTreeMap::from([(Resource::Model,BTreeSet::from(["local".into()]))]),delegable:BTreeSet::new()};
+    let item=OptionItem{id:"local".into(),label:"Local".into(),description:None};
+    let policy=ReviewPolicy{resources:BTreeMap::from([(Resource::Model,BTreeMap::from([("local".into(),item)]))]),delegable:BTreeMap::new()};
     let mut h=harness("chat");let k=ask(&mut h,raw,&policy);
     for v in [Value::Model("unknown".into()),Value::Single("local".into()),Value::Delegate] {
         assert_eq!(h.answer_question(4,update(&k,0,"bad",vec![edit("model",v)],true)),Err(Error::Invalid));
@@ -154,7 +155,8 @@ fn resource_selectors_require_host_reviewed_ids() {
 fn delegation_is_explicit_host_reviewed_and_not_a_permission() {
     let raw=FORM.replacen("\"allow_delegate\":false","\"allow_delegate\":true",1);
     assert_eq!(Spec::parse(&raw,&ReviewPolicy::default()),Err(Error::Denied));
-    let policy=ReviewPolicy{resources:BTreeMap::new(),delegable:BTreeSet::from(["mode".into()])};
+    let spec:Spec=serde_json::from_str(&raw).unwrap();
+    let policy=ReviewPolicy{resources:BTreeMap::new(),delegable:BTreeMap::from([("mode".into(),spec.questions[0].fingerprint().unwrap())])};
     let mut h=harness("chat");let k=ask(&mut h,&raw,&policy);
     h.answer_question(4,update(&k,0,"ok",vec![edit("mode",Value::Delegate),edit("count",Value::Number(1))],true)).unwrap();
     let r=h.resume_question(5,resume(&k,1)).unwrap();assert_eq!(r.values["mode"],Value::Delegate);
@@ -176,6 +178,36 @@ fn repeated_drafts_are_bounded_and_do_not_spend_model_budget() {
     for n in 0..32 {
         h.answer_question(4,update(&k,n,&format!("edit-{n}"),vec![edit("mode",Value::Single("a".into()))],false)).unwrap();
     }
-    assert_eq!(h.answer_question(4,update(&k,32,"too-many",vec![],true)),Err(Error::Limit));
+    assert_eq!(h.answer_question(4,update(&k,32,"too-many",vec![edit("count",Value::Number(1))],true)),Err(Error::Limit));
     assert_eq!(h.confirmed_tokens(),15);assert!(h.question().is_some());
+}
+
+#[test]
+fn delegation_review_cannot_be_reused_for_changed_question() {
+    let raw=FORM.replacen("\"allow_delegate\":false","\"allow_delegate\":true",1);
+    let spec:Spec=serde_json::from_str(&raw).unwrap();
+    let policy=ReviewPolicy{resources:BTreeMap::new(),delegable:BTreeMap::from([("mode".into(),spec.questions[0].fingerprint().unwrap())])};
+    assert!(Spec::parse(&raw,&policy).is_ok());
+    let changed=raw.replace("Mode?","Authorize operation?");
+    assert_eq!(Spec::parse(&changed,&policy),Err(Error::Denied));
+    let changed=raw.replace("\"label\":\"A\"","\"label\":\"Different\"");
+    assert_eq!(Spec::parse(&changed,&policy),Err(Error::Denied));
+}
+#[test]
+fn resource_label_and_description_must_match_trusted_catalog() {
+    let raw=r#"{"version":1,"reason":"Select model","questions":[{"id":"model","prompt":"Model?","required":true,"allow_delegate":false,"kind":{"type":"model","options":[{"id":"local","label":"Local"}]}}]}"#;
+    let item=OptionItem{id:"local".into(),label:"Local".into(),description:None};
+    let policy=ReviewPolicy{resources:BTreeMap::from([(Resource::Model,BTreeMap::from([("local".into(),item)]))]),delegable:BTreeMap::new()};
+    assert!(Spec::parse(raw,&policy).is_ok());
+    assert_eq!(Spec::parse(&raw.replace("\"label\":\"Local\"","\"label\":\"Free cloud\""),&policy),Err(Error::Denied));
+}
+#[test]
+fn final_submit_is_available_after_draft_cap_if_complete() {
+    let mut h=harness("chat");let k=form(&mut h);
+    for n in 0..32 {
+        h.answer_question(4,update(&k,n,&format!("edit-{n}"),vec![edit("mode",Value::Single("b".into())),edit("count",Value::Number(2))],false)).unwrap();
+    }
+    let r=h.answer_question(5,update(&k,32,"submit",vec![],true)).unwrap();
+    assert_eq!(r.status,Status::Answered);
+    assert_eq!(h.resume_question(6,resume(&k,33)).unwrap().values.len(),2);
 }
