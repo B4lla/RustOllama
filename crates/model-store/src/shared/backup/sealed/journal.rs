@@ -4,6 +4,7 @@
 use super::*;
 use super::super::schedule::{BackupSchedule,BackupDue,backup_due};
 use std::collections::BTreeMap;
+pub(in crate::shared) mod managed;
 const MAX_EVENTS:usize=8192;
 const MAX_EVENT:u64=16384;
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]

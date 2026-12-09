@@ -1732,6 +1732,64 @@ mod shared_cas_tests{
         assert_eq!(restored.reference(&s,&k).await?.payload,p);Ok(())
     }
 
+
+    #[cfg(feature="encrypted-backup-lab")]
+    struct FixtureBackupBroker;
+    #[cfg(feature="encrypted-backup-lab")]
+    impl ai_model_store::shared::BackupKeyBroker for FixtureBackupBroker{
+        fn load(&mut self,id:&str,_purpose:ai_model_store::shared::BackupKeyPurpose)->ai_model_store::Result<ai_model_store::shared::BackupKey>{
+            let v=match id{"old"=>7,"new"=>8,_=>return Err(Error::Missing)};
+            ai_model_store::shared::BackupKey::from_key_material(id,zeroize::Zeroizing::new([v;32]))
+        }
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_managed_policy_dispatch_rotate_and_review_retention()->Test{
+        use ai_model_store::shared::{BackupManager,BackupJournal,BackupPolicySettings,BackupSchedule,ManagedBackupMode};
+        let d=setup()?;let jr=setup()?;let mr=setup()?;let parent=setup()?;let scratch=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;let journal=BackupJournal::open(jr.path())?;
+        let manager=BackupManager::open(mr.path())?;
+        let settings=BackupPolicySettings{schedule:BackupSchedule{enabled:true,minute_utc:0},active_key_id:"old".into(),
+            max_plaintext_bytes:32*1024*1024,free_margin_bytes:0,plaintext_scratch_authorized:true};
+        let p=manager.configure(&cas,&journal,parent.path(),scratch.path(),None,settings.clone(),1,true)?;
+        let k=key(Namespace::Attachment,"a");cas.put(&s,&k,&payload(b"data"),2,caps(),b"data".as_slice(), |_|true).await?;
+        let mut broker=FixtureBackupBroker;
+        let first=manager.dispatch(&mut cas,&journal,parent.path(),scratch.path(),&p,&journal.view()?,ManagedBackupMode::Full,&mut broker,3,||4,true,|_,_|true).await?;
+        assert!(first.journal.active.is_none());assert!(parent.path().join(&first.directory_name).join("manifest.enc").exists());
+        drop(manager);let manager=BackupManager::open(mr.path())?;assert_eq!(manager.policy()?,Some(p.clone()));
+        let mut settings=settings;settings.active_key_id="new".into();
+        let q=manager.configure(&cas,&journal,parent.path(),scratch.path(),Some(&p),settings,5,true)?;
+        let day=86_400_000;
+        let second=manager.dispatch(&mut cas,&journal,parent.path(),scratch.path(),&q,&journal.view()?,
+            ManagedBackupMode::Differential{base_run_id:first.run_id.clone()},&mut broker,day+1,||day+2,true,|_,_|true).await?;
+        assert!(parent.path().join(&second.directory_name).join("delta.enc").exists());
+        let review=manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&q,&mut broker,&[],day+3,|_,_|true)?;
+        assert_eq!(review.verified_bundles,2);assert_eq!(review.required_key_ids,vec!["new".to_owned(),"old".to_owned()]);
+        assert!(!review.deletion_authorized);assert!(review.plan.candidates.is_empty());
+        fs::create_dir(parent.path().join("unknown"))?;
+        assert!(manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&q,&mut broker,&[],day+3,|_,_|true).is_err());Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_managed_policy_recovers_completed_files_after_receipt_failure()->Test{
+        use ai_model_store::shared::{BackupManager,BackupJournal,BackupPolicySettings,BackupSchedule,ManagedBackupMode};
+        let d=setup()?;let jr=setup()?;let mr=setup()?;let parent=setup()?;let scratch=setup()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;let journal=BackupJournal::open(jr.path())?;
+        let manager=BackupManager::open(mr.path())?;let mut broker=FixtureBackupBroker;
+        let settings=BackupPolicySettings{schedule:BackupSchedule{enabled:true,minute_utc:0},active_key_id:"old".into(),
+            max_plaintext_bytes:32*1024*1024,free_margin_bytes:0,plaintext_scratch_authorized:true};
+        let p=manager.configure(&cas,&journal,parent.path(),scratch.path(),None,settings.clone(),1,true)?;
+        // Clock regression after the ciphertext is published refuses the receipt.
+        assert!(manager.dispatch(&mut cas,&journal,parent.path(),scratch.path(),&p,&journal.view()?,ManagedBackupMode::Full,
+            &mut broker,2,||1,true,|_,_|true).await.is_err());
+        let pending=journal.view()?;let r=pending.active.as_ref().ok_or("claim")?;
+        assert!(parent.path().join(format!("backup-{}",r.run_id)).join("manifest.enc").exists());
+        assert!(manager.configure(&cas,&journal,parent.path(),scratch.path(),Some(&p),settings,3,true).is_err());
+        drop(manager);let manager=BackupManager::open(mr.path())?;
+        let done=manager.recover_completed(&mut cas,&journal,parent.path(),scratch.path(),&p,&pending,&mut broker,3,true,|_,_|true).await?;
+        assert!(done.journal.active.is_none());Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
