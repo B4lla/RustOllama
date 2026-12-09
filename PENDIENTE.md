@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.78: admisión y contexto de delegación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.79: coordinación de preguntas y DAG (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.79 F06c/F15d/F15a: v35 gates exactos de preguntas locales sobre queued read-only, bloqueo selectivo, receipt de revisión/resume idempotente y relectura CAS de spec/answer en reserva/inicio/resultado, fingerprint v2 sin cambiar v1 para tareas sin preguntas, planificación declarativa intra-run, cancelación atómica del DAG con rechazo de resultados sin revisar y cierre de preguntas managed, conservación de leases y unknown. Cuatro tests escritos, no ejecutados; ADR-081.
+- [ ] Residual: no suspensión de procesos, checkpoint físico, preguntas tipadas/validación semántica, auth ni consentimiento, provider callbacks, tareas running no se pausan, no integración F16 de ocurrencias/arming/dispatch, prioridad entre runs, TaskSpec físico, retry ni UI. Respuesta es dato no confiable local-only; los blockers legacy siguen labels, no se adoptan. No aceptación de fases.
+- [ ] Validación 0.0.79: Rust/SQLx, matriz legacy v1–34, casos de scope/reloj/expiry/CAS y cancelación, lockfile, SHA256SUMS global y reconciliación PR #2/#4. Ver ADR-081 y docs/evidence/f06-f15-question-workflow/closure.md.
 
 - [x] 0.0.78 F07/F15/F15a: v34 fingerprint de fan-in ordenado ligado a owner/session/run/task/workspace/fence, recibo inmutable y reserva atómica con límites explícitos, revalidación física antes de inicio/resultado, raíz compatible y dependientes requieren digest explícito. Staging de resultado aceptado como tool_result local_only con referencia CAS original, lineage inmutable, guard SQL de alias exactos/membership y recheck de payload por workspace. Tres tests escritos, no ejecutados; ADR-080.
 - [ ] Residual: no TaskSpec físico, policy/grant autenticado, runner, transport, prioridad/fairness, Question Broker, cancelación real, síntesis/selección automática de contexto ni tokenización. Los placements legacy sin recibo no pueden iniciar o registrar resultado por las APIs nuevas; reconciliar stop sin liberar automáticamente. No se bloquean copias de bytes bajo otro ref ni CAS raw trusted host. No retrovalidación de contexto legacy, no exportación, no aceptación de fases.

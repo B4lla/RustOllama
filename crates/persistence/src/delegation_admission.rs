@@ -2,6 +2,7 @@
 //! No worker launch, transport, measured compatibility or authenticated grants.
 use crate::{Instance,PreferenceScope,Result,StoreError,NodeKey,ResourceReservation,ResourceKind,WorkspaceSnapshot,FanInLimits};
 use crate::delegation_fan_in::input_summary_on;
+use crate::delegation_workflow::{gate_on,GateState};
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use crate::revision_metadata::current_workspace_snapshot_on;
@@ -35,12 +36,12 @@ pub struct DelegationAttemptKey{
     pub placement:AgentPlacement,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum DelegationReadiness{Ready,WaitingDependencies,Blocked,ParallelLimit,Stale,Expired,Terminal,UnsupportedWrite}
+pub enum DelegationReadiness{Ready,WaitingDependencies,WaitingForUser,Blocked,ParallelLimit,Stale,Expired,Terminal,UnsupportedWrite}
 fn placement_ok(p:&AgentPlacement)->bool{
     valid_id(&p.node.id)&&p.node.epoch>0&&p.inventory>0&&valid_id(&p.domain)&&valid_id(&p.device)&&p.bytes>0
     &&[&p.capability_hash,&p.model_hash,&p.model_selector_hash].iter().all(|h|valid_hash(h))
 }
-async fn readiness_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId,run:&RunId,task:&str,f:&DelegationFence,now:u64)->Result<DelegationReadiness>{
+pub(super) async fn readiness_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId,run:&RunId,task:&str,f:&DelegationFence,now:u64)->Result<DelegationReadiness>{
     if !valid_id(task)||[&f.policy_hash,&f.spec_hash,&f.model_selector_hash,&f.grants_hash].iter().any(|h|!valid_hash(h)){return Err(StoreError::DelegationTransition);}
     let row:Option<(String,String,i64,i64,Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>,String,String,i64,i64,i64,String,String)>=sqlx::query_as(
         "SELECT b.workspace_id,b.revision_id,b.deadline_ms,t.deadline_ms,b.policy_hash,t.spec_hash,t.model_selector_hash,t.grants_hash,t.access,s.state,r.last_ms,z.sealed_ms,b.max_parallel,r.state,b.session_id FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_task_status s USING(owner_id,run_id,task_id) JOIN delegated_task_seal z USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) WHERE b.owner_id=? AND b.run_id=? AND t.task_id=?")
@@ -54,6 +55,9 @@ async fn readiness_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&Session
     if workspace!=f.workspace.workspace_id||revision!=f.workspace.head.id||decode_hash(policy)?!=f.policy_hash||decode_hash(spec)?!=f.spec_hash||decode_hash(model)?!=f.model_selector_hash||decode_hash(grants)?!=f.grants_hash
         ||current_workspace_snapshot_on(tx,owner,&PreferenceScope::Session(session.clone())).await?.as_ref()!=Some(&f.workspace){return Ok(DelegationReadiness::Stale);}
     if access!="read_only"{return Ok(DelegationReadiness::UnsupportedWrite);}
+    match gate_on(tx,owner,run,task,now).await?{
+        GateState::Ready=>{},GateState::Waiting=>return Ok(DelegationReadiness::WaitingForUser),GateState::Blocked=>return Ok(DelegationReadiness::Blocked),
+    }
     let (bad,waiting):(i64,i64)=sqlx::query_as("SELECT coalesce(max(s.state IN ('rejected','failed','blocked','cancelled')),0),coalesce(max(s.state<>'accepted'),0) FROM delegated_dependency d JOIN delegated_task_status s ON s.owner_id=d.owner_id AND s.run_id=d.run_id AND s.task_id=d.depends_on WHERE d.owner_id=? AND d.run_id=? AND d.task_id=?")
         .bind(owner).bind(run.as_str()).bind(task).fetch_one(&mut **tx).await?;
     if bad!=0{return Ok(DelegationReadiness::Blocked);}
@@ -114,7 +118,7 @@ impl Instance{
     async fn reserve_agent_attempt_inner(&mut self,uid:u32,session:&SessionId,run:&RunId,task:&str,fence:&DelegationFence,placement:&AgentPlacement,attempt:&str,lease_id:&str,now:u64,expires:u64,max_age:u64,limits:FanInLimits,expected:Option<[u8;32]>)->Result<DelegationAttemptKey>{
         if !valid_id(attempt)||!valid_id(lease_id)||placement.model_selector_hash!=fence.model_selector_hash{return Err(StoreError::DelegationTransition);}
         let inputs=self.collect_agent_dependencies(uid,session,run,task,fence,now,limits).await?;
-        if expected.is_some_and(|h|h!=inputs.digest)||(expected.is_none()&&!inputs.results.is_empty()){return Err(StoreError::DelegationTransition);}
+        if expected.is_some_and(|h|h!=inputs.digest)||(expected.is_none()&&(!inputs.results.is_empty()||!inputs.questions.is_empty())){return Err(StoreError::DelegationTransition);}
         let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
         if readiness_on(&mut tx,&owner,session,run,task,fence,now).await?!=DelegationReadiness::Ready||capacity_on(&mut tx,&owner,placement,now,max_age,expires).await?.is_none(){return Err(StoreError::DelegationTransition);}
         let deadline:i64=sqlx::query_scalar("SELECT deadline_ms FROM delegated_task WHERE owner_id=? AND run_id=? AND task_id=?").bind(&owner).bind(run.as_str()).bind(task).fetch_one(&mut *tx).await?;
@@ -148,8 +152,8 @@ impl Instance{
         if reversed!=0{return Err(StoreError::DelegationTransition);}
         let mut count=0u64;
         for _ in 0..limit{
-            let next:Option<String>=sqlx::query_scalar("SELECT t.task_id FROM delegated_task t JOIN delegated_task_status s USING(owner_id,run_id,task_id) JOIN delegated_task_seal z USING(owner_id,run_id,task_id) WHERE t.owner_id=? AND t.run_id=? AND s.state='queued' AND z.sealed_ms<=? AND NOT EXISTS(SELECT 1 FROM delegated_attempt a WHERE a.owner_id=t.owner_id AND a.run_id=t.run_id AND a.task_id=t.task_id) AND EXISTS(SELECT 1 FROM delegated_dependency d JOIN delegated_task_status p ON p.owner_id=d.owner_id AND p.run_id=d.run_id AND p.task_id=d.depends_on WHERE d.owner_id=t.owner_id AND d.run_id=t.run_id AND d.task_id=t.task_id AND p.state IN ('rejected','failed','blocked','cancelled')) ORDER BY t.ordinal LIMIT 1")
-                .bind(&owner).bind(run.as_str()).bind(at).fetch_optional(&mut *tx).await?;
+            let next:Option<String>=sqlx::query_scalar("SELECT t.task_id FROM delegated_task t JOIN delegated_task_status s USING(owner_id,run_id,task_id) JOIN delegated_task_seal z USING(owner_id,run_id,task_id) WHERE t.owner_id=? AND t.run_id=? AND s.state='queued' AND z.sealed_ms<=? AND NOT EXISTS(SELECT 1 FROM delegated_attempt a WHERE a.owner_id=t.owner_id AND a.run_id=t.run_id AND a.task_id=t.task_id) AND (EXISTS(SELECT 1 FROM delegated_dependency d JOIN delegated_task_status p ON p.owner_id=d.owner_id AND p.run_id=d.run_id AND p.task_id=d.depends_on WHERE d.owner_id=t.owner_id AND d.run_id=t.run_id AND d.task_id=t.task_id AND p.state IN ('rejected','failed','blocked','cancelled')) OR EXISTS(SELECT 1 FROM delegated_question_state g WHERE g.owner_id=t.owner_id AND g.run_id=t.run_id AND g.task_id=t.task_id AND g.updated_ms<=?4 AND (g.gate_state='blocked' OR (g.gate_state='waiting' AND g.expires_ms<=?4)))) ORDER BY t.ordinal LIMIT 1")
+                .bind(&owner).bind(run.as_str()).bind(at).bind(at).fetch_optional(&mut *tx).await?;
             let Some(task)=next else{break;};
             sqlx::query("INSERT INTO delegated_event(owner_id,run_id,task_id,seq,state,recorded_ms) VALUES(?,?,?,1,'blocked',?)").bind(&owner).bind(run.as_str()).bind(task).bind(at).execute(&mut *tx).await?;count+=1;
         }

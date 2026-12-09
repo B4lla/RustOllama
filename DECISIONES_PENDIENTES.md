@@ -683,3 +683,8 @@ A1–A5 intactas.
 ### 0.0.78 — ADR-080
 
 Formato de fingerprint interno v1 y límites técnicos heredados de fan-in; límites por intento declarados. No adopción de placements sin recibo, reconciliar stop explícitamente. Staging local-only explícito de resultados como tool_result, no exportación ni tokenización; sin permisos autenticados ni auto-inyección. A1–A5 intactas.
+
+
+### 0.0.79 — ADR-081
+
+Límites defensivos: 16 preguntas por task, 64 KiB por spec/answer, 128 preguntas managed por run. WaitingForUser derivado para queued; running no se pausa. Resume sólo declara revisión del dato completo, no autoriza efectos. Planner intra-run por sucesores directos/plazo/ordinal es criterio provisional; sin fairness global ni arming F16. Cancelación por DAG completo no cambia run padre, no libera leases. Sin backfill legacy. A1–A5 intactas.

@@ -6,6 +6,7 @@ use crate::scheduled_jobs::{int,uint,owner};
 use crate::revision_metadata::current_workspace_snapshot_on;
 use crate::physical_cas::put_physical_ref_on;
 use crate::delegation_fan_in::input_summary_on;
+use crate::delegation_workflow::{gate_on,GateState};
 use ai_domain::{SessionId,RunId};
 use sqlx::{Sqlite,Transaction};
 use sha2::{Digest,Sha256};
@@ -31,7 +32,7 @@ async fn attempt_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId
     Ok((state,uint(seq)?))
 }
 async fn current_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,now:u64,require_held:bool)->Result<()>{
-    if current_workspace_snapshot_on(tx,owner,&PreferenceScope::Session(session.clone())).await?.as_ref()!=Some(&f.workspace){return Err(StoreError::DelegationTransition);}
+    if gate_on(tx,owner,run,&k.task,now).await?!=GateState::Ready||current_workspace_snapshot_on(tx,owner,&PreferenceScope::Session(session.clone())).await?.as_ref()!=Some(&f.workspace){return Err(StoreError::DelegationTransition);}
     let at=int(now)?;
     let n:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_attempt a USING(owner_id,run_id,task_id) JOIN delegated_placement p USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) JOIN resource_lease l ON l.owner_id=a.owner_id AND l.lease_id=a.lease_id JOIN node_identity_epoch n ON n.owner_id=l.owner_id AND n.node_id=l.node_id AND n.epoch=l.epoch JOIN node_inventory_revision i ON i.owner_id=l.owner_id AND i.node_id=l.node_id AND i.epoch=l.epoch AND i.revision_no=l.inventory_no WHERE b.owner_id=?1 AND b.run_id=?2 AND t.task_id=?3 AND b.session_id=?4 AND b.workspace_id=?5 AND b.revision_id=?6 AND b.policy_hash=?7 AND t.spec_hash=?8 AND t.model_selector_hash=?9 AND t.grants_hash=?10 AND t.access='read_only' AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?11 AND t.deadline_ms>?11 AND b.deadline_ms>?11 AND (?12=0 OR (l.released_ms IS NULL AND l.expires_ms>?11 AND n.revoked_ms IS NULL AND i.observed_ms<=?11 AND ?11-i.observed_ms<=p.max_age_ms AND i.revision_no=(SELECT max(q.revision_no) FROM node_inventory_revision q WHERE q.owner_id=i.owner_id AND q.node_id=i.node_id AND q.epoch=i.epoch))))")
         .bind(owner).bind(run.as_str()).bind(&k.task).bind(session.as_str()).bind(&f.workspace.workspace_id).bind(&f.workspace.head.id).bind(f.policy_hash.as_slice()).bind(f.spec_hash.as_slice()).bind(f.model_selector_hash.as_slice()).bind(f.grants_hash.as_slice()).bind(at).bind(if require_held{1_i64}else{0_i64}).fetch_one(&mut **tx).await?;

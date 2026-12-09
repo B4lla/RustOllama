@@ -39,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0032_connector_call_binding.sql"),
     include_str!("../migrations/0033_delegated_placement.sql"),
     include_str!("../migrations/0034_delegated_inputs_context.sql"),
+    include_str!("../migrations/0035_delegation_workflow.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 const DATABASE: &str = "state.sqlite3";
@@ -413,6 +414,7 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         (32, include_str!("../queries/connector_call_binding_integrity.sql")),
         (33, include_str!("../queries/delegated_placement_integrity.sql")),
         (34, include_str!("../queries/delegated_inputs_context_integrity.sql")),
+        (35, include_str!("../queries/delegation_workflow_integrity.sql")),
     ] {
         if version >= since {
             let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;

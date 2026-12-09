@@ -7,6 +7,7 @@ use crate::revision_metadata::current_workspace_snapshot_on;
 use ai_domain::{SessionId,RunId};
 use sqlx::{Sqlite,Transaction};
 use sha2::{Digest,Sha256};
+use crate::delegation_workflow::{QuestionInputRef,DelegatedQuestionInput,question_inputs_on};
 
 const MAX_SOURCES:u32=128;
 const MAX_SOURCE_BYTES:u64=65536;
@@ -24,6 +25,8 @@ pub struct DependencyBundle{
     pub total_bytes:u64,
     pub reported_tokens:u64,
     pub results:Vec<DelegatedResultContent>,
+    /// Independently bounded reviewed question/answer data, not prompt tokens.
+    pub questions:Vec<DelegatedQuestionInput>,
     /// Deterministic identity of exact scope, fence and ordered source metadata.
     pub digest:[u8;32],
 }
@@ -31,7 +34,7 @@ pub struct DependencyBundle{
 struct Source{
     task:String,hash:[u8;32],model:[u8;32],tokens:u64,bytes:u64,
 }
-async fn snapshot_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits,state:&str)->Result<(String,Vec<Source>)>{
+async fn snapshot_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits,state:&str)->Result<(String,Vec<Source>,Vec<QuestionInputRef>)>{
     let scope=PreferenceScope::Session(session.clone());
     let owner=owner(tx,uid,&scope).await?;
     if current_workspace_snapshot_on(tx,&owner,&scope).await?.as_ref()!=Some(&f.workspace){return Err(StoreError::DelegationTransition);}
@@ -55,17 +58,18 @@ async fn snapshot_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,r
         if size==0||size>MAX_SOURCE_BYTES||bytes>limits.max_bytes||tokens>limits.max_reported_tokens{return Err(StoreError::DelegationTransition);}
         sources.push(Source{task,hash:decode_hash(hash)?,model:decode_hash(model)?,tokens:t,bytes:size});
     }
-    Ok((owner,sources))
+    let questions=question_inputs_on(tx,&owner,session,run,target,now).await?;
+    Ok((owner,sources,questions))
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct InputSummary{
     pub digest:[u8;32],pub count:u64,pub bytes:u64,pub tokens:u64,
 }
-fn summarize(owner:&str,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,sources:&[Source])->Result<InputSummary>{
+fn summarize(owner:&str,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,sources:&[Source],questions:&[QuestionInputRef])->Result<InputSummary>{
     fn field(h:&mut Sha256,s:&str){h.update((s.len() as u64).to_be_bytes());h.update(s.as_bytes());}
     let mut h=Sha256::new();
-    h.update(b"rust-ai/delegated-inputs/v1");
+    h.update(if questions.is_empty(){b"rust-ai/delegated-inputs/v1"}else{b"rust-ai/delegated-inputs/v2"});
     for s in [owner,session.as_str(),run.as_str(),target,f.workspace.workspace_id.as_str(),f.workspace.head.id.as_str()]{field(&mut h,s);}
     h.update(f.workspace.head.epoch.to_be_bytes());h.update(f.workspace.head.sequence.to_be_bytes());
     for x in [f.workspace.manifest_hash,f.policy_hash,f.spec_hash,f.model_selector_hash,f.grants_hash]{h.update(x);}
@@ -76,11 +80,18 @@ fn summarize(owner:&str,session:&SessionId,run:&RunId,target:&str,f:&DelegationF
         bytes=bytes.checked_add(s.bytes).ok_or(StoreError::IntegerRange)?;
         tokens=tokens.checked_add(s.tokens).ok_or(StoreError::IntegerRange)?;
     }
+    if !questions.is_empty(){
+        h.update((questions.len() as u64).to_be_bytes());
+        for q in questions{
+            field(&mut h,&q.id);h.update(q.version.to_be_bytes());field(&mut h,&q.spec_ref);h.update(q.spec_hash);field(&mut h,&q.answer_ref);h.update(q.answer_hash);
+            h.update(q.evidence);h.update(q.spec_bytes.to_be_bytes());h.update(q.answer_bytes.to_be_bytes());
+        }
+    }
     Ok(InputSummary{digest:h.finalize().into(),count:sources.len() as u64,bytes,tokens})
 }
 pub(super) async fn input_summary_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits,state:&str)->Result<InputSummary>{
-    let (owner,sources)=snapshot_on(tx,uid,session,run,target,f,now,limits,state).await?;
-    summarize(&owner,session,run,target,f,&sources)
+    let (owner,sources,questions)=snapshot_on(tx,uid,session,run,target,f,now,limits,state).await?;
+    summarize(&owner,session,run,target,f,&sources,&questions)
 }
 
 impl Instance{
@@ -97,7 +108,7 @@ impl Instance{
             return Err(StoreError::DelegationTransition);
         }
         let mut tx=self.pool.begin().await?;
-        let (owner,sources)=snapshot_on(&mut tx,uid,session,run,target,f,now,limits,state).await?;
+        let (owner,sources,question_refs)=snapshot_on(&mut tx,uid,session,run,target,f,now,limits,state).await?;
         tx.commit().await?;
         let mut results=Vec::with_capacity(sources.len());
         let mut total_bytes=0u64;let mut reported_tokens=0u64;
@@ -108,12 +119,13 @@ impl Instance{
             reported_tokens=reported_tokens.checked_add(s.tokens).ok_or(StoreError::IntegerRange)?;
             results.push(result);
         }
+        let questions=self.read_delegated_question_inputs(uid,session,&question_refs).await?;
         let mut tx=self.pool.begin().await?;
         let current=snapshot_on(&mut tx,uid,session,run,target,f,now,limits,state).await?;
-        let digest=summarize(&owner,session,run,target,f,&sources)?.digest;
-        if current!=(owner,sources){return Err(StoreError::DelegationTransition);}
+        let digest=summarize(&owner,session,run,target,f,&sources,&question_refs)?.digest;
+        if current!=(owner,sources,question_refs){return Err(StoreError::DelegationTransition);}
         tx.commit().await?;
-        Ok(DependencyBundle{target:target.into(),total_bytes,reported_tokens,results,digest})
+        Ok(DependencyBundle{target:target.into(),total_bytes,reported_tokens,results,questions,digest})
     }
 }
 

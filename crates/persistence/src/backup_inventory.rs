@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–34 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–35 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -102,6 +102,9 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 33, name: "delegated_placement", columns: &["owner_id", "run_id", "task_id", "node_id", "epoch", "inventory_no", "device_id", "domain_id", "capability_hash", "model_hash", "remote", "max_age_ms"] },
     TableSpec { since: 34, name: "delegated_input_receipt", columns: &["owner_id","run_id","task_id","input_hash","source_count","total_bytes","reported_tokens","max_sources","max_bytes","max_reported_tokens","recorded_ms"] },
     TableSpec { since: 34, name: "context_delegated_binding", columns: &["owner_id","session_id","item_id","run_id","task_id","recorded_ms"] },
+    TableSpec { since: 35, name: "delegation_cancel", columns: &["owner_id","run_id","expected_ordinal","evidence_hash","recorded_ms"] },
+    TableSpec { since: 35, name: "delegated_question_gate", columns: &["owner_id","run_id","task_id","question_id"] },
+    TableSpec { since: 35, name: "delegated_question_resume", columns: &["owner_id","question_id","answer_version","answer_hash","evidence_hash","recorded_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -604,6 +607,23 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (34, "trigger", "context_delegated_item_guard"),
     (34, "view", "context_delegated_current"),
     (34, "trigger", "context_delegated_member_guard"),
+    (35, "table", "delegation_cancel"),
+    (35, "trigger", "delegation_cancel_birth"),
+    (35, "trigger", "delegation_cancel_no_update"),
+    (35, "trigger", "delegation_cancel_no_delete"),
+    (35, "trigger", "delegation_cancel_task_guard"),
+    (35, "table", "delegated_question_gate"),
+    (35, "trigger", "delegated_question_gate_birth"),
+    (35, "trigger", "delegated_question_gate_no_update"),
+    (35, "trigger", "delegated_question_gate_no_delete"),
+    (35, "trigger", "delegated_question_blocker_guard"),
+    (35, "table", "delegated_question_resume"),
+    (35, "trigger", "delegated_question_resume_birth"),
+    (35, "trigger", "delegated_question_resume_no_update"),
+    (35, "trigger", "delegated_question_resume_no_delete"),
+    (35, "trigger", "delegated_question_resume_guard"),
+    (35, "view", "delegated_question_state"),
+    (35, "trigger", "delegation_workflow_event_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

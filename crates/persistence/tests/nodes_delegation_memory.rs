@@ -306,3 +306,108 @@ async fn reviewed_agent_result_context_is_local_explicit_and_workspace_bound()->
     assert!(db.read_context_payload(UID,&s,1,H,Some(&current),limits).await.is_err());
     db.close().await;Ok(())
 }
+
+async fn question_artifact(db:&mut Instance,s:&SessionId,id:&str,bytes:&[u8],now:u64)->std::result::Result<ScheduleArtifact,Box<dyn Error>>{
+    use sha2::{Digest,Sha256};
+    let hash:[u8;32]=Sha256::digest(bytes).into();
+    db.import_cas_bytes(UID,&PreferenceScope::Session(s.clone()),&CasObject{namespace:CasNamespace::Artifact,id:id.into()},VerifiedBlob{hash,bytes:bytes.len() as u64},now,false,physical_limits(),bytes,|_|true).await?;
+    Ok(ScheduleArtifact{id:id.into(),hash})
+}
+#[tokio::test]
+async fn managed_question_blocks_only_selected_tasks_and_binds_reviewed_answer()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",30,vec![]),task("b",30,vec![]),task("c",30,vec!["a".into()])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&k,true);
+    let spec=question_artifact(&mut db,&s,"spec",b"question",110).await?;
+    let partial=question_artifact(&mut db,&s,"partial",b"partial",110).await?;
+    let answer=question_artifact(&mut db,&s,"answer",b"answer",110).await?;
+    let q=QuestionDraft{id:"q".into(),run:r.clone(),session:s.clone(),spec:spec.clone(),provider_request:None,workspace_revision:Some(f.workspace.manifest_hash),expires_ms:Some(180),blockers:vec!["a".into()]};
+    let mut bad=q.clone();bad.blockers.push("missing".into());
+    assert!(db.create_delegation_question(UID,&bad,&f.workspace,111).await.is_err());
+    assert!(db.list_questions(UID,&s,None,10).await?.records.is_empty());
+    db.create_delegation_question(UID,&q,&f.workspace,111).await?;
+    assert_eq!(db.assess_delegation(UID,&s,&r,"a",&f,112).await?,DelegationReadiness::WaitingForUser);
+    assert_eq!(db.assess_delegation(UID,&s,&r,"b",&f,112).await?,DelegationReadiness::Ready);
+    let plan=db.plan_delegation_candidates(UID,&s,&r,&[("a".into(),f.clone()),("b".into(),f.clone()),("c".into(),f.clone())],112).await?;
+    assert_eq!(plan[0].task,"b");
+    let limits=FanInLimits{max_sources:2,max_bytes:100,max_reported_tokens:30};
+    assert!(db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"a1","l1",112,140,60).await.is_err());
+    let b=db.reserve_agent_attempt(UID,&s,&r,"b",&f,&p,"b1","l2",112,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&b,&f,113).await?;
+    db.record_question_answer(UID,&s,"q",0,&AnswerDraft{idempotency_key:"partial-key".into(),artifact:partial,complete:false},114).await?;
+    assert!(db.resume_delegation_question(UID,&s,&r,"q",&f.workspace,1,spec.hash,answer.hash,H,115).await.is_err());
+    db.record_question_answer(UID,&s,"q",1,&AnswerDraft{idempotency_key:"final-key".into(),artifact:answer.clone(),complete:true},115).await?;
+    assert_eq!(db.assess_delegation(UID,&s,&r,"a",&f,116).await?,DelegationReadiness::WaitingForUser);
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert!(db.resume_delegation_question(UID,&s,&r,"q",&f.workspace,2,spec.hash,[9;32],H,116).await.is_err());
+    assert_eq!(db.resume_delegation_question(UID,&s,&r,"q",&f.workspace,2,spec.hash,answer.hash,H,116).await?,116);
+    assert_eq!(db.resume_delegation_question(UID,&s,&r,"q",&f.workspace,2,spec.hash,answer.hash,H,117).await?,116);
+    assert!(db.resume_delegation_question(UID,&s,&r,"q",&f.workspace,2,spec.hash,answer.hash,[8;32],117).await.is_err());
+    let bundle=db.collect_agent_dependencies(UID,&s,&r,"a",&f,117,limits).await?;
+    assert!(bundle.results.is_empty());assert_eq!(bundle.questions.len(),1);assert_eq!(bundle.questions[0].answer(),b"answer");
+    assert_eq!(bundle.questions[0].spec(),b"question");
+    db.reconcile_agent_stop(UID,&s,&r,&b,AgentStop::Failed,H,117).await?;
+    assert!(db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"a1","l1",118,140,60).await.is_err());
+    let a=db.reserve_agent_attempt_with_inputs(UID,&s,&r,"a",&f,&p,"a1","l1",118,140,60,limits,bundle.digest).await?;
+    let filename=answer.hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    let blob=dir.path().join("cas-v1/blobs").join(filename);
+    std::fs::write(&blob,b"wrong")?;
+    assert!(db.record_agent_started(UID,&s,&r,&a,&f,119).await.is_err());
+    std::fs::write(&blob,b"answer")?;
+    db.record_agent_started(UID,&s,&r,&a,&f,119).await?;
+    db.reconcile_agent_stop(UID,&s,&r,&a,AgentStop::Failed,H,120).await?;
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn question_timeout_blocks_descendants_and_keeps_independent_ready()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",30,vec![]),task("b",30,vec!["a".into()]),task("c",30,vec![])],107).await?;
+    let f=fence(&db,&s).await?;
+    let spec=question_artifact(&mut db,&s,"spec",b"question",108).await?;
+    let q=QuestionDraft{id:"q".into(),run:r.clone(),session:s.clone(),spec,provider_request:None,workspace_revision:Some(f.workspace.manifest_hash),expires_ms:Some(120),blockers:vec!["a".into()]};
+    db.create_delegation_question(UID,&q,&f.workspace,109).await?;
+    assert_eq!(db.propagate_delegation_blocks(UID,&s,&r,119,3).await?,0);
+    assert_eq!(db.expire_questions(UID,&s,120,1).await?,1);
+    assert_eq!(db.propagate_delegation_blocks(UID,&s,&r,120,1).await?,1);
+    assert_eq!(db.propagate_delegation_blocks(UID,&s,&r,120,3).await?,1);
+    assert_eq!(db.assess_delegation(UID,&s,&r,"c",&f,120).await?,DelegationReadiness::Ready);
+    db.close().await;let db=Instance::open(dir.path()).await?;
+    let tasks=db.list_delegated_tasks(UID,&s,&r,0,10).await?.records;
+    assert_eq!(tasks.iter().map(|t|t.state).collect::<Vec<_>>(),vec![DelegatedState::Blocked,DelegatedState::Blocked,DelegatedState::Queued]);
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn cancel_dag_atomically_closes_queued_questions_and_retains_active_lease()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",30,vec![]),task("b",30,vec![]),task("c",30,vec![])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&k,true);
+    let spec=question_artifact(&mut db,&s,"spec",b"question",110).await?;
+    let q=QuestionDraft{id:"q".into(),run:r.clone(),session:s.clone(),spec,provider_request:None,workspace_revision:Some(f.workspace.manifest_hash),expires_ms:Some(180),blockers:vec!["c".into()]};
+    db.create_delegation_question(UID,&q,&f.workspace,111).await?;
+    let a=db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"a1","l1",112,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&a,&f,113).await?;
+    let h=db.record_agent_result(UID,&s,&r,&a,&f,&DelegatedResultDraft{artifact_id:"result-a".into(),tokens:5,release_evidence:H},"unreviewed",114,physical_limits()).await?;
+    let b=db.reserve_agent_attempt(UID,&s,&r,"b",&f,&p,"b1","l2",115,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&b,&f,116).await?;
+    assert!(db.cancel_delegation_run(UID,&s,&r,2,H,117).await.is_err());
+    let report=db.cancel_delegation_run(UID,&s,&r,3,H,117).await?;
+    assert_eq!((report.cancelled_queued,report.requested_stop,report.rejected_unreviewed,report.closed_questions,report.uncertain),(1,1,1,1,1));
+    assert!(db.review_agent_result(UID,&s,&r,&a,&f,h,true,H,118).await.is_err());
+    assert!(db.append_delegated_tasks(UID,&s,&r,3,&[task("d",1,vec![])],118).await.is_err());
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records.iter().any(|l|l.released_ms.is_none()));
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert!(db.cancel_delegation_run(UID,&s,&r,3,H,118).await?.already_requested);
+    assert!(db.cancel_delegation_run(UID,&s,&r,3,[8;32],118).await.is_err());
+    db.reconcile_agent_stop(UID,&s,&r,&b,AgentStop::Cancelled,H,118).await?;
+    assert_eq!(db.cancel_delegation_run(UID,&s,&r,3,H,119).await?.uncertain,0);
+    db.close().await;Ok(())
+}
