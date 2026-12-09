@@ -10,3 +10,5 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+F05/F04a terminal streaming: 9 pruebas ordinarias nuevas y 1 smoke PTY ignorado por defecto (más fixture), escritas no ejecutadas. portable-pty =0.9.0 opcional; lockfile/MSRV/licencias y OS pendientes. No sandbox, árbol, emulador, IPC ni integración de agente. Ver `docs/evidence/f05-terminal-streaming/closure.md`.

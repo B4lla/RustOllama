@@ -74,3 +74,43 @@ fn rejects_relative_paths_wrong_digest_and_invalid_limits() -> TestResult {
     assert!(matches!(PreparedCommand::new(scope()?,&exe,dir.path(),vec![],[0;32],limits()),Err(ExecError::ChangedExecutable)));
     assert!(matches!(PreparedCommand::new(scope()?,&exe,dir.path(),vec![],[0;32],Limits{timeout_ms:0,output_bytes:8192}),Err(ExecError::InvalidSpec)));Ok(())
 }
+
+#[tokio::test(flavor="current_thread")]
+async fn already_cancelled_does_not_spawn() -> TestResult {
+    let dir = tempfile::tempdir()?; let s = spec(&dir, "success", limits())?; let a = auth(&s)?;
+    let result = execute_trusted(s, a, std::future::ready(())).await?;
+    assert_eq!(result.outcome, Outcome::Cancelled);
+    assert!(!result.spawned && !result.direct_child_reaped);
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    Ok(())
+}
+#[tokio::test(flavor="current_thread")]
+async fn streaming_reconstructs_both_retained_pipes() -> TestResult {
+    let dir = tempfile::tempdir()?; let s = spec(&dir, "success", limits())?; let a = auth(&s)?;
+    let mut out = Vec::new(); let mut err = Vec::new(); let mut seq = 0;
+    let r = execute_trusted_streaming(s, a, pending(), |chunk| {
+        seq += 1; assert_eq!(chunk.sequence, seq);
+        let target = match chunk.stream { OutputStream::Stdout => &mut out, OutputStream::Stderr => &mut err };
+        assert_eq!(chunk.offset, target.len());
+        target.extend_from_slice(chunk.bytes); true
+    }).await?;
+    assert!(r.spawned && r.success); assert!(seq > 0);
+    assert_eq!(out, r.stdout); assert_eq!(err, r.stderr); Ok(())
+}
+#[tokio::test(flavor="current_thread")]
+async fn streaming_observer_can_cancel_and_does_not_exceed_cap() -> TestResult {
+    let dir = tempfile::tempdir()?; let s = spec(&dir, "flood", limits())?; let a = auth(&s)?;
+    let mut bytes = 0;
+    let r = execute_trusted_streaming(s, a, pending(), |chunk| { bytes += chunk.bytes.len(); false }).await?;
+    assert!(matches!(r.outcome, Outcome::Cancelled | Outcome::OutputLimit));
+    assert_eq!(bytes, r.stdout.len() + r.stderr.len());
+    assert!(r.direct_child_reaped && !r.success); Ok(())
+}
+#[tokio::test(flavor="current_thread")]
+async fn streaming_limit_emits_only_retained_prefix() -> TestResult {
+    let dir = tempfile::tempdir()?; let s = spec(&dir, "flood", Limits {timeout_ms: 10000, output_bytes: 128})?; let a = auth(&s)?;
+    let mut bytes = 0;
+    let r = execute_trusted_streaming(s, a, pending(), |chunk| { bytes += chunk.bytes.len(); true }).await?;
+    assert_eq!(r.outcome, Outcome::OutputLimit);
+    assert_eq!(bytes, 128); assert_eq!(bytes, r.stdout.len() + r.stderr.len()); Ok(())
+}

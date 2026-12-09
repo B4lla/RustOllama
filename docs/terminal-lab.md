@@ -1,6 +1,6 @@
 # F05 — Laboratorio de permisos y procesos
 
-**No es una terminal interactiva ni sandbox.** Usar sólo binarios confiables y directorio privado descartable sin secretos. No conectar a modelos, IPC, MCP ni agentes. La ruta absoluta y hash esperado son precondiciones, no verificación de autor o protección de dependencias. El operador debe comprobar el origen de los binarios.
+**El probe estructurado no es una terminal interactiva ni sandbox.** El nuevo módulo PTY humano es un laboratorio opcional independiente. Usar sólo binarios confiables y directorio privado descartable sin secretos. No conectar a modelos, IPC, MCP ni agentes. La ruta absoluta y hash esperado son precondiciones, no verificación de autor o protección de dependencias. El operador debe comprobar el origen de los binarios.
 
 ## Comandos
 
@@ -39,3 +39,18 @@ El JSON indica `outcome`, `exit_code` (null si no disponible), `success`, `elaps
 - Windows/Linux reales: ejecución, paths, env mínimo, argumentos con espacios/control, binario modificado, procesos con descendientes, fallos de spawn/kill, timeout y cierre real; medir memoria, CPU, proceso y latencia.
 - Garantizar aislamiento mediante OS y verificación de egress, no mediante flags/argv/hash. Validar que un agente sin permiso no pueda ejecutar por ninguna ruta alternativa. Elegir identidad restringida y protección del árbol. Ver D40–D46.
 - PTY: comparar candidatos del plan con ANSI, scrollback acotado, teclado, Ctrl+C, resize y sesión oculta; separar explícitamente terminal humana de ejecución de tools.
+
+
+## Streaming y terminal humana opcional
+
+`execute_trusted_streaming` conserva la API de autorización y captura del probe, con callback síncrono de chunks retenidos, secuencia global y offset por pipe. El callback debe retornar rápido y no bloquear; false cancela. El JSON CLI añade spawned para distinguir cancelación anterior a spawn de un hijo lanzado. No es spool persistente ni transporte IPC. No afirmar orden de escritura entre pipes.
+
+Feature `pty-lab`: `pty::ManualPtySpec`, `Session::open`, `output_view`, `write_input`, `interrupt_input`, `resize`, `poll`, `request_stop`, `release_io`. El host debe usar un worker dedicado para abrir, controlar y destruir una sesión manual; no enlazar estos métodos a tools ni abrir shells automáticamente. `OutputView` ofrece páginas raw con cursor absoluto y gaps; si el renderer pierde bytes, debe señalar discontinuidad y reiniciar su parser de estado (aún no existe). ETX es entrada, no prueba de señal. `request_stop` no confirma exit ni árbol; conservar sesión hasta observar exit y cierre reader. Las llamadas nativas, release y drop pueden bloquear, y un reader puede seguir vivo. No habilitar producto.
+
+```sh
+cargo test --locked -p ai-terminal
+cargo test --locked -p ai-terminal --features pty-lab
+# Sólo spike explícito en OS real, no incluye ejecución automática del smoke:
+cargo test --locked -p ai-terminal --features pty-lab --test pty native_pty_input_resize_and_exit -- --ignored --exact
+cargo clippy --locked -p ai-terminal --all-targets --features pty-lab -- -D warnings
+```

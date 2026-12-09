@@ -1,4 +1,8 @@
-//! F05 trusted, manual process laboratory. No shell, no agent execution, no sandbox.
+//! F05 trusted, manual process laboratory. Structured runner and optional human PTY are separate.
+//! No agent execution or sandbox.
+pub mod replay;
+#[cfg(feature = "pty-lab")]
+pub mod pty;
 use ai_tool_broker::{Action, Authorized, Request, Scope};
 use sha2::{Digest, Sha256};
 use std::{fmt, fs::{self, File}, future::Future, io::{self, Read}, path::{Path, PathBuf}, process::Stdio, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -92,6 +96,7 @@ impl PreparedCommand {
 pub enum Outcome { Exited, TimedOut, Cancelled, OutputLimit, IoFailure }
 /// Captured output is potentially sensitive/untrusted; never auto-log it.
 pub struct ExecResult {
+    pub spawned: bool,
     pub outcome: Outcome, pub exit_code: Option<i32>, pub success: bool,
     pub stdout: Vec<u8>, pub stderr: Vec<u8>, pub elapsed_ms: u64,
     pub direct_child_reaped: bool,
@@ -102,14 +107,56 @@ fn capture(target: &mut Vec<u8>, other_len: usize, bytes: &[u8], cap: usize) -> 
     bytes.len() <= remaining
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream { Stdout, Stderr }
+/// Borrowed retained bytes, no Debug or automatic log. Sequence orders
+/// observed pipe reads, not chronological ordering of writes in the child.
+pub struct StreamChunk<'a> {
+    pub sequence: u64,
+    pub stream: OutputStream,
+    pub offset: usize,
+    pub bytes: &'a [u8],
+}
+fn deliver(target: &mut Vec<u8>, other_len: usize, bytes: &[u8], cap: usize,
+    stream: OutputStream, sequence: &mut u64, observer: &mut impl FnMut(StreamChunk<'_>) -> bool) -> Option<Outcome> {
+    let offset = target.len();
+    let complete = capture(target, other_len, bytes, cap);
+    let mut keep = true;
+    if target.len() > offset {
+        *sequence += 1; // <= MAX_OUTPUT nonempty chunks
+        keep = observer(StreamChunk { sequence: *sequence, stream, offset, bytes: &target[offset..] });
+    }
+    if !complete { Some(Outcome::OutputLimit) }
+    else if !keep { Some(Outcome::Cancelled) }
+    else { None }
+}
+
 /// Only for operator-approved trusted binaries in a disposable private directory.
 /// Hash verification is not atomic with spawn. CWD/env_clear are NOT a sandbox.
 /// Direct child only: no guarantee about descendants, network, files or resources.
 pub async fn execute_trusted<C: Future<Output = ()>>(spec: PreparedCommand, authorization: Authorized, cancel: C) -> Result<ExecResult, ExecError> {
+    execute_trusted_streaming(spec, authorization, cancel, |_| true).await
+}
+
+/// Same manual authorization and bounded capture as execute_trusted.
+/// Observer receives only retained bytes, must be fast/nonblocking, and
+/// can stop the run by returning false. No durable spool or IPC backpressure.
+pub async fn execute_trusted_streaming<C: Future<Output = ()>>(spec: PreparedCommand, authorization: Authorized,
+    cancel: C, mut observer: impl FnMut(StreamChunk<'_>) -> bool) -> Result<ExecResult, ExecError> {
+    tokio::pin!(cancel);
     if canonical(&spec.executable, true)? != spec.executable || canonical(&spec.cwd, false)? != spec.cwd { return Err(ExecError::UntrustedPath); }
     if hash_executable(&spec.executable)? != spec.expected { return Err(ExecError::ChangedExecutable); }
     if !authorization.matches(&spec.request, unix_ms()?) { return Err(ExecError::Unauthorized); }
     let started = Instant::now();
+    // Prioritize an already-ready cancellation before the first spawn.
+    // Synchronous path/hash preflight itself is not interruptible.
+    tokio::select! {
+        biased;
+        _ = &mut cancel => return Ok(ExecResult { spawned: false, outcome: Outcome::Cancelled,
+            exit_code: None, success: false, stdout: Vec::new(), stderr: Vec::new(),
+            elapsed_ms: 0, direct_child_reaped: false }),
+        _ = std::future::ready(()) => {}
+    }
     let mut child = Command::new(&spec.executable).args(&spec.argv).current_dir(&spec.cwd)
         .env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
     let mut stdout = child.stdout.take().ok_or(ExecError::InvalidSpec)?;
@@ -119,24 +166,34 @@ pub async fn execute_trusted<C: Future<Output = ()>>(spec: PreparedCommand, auth
     let (mut out_eof, mut err_eof) = (false, false);
     let mut status = None;
     let deadline = tokio::time::sleep(Duration::from_millis(spec.limits.timeout_ms));
-    tokio::pin!(deadline, cancel);
+    tokio::pin!(deadline);
+    let mut sequence = 0;
+    enum Step { Wait(io::Result<std::process::ExitStatus>), Stdout(io::Result<usize>), Stderr(io::Result<usize>) }
     let outcome = loop {
         if status.is_some() && out_eof && err_eof { break Outcome::Exited; }
-        tokio::select! {
+        // Prioritize cancellation and deadline, but do not always prefer
+        // stdout over stderr when both are ready.
+        let step = tokio::select! {
             biased;
             _ = &mut cancel => break Outcome::Cancelled,
             _ = &mut deadline => break Outcome::TimedOut,
-            result = child.wait(), if status.is_none() => match result { Ok(value) => status = Some(value), Err(_) => break Outcome::IoFailure },
-            result = stdout.read(&mut out_buf), if !out_eof => match result {
-                Ok(0) => out_eof = true,
-                Ok(n) => if !capture(&mut out, err.len(), &out_buf[..n], spec.limits.output_bytes) { break Outcome::OutputLimit; },
-                Err(_) => break Outcome::IoFailure,
-            },
-            result = stderr.read(&mut err_buf), if !err_eof => match result {
-                Ok(0) => err_eof = true,
-                Ok(n) => if !capture(&mut err, out.len(), &err_buf[..n], spec.limits.output_bytes) { break Outcome::OutputLimit; },
-                Err(_) => break Outcome::IoFailure,
-            },
+            step = async {
+                tokio::select! {
+                    result = child.wait(), if status.is_none() => Step::Wait(result),
+                    result = stdout.read(&mut out_buf), if !out_eof => Step::Stdout(result),
+                    result = stderr.read(&mut err_buf), if !err_eof => Step::Stderr(result),
+                }
+            } => step,
+        };
+        match step {
+            Step::Wait(Ok(value)) => status = Some(value),
+            Step::Stdout(Ok(0)) => out_eof = true,
+            Step::Stderr(Ok(0)) => err_eof = true,
+            Step::Stdout(Ok(n)) => if let Some(outcome) = deliver(&mut out, err.len(), &out_buf[..n],
+                spec.limits.output_bytes, OutputStream::Stdout, &mut sequence, &mut observer) { break outcome; },
+            Step::Stderr(Ok(n)) => if let Some(outcome) = deliver(&mut err, out.len(), &err_buf[..n],
+                spec.limits.output_bytes, OutputStream::Stderr, &mut sequence, &mut observer) { break outcome; },
+            _ => break Outcome::IoFailure,
         }
     };
     drop(stdout); drop(stderr);
@@ -145,7 +202,7 @@ pub async fn execute_trusted<C: Future<Output = ()>>(spec: PreparedCommand, auth
         let _ = child.start_kill();
         if let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await { status = Some(value); }
     }
-    Ok(ExecResult { outcome, exit_code: status.as_ref().and_then(std::process::ExitStatus::code),
+    Ok(ExecResult { spawned: true, outcome, exit_code: status.as_ref().and_then(std::process::ExitStatus::code),
         success: outcome == Outcome::Exited && status.as_ref().is_some_and(std::process::ExitStatus::success),
         stdout: out, stderr: err, elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         direct_child_reaped: status.is_some() })

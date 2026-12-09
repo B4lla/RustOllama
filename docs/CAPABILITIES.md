@@ -11,7 +11,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
-| Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
+| Ejecución estructurada | Probe manual, stdout/stderr incremental acotado, cancelación previa a spawn, offsets/secuencia, timeout/cancelación del hijo directo | 4 Rust nuevas escritas, no ejecutadas; sin sandbox, spool ni árbol |
+| Terminal humana PTY (lab opt-in) | PTY nativa, input/ETX/resize y poll del hijo, vista raw acotada y gaps | 5 pruebas ordinarias y 1 smoke escritos, no ejecutados; sin emulador, UI, garantía de cierre/árbol o integración |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
 | Recuperación socket diagnóstico | Linux offline explícita bajo lease, exige confirmación, valida identidad y conexión rechazada; nunca automática | 2 tests nuevos y prueba de subproceso ampliada, sin ejecutar; sin Windows ni recuperación de huérfanos |
 | Señales de parada | Registro temprano compartido supervisor/foreground/diagnóstico; SIGTERM Unix y Ctrl+Break Windows para modos compatibles | Prueba de subproceso ampliada, no ejecutada; apertura/OS/árboles pendientes |
