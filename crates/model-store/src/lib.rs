@@ -4,6 +4,7 @@ pub mod compatibility;
 pub mod catalog;
 pub mod ollama;
 pub mod acquisition;
+pub mod remote;
 #[cfg(feature="shared-cas-lab")]
 pub mod shared;
 

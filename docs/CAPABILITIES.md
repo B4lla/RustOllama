@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Catálogo remoto F03 (laboratorio) | HF search/detail pin, Ollama manifest/blob, caché ETag, cliente TLS opt-in con egress y streaming reanudable | 11 pruebas Rust escritas, no ejecutadas; sin auth, API real, servidor simulado, CAS compartido directo ni UI |
 | Reconciliación y selección F03 (laboratorio) | Decisiones explícitas, batch de metadatos/archivo de linaje, journal de selección reversible de revisión entre raíces | 7 Rust y 3 SQL escritas, no ejecutadas; sin routing real, auth, retención ni lease física |
 | Admisión y merge CAS F03 (laboratorio) | Catálogo nativo, staging verificado, lotes, journal/revisión de membresía, paginación, copia same-scope y colisiones explícitas | 6 Rust y 3 SQL escritas, no ejecutadas; sin merge semántico, cutover, runtime ni autenticación |
 | Catálogo semántico CAS F03 (laboratorio) | Seed/replay legado, activación exact-scope, protección de miembros, cambios tag/pin/hold/rollback, resolución verificada y preview de cutover | 6 Rust y 3 SQL escritas, no ejecutadas; sin merge/admisión posterior, runtime ni cutover real |

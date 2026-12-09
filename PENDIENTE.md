@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 catálogo remoto y transporte público (ADR-074): adaptadores HF search/detail pin de commit/LFS y Ollama manifest/blob, filtros, selección explícita de pesos, caché offline privada ETag/304, cliente reqwest opcional TLS sin auth/proxy, allowlist exacta y DNS IPv4 pin, redirecciones manuales, pasos Range/If-Range/ETag, reintento acotado y publicación verificada vía Store legacy. 8 pruebas de integración Rust y 3 unitarias HTTP escritas, no ejecutadas.
+- [ ] F03 residual: validación API real/lockfile y TLS, DNS IPv6/egress OS, auth/gated y licencia de upstream, obtención segura inicial de ETag fuerte, caché integrada y CAS compartido directo, servidor simulado 200/206/416/redirect, UI, backups/retención y runtime/gates. Ver `docs/evidence/f03-remote-catalog/closure.md`.
+
 - [x] F03 reconciliación de metadatos y selección reversible (ADR-073): SQLite lab v7, decisiones por tag/pin/hold conservar/adoptar/renombrar, batch transaccional y recibo de linaje, claves terminales protegidas, journal lógico de selección inicial/cambio/refresh/rollback con verificación de raíces y revisiones. 7 Rust y 3 SQL escritas, no ejecutadas.
 - [ ] F03 residual: resolución de política de retención/reintroducción, autenticación e identidad portátil de nodos, cutover efectivo de runtime y fencing físico, backups y reconciliación de tombstones, catálogo remoto/HTTP y gates de producto. Ver `docs/evidence/f03-reconciliation/closure.md`.
 

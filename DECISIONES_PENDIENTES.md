@@ -668,3 +668,7 @@ D27/D28/D17: lote defensivo hasta 64 modelos, admisión append-only con protecci
 ## F03 — Reconciliación y selección (ADR-073)
 
 D27/D28/D17: no fusionar generaciones, no liberar/reutilizar pin/hold existente; decisiones explícitas por nombre y copia previa de contenido. Registro de selección en raíz coordinadora separada, hash de ruta canónica local dependiente de plataforma, sin identidad portátil ni autorización. Rollback sólo a revisión histórica exacta verificada; refresh explícito para drift en mismo catálogo. Pendiente política runtime, migración/relocación de raíces, retención, backup y fencing real. No se modifican A1–A5.
+
+## F03 — Catálogo remoto/HTTP (ADR-074)
+
+D29/D30/D31/D32: feature opt-in reqwest 0.12.15 workspace blocking/rustls-tls, sin credenciales ni auth automática. Metadata HF API y Ollama registro sólo por modelo/tag explícito (sin scraping); no catálogo global Ollama inventado. Host revisa licencia y fuente y proporciona ETag fuerte observado; descubrimiento inicial, auth/scopes y gated pendientes. CDN por nombre exacto aprobado, IPv4 conservador sin DNS mixto/IPv6; signed URLs sólo efímeras, sin proxy ni egress OS. Límites defensivos caché 256 registros/64 MiB, metadata 2 MiB. Staging legacy conserva partials; ingreso a CAS compartido separado. Sin nuevos permisos ni gasto; lockfile, auditoría TLS, APIs y A1–A5 intactos.
