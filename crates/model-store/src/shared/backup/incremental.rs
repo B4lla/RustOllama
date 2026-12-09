@@ -28,7 +28,7 @@ pub struct RestoreReview{
 fn delta_hash(p:&IncrementalPlan)->Result<String>{
     Ok(digest(&serde_json::to_vec(&("rust-ai-cas-differential-v1",p.version,&p.base_sha256,&p.current,&p.added,&p.reused,&p.absent_from_current,p.stored_bytes))?))
 }
-fn derive(base:&BackupPlan,current:&BackupPlan,max_bytes:u64)->Result<IncrementalPlan>{
+pub(super) fn derive(base:&BackupPlan,current:&BackupPlan,max_bytes:u64)->Result<IncrementalPlan>{
     validate(base,max_bytes)?;validate(current,max_bytes)?;
     if base.source_root_sha256!=current.source_root_sha256||base.recorded_ms>current.recorded_ms||current.schema_version!=SCHEMA_VERSION{return Err(Error::Stale);}
     let old:BTreeMap<_,_>=base.blobs.iter().map(|p|(&p.sha256,p.bytes)).collect();
@@ -70,7 +70,7 @@ async fn verify_delta(root:&Path,base:&BackupPlan,max_bytes:u64,mut progress:imp
     for (i,p) in plan.added.iter().enumerate(){verify(&blob_path(root,&p.sha256)?,p,|n|progress(i+1,n))?;}
     Ok(plan)
 }
-async fn tombstones(authority:&mut SqliteConnection,candidate:&mut SqliteConnection)->Result<Vec<RestoreConflict>>{
+pub(super) async fn tombstones(authority:&mut SqliteConnection,candidate:&mut SqliteConnection)->Result<Vec<RestoreConflict>>{
     let retired:Vec<(String,String,String,String,i64,i64)>=sqlx::query_as("SELECT scope,namespace,id,sha256,created_ms,retired_ms FROM cas_ref
         WHERE retired_ms IS NOT NULL ORDER BY scope,namespace,id LIMIT 16385").fetch_all(&mut *authority).await.map_err(db)?;
     if retired.len()>MAX_ROWS as usize{return Err(Error::Limit);}

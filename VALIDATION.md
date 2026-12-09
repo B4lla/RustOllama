@@ -54,6 +54,8 @@ F03 snapshots/backup diferencial/retención (ADR-078): 6 Rust y 2 SQL independie
 
 F03 backup cifrado y full guardado (ADR-079): 8 Rust escritas, no ejecutadas. Feature encrypted-backup-lab con chacha20poly1305/zeroize/getrandom fijados; resolución lockfile y auditoría criptográfica pendientes. CAS v10/F01 v12 intactos; sin custodia real de claves ni scheduler integrado.
 
+F03 diferencial cifrado y journal (ADR-080): 4 Rust escritas, no ejecutadas; CAS lab v10/F01 v12 intactos, sin dependencia nueva. Journal separado no sustituye scheduler persistente de producto; sin custodia real ni replicación.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

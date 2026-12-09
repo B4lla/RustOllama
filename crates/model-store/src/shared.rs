@@ -31,6 +31,10 @@ pub use backup::{BackupPlan,BackupReceipt};
 pub use backup::schedule::{BackupSchedule,BackupDue,backup_due};
 #[cfg(feature="encrypted-backup-lab")]
 pub use backup::sealed::{BackupKey,EncryptedBackup,EncryptedRestoreReview};
+#[cfg(feature="encrypted-backup-lab")]
+pub use backup::sealed::delta::{EncryptedDeltaPlan,EncryptedDelta,EncryptedDeltaReview};
+#[cfg(feature="encrypted-backup-lab")]
+pub use backup::sealed::journal::{BackupJournal,BackupRun,BackupRunState,BackupJournalView,BackupFailure};
 pub use backup::incremental::{IncrementalPlan,IncrementalReceipt,RestoreConflict,RestoreReview,RetentionEntry,RetentionPlan,retention_preview};
 pub use snapshot::{SnapshotItem,SnapshotPlan,Snapshot,SnapshotPage};
 pub use staging_review::{StagingKind,StagingEntry,StagingReview};

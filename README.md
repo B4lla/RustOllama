@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **ADR-080, F03 laboratorio sin ejecución:** backup diferencial cifrado sobre base full exacta, claves independientes y restore protegido, journal persistente separado con claims/recibos verificados, inventario de dependencias de claves. Sin custodia OS ni daemon. Ver `docs/evidence/f03-encrypted-delta-journal/closure.md`.
+
 - **ADR-079, F03 laboratorio sin ejecución:** backup full cifrado directamente por frames XChaCha20-Poly1305, manifest/DB/blobs autenticados, key material externo, restore full guardado y revisión de tombstones, cálculo de slot diario. Sin custodia OS ni scheduler/backup diferencial cifrado. Ver `docs/evidence/f03-encrypted-backup/closure.md`.
 
 - **ADR-078, F03 laboratorio sin ejecución:** SQLite CAS aislado v10, snapshots protegidos/release explícito, backup diferencial con base completa, revisión de tombstones y restore diferencial guardado, propuesta de rotación con dependencias. Sin cifrado ni replicación real. Ver `docs/evidence/f03-snapshots-incremental/closure.md`.

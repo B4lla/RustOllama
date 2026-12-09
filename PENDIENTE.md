@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 diferencial cifrado y journal de backups (ADR-080): base full autenticada + delta cifrado de índice y nuevos blobs, claves independientes, restore actual sin unión y tombstones base/autoridad, journal append-only separado con claims, reintentos manuales acotados, recibos verificados y dependencias de claves. 4 pruebas Rust escritas, no ejecutadas; CAS lab v10 intacto.
+- [ ] F03 residual: custodia OS/broker, rotación completa de bases y revocación segura, daemon y política persistente de programación, reconciliación distribuida autenticada, retención aplicada y limpieza de temporales crash, validación criptográfica/runtime/gates. Ver `docs/evidence/f03-encrypted-delta-journal/closure.md`.
+
 - [x] F03 backup completo cifrado y restauración guardada (ADR-079): feature opt-in XChaCha20-Poly1305 por frames, manifest/DB/blobs cifrados directamente, key material externo zeroizado, verificación autenticada y revisión/restauración full contra tombstones, decisión de slot diario UTC sin daemon. 8 pruebas Rust escritas, no ejecutadas; CAS lab v10 intacto.
 - [ ] F03 residual: cifrado diferencial, custodia durable de claves OS/broker, rotación y revocación verificadas, integración scheduler y retención, crash/ACL y scratch plaintext, autoridad distribuida de tombstones, política de liberación de catálogo, identidad/autenticación, leases físicas y gates. Ver `docs/evidence/f03-encrypted-backup/closure.md`.
 

@@ -1529,6 +1529,84 @@ mod shared_cas_tests{
         assert!(SharedCas::verify_encrypted_backup(b.path(),&key,32*1024*1024,|_,_|true).is_err());Ok(())
     }
 
+
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_encrypted_delta_reuses_base_with_distinct_keys()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let d=setup()?;let base=setup()?;let delta=setup()?;let scratch=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=key(Namespace::Attachment,"a");let b=key(Namespace::Attachment,"b");
+        cas.put(&s,&a,&payload(b"one"),1,caps(),b"one".as_slice(), |_|true).await?;
+        let old=BackupKey::from_key_material("old",Zeroizing::new([7;32]))?;
+        let new=BackupKey::from_key_material("new",Zeroizing::new([8;32]))?;
+        let p=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        cas.export_encrypted_backup(base.path(),&p,&old,32*1024*1024,0,true,|_,_|true).await?;
+        cas.put(&s,&b,&payload(b"two"),3,caps(),b"two".as_slice(), |_|true).await?;
+        let p=cas.preview_encrypted_delta(base.path(),&old,&new,4,32*1024*1024,|_,_|true).await?;
+        assert_eq!(p.logical.added.len(),1);assert_eq!(p.logical.reused.len(),1);
+        let rec=cas.export_encrypted_delta(base.path(),delta.path(),scratch.path(),&old,&new,&p,32*1024*1024,0,true,|_,_|true).await?;
+        assert_eq!(rec.plan,p);assert!(!delta.path().join("index.sqlite").exists());
+        assert!(SharedCas::verify_encrypted_delta(base.path(),delta.path(),&new,&new,32*1024*1024,|_,_|true).is_err());
+        let review=cas.preview_encrypted_delta_restore(base.path(),delta.path(),scratch.path(),&old,&new,32*1024*1024,true,|_,_|true).await?;
+        let mut restored=cas.restore_encrypted_delta(base.path(),delta.path(),target.path(),&old,&new,&review,32*1024*1024,0,true,|_,_|true).await?;
+        let mut bytes=Vec::new();restored.read_verified(&s,&a).await?.read_to_end(&mut bytes)?;assert_eq!(bytes,b"one");
+        bytes.clear();restored.read_verified(&s,&b).await?.read_to_end(&mut bytes)?;assert_eq!(bytes,b"two");Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_encrypted_delta_refuses_wrong_base_and_stale_tombstone()->Test{
+        use ai_model_store::shared::BackupKey;use zeroize::Zeroizing;
+        let d=setup()?;let base=setup()?;let other=setup()?;let delta=setup()?;let scratch=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=key(Namespace::Attachment,"a");let p=payload(b"one");
+        cas.put(&s,&a,&p,1,caps(),b"one".as_slice(), |_|true).await?;
+        let k=BackupKey::from_key_material("key",Zeroizing::new([7;32]))?;
+        let full=cas.preview_backup(2,32*1024*1024,|_,_|true).await?;
+        cas.export_encrypted_backup(base.path(),&full,&k,32*1024*1024,0,true,|_,_|true).await?;
+        cas.export_encrypted_backup(other.path(),&full,&k,32*1024*1024,0,true,|_,_|true).await?;
+        let p2=cas.preview_encrypted_delta(base.path(),&k,&k,3,32*1024*1024,|_,_|true).await?;
+        cas.export_encrypted_delta(base.path(),delta.path(),scratch.path(),&k,&k,&p2,32*1024*1024,0,true,|_,_|true).await?;
+        assert!(SharedCas::verify_encrypted_delta(other.path(),delta.path(),&k,&k,32*1024*1024,|_,_|true).is_err());
+        let review=cas.preview_encrypted_delta_restore(base.path(),delta.path(),scratch.path(),&k,&k,32*1024*1024,true,|_,_|true).await?;
+        cas.retire(&s,&a,&p,4,true).await?;
+        assert!(cas.restore_encrypted_delta(base.path(),delta.path(),target.path(),&k,&k,&review,32*1024*1024,0,true,|_,_|true).await.is_err());
+        assert!(!target.path().join("index.sqlite").exists());Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_backup_journal_recovers_claim_and_verifies_actual_bundle()->Test{
+        use ai_model_store::shared::{BackupKey,BackupJournal,BackupSchedule,BackupFailure,BackupRunState};use zeroize::Zeroizing;
+        let d=setup()?;let j=setup()?;let bundle=setup()?;let scratch=setup()?;
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let key=BackupKey::from_key_material("old",Zeroizing::new([7;32]))?;
+        let policy=BackupSchedule{enabled:true,minute_utc:0};
+        let journal=BackupJournal::open(j.path())?;let empty=journal.view()?;
+        let claimed=journal.claim(&cas,&empty,policy,&key,10,true)?;
+        assert!(journal.claim(&cas,&claimed,policy,&key,11,true).is_err());
+        drop(journal);let journal=BackupJournal::open(j.path())?;assert_eq!(journal.view()?,claimed);
+        let failed=journal.fail(&claimed,12,BackupFailure::Interrupted,true)?;
+        let claimed=journal.claim(&cas,&failed,policy,&key,13,true)?;
+        assert!(journal.finish_full(&mut cas,&claimed,bundle.path(),scratch.path(),&key,32*1024*1024,14,true,|_,_|true).await.is_err());
+        let p=cas.preview_backup(14,32*1024*1024,|_,_|true).await?;
+        cas.export_encrypted_backup(bundle.path(),&p,&key,32*1024*1024,0,true,|_,_|true).await?;
+        let done=journal.finish_full(&mut cas,&claimed,bundle.path(),scratch.path(),&key,32*1024*1024,15,true,|_,_|true).await?;
+        assert!(done.active.is_none());assert!(done.runs.iter().any(|r|matches!(&r.state,BackupRunState::Verified{..})));
+        assert!(journal.claim(&cas,&done,policy,&key,16,true).is_err());
+        assert_eq!(journal.required_key_ids()?,vec!["old".to_owned()]);Ok(())
+    }
+    #[cfg(feature="encrypted-backup-lab")]
+    #[tokio::test]
+    async fn storage_backup_journal_fails_closed_on_corrupt_history()->Test{
+        use ai_model_store::shared::{BackupKey,BackupJournal,BackupSchedule};use zeroize::Zeroizing;
+        let d=setup()?;let j=setup()?;let cas=SharedCas::initialize(d.path()).await?;
+        let key=BackupKey::from_key_material("key",Zeroizing::new([7;32]))?;
+        let journal=BackupJournal::open(j.path())?;
+        journal.claim(&cas,&journal.view()?,BackupSchedule{enabled:true,minute_utc:0},&key,1,true)?;
+        drop(journal);fs::write(j.path().join("run-00000001.json"),b"{}")?;
+        assert!(BackupJournal::open(j.path()).is_err());Ok(())
+    }
+
     #[tokio::test]
     async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
         let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;

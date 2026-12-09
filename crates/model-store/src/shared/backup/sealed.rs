@@ -11,6 +11,8 @@ use chacha20poly1305::{XChaCha20Poly1305,XNonce,Tag,aead::{AeadInPlace,KeyInit}}
 use sha2::{Sha256,Digest};
 use zeroize::Zeroizing;
 use std::collections::BTreeSet;
+pub(in crate::shared) mod delta;
+pub(in crate::shared) mod journal;
 
 const MAGIC:&[u8;8]=b"RAICAS01";
 const HEADER:usize=32;

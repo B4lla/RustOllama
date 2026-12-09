@@ -692,3 +692,7 @@ D17/D27/D28/A4: snapshot explícito hasta 256 refs, protección por identidad ex
 ## F03 — Backup cifrado y programación (ADR-079)
 
 D17/A4: feature experimental XChaCha20-Poly1305 (crate RustCrypto 0.10.1), frames 64 KiB, nonce aleatorio de 128 bits por archivo + contador 64 bits, AAD por contexto y secuencia; manifest y objetos cifrados desde CAS, nombres opacos pero tamaños/recuento visibles. Clave de 256 bits aportada por host con ID y Zeroizing; no KDF ni persistencia, requiere key broker/OS y política rotación/revocación antes de producto. Restore full guardado contra autoridad local, preview cifrada requiere scratch privado plaintext explícito, restos crash y ACL pendientes. Slot diario UTC configurable, sin catchup, sin ejecución ni programador real; diferencial cifrado y reconciliación distribuida pendientes. A1–A5 intactos.
+
+## F03 — Diferencial cifrado y journal (ADR-080)
+
+D17/A4: base full cifrada identificada por bundle ID y clave; nueva clave por delta permitida pero la base y su clave deben conservarse. Sin destrucción/rotación automática ni broker OS. Registro append-only en directorio privado separado de CAS, un claim activo por registro, tres intentos explícitos por slot, éxito sólo tras verificar bundle y SQLite/tombstones en scratch autorizado. Sin timer ni política persistente de horario, integridad de cadena local no autenticación o defensa ante rollback completo. Pendiente retención aplicada, custodia, recuperación de temporales, reconciliación distribuida y gates. A1–A5 intactos.
