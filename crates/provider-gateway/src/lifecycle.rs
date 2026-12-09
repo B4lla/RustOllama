@@ -435,6 +435,17 @@ impl Pool {
         w.maintenance = None;
         self.finish(now, lease, outcome, Some(obs))
     }
+    /// Quarantine only the exact claimed lease. Late notifications must
+    /// not touch a different incarnation or a later ordinary run.
+    pub(crate) fn quarantine_maintenance(&mut self, now: u64, lease: &Lease, instance: u64) -> Result<(), Error> {
+        self.advance(now)?;
+        if let Ok(w) = self.worker_mut(lease.worker) {
+            if matches!(&w.state, State::Running(current) if current == lease) && w.maintenance == Some(instance) {
+                Self::quarantine(w, Uncertain::Ambiguous);
+            }
+        }
+        Ok(())
+    }
     /// The caller can inspect this hold before sending a normal turn.
     pub fn maintenance_claimed(&self, lease: &Lease) -> Result<bool, Error> {
         let w = self.worker(lease.worker)?;

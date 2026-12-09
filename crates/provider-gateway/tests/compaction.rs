@@ -63,7 +63,7 @@ fn ctx(s:&c::Session,seq:u64,rev:u8,at:u64,used:u64)->c::Context{
         maximum:reported(128_000),configured:reported(100_000),occupied:reported(used),native_auto_window:Observation::Unknown}
 }
 fn live(s:&c::Session,lease:&l::Lease,applied:c::Applied)->c::Live{
-    c::Live{session:s.clone(),lease:lease.clone(),applied,evidence:ev("live"),observed_ms:2,valid_until_ms:20,
+    c::Live{session:s.clone(),lease:lease.clone(),applied,evidence:ev("live"),context_revision:Some([10;32]),observed_ms:2,valid_until_ms:20,
         official_surface_authorized:true,zero_additional_api_cost:true,idle:true,no_pending_effects:true}
 }
 fn setup(p:c::Policy)->(l::Pool,l::Lease,c::Session,c::Gate,AccountSnapshot,Negotiated,l::AccessReview){
@@ -73,6 +73,9 @@ fn setup(p:c::Policy)->(l::Pool,l::Lease,c::Session,c::Gate,AccountSnapshot,Nego
 }
 fn review(g:&c::Gate,now:u64,l:&c::Live,trigger:c::Trigger)->c::Review{
     c::Review{plan:g.plan(now,l,trigger).unwrap(),evidence:ev("dispatch-review"),expires_ms:15,confirmed:true}
+}
+fn changed(l:&c::Live,revision:Option<u8>,now:u64)->c::Live{
+    let mut next=l.clone();next.context_revision=revision.map(|r|[r;32]);next.observed_ms=now;next.evidence=ev(&format!("live-{now}"));next
 }
 fn completion(t:&c::Ticket,s:&c::Session,applied:c::Applied)->c::Completion{
     c::Completion{ticket:t.clone(),sequence:2,evidence:ev("terminal"),terminal:c::Terminal::Completed,
@@ -106,12 +109,13 @@ fn native_owner_never_gets_host_auto_compact(){
 fn host_owner_requires_verified_disable_and_reported_occupancy(){
     let (_pool,lease,s,mut g,_,_,_)=setup(host_auto());
     let l=live(&s,&lease,c::Applied::NativeDefault);
-    assert_eq!(g.plan(3,&l,c::Trigger::BeforeTurn).unwrap().action,Some(c::Action::Configure(c::Settings::DisableAuto)));
+    assert_eq!(g.plan(3,&l,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::SettingsRequired);
+    assert_eq!(g.plan(3,&l,c::Trigger::Settings).unwrap().action,Some(c::Action::Configure(c::Settings::DisableAuto)));
     let l=live(&s,&lease,c::Applied::Disabled);
     let mut sample=ctx(&s,2,11,3,80_000);sample.occupied=Observation::Estimated{value:80_000,method:ev("estimate")};
     g.observe(3,sample).unwrap();assert_eq!(g.plan(3,&l,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::Unknown);
-    g.observe(4,ctx(&s,3,12,4,50_000)).unwrap();assert_eq!(g.plan(4,&l,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::BelowThreshold);
-    g.observe(5,ctx(&s,4,13,5,80_000)).unwrap();assert_eq!(g.plan(5,&l,c::Trigger::BeforeTurn).unwrap().action,Some(c::Action::Compact));
+    g.observe(4,ctx(&s,3,12,4,50_000)).unwrap();assert_eq!(g.plan(4,&changed(&l,Some(12),4),c::Trigger::BeforeTurn).unwrap().reason,c::Reason::BelowThreshold);
+    g.observe(5,ctx(&s,4,13,5,80_000)).unwrap();assert_eq!(g.plan(5,&changed(&l,Some(13),5),c::Trigger::BeforeTurn).unwrap().action,Some(c::Action::Compact));
 }
 #[test]
 fn native_window_is_not_exact_trigger_and_deferred_config_is_not_dispatched(){
@@ -120,7 +124,7 @@ fn native_window_is_not_exact_trigger_and_deferred_config_is_not_dispatched(){
     let mut cap=caps(&s);cap.timing=c::ApplyTiming::ResumeRequired;
     let mut g=c::Gate::new(s.clone(),cap,p,2).unwrap();g.observe(2,ctx(&s,1,10,2,80_000)).unwrap();
     let l=live(&s,&lease,c::Applied::Window(70_000));
-    let plan=g.plan(3,&l,c::Trigger::BeforeTurn).unwrap();assert_eq!(plan.action,None);
+    let plan=g.plan(3,&l,c::Trigger::Settings).unwrap();assert_eq!(plan.action,None);
     assert_eq!(plan.reason,c::Reason::Deferred(c::ApplyTiming::ResumeRequired));
 }
 #[test]
@@ -142,16 +146,16 @@ fn ack_not_terminal_and_claim_prevents_generic_finish_or_second_gate(){
     g.acknowledge(4,&mut pool,&l,&a,&n,&t,1,ev("ack")).unwrap();
     assert_eq!(g.phase(),c::Phase::Acknowledged);assert!(g.history().is_empty());
     assert_eq!(pool.finish(4,&lease,l::Outcome::Completed,Some(obs(lease.worker,2,&access))),Err(l::Error::State));
-    let e=g.complete(5,&mut pool,&l,&a,&n,completion(&t,&s,l.applied),obs(lease.worker,2,&access)).unwrap();
+    let e=g.complete(5,&mut pool,&changed(&l,Some(11),5),&a,&n,completion(&t,&s,l.applied),obs(lease.worker,2,&access)).unwrap();
     assert_eq!(e.outcome,c::Outcome::Completed);assert_eq!((e.before,e.after),(Some(80_000),Some(40_000)));
     assert_eq!(g.phase(),c::Phase::Idle);assert_eq!(pool.views()[0].phase,l::Phase::Idle);
 }
 #[test]
 fn configuration_mismatch_is_visible_not_silently_clamped(){
     let (mut pool,lease,s,mut g,a,n,access)=setup(policy(c::Mode::Automatic{threshold:c::Threshold::Absolute(70_000),owner:c::Owner::Native}));
-    let mut l=live(&s,&lease,c::Applied::NativeDefault);let reviewed=review(&g,3,&l,c::Trigger::Manual);let t=g.dispatch(3,&mut pool,&l,&a,&n,reviewed).unwrap();
-    l.applied=c::Applied::Window(70_000);l.observed_ms=5;l.evidence=ev("new-settings");
-    let e=g.complete(5,&mut pool,&l,&a,&n,completion(&t,&s,l.applied),obs(lease.worker,2,&access)).unwrap();
+    let mut l=live(&s,&lease,c::Applied::NativeDefault);let reviewed=review(&g,3,&l,c::Trigger::Settings);let t=g.dispatch(3,&mut pool,&l,&a,&n,reviewed).unwrap();
+    l=changed(&l,Some(11),5);l.applied=c::Applied::Window(70_000);
+    let e=g.complete(5,&mut pool,&changed(&l,Some(11),5),&a,&n,completion(&t,&s,l.applied),obs(lease.worker,2,&access)).unwrap();
     assert_eq!(e.outcome,c::Outcome::AppliedDifferent);assert_eq!(e.applied,c::Applied::Window(70_000));
     assert_eq!(g.plan(6,&l,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::ReviewRequired);
 }
@@ -162,7 +166,7 @@ fn no_reduction_or_missing_after_count_requires_review(){
         let reviewed=review(&g,3,&l,c::Trigger::BeforeTurn);let t=g.dispatch(3,&mut pool,&l,&a,&n,reviewed).unwrap();
         let mut r=completion(&t,&s,l.applied);
         if unknown{r.after=None;}else{r.after.as_mut().unwrap().occupied=reported(80_000);}
-        let e=g.complete(5,&mut pool,&l,&a,&n,r,obs(lease.worker,2,&access)).unwrap();
+        let e=g.complete(5,&mut pool,&changed(&l,if unknown{None}else{Some(11)},5),&a,&n,r,obs(lease.worker,2,&access)).unwrap();
         assert_eq!(e.outcome,if unknown{c::Outcome::CompletedUnmeasured}else{c::Outcome::NoReduction});
         assert_eq!(g.plan(6,&l,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::ReviewRequired);
     }
@@ -208,10 +212,48 @@ fn cooldown_attempt_and_explicit_reset_preserve_original_revision(){
     let (mut pool,lease,s,mut g,a,n,access)=setup(host_auto());let l=live(&s,&lease,c::Applied::Disabled);
     let reviewed=review(&g,3,&l,c::Trigger::BeforeTurn);let t=g.dispatch(3,&mut pool,&l,&a,&n,reviewed).unwrap();
     let mut r=completion(&t,&s,l.applied);r.after.as_mut().unwrap().occupied=reported(80_000);
-    g.complete(5,&mut pool,&l,&a,&n,r,obs(lease.worker,2,&access)).unwrap();
+    g.complete(5,&mut pool,&changed(&l,Some(11),5),&a,&n,r,obs(lease.worker,2,&access)).unwrap();
     assert_eq!(g.reset(5,false,ev("reset")),Err(c::Error::Denied));
     g.observe(6,ctx(&s,3,10,6,80_000)).unwrap();
     assert_eq!(g.reset(6,true,ev("reset")),Err(c::Error::Stale));
     g.observe(7,ctx(&s,4,12,7,80_000)).unwrap();g.reset(7,true,ev("reset")).unwrap();
-    assert_eq!(g.plan(7,&l,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::Ready);
+    assert_eq!(g.plan(7,&changed(&l,Some(12),7),c::Trigger::BeforeTurn).unwrap().reason,c::Reason::Ready);
+}
+
+#[test]
+fn old_context_and_changed_live_evidence_cannot_trigger_or_reuse_review(){
+    let (mut pool,lease,s,mut g,a,n,_)=setup(host_auto());
+    let l=live(&s,&lease,c::Applied::Disabled);
+    let stale=changed(&l,Some(12),3);
+    assert_eq!(g.plan(3,&stale,c::Trigger::BeforeTurn).unwrap().reason,c::Reason::Unknown);
+    let r=review(&g,3,&l,c::Trigger::BeforeTurn);
+    let fresh=changed(&l,Some(10),3);
+    assert_eq!(g.dispatch(3,&mut pool,&fresh,&a,&n,r),Err(c::Error::Stale));
+    assert_eq!(pool.maintenance_claimed(&lease),Ok(false));
+}
+#[test]
+fn settings_are_never_an_implicit_compaction_or_auto_effect(){
+    let (mut pool,lease,s,mut g,a,n,access)=setup(host_auto());
+    let mut l=live(&s,&lease,c::Applied::NativeDefault);
+    for trigger in [c::Trigger::Manual,c::Trigger::BeforeTurn]{
+        let p=g.plan(3,&l,trigger).unwrap();assert_eq!(p.reason,c::Reason::SettingsRequired);assert_eq!(p.action,None);
+    }
+    let r=review(&g,3,&l,c::Trigger::Settings);
+    let t=g.dispatch(3,&mut pool,&l,&a,&n,r).unwrap();
+    l=changed(&l,Some(11),5);l.applied=c::Applied::Disabled;
+    let e=g.complete(5,&mut pool,&l,&a,&n,completion(&t,&s,l.applied),obs(lease.worker,2,&access)).unwrap();
+    assert_eq!(e.outcome,c::Outcome::Configured);
+    assert_eq!(g.plan(5,&l,c::Trigger::Settings).unwrap().reason,c::Reason::AlreadyConfigured);
+}
+#[test]
+fn completion_context_must_match_native_revision_and_not_predate_dispatch(){
+    for wrong_time in [false,true]{
+        let (mut pool,lease,s,mut g,a,n,access)=setup(native());let l=live(&s,&lease,c::Applied::NativeDefault);
+        let reviewed=review(&g,3,&l,c::Trigger::Manual);let t=g.dispatch(3,&mut pool,&l,&a,&n,reviewed).unwrap();
+        let mut r=completion(&t,&s,l.applied);
+        let after=changed(&l,Some(if wrong_time{11}else{99}),5);
+        if wrong_time{r.after.as_mut().unwrap().observed_ms=2;}
+        assert_eq!(g.complete(5,&mut pool,&after,&a,&n,r,obs(lease.worker,2,&access)),Err(c::Error::Evidence));
+        assert_eq!(g.phase(),c::Phase::Unknown);
+    }
 }

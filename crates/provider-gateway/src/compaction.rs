@@ -142,26 +142,28 @@ pub struct Accounting {
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Live {
     pub session:Session,pub lease:Lease,pub applied:Applied,pub evidence:EvidenceId,
-    pub observed_ms:u64,pub valid_until_ms:u64,pub official_surface_authorized:bool,
+    /// Independently observed native context identity; unknown is not a match.
+    pub context_revision:Option<Hash>,pub observed_ms:u64,pub valid_until_ms:u64,pub official_surface_authorized:bool,
     pub zero_additional_api_cost:bool,pub idle:bool,pub no_pending_effects:bool,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Reason {Ready,NativeOwns,ManualOnly,Unsupported,Unknown,Busy,BelowThreshold,Cooldown,
-    Exhausted,AlreadyAttempted,ReviewRequired,Deferred(ApplyTiming),InvalidThreshold}
+    Exhausted,AlreadyAttempted,ReviewRequired,SettingsRequired,AlreadyConfigured,Deferred(ApplyTiming),InvalidThreshold}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Action {Configure(Settings),Compact}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Trigger {Manual,BeforeTurn}
+pub enum Trigger {Manual,BeforeTurn,Settings}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Plan {
     pub instance:u64,pub session:Session,pub lease:Lease,pub context:Option<Context>,
+    pub live_evidence:EvidenceId,pub live_observed_ms:u64,pub live_valid_until_ms:u64,
     pub policy:Policy,pub applied:Applied,pub action:Option<Action>,pub reason:Reason,
     pub requested_threshold:Option<u64>,pub effective_input:Option<u64>,pub trigger:Trigger,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Review {pub plan:Plan,pub evidence:EvidenceId,pub expires_ms:u64,pub confirmed:bool}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Ticket {pub instance:u64,pub id:u64,pub plan:Plan,pub deadline_ms:u64}
+pub struct Ticket {pub instance:u64,pub id:u64,pub plan:Plan,pub dispatched_ms:u64,pub deadline_ms:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Phase {Idle,Dispatched,Acknowledged,Unknown}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -194,7 +196,8 @@ impl Gate {
         // Never widen negotiated support or A2. A Claude SDK shape is not
         // evidence of an allowed subscription adapter.
         if session.thread.binding().billing()!=Billing::Subscription||session.surface==Surface::LocalInference{return Err(Error::Denied);}
-        if cap.manual==Support::Supported&&session.thread.binding().capabilities().compaction!=Support::Supported{return Err(Error::Denied);}
+        if [cap.manual,cap.disable_auto,cap.native_threshold,cap.restore_default].contains(&Support::Supported)
+            &&session.thread.binding().capabilities().compaction!=Support::Supported{return Err(Error::Denied);}
         let instance=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
         let evidence=BTreeSet::from([cap.evidence.as_str().to_owned()]);
         Ok(Self{session,cap,policy,instance,now,next:0,context:None,last_context:None,attempts:0,last_attempt:None,
@@ -216,6 +219,7 @@ impl Gate {
         if now<l.observed_ms||now>=l.valid_until_ms||now>=l.lease.deadline_ms
             ||l.valid_until_ms.saturating_sub(l.observed_ms)>MAX_TTL{return Err(Error::Stale);}
         if !l.official_surface_authorized||!l.zero_additional_api_cost{return Err(Error::Denied);}
+        if l.context_revision.is_some_and(|r|!valid(r))||matches!(l.applied,Applied::Trigger(n)|Applied::Window(n) if n==0||n>MAX_TOKENS){return Err(Error::Invalid);}
         Ok(())
     }
     fn check_context(&self,c:&Context,now:u64)->Result<(),Error>{
@@ -235,12 +239,14 @@ impl Gate {
     pub fn plan(&self,now:u64,live:&Live,trigger:Trigger)->Result<Plan,Error>{
         if now<self.now{return Err(Error::Clock);}
         self.live(live,now)?;
-        let mut p=Plan{instance:self.instance,session:self.session.clone(),lease:live.lease.clone(),context:self.context.clone(),
+        let fresh_context=self.context.as_ref().filter(|c|now.saturating_sub(c.observed_ms)<MAX_TTL
+            &&live.context_revision==Some(c.revision));
+        let mut p=Plan{instance:self.instance,session:self.session.clone(),lease:live.lease.clone(),context:fresh_context.cloned(),
+            live_evidence:live.evidence.clone(),live_observed_ms:live.observed_ms,live_valid_until_ms:live.valid_until_ms,
             policy:self.policy,applied:live.applied,action:None,reason:Reason::Unknown,requested_threshold:None,effective_input:None,trigger};
         if self.active.is_some()||!live.idle||!live.no_pending_effects{p.reason=Reason::Busy;return Ok(p);}
         if self.blocked{p.reason=Reason::ReviewRequired;return Ok(p);}
         if self.attempts>=self.policy.max_attempts||self.events.len()>=MAX_EVENTS{p.reason=Reason::Exhausted;return Ok(p);}
-        let fresh_context=self.context.as_ref().filter(|c|now.saturating_sub(c.observed_ms)<MAX_TTL);
         if let Some(c)=fresh_context{
             match self.policy.input_limit(c){
                 Ok(limit)=>p.effective_input=limit,
@@ -262,12 +268,16 @@ impl Gate {
         };
         if matches!(self.policy.mode,Mode::Automatic{..})&&p.requested_threshold.is_none(){return Ok(p);}
         if !matches_settings(target,live.applied){
+            // A compact button or an automatic before-turn check must
+            // never implicitly write provider configuration.
+            if trigger!=Trigger::Settings{p.reason=Reason::SettingsRequired;return Ok(p);}
             let supported=match target{Settings::NativeDefault=>self.cap.restore_default,
                 Settings::DisableAuto=>self.cap.disable_auto,Settings::Trigger(_)=>self.cap.native_threshold};
             if supported!=Support::Supported{p.reason=Reason::Unsupported;return Ok(p);}
             if self.cap.timing!=ApplyTiming::Immediate{p.reason=Reason::Deferred(self.cap.timing);return Ok(p);}
             p.action=Some(Action::Configure(target));
         }else{
+            if trigger==Trigger::Settings{p.reason=Reason::AlreadyConfigured;return Ok(p);}
             if trigger==Trigger::BeforeTurn{
                 match self.policy.mode{
                     Mode::NativeDefault|Mode::Automatic{owner:Owner::Native,..}=>{p.reason=Reason::NativeOwns;return Ok(p);},
@@ -304,7 +314,7 @@ impl Gate {
         self.next+=1;self.attempts+=1;self.last_attempt=Some(now);
         self.attempted.push((p.context.as_ref().map(|c|c.revision),p.action.ok_or(Error::State)?));
         self.remember(&r.evidence);
-        let ticket=Ticket{instance:self.instance,id:self.next,plan:p,deadline_ms};
+        let ticket=Ticket{instance:self.instance,id:self.next,plan:p,dispatched_ms:now,deadline_ms};
         self.active=Some(Active{ticket:ticket.clone(),sequence:0,last_live:live.clone(),phase:Phase::Dispatched});Ok(ticket)
     }
     fn mark_unknown(&mut self,now:u64,pool:&mut Pool)->Result<(),Error>{
@@ -312,7 +322,7 @@ impl Gate {
         a.phase=Phase::Unknown;self.blocked=true;self.context=None;
         // A missing physical worker is already an unresolved external
         // condition. Retain the local hold even if pool cannot find it.
-        pool.disconnect(now,a.ticket.plan.lease.worker)?;Ok(())
+        pool.quarantine_maintenance(now,&a.ticket.plan.lease,self.instance)?;Ok(())
     }
     pub fn advance(&mut self,now:u64,pool:&mut Pool)->Result<(),Error>{
         self.clock(now)?;pool.advance(now)?;
@@ -366,7 +376,9 @@ impl Gate {
         }
         if let Some(c)=&r.after{
             if self.check_context(c,now).is_err()||c.evidence==r.evidence||c.evidence==worker.evidence
-                ||r.ticket.plan.context.as_ref().is_some_and(|b|b.revision==c.revision)&&r.ticket.plan.action==Some(Action::Compact){
+                ||c.observed_ms<r.ticket.dispatched_ms||live.context_revision!=Some(c.revision)
+                ||r.terminal==Terminal::Completed&&r.ticket.plan.context.as_ref().is_some_and(|b|b.revision==c.revision)
+                    &&r.ticket.plan.action==Some(Action::Compact){
                 self.mark_unknown(now,pool)?;return Err(Error::Evidence);
             }
         }

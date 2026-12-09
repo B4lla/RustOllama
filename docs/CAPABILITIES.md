@@ -57,7 +57,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Otros proveedores / Credential Broker / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
-| Compactación de proveedor | Gate de política por binding, config/ownership, claim de lifecycle, ack/terminal, métricas y reconciliación | 13 pruebas nuevas escritas, no ejecutadas; sin RPC/SDK/config oficial ni mediciones reales |
+| Compactación de proveedor | Gate de política por binding, config/ownership, claim de lifecycle, ack/terminal, métricas y reconciliación | 16 pruebas nuevas escritas, no ejecutadas; sin RPC/SDK/config oficial ni mediciones reales |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
 | Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
@@ -83,3 +83,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
 
 Endurecimiento: registro in-memory de perfil/cuenta y thread/binding exacto retenido durante todo el epoch, incluso tras salida limpia; revocación latched por cuenta, incluso sin worker; deadlines limitados por expiry de binding y review. No re-enrollment automático ni cambios de perfil/release/thread binding dentro del epoch; recuperación autenticada y registro durable pendientes. Tres pruebas adicionales escritas, no ejecutadas.
+
+Endurecimiento F07b: planificación de settings separada (Trigger::Settings), nunca cambia configuración por botón compactar o before-turn; exige revisión confirmada. Plan liga evidencia y vigencia live, usa sólo métricas frescas del contexto cuyo revision coincide con observación nativa; terminal after debe observarse desde dispatch y coincidir con revisión viva. No se amplía capability negociada para configurar. Cuarentena limitada al lease/claim exacto, no afecta futuras encarnaciones. Tres pruebas adicionales escritas, no ejecutadas; host sigue responsable de serializar dispatch, verificar métricas/revisión/identidad reales y persistir la exclusión.
