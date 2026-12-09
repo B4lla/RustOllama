@@ -4,6 +4,8 @@ pub mod compatibility;
 pub mod catalog;
 pub mod ollama;
 pub mod acquisition;
+#[cfg(feature="shared-cas-lab")]
+pub mod shared;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -18,7 +20,7 @@ const SCHEMA: u32 = 1;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error), Json(serde_json::Error), UnsafePath, Busy, InvalidId, InvalidTag,
-    Limit, Quota, Cancelled, Integrity, Exists, Schema, Stale, Missing, State, Unsupported, Protocol,
+    Limit, Quota, Cancelled, Integrity, Exists, Schema, Stale, Missing, State, Unsupported, Protocol, Database, Scope,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

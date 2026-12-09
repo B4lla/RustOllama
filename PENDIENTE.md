@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 CAS general lab (ADR-066): SQLite separado, namespaces model/attachment/revision/artifact, referencias exact-scope inmutables y tombstones, leases lógicas y release explícito, blobs por prefijo SHA-256, staging verificado y dedup, inventario de reconciliación, migración copy-only legacy (manifest/tags/journal exactos) y copia entre raíces sin cutover. 7 pruebas Rust nuevas escritas, no ejecutadas.
+- [ ] F03 CAS producto: auth/owner real, integración consumidores y F01/F02, migración semántica tags/pins/holds y orphans, cutover/traslado de volumen, cuotas físicas, GC 24h, crash/ACL y backup cifrado. Ver `docs/evidence/f03-shared-cas/closure.md`.
+
 - [x] F03 adquisición aislada (ADR-065): preview/importación explícita de pesos GGUF de manifest legacy Ollama, hash exacto y no modificación del origen, capas omitidas visibles; protocolo Range/If-Range/ETag fuerte, parcial local reanudable, cuotas de staging y margen, cancelación, verificación SHA-256 y publicación CAS, descarte explícito. 8 pruebas Rust nuevas escritas, no ejecutadas.
 - [ ] F03 adquisición producto: catálogos HF/Ollama oficiales, manifest indexes/shards/projector y preservación de auxiliares, transporte reqwest/TLS/egress/redirects autenticado, consentimiento real, retry timer, recuperación crash y reserva física multi-proceso. Ver `docs/evidence/f03-acquisition/closure.md`.
 

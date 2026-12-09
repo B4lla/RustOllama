@@ -26,6 +26,8 @@ F03 catálogo y referencias (ADR-064): 9 pruebas Rust escritas, no ejecutadas; l
 
 F03 adquisición (ADR-065): 8 pruebas Rust escritas, no ejecutadas; import Ollama legacy pesos-only y recepción local de streams admitidos, sin HTTP ni runtime.
 
+F03 CAS general (ADR-066): 7 pruebas Rust escritas, no ejecutadas. Feature opt-in shared-cas-lab con SQLx workspace existente; esquema aislado v1, no producto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

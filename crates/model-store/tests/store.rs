@@ -429,3 +429,121 @@ fn download_cancel_at_final_chunk_still_checks_framing()->Test{
     assert!(s.download_request(&spec,review(),staging())?.verify_only);
     assert_eq!(s.committed_bytes()?,0);Ok(())
 }
+
+#[cfg(feature="shared-cas-lab")]
+mod shared_cas_tests{
+    use super::*;
+    use ai_model_store::shared::{SharedCas,Scope,Namespace,RefKey,Payload,Limits as CasLimits};
+    use std::io::Read;
+    fn scope(owner:&str)->Scope{Scope{owner:owner.into(),workspace:"w".into(),project:None,conversation:None}}
+    fn key(namespace:Namespace,id:&str)->RefKey{RefKey{namespace,id:id.into()}}
+    fn payload(b:&[u8])->Payload{Payload{sha256:sha(b),bytes:b.len() as u64}}
+    fn caps()->CasLimits{CasLimits{max_blob_bytes:65536,max_library_bytes:1048576,free_margin_bytes:0}}
+    #[tokio::test]
+    async fn namespaces_and_exact_scope_share_bytes_not_references()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let other=scope("b");let b=b"fixture";let p=payload(b);
+        let m=key(Namespace::Model,"m");let a=key(Namespace::Attachment,"a");
+        assert!(!cas.put(&s,&m,&p,1,caps(),b.as_slice(), |_|true).await?.reused_blob);
+        assert!(matches!(cas.read_verified(&other,&m).await,Err(Error::Missing)));
+        assert!(cas.put(&other,&a,&p,2,caps(),b.as_slice(), |_|true).await?.reused_blob);
+        assert!(matches!(cas.put(&other,&key(Namespace::Artifact,"forged"),&p,3,caps(),b"invalid".as_slice(), |_|true).await,Err(Error::Integrity)));
+        let i=cas.maintenance_inventory().await?;assert_eq!(i.physical_blobs,1);assert_eq!(i.live_refs,2);
+        let mut bytes=Vec::new();cas.read_verified(&s,&m).await?.read_to_end(&mut bytes)?;assert_eq!(bytes,b);
+        assert!(cas.list(&s,Namespace::Attachment,None,32,false).await?.records.is_empty());
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.reference(&other,&a).await?.payload,p);Ok(())
+    }
+    #[tokio::test]
+    async fn lease_release_and_retirement_are_terminal()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Revision,"r");let p=payload(b"rev");
+        cas.put(&s,&k,&p,1,caps(),b"rev".as_slice(), |_|true).await?;
+        let lease=cas.acquire(&s,&k,"lease",2).await?;
+        assert!(matches!(cas.retire(&s,&k,&p,3,true).await,Err(Error::Busy)));
+        assert!(matches!(cas.release(&s,&lease,3,false).await,Err(Error::State)));
+        assert!(matches!(cas.release(&scope("other"),&lease,3,true).await,Err(Error::Stale)));
+        cas.release(&s,&lease,4,true).await?;
+        assert!(matches!(cas.acquire(&s,&k,"lease",5).await,Err(Error::Exists)));
+        assert!(matches!(cas.retire(&s,&k,&p,3,true).await,Err(Error::Busy)));
+        cas.retire(&s,&k,&p,5,true).await?;
+        assert!(matches!(cas.read_verified(&s,&k).await,Err(Error::Missing)));
+        assert!(matches!(cas.put(&s,&k,&p,6,caps(),b"rev".as_slice(), |_|true).await,Err(Error::Stale)));
+        let i=cas.maintenance_inventory().await?;assert_eq!(i.physical_blobs,1);assert_eq!(i.retired_refs,1);assert_eq!(i.active_leases,0);Ok(())
+    }
+    #[tokio::test]
+    async fn quota_cancel_orphan_and_missing_registered_are_distinct()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Artifact,"a");let p=payload(b"payload");
+        let mut l=caps();l.max_library_bytes=1;
+        assert!(matches!(cas.put(&s,&k,&p,1,l,b"payload".as_slice(), |_|true).await,Err(Error::Quota)));
+        assert!(matches!(cas.put(&s,&k,&p,1,caps(),b"payload".as_slice(), |n|n==0).await,Err(Error::Cancelled)));
+        assert_eq!(cas.maintenance_inventory().await?.physical_blobs,0);
+        let dir=d.path().join("blobs").join(&p.sha256[..2]);fs::create_dir(&dir)?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&dir,fs::Permissions::from_mode(0o700))?;}
+        let path=dir.join(&p.sha256);fs::write(&path,b"payload")?;
+        assert_eq!(cas.maintenance_inventory().await?.unregistered,vec![p.clone()]);
+        assert!(cas.put(&s,&k,&p,2,caps(),b"payload".as_slice(), |_|true).await?.reused_blob);
+        fs::remove_file(path)?;
+        assert_eq!(cas.maintenance_inventory().await?.missing_or_wrong_size,vec![p.clone()]);
+        assert!(matches!(cas.put(&s,&k,&p,3,caps(),b"payload".as_slice(), |_|true).await,Err(Error::Integrity)));Ok(())
+    }
+    #[tokio::test]
+    async fn copy_plan_keeps_source_and_rejects_stale_or_other_scope()->Test{
+        let a=setup()?;let b=setup()?;let mut src=SharedCas::initialize(a.path()).await?;let mut dst=SharedCas::initialize(b.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"m");let p=payload(b"weights");
+        src.put(&s,&k,&p,1,caps(),b"weights".as_slice(), |_|true).await?;
+        let plan=src.transfer_plan(&s,&k).await?;
+        assert!(src.copy_to(&mut dst,&scope("other"),&plan,caps(), |_|true).await.is_err());
+        let mut forged=plan.clone();forged.payload.bytes+=1;
+        assert!(matches!(src.copy_to(&mut dst,&s,&forged,caps(), |_|true).await,Err(Error::Stale)));
+        src.copy_to(&mut dst,&s,&plan,caps(), |_|true).await?;
+        assert!(src.copy_to(&mut dst,&s,&plan,caps(), |_|true).await?.already_registered);
+        assert_eq!(src.reference(&s,&k).await?.payload,p);assert_eq!(dst.reference(&s,&k).await?.payload,p);
+        src.retire(&s,&k,&p,2,true).await?;
+        assert!(src.copy_to(&mut dst,&s,&plan,caps(), |_|true).await.is_err());Ok(())
+    }
+    #[tokio::test]
+    async fn legacy_migration_preserves_exact_records_and_is_restartable()->Test{
+        use ai_model_store::catalog::Change;
+        let old=setup()?;let new=setup()?;let file=model(old.path())?;let src=Store::open(old.path())?;
+        let m=src.import(&file,None,None,limits(), |_|true)?;
+        src.tag("legacy",&m.manifest_sha256)?;
+        src.change_reference(&src.reference_summary()?.head,Change::Pin{key:"p".into(),manifest:m.manifest_sha256.clone()})?;
+        let plan=src.shared_migration_plan()?;assert_eq!(plan.items.len(),4);assert!(plan.source_retained&&!plan.cutover_authorized);
+        let mut dst=SharedCas::initialize(new.path()).await?;let s=scope("legacy-owner");
+        assert!(matches!(src.migrate_shared(&mut dst,&s,&plan,10,caps(),false,|_,_|true).await,Err(Error::State)));
+        assert!(matches!(src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|i,_|i<1).await,Err(Error::Cancelled)));
+        dst.close().await?;let mut dst=SharedCas::open(new.path()).await?;
+        let report=src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?;
+        assert_eq!(report.copied,3);assert_eq!(report.already_registered,1);
+        let mut archived=Vec::new();dst.read_verified(&s,&report.plan_artifact).await?.read_to_end(&mut archived)?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&archived)?,serde_json::to_value(&plan)?);
+        let mut bytes=Vec::new();dst.read_verified(&s,&key(Namespace::Artifact,&format!("manifest-{}",m.manifest_sha256))).await?.read_to_end(&mut bytes)?;
+        assert_eq!(sha(&bytes),m.manifest_sha256);assert_eq!(src.resolve_tag("legacy")?,m.manifest_sha256);
+        assert_eq!(src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|_,_|true).await?.already_registered,4);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn lease_receipt_cannot_target_an_identical_lease_in_another_scope()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=scope("a");let b=scope("b");let k=key(Namespace::Attachment,"same");let p=payload(b"data");
+        cas.put(&a,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.put(&b,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        let la=cas.acquire(&a,&k,"same",2).await?;let lb=cas.acquire(&b,&k,"same",2).await?;
+        assert!(matches!(cas.release(&b,&la,3,true).await,Err(Error::Stale)));
+        assert!(matches!(cas.retire(&b,&k,&p,3,true).await,Err(Error::Busy)));
+        assert!(matches!(cas.put(&a,&k,&p,4,caps(),b"data".as_slice(), |_|true).await,Err(Error::Stale)));
+        cas.release(&a,&la,3,true).await?;cas.release(&b,&lb,3,true).await?;
+        assert_eq!(cas.maintenance_inventory().await?.active_leases,0);Ok(())
+    }
+    #[tokio::test]
+    async fn root_lock_and_wrong_schema_reject()->Test{
+        let d=setup()?;let cas=SharedCas::initialize(d.path()).await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Busy)));
+        cas.close().await?;
+        assert!(SharedCas::initialize(d.path()).await.is_err());
+        let other=setup()?;let legacy=Store::open(other.path())?;drop(legacy);
+        assert!(SharedCas::open(other.path()).await.is_err());Ok(())
+    }
+}

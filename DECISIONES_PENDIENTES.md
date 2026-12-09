@@ -636,3 +636,7 @@ D27/D28: journal JSON append-only bajo lock existente, cadena SHA-256 sin autent
 ### F03 — ADR-065: adquisición offline
 
 D29/D30/D31: subset manifest legacy explícito de Ollama, no índice ni selección automática; pesos GGUF únicos, config/auxiliares observados pero no importados. Range/If-Range y ETag fuerte, origen opaco/revisión y checksum aportados por host; no URL ni credenciales, no autenticidad. Parcial identificado por hash de spec, staging/espacio observado y copia adicional de import, reanudación explícita, no reset automático ni descarga de red. Retry hint sólo transitorios, hasta 3. Faltan protocolo upstream fijado, cliente reqwest/TLS/egress y validación real, cache catálogo y licencias, múltiples capas y runtime. A1–A5 intactas.
+
+### F03 — ADR-066: CAS general SQLite lab
+
+D27/D28: raíz privada separada, schema lab v1, scope exacto aportado por host (no auth), blobs por prefijo y registros SQLite sin payload, refs/leases inmutables con tombstones, staging+hash+publicación antes de DB. Inventario distingue huérfano no registrado y registrado ausente; no reparar/borrar automáticamente. Migración copy-only de modelos y registros legacy exactos, plan exacto archivado como artifact, no replay semántico de tags/pins/holds ni cutover; staging y huérfanos se reportan y conservan origen. Copia por ref viva y mismo scope a raíz separada. Cuota pico lógica y espacio observado, no reserva física. Falta auth, integración F01/F02, GC/grace, backup, ACL/crash, aceptación. A1–A5 intactas.
