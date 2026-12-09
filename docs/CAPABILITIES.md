@@ -4,7 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
-| Coordinación CAS y backup F03 (laboratorio) | Presupuestos entre escritores cooperantes, reconciliación de publicación, revisión de staging, backup quiescente y restore verificado a raíz vacía | 7 Rust escritas, no ejecutadas; sin reserva física, cifrado, backup live, runtime ni gates |
+| Coordinación CAS y backup F03 (laboratorio) | Presupuestos entre escritores cooperantes, reconciliación de publicación, revisión de staging, backup quiescente y restore verificado a raíz vacía | 8 Rust escritas, no ejecutadas; sin reserva física, cifrado, backup live, runtime ni gates |
 | Gestor de descargas F03 (laboratorio) | Cola persistente, presupuesto lógico, claim/revisión, pausa/retry/cancel/reconcile, worker HTTPS one-step opt-in | 9 pruebas escritas, no ejecutadas; sin daemon, reservas físicas, auth o integración de producto |
 | Transferencias remotas directas CAS (laboratorio) | HEAD ETag, ledger scope/plan/intento, reanudación, publicación GGUF y admisión explícita, abandono/limpieza terminal | 7 pruebas escritas, no ejecutadas; sin worker integrado, reservas físicas, auth, pruebas reales ni runtime |
 | Catálogo remoto F03 (laboratorio) | HF search/detail pin, Ollama manifest/blob, caché ETag, cliente TLS opt-in con egress y streaming reanudable | 11 pruebas Rust escritas, no ejecutadas; sin auth, API real, servidor simulado, CAS compartido directo ni UI |

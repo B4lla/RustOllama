@@ -167,11 +167,13 @@ impl SharedCas{
         let p=verify_locked(&src,max_bytes,&mut progress).await?;
         if p.plan_sha256!=expected_sha256{return Err(Error::Stale);}capacity(&dst,&p,margin)?;
         ensure_dir(&dst.join("blobs"))?;ensure_dir(&dst.join("staging"))?;
-        copy_exact(&src.join("index.sqlite"),&dst.join("index.sqlite"),&p.database,|n|progress(0,n))?;
+        // Publish the index last. A cancelled or interrupted blob copy
+        // must never leave a normally openable, incomplete CAS root.
         for (i,b) in p.blobs.iter().enumerate(){
             copy_exact(&blob_path(&src,&b.sha256)?,&create_blob_dir(&dst,&b.sha256)?,b,|n|progress(i+1,n))?;
         }
         #[cfg(unix)]{File::open(dst.join("blobs"))?.sync_all()?;File::open(&dst)?.sync_all()?;}
+        copy_exact(&src.join("index.sqlite"),&dst.join("index.sqlite"),&p.database,|n|progress(0,n))?;
         verify(&dst.join("index.sqlite"),&p.database,|_|true)?;
         let mut conn=connect(&dst).await?;
         quiescent(&mut conn).await?;

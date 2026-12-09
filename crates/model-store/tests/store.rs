@@ -1331,6 +1331,24 @@ mod shared_cas_tests{
         assert!(!target.path().join("index.sqlite").exists());Ok(())
     }
     #[tokio::test]
+    async fn storage_backup_cancelled_restore_never_publishes_index()->Test{
+        let d=setup()?;let b=setup()?;let target=setup()?;let s=scope("a");
+        let mut cas=SharedCas::initialize(d.path()).await?;
+        let _=routed_catalog(&mut cas,&s,b"fixture").await?;
+        let plan=cas.preview_backup(5,16*1024*1024,|_,_|true).await?;
+        cas.export_backup(b.path(),&plan,16*1024*1024,0,true,|_,_|true).await?;
+        // The first observation of blob 1 is verification. Cancel when its
+        // subsequent copy starts, before the destination index is published.
+        let mut visits=0;
+        let result=SharedCas::restore_backup(b.path(),target.path(),&plan.plan_sha256,16*1024*1024,0,true,|i,n|{
+            if i==1&&n==0{visits+=1;}
+            visits<2
+        }).await;
+        assert!(matches!(result,Err(Error::Cancelled)));
+        assert!(!target.path().join("index.sqlite").exists());
+        assert!(SharedCas::open(target.path()).await.is_err());Ok(())
+    }
+    #[tokio::test]
     async fn storage_backup_rejects_stale_plan_and_even_empty_staging()->Test{
         let d=setup()?;let b=setup()?;let s=scope("a");let mut cas=SharedCas::initialize(d.path()).await?;
         let plan=cas.preview_backup(1,16*1024*1024,|_,_|true).await?;
