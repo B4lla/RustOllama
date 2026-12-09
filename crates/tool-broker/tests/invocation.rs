@@ -22,7 +22,7 @@ fn fixture() -> (c::ConnectorManager,ToolRegistry,c::Binding,ToolDescriptor) {
     r.select(&d.key,ToolExposureMode::OnDemand,2).unwrap();
     (m,r,b,d)
 }
-fn gate(m: &c::ConnectorManager, run: &str) -> i::Gate { i::Gate::new(m,RunId::parse(run).unwrap()) }
+fn gate(m: &c::ConnectorManager, run: &str) -> i::Gate { i::Gate::new(m,RunId::parse(run).unwrap()).unwrap() }
 fn prepare(g:&mut i::Gate,m:&mut c::ConnectorManager,r:&mut ToolRegistry,b:&c::Binding,d:&ToolDescriptor,now:u64,args:&str) -> Result<i::Review,i::Error> {
     let e=m.exposure(b,&d.key,now).unwrap();
     let h=r.search("fixture",1,now).unwrap().remove(0).handle;
@@ -156,4 +156,47 @@ fn bounded_output_and_unknown_cleanup_do_not_certify_effect() {
     let t=g.dispatch(&mut m,&mut r,&b,&p,&pol,a,4).unwrap();
     assert_eq!(g.finish(t,i::Outcome::Completed,&vec![0;i::MAX_OUTPUT_BYTES+1],ev("out"),true,5),Err(i::Error::Evidence));
     assert_eq!(g.phase(),i::Phase::Unknown); assert!(g.records().is_empty());
+}
+
+#[test]
+fn rebuilt_registry_cannot_accept_old_handles_or_empty_snapshots() {
+    let (mut m,mut r,b,d)=fixture();
+    let empty=r.snapshot(1,vec![],1024,3).unwrap();
+    let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+    let mut rebuilt=ToolRegistry::new(scope("chat")).unwrap();
+    rebuilt.replace(vec![d.clone()],1,100).unwrap();
+    rebuilt.select(&d.key,ToolExposureMode::OnDemand,2).unwrap();
+    assert_eq!(r.revision(),rebuilt.revision());
+    assert_eq!(rebuilt.check_call(&h,3),Err(ai_tool_broker::toolset::Error::Stale));
+    assert_eq!(rebuilt.check_snapshot(&empty,3),Err(ai_tool_broker::toolset::Error::Stale));
+    let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let pol=policy(&p,Decision::Ask); let a=pol.approve(&p.request,3,10).unwrap();
+    assert!(matches!(g.dispatch(&mut m,&mut rebuilt,&b,&p,&pol,a,4),Err(i::Error::Stale)));
+}
+#[test]
+fn separate_gates_for_same_run_have_distinct_approval_fingerprints() {
+    let (mut m,mut r,b,d)=fixture();
+    let mut first=gate(&m,"run"); let mut second=gate(&m,"run");
+    let p=prepare(&mut first,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let q=prepare(&mut second,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    assert_ne!(p.request.fingerprint,q.request.fingerprint);
+    let a=policy(&p,Decision::Ask).approve(&p.request,3,10).unwrap();
+    assert!(matches!(second.dispatch(&mut m,&mut r,&b,&q,&policy(&q,Decision::Ask),a,4),Err(i::Error::Denied)));
+}
+#[test]
+fn approval_preview_exposes_exact_target_and_args_and_respects_catalog_ttl() {
+    let (mut m,mut r,b,d)=fixture();
+    r.replace(vec![d.clone()],3,8).unwrap();
+    r.select(&d.key,ToolExposureMode::OnDemand,3).unwrap();
+    let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"count":2,"name":"x"}"#).unwrap();
+    assert_eq!(p.deadline_ms,8);
+    let detail=g.review_details(&p).unwrap();
+    assert_eq!(detail.binding,&b); assert_eq!(detail.descriptor,&d);
+    assert_eq!(detail.canonical_arguments,r#"{"count":2,"name":"x"}"#);
+    let mut forged=p.clone(); forged.arguments_sha256=[9;32];
+    assert!(matches!(g.review_details(&forged),Err(i::Error::Stale)));
+    g.advance(8).unwrap();
+    assert!(matches!(g.review_details(&p),Err(i::Error::State)));
 }

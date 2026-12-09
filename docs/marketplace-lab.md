@@ -29,3 +29,5 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --locked -p ai-tool-broker --test invocation --test toolset --test connectors
 cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
 ```
+
+Endurecimiento: incarnaciones locales monotónicas de ToolRegistry y Gate, ligadas a handles/snapshots/fingerprint (no durables), rechazo de reconstrucciones con misma revisión; preview exacto de binding/descriptor/args antes de aprobación; TTL limitado también por catálogo. Tres pruebas adicionales escritas, no ejecutadas. El host debe impedir múltiples gates para una misma ejecución real y persistir la identidad antes de dispatch; no hay garantía de exclusión ni anti-replay tras reinicio.

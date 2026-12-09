@@ -5,7 +5,9 @@ use super::{Binding, ConnectorManager, Exposure};
 use crate::{Action, Approval, Decision, Policy, Request, Scope, schema, toolset::{Handle, ToolRegistry}};
 use ai_domain::{EvidenceId, RunId};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::atomic::{AtomicU64, Ordering}};
+
+static NEXT_GATE: AtomicU64 = AtomicU64::new(1);
 
 const MAX_CALLS: u64 = 128;
 const MAX_TTL: u64 = 60_000;
@@ -23,6 +25,13 @@ pub struct Review {
     pub deadline_ms: u64,
     pub schema_sha256: [u8;32],
     pub arguments_sha256: [u8;32],
+}
+/// Borrowed exact review inputs. Render only in an authorized UI; never
+/// log arguments or treat schema validity as a semantic safety check.
+pub struct ReviewDetails<'a> {
+    pub binding: &'a Binding,
+    pub descriptor: &'a crate::toolset::ToolDescriptor,
+    pub canonical_arguments: &'a str,
 }
 struct Pending {
     review: Review,
@@ -55,7 +64,8 @@ enum State { Idle, Pending(Box<Pending>), Active(Box<Active>), Unknown(Review) }
 pub struct Gate {
     scope: Scope,
     epoch: [u8;32],
-    /// Unique instance per run; no durable uniqueness in this lab.
+    /// Process-local gate incarnation plus run. No durable uniqueness.
+    instance: u64,
     run: RunId,
     now: u64,
     next: u64,
@@ -74,9 +84,16 @@ fn action(a: Action) -> &'static str {
     }
 }
 impl Gate {
-    pub fn new(manager: &ConnectorManager, run: RunId) -> Self {
-        Self { scope: manager.scope.clone(), epoch: manager.epoch, run, now: manager.observed_ms,
-            next: 0, state: State::Idle, records: Vec::new(), evidence: BTreeSet::new() }
+    pub fn new(manager: &ConnectorManager, run: RunId) -> Result<Self,Error> {
+        let instance = NEXT_GATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Limit)?;
+        Ok(Self { scope: manager.scope.clone(), epoch: manager.epoch, instance, run, now: manager.observed_ms,
+            next: 0, state: State::Idle, records: Vec::new(), evidence: BTreeSet::new() })
+    }
+    pub fn review_details(&self, review: &Review) -> Result<ReviewDetails<'_>,Error> {
+        let State::Pending(p) = &self.state else { return Err(Error::State); };
+        if &p.review != review { return Err(Error::Stale); }
+        Ok(ReviewDetails { binding: &p.exposure.binding, descriptor: &p.exposure.descriptor,
+            canonical_arguments: p.arguments.canonical() })
     }
     pub fn phase(&self) -> Phase {
         match self.state { State::Idle => Phase::Idle, State::Pending(_) => Phase::AwaitingApproval,
@@ -117,11 +134,14 @@ impl Gate {
         let schema = schema::Schema::parse(raw_schema).map_err(|_| Error::Schema)?;
         let arguments = schema.arguments(raw_args).map_err(|_| Error::Schema)?;
         let deadline_ms = now.checked_add(ttl_ms).ok_or(Error::Limit)?
-            .min(manager.account(live,now).map_err(|_| Error::Stale)?.expires_ms);
+            .min(manager.account(live,now).map_err(|_| Error::Stale)?.expires_ms)
+            .min(registry.expires_ms());
         let id = self.next.checked_add(1).ok_or(Error::Limit)?;
         let mut h = Sha256::new();
         field(&mut h,b"rustollama-connector-call-v1");
         field(&mut h,&self.epoch);
+        field(&mut h,&self.instance.to_be_bytes());
+        field(&mut h,&registry.instance().to_be_bytes());
         field(&mut h,self.scope.owner.as_str().as_bytes());
         field(&mut h,self.scope.workspace.as_str().as_bytes());
         field(&mut h,self.scope.project.as_ref().map_or("",|x| x.as_str()).as_bytes());

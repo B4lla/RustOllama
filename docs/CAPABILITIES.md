@@ -62,7 +62,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
 | Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
 | Adjuntos, MIME, PDF, vision, OCR y retrieval híbrido | No integrado | N/D |
-| Skills / toolset lazy | Catálogos, selección exacta, snapshot por turno, subconjunto schema/args canónicos, gate F10/F17 Ask y reconciliación | 12 pruebas nuevas escritas, no ejecutadas; sin transporte ni tokenizer |
+| Skills / toolset lazy | Catálogos, selección exacta, snapshot por turno, subconjunto schema/args canónicos, gate F10/F17 Ask y reconciliación | 15 pruebas nuevas escritas, no ejecutadas; sin transporte ni tokenizer |
 | Agent Skills YAML/Studio, AGENTS.md, comandos y MCP runtime | No integrado; no parsing, transporte ni efectos | N/D |
 | Política de acceso web | Laboratorio puro: Off, allowlist, DNS/GET separados, peer, redirects y caps | 10 tests escritos; fixture SHA-256 independiente; sin Rust, red ni SSRF real |
 | Search/fetch/preview localhost/WebView2 | No integrado; no DNS, HTTP, navegador o IPC | N/D |
@@ -81,3 +81,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+Endurecimiento: incarnaciones locales monotónicas de ToolRegistry y Gate, ligadas a handles/snapshots/fingerprint (no durables), rechazo de reconstrucciones con misma revisión; preview exacto de binding/descriptor/args antes de aprobación; TTL limitado también por catálogo. Tres pruebas adicionales escritas, no ejecutadas. El host debe impedir múltiples gates para una misma ejecución real y persistir la identidad antes de dispatch; no hay garantía de exclusión ni anti-replay tras reinicio.
