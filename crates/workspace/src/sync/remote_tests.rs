@@ -1,6 +1,6 @@
 //! F19d: pinned test job, approved profile, exact environment and result
 //! attribution. No spawn, shell, sandbox, CAS materialization or LLM.
-use super::{Error,Hash,Lease,Mirror,Pin,Release,valid,id,field};
+use super::{Error,Hash,Lease,Mirror,Pin,Release,Revision,valid,id,field};
 use sha2::{Digest as _,Sha256};
 
 const MAX_ARGS:usize=64;
@@ -92,7 +92,8 @@ pub struct Report {
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ResultView {
-    pub tested:Hash,pub current:Option<Hash>,pub outcome:Outcome,pub stale:bool,
+    pub tested:Hash,pub mirror_head:Option<Hash>,pub current:Option<Hash>,pub outcome:Outcome,pub stale:bool,
+    pub authoritative_head_known:bool,
     pub certifies_current:bool,pub report:Report,
 }
 pub struct Job {
@@ -167,12 +168,22 @@ impl Job {
     }
     /// Staleness is evaluated against current head, never frozen when the
     /// result arrives. No automatic reuse for a different profile or input.
-    pub fn view(&self,mirror:&Mirror)->Result<ResultView,Error> {
+    pub fn view(&self,mirror:&Mirror,authoritative_head:Option<&Revision>)->Result<ResultView,Error> {
         let (outcome,report)=self.report.as_ref().ok_or(Error::State)?;
-        if mirror.scope!=self.start.lease.scope||mirror.node!=self.start.lease.node { return Err(Error::Scope); }
-        let current=mirror.head().map(|r|r.hash());
-        let stale=current!=Some(self.start.lease.revision);
-        Ok(ResultView{tested:self.start.lease.revision,current,outcome:*outcome,stale,
-            certifies_current:!stale&&*outcome==Outcome::Success,report:report.clone()})
+        if mirror.scope!=self.start.lease.scope||mirror.node!=self.start.lease.node
+            ||mirror.incarnation!=self.start.lease.incarnation { return Err(Error::Scope); }
+        // The worker's live mirror may lag behind the source. Only an
+        // independently observed authoritative head can certify freshness.
+        // Host must authenticate it and obtain it at the time of this view.
+        if authoritative_head.is_some_and(|r|r.scope()!=&self.start.lease.scope||r.sequence()<self.start.lease.sequence) {
+            return Err(Error::Stale);
+        }
+        let mirror_head=mirror.head().map(Revision::hash);
+        let current=authoritative_head.map(Revision::hash);
+        let stale=current.is_some_and(|h|h!=self.start.lease.revision);
+        Ok(ResultView{tested:self.start.lease.revision,mirror_head,current,outcome:*outcome,stale,
+            authoritative_head_known:current.is_some(),
+            certifies_current:current==Some(self.start.lease.revision)&&mirror_head.is_some()&&*outcome==Outcome::Success,
+            report:report.clone()})
     }
 }

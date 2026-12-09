@@ -84,8 +84,15 @@ fn expired_or_aborted_stage_never_changes_head() {
     let mut m=mirror();let a=initial(&mut m);let b=rev(2,Some(a.hash()),vec![]);
     let d=s::Delta::between(&a,&b).unwrap();let st=m.stage(3,b.clone(),Some(&d),false,2).unwrap();
     m.advance(5).unwrap();
-    assert_eq!(m.publish(5,s::Publication{stage:st,manifest:b.manifest().hash(),evidence:[11;32],committed_and_pinned:true}),Err(s::Error::Stale));
+    assert_eq!(m.publish(5,s::Publication{stage:st.clone(),manifest:b.manifest().hash(),evidence:[11;32],committed_and_pinned:true}),Err(s::Error::State));
+    assert!(m.head().is_none());assert_eq!(m.uncertain_stage(),Some(&st));
+    assert_eq!(m.stage(5,b.clone(),Some(&d),false,100),Err(s::Error::State));
+    m.reconcile(5,s::Reconciliation{stage:st,evidence:[14;32],resolution:s::Resolution::NotPublished,
+        observed_head:Some(a.hash()),cleanup_confirmed:true},true).unwrap();
     let st=stage(&mut m,6,b,Some(&d));m.abort(&st).unwrap();
+    assert!(m.head().is_none());
+    m.reconcile(7,s::Reconciliation{stage:st,evidence:[15;32],resolution:s::Resolution::NotPublished,
+        observed_head:Some(a.hash()),cleanup_confirmed:true},true).unwrap();
     assert_eq!(m.head().unwrap().hash(),a.hash());
 }
 #[test]
@@ -140,17 +147,17 @@ fn success_on_previous_revision_is_stale_not_current() {
     let b=rev(2,Some(a.hash()),vec![file("src","new.rs",9,3)]);
     let d=s::Delta::between(&a,&b).unwrap();let st=stage(&mut m,4,b.clone(),Some(&d));publish(&mut m,5,st,b.manifest().hash());
     let r=report(&j);let cleanup=release(j.dispatch().lease.clone());j.finish(&mut m,6,r,cleanup).unwrap();
-    let v=j.view(&m).unwrap();assert_eq!(v.outcome,t::Outcome::Success);assert!(v.stale);assert!(!v.certifies_current);
+    let v=j.view(&m,Some(&b)).unwrap();assert_eq!(v.outcome,t::Outcome::Success);assert!(v.stale);assert!(!v.certifies_current);
     assert_eq!(v.tested,a.hash());assert_eq!(v.current,Some(b.hash()));
 }
 #[test]
 fn result_staleness_is_recomputed_after_completion() {
     let mut m=mirror();let a=initial(&mut m);let mut j=job(&mut m,&a);
     let r=report(&j);let cleanup=release(j.dispatch().lease.clone());j.finish(&mut m,5,r,cleanup).unwrap();
-    assert!(j.view(&m).unwrap().certifies_current);
+    assert!(j.view(&m,Some(&a)).unwrap().certifies_current);
     let b=rev(2,Some(a.hash()),vec![]);let d=s::Delta::between(&a,&b).unwrap();
     let st=stage(&mut m,6,b.clone(),Some(&d));publish(&mut m,7,st,b.manifest().hash());
-    assert!(j.view(&m).unwrap().stale);
+    assert!(j.view(&m,Some(&b)).unwrap().stale);
 }
 #[test]
 fn exit_zero_without_executed_tests_is_inconclusive() {
@@ -158,7 +165,7 @@ fn exit_zero_without_executed_tests_is_inconclusive() {
         let mut m=mirror();let a=initial(&mut m);let mut j=job(&mut m,&a);
         let mut r=report(&j);r.counts=counts;
         let cleanup=release(j.dispatch().lease.clone());j.finish(&mut m,5,r,cleanup).unwrap();
-        assert_eq!(j.view(&m).unwrap().outcome,t::Outcome::Inconclusive);
+        assert_eq!(j.view(&m,Some(&a)).unwrap().outcome,t::Outcome::Inconclusive);
     }
 }
 #[test]
@@ -169,7 +176,7 @@ fn cancel_or_lost_and_late_success_never_certify() {
         let r=report(&j);let mut cleanup=release(j.dispatch().lease.clone());cleanup.resources_released=false;
         assert_eq!(j.finish(&mut m,5,r.clone(),cleanup),Err(s::Error::Evidence));assert_eq!(m.held().len(),1);
         let cleanup=release(j.dispatch().lease.clone());j.finish(&mut m,5,r,cleanup).unwrap();
-        assert_eq!(j.view(&m).unwrap().outcome,t::Outcome::Inconclusive);
+        assert_eq!(j.view(&m,Some(&a)).unwrap().outcome,t::Outcome::Inconclusive);
     }
 }
 #[test]
@@ -179,4 +186,33 @@ fn mismatched_report_and_oversized_output_do_not_release() {
     assert_eq!(j.finish(&mut m,5,r,cleanup.clone()),Err(s::Error::Evidence));
     let mut r=report(&j);r.logs=Some(t::Artifact{sha256:[30;32],bytes:9*1024*1024});
     assert_eq!(j.finish(&mut m,5,r,cleanup),Err(s::Error::Limit));assert_eq!(m.held().len(),1);
+}
+
+#[test]
+fn authoritative_head_not_worker_mirror_controls_freshness() {
+    let mut m=mirror();let a=initial(&mut m);let mut j=job(&mut m,&a);
+    let r=report(&j);let cleanup=release(j.dispatch().lease.clone());j.finish(&mut m,5,r,cleanup).unwrap();
+    let b=rev(2,Some(a.hash()),vec![]);
+    let v=j.view(&m,Some(&b)).unwrap();assert_eq!(v.mirror_head,Some(a.hash()));
+    assert!(v.stale);assert!(!v.certifies_current);
+    let v=j.view(&m,None).unwrap();assert!(!v.authoritative_head_known);assert!(!v.certifies_current);
+}
+#[test]
+fn interrupted_publication_requires_exact_reconciliation() {
+    let mut m=mirror();let a=initial(&mut m);let b=rev(2,Some(a.hash()),vec![]);
+    let d=s::Delta::between(&a,&b).unwrap();let st=stage(&mut m,3,b.clone(),Some(&d));m.abort(&st).unwrap();
+    assert!(m.head().is_none());assert!(m.pin(4,pin("test",&a),10).is_err());
+    let mut r=s::Reconciliation{stage:st,evidence:[14;32],resolution:s::Resolution::Published,
+        observed_head:Some(a.hash()),cleanup_confirmed:true};
+    assert_eq!(m.reconcile(4,r.clone(),true),Err(s::Error::Evidence));r.observed_head=Some(b.hash());
+    assert_eq!(m.reconcile(4,r.clone(),false),Err(s::Error::Evidence));
+    m.reconcile(4,r,true).unwrap();assert_eq!(m.head().unwrap().hash(),b.hash());
+}
+#[test]
+fn rebuilt_mirror_rejects_old_stage_and_lease() {
+    let mut m=mirror();let a=initial(&mut m);let old=m.pin(3,pin("test",&a),10).unwrap();
+    let mut next=mirror();let st=stage(&mut next,1,a.clone(),None);publish(&mut next,2,st,a.manifest().hash());
+    let new=next.pin(3,pin("test",&a),10).unwrap();
+    assert_ne!(old.incarnation,new.incarnation);
+    assert_eq!(next.release(4,release(old)),Err(s::Error::Stale));assert_eq!(next.held(),vec![new]);
 }

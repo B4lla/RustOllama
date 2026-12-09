@@ -11,4 +11,6 @@
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
 
-F04b/F19c/F19d sync protocol y remote tests: 14 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Manifest/revision y mirror lógico, receipts sintéticos y test job sin proceso. No CAS, FS, red, sandbox, ejecución ni evidencia física. Ver `docs/evidence/f19c-d-workspace-sync-tests/closure.md`.
+F04b/F19c/F19d sync protocol y remote tests: 17 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. Manifest/revision y mirror lógico, receipts sintéticos y test job sin proceso. No CAS, FS, red, sandbox, ejecución ni evidencia física. Ver `docs/evidence/f19c-d-workspace-sync-tests/closure.md`.
+
+Endurecimiento: incarnation local monotónica del mirror incluida en stage/lease, no durable; abort/expiry/revoke mantienen stage incierta hasta reconciliación exacta de publicación y cleanup, ocultan head y bloquean nuevas etapas/pins. ResultView distingue head del mirror y head autoritativo suministrado por host; sin fuente actual conocida no certifica revisión. Tres pruebas adicionales escritas, no ejecutadas. El host debe autenticar y obtener la revisión autoritativa en el momento de consulta y reconciliar durablemente tras reinicio.

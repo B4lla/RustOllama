@@ -4,7 +4,8 @@
 //! This is distinct from the F04 local filesystem observation manifest.
 pub mod remote_tests;
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet},sync::atomic::{AtomicU64,Ordering}};
+static NEXT_MIRROR: AtomicU64=AtomicU64::new(1);
 
 pub type Hash = [u8;32];
 const MAX_FILES: usize = 4096;
@@ -199,7 +200,7 @@ impl Delta {
 pub struct Node { pub id:Hash,pub epoch:Hash }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Stage {
-    pub scope:Scope,pub node:Node,pub id:u64,pub revision:Hash,
+    pub scope:Scope,pub node:Node,pub incarnation:u64,pub id:u64,pub revision:Hash,
     pub deadline_ms:u64,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -217,7 +218,8 @@ pub struct Publication {
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Lease {
-    pub scope:Scope,pub node:Node,pub job:String,pub revision:Hash,
+    pub scope:Scope,pub node:Node,pub incarnation:u64,pub job:String,pub revision:Hash,
+    pub sequence:u64,
     pub fence:u64,pub deadline_ms:u64,pub logical_bytes:u64,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -231,29 +233,45 @@ pub struct Release {
 }
 struct Pending {
     stage:Stage,revision:Revision,verified:BTreeMap<Hash,Hash>,evidence:BTreeSet<Hash>,
+    blobs:BTreeMap<Hash,u64>,uncertain:bool,
+}
+/// Exact post-interruption observation. NotPublished requires proof that
+/// the prior head is unchanged and all staging effects are reconciled.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Resolution { NotPublished, Published }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Reconciliation {
+    pub stage:Stage,pub evidence:Hash,pub resolution:Resolution,
+    pub observed_head:Option<Hash>,pub cleanup_confirmed:bool,
 }
 struct Active { lease:Lease,expired:bool,pin_evidence:Hash }
 /// Single trusted authority for one scope and node incarnation. Holds no
 /// blob bodies. The adapter owns CAS quotas, staging and durable leases.
 pub struct Mirror {
-    scope:Scope,node:Node,now:u64,revoked:bool,head:Option<Revision>,
+    scope:Scope,node:Node,incarnation:u64,now:u64,revoked:bool,head:Option<Revision>,
     pending:Option<Pending>,next_stage:u64,next_fence:u64,
     jobs:BTreeSet<String>,active:BTreeMap<String,Active>,
 }
 impl Mirror {
     pub fn new(scope:Scope,node:Node,now:u64)->Result<Self,Error> {
         if !scope.valid() || !valid(node.id) || !valid(node.epoch) { return Err(Error::Invalid); }
-        Ok(Self{scope,node,now,revoked:false,head:None,pending:None,next_stage:0,
+        let incarnation=NEXT_MIRROR.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
+        Ok(Self{scope,node,incarnation,now,revoked:false,head:None,pending:None,next_stage:0,
             next_fence:0,jobs:BTreeSet::new(),active:BTreeMap::new()})
     }
     pub fn advance(&mut self,now:u64)->Result<(),Error> {
         if now<self.now { return Err(Error::Clock); }
         self.now=now;
-        if self.pending.as_ref().is_some_and(|p|now>=p.stage.deadline_ms) { self.pending=None; }
+        if let Some(p)=self.pending.as_mut() { if now>=p.stage.deadline_ms { p.uncertain=true; } }
         for a in self.active.values_mut() { if now>=a.lease.deadline_ms { a.expired=true; } }
         Ok(())
     }
-    pub fn head(&self)->Option<&Revision> { if self.revoked { None } else { self.head.as_ref() } }
+    pub fn head(&self)->Option<&Revision> {
+        if self.revoked || self.pending.as_ref().is_some_and(|p|p.uncertain) { None } else { self.head.as_ref() }
+    }
+    pub fn uncertain_stage(&self)->Option<&Stage> {
+        self.pending.as_ref().filter(|p|p.uncertain).map(|p|&p.stage)
+    }
     fn deadline(&self,ttl:u64)->Result<u64,Error> {
         if !(1..=MAX_TTL).contains(&ttl) { return Err(Error::Limit); }
         self.now.checked_add(ttl).ok_or(Error::Overflow)
@@ -280,21 +298,24 @@ impl Mirror {
         }
         let deadline_ms=self.deadline(ttl)?;
         self.next_stage=self.next_stage.checked_add(1).ok_or(Error::Overflow)?;
-        let stage=Stage{scope:self.scope.clone(),node:self.node.clone(),id:self.next_stage,revision:target.hash,deadline_ms};
-        self.pending=Some(Pending{stage:stage.clone(),revision:target,verified:BTreeMap::new(),evidence:BTreeSet::new()});
+        let stage=Stage{scope:self.scope.clone(),node:self.node.clone(),incarnation:self.incarnation,id:self.next_stage,revision:target.hash,deadline_ms};
+        let blobs=target.manifest.blobs();
+        self.pending=Some(Pending{stage:stage.clone(),revision:target,verified:BTreeMap::new(),evidence:BTreeSet::new(),blobs,uncertain:false});
         Ok(stage)
     }
     /// All unique target blobs, not only changed files. Adapter may use a
     /// verified scoped CAS hit rather than retransmit. No cross-project read.
     pub fn missing(&self,stage:&Stage)->Result<Vec<(Hash,u64)>,Error> {
         let p=self.pending.as_ref().filter(|p|&p.stage==stage).ok_or(Error::Stale)?;
-        Ok(p.revision.manifest.blobs().into_iter().filter(|(hash,_)|!p.verified.contains_key(hash)).collect())
+        if p.uncertain { return Err(Error::State); }
+        Ok(p.blobs.iter().filter(|(hash,_)|!p.verified.contains_key(*hash)).map(|(h,n)|(*h,*n)).collect())
     }
     pub fn observe_blob(&mut self,now:u64,r:BlobReceipt)->Result<(),Error> {
         self.advance(now)?;
         let p=self.pending.as_mut().filter(|p|p.stage==r.stage).ok_or(Error::Stale)?;
+        if p.uncertain { return Err(Error::State); }
         if !r.scoped_verified || !valid(r.evidence) || p.evidence.contains(&r.evidence)
-            || p.revision.manifest.blobs().get(&r.sha256)!=Some(&r.bytes) || p.verified.contains_key(&r.sha256) {
+            || p.blobs.get(&r.sha256)!=Some(&r.bytes) || p.verified.contains_key(&r.sha256) {
             return Err(Error::Evidence);
         }
         p.evidence.insert(r.evidence); p.verified.insert(r.sha256,r.evidence); Ok(())
@@ -303,6 +324,7 @@ impl Mirror {
         self.advance(now)?;
         if self.revoked { return Err(Error::Revoked); }
         let p=self.pending.as_ref().filter(|p|p.stage==r.stage).ok_or(Error::Stale)?;
+        if p.uncertain { return Err(Error::State); }
         if !r.committed_and_pinned || !valid(r.evidence) || p.evidence.contains(&r.evidence)
             || r.manifest!=p.revision.manifest.hash || !self.missing(&r.stage)?.is_empty() {
             return Err(Error::Evidence);
@@ -312,26 +334,46 @@ impl Mirror {
         self.head=Some(pending.revision);
         Ok(hash)
     }
-    /// Abort metadata only: host must clean its staging and reconcile any
-    /// publication that might already have occurred before allowing reuse.
+    /// Abort requests reconciliation; neither timeout nor cancel proves
+    /// that the external publication was absent. Hide head and block stage
+    /// and new pins until the exact outcome is established.
     pub fn abort(&mut self,stage:&Stage)->Result<(),Error> {
-        if self.pending.as_ref().is_none_or(|p|&p.stage!=stage) { return Err(Error::Stale); }
-        self.pending=None; Ok(())
+        let p=self.pending.as_mut().filter(|p|&p.stage==stage).ok_or(Error::Stale)?;
+        p.uncertain=true; Ok(())
+    }
+    pub fn reconcile(&mut self,now:u64,r:Reconciliation,confirmed:bool)->Result<(),Error> {
+        self.advance(now)?;
+        let p=self.pending.as_ref().filter(|p|p.stage==r.stage&&p.uncertain).ok_or(Error::Stale)?;
+        if !confirmed||!r.cleanup_confirmed||!valid(r.evidence)||p.evidence.contains(&r.evidence) {
+            return Err(Error::Evidence);
+        }
+        match r.resolution {
+            Resolution::NotPublished if r.observed_head==self.head.as_ref().map(Revision::hash)=>{},
+            // Even a positive publication observation cannot invent missing
+            // blob verification. Reconcile this externally if incomplete.
+            Resolution::Published if r.observed_head==Some(p.revision.hash)&&p.verified.len()==p.blobs.len()=>{},
+            _=>return Err(Error::Evidence),
+        }
+        let p=self.pending.take().ok_or(Error::State)?;
+        if r.resolution==Resolution::Published { self.head=Some(p.revision); }
+        Ok(())
     }
     /// New jobs pin the current complete head only; existing leases remain
     /// on the old revision when live head advances. No CAS allocation here.
     pub fn pin(&mut self,now:u64,p:Pin,ttl:u64)->Result<Lease,Error> {
         self.advance(now)?;
         if self.revoked { return Err(Error::Revoked); }
-        let head=self.head.as_ref().ok_or(Error::State)?;
+        let head=self.head().ok_or(Error::State)?;
         if p.scope!=self.scope || p.node!=self.node || p.revision!=head.hash { return Err(Error::Scope); }
         if !p.verified_overlay_and_pin || !valid(p.evidence) || !id(&p.job) { return Err(Error::Evidence); }
         if self.jobs.contains(&p.job) { return Err(Error::Stale); }
         if self.jobs.len()>=MAX_JOBS || self.active.len()>=MAX_LEASES { return Err(Error::Limit); }
+        let sequence=head.sequence;
+        let logical_bytes=head.manifest.total;
         let deadline_ms=self.deadline(ttl)?;
         self.next_fence=self.next_fence.checked_add(1).ok_or(Error::Overflow)?;
-        let lease=Lease{scope:self.scope.clone(),node:self.node.clone(),job:p.job,revision:p.revision,
-            fence:self.next_fence,deadline_ms,logical_bytes:head.manifest.total};
+        let lease=Lease{scope:self.scope.clone(),node:self.node.clone(),incarnation:self.incarnation,job:p.job,revision:p.revision,
+            sequence, fence:self.next_fence,deadline_ms,logical_bytes};
         self.jobs.insert(lease.job.clone());
         self.active.insert(lease.job.clone(),Active{lease:lease.clone(),expired:false,pin_evidence:p.evidence});
         Ok(lease)
@@ -354,7 +396,8 @@ impl Mirror {
         self.active.remove(&r.lease.job); Ok(())
     }
     pub fn revoke(&mut self) {
-        self.revoked=true; self.pending=None;
+        self.revoked=true;
+        if let Some(p)=self.pending.as_mut() { p.uncertain=true; }
         for a in self.active.values_mut() { a.expired=true; }
     }
 }

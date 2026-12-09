@@ -77,7 +77,9 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
-| Sync distribuido / tests remotos | Manifests/revisiones/deltas, mirror staging y leases, perfiles exactos y stale de resultados | 14 pruebas escritas, no ejecutadas; sin CAS, watcher, red, ejecución, sandbox ni persistencia |
+| Sync distribuido / tests remotos | Manifests/revisiones/deltas, mirror staging y leases, perfiles exactos y stale de resultados | 17 pruebas escritas, no ejecutadas; sin CAS, watcher, red, ejecución, sandbox ni persistencia |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+Endurecimiento: incarnation local monotónica del mirror incluida en stage/lease, no durable; abort/expiry/revoke mantienen stage incierta hasta reconciliación exacta de publicación y cleanup, ocultan head y bloquean nuevas etapas/pins. ResultView distingue head del mirror y head autoritativo suministrado por host; sin fuente actual conocida no certifica revisión. Tres pruebas adicionales escritas, no ejecutadas. El host debe autenticar y obtener la revisión autoritativa en el momento de consulta y reconciliar durablemente tras reinicio.
