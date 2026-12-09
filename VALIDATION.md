@@ -2,6 +2,8 @@
 
 **Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
 
+Incremento posterior sobre 0.0.51: observación de cola (ADR-054). Tres pruebas Rust adicionales escritas, no ejecutadas; consultar `docs/evidence/f01-queue-observation/closure.md`.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Observación de cola de mantenimiento | Snapshot coherente y páginas de ventanas, CLI offline y resumen supervisor | 3 pruebas Rust escritas; sin ejecución ni autorización de dispatch |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |

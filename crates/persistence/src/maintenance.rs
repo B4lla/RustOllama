@@ -44,6 +44,30 @@ impl CheckWindow {
 pub struct CheckJobRecord { pub id: JobId, pub job: CheckJob }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckJobPage { pub records: Vec<CheckJobRecord>, pub next: Option<JobId> }
+/// One SQLite observation at an explicitly supplied UTC instant. Ready means
+/// eligible by time, not authorized or guaranteed to dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckQueueSnapshot {
+    pub observed_ms: u64,
+    pub queued_total: u64,
+    pub ready: u64,
+    pub future: u64,
+    pub expired: u64,
+    pub running: u64,
+    pub next_job: Option<JobId>,
+    pub next_window_ms: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledCheckRecord {
+    pub id: JobId,
+    pub job: CheckJob,
+    pub window: CheckWindow,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledCheckPage {
+    pub records: Vec<ScheduledCheckRecord>,
+    pub next: Option<JobId>,
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CheckJobSummary {
     pub queued: u64, pub running: u64, pub passed: u64,
@@ -135,6 +159,51 @@ impl Instance {
         let time: Option<i64> = sqlx::query_scalar("SELECT min(w.not_before_ms) FROM maintenance_window w JOIN maintenance_job j ON j.job_id=w.job_id WHERE j.state='queued' AND w.not_before_ms>?")
             .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
         time.map(unsigned).transpose()
+    }
+    /// One statement, consistent counts and candidate. Does not expire,
+    /// recover, claim, or grant permission. The candidate must be revalidated.
+    pub async fn check_queue_snapshot(&self, at_ms: u64) -> Result<CheckQueueSnapshot> {
+        let (ready, future, expired, running, next, next_window):
+            (i64, i64, i64, i64, Option<String>, Option<i64>) =
+            sqlx::query_as(include_str!("../queries/check_queue_snapshot.sql"))
+                .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
+        let (ready, future, expired, running) =
+            (unsigned(ready)?, unsigned(future)?, unsigned(expired)?, unsigned(running)?);
+        if running > 1 || next.is_some() != (running == 0 && ready > 0)
+            || next_window.is_some() != (future > 0) {
+            return Err(StoreError::Integrity);
+        }
+        let queued_total = ready.checked_add(future).and_then(|n| n.checked_add(expired))
+            .ok_or(StoreError::IntegerRange)?;
+        let next_job = next.map(|id| JobId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()?;
+        let next_window_ms = next_window.map(unsigned).transpose()?;
+        if next_window_ms.is_some_and(|t| t <= at_ms) { return Err(StoreError::Integrity); }
+        Ok(CheckQueueSnapshot { observed_ms: at_ms, queued_total, ready, future, expired,
+            running, next_job, next_window_ms })
+    }
+    /// Scheduled jobs only, including terminal records. One joined read, no
+    /// N+1 window lookup. Cursor is an ID, not a transaction across pages.
+    pub async fn list_scheduled_checks(&self, after: Option<&JobId>, limit: u32) -> Result<ScheduledCheckPage> {
+        if !(1..=16).contains(&limit) { return Err(StoreError::InvalidJobPage); }
+        let rows: Vec<(String, String, i64, i64, Option<i64>, i64, i64)> =
+            sqlx::query_as(include_str!("../queries/list_scheduled_checks.sql"))
+                .bind(after.map_or("", JobId::as_str)).bind(i64::from(limit) + 1)
+                .fetch_all(&self.pool).await?;
+        let mut records = rows.into_iter().map(|(id, state, created, updated, started, start, end)| {
+            if start < created || end <= start || started.is_some_and(|s| s < start || s >= end) {
+                return Err(StoreError::Integrity);
+            }
+            Ok(ScheduledCheckRecord {
+                id: JobId::parse(&id).map_err(|_| StoreError::Integrity)?,
+                job: decode_job(&state, created, updated, started)?,
+                window: CheckWindow { not_before_ms: unsigned(start)?, expires_ms: unsigned(end)? },
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let next = if records.len() > limit as usize {
+            let _ = records.pop();
+            Some(records.last().ok_or(StoreError::Integrity)?.id.clone())
+        } else { None };
+        Ok(ScheduledCheckPage { records, next })
     }
     pub async fn check_job_status(&self, id: &JobId) -> Result<Option<CheckJob>> {
         let row: Option<(String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/check_job_status.sql"))

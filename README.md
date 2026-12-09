@@ -613,3 +613,7 @@ El historial distingue `legacy_snapshot` de eventos registrados; no reconstruye 
 ## F01 — Recuperación IPC, journals y señales 0.0.48
 
 `ai-daemon lab-recover-ipc-socket <private-data-directory> --confirm` (Linux) elimina únicamente el socket diagnóstico abandonado tras verificar lease exclusiva, UID, tipo, modo, identidad y rechazo de conexión; no se ejecuta automáticamente, ni elimina archivos ordinarios. `lab-audit-restore` añade `run_history_mismatches` y `job_history_mismatches`; exige el journal completo dentro de un límite de 4096 filas por tipo, incluida la cuarentena exacta. SIGTERM/SIGINT y Ctrl+C/Ctrl+Break se gestionan mediante un módulo compartido con el supervisor (Windows foreground/supervisor; IPC sigue Linux). Ver ADR-050 y `docs/evidence/f01-socket-journal/closure.md` para aceptación futura. Ninguna prueba ni compilación ejecutada en esta entrega.
+
+### Observación de cola de mantenimiento (incremento sobre 0.0.51)
+
+Con el daemon detenido, `cargo run --locked -p ai-daemon -- lab-check-queue DIRECTORIO` muestra recuentos de ventanas futuras, vencidas, elegibles y jobs activos, más candidato y próxima ventana, en una sola observación. Elegible no significa autorizado; no materializa expiraciones. `cargo run --locked -p ai-daemon -- lab-list-check-windows DIRECTORIO [after-job]` devuelve hasta 16 ventanas, incluidas terminales. Usar `next_job` como cursor cuando exista; cada página es independiente. Sin cambio de esquema ni nueva dependencia. Ver ADR-054 y la ruta de validación diferida; sin compilación.

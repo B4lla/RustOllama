@@ -213,6 +213,7 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             let id = match db.next_check_job_at(now).await? {
                 Some(id) => id,
                 None if wait_window && !waited => {
+                    // The dispatch candidate is checked again after the timer.
                     let Some(next) = db.next_check_window_start(now).await? else { break; };
                     let delay = Duration::from_millis(next.saturating_sub(now));
                     if delay.is_zero() || delay > WINDOW_WAIT_LIMIT { break; }
@@ -233,14 +234,13 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
             completed += 1;
         }
-        let pending = db.next_check_job().await?.is_some();
         let stopped = stop.load(Ordering::Acquire);
-        let now = super::now_ms()?;
-        let future = db.next_check_window_start(now).await?;
-        let expired_remaining = db.has_expired_check_windows(now).await?;
-        let queued_total = db.summarize_check_jobs().await?.queued;
+        let queue = db.check_queue_snapshot(super::now_ms()?).await?;
+        let pending = queue.next_job.is_some();
+        let expired_remaining = queue.expired > 0;
+        let queued_total = queue.queued_total;
         println!("maintenance completed={completed} pending={pending} stop_requested={stopped}");
-        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", future.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", queue.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
         Ok::<bool, ai_persistence::StoreError>(stopped)
     }.await;
     db.close().await;
