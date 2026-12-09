@@ -28,3 +28,12 @@ cargo build --locked -p ai-provider-gateway
 ## Gate
 
 F01/F06/F07 siguen abiertas. No integrar el producto hasta superarlas. F12a (Credential Broker) y F12b (sesiones híbridas) requieren gates adicionales. Ver ADR-013 y D91–D98. El laboratorio no permite iniciar F13/F14 de producto ni certifica que un SDK, plan o modalidad de autenticación esté permitido.
+
+## F12a/F19e — broker central de operaciones
+
+`credential_broker::Broker` admite sólo operaciones tipadas, con `CredentialRef` opaco (no secreto), identity node/cert/epoch, job/scope/run/revision/fence/deadline, account, target/policy/limits exactos y evidencia host. Git se ejecutará en principal con registry y CLI/GCM/SSH local; no helper genérico para workers, URLs o shell arbitrarios. Push requiere precondición exacta y confirmación adicional. Native provider central requiere binding/thread exactos y live AccountSnapshot/Negotiated, modo agente nativo de suscripción permitido por host, cero coste adicional; no API ni billing unknown. `review/issue/redeem` consume grant de correlación (nonce host, epoch/incarnation/id/audience/TTL), no bearer token ni credencial del servicio. Host autentica peer y usuario, persiste intent y verifica target/args/egress/policy/vault antes de dispatch; sin permisos reales. `revalidate` antes de continuar, revocation/expiry/interrupt desconocidos retienen account/job hasta reconciliación, no auto replay. Resultado metadata hash/bytes/tokens, exige redaction y cleanup host; audit sin payload. No secretos, vault, transporte, autenticación, procesos ni datos reales. A2 mantiene presupuesto adicional cero; no se presupone que los términos permitan delegación. Local jobs sin secretos quedan fuera del broker.
+
+```sh
+cargo test --locked -p ai-provider-gateway --test credential_broker --test gateway
+cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
+```
