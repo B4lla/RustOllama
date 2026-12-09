@@ -336,3 +336,6 @@ pub mod claude;
 /// Shared lazy adapter admission and bounded transport framing.
 pub mod lifecycle;
 pub mod framing;
+
+/// Capability-gated native context maintenance (F07b/F13a/F14a).
+pub mod compaction;

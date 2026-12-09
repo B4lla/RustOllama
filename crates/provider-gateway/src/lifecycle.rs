@@ -132,6 +132,7 @@ struct Worker {
     last_sequence: u64,
     last_evidence: Option<EvidenceId>,
     uncertain: bool,
+    maintenance: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -320,7 +321,7 @@ impl Pool {
         self.threads.insert(thread.id().as_str().to_owned(), thread.clone());
         self.workers.insert(worker.id, Worker {
             thread, review, state: State::Starting(start.clone()), last_run: run.clone(),
-            last_sequence: 0, last_evidence: None, uncertain: false,
+            last_sequence: 0, last_evidence: None, uncertain: false, maintenance: None,
         });
         self.seen_runs.insert(run.as_str().to_owned());
         Ok(Admission::Start(start))
@@ -385,6 +386,7 @@ impl Pool {
             Self::quarantine(w, Uncertain::Ambiguous);
             return Ok(());
         }
+        if w.maintenance.is_some() { return Err(Error::State); }
         let Some(obs) = obs.filter(|o| o.worker == lease.worker && Self::check_observation(w, o)) else {
             Self::quarantine(w, Uncertain::IdentityMismatch);
             return Err(Error::Evidence);
@@ -393,6 +395,51 @@ impl Pool {
         Self::record(w, obs);
         w.state = State::Idle { until_ms };
         Ok(())
+    }
+    /// One maintenance claim per existing lifecycle lease, never a
+    /// second worker or independent account grant. The host must route
+    /// all native effects through its serialized per-chat dispatcher.
+    pub(crate) fn claim_maintenance(&mut self, now: u64, lease: &Lease,
+        session: &crate::compaction::Session, instance: u64, account: &AccountSnapshot,
+        negotiated: &Negotiated) -> Result<(), Error> {
+        self.check_maintenance_identity(now, lease, session, account, negotiated)?;
+        let w = self.worker_mut(lease.worker)?;
+        if w.maintenance.is_some() { return Err(Error::State); }
+        w.maintenance = Some(instance);
+        Ok(())
+    }
+    fn check_maintenance_identity(&mut self, now: u64, lease: &Lease,
+        session: &crate::compaction::Session, account: &AccountSnapshot,
+        negotiated: &Negotiated) -> Result<(), Error> {
+        self.revalidate(now, lease, account, negotiated, session.policy_revision)?;
+        let w = self.worker(lease.worker)?;
+        if w.thread != session.thread || w.review.surface != session.surface || w.review.release != session.release {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    pub(crate) fn check_maintenance(&mut self, now: u64, lease: &Lease,
+        session: &crate::compaction::Session, instance: u64, account: &AccountSnapshot,
+        negotiated: &Negotiated) -> Result<(), Error> {
+        self.check_maintenance_identity(now, lease, session, account, negotiated)?;
+        if self.worker(lease.worker)?.maintenance != Some(instance) { return Err(Error::State); }
+        Ok(())
+    }
+    pub(crate) fn finish_maintenance(&mut self, now: u64, lease: &Lease, instance: u64,
+        outcome: Outcome, obs: Observation) -> Result<(), Error> {
+        self.advance(now)?;
+        let w = self.worker_mut(lease.worker)?;
+        if !matches!(&w.state, State::Running(l) if l == lease) || w.maintenance != Some(instance) {
+            return Err(Error::Stale);
+        }
+        w.maintenance = None;
+        self.finish(now, lease, outcome, Some(obs))
+    }
+    /// The caller can inspect this hold before sending a normal turn.
+    pub fn maintenance_claimed(&self, lease: &Lease) -> Result<bool, Error> {
+        let w = self.worker(lease.worker)?;
+        if !matches!(&w.state, State::Running(l) if l == lease) { return Err(Error::Stale); }
+        Ok(w.maintenance.is_some())
     }
     fn stop_intent(&mut self, worker: WorkerId) -> Result<Stop, Error> {
         if matches!(self.worker(worker)?.state, State::Stopping(_)) { return Err(Error::State); }

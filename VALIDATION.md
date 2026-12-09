@@ -14,3 +14,5 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 F12/F12a shared lifecycle/framing: 20 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. No transporte real, SDK, login, vault, persistencia, permisos efectivos ni gasto. Ver `docs/evidence/f12-provider-lifecycle/closure.md`.
 
 Endurecimiento: registro in-memory de perfil/cuenta y thread/binding exacto retenido durante todo el epoch, incluso tras salida limpia; revocación latched por cuenta, incluso sin worker; deadlines limitados por expiry de binding y review. No re-enrollment automático ni cambios de perfil/release/thread binding dentro del epoch; recuperación autenticada y registro durable pendientes. Tres pruebas adicionales escritas, no ejecutadas.
+
+F07b/F13a/F14a: 13 pruebas Rust adicionales escritas, no ejecutadas; 33 acumuladas en PR #11. Sin dependencias ni migraciones nuevas. Gate compaction usa lifecycle existente y policy/telemetry host, no adapter real. Ver `docs/evidence/f07b-native-compaction/closure.md`.

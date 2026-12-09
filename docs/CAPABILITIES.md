@@ -57,7 +57,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Otros proveedores / Credential Broker / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
-| Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
+| Compactación de proveedor | Gate de política por binding, config/ownership, claim de lifecycle, ack/terminal, métricas y reconciliación | 13 pruebas nuevas escritas, no ejecutadas; sin RPC/SDK/config oficial ni mediciones reales |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
 | Recuperación de texto local | Índice puro, refs por hash/líneas, grants y revisión, límites explícitos | Fixture de bytes verificado; Rust no ejecutado; sin lectura real, tokens ni integración |
