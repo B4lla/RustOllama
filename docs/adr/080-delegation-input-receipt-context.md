@@ -1,0 +1,7 @@
+# ADR-080 — Recibo de entradas y contexto local de delegación
+
+Estado: implementación offline escrita, aceptación pendiente.
+
+V34 registra SHA-256 de formato binario v1 (dominio, campos de texto con longitud u64 big-endian, owner/session/run/task, workspace id/revisión/epoch/seq/manifest, policy/spec/model selector/grants, cantidad y fuentes ordenadas con task/hash/model/bytes/uso). La huella no es grant. Reserva comprueba CAS y digest explícito, recheck de metadata en la misma transacción que lease/attempt/placement/recibo/evento. API antigua admite raíces sin dependencias; los dependientes usan reserva con límites declarados. Inicio y resultado vuelven a verificar bytes y recibo, sin replay. SQL protege nuevos eventos managed y retención, no calcula SHA-256. No backfill legacy; los intentos managed antiguos sin recibo deben reconciliar stop, no se libera recurso por expiry.
+
+El host puede stagear resultado v33 aceptado con fence exacto y digest como item tool_result, local_only, no critical, mismo CAS, un item por resultado, vínculo inmutable y scope/session exactos. No se añade automáticamente a la revisión: el host selecciona membership. El guard impide reetiquetar el ref original, view y lector bloquean stale por revisión de workspace; no purga ni impide copias independientes, ni reemplaza permisos o aislamiento. Lectura histórica de metadatos conservada. No se garantiza integridad frente a cambios externos del filesystem tras materialización. Sin nueva dependencia, sin ejecución física ni aceptación.

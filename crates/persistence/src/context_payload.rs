@@ -108,6 +108,7 @@ impl Instance {
         let rows:Vec<MemberRow>=sqlx::query_as("SELECT m.ordinal,i.item_id,i.origin_ref,i.category,i.content_ref,i.content_hash,i.bytes,i.confidentiality,m.pinned,i.critical,a.source_bytes FROM context_revision_item m JOIN context_item i USING(owner_id,session_id,item_id) LEFT JOIN context_attachment_current a ON a.owner_id=i.owner_id AND a.session_id=i.session_id AND a.item_id=i.item_id WHERE m.owner_id=? AND m.session_id=? AND m.revision_no=? ORDER BY m.ordinal LIMIT 513")
             .bind(&owner_id).bind(session.as_str()).bind(int(revision)?).fetch_all(&mut *tx).await?;
         if rows.len()>512{return Err(StoreError::Integrity);}
+        crate::delegation_context::check_delegated_context_on(&mut tx,&owner_id,session,revision).await?;
         let mut total_bytes=0u64;let mut source_bytes=0u64;
         for (index,(ordinal,id,origin,category,reference,hash,bytes,conf,pinned,critical,source)) in rows.iter().enumerate(){
             if *ordinal!=index as i64+1||!valid_id(id)||!valid_id(origin)||!valid_id(reference)||!matches!(*pinned,0|1)||!matches!(*critical,0|1){return Err(StoreError::Integrity);}
@@ -150,6 +151,7 @@ impl Instance {
             .bind(&current_owner).bind(session.as_str()).bind(int(revision)?).fetch_optional(&mut *tx).await?;
         let invalid:i64=sqlx::query_scalar("SELECT count(*) FROM context_revision_item m JOIN context_item i USING(owner_id,session_id,item_id) WHERE m.owner_id=? AND m.session_id=? AND m.revision_no=? AND i.category='attachment' AND NOT EXISTS(SELECT 1 FROM context_attachment_current a WHERE a.owner_id=i.owner_id AND a.session_id=i.session_id AND a.item_id=i.item_id)")
             .bind(&current_owner).bind(session.as_str()).bind(int(revision)?).fetch_one(&mut *tx).await?;
+        crate::delegation_context::check_delegated_context_on(&mut tx,&current_owner,session,revision).await?;
         if current_owner!=owner_id||current.as_deref()!=Some(expected_snapshot.as_slice())||invalid!=0||workspace_on(&mut tx,&current_owner,&scope).await?!=workspace{
             return Err(StoreError::ContextTransition);
         }

@@ -678,3 +678,8 @@ Límites defensivos: prefijo 64 MiB, manifest 64 KiB, inline 16 MiB, 1024 chunks
 
 Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.
 A1–A5 intactas.
+
+
+### 0.0.78 — ADR-080
+
+Formato de fingerprint interno v1 y límites técnicos heredados de fan-in; límites por intento declarados. No adopción de placements sin recibo, reconciliar stop explícitamente. Staging local-only explícito de resultados como tool_result, no exportación ni tokenización; sin permisos autenticados ni auto-inyección. A1–A5 intactas.

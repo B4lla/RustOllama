@@ -5,6 +5,7 @@ use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use crate::revision_metadata::current_workspace_snapshot_on;
 use crate::physical_cas::put_physical_ref_on;
+use crate::delegation_fan_in::input_summary_on;
 use ai_domain::{SessionId,RunId};
 use sqlx::{Sqlite,Transaction};
 use sha2::{Digest,Sha256};
@@ -47,10 +48,12 @@ async fn release(tx:&mut Transaction<'_,Sqlite>,owner:&str,k:&DelegationAttemptK
 }
 impl Instance{
     pub async fn record_agent_started(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,now:u64)->Result<()>{
+        let (expected,limits)=self.verify_reserved_inputs(uid,session,run,&k.task,f,now,"reserved").await?;
         let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
         let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
         if state!="reserved"{return Err(StoreError::DelegationTransition);}
         current_on(&mut tx,&owner,session,run,k,f,now,true).await?;
+        if input_summary_on(&mut tx,uid,session,run,&k.task,f,now,limits,"reserved").await?!=expected{return Err(StoreError::DelegationTransition);}
         event(&mut tx,&owner,run,k,seq,"running",now,None).await?;tx.commit().await?;Ok(())
     }
     pub async fn request_agent_cancel(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,now:u64)->Result<()>{
@@ -73,10 +76,12 @@ impl Instance{
     /// No patches or automatic injection. Unknown usage cannot be submitted.
     pub async fn record_agent_result(&mut self,uid:u32,session:&SessionId,run:&RunId,k:&DelegationAttemptKey,f:&DelegationFence,d:&DelegatedResultDraft,text:&str,now:u64,limits:CasPhysicalLimits)->Result<[u8;32]>{
         check_text(text)?;if !valid_id(&d.artifact_id)||!valid_hash(&d.release_evidence){return Err(StoreError::DelegationTransition);}
+        let (expected,limits_inputs)=self.verify_reserved_inputs(uid,session,run,&k.task,f,now,"running").await?;
         let scope=PreferenceScope::Session(session.clone());let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&scope).await?;
         let (state,seq)=attempt_on(&mut tx,&owner,session,run,k,now).await?;
         if state!="running"{return Err(StoreError::DelegationTransition);}
         current_on(&mut tx,&owner,session,run,k,f,now,true).await?;
+        if input_summary_on(&mut tx,uid,session,run,&k.task,f,now,limits_inputs,"running").await?!=expected{return Err(StoreError::DelegationTransition);}
         let budget:i64=sqlx::query_scalar("SELECT tokens FROM delegated_task WHERE owner_id=? AND run_id=? AND task_id=?").bind(&owner).bind(run.as_str()).bind(&k.task).fetch_one(&mut *tx).await?;
         if int(d.tokens)?>budget{return Err(StoreError::DelegationTransition);}
         let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_ref WHERE owner_id=? AND scope_kind=3 AND scope_id=? AND namespace='artifact' AND object_id=?)").bind(&owner).bind(session.as_str()).bind(&d.artifact_id).fetch_one(&mut *tx).await?;

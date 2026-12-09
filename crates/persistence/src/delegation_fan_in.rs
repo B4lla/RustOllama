@@ -6,6 +6,7 @@ use crate::scheduled_jobs::{int,uint,owner};
 use crate::revision_metadata::current_workspace_snapshot_on;
 use ai_domain::{SessionId,RunId};
 use sqlx::{Sqlite,Transaction};
+use sha2::{Digest,Sha256};
 
 const MAX_SOURCES:u32=128;
 const MAX_SOURCE_BYTES:u64=65536;
@@ -23,18 +24,20 @@ pub struct DependencyBundle{
     pub total_bytes:u64,
     pub reported_tokens:u64,
     pub results:Vec<DelegatedResultContent>,
+    /// Deterministic identity of exact scope, fence and ordered source metadata.
+    pub digest:[u8;32],
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 struct Source{
     task:String,hash:[u8;32],model:[u8;32],tokens:u64,bytes:u64,
 }
-async fn snapshot_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits)->Result<(String,Vec<Source>)>{
+async fn snapshot_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits,state:&str)->Result<(String,Vec<Source>)>{
     let scope=PreferenceScope::Session(session.clone());
     let owner=owner(tx,uid,&scope).await?;
     if current_workspace_snapshot_on(tx,&owner,&scope).await?.as_ref()!=Some(&f.workspace){return Err(StoreError::DelegationTransition);}
     let at=int(now)?;
-    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_task_seal z USING(owner_id,run_id,task_id) JOIN delegated_task_status s USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) WHERE b.owner_id=? AND b.session_id=? AND b.run_id=? AND t.task_id=? AND b.workspace_id=? AND b.revision_id=? AND b.policy_hash=? AND t.spec_hash=? AND t.model_selector_hash=? AND t.grants_hash=? AND t.access='read_only' AND s.state='queued' AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?11 AND z.sealed_ms<=?11 AND b.deadline_ms>?11 AND t.deadline_ms>?11)")
-        .bind(&owner).bind(session.as_str()).bind(run.as_str()).bind(target).bind(&f.workspace.workspace_id).bind(&f.workspace.head.id).bind(f.policy_hash.as_slice()).bind(f.spec_hash.as_slice()).bind(f.model_selector_hash.as_slice()).bind(f.grants_hash.as_slice()).bind(at).fetch_one(&mut **tx).await?;
+    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delegation_budget b JOIN delegated_task t USING(owner_id,run_id) JOIN delegated_task_seal z USING(owner_id,run_id,task_id) JOIN delegated_task_status s USING(owner_id,run_id,task_id) JOIN run r USING(owner_id,run_id) WHERE b.owner_id=? AND b.session_id=? AND b.run_id=? AND t.task_id=? AND b.workspace_id=? AND b.revision_id=? AND b.policy_hash=? AND t.spec_hash=? AND t.model_selector_hash=? AND t.grants_hash=? AND t.access='read_only' AND s.state=?12 AND r.state NOT IN ('completed','failed','cancelled','interrupted') AND r.last_ms<=?11 AND z.sealed_ms<=?11 AND b.deadline_ms>?11 AND t.deadline_ms>?11)")
+        .bind(&owner).bind(session.as_str()).bind(run.as_str()).bind(target).bind(&f.workspace.workspace_id).bind(&f.workspace.head.id).bind(f.policy_hash.as_slice()).bind(f.spec_hash.as_slice()).bind(f.model_selector_hash.as_slice()).bind(f.grants_hash.as_slice()).bind(at).bind(state).fetch_one(&mut **tx).await?;
     if available!=1{return Err(StoreError::DelegationTransition);}
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM delegated_dependency WHERE owner_id=? AND run_id=? AND task_id=?")
         .bind(&owner).bind(run.as_str()).bind(target).fetch_one(&mut **tx).await?;
@@ -54,18 +57,47 @@ async fn snapshot_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,r
     }
     Ok((owner,sources))
 }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct InputSummary{
+    pub digest:[u8;32],pub count:u64,pub bytes:u64,pub tokens:u64,
+}
+fn summarize(owner:&str,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,sources:&[Source])->Result<InputSummary>{
+    fn field(h:&mut Sha256,s:&str){h.update((s.len() as u64).to_be_bytes());h.update(s.as_bytes());}
+    let mut h=Sha256::new();
+    h.update(b"rust-ai/delegated-inputs/v1");
+    for s in [owner,session.as_str(),run.as_str(),target,f.workspace.workspace_id.as_str(),f.workspace.head.id.as_str()]{field(&mut h,s);}
+    h.update(f.workspace.head.epoch.to_be_bytes());h.update(f.workspace.head.sequence.to_be_bytes());
+    for x in [f.workspace.manifest_hash,f.policy_hash,f.spec_hash,f.model_selector_hash,f.grants_hash]{h.update(x);}
+    h.update((sources.len() as u64).to_be_bytes());
+    let mut bytes=0u64;let mut tokens=0u64;
+    for s in sources{
+        field(&mut h,&s.task);h.update(s.hash);h.update(s.model);h.update(s.bytes.to_be_bytes());h.update(s.tokens.to_be_bytes());
+        bytes=bytes.checked_add(s.bytes).ok_or(StoreError::IntegerRange)?;
+        tokens=tokens.checked_add(s.tokens).ok_or(StoreError::IntegerRange)?;
+    }
+    Ok(InputSummary{digest:h.finalize().into(),count:sources.len() as u64,bytes,tokens})
+}
+pub(super) async fn input_summary_on(tx:&mut Transaction<'_,Sqlite>,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits,state:&str)->Result<InputSummary>{
+    let (owner,sources)=snapshot_on(tx,uid,session,run,target,f,now,limits,state).await?;
+    summarize(&owner,session,run,target,f,&sources)
+}
+
 impl Instance{
     /// Resolve exactly the target's direct dependencies, in DAG ordinal
     /// order, and return no partial bundle if any source fails verification.
     /// Empty dependencies yield an empty bundle. Only queued read-only
     /// targets with a current fence are supported; no reservation is made.
     pub async fn collect_agent_dependencies(&self,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits)->Result<DependencyBundle>{
-        if !valid_id(target)||[&f.policy_hash,&f.spec_hash,&f.model_selector_hash,&f.grants_hash].iter().any(|h|!valid_hash(h))
+        self.collect_agent_dependencies_state(uid,session,run,target,f,now,limits,"queued").await
+    }
+    pub(super) async fn collect_agent_dependencies_state(&self,uid:u32,session:&SessionId,run:&RunId,target:&str,f:&DelegationFence,now:u64,limits:FanInLimits,state:&str)->Result<DependencyBundle>{
+        if !matches!(state,"queued"|"reserved"|"running")||!valid_id(target)||[&f.policy_hash,&f.spec_hash,&f.model_selector_hash,&f.grants_hash].iter().any(|h|!valid_hash(h))
             ||!(1..=MAX_SOURCES).contains(&limits.max_sources)||!(1..=MAX_BUNDLE_BYTES).contains(&limits.max_bytes){
             return Err(StoreError::DelegationTransition);
         }
         let mut tx=self.pool.begin().await?;
-        let (owner,sources)=snapshot_on(&mut tx,uid,session,run,target,f,now,limits).await?;
+        let (owner,sources)=snapshot_on(&mut tx,uid,session,run,target,f,now,limits,state).await?;
         tx.commit().await?;
         let mut results=Vec::with_capacity(sources.len());
         let mut total_bytes=0u64;let mut reported_tokens=0u64;
@@ -77,9 +109,29 @@ impl Instance{
             results.push(result);
         }
         let mut tx=self.pool.begin().await?;
-        let current=snapshot_on(&mut tx,uid,session,run,target,f,now,limits).await?;
+        let current=snapshot_on(&mut tx,uid,session,run,target,f,now,limits,state).await?;
+        let digest=summarize(&owner,session,run,target,f,&sources)?.digest;
         if current!=(owner,sources){return Err(StoreError::DelegationTransition);}
         tx.commit().await?;
-        Ok(DependencyBundle{target:target.into(),total_bytes,reported_tokens,results})
+        Ok(DependencyBundle{target:target.into(),total_bytes,reported_tokens,results,digest})
+    }
+}
+
+pub(super) async fn receipt_on(tx:&mut Transaction<'_,Sqlite>,owner:&str,run:&RunId,task:&str)->Result<(InputSummary,FanInLimits)>{
+    let (hash,count,bytes,tokens,max_sources,max_bytes,max_tokens):(Vec<u8>,i64,i64,i64,i64,i64,i64)=sqlx::query_as("SELECT input_hash,source_count,total_bytes,reported_tokens,max_sources,max_bytes,max_reported_tokens FROM delegated_input_receipt WHERE owner_id=? AND run_id=? AND task_id=?")
+        .bind(owner).bind(run.as_str()).bind(task).fetch_optional(&mut **tx).await?.ok_or(StoreError::DelegationTransition)?;
+    Ok((InputSummary{digest:decode_hash(hash)?,count:uint(count)?,bytes:uint(bytes)?,tokens:uint(tokens)?},
+        FanInLimits{max_sources:u32::try_from(max_sources).map_err(|_|StoreError::Integrity)?,max_bytes:uint(max_bytes)?,max_reported_tokens:uint(max_tokens)?}))
+}
+impl Instance{
+    /// Re-read all physical inputs before a lifecycle transition. No legacy
+    /// receipt is fabricated, and no cached plaintext is returned to a runner.
+    pub(super) async fn verify_reserved_inputs(&self,uid:u32,session:&SessionId,run:&RunId,task:&str,f:&DelegationFence,now:u64,state:&str)->Result<(InputSummary,FanInLimits)>{
+        let mut tx=self.pool.begin().await?;
+        let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
+        let (expected,limits)=receipt_on(&mut tx,&owner,run,task).await?;tx.commit().await?;
+        let actual=self.collect_agent_dependencies_state(uid,session,run,task,f,now,limits,state).await?;
+        if expected.digest!=actual.digest||expected.count!=actual.results.len() as u64||expected.bytes!=actual.total_bytes||expected.tokens!=actual.reported_tokens{return Err(StoreError::DelegationTransition);}
+        Ok((expected,limits))
     }
 }

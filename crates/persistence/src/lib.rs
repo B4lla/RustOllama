@@ -47,6 +47,7 @@ mod delegation_metadata;
 mod delegation_admission;
 mod delegation_lifecycle;
 mod delegation_fan_in;
+mod delegation_context;
 mod project_memory_metadata;
 mod sync_metadata;
 mod test_metadata;

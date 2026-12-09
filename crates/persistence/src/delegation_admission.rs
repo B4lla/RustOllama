@@ -1,6 +1,7 @@
 //! Offline placement, atomic logical reservation and dependency propagation.
 //! No worker launch, transport, measured compatibility or authenticated grants.
-use crate::{Instance,PreferenceScope,Result,StoreError,NodeKey,ResourceReservation,ResourceKind,WorkspaceSnapshot};
+use crate::{Instance,PreferenceScope,Result,StoreError,NodeKey,ResourceReservation,ResourceKind,WorkspaceSnapshot,FanInLimits};
+use crate::delegation_fan_in::input_summary_on;
 use crate::cas_metadata::{valid_id,valid_hash,decode_hash};
 use crate::scheduled_jobs::{int,uint,owner};
 use crate::revision_metadata::current_workspace_snapshot_on;
@@ -103,17 +104,32 @@ impl Instance{
     /// One transaction for lease, attempt, immutable placement and event.
     /// A declaration only, not a fencing token that can launch a runner.
     pub async fn reserve_agent_attempt(&mut self,uid:u32,session:&SessionId,run:&RunId,task:&str,fence:&DelegationFence,placement:&AgentPlacement,attempt:&str,lease_id:&str,now:u64,expires:u64,max_age:u64)->Result<DelegationAttemptKey>{
+        // Compatibility path for roots only. A nonempty dependency set
+        // requires explicit caller-reviewed digest and aggregate limits.
+        self.reserve_agent_attempt_inner(uid,session,run,task,fence,placement,attempt,lease_id,now,expires,max_age,FanInLimits{max_sources:1,max_bytes:1,max_reported_tokens:0},None).await
+    }
+    pub async fn reserve_agent_attempt_with_inputs(&mut self,uid:u32,session:&SessionId,run:&RunId,task:&str,fence:&DelegationFence,placement:&AgentPlacement,attempt:&str,lease_id:&str,now:u64,expires:u64,max_age:u64,limits:FanInLimits,expected_digest:[u8;32])->Result<DelegationAttemptKey>{
+        self.reserve_agent_attempt_inner(uid,session,run,task,fence,placement,attempt,lease_id,now,expires,max_age,limits,Some(expected_digest)).await
+    }
+    async fn reserve_agent_attempt_inner(&mut self,uid:u32,session:&SessionId,run:&RunId,task:&str,fence:&DelegationFence,placement:&AgentPlacement,attempt:&str,lease_id:&str,now:u64,expires:u64,max_age:u64,limits:FanInLimits,expected:Option<[u8;32]>)->Result<DelegationAttemptKey>{
         if !valid_id(attempt)||!valid_id(lease_id)||placement.model_selector_hash!=fence.model_selector_hash{return Err(StoreError::DelegationTransition);}
+        let inputs=self.collect_agent_dependencies(uid,session,run,task,fence,now,limits).await?;
+        if expected.is_some_and(|h|h!=inputs.digest)||(expected.is_none()&&!inputs.results.is_empty()){return Err(StoreError::DelegationTransition);}
         let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
         if readiness_on(&mut tx,&owner,session,run,task,fence,now).await?!=DelegationReadiness::Ready||capacity_on(&mut tx,&owner,placement,now,max_age,expires).await?.is_none(){return Err(StoreError::DelegationTransition);}
         let deadline:i64=sqlx::query_scalar("SELECT deadline_ms FROM delegated_task WHERE owner_id=? AND run_id=? AND task_id=?").bind(&owner).bind(run.as_str()).bind(task).fetch_one(&mut *tx).await?;
         if int(expires)?>deadline{return Err(StoreError::DelegationTransition);}
+        let summary=input_summary_on(&mut tx,uid,session,run,task,fence,now,limits,"queued").await?;
+        if summary.digest!=inputs.digest||summary.count!=inputs.results.len() as u64||summary.bytes!=inputs.total_bytes||summary.tokens!=inputs.reported_tokens{return Err(StoreError::DelegationTransition);}
         let p=placement;
         sqlx::query("INSERT INTO resource_lease(owner_id,lease_id,node_id,epoch,inventory_no,domain_id,work_ref,kind,bytes,acquired_ms,expires_ms) VALUES(?,?,?,?,?,?,?,'agent',?,?,?)")
             .bind(&owner).bind(lease_id).bind(&p.node.id).bind(int(p.node.epoch)?).bind(int(p.inventory)?).bind(&p.domain).bind(attempt).bind(int(p.bytes)?).bind(int(now)?).bind(int(expires)?).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO delegated_attempt VALUES(?,?,?,?,?,?)").bind(&owner).bind(run.as_str()).bind(task).bind(attempt).bind(lease_id).bind(int(now)?).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO delegated_placement(owner_id,run_id,task_id,node_id,epoch,inventory_no,device_id,domain_id,capability_hash,model_hash,remote,max_age_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&owner).bind(run.as_str()).bind(task).bind(&p.node.id).bind(int(p.node.epoch)?).bind(int(p.inventory)?).bind(&p.device).bind(&p.domain).bind(p.capability_hash.as_slice()).bind(p.model_hash.as_slice()).bind(if p.remote{1_i64}else{0_i64}).bind(int(max_age)?).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO delegated_input_receipt(owner_id,run_id,task_id,input_hash,source_count,total_bytes,reported_tokens,max_sources,max_bytes,max_reported_tokens,recorded_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&owner).bind(run.as_str()).bind(task).bind(summary.digest.as_slice()).bind(int(summary.count)?).bind(int(summary.bytes)?).bind(int(summary.tokens)?)
+            .bind(i64::from(limits.max_sources)).bind(int(limits.max_bytes)?).bind(int(limits.max_reported_tokens)?).bind(int(now)?).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO delegated_event(owner_id,run_id,task_id,seq,state,recorded_ms) VALUES(?,?,?,1,'reserved',?)")
             .bind(&owner).bind(run.as_str()).bind(task).bind(int(now)?).execute(&mut *tx).await?;
         tx.commit().await?;

@@ -1,8 +1,12 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.77: fan-in verificado de delegación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.78: admisión y contexto de delegación (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
+
+- [x] 0.0.78 F07/F15/F15a: v34 fingerprint de fan-in ordenado ligado a owner/session/run/task/workspace/fence, recibo inmutable y reserva atómica con límites explícitos, revalidación física antes de inicio/resultado, raíz compatible y dependientes requieren digest explícito. Staging de resultado aceptado como tool_result local_only con referencia CAS original, lineage inmutable, guard SQL de alias exactos/membership y recheck de payload por workspace. Tres tests escritos, no ejecutados; ADR-080.
+- [ ] Residual: no TaskSpec físico, policy/grant autenticado, runner, transport, prioridad/fairness, Question Broker, cancelación real, síntesis/selección automática de contexto ni tokenización. Los placements legacy sin recibo no pueden iniciar o registrar resultado por las APIs nuevas; reconciliar stop sin liberar automáticamente. No se bloquean copias de bytes bajo otro ref ni CAS raw trusted host. No retrovalidación de contexto legacy, no exportación, no aceptación de fases.
+- [ ] Validación 0.0.78: Rust/SQLx, matriz legacy v1–33, recibos, rollback, context lineage/stale y regresiones, lockfile, SHA256SUMS global y reconciliación PR #2/#4. Ver ADR-080 y docs/evidence/f07-f15-delegation-context/closure.md.
 
 - [x] 0.0.77 F15/F15a: fan-in local de dependencias directas de target queued/read-only sellado, fence exacto, orden ordinal, resultado v33 aceptado antes del reloj declarado, preflight de límites agregados, lectura CAS verificada y revalidación del conjunto; readiness rechaza resultados legacy sin placement. Un test de contrato escrito, no ejecutado; ADR-079.
 - [ ] Residual: fan-in no constituye permiso ni reserva, no inyecta contexto, no mide tokens de prompt, no consolida automáticamente ni devuelve resultados parciales. Falta integrar bundle como precondición durable de admisión, TaskSpec físico, policy efectiva, runner, transport, prioridad, cancelación real, UI y gates físicos; los resultados legacy no se adoptan.

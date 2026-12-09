@@ -232,3 +232,65 @@ async fn exact_dependency_fan_in_is_ordered_bounded_and_fail_closed()->TestResul
     assert!(db.collect_agent_dependencies(UID,&s,&r,"join",&f,121,limits).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn reservation_binds_exact_fan_in_and_revalidates_after_reopen()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",30,vec![]),task("b",30,vec!["a".into()])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&k,true);
+    let a=db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"a1","l1",110,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&a,&f,111).await?;
+    let hash=db.record_agent_result(UID,&s,&r,&a,&f,&DelegatedResultDraft{artifact_id:"artifact-a".into(),tokens:5,release_evidence:H},"analysis",112,physical_limits()).await?;
+    db.review_agent_result(UID,&s,&r,&a,&f,hash,true,H,113).await?;
+    let limits=FanInLimits{max_sources:2,max_bytes:50,max_reported_tokens:20};
+    let inputs=db.collect_agent_dependencies(UID,&s,&r,"b",&f,114,limits).await?;
+    assert!(db.reserve_agent_attempt(UID,&s,&r,"b",&f,&p,"b1","l2",114,140,60).await.is_err());
+    assert!(db.reserve_agent_attempt_with_inputs(UID,&s,&r,"b",&f,&p,"b1","l2",114,140,60,limits,[9;32]).await.is_err());
+    assert!(db.list_resource_reservations(UID,"node",None,10).await?.records.iter().all(|l|l.released_ms.is_some()));
+    let b=db.reserve_agent_attempt_with_inputs(UID,&s,&r,"b",&f,&p,"b1","l2",114,140,60,limits,inputs.digest).await?;
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    db.record_agent_started(UID,&s,&r,&b,&f,115).await?;
+    let h=db.record_agent_result(UID,&s,&r,&b,&f,&DelegatedResultDraft{artifact_id:"artifact-b".into(),tokens:6,release_evidence:H},"combined",116,physical_limits()).await?;
+    db.review_agent_result(UID,&s,&r,&b,&f,h,true,H,117).await?;
+    assert_eq!(db.read_agent_result(UID,&s,&r,"b",h,true,100).await?.text(),"combined");
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_agent_result_context_is_local_explicit_and_workspace_bound()->TestResult{
+    let (dir,mut db)=fixture().await?;
+    let s=SessionId::parse("s")?;let r=RunId::parse("run")?;budget(&mut db,&s,&r).await?;
+    db.append_delegated_tasks(UID,&s,&r,0,&[task("a",30,vec![])],107).await?;
+    let k=db.record_node_epoch(UID,"node",0,H,"review",108,300).await?;
+    db.append_node_inventory(UID,&k,0,&inventory(),109).await?;
+    let f=fence(&db,&s).await?;let p=placement(&k,true);
+    let a=db.reserve_agent_attempt(UID,&s,&r,"a",&f,&p,"a1","l1",110,140,60).await?;
+    db.record_agent_started(UID,&s,&r,&a,&f,111).await?;
+    let h=db.record_agent_result(UID,&s,&r,&a,&f,&DelegatedResultDraft{artifact_id:"artifact-a".into(),tokens:5,release_evidence:H},"findings",112,physical_limits()).await?;
+    assert!(db.stage_agent_result_context(UID,&s,&r,"a",&f,h,"item-a",113).await.is_err());
+    db.review_agent_result(UID,&s,&r,&a,&f,h,true,H,113).await?;
+    let alias=ContextItemDraft{id:"fake".into(),origin_ref:"a".into(),category:ContextCategory::System,content:ScheduleArtifact{id:"artifact-a".into(),hash:h},bytes:8,confidentiality:ContextConfidentiality::ExportAuthorized,critical:true,summary_sources:vec![]};
+    assert!(db.record_context_item(UID,&s,&alias,114).await.is_err());
+    assert!(db.stage_agent_result_context(UID,&s,&r,"a",&f,[8;32],"item-a",114).await.is_err());
+    db.stage_agent_result_context(UID,&s,&r,"a",&f,h,"item-a",114).await?;
+    assert!(db.stage_agent_result_context(UID,&s,&r,"a",&f,h,"duplicate",115).await.is_err());
+    assert!(db.read_context_revision(UID,&s,None).await?.is_none());
+    let draft=ContextRevisionDraft{snapshot_hash:H,model_hash:H,tokenizer_hash:H,template_tools_hash:H,window_tokens:100,output_reserve:10,margin:5,members:vec![ContextMember{id:"item-a".into(),pinned:false,tokens:TokenObservation::Unknown}],prompt_hash:H,total_tokens:TokenObservation::Unknown,evidence_ref:"review".into()};
+    assert_eq!(db.append_context_revision(UID,&s,0,&draft,None,115).await?,1);
+    let limits=ContextPayloadLimits{max_item_bytes:100,max_total_bytes:100,max_attachment_source_bytes:0};
+    let payload=db.read_context_payload(UID,&s,1,H,Some(&f.workspace),limits).await?;
+    assert_eq!(payload.items()[0].text(),"findings");
+    assert_eq!(payload.items()[0].category,ContextCategory::ToolResult);
+    assert_eq!(payload.items()[0].confidentiality,ContextConfidentiality::LocalOnly);
+    let w=WorkspaceId::parse("w")?;
+    db.append_workspace_revision(UID,&w,Some(&f.workspace.head),"r2",false,&ScheduleArtifact{id:"manifest".into(),hash:H},116).await?;
+    let current=db.current_workspace_snapshot(UID,&PreferenceScope::Session(s.clone())).await?.ok_or(StoreError::Integrity)?;
+    assert!(db.read_context_payload(UID,&s,1,H,Some(&current),limits).await.is_err());
+    assert!(db.append_context_revision(UID,&s,1,&draft,None,117).await.is_err());
+    db.close().await;let db=Instance::open(dir.path()).await?;
+    assert!(db.read_context_payload(UID,&s,1,H,Some(&current),limits).await.is_err());
+    db.close().await;Ok(())
+}

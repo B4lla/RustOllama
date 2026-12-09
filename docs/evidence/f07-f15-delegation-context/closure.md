@@ -1,0 +1,5 @@
+# F07/F15/F15a — admisión y contexto de delegación
+
+Incremento offline 0.0.78. Recibo de entradas atómico con lease/attempt/placement/event, relectura CAS en inicio y resultado; API de reserva anterior restringida a raíz, dependientes requieren digest y límites. Resultado aceptado puede convertirse explícitamente en item local-only de contexto, sin duplicar CAS; no selección automática ni permiso. Workspace drift bloquea nuevo membership y lectura del payload. Historial se conserva.
+
+Validación pendiente: `cargo test -p ai-persistence --test nodes_delegation_memory --test migration_atomicity --test backup_inventory --test backup_manifest --test run_sessions`; `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace --locked`; `cargo build --workspace --locked`. Resolver lockfile antes de comandos locked. Añadir corrupción física y legacy activo sin recibo. No se ha ejecutado ningún comando de producto, no se afirma aceptación.
