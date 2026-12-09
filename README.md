@@ -4,6 +4,42 @@
 
 ## Qué se ha hecho
 
+- **ADR-086, F03/F19 laboratorio sin ejecución:** data plane de réplica CAS en node-agent con TLS 1.3 mutuo y SPKI, grants persistentes de un uso, streaming verificado de referencia de modelo/manifest y ACK, sin listener o pairing automático. Ver `docs/evidence/f03-cas-data-plane/closure.md`.
+
+- **ADR-085, F03 laboratorio sin ejecución:** purga explícita y recuperable de backups archivados con dependencias protegidas e historial conservado; cápsula cifrada de recuperación de clave. CLI de purga con confirmación exacta; sin revocación, secure erase ni CLI de cápsulas. Ver `docs/evidence/f03-backup-purge/closure.md`.
+
+- **ADR-084, F03 laboratorio sin ejecución:** daemon Linux opt-in Secret Service, CLI compartida Windows/Linux, rotación reversible de backups verificados y revisión de dependencias de claves. No purge ni revocación. Ver `docs/evidence/f03-backup-rotation/closure.md`.
+
+- **ADR-083, F03 laboratorio sin ejecución:** consumidor ai-daemon Windows `windows-cas-backup-lab`, broker de credenciales Windows, configuración/step/recover y servicio foreground cifrado full por slot con cancelación cooperativa. Ver `docs/evidence/f03-daemon-backup/closure.md`.
+
+- **ADR-082, F03 laboratorio sin ejecución:** gestión local de backups cifrados: política versionada, contrato broker, despacho full/delta, intent duradero y recuperación de recibos, inventario de retención con verificación de ciphertext. Sin daemon, backend OS ni borrado aplicado. Ver `docs/evidence/f03-managed-backups/closure.md`.
+
+- **ADR-081, F03 laboratorio sin ejecución:** registro de identidad local, comparación y copia exact-scope, reconciliación transaccional de retiradas idénticas, restauración cifrada multi-autoridad full/delta. Consolidación de pendientes de almacenamiento/backup. Sin red, autenticación de nodos ni purgado. Ver `docs/evidence/f03-replication/closure.md`.
+
+- **ADR-080, F03 laboratorio sin ejecución:** backup diferencial cifrado sobre base full exacta, claves independientes y restore protegido, journal persistente separado con claims/recibos verificados, inventario de dependencias de claves. Sin custodia OS ni daemon. Ver `docs/evidence/f03-encrypted-delta-journal/closure.md`.
+
+- **ADR-079, F03 laboratorio sin ejecución:** backup full cifrado directamente por frames XChaCha20-Poly1305, manifest/DB/blobs autenticados, key material externo, restore full guardado y revisión de tombstones, cálculo de slot diario. Sin custodia OS ni scheduler/backup diferencial cifrado. Ver `docs/evidence/f03-encrypted-backup/closure.md`.
+
+- **ADR-078, F03 laboratorio sin ejecución:** SQLite CAS aislado v10, snapshots protegidos/release explícito, backup diferencial con base completa, revisión de tombstones y restore diferencial guardado, propuesta de rotación con dependencias. Sin cifrado ni replicación real. Ver `docs/evidence/f03-snapshots-incremental/closure.md`.
+
+- **ADR-077, F03 laboratorio sin ejecución:** coordinación de presupuestos entre escritores CAS, guard de claim, revisión y reconciliación de publicaciones interrumpidas, inventario de staging y descarte confirmado de parciales no registrados, backup quiescente verificable y restore a raíz vacía. CAS v9 sin nueva migración. Ver `docs/evidence/f03-storage-backup/closure.md`.
+
+- **ADR-076, F03 laboratorio sin ejecución:** SQLite CAS aislado v9, cola persistente de descargas, presupuesto lógico, claims revisionados, pausa/retry/cancel y recuperación explícita; worker HTTPS de un paso fuera de UI bajo feature opcional. Sin daemon ni reservas físicas. Ver `docs/evidence/f03-download-queue/closure.md`.
+
+- **ADR-075, F03 laboratorio sin ejecución:** SQLite CAS aislado v8, descubrimiento HEAD de ETag/tamaño, ledger persistente de transferencias, parciales reanudables, publicación GGUF directa a CAS y admisión explícita, abandono/limpieza terminal. Sin worker integrado ni reservas físicas. Ver `docs/evidence/f03-remote-transfer/closure.md`.
+
+- **ADR-074, F03 laboratorio sin ejecución:** contratos de catálogo remoto HF/Ollama, revisión de artefactos, caché offline ETag y cliente reqwest TLS opcional con política de egress, redirects manuales y pasos de descarga reanudable. Sin auth, solicitudes reales ni admisión CAS compartida directa. Ver `docs/evidence/f03-remote-catalog/closure.md`.
+
+- **ADR-073, F03 laboratorio sin ejecución:** SQLite CAS aislado v7, reconciliación explícita de tags/pins/holds con archivo de linaje y batch atómico, selección lógica reversible de biblioteca por revisión y bytes verificados. No cambia ruta real del runtime. Ver `docs/evidence/f03-reconciliation/closure.md`.
+
+- **ADR-072, F03 laboratorio sin ejecución:** SQLite CAS aislado v6, creación nativa, staging y admisión verificados por lotes, revisión encadenada de membresía y paginación, merge copy-only de modelos seleccionados entre raíces del mismo scope con colisiones visibles. Sin sobrescritura de metadatos ni cutover. Ver `docs/evidence/f03-catalog-admission/closure.md`.
+
+- **ADR-071, F03 laboratorio sin ejecución:** SQLite CAS aislado v5, activación confirmada de migración verificada, catálogo por scope con replay exacto, protección conservadora de miembros, tags/rollback/pins/holds con revisión de head, resolución verificada y preview de cutover. No merge ni cambio de rutas de producto. Ver `docs/evidence/f03-semantic-catalog/closure.md`.
+
+- **ADR-070, F03 laboratorio sin ejecución:** SQLite CAS aislado v4, upgrade explícito desde v1/v2/v3, GC registrado retirado bajo dry-run 24h, cuarentena reversible y purge confirmado, journal de tombstones físicos e inventario diferenciado. No GC automático ni reintroducción de hashes purgados. Ver `docs/evidence/f03-retired-gc/closure.md`.
+
+- **ADR-069, F03 laboratorio sin ejecución:** verificación completa de copia CAS y archivo determinista de tags/linaje/pins/holds/retenidos, exact-scope y revalidación de bytes. No hay activación ni cutover. Ver `docs/evidence/f03-migration-verification/closure.md`.
+
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.
 
 - **0.0.50, sin ejecución:** backup y restore adquieren leases cooperativas en ambos directorios; restore prepara el candidato aislado con `VACUUM INTO` y verifica SHA-256, longitud y metadatos de la fuente antes/después, con las conexiones de origen cerradas antes de publicar. No se crea una copia raw adicional. Inicialización/snapshot sincronizan el directorio padre Linux después de la publicación create-only, con error explícito de durabilidad desconocida. Supervisor fijo con handshake S/prepared/R y salida acotada; sin claim ni recuperación antes de R. Ver ADR-052 y `docs/evidence/f01-sealed-publication-handshake/closure.md`. Los directorios de copias pasan a contener `instance.lock`; no eliminarlo mientras otro proceso pueda usarlo. No implica cifrado, autenticación, ni prueba ante corte eléctrico.
@@ -161,7 +197,7 @@ En PowerShell, usar un directorio con ACL privada revisada, rutas del ejecutable
 
 `ai-gguf-format` comparte el lector de cabecera con F02 y añade extracción acotada de metadatos declarados. `ai-model-store` añade CAS SHA-256, importación desde archivo local, deduplicación, cuota explícita de blobs confirmados, manifiestos inmutables y tags create-only; `model-store-probe` ofrece importación, inspección, verificación, listado limitado y referencias. El CLI no carga modelos, no descarga nada ni modifica el origen. Los caps son provisionales y la cuota no incluye staging. No se ha compilado.
 
-Comandos y límites: `docs/model-store-lab.md`. Ver ADR-004 y decisiones D27–D32. F03 no está cerrada, no se integra con F02 hasta resolver gates, no existe catálogo online, GC, pin, traslado ni rollback.
+Comandos y límites: `docs/model-store-lab.md`. Ver ADR-004 y decisiones D27–D32. F03 no está cerrada, no se integra con F02 hasta resolver gates; ADR-064 añade catálogo local, pin/hold y rollback de laboratorio, no catálogo online, GC ni traslado.
 
 
 ## Nuevo: laboratorio de archivos locales (F04)
@@ -613,3 +649,37 @@ El historial distingue `legacy_snapshot` de eventos registrados; no reconstruye 
 ## F01 — Recuperación IPC, journals y señales 0.0.48
 
 `ai-daemon lab-recover-ipc-socket <private-data-directory> --confirm` (Linux) elimina únicamente el socket diagnóstico abandonado tras verificar lease exclusiva, UID, tipo, modo, identidad y rechazo de conexión; no se ejecuta automáticamente, ni elimina archivos ordinarios. `lab-audit-restore` añade `run_history_mismatches` y `job_history_mismatches`; exige el journal completo dentro de un límite de 4096 filas por tipo, incluida la cuarentena exacta. SIGTERM/SIGINT y Ctrl+C/Ctrl+Break se gestionan mediante un módulo compartido con el supervisor (Windows foreground/supervisor; IPC sigue Linux). Ver ADR-050 y `docs/evidence/f01-socket-journal/closure.md` para aceptación futura. Ninguna prueba ni compilación ejecutada en esta entrega.
+
+### Observación de cola de mantenimiento (incremento sobre 0.0.51)
+
+Con el daemon detenido, `cargo run --locked -p ai-daemon -- lab-check-queue DIRECTORIO` muestra recuentos de ventanas futuras, vencidas, elegibles y jobs activos, más candidato y próxima ventana, en una sola observación. Elegible no significa autorizado; no materializa expiraciones. `cargo run --locked -p ai-daemon -- lab-list-check-windows DIRECTORIO [after-job]` devuelve hasta 16 ventanas, incluidas terminales. Usar `next_job` como cursor cuando exista; cada página es independiente. Sin cambio de esquema ni nueva dependencia. Ver ADR-054 y la ruta de validación diferida; sin compilación.
+
+### F16 — checkpoint durable aislado
+
+El scheduler de laboratorio admite estado persistido, CAS exacto y recuperación conservadora de leases. Feature opcional `scheduler-lab-sqlite`, sólo DB descartable sin datos sensibles. No añade una migración F01 ni habilita automatizaciones. Código y tests sin ejecución. Ver `docs/scheduler-lab.md`, ADR-055 y `docs/evidence/f16-durable-scheduler/closure.md`.
+
+F16 lab v2 (ADR-056): proyección normalizada e historial transaccional, migración explícita v1 y páginas de historial de generaciones/ocurrencias e intentos. Sólo DB descartable; no modificación del esquema F01. Sin ejecución. Ver `docs/scheduler-lab.md` y `docs/evidence/f16-normalized-journal/closure.md`.
+
+F16 calendario lab (ADR-057): feature `scheduler-lab-calendar`, RRULE acotado y preview IANA/DST; RunOnce con gracia explícita y reprogramación de pendientes a un nuevo ID/revisión inicialmente pausado. Sin integración de producto, sin ejecución ni lockfile resuelto. Ver `docs/scheduler-lab.md`.
+
+F16 continuidad temporal (ADR-058): wire v2 para calendario/linaje, ampliación explícita del horizonte y recuperación manual de one-shot perdido sin intentos. El historial conserva la revisión inicial; metadatos en checkpoint verificado, no migración F01 ni ejecución real.
+
+F16 ejecución controlada (ADR-059): modo explícito por job, referencias revocables, fencing lógico, heartbeats monotónicos, presupuesto agregado conservador y recuperación Unknown; wire v3, sin integración real ni nuevas dependencias.
+
+F16 coordinador lab (ADR-060): wire v4 para presupuesto compartido por scope, selección con inventario/evidencia fresca, atención/timer hints y drain conservador. No daemon real ni ejecución; ver `docs/scheduler-lab.md`.
+
+F16 metadatos (ADR-061): SQLite lab v3 con proyección de calendario/linaje/control/grants/shared, eventos y detalle de operación, migración v2 explícita sin inventar historia. Wire v1–v4 intacto.
+
+F16 mantenimiento (ADR-062): planificación de renovación por evento, archivo lógico con frontera fija, huellas por página y umbral de admisión opcional. Sin eliminación ni timer real.
+
+F16 presentación (ADR-063): capa Rust sin framework para automatizaciones, editor simplificado, calendario, historial y revisión de acciones. ADR-001 abierto; no shell gráfico.
+
+F03 catálogo local (ADR-064): referencias versionadas, rollback, pin/hold de laboratorio, inventario y preview de huérfanos sin eliminación. Ver `docs/model-store-lab.md`.
+
+F03 adquisición (ADR-065): importación explícita de pesos GGUF desde manifest legacy de Ollama sin modificarlo; recepción reanudable de streams locales y validación HTTP de rangos/ETag, staging y hash final. No cliente HTTP ni descarga automática.
+
+F03 CAS general (ADR-066): feature opt-in shared-cas-lab, SQLite independiente, namespaces y referencias exact-scope, leases lógicas, migración de bytes legacy y copia entre raíces sin cutover ni borrado.
+
+F03 mantenimiento CAS (ADR-067): SQLite lab v2, reservas persistentes y consumo transaccional, planificación de GC 24h sin eliminación, preview semántico de referencias legacy.
+
+F03 recuperación CAS (ADR-068): SQLite lab v3, reparación explícita con hash, cuarentena y protocolo recuperable de huérfanos no registrados. Sin GC automático ni borrado de blobs registrados.

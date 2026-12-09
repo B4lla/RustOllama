@@ -2,3 +2,6 @@
 pub mod control;
 pub mod inventory;
 pub mod supervisor;
+
+#[cfg(feature="cas-replication-lab")]
+pub mod cas_replication;

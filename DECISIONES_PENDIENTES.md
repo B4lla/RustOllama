@@ -596,3 +596,131 @@ ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, tam
 ### 0.0.51 — Ventanas persistentes (ADR-053)
 
 D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
+
+### F16 — ADR-056: historial normalizado aislado
+
+D126–D128 avanzan en la base de laboratorio. La revisión de cada ID sigue inmutable; cambiar calendario/configuración requiere definir política de revisiones de producto, no se permite sobrescribir. Baseline no reconstruye intentos previos ni inventa worker; claves locales no son credenciales ni idempotencia de efectos. Falta grant_ref autenticado, fencing epoch multi-host, política de retención/quotas, CAS cifrado, tombstones y reconciliación de restauración, métricas y verificación física. Generaciones y fechas indexadas limitadas a i64 en SQL, páginas de 64; defensivos de laboratorio. No se cierra ninguna decisión ni gate, A1–A5 intactas.
+
+### F16 — ADR-057: calendario y reprogramación aislados
+
+D124–D126: candidatos fijados chrono 0.4.41 y chrono-tz 0.10.4, feature opcional lab, lockfile/MSRV/auditoría y vigencia de TZDB embebida pendientes; preview expone IANA_TZDB_VERSION. RRULE subconjunto explícito (sin expansión completa), hueco Skip/Reject y solapamiento First/Last/Reject, preview acotado. RunOnceWithin requiere gracia explícita; 15 min candidata no se impone como default; conserva ventana regular si es mayor, retries dentro de ventana original. El RunOnce antiguo queda sólo por compatibilidad. Reprogramación lab registra ID/revisión nuevos, cancela pendientes anteriores, no reutiliza terminales y empieza pausada; no copia grants, no cambia revisión de un ID. Falta persistir regla original, versión TZDB y linaje de revisiones, renovación del horizonte, RunOnce manual one-shot missed, edición de producto, políticas de retención/restore, reloj monotónico y fencing. A1–A5 intactas, ningún gate cerrado.
+
+### F16 — ADR-058: continuidad temporal persistente lab
+
+D124–D126: wire v2 sólo cuando hay plan/linaje; v1 sin metadatos se conserva. Definición y TZDB fijados, cursor de cobertura semiabierto con extensión explícita y cap total 128, sin poda/renovación automática. Con otra TZDB o sin feature calendario se rechaza restaurar plan; migración de reglas y horizonte rodante pendientes. Linaje de nuevo ID, sin edición bajo mismo ID ni reconstrucción de linaje legacy. Recuperación manual sólo one-shot Skip sin intentos (Skipped/Expired), nueva identidad/revisión/ventana futura pausada, sin autorización copiada; no repetir recuperación directa del mismo ID ni de un hijo manual. Política de producto y UX por validar. Metadatos en checkpoint, no tablas normalizadas de calendario/linaje ni eventos específicos (register). A1–A5 intactas, gates pendientes.
+
+### F16 — ADR-059: control de ejecución aislado
+
+D127–D129: modo lab opt-in, referencias no secretas por ocurrencia, revocación irreversible, epoch por job, sesión monotónica host, heartbeat candidato 5s/expiry 20s. Reserva íntegra por intento sin refund; no es consumo medido. Hasta 3 intentos (2 retries), sólo pre-dispatch con evidencia host, backoff exponencial y jitter suministrado 0..base. A2 bloquea coste adicional/unknown y A3 no admite escrituras externas/destructivas en este modo. Prioridad interactiva al claim/start. Wire v3 y CAS guard, sin tabla grant_ref normalizada; jobs controlados no se reemplazan/recuperan hasta definir transferencia de presupuesto/política. Falta autenticar host, evidencia de release, fencing físico multi-host, broker por tool, cuotas entre jobs, retención, reloj real, UI y daemon. No se cierran gates ni se habilitan efectos reales.
+
+### F16 — ADR-060: coordinador aislado
+
+D129–D130: cap compartido de reservas lifetime para un scope exacto, sin refund ni reset, no cuota global multiscopes/hosts; habilitar explícitamente, denegar rutas legacy. Inventario host completo (128 workers/512 offers defensivos), preferencia suministrada por host, target exacto, sin estimar rendimiento o mover secretos. Selección revalidada por generación e inventario, direct controlled_claim se deniega; la ruta coordinada usa identidad estable y evidencia/reloj frescos. Timer hint UTC o delay relativo monotónico, no polling ni timer real. Drain explícito bloquea claim/start y mantiene running, restore drena y Unknown hasta reconciliar, UI close no es drain. Faltan auth de host/worker/broker, ejecución y release físicos, políticas de prioridad y fairness real, IPC, reloj OS, cuota multiscopes, tray/notificación y pruebas. Sin nuevas decisiones de producto ni cambios A1–A5.
+
+### F16 — ADR-061: metadatos normalizados lab
+
+SQLite lab v3 (no wire v3 ni F01), tablas separadas con JSON exacto y columnas generadas tipadas; campos numéricos indexados limitados a i64, falla cerrado fuera de rango. Eventos por entidad y detalle de operación; migración v2 explícita con baseline de metadata en última generación, no reconstrucción de eventos anteriores. Sin retención, cuotas de journal, migración TZDB, autenticidad ni DB producto; A1–A5 intactas.
+
+### F16 — ADR-062: mantenimiento y archivo lógico
+
+D124/D126: política host de lead/lookahead explícita, sin defaults ni persistencia, una extensión por evento con CAS. Mantener cap total 128 y tombstones; no poda ni horizonte rodante ilimitado. Archivo lógico paginado con límite defensivo y digest SHA-256 no autenticado, no backup físico ni prueba de entrega. Umbral host opt-in de filas y bytes de payload histórico, sólo nueva admisión; no cuota física, no bloquea seguridad, se reaplica al abrir. Falta política de retención/rotación autenticada, archivo cifrado, tombstones y compactación real, cuota persistente y daemon. A1–A5 intactas.
+
+### F16 — ADR-063: presentación sin framework
+
+D131: ADR-001/F00a abierto y sin shell nativo; no seleccionar GPUI/Floem ni añadir dependencias sin evidencia. Contratos Rust de presentación reutilizables, datos acotados, referencia de autorización no equivale a permiso, inventario host no autenticado, revisión CAS sólo lab, mensajes genéricos sin entrega. Falta render real, foco/accesibilidad, traducciones, IPC autenticado y notificación OS con dedup. A1–A5 intactas.
+
+### F03 — ADR-064: catálogo local y referencias
+
+D27/D28: journal JSON append-only bajo lock existente, cadena SHA-256 sin autenticidad ni anti-truncación, CAS cabeza/target, tags legacy como versión 0 con hash de baseline y congelación, rollback como nuevo evento, capacidad reservada para release, pin/hold con IDs no reutilizables y release afirmado por host. Cap defensivo 4096 eventos/entradas, 64 filas/página. Histórico protege manifest, todo manifest protege blob, preview sin gracia ni eliminación. Pendientes CAS general SQLite/owner, lease físico, GC con grace y tombstones, autenticidad/anti-rollback, migración, cuota física, descarga y runtime. Sin cambios A1–A5.
+
+### F03 — ADR-065: adquisición offline
+
+D29/D30/D31: subset manifest legacy explícito de Ollama, no índice ni selección automática; pesos GGUF únicos, config/auxiliares observados pero no importados. Range/If-Range y ETag fuerte, origen opaco/revisión y checksum aportados por host; no URL ni credenciales, no autenticidad. Parcial identificado por hash de spec, staging/espacio observado y copia adicional de import, reanudación explícita, no reset automático ni descarga de red. Retry hint sólo transitorios, hasta 3. Faltan protocolo upstream fijado, cliente reqwest/TLS/egress y validación real, cache catálogo y licencias, múltiples capas y runtime. A1–A5 intactas.
+
+### F03 — ADR-066: CAS general SQLite lab
+
+D27/D28: raíz privada separada, schema lab v1, scope exacto aportado por host (no auth), blobs por prefijo y registros SQLite sin payload, refs/leases inmutables con tombstones, staging+hash+publicación antes de DB. Inventario distingue huérfano no registrado y registrado ausente; no reparar/borrar automáticamente. Migración copy-only de modelos y registros legacy exactos, plan exacto archivado como artifact, no replay semántico de tags/pins/holds ni cutover; staging y huérfanos se reportan y conservan origen. Copia por ref viva y mismo scope a raíz separada. Cuota pico lógica y espacio observado, no reserva física. Falta auth, integración F01/F02, GC/grace, backup, ACL/crash, aceptación. A1–A5 intactas.
+
+### F03 — ADR-067: mantenimiento CAS lab
+
+D27/D28: schema lab v2, upgrade explícito desde v1 sin inferir antigüedad. Reserva lógica persistente de bytes para nueva ref exacta, sin vencimiento automático, consumo en transacción blob/ref, cancelación explícita y tombstones. Mark/dry-run 24h desde primera observación verificada, referencias/leases/reservas protegen, invalidación al registrar/proteger, rollback de reloj y corrupción reinician marcas. No borrado ni prueba de continuidad física, reloj e identidad host no autenticados. Preview semántico legacy ligado al plan byte-copy, no aplica tags/pins/holds ni transfiere permisos. Pendiente reserva OS, reparación física, protocolo de sweep/crash, auth, runtime y cutover. A1–A5 intactas.
+
+### F03 — ADR-068: recuperación CAS lab
+
+D27/D28: journal v3 intención antes de efectos, reparación de ref viva por operador local con no-holds y hash/tamaño exactos, conservar copia dañada, bloquear nuevas refs/leases/reservas de hash activo. Cuarentena reversible de huérfano nunca registrado sólo tras dry-run 24h exacto; purge separado con intención persistida antes de unlink, no secure erase. Reconciliación explícita de estados y fingerprints; sin automatismo. Registrados retirados no se purgan: falta representación de tombstone físico compatible con refs históricas y política de reintroducción. Staging de recuperación cuenta en cuota; no limpieza automática de evidencia. Pendiente ACL/crash/OS, auth operador, migración semántica/cutover y F01/F02. A1–A5 intactas.
+
+## F03 — Verificación de migración (ADR-069)
+
+D27/D28: el archivo semántico conserva el replay de origen bajo un scope seleccionado; no autoriza activar tags/pins/holds ni cambiar el origen. Falta política de colisiones, ownership, cutover, GC de registrados, autenticidad, backup y validación física. Sin decisiones nuevas de producto.
+
+## F03 — GC registrado (ADR-070)
+
+D27/D28/D17: en laboratorio el hash purgado queda bloqueado permanentemente, sin inferir política de reintroducción de producto ni autoridad de restore. Pendientes retención de backups, tombstones autenticados entre nodos, pins/snapshots reales, ACL/TOCTOU y recuperación física; no hay autorización para borrar datos reales ni modificación de A1–A5.
+
+## F03 — Catálogo semántico (ADR-071)
+
+D27/D28/D17: activación única por scope en laboratorio, sin fusión implícita; preservación permanente de todos los miembros copiados hasta definir política de retención/rollback. Límites 64 catálogos, 8 MiB seed y 4 KiB evento son defensivos. Falta aprobación de admisión posterior, liberación de protección, cutover y rollback de producto, auth, leases y backups. A1–A5 intactas.
+
+## F03 — Catálogo nativo y merge (ADR-072)
+
+D27/D28/D17: lote defensivo hasta 64 modelos, admisión append-only con protección conservadora; merge de contenido seleccionado mismo scope y raíces separadas. Conflictos activos de nombres informativos; no se decide preferencia por origen/destino ni se transfieren IDs terminales, metadatos o leases. Pendiente política explícita para merge de linaje, pin/hold, liberación de protección, reintroducción y cambio de ruta reversible. No se modifican A1–A5.
+
+## F03 — Reconciliación y selección (ADR-073)
+
+D27/D28/D17: no fusionar generaciones, no liberar/reutilizar pin/hold existente; decisiones explícitas por nombre y copia previa de contenido. Registro de selección en raíz coordinadora separada, hash de ruta canónica local dependiente de plataforma, sin identidad portátil ni autorización. Rollback sólo a revisión histórica exacta verificada; refresh explícito para drift en mismo catálogo. Pendiente política runtime, migración/relocación de raíces, retención, backup y fencing real. No se modifican A1–A5.
+
+## F03 — Catálogo remoto/HTTP (ADR-074)
+
+D29/D30/D31/D32: feature opt-in reqwest 0.12.15 workspace blocking/rustls-tls, sin credenciales ni auth automática. Metadata HF API y Ollama registro sólo por modelo/tag explícito (sin scraping); no catálogo global Ollama inventado. Host revisa licencia y fuente y proporciona ETag fuerte observado; descubrimiento inicial, auth/scopes y gated pendientes. CDN por nombre exacto aprobado, IPv4 conservador sin DNS mixto/IPv6; signed URLs sólo efímeras, sin proxy ni egress OS. Límites defensivos caché 256 registros/64 MiB, metadata 2 MiB. Staging legacy conserva partials; ingreso a CAS compartido separado. Sin nuevos permisos ni gasto; lockfile, auditoría TLS, APIs y A1–A5 intactos.
+
+## F03 — Transferencias remotas directas (ADR-075)
+
+D29/D30/D27/D28: ledger lab v8 sin secretos, HEAD con ETag fuerte y tamaño exacto sin GET fallback, intento explícito, offset observado no checkpoint autenticado, cuota pico comprobada por paso (no reserva persistente/física). Publicación staged directa y admisión separada; cleanup sólo partial terminal. Pendiente política de reservas multi-job, reconciliación de parciales/refs staged tras crash, worker blocking y auth/egress integrados, retención/backup/runtime. A1–A5 intactos.
+
+## F03 — Gestor persistente de descargas (ADR-076)
+
+D29/D30/D27/D28: cola explícita por scope, prioridad 0–100, un claim por raíz, presupuesto futuro conservador 2×bytes+manifest menos partial observado; sólo coordinación de cola, otros escritores pueden consumir espacio. Retry 3 transitorios/no-progreso, 1s base y jitter host 0–1s; no retry automático de errores de I/O o integridad. Reconciliación explícita tras reinicio, no iniciar red ni publicar; worker sin daemon, caller dedicado. Pendiente política global de reservas y prioridades, cancelación fuera del hilo, auth/egress, retención/backups y runtime. A1–A5 intactos.
+
+## F03 — Coordinación, reconciliación y backup (ADR-077)
+
+D27/D28/D29/D30: preservar presupuestos de cola en escritores cooperantes de una raíz, crédito privado sólo para intento exacto; sin reserva OS, política global multivolumen ni protección frente a escritores externos. Partial sin ledger sólo descarte confirmado por fingerprint, desconocidos/recovery sin borrado automático. Backup local quiescente plaintext con consentimiento específico por export, incluye DB y blobs registrados no purgados, sin staging/leases/trabajos activos, restaura sólo raíz vacía. SHA-256 prueba integridad, no autenticidad. No reactivar routing ligado a path. Pendiente cifrado/backup live/incremental, identidad portátil, retención/reintroducción, reconciliación de nodos y política de volumen. A1–A5 intactos.
+
+## F03 — Snapshots, diferencial y retención (ADR-078)
+
+D17/D27/D28/A4: snapshot explícito hasta 256 refs, protección por identidad exacta y release manual sin liberar membresía de catálogo. Diferencial de una sola base completa, sin cadenas recursivas ni union restore; base+delta plaintext de laboratorio con consentimiento, no cumple cifrado de producto. Verificar tombstones de base/autoridad local en restore diferencial, no asumir autoridad autenticada o completa; preview full y API full aislada anterior, falta guard de producto. Rotación propuesta 7 últimas fechas UTC y 4 semanas UTC lunes, conservar manuales y bases; sin borrado automático. Pendiente política portable de identidad, reconciliación distribuida y cifrado/programación, liberación histórica, integración y gates. A1–A5 intactos.
+
+## F03 — Backup cifrado y programación (ADR-079)
+
+D17/A4: feature experimental XChaCha20-Poly1305 (crate RustCrypto 0.10.1), frames 64 KiB, nonce aleatorio de 128 bits por archivo + contador 64 bits, AAD por contexto y secuencia; manifest y objetos cifrados desde CAS, nombres opacos pero tamaños/recuento visibles. Clave de 256 bits aportada por host con ID y Zeroizing; no KDF ni persistencia, requiere key broker/OS y política rotación/revocación antes de producto. Restore full guardado contra autoridad local, preview cifrada requiere scratch privado plaintext explícito, restos crash y ACL pendientes. Slot diario UTC configurable, sin catchup, sin ejecución ni programador real; diferencial cifrado y reconciliación distribuida pendientes. A1–A5 intactos.
+
+## F03 — Diferencial cifrado y journal (ADR-080)
+
+D17/A4: base full cifrada identificada por bundle ID y clave; nueva clave por delta permitida pero la base y su clave deben conservarse. Sin destrucción/rotación automática ni broker OS. Registro append-only en directorio privado separado de CAS, un claim activo por registro, tres intentos explícitos por slot, éxito sólo tras verificar bundle y SQLite/tombstones en scratch autorizado. Sin timer ni política persistente de horario, integridad de cadena local no autenticación o defensa ante rollback completo. Pendiente retención aplicada, custodia, recuperación de temporales, reconciliación distribuida y gates. A1–A5 intactos.
+
+## F03 — Reconciliación local y consolidación (ADR-081)
+
+D17/D27/D28/A4: registro externo de identidad local ligado al hash de ruta, ID 256 bits aportado por operador, sin auto-rebind/portabilidad ni prueba de propiedad. Comparación de hasta 64 referencias de un scope exacto, copia viva confirmada por elemento, lote sólo de retiradas exactas con timestamp original y protecciones vigentes; missing tombstones, purgas divergentes, identidades incompatibles y cambios de historial se bloquean, no se sintetizan ni borran. Restore cifrado full/delta revisa hasta 8 autoridades locales adicionales ya bloqueadas, sin asumir exhaustividad/quorum/autenticación. Pendiente contrato de identidad y autoridad distribuida, transporte y revocación, key broker, scheduler/retención aplicada, integración producto y gates. A1–A5 intactos.
+
+## F03 — Gestión local de backups (ADR-082)
+
+D17/A4: política append-only en directorio separado, bind inmutable de hashes de root/parent/scratch/journal, schedule UTC y key ID activo revisables sin claim pendiente, límites explícitos. Broker abstracto separa propósito de cifrar/leer; no custodia OS ni revocación. Dispatch explícito full/delta en directorio determinista por run ID, intent antes de I/O y recibo sólo tras review real; fallos conservan claim y bytes. Inventario de retención exige parent dedicado y recibos/ciphertext verificados, extras/fallos/ausencias bloquean; mantener dependencias y claves, ninguna eliminación. Integración daemon, revocación y política de borrado aplicable pendientes. A1–A5 intactos.
+
+## F03 — Consumidor daemon Windows (ADR-083)
+
+D17/A4: feature Windows explícita, keyring =3.6.3 windows-native, clave aleatoria y ID aleatorio sin sobrescribir intencionalmente, usuario Windows actual; no export/delete/fallback/auto-provision. Directorios privados preexistentes y ACL responsabilidad del operador hasta validación. Comandos offline y servicio foreground opt-in de backups full diarios, un paso manual puede elegir base delta, chequeo cada 30s y parada cooperativa en worker dedicado; no auto-retry, no habilitar serve normal ni instalar servicio. No integrar DB de producto o autorizar NAS. Linux/backend de servicio, recuperación/revocación de claves, ACL, lockfile y gates pendientes. A1–A5 intactos.
+
+## F03 — Secret Service y rotación reversible (ADR-084)
+
+D17/A4: Linux usa keyring 3.6.3 sync-secret-service+crypto-rust, sesión D-Bus y servicio del usuario, no fallback headless ni export. Rotación retira candidatos verificados mediante rename reversible en el mismo parent, no borra bytes, conserva recibos y todas las claves, base activa no puede retirarse si depende un delta activo. Reactivar base antes del delta; límites de inventario se mantienen. Review exacto y confirmación explícita, CLI review 5 minutos. No liberar espacio ni destruir claves hasta contrato de purge, autoridad y recuperación aprobados; no asumir permisos de servicio ni ACL. A1–A5 intactos.
+
+## F03 — Purga y recuperación de claves (ADR-085)
+
+D17/A4: purga manual de un archivado, sólo inventario cifrado verificado y sin hold/dependientes supervivientes, intent durable antes del primer unlink y receipt después de ausencia, máximo 128 objetos; resume exacto conserva historial y bloquea operaciones ordinarias durante intent. No secure erase ni borrado automático. Cápsula AEAD con ID y wrapping key independiente de 256 bits aportada por host; recuperación sólo a BackupKey opaca en memoria, no export plaintext ni overwrite OS. Conservación de claves históricas aun tras purge, revocación depende de autoridad sobre copias externas. No introducir password KDF ni método de recuperación sin decisión. UI/CLI y pruebas de crash/ACL/crypto pendientes. A1–A5 intactos.
+
+## F03/F19 — data plane de modelo autorizado (ADR-086)
+
+D155–D159/D27: consumidor opt-in en node-agent, rustls =0.23.48 aws-lc-rs (lock/MSRV/audit pendientes), TLS1.3 mTLS CA explícita con SHA-256 SPKI y SAN IP del servidor, ALPN propio data plane no gRPC, sin early data/tickets. Host aporta sockets conectados, certificados y grant exacto de un uso por lado; IPv4 privada/link-local y IPv6 ULA, sin descubrimiento/binding automático. Grant liga IP/puerto, scope/model o manifest, payload/creación, raíz local, epoch/route/generation y expiry (máx 24h). Ledger local 2048 grants, no-clobber, sin replay o revocación de spent; adapter coordinator valida lease model exacta. Transferencia binaria y EOF autenticado, CAS put y ACK, no cutover. No autoridad de borrado entre nodos, no auto retry/resume, no gRPC/pairing/CA real. A1–A5 intactos.
+
+## F03/F19 — recuperación local de transferencia incierta (ADR-087)
+
+D155–D159/D27: inventario keyset de spent (máximo 128 por página), revisión de destino local con identidad/raíz y referencia exacta; confirmación explícita de presencia física verificada y nueva verificación antes de un registro terminal separado ReconciledDestination. No representa ACK, autoría de la publicación ni durabilidad remota. Ausencia, retirada, conflicto, corrupción o recuperación activa no autorizan reintentos; fuente spent no se cierra con evidencia local. La expiración no impide revisar un efecto pasado, pero no permite volver a consumir el grant. Pendientes autoridad distribuida, receipts autenticados, pairing/epochs, transporte integrado, política de compactación del ledger y compatibilidad de lectores antiguos (fallan cerrados con el nuevo estado). A1–A5 intactos.

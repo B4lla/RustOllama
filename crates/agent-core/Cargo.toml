@@ -6,12 +6,25 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Isolated F16 checkpoint experiment; never enabled by the product daemon.
+scheduler-lab-sqlite = ["dep:sqlx"]
+# Optional IANA calendar, not linked by the product daemon.
+scheduler-lab-calendar = ["dep:chrono", "dep:chrono-tz"]
+
 [dependencies]
 ai-domain = { path = "../domain" }
 ai-tool-broker = { path = "../tool-broker" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+chrono-tz = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,9 @@
+# ADR-072 — Catálogo nativo, admisión y merge de contenido F03
+
+Estado: escrito, no compilado ni ejecutado. D27/D28/D17; gates F00/F01/F02 abiertos.
+
+- SQLite lab v6 aditivo, upgrade explícito desde v1–v5. Seed nativo vacío y determinista por scope/tiempo, sin depender de Store legacy. Seed v5 no cambia su hash ni se infiere activación durante upgrade. Un catálogo por scope.
+- Staging de manifest JSON acotado y stream de pesos por SHA-256, esquema y longitud; preflight de identidades existentes, sin sobrescribir ni revivir, retry usa fecha original. Ref física/lógica preparada no equivale a miembro; fallo puede dejar ref viva staged, visible y conservadora. No afirma autenticidad, tensor válido o compatibilidad runtime.
+- Admisión explícita hasta 64 pares modelo/manifiesto, preview SHA-256, verificación de bytes y commit SQL conjunto de journal/membresía. Cadena de hash con frontera de generación de tags, orden temporal y secuencia; replay comprueba miembros disponibles antes de cada evento. Revisión incluye hash de membresía, invalida planes stale aunque head de tags no cambie. Protección de todas las refs admitidas y paginación estable. Límites defensivos: 4096 lotes/catálogo, 16384 filas globales, 128 KiB/lote.
+- Merge de modelos seleccionados entre dos raíces bloqueadas del mismo scope, preview ligado a ambas revisiones, verifica ambos lados y detecta tags/pins/holds activos en conflicto. Dedup por contenido, no overwrite de refs, no importación implícita de tags/historial/pins/holds/leases. Staging de cada par y admisión atómica de nuevos miembros, cancelación deja staging retryable; tras commit requiere re-preview. Fuente intacta. Cutover legacy preview informa divergencia si hay admisiones posteriores.
+- No integración de producto, merge de linaje, política de liberación, autorización, cutover físico, backups ni prueba runtime. Seis Rust y tres SQL escritas, no ejecutadas; sin dependencias nuevas ni cambio F01/v12.
