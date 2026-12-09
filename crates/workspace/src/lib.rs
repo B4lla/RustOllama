@@ -1,5 +1,6 @@
 //! Offline F04 lab for an explicitly trusted, quiescent private directory.
 //! Path checks are not a sandbox and do not close concurrent rename/symlink races.
+pub mod sync;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, fs::{self, File, Metadata, OpenOptions}, io::{self, Read, Write}, path::{Component, Path, PathBuf}};
