@@ -19,3 +19,14 @@ Diez pruebas Rust escritas: default Off y revocación por revalidación, scope y
 5. Mantener un `BodyBudget` por fetch completo. Cobrar bytes antes de almacenar/decodificar incrementalmente; no reiniciar entre hops. Imponer límites adicionales de headers, tiempo, conexión y memoria en el transporte. No dar autoridad a contenido extraído. Citas y extracción futura deben conservar URL final, integridad y alcance de F09.
 
 El subconjunto actual rechaza HTTP, puertos explícitos, IP literales, IDN, IPv6 y nombres locales. No implementa preview localhost ni establece política definitiva de compatibilidad. Caps provisionales: 4096 bytes URL, 128 dominios, 32 respuestas IP, 10 redirects, 16 MiB de wire y 16 MiB de decoded como máximos de configuración; los presupuestos efectivos los establece el host. Ninguna conexión está permitida por este módulo aislado. `check_peer` no es una frontera de red; `Request` no es una autorización. Ver ADR-012 y D83–D90.
+
+## F11/F11a/F11b — contratos de navegación y fetch
+
+`web_policy::fetch::Fetch` reutiliza RemotePolicy y broker para efectos DNS y GET separados. Revisa policy viva y digest, instancia/hop/deadline, autoriza exact intent, valida receipt DNS y peer, espera evidencia TLS/request/headers/EOF, redirecciones absolutas revisadas de nuevo y sin loops. Charge wire/decoded incremental en toda la cadena, texto plain UTF-8 <=256 KiB, citas byte range/hash/URL final y evidencia. Datos untrusted; no loggear texto/URLs. Error de transporte, revoke o timeout durante efecto => Unknown terminal, no retry. Host impone límites durante lectura/decoding, controla conexión y reconcilia efectos y cleanup; no implementa DNS/HTTP/HTML/PDF/search ni protege por sí solo.
+
+`web_policy::browser::Pool` no arranca ningún proceso. Open confirmado, una tab/perfil, host evidence de isolation/egress, remote policy para URLs o preview local con exact process/listener/scope/revision/TTL y literal 127.0.0.1:port, history back/forward/refresh revalidado, redirect no automático. Host debe implementar enforcement de subresources, cookies, permisos, IPC, cierre y cleanup. Stop/Unknown retienen slots hasta release físico. No compartir sesión humana y agente; profiles no se reutilizan dentro del pool. Sin WebView2 ni UI, autoridad o persistencia. No usar con contenido no confiable hasta cerrar gates.
+
+```sh
+cargo test --locked -p ai-tool-broker --test browser_fetch --test web_policy
+cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
+```

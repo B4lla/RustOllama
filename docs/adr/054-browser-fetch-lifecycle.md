@@ -1,0 +1,7 @@
+# ADR-054 — Fetch supervisado y browser-host F11/F11a/F11b
+
+Estado: laboratorio independiente sin ejecución. Numeración concurrente a reconciliar; F05/F09 abiertas.
+
+- Reutilizar RemotePolicy y broker, no duplicar política de egress ni crear runtime. Instancia local, policy digest/revision, scope, hop y deadline exactos en intent DNS/GET, autorización separada y consumo de approval. Receipts trusted DNS, peer/TLS/headers y EOF. Redirect absoluto HTTPS, revalidado por hop, visited loop, no auto follow. Charge wire/decoded total; texto plain UTF-8 <=256 KiB con citas rango/hash/URL, sin HTML/PDF/search, no auto logs. Unknown terminal tras efecto incierto, host reconcilia físicamente. No cliente ni aislamiento real.
+- Pool lazy hasta 16 tabs, perfiles distintos y no reutilizados en pool, audience humana/agente y modo remoto/local separados. Launch/ready con evidencia host, navegación exacta y history acotado 64, back/forward/refresh revalidan, redirect requiere nuevo review. Preview literal loopback y puerto del proceso/revisión/scope/TTL previamente verificado, no arbitrary LAN/file, no publicación. Close y Unknown retienen slot hasta evidencia cleanup físico. No WebView2, IPC, navegador, cookies, permisos, descargas, uploads ni enforcement de subresources.
+- 13 pruebas Rust escritas no ejecutadas, sin deps/migraciones. Límites provisionales, identidad en memoria no durable. Integrar transporte seguro F05, host WebView2 auditado, registry de procesos, auth, journal, egress, UI F09, search/HTML/PDF, F11c y aceptación. No afirmar protección SSRF física.

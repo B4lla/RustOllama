@@ -10,3 +10,5 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+F11/F11a/F11b fetch/browser: 13 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. FSM y metadata, texto plain UTF-8 y citas exactas. No DNS, HTTP, TLS, browser, WebView2, OS isolation, IPC ni red. Ver `docs/evidence/f11-browser-fetch-lifecycle/closure.md`.

@@ -1,5 +1,7 @@
 //! F11 offline policy laboratory. No DNS, sockets, HTTP client, WebView or authentication.
 //! All inputs (including resolved addresses and redirect counts) must come from a trusted host.
+pub mod fetch;
+pub mod browser;
 use crate::{Action, Request, Scope};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
