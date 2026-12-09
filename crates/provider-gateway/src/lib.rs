@@ -332,3 +332,7 @@ pub mod codex;
 
 /// Isolated F14 SDK host-side contract lab.
 pub mod claude;
+
+/// Shared lazy adapter admission and bounded transport framing.
+pub mod lifecycle;
+pub mod framing;

@@ -28,3 +28,16 @@ cargo build --locked -p ai-provider-gateway
 ## Gate
 
 F01/F06/F07 siguen abiertas. No integrar el producto hasta superarlas. F12a (Credential Broker) y F12b (sesiones híbridas) requieren gates adicionales. Ver ADR-013 y D91–D98. El laboratorio no permite iniciar F13/F14 de producto ni certifica que un SDK, plan o modalidad de autenticación esté permitido.
+
+## Lifecycle compartido F12a y framing para F13/F14
+
+`lifecycle::Pool` recibe AccessReview confirmado por host, sin iniciar adaptadores. Binding/release/profile root/native identity/policy revision y TTL exactos; el host verifica cuenta y modalidad real. A2: API y billing desconocido bloqueados, no inferir crédito gratuito. Codex subscription sólo candidato si autorización de distribución verificada; Claude SDK API permanece bloqueado con A2, modo humano CLI separado y sin bridge. No afirmar soporte o login real.
+
+`admit` devuelve intent Start o Reuse de thread compatible; `ready` verifica identidad observada y cuenta/capabilities; `revalidate` antes de dispatch host y callback; `finish` requiere evidencia de estado idle, `cancel/stop` no prueban cierre; `expire_idle` un intent, sin timer; `revoke` cuenta exacta, sin fallback. `exit` requiere evidencia de liberación física; si efectos inciertos retiene thread/run hasta `reconcile` explícito, sin replay. IDs y digests no autentican; no persistencia ni recovery al reiniciar.
+
+`framing::Decoder` recibe bytes de JSONL, acepta fragmentos y CRLF, entrega referencias de frames acotados, sin logging. Límite 256 KiB, UTF-8, sin líneas vacías/NUL/CR interno; sólo prefiltrado de forma objeto, requiere decoder de schema separado; error/EOF parcial envenena conexión, no resync/replay. El consumidor debe ser no bloqueante. No sustituye transporte stdio, sidecar ni protocolo de vendor.
+
+```sh
+cargo test --locked -p ai-provider-gateway --test lifecycle --test framing
+cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
+```

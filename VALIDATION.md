@@ -10,3 +10,5 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+F12/F12a shared lifecycle/framing: 17 pruebas Rust nuevas escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. No transporte real, SDK, login, vault, persistencia, permisos efectivos ni gasto. Ver `docs/evidence/f12-provider-lifecycle/closure.md`.
