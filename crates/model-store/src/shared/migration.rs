@@ -29,6 +29,18 @@ fn files(source:&Store,dir:&str)->Result<Vec<String>>{
     }names.sort_unstable();Ok(names)
 }
 impl Store{
+    /// Semantic preview bound to the reviewed byte-copy plan. The caller may
+    /// inspect current tags, rollback lineage, pins and holds; no authority
+    /// or lease transfer. No target state is modified.
+    pub fn semantic_migration_preview(&self,plan:&MigrationPlan)->Result<crate::catalog::ReferenceSnapshot>{
+        if &self.shared_migration_plan()?!=plan{return Err(Error::Stale);}
+        let snapshot=self.reference_snapshot()?;
+        if snapshot.head!=plan.legacy_head{return Err(Error::Stale);}
+        for manifest in &snapshot.retained{
+            if !plan.items.iter().any(|i|i.key.namespace==Namespace::Model&&i.key.id==*manifest){return Err(Error::Integrity);}
+        }
+        Ok(snapshot)
+    }
     pub fn shared_migration_plan(&self)->Result<MigrationPlan>{
         let inv=self.inventory()?;
         if !inv.missing_or_mismatched_manifests.is_empty(){return Err(Error::Integrity);}

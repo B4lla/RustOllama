@@ -115,7 +115,16 @@ impl State{
         Ok(())
     }
 }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct ReferenceSnapshot{
+    pub head:ReferenceHead,pub tags:BTreeMap<String,Vec<TagVersion>>,pub pins:BTreeMap<String,String>,
+    pub holds:BTreeMap<String,String>,pub retained:BTreeSet<String>,
+}
 impl Store{
+    pub fn reference_snapshot(&self)->Result<ReferenceSnapshot>{
+        let s=self.references()?;
+        Ok(ReferenceSnapshot{head:s.head(),tags:s.tags,pins:s.pins,holds:s.holds,retained:s.retained})
+    }
     fn references(&self)->Result<State>{
         let mut state=State::default();
         for name in bounded_names(&self.root.join("tags"),MAX_INVENTORY)?{

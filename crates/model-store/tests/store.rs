@@ -510,7 +510,9 @@ mod shared_cas_tests{
         let m=src.import(&file,None,None,limits(), |_|true)?;
         src.tag("legacy",&m.manifest_sha256)?;
         src.change_reference(&src.reference_summary()?.head,Change::Pin{key:"p".into(),manifest:m.manifest_sha256.clone()})?;
-        let plan=src.shared_migration_plan()?;assert_eq!(plan.items.len(),4);assert!(plan.source_retained&&!plan.cutover_authorized);
+        let plan=src.shared_migration_plan()?;let semantic=src.semantic_migration_preview(&plan)?;
+        assert_eq!(semantic.pins.get("p"),Some(&m.manifest_sha256));assert!(semantic.tags.contains_key("legacy"));
+        assert_eq!(plan.items.len(),4);assert!(plan.source_retained&&!plan.cutover_authorized);
         let mut dst=SharedCas::initialize(new.path()).await?;let s=scope("legacy-owner");
         assert!(matches!(src.migrate_shared(&mut dst,&s,&plan,10,caps(),false,|_,_|true).await,Err(Error::State)));
         assert!(matches!(src.migrate_shared(&mut dst,&s,&plan,10,caps(),true,|i,_|i<1).await,Err(Error::Cancelled)));
@@ -546,4 +548,111 @@ mod shared_cas_tests{
         let other=setup()?;let legacy=Store::open(other.path())?;drop(legacy);
         assert!(SharedCas::open(other.path()).await.is_err());Ok(())
     }
+    #[tokio::test]
+    async fn reservations_persist_account_for_other_writes_and_consume_atomically()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Artifact,"reserved");let p=payload(b"data");
+        let mut l=caps();l.max_library_bytes=7;
+        let res=cas.reserve(&s,&k,"r",&p,1,l).await?;
+        assert!(matches!(cas.put(&s,&k,&p,2,l,b"data".as_slice(), |_|true).await,Err(Error::Busy)));
+        assert!(matches!(cas.put(&scope("b"),&key(Namespace::Attachment,"other"),&p,2,l,b"data".as_slice(), |_|true).await,Err(Error::Quota)));
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.reservation_usage().await?.bytes,4);
+        assert!(matches!(cas.reserved_put(&s,&res,2,l,b"nope".as_slice(), |_|true).await,Err(Error::Integrity)));
+        assert_eq!(cas.reservation_usage().await?.active,1);
+        cas.reserved_put(&s,&res,3,l,b"data".as_slice(), |_|true).await?;
+        assert_eq!(cas.reservation_usage().await?.active,0);
+        assert!(matches!(cas.cancel_reservation(&s,&res,4,true).await,Err(Error::Stale)));
+        assert_eq!(cas.reference(&s,&k).await?.payload,p);Ok(())
+    }
+    #[tokio::test]
+    async fn reservation_cancel_exact_scope_tombstone()->Test{
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let a=scope("a");let b=scope("b");let k=key(Namespace::Revision,"r");let p=payload(b"data");
+        let ra=cas.reserve(&a,&k,"id",&p,1,caps()).await?;
+        let rb=cas.reserve(&b,&k,"id",&p,1,caps()).await?;
+        assert!(matches!(cas.cancel_reservation(&b,&ra,2,true).await,Err(Error::Stale)));
+        assert!(matches!(cas.cancel_reservation(&a,&ra,2,false).await,Err(Error::State)));
+        cas.cancel_reservation(&a,&ra,2,true).await?;
+        assert!(matches!(cas.reserve(&a,&k,"id",&p,3,caps()).await,Err(Error::Exists)));
+        cas.cancel_reservation(&b,&rb,3,true).await?;
+        assert_eq!(cas.reservation_usage().await?.bytes,0);Ok(())
+    }
+    #[tokio::test]
+    async fn grace_survives_reopen_and_new_references_reset_mark()->Test{
+        use ai_model_store::shared::{GRACE_MS,CandidateKind};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"weights");
+        cas.put(&s,&k,&p,1,caps(),b"weights".as_slice(), |_|true).await?;
+        let l=cas.acquire(&s,&k,"lease",2).await?;
+        assert_eq!(cas.cleanup_mark(3).await?.waiting,0);
+        cas.release(&s,&l,4,true).await?;cas.retire(&s,&k,&p,5,true).await?;
+        let plan=cas.cleanup_mark(10).await?;assert_eq!(plan.next_wall_ms,Some(10+GRACE_MS));assert!(plan.eligible.is_empty());
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        let plan=cas.cleanup_mark(10+GRACE_MS).await?;assert_eq!(plan.eligible[0].kind,CandidateKind::RetiredOnly);
+        assert!(!plan.deletion_authorized);assert_eq!(plan.eligible_bytes,p.bytes);
+        let b=key(Namespace::Attachment,"b");let n=10+GRACE_MS;
+        cas.put(&s,&b,&p,n,caps(),b"weights".as_slice(), |_|true).await?;
+        cas.retire(&s,&b,&p,n+1,true).await?;
+        assert!(cas.cleanup_mark(n+2).await?.eligible.is_empty());
+        assert_eq!(cas.maintenance_inventory().await?.physical_blobs,1);Ok(())
+    }
+    #[tokio::test]
+    async fn rollback_clears_grace_and_corrupt_candidate_blocks_preview()->Test{
+        use ai_model_store::shared::GRACE_MS;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&s,&k,&p,2,true).await?;cas.cleanup_mark(10).await?;
+        assert!(matches!(cas.cleanup_mark(9).await,Err(Error::Stale)));
+        assert!(cas.cleanup_mark(10+GRACE_MS).await?.eligible.is_empty());
+        fs::write(d.path().join("blobs").join(&p.sha256[..2]).join(&p.sha256),b"bad!")?;
+        assert!(matches!(cas.cleanup_mark(10+2*GRACE_MS).await,Err(Error::Integrity)));Ok(())
+    }
+    #[tokio::test]
+    async fn orphan_reservation_resets_grace_without_deletion()->Test{
+        use ai_model_store::shared::{GRACE_MS,CandidateKind};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let p=payload(b"data");let dir=d.path().join("blobs").join(&p.sha256[..2]);fs::create_dir(&dir)?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&dir,fs::Permissions::from_mode(0o700))?;}
+        fs::write(dir.join(&p.sha256),b"data")?;
+        cas.cleanup_mark(1).await?;assert_eq!(cas.cleanup_mark(1+GRACE_MS).await?.eligible[0].kind,CandidateKind::Unregistered);
+        let s=scope("a");let k=key(Namespace::Artifact,"x");let r=cas.reserve(&s,&k,"r",&p,2+GRACE_MS,caps()).await?;
+        assert_eq!(cas.cleanup_mark(2+GRACE_MS).await?.waiting,0);
+        cas.cancel_reservation(&s,&r,3+GRACE_MS,true).await?;
+        assert!(cas.cleanup_mark(3+GRACE_MS).await?.eligible.is_empty());assert!(dir.join(&p.sha256).exists());Ok(())
+    }
+    #[tokio::test]
+    async fn future_retirement_and_cancelled_scan_do_not_advance_grace()->Test{
+        use ai_model_store::shared::GRACE_MS;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&s,&k,&p,100,true).await?;
+        assert_eq!(cas.cleanup_mark(50).await?.waiting,0);
+        cas.cleanup_mark(100).await?;
+        assert!(matches!(cas.cleanup_mark_cancellable(100+GRACE_MS,|_,_|false).await,Err(Error::Cancelled)));
+        assert!(cas.cleanup_mark(100+GRACE_MS).await?.eligible.is_empty());
+        assert_eq!(cas.cleanup_mark(100+2*GRACE_MS).await?.eligible.len(),1);Ok(())
+    }
+    #[tokio::test]
+    async fn explicit_upgrade_v1_preserves_ref_and_starts_empty_marks()->Test{
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;fs::create_dir(d.path().join("blobs"))?;fs::create_dir(d.path().join("staging"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;for n in ["blobs","staging"]{fs::set_permissions(d.path().join(n),fs::Permissions::from_mode(0o700))?;}}
+        let opts=SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).create_if_missing(true).foreign_keys(true);
+        let mut conn=SqliteConnection::connect_with(&opts).await?;
+        sqlx::raw_sql(include_str!("../../persistence/labs/f03/shared_cas.sql")).execute(&mut conn).await?;
+        let p=payload(b"data");let s=scope("a");let k=key(Namespace::Artifact,"a");
+        sqlx::query("INSERT INTO cas_blob VALUES(?,?,1)").bind(&p.sha256).bind(4_i64).execute(&mut conn).await?;
+        sqlx::query("INSERT INTO cas_ref VALUES(?,'artifact','a',?,1,NULL)").bind(serde_json::to_string(&s)?).bind(&p.sha256).execute(&mut conn).await?;
+        conn.close().await?;
+        assert!(matches!(SharedCas::open(d.path()).await,Err(Error::Schema)));
+        let mut cas=SharedCas::upgrade_v1(d.path()).await?;
+        assert_eq!(cas.reference(&s,&k).await?.payload,p);
+        assert_eq!(cas.reservation_usage().await?.active,0);
+        assert!(matches!(cas.cleanup_mark(100).await,Err(Error::Integrity)));
+        assert_eq!(cas.maintenance_inventory().await?.missing_or_wrong_size.len(),1);Ok(())
+    }
+
 }

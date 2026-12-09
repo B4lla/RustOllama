@@ -643,3 +643,5 @@ F03 catálogo local (ADR-064): referencias versionadas, rollback, pin/hold de la
 F03 adquisición (ADR-065): importación explícita de pesos GGUF desde manifest legacy de Ollama sin modificarlo; recepción reanudable de streams locales y validación HTTP de rangos/ETag, staging y hash final. No cliente HTTP ni descarga automática.
 
 F03 CAS general (ADR-066): feature opt-in shared-cas-lab, SQLite independiente, namespaces y referencias exact-scope, leases lógicas, migración de bytes legacy y copia entre raíces sin cutover ni borrado.
+
+F03 mantenimiento CAS (ADR-067): SQLite lab v2, reservas persistentes y consumo transaccional, planificación de GC 24h sin eliminación, preview semántico de referencias legacy.

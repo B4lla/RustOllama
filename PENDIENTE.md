@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 mantenimiento CAS lab (ADR-067): migración explícita SQLite v1→v2, reservas persistentes exact-scope y consumo atómico con alta, contabilización de reservas en put, grace 24h desde observación de candidatos verificados, invalidación por referencia/reserva y rollback de reloj, preview semántico legacy. 7 pruebas Rust nuevas escritas, no ejecutadas.
+- [ ] F03 mantenimiento residual: eliminación física con protocolo de recuperación, cuotas OS, autenticación/leases reales, recuperación física de blobs perdidos, migración semántica aplicada y cutover. Ver `docs/evidence/f03-cas-maintenance/closure.md`.
+
 - [x] F03 CAS general lab (ADR-066): SQLite separado, namespaces model/attachment/revision/artifact, referencias exact-scope inmutables y tombstones, leases lógicas y release explícito, blobs por prefijo SHA-256, staging verificado y dedup, inventario de reconciliación, migración copy-only legacy (manifest/tags/journal exactos) y copia entre raíces sin cutover. 7 pruebas Rust nuevas escritas, no ejecutadas.
 - [ ] F03 CAS producto: auth/owner real, integración consumidores y F01/F02, migración semántica tags/pins/holds y orphans, cutover/traslado de volumen, cuotas físicas, GC 24h, crash/ACL y backup cifrado. Ver `docs/evidence/f03-shared-cas/closure.md`.
 

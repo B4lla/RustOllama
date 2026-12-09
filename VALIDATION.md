@@ -28,6 +28,8 @@ F03 adquisición (ADR-065): 8 pruebas Rust escritas, no ejecutadas; import Ollam
 
 F03 CAS general (ADR-066): 7 pruebas Rust escritas, no ejecutadas. Feature opt-in shared-cas-lab con SQLx workspace existente; esquema aislado v1, no producto.
 
+F03 mantenimiento CAS (ADR-067): 7 pruebas Rust nuevas escritas, no ejecutadas. SQLite lab v2, reserva lógica, dry-run 24h y preview semántico; F01/v12 intacto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

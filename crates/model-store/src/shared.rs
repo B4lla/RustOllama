@@ -9,10 +9,13 @@ use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Seek,
 use tempfile::NamedTempFile;
 
 mod migration;
+mod maintenance;
+pub use maintenance::{Reservation,ReservationUsage,CleanupPlan,CleanupCandidate,CandidateKind,GRACE_MS};
 pub use migration::{MigrationPlan,MigrationItem,MigrationReport};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");
 const APP:i64=1380143937;
+const V2:&str=include_str!("../../persistence/labs/f03/shared_cas_v2.sql");
 pub const MAX_ROWS:i64=16384;
 pub const MAX_PAGE:u32=64;
 
@@ -98,16 +101,23 @@ async fn connect(root:&Path)->Result<SqliteConnection>{
         .synchronous(SqliteSynchronous::Full);
     SqliteConnection::connect_with(&opts).await.map_err(db)
 }
-async fn schema(conn:&mut SqliteConnection)->Result<()>{
+async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
     let app:i64=sqlx::query_scalar("PRAGMA application_id").fetch_one(&mut *conn).await.map_err(db)?;
     let version:i64=sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *conn).await.map_err(db)?;
     let fk:i64=sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&mut *conn).await.map_err(db)?;
-    if app!=APP||version!=1||fk!=1{return Err(Error::Schema);}
-    let actual:Vec<(String,String)>=sqlx::query_as("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 20")
+    if app!=APP||version!=want||fk!=1{return Err(Error::Schema);}
+    let actual:Vec<(String,String)>=sqlx::query_as("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 40")
         .fetch_all(&mut *conn).await.map_err(db)?;
     let mut expected=vec![("table","cas_blob"),("table","cas_ref"),("table","cas_lease"),("index","cas_ref_blob"),
         ("trigger","cas_blob_no_update"),("trigger","cas_blob_no_delete"),("trigger","cas_ref_no_delete"),("trigger","cas_ref_retire"),
         ("trigger","cas_ref_insert"),("trigger","cas_lease_insert"),("trigger","cas_lease_no_delete"),("trigger","cas_lease_release")];
+    if want==2{
+        expected.extend([("table","cas_maintenance"),("table","cas_mark"),("table","cas_reservation"),
+            ("index","cas_reservation_active_ref"),("index","cas_reservation_active_blob"),
+            ("trigger","cas_maintenance_no_delete"),("trigger","cas_maintenance_clock"),("trigger","cas_reservation_no_delete"),
+            ("trigger","cas_reservation_insert"),("trigger","cas_reservation_close"),("trigger","cas_mark_ref"),
+            ("trigger","cas_mark_blob"),("trigger","cas_mark_reservation")]);
+    }
     expected.sort_unstable();
     if actual.iter().map(|(a,b)|(a.as_str(),b.as_str())).collect::<Vec<_>>()!=expected{return Err(Error::Schema);}
     let bad:Option<(String,Option<i64>,String,i64)>=sqlx::query_as("PRAGMA foreign_key_check").fetch_optional(&mut *conn).await.map_err(db)?;
@@ -123,6 +133,7 @@ async fn schema(conn:&mut SqliteConnection)->Result<()>{
     let bad:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_lease l JOIN cas_ref r ON l.scope=r.scope AND l.namespace=r.namespace AND l.ref_id=r.id WHERE l.acquired_ms<r.created_ms OR (r.retired_ms IS NOT NULL AND (l.released_ms IS NULL OR l.released_ms>r.retired_ms)))")
         .fetch_one(&mut *conn).await.map_err(db)?;
     if bad!=0{return Err(Error::Integrity);}
+    if want==2{maintenance::check(&mut *conn).await?;}
     Ok(())
 }
 fn disk_blobs(root:&Path)->Result<BTreeMap<String,u64>>{
@@ -162,14 +173,25 @@ impl SharedCas{
         let mut conn=connect(&root).await?;
         let mut tx=conn.begin().await.map_err(db)?;
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,1).await?;
+        sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,2).await?;tx.commit().await.map_err(db)?;
         #[cfg(unix)]File::open(&root)?.sync_all()?;
+        Ok(Self{_lock:lock,root,conn})
+    }
+    /// Explicit non-destructive upgrade. No age or reservation inferred from v1.
+    pub async fn upgrade_v1(root:&Path)->Result<Self>{
+        let (root,lock)=lock(root)?;check_root(&root,false)?;
+        existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
+        let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
+        schema(&mut tx,1).await?;sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,2).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     pub async fn open(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
-        let mut conn=connect(&root).await?;schema(&mut conn).await?;
+        let mut conn=connect(&root).await?;schema(&mut conn,2).await?;
         let integrity:String=sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&mut conn).await.map_err(db)?;
         if integrity!="ok"{return Err(Error::Integrity);}
         Ok(Self{_lock:lock,root,conn})
@@ -213,7 +235,17 @@ impl SharedCas{
     /// Crash after publish leaves an unregistered file, never a dangling ref.
     pub async fn put(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64,limits:Limits,
         source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
+        self.put_inner(scope,key,payload,created_ms,limits,None,source,progress).await
+    }
+    async fn put_inner(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64,limits:Limits,
+        reservation:Option<&Reservation>,source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
         let scope_key=scope.key()?;key.validate()?;payload.validate()?;let created=number(created_ms)?;
+        let active=self.active_reservation(scope,key).await?;
+        if active.as_ref()!=reservation{return Err(Error::Busy);}
+        if let Some(res)=reservation{
+            if &res.payload!=payload||created_ms<res.created_ms{return Err(Error::Stale);}
+        }
+        let reserved=self.reservation_usage().await?.bytes.checked_sub(reservation.map_or(0,|r|r.payload.bytes)).ok_or(Error::Integrity)?;
         if limits.max_blob_bytes==0||limits.max_library_bytes==0||payload.bytes>limits.max_blob_bytes{return Err(Error::Quota);}
         let prior=self.lookup(scope,key).await?;
         if let Some(r)=&prior{
@@ -224,8 +256,8 @@ impl SharedCas{
         let physical=disk_blobs(&self.root)?;let physical_bytes=sum(physical.values().copied())?;
         let staging=staging_bytes(&self.root)?;
         // Conservative peak logical bytes: one full staging copy even on dedup.
-        if physical_bytes.checked_add(staging).and_then(|n|n.checked_add(payload.bytes)).ok_or(Error::Limit)?>limits.max_library_bytes
-            ||fs2::available_space(&self.root)?<payload.bytes.checked_add(limits.free_margin_bytes).ok_or(Error::Limit)?{
+        if physical_bytes.checked_add(staging).and_then(|n|n.checked_add(reserved)).and_then(|n|n.checked_add(payload.bytes)).ok_or(Error::Limit)?>limits.max_library_bytes
+            ||fs2::available_space(&self.root)?<payload.bytes.checked_add(reserved).and_then(|n|n.checked_add(limits.free_margin_bytes)).ok_or(Error::Limit)?{
             return Err(Error::Quota);
         }
         let mut temp=NamedTempFile::new_in(self.root.join("staging"))?;
@@ -253,6 +285,11 @@ impl SharedCas{
             .bind(&payload.sha256).bind(number(payload.bytes)?).bind(created).execute(&mut *tx).await.map_err(db)?;
         sqlx::query("INSERT INTO cas_ref VALUES(?,?,?,?,?,NULL)").bind(scope_key).bind(key.namespace.as_str())
             .bind(&key.id).bind(&payload.sha256).bind(created).execute(&mut *tx).await.map_err(db)?;
+        if let Some(res)=reservation{
+            let result=sqlx::query("UPDATE cas_reservation SET closed_ms=?,outcome='consumed' WHERE scope=? AND id=? AND closed_ms IS NULL")
+                .bind(created).bind(scope.key()?).bind(&res.id).execute(&mut *tx).await.map_err(db)?;
+            if result.rows_affected()!=1{return Err(Error::Stale);}
+        }
         tx.commit().await.map_err(db)?;
         Ok(Receipt{reference:Reference{key:key.clone(),payload:payload.clone(),created_ms,retired_ms:None},reused_blob:reused,already_registered:false})
     }
