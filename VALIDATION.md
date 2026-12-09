@@ -30,6 +30,8 @@ F03 CAS general (ADR-066): 7 pruebas Rust escritas, no ejecutadas. Feature opt-i
 
 F03 mantenimiento CAS (ADR-067): 7 pruebas Rust nuevas escritas, no ejecutadas. SQLite lab v2, reserva lógica, dry-run 24h y preview semántico; F01/v12 intacto.
 
+F03 recuperación CAS (ADR-068): 7 pruebas Rust escritas, no ejecutadas. SQLite lab v3, reparación y cuarentena/purge de huérfanos no registrados; no GC automático ni producto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

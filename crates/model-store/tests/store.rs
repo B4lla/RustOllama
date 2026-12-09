@@ -655,4 +655,132 @@ mod shared_cas_tests{
         assert_eq!(cas.maintenance_inventory().await?.missing_or_wrong_size.len(),1);Ok(())
     }
 
+    #[tokio::test]
+    async fn missing_blob_repair_is_explicit_and_preserves_reference()->Test{
+        use ai_model_store::shared::Phase;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        fs::remove_file(d.path().join("blobs").join(&p.sha256[..2]).join(&p.sha256))?;
+        assert!(cas.prepare_repair(&scope("wrong"),&k,"wrong",2,100,true).await.is_err());
+        let op=cas.prepare_repair(&s,&k,"repair",2,100,true).await?;
+        assert!(op.old.is_none());assert!(matches!(cas.read_verified(&s,&k).await,Err(Error::Busy)));
+        assert!(matches!(cas.stage_repair(&op,3,caps(),b"bad!".as_slice(), |_|true).await,Err(Error::Integrity)));
+        cas.stage_repair(&op,3,caps(),b"data".as_slice(), |_|true).await?;
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.recovery_page(None,64,true).await?.operations,vec![op.clone()]);
+        assert!(matches!(cas.finish_repair(&op,4,false).await,Err(Error::State)));
+        assert_eq!(cas.finish_repair(&op,4,true).await?.phase,Phase::Completed);
+        let mut b=Vec::new();cas.read_verified(&s,&k).await?.read_to_end(&mut b)?;
+        assert_eq!(b,b"data");assert_eq!(cas.reference(&s,&k).await?.created_ms,1);
+        assert!(cas.recovery_page(None,64,true).await?.operations.is_empty());Ok(())
+    }
+    #[tokio::test]
+    async fn corrupt_repair_resumes_after_quarantine_and_retains_original()->Test{
+        use ai_model_store::shared::Phase;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Attachment,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        let l=cas.acquire(&s,&k,"l",2).await?;
+        let path=d.path().join("blobs").join(&p.sha256[..2]).join(&p.sha256);
+        fs::write(&path,b"bad!")?;
+        assert!(matches!(cas.prepare_repair(&s,&k,"fix",3,100,true).await,Err(Error::Busy)));
+        cas.release(&s,&l,4,true).await?;
+        let op=cas.prepare_repair(&s,&k,"fix",5,100,true).await?;
+        assert_eq!(op.old,Some(payload(b"bad!")));
+        cas.stage_repair(&op,5,caps(),b"data".as_slice(), |_|true).await?;
+        let old=d.path().join("staging").join(format!("recovery-{}.old",sha(b"fix")));
+        fs::rename(&path,&old)?; // fixture: crash immediately after quarantine
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert_eq!(cas.finish_repair(&op,6,true).await?.phase,Phase::Completed);
+        assert_eq!(fs::read(old)?,b"bad!");assert_eq!(fs::read(path)?,b"data");
+        assert_eq!(cas.maintenance_inventory().await?.staging_bytes,4);Ok(())
+    }
+    fn orphan(root:&Path,b:&[u8])->Result<(Payload,std::path::PathBuf),Box<dyn std::error::Error>>{
+        let p=payload(b);let dir=root.join("blobs").join(&p.sha256[..2]);fs::create_dir(&dir)?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&dir,fs::Permissions::from_mode(0o700))?;}
+        let path=dir.join(&p.sha256);fs::write(&path,b)?;Ok((p,path))
+    }
+    #[tokio::test]
+    async fn orphan_quarantine_restore_resets_grace_and_blocks_admission()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let (p,path)=orphan(d.path(),b"orphan")?;
+        cas.cleanup_mark(1).await?;let plan=cas.cleanup_mark(1+GRACE_MS).await?;
+        assert!(matches!(cas.prepare_orphan(&plan,&p.sha256,"sweep",false).await,Err(Error::State)));
+        let op=cas.prepare_orphan(&plan,&p.sha256,"sweep",true).await?;
+        let s=scope("a");let k=key(Namespace::Artifact,"a");
+        assert!(matches!(cas.put(&s,&k,&p,2+GRACE_MS,caps(),b"orphan".as_slice(), |_|true).await,Err(Error::Busy)));
+        assert!(matches!(cas.reserve(&s,&k,"r",&p,2+GRACE_MS,caps()).await,Err(Error::Busy)));
+        let o=cas.quarantine_orphan(&op,2+GRACE_MS,true).await?;
+        assert_eq!(o.phase,Phase::Quarantined);assert!(!path.exists());
+        assert_eq!(cas.restore_orphan(&o,3+GRACE_MS,true).await?.phase,Phase::Restored);
+        assert_eq!(fs::read(path)?,b"orphan");
+        assert!(cas.cleanup_mark(3+GRACE_MS).await?.eligible.is_empty());Ok(())
+    }
+    #[tokio::test]
+    async fn purge_intent_can_resume_after_unlink_without_claiming_secure_erase()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let (p,path)=orphan(d.path(),b"orphan")?;
+        cas.cleanup_mark(1).await?;let plan=cas.cleanup_mark(1+GRACE_MS).await?;
+        let op=cas.prepare_orphan(&plan,&p.sha256,"purge",true).await?;
+        let q=cas.quarantine_orphan(&op,2+GRACE_MS,true).await?;
+        assert!(matches!(cas.purge_orphan(&q,3+GRACE_MS,false).await,Err(Error::State)));
+        cas.close().await?;
+        let mut conn=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(d.path().join("index.sqlite")).foreign_keys(true)).await?;
+        sqlx::query("UPDATE cas_recovery SET phase='purge_intent',updated_ms=? WHERE id='purge'").bind((3+GRACE_MS) as i64).execute(&mut conn).await?;
+        conn.close().await?;
+        fs::remove_file(d.path().join("staging").join(format!("recovery-{}.old",sha(b"purge"))))?;
+        let mut cas=SharedCas::open(d.path()).await?;
+        let o=cas.recovery_operation("purge").await?;
+        assert_eq!(o.phase,Phase::PurgeIntent);
+        assert_eq!(cas.purge_orphan(&o,4+GRACE_MS,true).await?.phase,Phase::Completed);
+        assert!(!path.exists());assert_eq!(cas.maintenance_inventory().await?.staging_bytes,0);Ok(())
+    }
+    #[tokio::test]
+    async fn retired_registered_blob_is_never_an_orphan_purge_candidate()->Test{
+        use ai_model_store::shared::GRACE_MS;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        cas.retire(&s,&k,&p,2,true).await?;
+        cas.cleanup_mark(3).await?;let plan=cas.cleanup_mark(3+GRACE_MS).await?;
+        assert_eq!(plan.eligible.len(),1);
+        assert!(matches!(cas.prepare_orphan(&plan,&p.sha256,"no",true).await,Err(Error::State)));
+        assert_eq!(cas.maintenance_inventory().await?.physical_blobs,1);Ok(())
+    }
+    #[tokio::test]
+    async fn untouched_intent_cancel_keeps_bytes_and_rejects_reuse()->Test{
+        use ai_model_store::shared::{Phase,GRACE_MS};
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let (p,path)=orphan(d.path(),b"orphan")?;
+        cas.cleanup_mark(1).await?;let plan=cas.cleanup_mark(1+GRACE_MS).await?;
+        let o=cas.prepare_orphan(&plan,&p.sha256,"same",true).await?;
+        assert_eq!(cas.cancel_recovery(&o,2+GRACE_MS,true).await?.phase,Phase::Cancelled);
+        assert_eq!(fs::read(path)?,b"orphan");
+        cas.cleanup_mark(2+GRACE_MS).await?;
+        let plan=cas.cleanup_mark(2+2*GRACE_MS).await?;
+        assert!(matches!(cas.prepare_orphan(&plan,&p.sha256,"same",true).await,Err(Error::Exists)));Ok(())
+    }
+
+    #[tokio::test]
+    async fn repair_after_install_before_commit_never_restages_or_advances_clock_backwards()->Test{
+        use ai_model_store::shared::Phase;
+        let d=setup()?;let mut cas=SharedCas::initialize(d.path()).await?;
+        let s=scope("a");let k=key(Namespace::Model,"a");let p=payload(b"data");
+        cas.put(&s,&k,&p,1,caps(),b"data".as_slice(), |_|true).await?;
+        let path=d.path().join("blobs").join(&p.sha256[..2]).join(&p.sha256);
+        fs::remove_file(&path)?;
+        let o=cas.prepare_repair(&s,&k,"installed",2,100,true).await?;
+        cas.stage_repair(&o,3,caps(),b"data".as_slice(), |_|true).await?;
+        fs::rename(d.path().join("staging").join(format!("recovery-{}.new",sha(b"installed"))),&path)?;
+        cas.close().await?;let mut cas=SharedCas::open(d.path()).await?;
+        assert!(matches!(cas.stage_repair(&o,4,caps(),b"data".as_slice(), |_|true).await,Err(Error::State)));
+        assert_eq!(cas.finish_repair(&o,5,true).await?.phase,Phase::Completed);
+        assert!(matches!(cas.cleanup_mark(4).await,Err(Error::Stale)));
+        Ok(())
+    }
+
 }

@@ -1,5 +1,5 @@
 //! F03 shared CAS lab. Single trusted local root, cooperating exclusive
-//! lock, SQLite references. Scope is not authentication. No runtime, GC,
+//! lock, SQLite references. Scope is not authentication. No runtime, automatic GC,
 //! cross-owner API, network, OS sandbox or product DB.
 use super::{Error,Result,Store,copy_hash,digest,ensure_dir,existing,private_dir,regular,require_id,verify_file,publish};
 use fs2::FileExt;
@@ -10,12 +10,15 @@ use tempfile::NamedTempFile;
 
 mod migration;
 mod maintenance;
+mod recovery;
+pub use recovery::{Operation,OperationKind,Phase,RecoveryPage};
 pub use maintenance::{Reservation,ReservationUsage,CleanupPlan,CleanupCandidate,CandidateKind,GRACE_MS};
 pub use migration::{MigrationPlan,MigrationItem,MigrationReport};
 
 const SCHEMA:&str=include_str!("../../persistence/labs/f03/shared_cas.sql");
 const APP:i64=1380143937;
 const V2:&str=include_str!("../../persistence/labs/f03/shared_cas_v2.sql");
+const V3:&str=include_str!("../../persistence/labs/f03/shared_cas_v3.sql");
 pub const MAX_ROWS:i64=16384;
 pub const MAX_PAGE:u32=64;
 
@@ -106,17 +109,23 @@ async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
     let version:i64=sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *conn).await.map_err(db)?;
     let fk:i64=sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&mut *conn).await.map_err(db)?;
     if app!=APP||version!=want||fk!=1{return Err(Error::Schema);}
-    let actual:Vec<(String,String)>=sqlx::query_as("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 40")
+    let actual:Vec<(String,String)>=sqlx::query_as("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 64")
         .fetch_all(&mut *conn).await.map_err(db)?;
     let mut expected=vec![("table","cas_blob"),("table","cas_ref"),("table","cas_lease"),("index","cas_ref_blob"),
         ("trigger","cas_blob_no_update"),("trigger","cas_blob_no_delete"),("trigger","cas_ref_no_delete"),("trigger","cas_ref_retire"),
         ("trigger","cas_ref_insert"),("trigger","cas_lease_insert"),("trigger","cas_lease_no_delete"),("trigger","cas_lease_release")];
-    if want==2{
+    if want>=2{
         expected.extend([("table","cas_maintenance"),("table","cas_mark"),("table","cas_reservation"),
             ("index","cas_reservation_active_ref"),("index","cas_reservation_active_blob"),
             ("trigger","cas_maintenance_no_delete"),("trigger","cas_maintenance_clock"),("trigger","cas_reservation_no_delete"),
             ("trigger","cas_reservation_insert"),("trigger","cas_reservation_close"),("trigger","cas_mark_ref"),
             ("trigger","cas_mark_blob"),("trigger","cas_mark_reservation")]);
+    }
+    if want==3{
+        expected.extend([("table","cas_recovery"),("index","cas_recovery_active_blob"),
+            ("trigger","cas_recovery_no_delete"),("trigger","cas_recovery_insert"),("trigger","cas_recovery_transition"),
+            ("trigger","cas_recovery_block_blob"),("trigger","cas_recovery_block_ref"),("trigger","cas_recovery_block_reservation"),
+            ("trigger","cas_recovery_block_lease"),("trigger","cas_recovery_invalidate_mark")]);
     }
     expected.sort_unstable();
     if actual.iter().map(|(a,b)|(a.as_str(),b.as_str())).collect::<Vec<_>>()!=expected{return Err(Error::Schema);}
@@ -133,7 +142,8 @@ async fn schema(conn:&mut SqliteConnection,want:i64)->Result<()>{
     let bad:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cas_lease l JOIN cas_ref r ON l.scope=r.scope AND l.namespace=r.namespace AND l.ref_id=r.id WHERE l.acquired_ms<r.created_ms OR (r.retired_ms IS NOT NULL AND (l.released_ms IS NULL OR l.released_ms>r.retired_ms)))")
         .fetch_one(&mut *conn).await.map_err(db)?;
     if bad!=0{return Err(Error::Integrity);}
-    if want==2{maintenance::check(&mut *conn).await?;}
+    if want>=2{maintenance::check(&mut *conn).await?;}
+    if want==3{recovery::check(&mut *conn).await?;}
     Ok(())
 }
 fn disk_blobs(root:&Path)->Result<BTreeMap<String,u64>>{
@@ -175,7 +185,9 @@ impl SharedCas{
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await.map_err(db)?;
         schema(&mut tx,1).await?;
         sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,2).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,2).await?;
+        sqlx::raw_sql(V3).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,3).await?;tx.commit().await.map_err(db)?;
         #[cfg(unix)]File::open(&root)?.sync_all()?;
         Ok(Self{_lock:lock,root,conn})
     }
@@ -185,13 +197,24 @@ impl SharedCas{
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
         let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
         schema(&mut tx,1).await?;sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(db)?;
-        schema(&mut tx,2).await?;tx.commit().await.map_err(db)?;
+        schema(&mut tx,2).await?;
+        sqlx::raw_sql(V3).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,3).await?;tx.commit().await.map_err(db)?;
+        Ok(Self{_lock:lock,root,conn})
+    }
+    /// Explicit v2 -> v3. No filesystem operation is inferred or executed.
+    pub async fn upgrade_v2(root:&Path)->Result<Self>{
+        let (root,lock)=lock(root)?;check_root(&root,false)?;
+        existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
+        let mut conn=connect(&root).await?;let mut tx=conn.begin().await.map_err(db)?;
+        schema(&mut tx,2).await?;sqlx::raw_sql(V3).execute(&mut *tx).await.map_err(db)?;
+        schema(&mut tx,3).await?;tx.commit().await.map_err(db)?;
         Ok(Self{_lock:lock,root,conn})
     }
     pub async fn open(root:&Path)->Result<Self>{
         let (root,lock)=lock(root)?;check_root(&root,false)?;
         existing(&root.join("index.sqlite"))?;private_dir(&root.join("blobs"))?;private_dir(&root.join("staging"))?;
-        let mut conn=connect(&root).await?;schema(&mut conn,2).await?;
+        let mut conn=connect(&root).await?;schema(&mut conn,3).await?;
         let integrity:String=sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(&mut conn).await.map_err(db)?;
         if integrity!="ok"{return Err(Error::Integrity);}
         Ok(Self{_lock:lock,root,conn})
@@ -223,7 +246,7 @@ impl SharedCas{
     /// stay under trusted Store lifetime and caller must not race external
     /// writes; this is not a physical runtime lease.
     pub async fn read_verified(&mut self,scope:&Scope,key:&RefKey)->Result<Verified<'_>>{
-        let r=self.live(scope,key).await?;let path=self.path(&r.payload.sha256)?;
+        let r=self.live(scope,key).await?;self.require_recovery_idle(&r.payload.sha256).await?;let path=self.path(&r.payload.sha256)?;
         if existing(&path)?.len()!=r.payload.bytes{return Err(Error::Integrity);}
         let mut file=File::open(path)?;
         let (n,hash)=copy_hash(&mut file,io::sink(),r.payload.bytes, |_|true)?;
@@ -240,6 +263,7 @@ impl SharedCas{
     async fn put_inner(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64,limits:Limits,
         reservation:Option<&Reservation>,source:impl Read,progress:impl FnMut(u64)->bool)->Result<Receipt>{
         let scope_key=scope.key()?;key.validate()?;payload.validate()?;let created=number(created_ms)?;
+        self.require_recovery_idle(&payload.sha256).await?;
         let active=self.active_reservation(scope,key).await?;
         if active.as_ref()!=reservation{return Err(Error::Busy);}
         if let Some(res)=reservation{
@@ -295,7 +319,7 @@ impl SharedCas{
     }
     /// Logical lease. No TTL-driven release; physical release is host assertion.
     pub async fn acquire(&mut self,scope:&Scope,key:&RefKey,lease_id:&str,now_ms:u64)->Result<Lease>{
-        id(lease_id)?;let r=self.live(scope,key).await?;
+        id(lease_id)?;let r=self.live(scope,key).await?;self.require_recovery_idle(&r.payload.sha256).await?;
         if now_ms<r.created_ms{return Err(Error::State);}
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM cas_lease").fetch_one(&mut self.conn).await.map_err(db)?;
         if n>=MAX_ROWS{return Err(Error::Limit);}

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 recuperación CAS lab (ADR-068): SQLite v3, journal de intención/estado, reparación explícita de blob registrado con bytes verificados, cuarentena preservada, protocolo huérfano no registrado con grace previa, restore/purge separados, reconciliación por observaciones y bloqueo de nuevas referencias/leases/reservas durante operación. 7 pruebas Rust nuevas escritas, no ejecutadas.
+- [ ] F03 residual: sweep de blobs registrados retirados con tombstones compatibles con historial, recuperación física/ACL validada, autenticación del operador, migración semántica aplicada y cutover, backup. Ver `docs/evidence/f03-cas-recovery/closure.md`.
+
 - [x] F03 mantenimiento CAS lab (ADR-067): migración explícita SQLite v1→v2, reservas persistentes exact-scope y consumo atómico con alta, contabilización de reservas en put, grace 24h desde observación de candidatos verificados, invalidación por referencia/reserva y rollback de reloj, preview semántico legacy. 7 pruebas Rust nuevas escritas, no ejecutadas.
 - [ ] F03 mantenimiento residual: eliminación física con protocolo de recuperación, cuotas OS, autenticación/leases reales, recuperación física de blobs perdidos, migración semántica aplicada y cutover. Ver `docs/evidence/f03-cas-maintenance/closure.md`.
 

@@ -58,6 +58,7 @@ impl SharedCas{
     /// No implicit expiry: crash preserves reservation until explicit review.
     pub async fn reserve(&mut self,scope:&Scope,key:&RefKey,reservation_id:&str,payload:&Payload,now_ms:u64,limits:Limits)->Result<Reservation>{
         id(reservation_id)?;key.validate()?;payload.validate()?;let scope_key=scope.key()?;
+        self.require_recovery_idle(&payload.sha256).await?;
         if self.lookup(scope,key).await?.is_some()||self.active_reservation(scope,key).await?.is_some(){return Err(Error::Exists);}
         let rows:i64=sqlx::query_scalar("SELECT count(*) FROM cas_reservation").fetch_one(&mut self.conn).await.map_err(db)?;
         if rows>=MAX_ROWS{return Err(Error::Limit);}
@@ -97,6 +98,7 @@ impl SharedCas{
     /// Per-blob progress and cancellation. A partial scan does not advance
     /// the persisted clock or issue a plan. Restart with fresh observations.
     pub async fn cleanup_mark_cancellable(&mut self,now_ms:u64,mut progress:impl FnMut(usize,u64)->bool)->Result<CleanupPlan>{
+        if self.has_pending_recovery().await?{return Err(Error::Busy);}
         let now=number(now_ms)?;
         let last:i64=sqlx::query_scalar("SELECT observed_ms FROM cas_maintenance").fetch_one(&mut self.conn).await.map_err(db)?;
         if now<last{
