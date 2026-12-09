@@ -45,3 +45,16 @@ cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
 ```
 
 Las pruebas cubren orden, rechazo de schema/rutas, canonicalización, permisos, aprobación cruzada/caducidad, repeticiones, stale revision, presupuesto, cancelación y resultados ambiguos. No hay benchmark ni prueba de modelo real. Para aceptar F06 se necesita un agente real con modelo local que lea, modifique, pruebe y registre evidencia en un proyecto descartable, después de resolver F02/F04/F05, integración persistente y sandbox.
+
+## Modo de revisión F06a (opt-in)
+
+El host activa `enable_review(ReviewPolicy)` antes de prepare. Las rutas legacy observe/Final no completan un run revisado. `call_binding` identifica run/call/revision/request; `observe_receipt` requiere el ticket de authorize y un Receipt procedente del adaptador confiable. Artifact::from_bytes calcula hash de bytes acotados; no conserva contenido. Read/Search comparan revisión, Replace comprueba hash anterior esperado y contenido posterior exacto y nueva revisión, Test comprueba perfil, exit y revisión. Recibos de fallo no se transforman en evidencia de éxito.
+
+Read/Search con efecto nulo comprobado pueden devolver ReplanRead (2 por fingerprint/revisión y cap total); el siguiente paso necesita presupuesto y autorización nueva. No retry automático, de mutaciones, tests ni resultados ambiguos. Ciclos exactos de resultados read/search detectan secuencias repetidas aunque evidencia tenga otro ID; no detectan semántica, y los límites preexistentes siguen activos. Escritura limpia perfiles/ciclos anteriores. ReviewedFinal exige cobertura contigua UTF-8, hash del texto, clasificación hecho/inferencia/propuesta, evidencia exitosa actual por hecho y perfiles requeridos completos. El host clasifica texto; no constituye prueba de verdad o de que la clasificación sea honesta.
+
+Interrupt/cancel/deadline/fallo incierto conservan metadata de llamada; reconcile_terminal admite confirmación explícita y evidencia nueva sin replay ni cambio de estado terminal. Sin store real, autoridad de efecto, backoff, sandbox o runtime. Ver `docs/evidence/f06-agent-resilience/closure.md`.
+
+```sh
+cargo test --locked -p ai-agent-core --test resilience --test harness
+cargo clippy --locked -p ai-agent-core --all-targets -- -D warnings
+```

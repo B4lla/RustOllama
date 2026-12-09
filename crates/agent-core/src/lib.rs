@@ -6,6 +6,7 @@ pub mod skills;
 pub mod delegation;
 pub mod memory;
 pub mod scheduler;
+pub mod resilience;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
@@ -44,7 +45,7 @@ pub struct Event { pub sequence: u64, pub elapsed_ms: u64, pub state: RunState, 
 pub struct Turn { pub id: u32, pub prompt_tokens: u64, pub max_output: u64 }
 #[derive(Debug, Clone, Copy)]
 pub struct Usage { pub prompt_tokens: u64, pub output_tokens: u64 }
-pub enum Proposal<'a> { Tool(&'a str), Final(&'a str) }
+pub enum Proposal<'a> { Tool(&'a str), Final(&'a str), ReviewedFinal { text: &'a str, review: &'a resilience::FinalReview } }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome { Success, Failed, Ambiguous }
 /// Host supplies these from a trusted verifier, never from the model's JSON.
@@ -83,6 +84,7 @@ pub struct Harness {
     tested_revision: Option<Revision>,
     reconcile: bool,
     final_text: Option<String>,
+    review: Option<resilience::ReviewState>,
 }
 impl Harness {
     pub fn new(run: RunId, scope: Scope, revision: Revision, limits: Limits,
@@ -93,7 +95,7 @@ impl Harness {
         Ok(Self { run, scope, limits, enabled, test_profiles, state: RunState::Queued,
             elapsed: 0, steps: 0, calls: 0, tokens: 0, usage_known: true, turn: None, pending: None,
             revision, repetitions: BTreeMap::new(), events: vec![Event { sequence: 1, elapsed_ms: 0, state: RunState::Queued, failure: None }],
-            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None })
+            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None, review: None })
     }
     pub fn state(&self) -> RunState { self.state }
     pub fn events(&self) -> &[Event] { &self.events }
@@ -113,7 +115,7 @@ impl Harness {
         self.events.push(Event { sequence: self.events.len() as u64 + 1, elapsed_ms: self.elapsed, state, failure });
     }
     fn stop(&mut self, failure: Failure) -> Error {
-        if self.state == RunState::RunningTool { self.reconcile = true; }
+        if self.state == RunState::RunningTool { self.reconcile = true; self.remember_unresolved(); }
         if self.turn.take().is_some() { self.usage_known = false; }
         self.pending = None;
         self.transition(RunState::Failed, Some(failure));
@@ -160,13 +162,15 @@ impl Harness {
         self.tokens += usage.prompt_tokens + usage.output_tokens;
         match proposal {
             Proposal::Final(text) => {
-                if text.trim().is_empty() || text.len() > tools::MAX_WIRE_BYTES || text.contains('\0') {
-                    return Err(self.stop(Failure::InvalidText));
+                if self.review.is_some() { return Err(self.stop(Failure::VerificationRequired)); }
+                self.finish_final(text)
+            }
+            Proposal::ReviewedFinal { text, review } => {
+                if text.len() > tools::MAX_WIRE_BYTES || !self.check_final_review(text, review) {
+                    return Err(self.stop(Failure::VerificationRequired));
                 }
-                if self.needs_tests && self.tested_revision != Some(self.revision) { return Err(self.stop(Failure::VerificationRequired)); }
-                // Completed means protocol completion, not verified natural-language claims.
-                self.final_text = Some(text.to_owned());
-                self.transition(RunState::Completed, None);
+                self.finish_final(text)?;
+                self.store_final_review(review.clone());
                 Ok(())
             }
             Proposal::Tool(raw) => {
@@ -196,6 +200,16 @@ impl Harness {
             }
         }
     }
+    fn finish_final(&mut self, text: &str) -> Result<(), Error> {
+        if text.trim().is_empty() || text.len() > tools::MAX_WIRE_BYTES || text.contains('\0') {
+            return Err(self.stop(Failure::InvalidText));
+        }
+        if self.needs_tests && self.tested_revision != Some(self.revision) { return Err(self.stop(Failure::VerificationRequired)); }
+        // Completion is protocol completion, not semantic proof of claims.
+        self.final_text = Some(text.to_owned());
+        self.transition(RunState::Completed, None);
+        Ok(())
+    }
     /// Policy evaluation does not execute a tool or create an approval.
     pub fn evaluate(&mut self, elapsed_ms: u64, policy: &Policy) -> Result<Decision, Error> {
         self.clock(elapsed_ms)?;
@@ -222,6 +236,10 @@ impl Harness {
         Ok(ticket)
     }
     pub fn observe(&mut self, elapsed_ms: u64, ticket: Ticket, result: Observation) -> Result<(), Error> {
+        if self.review.is_some() { return Err(Error::State); }
+        self.observe_inner(elapsed_ms, ticket, result)
+    }
+    fn observe_inner(&mut self, elapsed_ms: u64, ticket: Ticket, result: Observation) -> Result<(), Error> {
         self.clock(elapsed_ms)?;
         if self.state != RunState::RunningTool { return Err(Error::State); }
         let p = self.pending.as_ref().ok_or(Error::State)?;
@@ -245,7 +263,7 @@ impl Harness {
         if self.terminal() { return Err(Error::State); }
         if elapsed_ms < self.elapsed { return Err(Error::Clock); }
         self.elapsed = elapsed_ms;
-        if self.state == RunState::RunningTool { self.reconcile = true; }
+        if self.state == RunState::RunningTool { self.reconcile = true; self.remember_unresolved(); }
         if self.turn.take().is_some() { self.usage_known = false; }
         self.pending = None;
         self.transition(RunState::Cancelled, None);
