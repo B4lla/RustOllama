@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Metadatos F16 normalizados (laboratorio) | SQLite lab v3, calendario/linaje/control/grants/shared, eventos y detalle, baseline y paginación | 5 Rust y 3 SQL escritas, no ejecutadas; sin retención, autenticidad o DB producto |
 | Coordinador F16 (laboratorio) | Presupuesto compartido, inventario/selección, plan de eventos, drain/restore y CAS generation | 10 pruebas Rust escritas, sin ejecución; no IPC/OS/worker real |
 | Control de ejecución F16 (laboratorio) | Grant_ref revocable, epoch y sesión, heartbeat/expiry, reserva conservadora, coste 0 adicional, retry pre-dispatch, wire v3 | 13 pruebas Rust escritas, no ejecutadas; sin broker real ni fencing físico |
 | Continuidad temporal F16 (laboratorio) | RRULE/TZDB y cursor persistidos, append acotado, linaje de reemplazo y missed manual, lectura de checkpoint verificado | 11 pruebas Rust escritas, no ejecutadas; sin timer, retención, permisos o migración TZDB |
@@ -28,7 +29,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Inventario SQLite de backup | Preflight read-only bajo lease, recuentos/bytes lógicos y allowlist de objetos/columnas v1–v12 integrada en guard de fixtures; CAS unknown | 3 tests nuevos y smoke ampliado, no ejecutados; cifrado/vault/CAS pendientes |
 | Verificación de fuente / publicación | SHA-256 streaming antes/después, leases en ambos directorios, cierre de origen antes de publicar; sync padre Linux con error de durabilidad incierta | 2 tests nuevos y 1 ampliado, sin ejecutar; sin autenticidad, Windows fsync, cuotas ni evidencia de crash |
 | Handshake de worker fijo | Confirmaciones exactas, S para abrir, R para recuperar/claim, deadline común, stdout acotado y señal durante espera | 1 test de subproceso nuevo, no ejecutado; sin identidad app, scheduler ni aislamiento OS |
-| Scheduler de mantenimiento fijo | SQLite v12, ventana UTC inmutable, selección/claim, cancelación de vencidos y timer supervisado opt-in de una espera; guard de backup/restore/audit | 4 pruebas Rust y 3 SQL nuevas escritas, no ejecutadas; sin recurrencias, auth, servicio residente ni scheduler de agentes |
+| Scheduler de mantenimiento fijo | SQLite v12, ventana UTC inmutable, selección/claim, cancelación de vencidos y timer supervisado opt-in de una espera; guard de backup/restore/audit | 5 pruebas Rust y 3 SQL nuevas escritas, no ejecutadas; sin recurrencias, auth, servicio residente ni scheduler de agentes |
 | Staging de backup/restore | Directorio temporal propio, permisos privados antes de escribir, rechazo de compañeros SQLite, publicación create-only | 2 tests escritos, no ejecutados; estabilidad observacional y fsync padre Linux añadidos; autenticación, evidencia y recuperación de staging pendientes |
 | Propiedad de almacenamiento Linux | UID kernel, ancestros, archivos y lease verificada por handle/nombre, sin ACL Windows | 2 tests escritos, no ejecutados; ACL, TOCTOU, namespaces y multiusuario pendientes |
 | Rotación de backups D17 | Vista previa acotada 7 diarios/4 semanales UTC, sin filesystem ni autorización de borrado | 3 tests escritos, no ejecutados; inventario autenticado y rotación real pendientes |

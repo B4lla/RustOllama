@@ -8,6 +8,9 @@ use sqlx::{Connection, SqliteConnection};
 const APPLICATION_ID: i64 = 0x52534c42;
 const V1: &str = include_str!("../../../../persistence/labs/f16/checkpoint.sql");
 const V2: &str = include_str!("../../../../persistence/labs/f16/checkpoint_v2.sql");
+const V3: &str = include_str!("../../../../persistence/labs/f16/checkpoint_v3.sql");
+const META_SYNC: &str = include_str!("../../../../persistence/labs/f16/checkpoint_meta_sync.sql");
+const META_INTEGRITY: &str = include_str!("../../../../persistence/labs/f16/checkpoint_meta_integrity.sql");
 const GUARD: &str = include_str!("../../../../persistence/labs/f16/checkpoint_projection_guard.sql");
 const SYNC: &str = include_str!("../../../../persistence/labs/f16/checkpoint_sync.sql");
 const INTEGRITY: &str = include_str!("../../../../persistence/labs/f16/checkpoint_integrity.sql");
@@ -26,6 +29,35 @@ const OBJECTS: &[(&str,&str)] = [
     ("trigger","scheduler_lab_occurrence_no_delete"), ("trigger","scheduler_lab_occurrence_transition"),
     ("trigger","scheduler_lab_revision_no_delete"), ("trigger","scheduler_lab_revision_no_update"),
     ("view","scheduler_lab_expected_job"), ("view","scheduler_lab_expected_occurrence"),
+];
+
+const META_OBJECTS: &[(&str,&str)] = &[
+    ("table","scheduler_lab_calendar"),
+    ("table","scheduler_lab_lineage"),
+    ("table","scheduler_lab_control"),
+    ("table","scheduler_lab_grant"),
+    ("table","scheduler_lab_shared"),
+    ("table","scheduler_lab_meta_boundary"),
+    ("table","scheduler_lab_meta_event"),
+    ("table","scheduler_lab_operation_detail"),
+    ("view","scheduler_lab_expected_meta"),
+    ("view","scheduler_lab_actual_meta"),
+    ("trigger","scheduler_lab_calendar_no_delete"),
+    ("trigger","scheduler_lab_calendar_identity"),
+    ("trigger","scheduler_lab_lineage_no_delete"),
+    ("trigger","scheduler_lab_lineage_identity"),
+    ("trigger","scheduler_lab_control_no_delete"),
+    ("trigger","scheduler_lab_control_identity"),
+    ("trigger","scheduler_lab_grant_no_delete"),
+    ("trigger","scheduler_lab_grant_identity"),
+    ("trigger","scheduler_lab_shared_no_delete"),
+    ("trigger","scheduler_lab_shared_identity"),
+    ("trigger","scheduler_lab_meta_boundary_no_update"),
+    ("trigger","scheduler_lab_meta_boundary_no_delete"),
+    ("trigger","scheduler_lab_meta_event_no_update"),
+    ("trigger","scheduler_lab_meta_event_no_delete"),
+    ("trigger","scheduler_lab_operation_detail_no_update"),
+    ("trigger","scheduler_lab_operation_detail_no_delete"),
 ];
 
 fn unavailable(_: sqlx::Error) -> StoreFailure { StoreFailure::Unavailable }
@@ -56,12 +88,14 @@ async fn check_schema(conn: &mut SqliteConnection, expected: i64) -> Result<(),S
     let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *conn).await.map_err(unavailable)?;
     let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&mut *conn).await.map_err(unavailable)?;
     let objects: Vec<(String,String)> = sqlx::query_as(
-        "SELECT type,name FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name LIMIT 27")
+        "SELECT type,name FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name LIMIT 100")
         .fetch_all(&mut *conn).await.map_err(unavailable)?;
-    let want: &[(&str,&str)] = match expected {
-        0 => &[], 1 => &[("table","scheduler_lab_checkpoint")], 2 => OBJECTS,
-        _ => return Err(StoreFailure::Invalid),
+    let mut want:Vec<(&str,&str)>=match expected {
+        0=>vec![],1=>vec![("table","scheduler_lab_checkpoint")],2=>OBJECTS.to_vec(),
+        3=>OBJECTS.iter().chain(META_OBJECTS).copied().collect(),
+        _=>return Err(StoreFailure::Invalid),
     };
+    want.sort_unstable();
     if app != (if expected==0 {0} else {APPLICATION_ID}) || version!=expected || fk!=1
         || !objects.iter().map(|(t,n)|(t.as_str(),n.as_str())).eq(want.iter().copied()) {
         return Err(StoreFailure::Invalid);
@@ -74,7 +108,7 @@ async fn load_payload(conn: &mut SqliteConnection) -> Result<Option<Vec<u8>>,Sto
         .bind(MAX_CHECKPOINT_BYTES as i64).fetch_optional(&mut *conn).await.map_err(unavailable)?;
     match row { None=>Ok(None), Some(Some(b))=>Ok(Some(b)), Some(None)=>Err(StoreFailure::Invalid) }
 }
-async fn verify(conn: &mut SqliteConnection, bytes: Option<&[u8]>) -> Result<(),StoreFailure> {
+async fn verify_v2(conn: &mut SqliteConnection, bytes: Option<&[u8]>) -> Result<(),StoreFailure> {
     let bad: i64 = sqlx::query_scalar(INTEGRITY).fetch_one(&mut *conn).await.map_err(invalid)?;
     let (count,first,last): (i64,Option<i64>,Option<i64>) = sqlx::query_as(
         "SELECT count(*),min(generation),max(generation) FROM scheduler_lab_generation")
@@ -96,7 +130,21 @@ async fn verify(conn: &mut SqliteConnection, bytes: Option<&[u8]>) -> Result<(),
         || digest.as_slice()!=&Sha256::digest(bytes)[..] { return Err(StoreFailure::Invalid); }
     Ok(())
 }
-async fn project(conn: &mut SqliteConnection, bytes: &[u8], w: &Wire, source: &str, operation: &str, rejection: Option<&str>)
+async fn verify(conn:&mut SqliteConnection,bytes:Option<&[u8]>)->Result<(),StoreFailure>{
+    verify_v2(conn,bytes).await?;
+    let bad:i64=sqlx::query_scalar(META_INTEGRITY).fetch_one(&mut *conn).await.map_err(invalid)?;
+    if bad!=0{return Err(StoreFailure::Invalid);}
+    Ok(())
+}
+async fn install_meta(conn:&mut SqliteConnection,baseline:Option<i64>)->Result<(),StoreFailure>{
+    sqlx::raw_sql(V3).execute(&mut *conn).await.map_err(invalid)?;
+    sqlx::query("INSERT INTO scheduler_lab_meta_boundary VALUES(1,?)").bind(baseline)
+        .execute(&mut *conn).await.map_err(invalid)?;
+    check_schema(conn,3).await?;
+    sqlx::raw_sql(META_SYNC).execute(&mut *conn).await.map_err(invalid)?;
+    Ok(())
+}
+async fn project(conn: &mut SqliteConnection, bytes: &[u8], w: &Wire, source: &str, operation: &str, rejection: Option<&str>, detail:Option<&str>)
     -> Result<(),StoreFailure> {
     let digest=Sha256::digest(bytes).to_vec();
     sqlx::query("INSERT INTO scheduler_lab_generation VALUES(?,?,?,?,?,?,?)")
@@ -106,7 +154,12 @@ async fn project(conn: &mut SqliteConnection, bytes: &[u8], w: &Wire, source: &s
     let bad: i64=sqlx::query_scalar(GUARD).fetch_one(&mut *conn).await.map_err(invalid)?;
     if bad!=0 { return Err(StoreFailure::Invalid); }
     sqlx::raw_sql(SYNC).execute(&mut *conn).await.map_err(invalid)?;
-    verify(conn,Some(bytes)).await
+    if let Some(detail)=detail{
+        sqlx::query("INSERT INTO scheduler_lab_operation_detail VALUES(?,?)").bind(signed(w.generation)?).bind(detail)
+            .execute(&mut *conn).await.map_err(invalid)?;
+        sqlx::raw_sql(META_SYNC).execute(&mut *conn).await.map_err(invalid)?;
+        verify(conn,Some(bytes)).await
+    }else{verify_v2(conn,Some(bytes)).await}
 }
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -138,6 +191,22 @@ pub struct OccurrenceSummary {
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct PauseEvent { pub generation:u64, pub paused:bool }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MetadataKind { Calendar, Lineage, Control, Grant, Shared }
+impl MetadataKind {
+    fn as_str(self)->&'static str{match self{Self::Calendar=>"calendar",Self::Lineage=>"lineage",
+        Self::Control=>"control",Self::Grant=>"grant",Self::Shared=>"shared"}}
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct MetadataEvent {
+    pub generation:u64,pub baseline:bool,pub detail:Option<String>,
+    /// Non-secret checkpoint references; not authorization or measured usage.
+    pub record:String,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DetailedEvent {
+    pub generation:u64,pub category:String,pub detail:Option<String>,pub rejection:Option<String>,
+}
 
 fn unsigned(v:i64)->Result<u64,StoreFailure>{u64::try_from(v).map_err(|_|StoreFailure::Invalid)}
 fn attempt_no(v:i64)->Result<u32,StoreFailure>{u32::try_from(v).ok().filter(|n|*n<=16).ok_or(StoreFailure::Invalid)}
@@ -157,6 +226,7 @@ impl<'a> SqliteCheckpointStore<'a>{
         sqlx::raw_sql(V1).execute(&mut *tx).await.map_err(unavailable)?;
         sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(unavailable)?;
         check_schema(&mut tx,2).await?;
+        install_meta(&mut tx,None).await?;
         verify(&mut tx,None).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(Self{conn})
@@ -174,16 +244,34 @@ impl<'a> SqliteCheckpointStore<'a>{
         sqlx::raw_sql(V2).execute(&mut *tx).await.map_err(unavailable)?;
         check_schema(&mut tx,2).await?;
         match (bytes.as_deref(),decoded){
-            (Some(b),Some((w,_)))=>project(&mut tx,b,&w,"baseline","baseline",None).await?,
-            (None,None)=>verify(&mut tx,None).await?,
+            (Some(b),Some((w,_)))=>project(&mut tx,b,&w,"baseline","baseline",None,None).await?,
+            (None,None)=>verify_v2(&mut tx,None).await?,
             _=>return Err(StoreFailure::Invalid),
         }
+        let baseline:Option<i64>=sqlx::query_scalar("SELECT max(generation) FROM scheduler_lab_generation")
+            .fetch_one(&mut *tx).await.map_err(invalid)?;
+        install_meta(&mut tx,baseline).await?;
+        verify(&mut tx,bytes.as_deref()).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(Self{conn})
+    }
+    /// Explicit v2 -> v3; do not reconstruct metadata history before migration.
+    pub async fn upgrade_v2(conn:&'a mut SqliteConnection,scope:&Scope)->Result<Self,StoreFailure>{
+        let mut tx=conn.begin().await.map_err(unavailable)?;
+        check_schema(&mut tx,2).await?;
+        let bytes=load_payload(&mut tx).await?;
+        if let Some(b)=bytes.as_deref(){let (_,actual)=wire(b)?;if &actual!=scope{return Err(StoreFailure::Invalid);}}
+        verify_v2(&mut tx,bytes.as_deref()).await?;
+        let baseline:Option<i64>=sqlx::query_scalar("SELECT max(generation) FROM scheduler_lab_generation")
+            .fetch_one(&mut *tx).await.map_err(invalid)?;
+        install_meta(&mut tx,baseline).await?;
+        verify(&mut tx,bytes.as_deref()).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(Self{conn})
     }
     pub async fn open(conn:&'a mut SqliteConnection)->Result<Self,StoreFailure>{
         let mut tx=conn.begin().await.map_err(unavailable)?;
-        check_schema(&mut tx,2).await?;
+        check_schema(&mut tx,3).await?;
         let bytes=load_payload(&mut tx).await?;
         verify(&mut tx,bytes.as_deref()).await?;
         tx.commit().await.map_err(unavailable)?;
@@ -192,7 +280,7 @@ impl<'a> SqliteCheckpointStore<'a>{
     async fn write(&mut self,expected:Option<&[u8]>,replacement:&[u8],meta:CommitMetadata)->Result<(),StoreFailure>{
         let (next,next_scope)=wire(replacement)?;
         let mut tx=self.conn.begin().await.map_err(unavailable)?;
-        check_schema(&mut tx,2).await?;
+        check_schema(&mut tx,3).await?;
         let old=load_payload(&mut tx).await?;
         if old.as_deref()!=expected{return Err(StoreFailure::Conflict);}
         verify(&mut tx,old.as_deref()).await?;
@@ -234,8 +322,46 @@ impl<'a> SqliteCheckpointStore<'a>{
             if count!=1{return Err(StoreFailure::Conflict);}
             "initial"
         };
-        project(&mut tx,replacement,&next,source,meta.operation.as_str(),meta.rejection_code()).await?;
+        project(&mut tx,replacement,&next,source,meta.operation.as_str(),meta.rejection_code(),Some(meta.operation.detail())).await?;
         tx.commit().await.map_err(unavailable)
+    }
+
+    /// Metadata event history for a single exact entity. None for legacy
+    /// detail means the operation was not recorded before migration.
+    pub async fn metadata_history(&mut self,scope:&Scope,kind:MetadataKind,job:Option<&str>,entity:Option<&str>,after:u64,limit:u32)
+        ->Result<HistoryPage<MetadataEvent>,StoreFailure>{
+        let (job,entity)=match(kind,job,entity){
+            (MetadataKind::Shared,None,None)=>("","scope"),
+            (MetadataKind::Grant,Some(j),Some(e)) if super::id_ok(j)&&super::id_ok(e)=>(j,e),
+            (MetadataKind::Calendar|MetadataKind::Lineage|MetadataKind::Control,Some(j),None) if super::id_ok(j)=>(j,""),
+            _=>return Err(StoreFailure::Invalid),
+        };
+        let limit_sql=page_limit(limit)?;
+        let mut tx=self.conn.begin().await.map_err(unavailable)?;
+        verify_scope(&mut tx,scope).await?;
+        let rows:Vec<(i64,i64,Option<String>,String)>=sqlx::query_as(
+            "SELECT e.generation,e.baseline,d.detail,e.record FROM scheduler_lab_meta_event e
+             LEFT JOIN scheduler_lab_operation_detail d USING(generation)
+             WHERE e.kind=? AND e.job_id=? AND e.entity_id=? AND e.generation>? ORDER BY e.generation LIMIT ?")
+            .bind(kind.as_str()).bind(job).bind(entity).bind(signed(after)?).bind(limit_sql)
+            .fetch_all(&mut *tx).await.map_err(unavailable)?;
+        let records=rows.into_iter().map(|(g,b,detail,record)|Ok(MetadataEvent{generation:unsigned(g)?,baseline:b==1,detail,record}))
+            .collect::<Result<Vec<_>,StoreFailure>>()?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(finish_page(records,limit,|r|r.generation))
+    }
+    pub async fn detailed_history(&mut self,scope:&Scope,after:u64,limit:u32)->Result<HistoryPage<DetailedEvent>,StoreFailure>{
+        let limit_sql=page_limit(limit)?;
+        let mut tx=self.conn.begin().await.map_err(unavailable)?;
+        verify_scope(&mut tx,scope).await?;
+        let rows:Vec<(i64,String,Option<String>,Option<String>)>=sqlx::query_as(
+            "SELECT g.generation,g.operation,d.detail,g.rejection FROM scheduler_lab_generation g
+             LEFT JOIN scheduler_lab_operation_detail d USING(generation) WHERE g.generation>? ORDER BY g.generation LIMIT ?")
+            .bind(signed(after)?).bind(limit_sql).fetch_all(&mut *tx).await.map_err(unavailable)?;
+        let records=rows.into_iter().map(|(g,category,detail,rejection)|Ok(DetailedEvent{generation:unsigned(g)?,category,detail,rejection}))
+            .collect::<Result<Vec<_>,StoreFailure>>()?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(finish_page(records,limit,|r|r.generation))
     }
 
     /// Exact-scope observation in one read transaction. No authorization.
@@ -342,7 +468,7 @@ impl<'a> SqliteCheckpointStore<'a>{
     /// Verified timeline metadata from the checkpoint (not normalized SQL).
     pub async fn timeline(&mut self,scope:&Scope,job:&str)->Result<super::TimelineInfo,StoreFailure>{
         let mut tx=self.conn.begin().await.map_err(unavailable)?;
-        check_schema(&mut tx,2).await?;
+        check_schema(&mut tx,3).await?;
         let bytes=load_payload(&mut tx).await?.ok_or(StoreFailure::Invalid)?;
         verify(&mut tx,Some(&bytes)).await?;
         let (state,_)=decode(scope,&bytes).map_err(|_|StoreFailure::Invalid)?;
@@ -367,7 +493,7 @@ impl<'a> SqliteCheckpointStore<'a>{
     }
 }
 async fn verify_scope(conn:&mut SqliteConnection,scope:&Scope)->Result<(),StoreFailure>{
-    check_schema(conn,2).await?;
+    check_schema(conn,3).await?;
     let bytes=load_payload(conn).await?.ok_or(StoreFailure::Invalid)?;
     verify(conn,Some(&bytes)).await?;
     let (_,actual)=wire(&bytes)?;
@@ -377,7 +503,7 @@ async fn verify_scope(conn:&mut SqliteConnection,scope:&Scope)->Result<(),StoreF
 impl CheckpointStore for SqliteCheckpointStore<'_>{
     async fn load(&mut self)->Result<Option<Vec<u8>>,StoreFailure>{
         let mut tx=self.conn.begin().await.map_err(unavailable)?;
-        check_schema(&mut tx,2).await?;
+        check_schema(&mut tx,3).await?;
         let bytes=load_payload(&mut tx).await?;
         verify(&mut tx,bytes.as_deref()).await?;
         tx.commit().await.map_err(unavailable)?;

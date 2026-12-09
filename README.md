@@ -631,3 +631,5 @@ F16 continuidad temporal (ADR-058): wire v2 para calendario/linaje, ampliación 
 F16 ejecución controlada (ADR-059): modo explícito por job, referencias revocables, fencing lógico, heartbeats monotónicos, presupuesto agregado conservador y recuperación Unknown; wire v3, sin integración real ni nuevas dependencias.
 
 F16 coordinador lab (ADR-060): wire v4 para presupuesto compartido por scope, selección con inventario/evidencia fresca, atención/timer hints y drain conservador. No daemon real ni ejecución; ver `docs/scheduler-lab.md`.
+
+F16 metadatos (ADR-061): SQLite lab v3 con proyección de calendario/linaje/control/grants/shared, eventos y detalle de operación, migración v2 explícita sin inventar historia. Wire v1–v4 intacto.

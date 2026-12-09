@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 metadatos normalizados lab (ADR-061): esquema SQLite v3, calendario/linaje/control/grants/política compartida, eventos por entidad, detalle de operación y migración explícita v2 con baseline, integridad/CAS y lecturas paginadas. 5 pruebas Rust y 3 SQL independientes escritas, no ejecutadas.
+- [ ] F16 almacenamiento residual: retención/renovación automática, cuota de journal, migración TZDB, autenticación/cifrado, DB producto y pruebas reales. Ver `docs/evidence/f16-metadata/closure.md`.
+
 - [x] F16 coordinador lab (ADR-060): presupuesto compartido persistente por scope, selección determinista por inventario/target/evidencia, plan de atención y timer UTC/monotónico, replan y CAS por generación, pérdida de worker en cuarentena, drain/resume y restore conservador. 10 pruebas Rust escritas, no ejecutadas; wire v4.
 - [ ] F16 coordinador producto: autenticación de inventario y broker, adaptador OS/IPC y worker físico, cuotas entre scopes/hosts, timer real, suspensión, cierre UI/daemon, notificación, retención y aceptación F01/F06/F12/F15. Ver `docs/evidence/f16-coordinator/closure.md`.
 

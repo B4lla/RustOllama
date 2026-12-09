@@ -35,6 +35,7 @@ pub enum DurableError {
 pub enum Operation {
     Initialize, Restore, Register, Advance, Pause, Claim, Start, Renew,
     RejectBeforeDispatch, Cancel, Reconcile, Unspecified,
+    ReplacePending, RegisterCalendar, ReplaceCalendar, ExtendHorizon, RecoverMissed, EnableCoordinator, Drain, ResumeCoordinator, WorkerLost, ClaimSelected, EnableControl, AddGrantRef, RevokeGrantRef, ControlledClaim, ObserveControl, ControlledStart, ControlledHeartbeat, ControlledReject, ControlledReconcile,
 }
 impl Operation {
     pub const fn as_str(self) -> &'static str {
@@ -45,6 +46,49 @@ impl Operation {
             Self::Renew => "renew", Self::RejectBeforeDispatch => "reject_before_dispatch",
             Self::Cancel => "cancel", Self::Reconcile => "reconcile",
             Self::Unspecified => "unspecified",
+            Self::ReplacePending => Self::Register.as_str(),
+            Self::RegisterCalendar => Self::Register.as_str(),
+            Self::ReplaceCalendar => Self::Register.as_str(),
+            Self::ExtendHorizon => Self::Register.as_str(),
+            Self::RecoverMissed => Self::Register.as_str(),
+            Self::EnableCoordinator => Self::Register.as_str(),
+            Self::Drain => Self::Pause.as_str(),
+            Self::ResumeCoordinator => Self::Pause.as_str(),
+            Self::WorkerLost => Self::Advance.as_str(),
+            Self::ClaimSelected => Self::Claim.as_str(),
+            Self::EnableControl => Self::Register.as_str(),
+            Self::AddGrantRef => Self::Register.as_str(),
+            Self::RevokeGrantRef => Self::Cancel.as_str(),
+            Self::ControlledClaim => Self::Claim.as_str(),
+            Self::ObserveControl => Self::Advance.as_str(),
+            Self::ControlledStart => Self::Start.as_str(),
+            Self::ControlledHeartbeat => Self::Renew.as_str(),
+            Self::ControlledReject => Self::RejectBeforeDispatch.as_str(),
+            Self::ControlledReconcile => Self::Reconcile.as_str(),
+        }
+    }
+    pub const fn detail(self)->&'static str {
+        match self {
+            Self::ReplacePending => "replace_pending",
+            Self::RegisterCalendar => "register_calendar",
+            Self::ReplaceCalendar => "replace_calendar",
+            Self::ExtendHorizon => "extend_horizon",
+            Self::RecoverMissed => "recover_missed",
+            Self::EnableCoordinator => "enable_coordinator",
+            Self::Drain => "drain",
+            Self::ResumeCoordinator => "resume_coordinator",
+            Self::WorkerLost => "worker_lost",
+            Self::ClaimSelected => "claim_selected",
+            Self::EnableControl => "enable_control",
+            Self::AddGrantRef => "add_grant_ref",
+            Self::RevokeGrantRef => "revoke_grant_ref",
+            Self::ControlledClaim => "controlled_claim",
+            Self::ObserveControl => "observe_control",
+            Self::ControlledStart => "controlled_start",
+            Self::ControlledHeartbeat => "controlled_heartbeat",
+            Self::ControlledReject => "controlled_reject",
+            Self::ControlledReconcile => "controlled_reconcile",
+            other=>other.as_str(),
         }
     }
 }
@@ -273,27 +317,27 @@ impl<S: CheckpointStore> DurableScheduler<S> {
     /// and records the explicit predecessor in the checkpoint.
     pub async fn replace_pending(&mut self, scope: &Scope, old: &str, expected: Revision, new: Job)
         -> Result<ReplacementPreview, DurableError> {
-        self.transition(Operation::Register, |q| q.replace_pending(scope, old, expected, new)).await
+        self.transition(Operation::ReplacePending,|q|q.replace_pending(scope, old, expected, new)).await
     }
     pub fn timeline(&self,scope:&Scope,id:&str)->Result<TimelineInfo,DurableError>{
         self.healthy()?;self.state.timeline(scope,id).map_err(DurableError::Scheduler)
     }
     #[cfg(feature="scheduler-lab-calendar")]
     pub async fn register_calendar(&mut self,scope:&Scope,job:Job,draft:CalendarDraft,missed:super::Missed)->Result<(),DurableError>{
-        self.transition(Operation::Register,|q|q.register_calendar(scope,job,draft,missed)).await
+        self.transition(Operation::RegisterCalendar,|q|q.register_calendar(scope,job,draft,missed)).await
     }
     #[cfg(feature="scheduler-lab-calendar")]
     pub async fn replace_calendar(&mut self,scope:&Scope,old:&str,expected:Revision,job:Job,draft:CalendarDraft,missed:super::Missed)
         ->Result<ReplacementPreview,DurableError>{
-        self.transition(Operation::Register,|q|q.replace_calendar(scope,old,expected,job,draft,missed)).await
+        self.transition(Operation::ReplaceCalendar,|q|q.replace_calendar(scope,old,expected,job,draft,missed)).await
     }
     #[cfg(feature="scheduler-lab-calendar")]
     pub async fn extend_horizon(&mut self,scope:&Scope,id:&str,expected:Revision,expected_through:u64,through:u64)
         ->Result<HorizonUpdate,DurableError>{
-        self.transition(Operation::Register,|q|q.extend_horizon(scope,id,expected,expected_through,through)).await
+        self.transition(Operation::ExtendHorizon,|q|q.extend_horizon(scope,id,expected,expected_through,through)).await
     }
     pub async fn recover_missed(&mut self,scope:&Scope,id:&str,expected:Revision,request:ManualRecovery)->Result<Lineage,DurableError>{
-        self.transition(Operation::Register,|q|q.recover_missed(scope,id,expected,request)).await
+        self.transition(Operation::RecoverMissed,|q|q.recover_missed(scope,id,expected,request)).await
     }
     pub fn shared_info(&self,scope:&Scope)->Result<SharedInfo,DurableError>{
         self.healthy()?;self.state.shared_info(scope).map_err(DurableError::Scheduler)
@@ -303,21 +347,21 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         Ok(Planned{generation:self.generation,plan:self.state.coordinator_plan(scope,input).map_err(DurableError::Scheduler)?})
     }
     pub async fn enable_coordinator(&mut self,scope:&Scope,budget:Budget)->Result<(),DurableError>{
-        self.transition(Operation::Register,|q|q.enable_coordinator(scope,budget)).await
+        self.transition(Operation::EnableCoordinator,|q|q.enable_coordinator(scope,budget)).await
     }
     pub async fn drain(&mut self,scope:&Scope)->Result<(),DurableError>{
-        self.transition(Operation::Pause,|q|q.drain(scope)).await
+        self.transition(Operation::Drain,|q|q.drain(scope)).await
     }
     pub async fn resume_coordinator(&mut self,scope:&Scope)->Result<(),DurableError>{
-        self.transition(Operation::Pause,|q|q.resume_coordinator(scope)).await
+        self.transition(Operation::ResumeCoordinator,|q|q.resume_coordinator(scope)).await
     }
     pub async fn worker_lost(&mut self,scope:&Scope,f:&Fence)->Result<(),DurableError>{
-        self.transition(Operation::Advance,|q|q.worker_lost(scope,f)).await
+        self.transition(Operation::WorkerLost,|q|q.worker_lost(scope,f)).await
     }
     pub async fn claim_selected(&mut self,scope:&Scope,generation:u64,selected:&ClaimRequest,input:&Inventory)->Result<Fence,DurableError>{
         self.healthy()?;
         if generation!=self.generation{return Err(DurableError::Scheduler(Error::Stale));}
-        self.transition(Operation::Claim,|q|q.claim_selected(scope,selected,input)).await
+        self.transition(Operation::ClaimSelected,|q|q.claim_selected(scope,selected,input)).await
     }
     pub fn control_info(&self,scope:&Scope,id:&str)->Result<ControlInfo,DurableError>{
         self.healthy()?;self.state.control_info(scope,id).map_err(DurableError::Scheduler)
@@ -326,31 +370,31 @@ impl<S: CheckpointStore> DurableScheduler<S> {
         self.healthy()?;self.state.heartbeat_due(scope,f).map_err(DurableError::Scheduler)
     }
     pub async fn enable_control(&mut self,scope:&Scope,id:&str,revision:Revision,budget:Budget)->Result<(),DurableError>{
-        self.transition(Operation::Register,|q|q.enable_control(scope,id,revision,budget)).await
+        self.transition(Operation::EnableControl,|q|q.enable_control(scope,id,revision,budget)).await
     }
     pub async fn add_grant_ref(&mut self,scope:&Scope,id:&str,g:GrantRef)->Result<(),DurableError>{
-        self.transition(Operation::Register,|q|q.add_grant_ref(scope,id,g)).await
+        self.transition(Operation::AddGrantRef,|q|q.add_grant_ref(scope,id,g)).await
     }
     pub async fn revoke_grant_ref(&mut self,scope:&Scope,id:&str,grant:&str)->Result<(),DurableError>{
-        self.transition(Operation::Cancel,|q|q.revoke_grant_ref(scope,id,grant)).await
+        self.transition(Operation::RevokeGrantRef,|q|q.revoke_grant_ref(scope,id,grant)).await
     }
     pub async fn controlled_claim(&mut self,scope:&Scope,request:ClaimRequest)->Result<Fence,DurableError>{
-        self.transition(Operation::Claim,|q|q.controlled_claim(scope,request)).await
+        self.transition(Operation::ControlledClaim,|q|q.controlled_claim(scope,request)).await
     }
     pub async fn observe_control(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample)->Result<State,DurableError>{
-        self.transition(Operation::Advance,|q|q.observe_control(scope,f,clock)).await
+        self.transition(Operation::ObserveControl,|q|q.observe_control(scope,f,clock)).await
     }
     pub async fn controlled_start(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence)->Result<(),DurableError>{
-        self.transition(Operation::Start,|q|q.controlled_start(scope,f,clock,evidence)).await
+        self.transition(Operation::ControlledStart,|q|q.controlled_start(scope,f,clock,evidence)).await
     }
     pub async fn controlled_heartbeat(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,evidence:LiveEvidence,usage:TokenUsage)->Result<(),DurableError>{
-        self.transition(Operation::Renew,|q|q.controlled_heartbeat(scope,f,clock,evidence,usage)).await
+        self.transition(Operation::ControlledHeartbeat,|q|q.controlled_heartbeat(scope,f,clock,evidence,usage)).await
     }
     pub async fn controlled_reject(&mut self,scope:&Scope,f:&Fence,clock:&ClockSample,released:bool,no_dispatch:bool,jitter_ms:u64)->Result<(),DurableError>{
-        self.transition(Operation::RejectBeforeDispatch,|q|q.controlled_reject(scope,f,clock,released,no_dispatch,jitter_ms)).await
+        self.transition(Operation::ControlledReject,|q|q.controlled_reject(scope,f,clock,released,no_dispatch,jitter_ms)).await
     }
     pub async fn controlled_reconcile(&mut self,scope:&Scope,f:&Fence,outcome:Outcome,released:bool)->Result<(),DurableError>{
-        self.transition(Operation::Reconcile,|q|q.controlled_reconcile(scope,f,outcome,released)).await
+        self.transition(Operation::ControlledReconcile,|q|q.controlled_reconcile(scope,f,outcome,released)).await
     }
     pub async fn advance(&mut self, now: u64) -> Result<(), DurableError> {
         self.transition(Operation::Advance, |q| q.advance(now)).await

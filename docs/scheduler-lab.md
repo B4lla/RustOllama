@@ -90,3 +90,7 @@ cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler
 ```sh
 cargo test --locked -p ai-agent-core --features scheduler-lab-calendar,scheduler-lab-sqlite --test scheduler_coordinator
 ```
+
+## Metadatos normalizados (ADR-061)
+
+SQLite lab v3 es la instalación nueva; `upgrade` migra v1 y `upgrade_v2` migra v2 explícitamente, `open` exige v3. Wire v1–v4 no cambia. Tablas separadas de calendario, linaje, control (sin mapa grants), grants individuales y política compartida, con columnas generadas y FK. CAS proyecta cambios y eventos de entidad en la misma generación. Baseline de migración registra sólo metadata actual en última generación, no historia anterior. `metadata_history` y `detailed_history` paginan por generación; detalle previo no disponible. Campos SQL tipados numéricos restringidos a i64; si no caben, falla y no migra. Sin poda ni retención, autenticidad o DB de producto.

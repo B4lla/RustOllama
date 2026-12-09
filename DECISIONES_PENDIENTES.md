@@ -616,3 +616,7 @@ D127–D129: modo lab opt-in, referencias no secretas por ocurrencia, revocació
 ### F16 — ADR-060: coordinador aislado
 
 D129–D130: cap compartido de reservas lifetime para un scope exacto, sin refund ni reset, no cuota global multiscopes/hosts; habilitar explícitamente, denegar rutas legacy. Inventario host completo (128 workers/512 offers defensivos), preferencia suministrada por host, target exacto, sin estimar rendimiento o mover secretos. Selección revalidada por generación e inventario, direct controlled_claim se deniega; la ruta coordinada usa identidad estable y evidencia/reloj frescos. Timer hint UTC o delay relativo monotónico, no polling ni timer real. Drain explícito bloquea claim/start y mantiene running, restore drena y Unknown hasta reconciliar, UI close no es drain. Faltan auth de host/worker/broker, ejecución y release físicos, políticas de prioridad y fairness real, IPC, reloj OS, cuota multiscopes, tray/notificación y pruebas. Sin nuevas decisiones de producto ni cambios A1–A5.
+
+### F16 — ADR-061: metadatos normalizados lab
+
+SQLite lab v3 (no wire v3 ni F01), tablas separadas con JSON exacto y columnas generadas tipadas; campos numéricos indexados limitados a i64, falla cerrado fuera de rango. Eventos por entidad y detalle de operación; migración v2 explícita con baseline de metadata en última generación, no reconstrucción de eventos anteriores. Sin retención, cuotas de journal, migración TZDB, autenticidad ni DB producto; A1–A5 intactas.
