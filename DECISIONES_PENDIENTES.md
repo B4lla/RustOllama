@@ -632,3 +632,7 @@ D131: ADR-001/F00a abierto y sin shell nativo; no seleccionar GPUI/Floem ni aña
 ### F03 — ADR-064: catálogo local y referencias
 
 D27/D28: journal JSON append-only bajo lock existente, cadena SHA-256 sin autenticidad ni anti-truncación, CAS cabeza/target, tags legacy como versión 0 con hash de baseline y congelación, rollback como nuevo evento, capacidad reservada para release, pin/hold con IDs no reutilizables y release afirmado por host. Cap defensivo 4096 eventos/entradas, 64 filas/página. Histórico protege manifest, todo manifest protege blob, preview sin gracia ni eliminación. Pendientes CAS general SQLite/owner, lease físico, GC con grace y tombstones, autenticidad/anti-rollback, migración, cuota física, descarga y runtime. Sin cambios A1–A5.
+
+### F03 — ADR-065: adquisición offline
+
+D29/D30/D31: subset manifest legacy explícito de Ollama, no índice ni selección automática; pesos GGUF únicos, config/auxiliares observados pero no importados. Range/If-Range y ETag fuerte, origen opaco/revisión y checksum aportados por host; no URL ni credenciales, no autenticidad. Parcial identificado por hash de spec, staging/espacio observado y copia adicional de import, reanudación explícita, no reset automático ni descarga de red. Retry hint sólo transitorios, hasta 3. Faltan protocolo upstream fijado, cliente reqwest/TLS/egress y validación real, cache catálogo y licencias, múltiples capas y runtime. A1–A5 intactas.

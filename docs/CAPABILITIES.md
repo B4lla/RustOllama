@@ -57,7 +57,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Workspaces y proyectos lógicos | Catálogo por owner, referencia de chat/sesión, retirada terminal, sin rutas ni permisos | 9 tests SQL PASS; 4 tests Rust escritos, sin ejecutar; sin integración de settings o filesystem |
 | Workspaces reales / snapshots / editor | No integrado | N/D |
 | Catálogo local / rollback | Journal append-only de referencias, tags versionados, pin/hold lab, catálogo e inventario, preview sin GC | 9 Rust escritas, sin ejecución; no descarga, Ollama import, GC ni lease real |
-| Catálogo remoto / descargas / Ollama import | No iniciado | N/D |
+| Adquisición F03 | Import Ollama legacy GGUF weights-only, validación Range/ETag, staging parcial, cuotas y SHA-256 final | 8 Rust escritas, no ejecutadas; sin HTTP real, catálogo remoto, índices/auxiliares ni runtime |
 | Autenticación OS / IPC / tray | UDS Linux same-UID bilateral, binding lógico local sólo para resumen; Windows/tray pendientes | 4 tests Rust escritos; kernel independiente PASS, sin Rust ni aceptación |
 | GGUF / CPU / CUDA | Probe escrito, cabecera v2/v3 compartida y metadata parcial F03, CPU/CUDA solicitado | Sin compilación ni modelo; backend efectivo N/D |
 | Streaming SSE / cancelación / auth del runtime | Probe escrito, sin API pública | Tests escritos; no runtime real |

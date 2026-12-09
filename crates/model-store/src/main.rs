@@ -1,4 +1,4 @@
-use ai_model_store::{Limits, Store,catalog::{CatalogFilter,Change,ReferenceHead}};
+use ai_model_store::{Limits, Store,catalog::{CatalogFilter,Change,ReferenceHead},ollama};
 use std::{error::Error, path::Path, process::ExitCode};
 
 const HELP: &str = "Offline laboratory (private existing directory; no runtime activation)\n\
@@ -14,7 +14,9 @@ model-store-probe catalog ROOT LIMIT [AFTER|-]\n\
 model-store-probe tag-history ROOT TAG\n\
 model-store-probe inventory ROOT\n\
 model-store-probe cleanup-preview ROOT\n\
-model-store-probe change-reference ROOT GENERATION HEAD_SHA256|- CHANGE_JSON";
+model-store-probe change-reference ROOT GENERATION HEAD_SHA256|- CHANGE_JSON\n\
+model-store-probe ollama-preview OLLAMA_ROOT REGISTRY NAMESPACE MODEL TAG\n\
+model-store-probe ollama-import-weights ROOT OLLAMA_ROOT REGISTRY NAMESPACE MODEL TAG MANIFEST_SHA256 MAX_IMPORT_BYTES MAX_COMMITTED_BYTES METADATA_BYTES --weights-only";
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args_os().skip(1)
@@ -25,6 +27,22 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let command = args[0].as_str();
+    if command=="ollama-preview"&&args.len()==6{
+        let parts:Vec<&str>=args[2..6].iter().map(String::as_str).collect();
+        println!("{}",serde_json::to_string_pretty(&ollama::preview(Path::new(&args[1]),&parts)?)?);
+        return Ok(());
+    }
+    if command=="ollama-import-weights"&&args.len()==12&&args[11]=="--weights-only"{
+        let source=Path::new(&args[2]);let parts:Vec<&str>=args[3..7].iter().map(String::as_str).collect();
+        let reviewed=ollama::preview(source,&parts)?;
+        if reviewed.manifest_sha256!=args[7]{return Err("manifest changed; review again".into());}
+        let limits=Limits{max_import_bytes:args[8].parse()?,max_committed_blob_bytes:args[9].parse()?,metadata_bytes:args[10].parse()?};
+        let target=Path::new(&args[1]);let src=source.canonicalize()?;let dst=target.canonicalize()?;
+        if dst.starts_with(&src)||src.starts_with(&dst){return Err("overlapping source/destination".into());}
+        let mut store=Store::open(target)?;
+        println!("{}",serde_json::to_string_pretty(&store.import_ollama_weights(source,&parts,&reviewed,true,limits,|_|true)?)?);
+        return Ok(());
+    }
     // Validate shape and numeric arguments before opening/initializing a store.
     let limits = match (command, args.len()) {
         ("import", 6..=8) => Some(Limits { max_import_bytes: args[3].parse()?,

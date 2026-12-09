@@ -24,6 +24,8 @@ F16 presentación (ADR-063): 8 pruebas Rust escritas, no ejecutadas. Sin shell g
 
 F03 catálogo y referencias (ADR-064): 9 pruebas Rust escritas, no ejecutadas; laboratorio privado, no descarga, GC ni runtime.
 
+F03 adquisición (ADR-065): 8 pruebas Rust escritas, no ejecutadas; import Ollama legacy pesos-only y recepción local de streams admitidos, sin HTTP ni runtime.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

@@ -2,6 +2,8 @@
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod compatibility;
 pub mod catalog;
+pub mod ollama;
+pub mod acquisition;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -16,7 +18,7 @@ const SCHEMA: u32 = 1;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error), Json(serde_json::Error), UnsafePath, Busy, InvalidId, InvalidTag,
-    Limit, Quota, Cancelled, Integrity, Exists, Schema, Stale, Missing, State,
+    Limit, Quota, Cancelled, Integrity, Exists, Schema, Stale, Missing, State, Unsupported, Protocol,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -197,12 +199,17 @@ impl Store {
     /// Callback returns false to cancel. No blob becomes active in a runtime.
     pub fn import(&self, source_path: &Path, source: Option<&str>, expected: Option<&str>,
         limits: Limits, progress: impl FnMut(u64) -> bool) -> Result<Imported> {
+        self.import_checked(source_path,source,expected,None,limits,progress)
+    }
+    fn import_checked(&self,source_path:&Path,source:Option<&str>,expected:Option<&str>,expected_size:Option<u64>,
+        limits:Limits,progress:impl FnMut(u64)->bool)->Result<Imported>{
         if limits.max_import_bytes == 0 || limits.max_committed_blob_bytes == 0 || limits.metadata_bytes < 25 {
             return Err(Error::Limit);
         }
         if let Some(v) = expected { require_id(v)?; }
         if source.is_some_and(|s| s.len() > 4096 || s.chars().any(char::is_control)) { return Err(Error::Limit); }
         let source_size = existing(source_path)?.len();
+        if expected_size.is_some_and(|n|n!=source_size){return Err(Error::Integrity);}
         if source_size > limits.max_import_bytes { return Err(Error::Limit); }
         let mut input = File::open(source_path)?;
         ai_gguf_format::read_header(&mut input)?;

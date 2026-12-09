@@ -277,3 +277,155 @@ fn catalogue_pages_filter_and_stale_reference_head() -> Test{
     let p=s.catalog_page(&receipt.head,&CatalogFilter{tagged_only:true,architecture:Some("llama".into()),pinned_only:false},None,64)?;
     assert_eq!(p.rows.len(),1);Ok(())
 }
+
+fn sha(bytes:&[u8])->String{use sha2::{Digest,Sha256};format!("{:x}",Sha256::digest(bytes))}
+fn ollama_fixture(root:&Path)->Result<(Vec<u8>,String),Box<dyn std::error::Error>>{
+    let weights=fixture("ollama-fixture");let hash=sha(&weights);
+    let config=b"{}";let ch=sha(config);
+    let template=b"fixture";let th=sha(template);
+    fs::create_dir_all(root.join("manifests/registry.ollama.ai/library/test"))?;
+    fs::create_dir_all(root.join("blobs"))?;
+    for (h,b) in [(&hash,weights.as_slice()),(&ch,config.as_slice()),(&th,template.as_slice())]{
+        fs::write(root.join("blobs").join(format!("sha256-{h}")),b)?;
+    }
+    let m=serde_json::json!({"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json",
+        "config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":format!("sha256:{ch}"),"size":config.len()},
+        "layers":[{"mediaType":"application/vnd.ollama.image.model","digest":format!("sha256:{hash}"),"size":weights.len()},
+            {"mediaType":"application/vnd.ollama.image.template","digest":format!("sha256:{th}"),"size":template.len()}]});
+    let raw=serde_json::to_vec(&m)?;fs::write(root.join("manifests/registry.ollama.ai/library/test/latest"),&raw)?;
+    Ok((raw,hash))
+}
+const PARTS:[&str;4]=["registry.ollama.ai","library","test","latest"];
+#[test]
+fn ollama_weights_only_review_import_and_dedup_without_source_changes()->Test{
+    use ai_model_store::ollama;
+    let src=setup()?;let dst=setup()?;let (raw,hash)=ollama_fixture(src.path())?;
+    let p=ollama::preview(src.path(),&PARTS)?;
+    assert!(p.weights_are_gguf);assert_eq!(p.weights.sha256,hash);assert_eq!(p.auxiliary.len(),1);
+    let mut s=Store::open(dst.path())?;
+    assert!(matches!(s.import_ollama_weights(src.path(),&PARTS,&p,false,limits(), |_|true),Err(Error::State)));
+    let a=s.import_ollama_weights(src.path(),&PARTS,&p,true,limits(), |_|true)?;
+    assert!(a.manifest.matched_expected_checksum);assert_eq!(a.manifest.blob_sha256,hash);
+    assert!(s.import_ollama_weights(src.path(),&PARTS,&p,true,limits(), |_|true)?.reused_blob);
+    assert_eq!(fs::read(src.path().join("manifests/registry.ollama.ai/library/test/latest"))?,raw);
+    assert_eq!(sha(&fs::read(src.path().join("blobs").join(format!("sha256-{hash}")))?),hash);
+    assert_eq!(s.reference_summary()?.tags,0);Ok(())
+}
+#[test]
+fn ollama_rejects_traversal_multi_model_and_stale_review()->Test{
+    use ai_model_store::ollama;
+    let src=setup()?;let dst=setup()?;let (raw,_)=ollama_fixture(src.path())?;
+    assert!(matches!(ollama::preview(src.path(),&["..","library","test","latest"]),Err(Error::UnsafePath)));
+    let p=ollama::preview(src.path(),&PARTS)?;
+    let file=src.path().join("manifests/registry.ollama.ai/library/test/latest");
+    let mut v:serde_json::Value=serde_json::from_slice(&raw)?;
+    let extra=v["layers"][0].clone();v["layers"].as_array_mut().ok_or("layers")?.push(extra);
+    fs::write(&file,serde_json::to_vec(&v)?)?;
+    assert!(matches!(ollama::preview(src.path(),&PARTS),Err(Error::Unsupported)));
+    fs::write(&file,[raw.as_slice(),b" "].concat())?;
+    let mut s=Store::open(dst.path())?;
+    assert!(matches!(s.import_ollama_weights(src.path(),&PARTS,&p,true,limits(), |_|true),Err(Error::Stale)));
+    assert!(s.list(1)?.is_empty());Ok(())
+}
+#[test]
+fn ollama_hash_mismatch_does_not_publish()->Test{
+    use ai_model_store::ollama;
+    let src=setup()?;let dst=setup()?;let (_,hash)=ollama_fixture(src.path())?;
+    let p=ollama::preview(src.path(),&PARTS)?;
+    let path=src.path().join("blobs").join(format!("sha256-{hash}"));
+    let mut b=fs::read(&path)?;let last=b.len()-1;b[last]^=1;fs::write(path,b)?;
+    let mut s=Store::open(dst.path())?;
+    assert!(matches!(s.import_ollama_weights(src.path(),&PARTS,&p,true,limits(), |_|true),Err(Error::Integrity)));
+    assert_eq!(s.committed_bytes()?,0);Ok(())
+}
+fn transfer(bytes:&[u8])->ai_model_store::acquisition::Spec{
+    use ai_model_store::acquisition::{Spec,Source};
+    Spec{source:Source::HuggingFace,origin:"owner/repo:immutable-revision/file.gguf".into(),sha256:sha(bytes),bytes:bytes.len() as u64,etag:"\"fixture\"".into()}
+}
+fn review()->ai_model_store::acquisition::Review{
+    ai_model_store::acquisition::Review{download_confirmed:true,license_reviewed:true,source_verified:true}
+}
+fn staging()->ai_model_store::acquisition::StagingLimits{
+    ai_model_store::acquisition::StagingLimits{max_partial_bytes:4096,max_total_staging_bytes:8192,free_margin_bytes:0}
+}
+fn response(spec:&ai_model_store::acquisition::Spec,offset:u64)->ai_model_store::acquisition::Response{
+    use ai_model_store::acquisition::Response;
+    Response{status:if offset==0{200}else{206},etag:Some(spec.etag.clone()),
+        content_range:if offset==0{None}else{Some(format!("bytes {offset}-{}/{}",spec.bytes-1,spec.bytes))},
+        content_length:Some(spec.bytes-offset),identity_encoding:true,transport_verified:true}
+}
+#[test]
+fn download_short_body_resume_reopen_verify_and_explicit_discard()->Test{
+    use ai_model_store::acquisition::Progress;
+    let d=setup()?;let b=fixture("download");let spec=transfer(&b);
+    let mut s=Store::open(d.path())?;
+    let q=s.download_request(&spec,review(),staging())?;
+    assert_eq!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),&b[..40], |_|true)?,Progress::Incomplete{offset:40});
+    drop(s);let mut s=Store::open(d.path())?;
+    let q=s.download_request(&spec,review(),staging())?;assert_eq!(q.range.as_deref(),Some("bytes=40-"));
+    assert_eq!(q.if_range.as_deref(),Some(spec.etag.as_str()));
+    assert_eq!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,40),&b[40..], |_|true)?,Progress::Complete{offset:spec.bytes});
+    assert!(s.download_request(&spec,review(),staging())?.verify_only);
+    assert!(s.finalize_download(&spec,review(),staging(),limits(), |_|true)?.manifest.matched_expected_checksum);
+    assert!(matches!(s.discard_partial(&spec,40,true),Err(Error::Stale)));
+    assert!(matches!(s.discard_partial(&spec,spec.bytes,false),Err(Error::State)));
+    s.discard_partial(&spec,spec.bytes,true)?;
+    assert_eq!(s.committed_bytes()?,spec.bytes);assert_eq!(s.inventory()?.staging_bytes,0);Ok(())
+}
+#[test]
+fn download_protocol_matrix_fails_closed()->Test{
+    use ai_model_store::acquisition::{decide,Decision,retry_delay};
+    let spec=transfer(b"1234567890");
+    let mut r=response(&spec,4);
+    assert_eq!(decide(&spec,4,&r)?,Decision::Receive{bytes:6});
+    r.content_range=Some("bytes 3-9/10".into());assert_eq!(decide(&spec,4,&r)?,Decision::RestartRequired);
+    r=response(&spec,4);r.etag=Some("\"other\"".into());assert_eq!(decide(&spec,4,&r)?,Decision::RestartRequired);
+    r=response(&spec,0);assert_eq!(decide(&spec,4,&r)?,Decision::RestartRequired);
+    r.status=416;r.content_range=Some("bytes */10".into());assert_eq!(decide(&spec,10,&r)?,Decision::VerifyComplete);
+    r.status=302;assert_eq!(decide(&spec,4,&r)?,Decision::Reject);
+    r.status=503;r.transport_verified=false;assert_eq!(decide(&spec,4,&r)?,Decision::Reject);
+    r.transport_verified=true;assert_eq!(decide(&spec,4,&r)?,Decision::RetryTransient);
+    assert_eq!(retry_delay(Decision::RetryTransient,2,100,20),Some(420));
+    assert_eq!(retry_delay(Decision::RetryTransient,3,100,20),None);
+    assert_eq!(retry_delay(Decision::RestartRequired,0,100,20),None);
+    let mut weak=spec;weak.etag="W/\"weak\"".into();assert!(weak.request(0).is_err());Ok(())
+}
+#[test]
+fn download_quota_review_stale_request_and_oversize_body()->Test{
+    let d=setup()?;let b=fixture("download");let spec=transfer(&b);let mut s=Store::open(d.path())?;
+    let mut denied=review();denied.license_reviewed=false;
+    assert!(matches!(s.download_request(&spec,denied,staging()),Err(Error::State)));
+    let mut small=staging();small.max_total_staging_bytes=spec.bytes-1;
+    assert!(matches!(s.download_request(&spec,review(),small),Err(Error::Quota)));
+    let q=s.download_request(&spec,review(),staging())?;
+    let extra=[b.as_slice(),b"x"].concat();
+    assert!(matches!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),extra.as_slice(), |_|true),Err(Error::Protocol)));
+    assert_eq!(s.download_request(&spec,review(),staging())?.offset,0);
+    s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),&b[..40], |_|true)?;
+    assert!(matches!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),b.as_slice(), |_|true),Err(Error::Stale)));
+    assert_eq!(s.committed_bytes()?,0);Ok(())
+}
+#[test]
+fn download_cancel_and_bad_final_hash_never_publish()->Test{
+    use ai_model_store::acquisition::Progress;
+    let d=setup()?;let b=fixture("download");let spec=transfer(&b);let mut s=Store::open(d.path())?;
+    let q=s.download_request(&spec,review(),staging())?;
+    assert_eq!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),&b[..40], |n|n==0)?,Progress::Cancelled{offset:40});
+    let q=s.download_request(&spec,review(),staging())?;let mut tail=b[40..].to_vec();tail[0]^=1;
+    s.receive_download(&spec,review(),staging(),&q,&response(&spec,40),tail.as_slice(), |_|true)?;
+    assert!(matches!(s.finalize_download(&spec,review(),staging(),limits(), |_|true),Err(Error::Integrity)));
+    assert!(s.list(1)?.is_empty());assert_eq!(s.committed_bytes()?,0);Ok(())
+}
+
+#[test]
+fn download_cancel_at_final_chunk_still_checks_framing()->Test{
+    use ai_model_store::acquisition::Progress;
+    let d=setup()?;let b=fixture("download");let spec=transfer(&b);let mut s=Store::open(d.path())?;
+    let q=s.download_request(&spec,review(),staging())?;
+    let extra=[b.as_slice(),b"x"].concat();
+    assert!(matches!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),extra.as_slice(), |n|n==0),Err(Error::Protocol)));
+    assert_eq!(s.download_request(&spec,review(),staging())?.offset,0);
+    assert_eq!(s.receive_download(&spec,review(),staging(),&q,&response(&spec,0),b.as_slice(), |n|n==0)?,Progress::Cancelled{offset:spec.bytes});
+    assert!(s.download_request(&spec,review(),staging())?.verify_only);
+    assert_eq!(s.committed_bytes()?,0);Ok(())
+}

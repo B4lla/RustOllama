@@ -639,3 +639,5 @@ F16 mantenimiento (ADR-062): planificación de renovación por evento, archivo l
 F16 presentación (ADR-063): capa Rust sin framework para automatizaciones, editor simplificado, calendario, historial y revisión de acciones. ADR-001 abierto; no shell gráfico.
 
 F03 catálogo local (ADR-064): referencias versionadas, rollback, pin/hold de laboratorio, inventario y preview de huérfanos sin eliminación. Ver `docs/model-store-lab.md`.
+
+F03 adquisición (ADR-065): importación explícita de pesos GGUF desde manifest legacy de Ollama sin modificarlo; recepción reanudable de streams locales y validación HTTP de rangos/ETag, staging y hash final. No cliente HTTP ni descarga automática.

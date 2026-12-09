@@ -46,3 +46,9 @@ cargo run --locked -p ai-model-store --bin model-store-probe -- tag-history .mod
 ```
 
 Para cambios, `change-reference ROOT GENERATION HEAD_SHA256|- CHANGE_JSON` requiere copiar cabeza actual y proporcionar operación JSON explícita (p. ej. SetTag, Rollback, Pin, Unpin, Hold, Release). No ejecutar cambios de referencias con consumidores reales; no se integra con runtime. No borrar archivos journal manualmente.
+
+## Adquisición aislada (ADR-065)
+
+`ollama-preview OLLAMA_ROOT REGISTRY NAMESPACE MODEL TAG` inspecciona manifest legacy de ruta exacta. `ollama-import-weights ROOT OLLAMA_ROOT REGISTRY NAMESPACE MODEL TAG MANIFEST_SHA256 MAX_IMPORT_BYTES MAX_COMMITTED_BYTES METADATA_BYTES --weights-only` importa únicamente un blob GGUF de pesos tras revisar hash del manifest. Config, template, parámetros, licencia, adaptadores y projector no se importan; no índices ni shards. Raíces privadas/quiescentes y separadas. No modificar Ollama ni iniciar daemon. Las referencias de origen no certifican licencia/autenticidad.
+
+`acquisition` valida spec con origen opaco, tamaño, SHA-256 y ETag fuerte; host aporta confirmación, revisión licencia y transporte verificado. `download_request` propone Range/If-Range, `decide` valida 200/206/416 y rechaza redirects/encoding/identidad incorrecta. `receive_download` acepta sólo un reader suministrado, buffer 64 KiB, parcial de identidad exacta, offset desde longitud, conserva prefijo tras cancel/truncado. `finalize_download` verifica SHA-256 y copia a CAS; parcial se conserva hasta `discard_partial` explícito. Umbrales de staging, espacio libre y margen, segunda copia al importar; no reserva OS ni cuota física global. Sin reqwest, catálogo, TLS o retry timer real. Reaplicar autorización y revisar origen/ETag al reanudar; cambios requieren revisión/reset explícito. No guardar secretos en spec.
