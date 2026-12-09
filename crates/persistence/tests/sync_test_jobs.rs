@@ -329,3 +329,111 @@ async fn managed_test_stale_admission_requires_explicit_review_and_nonzero_exit_
     assert_eq!(db.read_verified_test_output(UID,&p,"job",hash,100).await?.record.exit_code,Some(1));
     db.close().await;Ok(())
 }
+
+async fn receive_fixture()->std::result::Result<(tempfile::TempDir,Instance,ProjectId,SnapshotDraft,WorkspaceRootFence,WorkspaceReceiveLimits,Vec<WorkspaceFile>),Box<dyn Error>>{
+    let (dir,mut db,w,p)=fixture().await?;
+    let root=root_fence(&mut db,&p).await?;let limits=manifest_limits();
+    let a=physical_file(&mut db,&w,"a.rs","file-a",b"abcdefg",103).await?;
+    let b=physical_file(&mut db,&w,"dir/b.rs","file-b",b"reuse",103).await?;
+    let mut same=a.clone();same.path="dir/c.rs".into();
+    let empty=physical_file(&mut db,&w,"empty.rs","file-empty",b"",103).await?;
+    let files=vec![a,b,same,empty];
+    let head=db.workspace_revision_head(UID,&w).await?.ok_or(StoreError::Integrity)?;
+    let m=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"m2",&files,104,limits,manifest_cas_limits()).await?;
+    let node=db.record_node_epoch(UID,"node",0,H,"review",105,300).await?;
+    let mut s=snapshot(&w,&node);s.revision="r2".into();s.bytes=m.total_bytes;s.acquired_ms=106;
+    db.record_snapshot_lease(UID,&s).await?;
+    Ok((dir,db,p,s,root,WorkspaceReceiveLimits{chunk_bytes:3,max_chunks:16,manifest:limits},files))
+}
+#[tokio::test]
+async fn receive_chunks_resume_deduplicate_and_materialize_private_copies()->TestResult{
+    let (dir,mut db,p,s,root,limits,files)=receive_fixture().await?;
+    assert!(db.begin_workspace_receive(UID,&p,&s,&root,&[3],limits,107).await.is_err());
+    let plan=db.begin_workspace_receive(UID,&p,&s,&root,&[2],limits,107).await?;
+    assert_eq!((plan.logical_bytes,plan.receive_bytes,plan.chunks,plan.blobs.len()),(19,7,3,3));
+    assert!(db.begin_workspace_receive(UID,&p,&s,&root,&[2],limits,107).await.is_err());
+    let c=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,2,108).await?;
+    assert_eq!(c.bytes(),b"g");assert_eq!(c.offset,6);
+    assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,2,c.hash,b"x",108,manifest_cas_limits()).await.is_err());
+    assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,2,c.hash,c.bytes(),108,manifest_cas_limits()).await?);
+    assert!(!db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,2,c.hash,c.bytes(),109,manifest_cas_limits()).await?);
+    assert!(db.materialize_workspace_receive(UID,&p,&s,&root,limits,plan.digest,109).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    let progress=db.load_workspace_receive(UID,&p,&s,&root,109).await?;
+    assert_eq!(progress.plan,plan);
+    assert_eq!(progress.missing,vec![(1,0),(1,1)]);assert_eq!(progress.received_bytes,1);
+    assert!(db.resume_workspace_receive(UID+1,&p,&s,&root,limits,plan.digest,109).await.is_err());
+    for i in [1,0]{
+        let c=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,i,110).await?;
+        assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,i,c.hash,c.bytes(),110,manifest_cas_limits()).await?);
+    }
+    // Prove materialization uses staged chunks, not the original source.
+    let original=dir.path().join("cas-v1/blobs").join(files[0].sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
+    std::fs::remove_file(&original)?;
+    let copy=db.materialize_workspace_receive(UID,&p,&s,&root,limits,plan.digest,111).await?;
+    assert_eq!(copy.file_count,4);assert_eq!(copy.snapshot,plan.snapshot);
+    assert_eq!(std::fs::read(copy.path().join("a.rs"))?,b"abcdefg");
+    assert_eq!(std::fs::read(copy.path().join("dir/c.rs"))?,b"abcdefg");
+    assert_eq!(std::fs::read(copy.path().join("dir/b.rs"))?,b"reuse");
+    assert!(std::fs::read(copy.path().join("empty.rs"))?.is_empty());
+    std::fs::write(copy.path().join("a.rs"),b"local edit")?;
+    assert_eq!(std::fs::read(copy.path().join("dir/c.rs"))?,b"abcdefg");
+    let path=copy.path().to_path_buf();copy.close()?;assert!(!path.exists());
+    let progress=db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,112).await?;
+    assert_eq!(progress.outcome,ReceiveOutcome::VerifiedLocal);assert!(progress.missing.is_empty());
+    assert!(db.list_snapshot_leases(UID,&s.workspace,None,10).await?.records[0].transfer.is_none());
+    assert!(db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,112).await.is_err());
+    let again=db.materialize_workspace_receive(UID,&p,&s,&root,limits,plan.digest,112).await?;
+    assert_eq!(std::fs::read(again.path().join("a.rs"))?,b"abcdefg");again.close()?;
+    // Restore source fixture for unrelated CAS consumers.
+    std::fs::write(original,b"abcdefg")?;
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn receive_rejects_conflicting_replay_corruption_and_wrong_full_file()->TestResult{
+    use sha2::{Digest,Sha256};
+    let (dir,mut db,p,s,root,limits,_)=receive_fixture().await?;
+    let plan=db.begin_workspace_receive(UID,&p,&s,&root,&[2],limits,107).await?;
+    let wrong=b"xyz";let wrong_hash:[u8;32]=Sha256::digest(wrong).into();
+    assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,wrong_hash,wrong,108,manifest_cas_limits()).await?);
+    let correct=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,109).await?;
+    assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,correct.hash,correct.bytes(),109,manifest_cas_limits()).await.is_err());
+    assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,3,correct.hash,correct.bytes(),109,manifest_cas_limits()).await.is_err());
+    for i in [1,2]{
+        let c=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,i,109).await?;
+        db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,i,c.hash,c.bytes(),109,manifest_cas_limits()).await?;
+    }
+    assert!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,110).await?.missing.is_empty());
+    // Individually valid chunks can still reconstruct the wrong file.
+    assert!(db.materialize_workspace_receive(UID,&p,&s,&root,limits,plan.digest,110).await.is_err());
+    assert_eq!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,110).await?.outcome,ReceiveOutcome::Receiving);
+    let chunk=dir.path().join("cas-v1/blobs").join(wrong_hash.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
+    std::fs::write(&chunk,b"bad")?;
+    assert!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,111).await.is_err());
+    assert!(db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,wrong_hash,wrong,111,manifest_cas_limits()).await.is_err());
+    std::fs::write(chunk,wrong)?;
+    db.cancel_workspace_receive(UID,&p,&s.id,plan.digest,H,112).await?;
+    assert_eq!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,113).await?.outcome,ReceiveOutcome::Cancelled);
+    assert!(db.materialize_workspace_receive(UID,&p,&s,&root,limits,plan.digest,113).await.is_err());
+    assert!(db.list_snapshot_leases(UID,&s.workspace,None,10).await?.records[0].released_ms.is_none());
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn receive_limits_clock_revocation_and_expiry_fail_closed()->TestResult{
+    let (_dir,mut db,p,s,root,limits,_)=receive_fixture().await?;
+    let mut tiny=limits;tiny.max_chunks=1;
+    assert!(db.begin_workspace_receive(UID,&p,&s,&root,&[2],tiny,107).await.is_err());
+    let plan=db.begin_workspace_receive(UID,&p,&s,&root,&[2],limits,107).await?;
+    let c=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,108).await?;
+    db.stage_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,c.hash,c.bytes(),108,manifest_cas_limits()).await?;
+    assert!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,107).await.is_err());
+    assert!(db.resume_workspace_receive(UID,&p,&s,&root,tiny,plan.digest,109).await.is_err());
+    assert!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,s.expires_ms).await.is_err());
+    assert!(db.cancel_workspace_receive(UID,&p,&s.id,plan.digest,H,107).await.is_err());
+    assert!(db.record_snapshot_release(UID,&s,H,107).await.is_err());
+    db.cancel_workspace_receive(UID,&p,&s.id,plan.digest,H,s.expires_ms+1).await?;
+    assert!(db.list_snapshot_leases(UID,&s.workspace,None,10).await?.records[0].released_ms.is_none());
+    db.close().await;Ok(())
+}

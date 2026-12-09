@@ -703,3 +703,8 @@ Perfil defensivo de manifest v1 una raíz, ASCII portable, 4096 archivos, manife
 ### 0.0.82 — ADR-084
 
 Perfil defensivo: output opaco máx 1 MiB, límites físicos y edad máxima de inventory declarados. Exclusión por nodo mientras lease/estado activo, snapshot preexistente y no adopción de legacy; stale inicial exige opt-in explícito. Stop dual con tres evidencias host, no libera por TTL ni acepta éxito de unknown. Formato review v2/pinned v1 interno. Clock monotónico, auth, runner, redacción, outputs grandes y reconciliación de scopes retirados pendientes. A1–A5 intactas; D212+ abiertas.
+
+
+### 0.0.83 — ADR-085
+
+Perfil defensivo de recepción local: una sesión de plan por snapshot, chunk máximo 1 MiB, 65536 slots, límites de manifest/archivo explícitos, dedup por hash y reuso scoped explícito. No sustitución de chunk corrupto/replay distinto, no retry automático. Copia temporal privada y receipt verified_local no equivalen a receipt remoto ni permiso de ejecución; ejecutable Unix y rechazo no Unix. Bootstrap remoto, identidad, protocolo, eficiencia, backpressure, reparación, GC y crash cleanup pendientes. A1–A5 intactas; D212+ abiertas.

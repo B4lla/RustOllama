@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–37 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–38 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -109,6 +109,10 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 36, name: "workspace_manifest_file", columns: &["owner_id","workspace_id","revision_id","ordinal","logical_path","folded_path","scope_kind","namespace","file_ref","file_hash","bytes","executable"] },
     TableSpec { since: 37, name: "test_managed_attempt", columns: &["owner_id","job_id","root_id","root_revision","pinned_hash","review_hash","max_inventory_age_ms","max_files","max_file_bytes","max_total_bytes","max_profile_bytes","recorded_ms"] },
     TableSpec { since: 37, name: "test_managed_stop", columns: &["owner_id","job_id","outcome","resource_evidence","snapshot_evidence","outcome_evidence","recorded_ms"] },
+    TableSpec { since: 38, name: "workspace_receive_plan", columns: &["owner_id","snapshot_id","project_id","workspace_id","revision_id","root_id","root_revision","manifest_hash","plan_hash","chunk_bytes","max_chunks","max_files","max_file_bytes","max_total_bytes","blob_count","chunk_count","receive_bytes","created_ms"] },
+    TableSpec { since: 38, name: "workspace_receive_blob", columns: &["owner_id","snapshot_id","workspace_id","revision_id","file_ordinal","file_hash","bytes","reuse","chunk_count"] },
+    TableSpec { since: 38, name: "workspace_receive_chunk", columns: &["owner_id","snapshot_id","file_ordinal","workspace_id","chunk_no","scope_kind","namespace","chunk_ref","chunk_hash","bytes","recorded_ms"] },
+    TableSpec { since: 38, name: "workspace_receive_end", columns: &["owner_id","snapshot_id","outcome","plan_hash","evidence_hash","recorded_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -648,6 +652,23 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (37, "trigger", "test_managed_resource_release_guard"),
     (37, "trigger", "test_managed_snapshot_release_guard"),
     (37, "trigger", "test_managed_terminal_guard"),
+    (38, "table", "workspace_receive_plan"),
+    (38, "table", "workspace_receive_blob"),
+    (38, "table", "workspace_receive_chunk"),
+    (38, "table", "workspace_receive_end"),
+    (38, "trigger", "workspace_receive_blob_birth"),
+    (38, "trigger", "workspace_receive_plan_birth"),
+    (38, "trigger", "workspace_receive_chunk_birth"),
+    (38, "trigger", "workspace_receive_end_birth"),
+    (38, "trigger", "workspace_receive_plan_no_update"),
+    (38, "trigger", "workspace_receive_plan_no_delete"),
+    (38, "trigger", "workspace_receive_blob_no_update"),
+    (38, "trigger", "workspace_receive_blob_no_delete"),
+    (38, "trigger", "workspace_receive_chunk_no_update"),
+    (38, "trigger", "workspace_receive_chunk_no_delete"),
+    (38, "trigger", "workspace_receive_end_no_update"),
+    (38, "trigger", "workspace_receive_end_no_delete"),
+    (38, "trigger", "workspace_receive_release_clock"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

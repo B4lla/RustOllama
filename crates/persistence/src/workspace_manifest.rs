@@ -32,7 +32,7 @@ struct Wire<'a>{
     version:u32,project:&'a str,workspace:&'a str,revision:&'a str,epoch:u64,sequence:u64,
     root:&'a WorkspaceRootFence,files:&'a [WorkspaceFile],
 }
-fn encode(project:&ProjectId,workspace:&WorkspaceId,head:&WorkspaceHead,root:&WorkspaceRootFence,files:&[WorkspaceFile])->Result<Vec<u8>>{
+pub(super) fn encode(project:&ProjectId,workspace:&WorkspaceId,head:&WorkspaceHead,root:&WorkspaceRootFence,files:&[WorkspaceFile])->Result<Vec<u8>>{
     let bytes=serde_json::to_vec(&Wire{version:1,project:project.as_str(),workspace:workspace.as_str(),revision:&head.id,epoch:head.epoch,sequence:head.sequence,root,files}).map_err(|_|StoreError::SyncTransition)?;
     if bytes.len() as u64>MAX_MANIFEST{return Err(StoreError::SyncTransition);}Ok(bytes)
 }
