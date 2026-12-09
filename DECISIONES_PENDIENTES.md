@@ -713,3 +713,8 @@ Perfil defensivo de recepción local: una sesión de plan por snapshot, chunk m�
 ### 0.0.84 — ADR-086
 
 Perfil de laboratorio v1.0 protobuf estricto y separado de gRPC/mTLS de D152; cinco capabilities baseline, chunk payload max 256 KiB menos 512 bytes, páginas need max 128, negotiated minima. Control/data seq independientes, nonce/grant host, table slots revisada y ACK declarados. Cola strict priority FIFO, control reservado, scope tickets y claim exclusivo de lease. No fairness, RSS, interoperabilidad, grant auténtico, bootstrap remoto, ACK durable ni transporte verificados. No nueva versión de dependencia externa; lockfile pendiente. A1–A5 intactas; D212+ abiertas.
+
+
+### 0.0.85 — ADR-087
+
+Perfil defensivo pairing/grant: nonce hash de alta entropía aportado por host, nunca código corto; 5 min max TTL, 8 pending, 32 starts/owner/h y 4/node/h provisionales. Grant workspace de dirección única, canal único, presupuesto exacto y claim único pendiente, revalidación y cese explícito. No autoridad criptográfica, proof de OOB, vault, proxy Git/provider/MCP, issuer, mTLS o reloj real. Reconciliación separada del stage y sin replay automático; no backfill legacy. A1–A5 intactas.

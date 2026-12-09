@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–38 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–39 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -113,6 +113,12 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 38, name: "workspace_receive_blob", columns: &["owner_id","snapshot_id","workspace_id","revision_id","file_ordinal","file_hash","bytes","reuse","chunk_count"] },
     TableSpec { since: 38, name: "workspace_receive_chunk", columns: &["owner_id","snapshot_id","file_ordinal","workspace_id","chunk_no","scope_kind","namespace","chunk_ref","chunk_hash","bytes","recorded_ms"] },
     TableSpec { since: 38, name: "workspace_receive_end", columns: &["owner_id","snapshot_id","outcome","plan_hash","evidence_hash","recorded_ms"] },
+    TableSpec { since: 39, name: "node_pairing_challenge", columns: &["owner_id","challenge_id","node_id","expected_epoch","spki_hash","challenge_hash","created_ms","expires_ms"] },
+    TableSpec { since: 39, name: "node_pairing_decision", columns: &["owner_id","challenge_id","node_id","epoch","outcome","actor_ref","evidence_hash","recorded_ms"] },
+    TableSpec { since: 39, name: "remote_workspace_grant", columns: &["owner_id","grant_id","project_id","snapshot_id","node_id","epoch","direction","channel_hash","plan_hash","manifest_bytes","approval_hash","actor_ref","grant_hash","max_calls","max_bytes","issued_ms","expires_ms"] },
+    TableSpec { since: 39, name: "remote_workspace_grant_revoke", columns: &["owner_id","grant_id","evidence_hash","recorded_ms"] },
+    TableSpec { since: 39, name: "remote_workspace_claim", columns: &["owner_id","grant_id","sequence","ordinal","chunk_no","chunk_hash","bytes","recorded_ms"] },
+    TableSpec { since: 39, name: "remote_workspace_claim_end", columns: &["owner_id","grant_id","sequence","outcome","evidence_hash","recorded_ms"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -669,6 +675,34 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (38, "trigger", "workspace_receive_end_no_update"),
     (38, "trigger", "workspace_receive_end_no_delete"),
     (38, "trigger", "workspace_receive_release_clock"),
+    (39, "table", "node_pairing_challenge"),
+    (39, "table", "node_pairing_decision"),
+    (39, "trigger", "node_pairing_challenge_birth"),
+    (39, "trigger", "node_pairing_decision_birth"),
+    (39, "table", "remote_workspace_grant"),
+    (39, "table", "remote_workspace_grant_revoke"),
+    (39, "table", "remote_workspace_claim"),
+    (39, "table", "remote_workspace_claim_end"),
+    (39, "view", "remote_workspace_grant_live"),
+    (39, "trigger", "remote_workspace_grant_birth"),
+    (39, "trigger", "remote_workspace_claim_birth"),
+    (39, "trigger", "remote_workspace_grant_revoke_birth"),
+    (39, "trigger", "remote_workspace_claim_end_birth"),
+    (39, "trigger", "node_grant_revoke_clock"),
+    (39, "trigger", "node_pairing_challenge_no_update"),
+    (39, "trigger", "node_pairing_challenge_no_delete"),
+    (39, "trigger", "node_pairing_decision_no_update"),
+    (39, "trigger", "node_pairing_decision_no_delete"),
+    (39, "trigger", "remote_workspace_grant_no_update"),
+    (39, "trigger", "remote_workspace_grant_no_delete"),
+    (39, "trigger", "remote_workspace_grant_revoke_no_update"),
+    (39, "trigger", "remote_workspace_grant_revoke_no_delete"),
+    (39, "trigger", "remote_workspace_claim_no_update"),
+    (39, "trigger", "remote_workspace_claim_no_delete"),
+    (39, "trigger", "remote_workspace_claim_end_no_update"),
+    (39, "trigger", "remote_workspace_claim_end_no_delete"),
+    (39, "trigger", "remote_claim_snapshot_release_guard"),
+    (39, "trigger", "remote_claim_receive_end_guard"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

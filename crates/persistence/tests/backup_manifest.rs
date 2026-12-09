@@ -7,7 +7,7 @@ fn receipt(bytes: &[u8]) -> CiphertextReceipt {
     CiphertextReceipt { bytes: bytes.len() as u64, sha256: Sha256::digest(bytes).into() }
 }
 fn fixture() -> Result<BackupManifest, ManifestError> {
-    BackupManifest::new(38, receipt(b"synthetic snapshot"), CasInventory::Included(receipt(b"synthetic CAS")))
+    BackupManifest::new(39, receipt(b"synthetic snapshot"), CasInventory::Included(receipt(b"synthetic CAS")))
 }
 #[test]
 fn roundtrip_and_payload_sum() -> TestResult {
@@ -16,7 +16,7 @@ fn roundtrip_and_payload_sum() -> TestResult {
     let decoded = BackupManifest::parse_lab_json(&encoded)?;
     assert_eq!(manifest, decoded);
     assert_eq!(decoded.to_lab_json()?, encoded);
-    assert_eq!(decoded.sqlite_schema(), 38);
+    assert_eq!(decoded.sqlite_schema(), 39);
     assert_eq!(decoded.described_payload_bytes(), 31);
     assert!(!decoded.backup_authorized());
     assert!(!decoded.restore_authorized());
@@ -25,8 +25,8 @@ fn roundtrip_and_payload_sum() -> TestResult {
 #[test]
 fn empty_and_unknown_cas_are_distinct() -> TestResult {
     let db = receipt(b"fixture");
-    assert_eq!(BackupManifest::new(38, db, CasInventory::Unknown), Err(ManifestError::UnknownCas));
-    let empty = BackupManifest::new(38, db, CasInventory::VerifiedEmpty)?;
+    assert_eq!(BackupManifest::new(39, db, CasInventory::Unknown), Err(ManifestError::UnknownCas));
+    let empty = BackupManifest::new(39, db, CasInventory::VerifiedEmpty)?;
     assert_eq!(empty.described_payload_bytes(), db.bytes);
     assert_eq!(BackupManifest::parse_lab_json(&empty.to_lab_json()?)?.cas(), CasInventory::VerifiedEmpty);
     assert!(!empty.restore_authorized());
@@ -37,10 +37,10 @@ fn invalid_sizes_and_schema() {
     let db = receipt(b"fixture");
     let zero = receipt(b"");
     let huge = CiphertextReceipt { bytes: u64::MAX, sha256: [0; 32] };
-    assert_eq!(BackupManifest::new(38, zero, CasInventory::VerifiedEmpty), Err(ManifestError::EmptyPayload));
-    assert_eq!(BackupManifest::new(38, db, CasInventory::Included(zero)), Err(ManifestError::EmptyPayload));
-    assert_eq!(BackupManifest::new(38, huge, CasInventory::Included(db)), Err(ManifestError::SizeOverflow));
-    for schema in [-1, 0, 37, 39] {
+    assert_eq!(BackupManifest::new(39, zero, CasInventory::VerifiedEmpty), Err(ManifestError::EmptyPayload));
+    assert_eq!(BackupManifest::new(39, db, CasInventory::Included(zero)), Err(ManifestError::EmptyPayload));
+    assert_eq!(BackupManifest::new(39, huge, CasInventory::Included(db)), Err(ManifestError::SizeOverflow));
+    for schema in [-1, 0, 38, 40] {
         assert_eq!(BackupManifest::new(schema, db, CasInventory::VerifiedEmpty), Err(ManifestError::UnsupportedSchema));
     }
 }
@@ -92,7 +92,7 @@ fn parser_rejects_duplicates_missing_and_malformed() -> TestResult {
 #[test]
 fn parser_revalidates_semantics() -> TestResult {
     let base: Value = serde_json::from_slice(&fixture()?.to_lab_json()?)?;
-    for (field, replacement, expected) in [("version", json!(2), ManifestError::UnsupportedVersion), ("sqlite_schema", json!(37), ManifestError::UnsupportedSchema), ("cas", json!("unknown"), ManifestError::UnknownCas)] {
+    for (field, replacement, expected) in [("version", json!(2), ManifestError::UnsupportedVersion), ("sqlite_schema", json!(38), ManifestError::UnsupportedSchema), ("cas", json!("unknown"), ManifestError::UnknownCas)] {
         let mut value = base.clone(); value[field] = replacement;
         assert_eq!(BackupManifest::parse_lab_json(&serde_json::to_vec(&value)?), Err(expected));
     }

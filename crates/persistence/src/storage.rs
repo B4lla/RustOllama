@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0036_workspace_manifest.sql"),
     include_str!("../migrations/0037_test_managed_lifecycle.sql"),
     include_str!("../migrations/0038_workspace_receive.sql"),
+    include_str!("../migrations/0039_node_workspace_authority.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 const DATABASE: &str = "state.sqlite3";
@@ -421,6 +422,7 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         (36, include_str!("../queries/workspace_manifest_integrity.sql")),
         (37, include_str!("../queries/test_managed_lifecycle_integrity.sql")),
         (38, include_str!("../queries/workspace_receive_integrity.sql")),
+        (39, include_str!("../queries/node_workspace_authority_integrity.sql")),
     ] {
         if version >= since {
             let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;

@@ -44,6 +44,7 @@ mod connector_call;
 mod context_toolset;
 mod provider_metadata;
 mod node_metadata;
+mod node_authority;
 mod delegation_metadata;
 mod delegation_admission;
 mod delegation_lifecycle;
@@ -97,6 +98,7 @@ pub use context_toolset::{ContextTool,ContextToolset,ContextToolSchema,Connector
 pub use connector_call::ConnectorCallSpec;
 pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
 pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};
+pub use node_authority::{PairingChallenge,PairingReview,PairingOutcome,PairingRecord,RemoteWorkspaceDirection,RemoteWorkspaceGrantDraft,RemoteWorkspaceGrant,RemoteWorkspacePeer,RemoteWorkspaceClaim,RemoteWorkspaceClaimOutcome,RemoteWorkspaceGrantStatus};
 pub use node_metadata::{NodeKey,MemoryDomainKind,CapacityObservation,MemoryDomain,NodeDeviceKind,NodeDevice,InventoryDraft,InventoryRecord,ResourceKind,ResourceReservation,ResourceRecord,ResourcePage};
 pub use delegation_admission::{DelegationFence,AgentPlacement,PlacementMode,PlacementChoice,DelegationAttemptKey,DelegationReadiness};
 pub use delegation_lifecycle::{AgentStop,DelegatedResultDraft,DelegatedResultContent};

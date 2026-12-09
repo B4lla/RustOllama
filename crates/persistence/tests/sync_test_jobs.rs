@@ -463,3 +463,145 @@ async fn wire_manifest_offer_and_parts_bind_exact_receive_plan()->TestResult{
     assert!(db.describe_workspace_receive(UID,&p,&s,&root,limits,plan.digest,111).await.is_err());
     db.close().await;Ok(())
 }
+
+fn challenge(id:&str,node:&str,epoch:u64,spki:[u8;32],nonce:[u8;32],now:u64)->PairingChallenge{
+    PairingChallenge{id:id.into(),node_id:node.into(),expected_epoch:epoch,spki_hash:spki,challenge_hash:nonce,created_ms:now,expires_ms:now+50}
+}
+fn pairing_review(c:&PairingChallenge)->PairingReview{PairingReview{actor_ref:"local-review".into(),presented_spki:c.spki_hash,presented_challenge:c.challenge_hash,evidence_hash:H,verified_out_of_band:true}}
+#[tokio::test]
+async fn durable_pairing_mismatch_consumes_challenge_and_rotation_requires_new_key()->TestResult{
+    let (dir,mut db,_,_)=fixture().await?;
+    let a=challenge("pair-a","node",0,[8;32],[9;32],102);
+    db.begin_node_pairing(UID,&a).await?;
+    assert!(db.begin_node_pairing(UID,&challenge("pair-b","node",0,[8;32],[10;32],103)).await.is_err());
+    let mut bad=pairing_review(&a);bad.presented_challenge=[10;32];
+    assert_eq!(db.complete_node_pairing(UID,&a,&bad,103,300).await?,PairingOutcome::Rejected);
+    assert!(db.complete_node_pairing(UID,&a,&pairing_review(&a),104,300).await.is_err());
+    let b=challenge("pair-b","node",0,[8;32],[10;32],104);db.begin_node_pairing(UID,&b).await?;
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert_eq!(db.read_node_pairing(UID,&b.id).await?.outcome,PairingOutcome::Pending);
+    assert!(db.read_node_pairing(UID+1,&b.id).await.is_err());
+    let node=NodeKey{id:"node".into(),epoch:1};
+    assert_eq!(db.complete_node_pairing(UID,&b,&pairing_review(&b),105,300).await?,PairingOutcome::Confirmed(node.clone()));
+    assert!(db.begin_node_pairing(UID,&challenge("pair-c","node",1,[11;32],[12;32],106)).await.is_err());
+    db.revoke_node_epoch(UID,&node,106).await?;
+    assert!(db.begin_node_pairing(UID,&challenge("pair-c","node",1,[8;32],[12;32],107)).await.is_err());
+    let c=challenge("pair-c","node",1,[11;32],[12;32],107);db.begin_node_pairing(UID,&c).await?;
+    assert_eq!(db.complete_node_pairing(UID,&c,&pairing_review(&c),108,300).await?,PairingOutcome::Confirmed(NodeKey{id:"node".into(),epoch:2}));
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn pairing_expiry_cancel_and_rate_limit_are_durable()->TestResult{
+    let (dir,mut db,_,_)=fixture().await?;
+    for i in 0..4u8{
+        let at=102+u64::from(i)*100;let c=challenge(&format!("pair-{i}"),"node",0,[8;32],[i+1;32],at);
+        db.begin_node_pairing(UID,&c).await?;
+        if i==0{assert_eq!(db.complete_node_pairing(UID,&c,&pairing_review(&c),c.expires_ms,999).await?,PairingOutcome::Expired);}
+        else{db.cancel_node_pairing(UID,&c,"review",H,at+1).await?;}
+    }
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    assert!(db.begin_node_pairing(UID,&challenge("pair-4","node",0,[8;32],[5;32],500)).await.is_err());
+    assert!(db.begin_node_pairing(UID,&challenge("pair-4","node",0,[8;32],[5;32],400)).await.is_err());
+    let c=challenge("pair-4","node",0,[8;32],[5;32],3_600_500);db.begin_node_pairing(UID,&c).await?;
+    db.cancel_node_pairing(UID,&c,"review",H,3_600_501).await?;
+    db.close().await;Ok(())
+}
+async fn authority_fixture()->std::result::Result<(tempfile::TempDir,Instance,ProjectId,SnapshotDraft,WorkspaceRootFence,WorkspaceReceiveLimits,WorkspaceReceivePlan,RemoteWorkspacePeer),Box<dyn Error>>{
+    let (dir,mut db,w,p)=fixture().await?;let root=root_fence(&mut db,&p).await?;let ml=manifest_limits();
+    let a=physical_file(&mut db,&w,"a.rs","file-a",b"abcdefg",103).await?;
+    let head=db.workspace_revision_head(UID,&w).await?.ok_or(StoreError::Integrity)?;
+    let m=db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r2",false,"m2",&[a],104,ml,manifest_cas_limits()).await?;
+    let c=challenge("pair","node",0,[8;32],[9;32],105);db.begin_node_pairing(UID,&c).await?;
+    let PairingOutcome::Confirmed(node)=db.complete_node_pairing(UID,&c,&pairing_review(&c),106,300).await? else{return Err(StoreError::Integrity.into());};
+    let mut s=snapshot(&w,&node);s.revision="r2".into();s.bytes=m.total_bytes;s.acquired_ms=107;
+    db.record_snapshot_lease(UID,&s).await?;
+    let limits=WorkspaceReceiveLimits{chunk_bytes:3,max_chunks:16,manifest:ml};
+    let plan=db.begin_workspace_receive(UID,&p,&s,&root,&[],limits,108).await?;
+    let peer=RemoteWorkspacePeer{node,spki_hash:[8;32],channel_hash:[11;32]};
+    Ok((dir,db,p,s,root,limits,plan,peer))
+}
+fn grant_draft(id:&str,peer:&RemoteWorkspacePeer,direction:RemoteWorkspaceDirection)->RemoteWorkspaceGrantDraft{
+    RemoteWorkspaceGrantDraft{id:id.into(),direction,channel_hash:peer.channel_hash,approval_hash:H,actor_ref:"review".into(),max_calls:2,max_bytes:6,expires_ms:145}
+}
+#[tokio::test]
+async fn remote_grants_bind_peer_plan_budget_slots_and_preflight_export()->TestResult{
+    let (_dir,mut db,p,s,root,limits,plan,peer)=authority_fixture().await?;
+    let d=grant_draft("grant",&peer,RemoteWorkspaceDirection::Export);
+    assert!(db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,H,&d,109).await.is_err());
+    let g=db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d,109).await?;
+    let bytes=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,110).await?;
+    let claim=RemoteWorkspaceClaim{sequence:1,ordinal:1,index:0,chunk_hash:bytes.hash,bytes:3};
+    assert!(db.read_claimed_workspace_chunk(UID,&g,&peer,&claim,&s,&root,limits,110).await.is_err());
+    let mut wrong=peer.clone();wrong.spki_hash=[4;32];assert!(db.claim_remote_workspace(UID,&g,&wrong,&claim,110).await.is_err());
+    wrong=peer.clone();wrong.channel_hash=[4;32];assert!(db.claim_remote_workspace(UID,&g,&wrong,&claim,110).await.is_err());
+    let mut invalid=claim.clone();invalid.index=9;assert!(db.claim_remote_workspace(UID,&g,&peer,&invalid,110).await.is_err());
+    let mut invalid=claim.clone();invalid.sequence=2;assert!(db.claim_remote_workspace(UID,&g,&peer,&invalid,110).await.is_err());
+    db.claim_remote_workspace(UID,&g,&peer,&claim,110).await?;
+    assert!(db.claim_remote_workspace(UID,&g,&peer,&claim,110).await.is_err());
+    assert_eq!(db.read_claimed_workspace_chunk(UID,&g,&peer,&claim,&s,&root,limits,110).await?.bytes(),b"abc");
+    assert!(db.record_snapshot_release(UID,&s,H,111).await.is_err());
+    db.reconcile_remote_workspace_claim(UID,&g,&claim,RemoteWorkspaceClaimOutcome::Completed,H,111).await?;
+    assert!(db.read_claimed_workspace_chunk(UID,&g,&peer,&claim,&s,&root,limits,111).await.is_err());
+    let mut duplicate=claim.clone();duplicate.sequence=2;
+    assert!(db.claim_remote_workspace(UID,&g,&peer,&duplicate,112).await.is_err());
+    let bytes=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,1,112).await?;
+    let second=RemoteWorkspaceClaim{sequence:2,ordinal:1,index:1,chunk_hash:bytes.hash,bytes:3};
+    db.claim_remote_workspace(UID,&g,&peer,&second,112).await?;
+    db.reconcile_remote_workspace_claim(UID,&g,&second,RemoteWorkspaceClaimOutcome::Completed,H,113).await?;
+    let st=db.remote_workspace_grant_status(UID,"grant",113).await?;
+    assert_eq!((st.used_calls,st.used_bytes,st.usable),(2,6,false));assert!(st.unresolved.is_none());
+    db.close().await;Ok(())
+}
+#[tokio::test]
+async fn stage_claim_revocation_and_restart_preserve_uncertain_effects()->TestResult{
+    let (dir,mut db,p,s,root,limits,plan,mut peer)=authority_fixture().await?;
+    let d=grant_draft("stage",&peer,RemoteWorkspaceDirection::Stage);
+    let g=db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d,109).await?;
+    let bytes=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,110).await?;
+    let claim=RemoteWorkspaceClaim{sequence:1,ordinal:1,index:0,chunk_hash:bytes.hash,bytes:3};
+    let mut invalid=claim.clone();invalid.ordinal=0;assert!(db.claim_remote_workspace(UID,&g,&peer,&invalid,110).await.is_err());
+    db.claim_remote_workspace(UID,&g,&peer,&claim,110).await?;
+    assert!(db.reconcile_remote_workspace_claim(UID,&g,&claim,RemoteWorkspaceClaimOutcome::Completed,H,110).await.is_err());
+    assert!(db.stage_claimed_workspace_chunk(UID,&g,&peer,&claim,&s,&root,limits,b"bad",110,manifest_cas_limits()).await.is_err());
+    assert!(db.stage_claimed_workspace_chunk(UID,&g,&peer,&claim,&s,&root,limits,bytes.bytes(),110,manifest_cas_limits()).await?);
+    db.revoke_remote_workspace_grant(UID,&g,H,111).await?;
+    assert!(db.stage_claimed_workspace_chunk(UID,&g,&peer,&claim,&s,&root,limits,bytes.bytes(),111,manifest_cas_limits()).await.is_err());
+    db.close().await;let mut db=Instance::open(dir.path()).await?;
+    let st=db.remote_workspace_grant_status(UID,"stage",112).await?;
+    assert_eq!(st.grant,g);assert_eq!(st.unresolved,Some(claim.clone()));assert!(!st.usable);
+    assert!(db.remote_workspace_grant_status(UID+1,"stage",112).await.is_err());
+    peer.channel_hash=[12;32];let d2=grant_draft("stage2",&peer,RemoteWorkspaceDirection::Stage);
+    assert!(db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d2,112).await.is_err());
+    assert!(db.record_snapshot_release(UID,&s,H,112).await.is_err());
+    assert_eq!(db.resume_workspace_receive(UID,&p,&s,&root,limits,plan.digest,112).await?.received_chunks,1);
+    db.reconcile_remote_workspace_claim(UID,&st.grant,&claim,RemoteWorkspaceClaimOutcome::Completed,H,113).await?;
+    let g2=db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d2,114).await?;
+    db.revoke_node_epoch(UID,&s.node,115).await?;
+    assert!(db.claim_remote_workspace(UID,&g2,&peer,&claim,115).await.is_err());
+    assert!(!db.remote_workspace_grant_status(UID,"stage2",116).await?.usable);
+    assert!(db.list_snapshot_leases(UID,&s.workspace,None,10).await?.records[0].released_ms.is_none());
+    db.record_snapshot_release(UID,&s,H,116).await?;
+    db.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn expired_workspace_grant_never_releases_pending_or_reuses_nonce()->TestResult{
+    let (_dir,mut db,p,s,root,limits,plan,peer)=authority_fixture().await?;
+    let mut d=grant_draft("grant",&peer,RemoteWorkspaceDirection::Export);d.expires_ms=112;
+    let g=db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d,109).await?;
+    let c=db.read_workspace_receive_chunk(UID,&p,&s,&root,limits,plan.digest,1,0,110).await?;
+    let claim=RemoteWorkspaceClaim{sequence:1,ordinal:1,index:0,chunk_hash:c.hash,bytes:3};
+    db.claim_remote_workspace(UID,&g,&peer,&claim,110).await?;
+    assert!(db.validate_remote_workspace_claim(UID,&g,&peer,&claim,112).await.is_err());
+    assert!(db.remote_workspace_grant_status(UID,"grant",109).await.is_err());
+    let st=db.remote_workspace_grant_status(UID,"grant",112).await?;assert!(!st.usable);assert_eq!(st.unresolved,Some(claim.clone()));
+    let mut d2=grant_draft("grant2",&peer,RemoteWorkspaceDirection::Export);d2.channel_hash=[13;32];
+    assert!(db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d2,112).await.is_err());
+    db.reconcile_remote_workspace_claim(UID,&g,&claim,RemoteWorkspaceClaimOutcome::Failed,H,113).await?;
+    d2.channel_hash=peer.channel_hash;
+    assert!(db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d2,114).await.is_err());
+    d2.channel_hash=[13;32];
+    let new=db.issue_remote_workspace_grant(UID,&p,&s,&root,limits,plan.digest,&d2,114).await?;
+    assert!(db.claim_remote_workspace(UID,&new,&peer,&claim,115).await.is_err());
+    db.close().await;Ok(())
+}

@@ -1,8 +1,10 @@
 # Plataforma de IA local y agentes en Rust
 
-**Entrega 0.0.84 · protocolo y control de flujo de nodos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
+**Entrega 0.0.85 · identidad y permisos remotos persistentes, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
 ## Qué se ha hecho
+
+- 0.0.85 F19/F19e/F12a base: v39 challenge y decisión de pairing durable con caducidad/rate limit, epoch y recibo atómicos, grants de workspace scoped por snapshot/job/plan/nodo/canal/dirección, presupuesto, claims secuenciales y reconciliación persistente; wrappers de lectura y staging CAS v38, revocación y guard de release ante claims inciertos. Seis tests escritos, no ejecutados; ADR-087. Sin PKI, mTLS, autenticación efectiva, vault ni proxy de credenciales.
 
 - 0.0.84 F19/F19a/F19c/F23: perfil protobuf workspace v1.0, negociación de capabilities/cotas, frames acotados antes de allocation, fence de sesión/lease/grant declarado y plan, secuencias independientes, offer/need/ACK/cancel/finish y manifest assembler, slots exactos, source descriptor CAS v38, créditos de control separados y scheduler bulk, adapter Node Agent con claim exclusivo de lease y cleanup explícito. 13 tests escritos, no ejecutados; ADR-086. No gRPC/mTLS, bootstrap remoto ni red real.
 
