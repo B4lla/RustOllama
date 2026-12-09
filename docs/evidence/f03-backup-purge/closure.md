@@ -8,4 +8,4 @@ cargo test --locked -p ai-model-store --features encrypted-backup-lab --test sto
 cargo test --locked -p ai-model-store --features remote-worker-lab,encrypted-backup-lab
 ```
 
-2 Rust escritas, no ejecutadas: purge archivo/hold/confirm/receipt/reopen y cápsula wrong key/tamper/restore. Pendiente simulación crash antes/después de cada unlink/receipt, unknown file, hardlinks/reparse, lock Windows, dependientes activos/archivados, cancelación, rollback de registros, ACL, formato crypto interoperable y memoria, custodia de recuperación y UI/CLI. No afirmar secure erase, revocación ni cierre F03.
+3 Rust escritas, no ejecutadas: purge archivo/hold/confirm/intent cancelado/unlink simulado/reopen/unknown file/receipt, cápsula wrong key/tamper/restore, parser CLI. Pendiente crash real antes/después de cada unlink/receipt, hardlinks/reparse, lock Windows, dependientes activos/archivados, cancelación, rollback de registros, ACL, formato crypto interoperable y memoria, custodia de recuperación y UI/CLI de cápsulas. No afirmar secure erase, revocación ni cierre F03.

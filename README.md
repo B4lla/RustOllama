@@ -4,7 +4,7 @@
 
 ## Qué se ha hecho
 
-- **ADR-085, F03 laboratorio sin ejecución:** purga explícita y recuperable de backups archivados con dependencias protegidas e historial conservado; cápsula cifrada de recuperación de clave. No revocación, secure erase ni CLI. Ver `docs/evidence/f03-backup-purge/closure.md`.
+- **ADR-085, F03 laboratorio sin ejecución:** purga explícita y recuperable de backups archivados con dependencias protegidas e historial conservado; cápsula cifrada de recuperación de clave. CLI de purga con confirmación exacta; sin revocación, secure erase ni CLI de cápsulas. Ver `docs/evidence/f03-backup-purge/closure.md`.
 
 - **ADR-084, F03 laboratorio sin ejecución:** daemon Linux opt-in Secret Service, CLI compartida Windows/Linux, rotación reversible de backups verificados y revisión de dependencias de claves. No purge ni revocación. Ver `docs/evidence/f03-backup-rotation/closure.md`.
 

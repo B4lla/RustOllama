@@ -1852,7 +1852,22 @@ mod shared_cas_tests{
         assert!(plan.total_bytes>0);
         let before=journal.view()?;
         assert!(manager.purge_archived_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&plan,&mut broker,&[],at,false,|_,_|true).is_err());
-        let receipt=manager.purge_archived_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&plan,&mut broker,&[],at,true,|_,_|true)?;
+        // Stop immediately after the intent is written, before unlink.
+        let intent=mr.path().join(format!("purge-{}.json",plan.run_id));
+        let result=manager.purge_archived_backup(&cas,&journal,parent.path(),scratch.path(),&p,&review,&plan,&mut broker,&[],at,true,|_,_|!intent.exists());
+        assert!(matches!(result,Err(Error::Cancelled)));
+        assert_eq!(manager.pending_backup_purge()?,Some(plan.clone()));
+        assert!(matches!(manager.review_retention(&cas,&journal,parent.path(),scratch.path(),&p,&mut broker,&[],at,|_,_|true),Err(Error::Busy)));
+        // Simulate one completed unlink followed by an interrupted process.
+        let archived=parent.path().join(format!("retired-{}",plan.run_id));
+        let first=plan.files.iter().find(|f|f.name.starts_with("object-")).ok_or("object")?;
+        fs::remove_file(archived.join(&first.name))?;
+        fs::write(archived.join("unknown"),b"must preserve")?;
+        drop(manager);let manager=BackupManager::open(mr.path())?;
+        assert!(manager.resume_backup_purge(&cas,&journal,parent.path(),scratch.path(),&p,&plan,at,true,|_,_|true).is_err());
+        assert!(archived.join("unknown").exists());
+        fs::remove_file(archived.join("unknown"))?;
+        let receipt=manager.resume_backup_purge(&cas,&journal,parent.path(),scratch.path(),&p,&plan,at,true,|_,_|true)?;
         assert!(!receipt.secure_erasure_claimed);assert_eq!(journal.view()?,before);
         assert!(!parent.path().join(format!("retired-{}",plan.run_id)).exists());
         drop(manager);let manager=BackupManager::open(mr.path())?;
@@ -1876,6 +1891,7 @@ mod shared_cas_tests{
         assert!(key.export_recovery_capsule(capsule.path(),&key,true).is_err());
         let receipt=key.export_recovery_capsule(capsule.path(),&wrap,true)?;
         drop(key);
+        let receipt:ai_model_store::shared::KeyRecoveryReceipt=serde_json::from_slice(&serde_json::to_vec(&receipt)?)?;
         assert!(!receipt.key_material_exposed);
         assert!(BackupKey::recover_capsule(capsule.path(),&wrong,&receipt,true).is_err());
         let recovered=BackupKey::recover_capsule(capsule.path(),&wrap,&receipt,true)?;

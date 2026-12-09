@@ -3,7 +3,8 @@
 //! or automatic key deletion. Host must keep wrapping key independently.
 use super::*;
 const CAPSULE:&str="recovery.enc";
-#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRecoveryReceipt{
     pub key_id:String,pub wrapping_key_id:String,pub capsule_sha256:String,pub encrypted_bytes:u64,
     pub key_material_exposed:bool,

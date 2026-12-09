@@ -16,13 +16,16 @@ const HELP:&str="Windows/Linux CAS backup laboratory (disposable/private CAS onl
   ai-daemon lab-cas-backup-retention <cas> <manager> <journal> <parent> <scratch> [hold-bundle-id ...]
   ai-daemon lab-cas-backup-archive <cas> <manager> <journal> <parent> <scratch> <bundle-id> <review-sha> <reviewed-ms> --confirm [hold-bundle-id ...]
   ai-daemon lab-cas-backup-reactivate <cas> <manager> <journal> <parent> <scratch> <bundle-id> <review-sha> <reviewed-ms> --confirm [hold-bundle-id ...]
+  ai-daemon lab-cas-backup-purge-preview <cas> <manager> <journal> <parent> <scratch> <bundle-id> <review-sha> <reviewed-ms> [hold-bundle-id ...]
+  ai-daemon lab-cas-backup-purge <cas> <manager> <journal> <parent> <scratch> <bundle-id> <review-sha> <reviewed-ms> <purge-plan-sha> --confirm-purge [hold-bundle-id ...]
+  ai-daemon lab-cas-backup-purge-resume <cas> <manager> <journal> <parent> <scratch> <purge-plan-sha> --confirm-purge
   ai-daemon lab-cas-key-dependencies <cas> <manager> <journal> <parent> <scratch> <key-id>
   ai-daemon lab-cas-backup-step <cas> <manager> <journal> <parent> <scratch> <full|base-run-id> --confirm
   ai-daemon lab-cas-backup-recover <cas> <manager> <journal> <parent> <scratch> --confirm
   ai-daemon lab-cas-backup-fail <cas> <manager> <journal> <parent> <scratch> <expected-run-id> --confirm
   ai-daemon lab-serve-cas-backups <cas> <manager> <journal> <parent> <scratch> --confirm
   All roots must already exist, be distinct and have operator-verified private ACLs.
-  Foreground service uses full backups only, stops on any error or unresolved claim.
+  Foreground service uses full backups only, stops on any error or unresolved claim.\n  Purge irreversibly removes a reviewed archived encrypted bundle; no secure erasure or key deletion.
   Keys are stored in the current user's native credential store (Windows Credential Manager or Linux Secret Service). No export or delete.
 ";
 const POLL:Duration=Duration::from_secs(30);
@@ -114,6 +117,7 @@ fn mode(a:&OsString)->Result<ManagedBackupMode>{
 enum Command{
     Configure{expected:String,settings:BackupPolicySettings},Status,Step(ManagedBackupMode),Recover,Fail(String),Serve,
     Retention(Vec<String>),Rotate{bundle:String,review:String,reviewed_ms:u64,holds:Vec<String>,archive:bool},KeyDependencies(String),
+    Purge{bundle:String,review:String,reviewed_ms:u64,plan:Option<String>,holds:Vec<String>},ResumePurge(String),
 }
 fn holds(args:&[OsString])->Result<Vec<String>>{
     if args.len()>512{return Err(Error::Limit);}
@@ -134,6 +138,18 @@ fn parse(cmd:&str,args:&[OsString])->Result<(Roots,Command)>{
         ("lab-cas-backup-archive"|"lab-cas-backup-reactivate",[bundle,review,reviewed,confirm,rest @ ..]) if confirm=="--confirm"=>{
             let bundle=str_arg(bundle)?;let review=str_arg(review)?;ascii_id(bundle)?;ascii_id(review)?;
             Command::Rotate{bundle:bundle.into(),review:review.into(),reviewed_ms:num(reviewed)?,holds:holds(rest)?,archive:cmd=="lab-cas-backup-archive"}
+        },
+        ("lab-cas-backup-purge-preview",[bundle,review,reviewed,rest @ ..])=>{
+            let bundle=str_arg(bundle)?;let review=str_arg(review)?;ascii_id(bundle)?;ascii_id(review)?;
+            Command::Purge{bundle:bundle.into(),review:review.into(),reviewed_ms:num(reviewed)?,plan:None,holds:holds(rest)?}
+        },
+        ("lab-cas-backup-purge",[bundle,review,reviewed,plan,confirm,rest @ ..]) if confirm=="--confirm-purge"=>{
+            let bundle=str_arg(bundle)?;let review=str_arg(review)?;let plan=str_arg(plan)?;
+            ascii_id(bundle)?;ascii_id(review)?;ascii_id(plan)?;
+            Command::Purge{bundle:bundle.into(),review:review.into(),reviewed_ms:num(reviewed)?,plan:Some(plan.into()),holds:holds(rest)?}
+        },
+        ("lab-cas-backup-purge-resume",[plan,confirm]) if confirm=="--confirm-purge"=>{
+            let plan=str_arg(plan)?;ascii_id(plan)?;Command::ResumePurge(plan.into())
         },
         ("lab-cas-key-dependencies",[id])=>{let id=str_arg(id)?;ascii_id(id)?;Command::KeyDependencies(id.into())},
         ("lab-cas-backup-step",[m,c]) if c=="--confirm"=>Command::Step(mode(m)?),
@@ -195,6 +211,10 @@ async fn action(roots:Roots,cmd:Command,stop:Arc<AtomicBool>)->Result<()>{
                     let due=manager.due(&cas,&journal,&roots.parent,&roots.scratch,&p,now()?);
                     match due{
                         Ok(d)=>println!("cas_backup_policy={} revision={} due={d:?} runs={}",p.policy_sha256,p.revision,v.runs.len()),
+                        Err(Error::Busy) if manager.pending_backup_purge()?.is_some()=>{
+                            let pending=manager.pending_backup_purge()?.ok_or(Error::Integrity)?;
+                            println!("cas_backup_policy={} pending_purge={} run={} bundle={}",p.policy_sha256,pending.plan_sha256,pending.run_id,pending.bundle_id);
+                        },
                         Err(Error::Busy) if v.active.is_some()=>println!("cas_backup_policy={} pending_reconciliation=true",p.policy_sha256),
                         Err(e)=>return Err(e),
                     }
@@ -205,6 +225,7 @@ async fn action(roots:Roots,cmd:Command,stop:Arc<AtomicBool>)->Result<()>{
                     println!("review={} reviewed_ms={} active={} archived={}",review.review_sha256,review.reviewed_ms,review.verified_bundles,review.archived_bundles.len());
                     for id in &review.plan.candidates{println!("candidate={id}");}
                     for id in &review.archived_bundles{println!("archived={id}");}
+                    for id in &review.purged_bundles{println!("purged={id}");}
                 },
                 Command::Rotate{bundle,review,reviewed_ms,holds,archive}=>{
                     let p=require_policy(&manager)?;let mut broker=OsBroker;
@@ -219,6 +240,32 @@ async fn action(roots:Roots,cmd:Command,stop:Arc<AtomicBool>)->Result<()>{
                         manager.reactivate_backup(&cas,&journal,&roots.parent,&roots.scratch,&p,&fresh,&bundle,&mut broker,&holds,true,|_,_|!stop.load(Ordering::Acquire))?
                     };
                     println!("bundle={} archived={} physical_deletion=false",receipt.bundle_id,receipt.archived);
+                },
+                Command::Purge{bundle,review,reviewed_ms,plan,holds}=>{
+                    let p=require_policy(&manager)?;let mut broker=OsBroker;
+                    let current=now()?;
+                    if reviewed_ms>current||current-reviewed_ms>300_000{return Err(Error::Stale);}
+                    let fresh=manager.review_retention(&cas,&journal,&roots.parent,&roots.scratch,&p,&mut broker,&holds,reviewed_ms,|_,_|!stop.load(Ordering::Acquire))?;
+                    if fresh.review_sha256!=review{return Err(Error::Stale);}
+                    let preview=manager.preview_backup_purge(&cas,&journal,&roots.parent,&roots.scratch,&p,&fresh,&bundle,&mut broker,&holds,|_,_|!stop.load(Ordering::Acquire))?;
+                    if let Some(expected)=plan{
+                        if preview.plan_sha256!=expected{return Err(Error::Stale);}
+                        check_stop(&stop)?;
+                        let at=now()?;
+                        if at<reviewed_ms||at-reviewed_ms>300_000{return Err(Error::Stale);}
+                        let receipt=manager.purge_archived_backup(&cas,&journal,&roots.parent,&roots.scratch,&p,&fresh,&preview,&mut broker,&holds,at,true,|_,_|!stop.load(Ordering::Acquire))?;
+                        println!("purged_run={} receipt={} secure_erasure=false",receipt.run_id,receipt.receipt_sha256);
+                    }else{
+                        println!("purge_preview={} bundle={} files={} bytes={} irreversible=true",preview.plan_sha256,preview.bundle_id,preview.files.len(),preview.total_bytes);
+                    }
+                },
+                Command::ResumePurge(expected)=>{
+                    let p=require_policy(&manager)?;
+                    let plan=manager.pending_backup_purge()?.ok_or(Error::Missing)?;
+                    if plan.plan_sha256!=expected{return Err(Error::Stale);}
+                    check_stop(&stop)?;
+                    let receipt=manager.resume_backup_purge(&cas,&journal,&roots.parent,&roots.scratch,&p,&plan,now()?,true,|_,_|!stop.load(Ordering::Acquire))?;
+                    println!("purged_run={} receipt={} secure_erasure=false",receipt.run_id,receipt.receipt_sha256);
                 },
                 Command::KeyDependencies(id)=>{
                     let p=require_policy(&manager)?;
@@ -254,7 +301,7 @@ pub(crate) async fn run(args:&[OsString])->std::result::Result<bool,Box<dyn std:
         let id=tokio::task::spawn_blocking(create_key).await??;
         println!("cas_backup_key_id={id}");return Ok(true);
     }
-    if !matches!(cmd,"lab-cas-backup-configure"|"lab-cas-backup-status"|"lab-cas-backup-step"|"lab-cas-backup-recover"|"lab-cas-backup-fail"|"lab-serve-cas-backups"|"lab-cas-backup-retention"|"lab-cas-backup-archive"|"lab-cas-backup-reactivate"|"lab-cas-key-dependencies"){return Ok(false);}
+    if !matches!(cmd,"lab-cas-backup-configure"|"lab-cas-backup-status"|"lab-cas-backup-step"|"lab-cas-backup-recover"|"lab-cas-backup-fail"|"lab-serve-cas-backups"|"lab-cas-backup-retention"|"lab-cas-backup-archive"|"lab-cas-backup-reactivate"|"lab-cas-key-dependencies"|"lab-cas-backup-purge-preview"|"lab-cas-backup-purge"|"lab-cas-backup-purge-resume"){return Ok(false);}
     let (roots,command)=parse(cmd,&args[1..])?;
     let mut signals=StopSignals::register()?;
     let stop=Arc::new(AtomicBool::new(false));let worker_stop=Arc::clone(&stop);
@@ -293,6 +340,18 @@ mod tests{
         a.push("--confirm".into());
         assert!(matches!(parse("lab-cas-backup-archive",&a)?.1,Command::Rotate{archive:true,..}));
         a.push("../bad".into());assert!(parse("lab-cas-backup-reactivate",&a).is_err());Ok(())
+    }
+    #[test]
+    fn purge_commands_require_exact_hash_and_confirmation()->Result<()>{
+        let mut a=dirs();a.push("a".repeat(64).into());a.push("b".repeat(64).into());a.push("1".into());
+        assert!(matches!(parse("lab-cas-backup-purge-preview",&a)?.1,Command::Purge{plan:None,..}));
+        a.push("c".repeat(64).into());
+        assert!(parse("lab-cas-backup-purge",&a).is_err());
+        a.push("--confirm".into());assert!(parse("lab-cas-backup-purge",&a).is_err());
+        a.pop();a.push("--confirm-purge".into());
+        assert!(matches!(parse("lab-cas-backup-purge",&a)?.1,Command::Purge{plan:Some(_),..}));
+        let mut b=dirs();b.push("c".repeat(64).into());assert!(parse("lab-cas-backup-purge-resume",&b).is_err());
+        b.push("--confirm-purge".into());assert!(matches!(parse("lab-cas-backup-purge-resume",&b)?.1,Command::ResumePurge(_)));Ok(())
     }
     #[test]
     fn backup_key_id_and_base_are_not_paths()->Result<()>{

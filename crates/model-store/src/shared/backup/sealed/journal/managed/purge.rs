@@ -197,8 +197,8 @@ impl BackupManager{
             drop(guard);
             if existing(&root.join(LOCK))?.len()!=0{return Err(Error::Integrity);}
             fs::remove_file(root.join(LOCK))?;fs::remove_dir(&root)?;
-            #[cfg(unix)]File::open(parent)?.sync_all()?;
         }
+        #[cfg(unix)]File::open(parent)?.sync_all()?;
         let mut receipt=PurgeReceipt{run_id:plan.run_id.clone(),plan_sha256:plan.plan_sha256.clone(),completed_ms:at,
             receipt_sha256:String::new(),secure_erasure_claimed:false};
         receipt.receipt_sha256=receipt_hash(&receipt)?;
