@@ -156,3 +156,72 @@ fn emits_one_inert_frame_without_filesystem_root_or_permissions() -> io::Result<
     assert!(!failure.status.success() && failure.stdout.is_empty());
     Ok(())
 }
+
+#[test]
+fn preview_uses_current_tab_and_already_verified_bytes() -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+
+    let tmp = tempfile::tempdir()?;
+    let (_, sha) = fixture(tmp.path())?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-cli"))
+        .args(["browser", "session"])
+        .arg(tmp.path())
+        .args(["bundle.json", &sha])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("stdin missing"))?;
+    let mut output = BufReader::new(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("stdout missing"))?,
+    );
+    let mut request = |wire: &str| -> io::Result<Value> {
+        writeln!(input, "{wire}")?;
+        input.flush()?;
+        let mut reply = String::new();
+        output.read_line(&mut reply)?;
+        Ok(serde_json::from_str(&reply)?)
+    };
+    assert_eq!(
+        request(r#"{"op":"open","path":"page.html"}"#)?["data"]["tab"],
+        1
+    );
+    assert_eq!(
+        request(r#"{"op":"navigate","tab":1,"path":"notes.md"}"#)?["ok"],
+        true
+    );
+    fs::remove_file(tmp.path().join("notes.md"))?;
+    let frame = request(r#"{"op":"preview","tab":1,"start":2}"#)?;
+    assert_eq!(
+        frame["data"],
+        json!({"schema":1,"type":"inert_local_source","path":"notes.md",
+            "kind":"markdown_source","total_lines":2,
+            "lines":[{"line":2,"text":"Prueba.","clipped":false}]})
+    );
+    assert_eq!(
+        request(r#"{"op":"preview","tab":1,"start":0}"#)?["error"],
+        "invalid_range"
+    );
+    assert_eq!(
+        request(r#"{"op":"preview","tab":1,"start":2,"path":"page.html"}"#)?["error"],
+        "invalid_request"
+    );
+    assert_eq!(request(r#"{"op":"back","tab":1}"#)?["ok"], true);
+    assert_eq!(
+        request(r#"{"op":"preview","tab":1,"start":1}"#)?["data"]["path"],
+        "page.html"
+    );
+    assert_eq!(request(r#"{"op":"close","tab":1}"#)?["ok"], true);
+    assert_eq!(
+        request(r#"{"op":"preview","tab":1,"start":1}"#)?["error"],
+        "unknown_tab"
+    );
+    drop(input);
+    assert!(child.wait()?.success());
+    Ok(())
+}

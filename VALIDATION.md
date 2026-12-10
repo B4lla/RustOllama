@@ -57,3 +57,12 @@ ejecutó WebView2 en Linux. El workflow Windows compila el host separado con
 el SDK fijado y prueba el frame del CLI; prueba el render con WebView2 sólo
 si el Runtime ya está instalado. No hay claims sobre acceso web, egress
 OS, ejecución de HTML activo ni aceptación del workbench.
+
+## F11 — visor nativo a WebView2
+
+Rust 1.85.1 Linux: 80 pruebas de CLI/tool-broker; la nueva prueba confirma
+que la vista previa corresponde a la pestaña y línea seleccionadas, no
+relee archivos borrados y rechaza rutas adicionales y pestañas cerradas.
+CI Windows ejecuta la carga real de WebView2 desde los controles nativos,
+rechaza un SHA incorrecto, comprueba un solo hijo y exige salida limpia al
+cerrar la tubería. No incluye revisión visual ni egress OS.

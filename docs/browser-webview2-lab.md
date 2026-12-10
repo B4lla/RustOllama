@@ -33,6 +33,35 @@ Un código 4 indica que la limpieza no quedó confirmada. Un código 5 indica
 que el Runtime requerido no estaba instalado. No reutilizar el perfil del
 sistema ni habilitar variaciones `WEBVIEW2_*` para este prototipo.
 
+## Abrir desde el visor de Windows
+
+Tras el build anterior, usa una carpeta de instalación local de confianza
+para el host y sus archivos .NET asociados. Revisa el binario antes de
+obtener el SHA-256; el hash identifica el EXE, no sus DLL adyacentes.
+
+```powershell
+$cli = (Resolve-Path .\target\debug\ai-cli.exe).Path
+$cliSha = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
+$preview = (Resolve-Path -LiteralPath $hostExe).Path
+$previewSha = (Get-FileHash -LiteralPath $preview -Algorithm SHA256).Hash.ToLowerInvariant()
+pwsh -NoLogo -NoProfile -STA -File .\scripts\browser\local-viewer.ps1 `
+  -Cli $cli -CliSha256 $cliSha -Root $root -Manifest bundle.json -ManifestSha256 $sha `
+  -PreviewHost $preview -PreviewHostSha256 $previewSha
+```
+
+Abre un archivo, cambia de página o salta a una búsqueda y pulsa **Ver en
+WebView2**. Se usa la página visible de la sesión verificada, no una nueva
+lectura del disco. Sólo se abre una vista hija. Cerrar el visor señala al
+host que cierre la vista y elimine su perfil temporal; si no se confirma,
+se informa del error. El host sólo recibe el frame validado y detecta el
+fin de la tubería; no acepta comandos adicionales ni navegación.
+
+Prueba automatizada sobre un lote sintético (requiere WebView2 instalado):
+
+```powershell
+.\scripts\validation\f11_browser_gui_smoke.ps1 -PreviewHost $preview
+```
+
 ## Qué se bloquea y qué falta
 
 - Frame UTF-8 acotado y con propiedades exactas; markup creado por el host,

@@ -17,11 +17,13 @@ internal static class Program
             {
                 return RuntimeAvailable() ? 0 : 5;
             }
-            if (args is not [] && args is not ["--verify-frame"] && args is not ["--render-smoke"])
+            bool owned = args is ["--session-preview"] or ["--session-smoke"];
+            if (!owned && args is not [] && args is not ["--verify-frame"] && args is not ["--render-smoke"])
                 return 2;
             if (!Console.IsInputRedirected)
                 throw new InvalidDataException("Supply a reviewed frame through stdin.");
-            var frame = Frame.ReadAsync(Console.OpenStandardInput())
+            using Stream input = Console.OpenStandardInput();
+            var frame = (owned ? Frame.ReadSessionAsync(input) : Frame.ReadAsync(input))
                 .WaitAsync(TimeSpan.FromSeconds(11)).GetAwaiter().GetResult();
             string html = frame.Html();
             if (args is ["--verify-frame"])
@@ -43,7 +45,8 @@ internal static class Program
                 Console.Error.WriteLine("WebView2 Runtime is not available; the host will not install it.");
                 return 5;
             }
-            return RunWindow(html, args is ["--render-smoke"]);
+            Task<int>? owner = owned ? Task.Run(() => input.ReadByte()) : null;
+            return RunWindow(html, args is ["--render-smoke"] or ["--session-smoke"], owner);
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
                                   or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
@@ -61,7 +64,7 @@ internal static class Program
         catch (WebView2RuntimeNotFoundException) { return false; }
     }
 
-    private static int RunWindow(string html, bool smoke)
+    private static int RunWindow(string html, bool smoke, Task<int>? owner)
     {
         string profile = Directory.CreateTempSubdirectory("RustOllama.WebView2.").FullName;
         int browserPid = 0;
@@ -84,6 +87,19 @@ internal static class Program
             using var view = new WebView2 { Dock = DockStyle.Fill, Visible = false, AllowExternalDrop = false };
             form.Controls.Add(view);
             using var watchdog = new System.Windows.Forms.Timer { Interval = 20_000 };
+            using var ownership = new System.Windows.Forms.Timer { Interval = 100 };
+            if (owner is not null)
+            {
+                ownership.Tick += (_, _) =>
+                {
+                    if (!owner.IsCompleted) return;
+                    ownership.Stop();
+                    // This pipe is a lifetime signal only, never a command channel.
+                    result = owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1;
+                    form.Close();
+                };
+                ownership.Start();
+            }
             string stage = "environment";
             watchdog.Tick += (_, _) =>
             {
@@ -93,6 +109,12 @@ internal static class Program
             };
             form.Shown += async (_, _) =>
             {
+                if (owner?.IsCompleted == true)
+                {
+                    result = owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1;
+                    form.Close();
+                    return;
+                }
                 watchdog.Start();
                 try
                 {
@@ -149,12 +171,14 @@ internal static class Program
                         if (permittedId != e.NavigationId) return;
                         watchdog.Stop();
                         rendered = e.IsSuccess && served && core.Source == PreviewUrl;
+                        if (rendered && smoke && owner is not null)
+                            Console.WriteLine("READY: owned WebView2 source rendered");
                         if (rendered && !smoke)
                         {
                             view.Visible = true;
                             result = 0;
                         }
-                        else
+                        else if (!(smoke && rendered && owner is not null))
                         {
                             if (!rendered) Console.Error.WriteLine($"WebView2 local navigation did not complete: {e.WebErrorStatus}.");
                             form.Close();
@@ -172,7 +196,8 @@ internal static class Program
                 }
             };
             Application.Run(form);
-            if (smoke && rendered) result = 0;
+            if (smoke && owner is null && rendered) result = 0;
+            if (smoke && !rendered) result = 1;
         }
         finally
         {

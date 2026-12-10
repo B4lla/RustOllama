@@ -1,4 +1,4 @@
-# Optional graphical laboratory client; not the production workbench or WebView2.
+# Optional graphical laboratory client with a separate opt-in WebView2 preview.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Cli,
@@ -6,6 +6,8 @@ param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string]$ManifestSha256,
+    [string]$PreviewHost,
+    [string]$PreviewHostSha256,
     [switch]$SmokeTest
 )
 Set-StrictMode -Version Latest
@@ -13,7 +15,11 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Inicia el visor con pwsh -NoProfile -STA en Windows.'
 }
+if ([bool]$PreviewHost -ne [bool]$PreviewHostSha256) {
+    throw 'Indica juntos PreviewHost y PreviewHostSha256.'
+}
 Import-Module (Join-Path $PSScriptRoot 'LocalBrowserSession.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'LocalPreviewHost.psm1') -Force
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -25,6 +31,8 @@ $script:tab = $null
 $script:page = 1
 $script:pageSize = 32
 $script:total = 0
+$script:preview = $null
+$script:previewTimer = $null
 
 function Request([hashtable]$request) {
     $reply = Invoke-LocalBrowserRequest $script:session $request
@@ -48,7 +56,21 @@ function Button($bar, [string]$label, [scriptblock]$action) {
     return ,$button
 }
 
+function UpdatePreviewButton {
+    $script:previewButton.Enabled = [bool]$PreviewHost -and $null -ne $script:tab -and $null -eq $script:preview
+}
+
+function OpenPreview {
+    if (-not $script:previewButton.Enabled) { return }
+    $frame = Request @{ op = 'preview'; tab = $script:tab; start = $script:page }
+    $script:preview = Start-LocalPreviewHost -Path $PreviewHost -Sha256 $PreviewHostSha256 -Frame $frame -Smoke:$SmokeTest
+    UpdatePreviewButton
+    $script:status.Text = 'Abriendo una copia de esta página en WebView2.'
+    if (-not $SmokeTest) { $script:previewTimer.Start() }
+}
+
 function RefreshPage {
+    UpdatePreviewButton
     if ($null -eq $script:tab) {
         $script:doc.Text = 'Selecciona un archivo del lote para ver su fuente.'
         $script:status.Text = 'Sin pestañas abiertas. La navegación web no está habilitada.'
@@ -183,7 +205,18 @@ try {
     $script:tabs.AccessibleName = 'Pestaña activa'
     $script:tabs.DisplayMember = 'Caption'
     $script:tabs.DropDownStyle = 'DropDownList'
-    $right.Controls.Add($script:tabs, 0, 1)
+    $tabBar = Control TableLayoutPanel
+    $tabBar.ColumnCount = 2
+    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 65))
+    [void]$tabBar.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 35))
+    $right.Controls.Add($tabBar, 0, 1)
+    $tabBar.Controls.Add($script:tabs, 0, 0)
+    $script:previewButton = Control Button
+    $script:previewButton.Text = 'Ver en WebView2'
+    $script:previewButton.AccessibleName = 'Ver página local en WebView2'
+    $script:previewButton.Visible = [bool]$PreviewHost
+    $script:previewButton.Add_Click({ UiAction { OpenPreview } })
+    $tabBar.Controls.Add($script:previewButton, 1, 0)
     $script:tabs.Add_SelectedIndexChanged({
         if (-not $script:updating -and $null -ne $script:tabs.SelectedItem) {
             UiAction { [void](Request @{op='select';tab=[long]$script:tabs.SelectedItem.Id}); RefreshTabs }
@@ -227,6 +260,20 @@ try {
     $script:status.AccessibleName = 'Estado del visor'
     $script:status.TextAlign = 'MiddleLeft'
     $right.Controls.Add($script:status, 0, 5)
+    $script:previewTimer = New-Object System.Windows.Forms.Timer
+    $script:previewTimer.Interval = 200
+    $script:previewTimer.Add_Tick({
+        UiAction {
+            if ($null -eq $script:preview -or -not $script:preview.HasExited) { return }
+            $script:previewTimer.Stop()
+            $ended = $script:preview
+            $script:preview = $null
+            UpdatePreviewButton
+            $exitCode = Stop-LocalPreviewHost $ended
+            if ($exitCode -eq 0) { RefreshPage }
+            else { $script:status.Text = "No se completó la vista WebView2 (código $exitCode)." }
+        }
+    })
     RefreshTabs
 
     if ($SmokeTest) {
@@ -248,10 +295,40 @@ try {
         RefreshTabs
         if (-not $script:doc.Text.Contains('<script>')) { throw 'Atrás no recuperó la fuente inicial.' }
         Write-Output 'PASS: Rust session and native Windows inert controls'
+        if ($PreviewHost) {
+            # Exercise the same selection and search offset as the GUI.
+            $script:catalog.SelectedIndex = 1
+            MoveSource $false
+            FindSource
+            $script:hits.SelectedIndex = 0
+            OpenPreview
+            if ($null -eq $script:preview -or $script:previewButton.Enabled) {
+                throw 'No se inició una única vista desde la pestaña activa.'
+            }
+            $pidBefore = $script:preview.Id
+            OpenPreview
+            if ($script:preview.Id -ne $pidBefore) { throw 'Se lanzó un segundo host.' }
+            $ready = $script:preview.StandardOutput.ReadLineAsync()
+            if (-not $ready.Wait(27000) -or $ready.Result -cne 'READY: owned WebView2 source rendered') {
+                throw 'El host no confirmó la carga de la página local.'
+            }
+            $ended = $script:preview
+            $script:preview = $null
+            if ((Stop-LocalPreviewHost $ended) -ne 0) { throw 'No se confirmó el cierre del perfil propio.' }
+            Write-Output 'PASS: native viewer to owned WebView2 and profile cleanup'
+        }
     } else {
         [System.Windows.Forms.Application]::Run($script:form)
     }
 } finally {
-    if ($null -ne $script:form) { $script:form.Dispose() }
-    Stop-LocalBrowserSession $script:session
+    try {
+        if ($null -ne $script:previewTimer) { $script:previewTimer.Dispose() }
+        if ($null -ne $script:preview) {
+            $exitCode = Stop-LocalPreviewHost $script:preview
+            if ($exitCode -ne 0) { throw "No se completó el cierre WebView2 (código $exitCode)." }
+        }
+    } finally {
+        if ($null -ne $script:form) { $script:form.Dispose() }
+        Stop-LocalBrowserSession $script:session
+    }
 }

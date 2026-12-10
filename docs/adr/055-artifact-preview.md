@@ -13,3 +13,9 @@ El CLI verifica manifest, tamaño, SHA-256 y ruta regular antes de ofrecer
 comandos JSONL versionados. HTML/CSS/JS sólo como texto. No sustituye el
 host WebView2 ni la integración del Workbench. Ver
 [guía local](../local-source-browser.md).
+
+En el laboratorio Windows, el visor nativo presenta una copia de la página
+activa en el host WebView2 opcional. El productor es la sesión verificada en
+memoria. La tubería tras el frame sólo vincula la vida del hijo a la del
+visor; no ofrece capacidad de ejecutar acciones ni navegar. El Workbench,
+el aislamiento a nivel de OS y el preview activo conservan sus gates.

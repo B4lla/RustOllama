@@ -23,6 +23,20 @@ internal sealed record Frame(string Path, string Kind, int TotalLines, IReadOnly
         return Parse(buffer.AsMemory(0, size));
     }
 
+    // Session transport keeps stdin alive for ownership. Read only the
+    // length-prefixed frame; the caller separately watches for EOF.
+    internal static async Task<Frame> ReadSessionAsync(Stream input)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        byte[] prefix = new byte[4];
+        await input.ReadExactlyAsync(prefix, limit.Token).ConfigureAwait(false);
+        int size = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(prefix);
+        if (size is < 1 or > Limit) throw new InvalidDataException("Invalid bounded preview frame.");
+        byte[] bytes = new byte[size];
+        await input.ReadExactlyAsync(bytes, limit.Token).ConfigureAwait(false);
+        return Parse(bytes);
+    }
+
     private static void Fields(JsonElement item, params string[] names)
     {
         if (item.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected object.");

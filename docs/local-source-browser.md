@@ -4,12 +4,13 @@ RustOllama ya puede abrir un **lote de fuentes locales revisadas** en su
 panel independiente de WebView: catálogo, pestañas, navegación atrás/adelante,
 selección, cierre, lectura por páginas y búsqueda literal. El consumidor
 de referencia es `ai-cli browser session`. También hay una ventana nativa de
-laboratorio para Windows que usa exactamente el mismo visor local, sin WebView.
+laboratorio para Windows que usa exactamente el mismo visor local, sin
+WebView por defecto.
 El modelo `Panel` queda independiente del workbench definitivo.
 
-No es todavía el browser-host WebView2. No abre URLs, no interpreta Markdown,
-HTML/CSS/JavaScript o código, y no tiene red, cookies, perfiles de navegador,
-IPC, ejecución, exportación ni persistencia. El consumidor gráfico debe
+El visor principal no abre URLs, no interpreta Markdown, HTML/CSS/JavaScript
+o código, y no tiene red, cookies, IPC privilegiado, ejecución, exportación
+ni persistencia. El consumidor gráfico debe
 insertar los resultados como texto, nunca como contenido HTML. El lote
 dura una sesión y queda ligado a los bytes verificados al cargarlo.
 
@@ -50,7 +51,9 @@ Cada línea devuelve JSON con `schema:1`, `seq`, `ok` y datos o un código
 de error. `show` numera líneas desde 1 y marca si recortó una línea.
 `find` devuelve números de línea, distingue mayúsculas/minúsculas y marca
 si hay más coincidencias. `forward` y `select` usan un `tab` ya abierto;
-un ID cerrado no se vuelve a usar en la sesión.
+un ID cerrado no se vuelve a usar en la sesión. `preview` acepta sólo `tab` y `start`;
+devuelve hasta 32 líneas ya verificadas en el formato `inert_local_source`,
+sin volver a leer el lote ni arrancar el host.
 
 ## Ventana nativa de laboratorio en Windows
 
@@ -78,9 +81,10 @@ La prueba de Windows crea un lote sintético, construye controles nativos,
 comprueba que reciben código como texto y prueba búsqueda e historial con el
 CLI real. No abre la ventana interactiva en CI ni verifica diseño visual.
 
-Hay un [host WebView2 separado para una página de fuente](browser-webview2-lab.md).
-No sustituye la ventana del visor, no abre sitios y conserva el contenido
-como texto inerte.
+La opción [Ver en WebView2](browser-webview2-lab.md#abrir-desde-el-visor-de-windows)
+muestra la página activa en un host separado. Es una copia estática: al
+cambiar de pestaña o página se mantiene la anterior, hasta cerrarla y
+abrir otra. Sin parámetro de host el visor funciona como antes.
 
 ## Límites y fronteras
 

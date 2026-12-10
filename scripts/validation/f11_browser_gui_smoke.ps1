@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$Cli = (Join-Path $PSScriptRoot '../../target/debug/ai-cli.exe'))
+param(
+    [string]$Cli = (Join-Path $PSScriptRoot '../../target/debug/ai-cli.exe'),
+    [string]$PreviewHost
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'El fixture de controles WinForms sólo se ejecuta en Windows.' }
@@ -27,10 +30,24 @@ try {
     [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject @{schema=1;files=@($files)} -Depth 4 -Compress), $utf8)
     $view = Join-Path $PSScriptRoot '../browser/local-viewer.ps1'
     $shell = Join-Path $PSHOME 'pwsh.exe'
-    & $shell -NoLogo -NoProfile -STA -File $view -Cli $cliPath `
-      -CliSha256 ((Get-FileHash -LiteralPath $cliPath -Algorithm SHA256).Hash.ToLowerInvariant()) `
-      -Root $scratch -Manifest bundle.json `
-      -ManifestSha256 ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()) -SmokeTest
+    $args = @('-NoLogo', '-NoProfile', '-STA', '-File', $view, '-Cli', $cliPath,
+        '-CliSha256', (Get-FileHash -LiteralPath $cliPath -Algorithm SHA256).Hash.ToLowerInvariant(),
+        '-Root', $scratch, '-Manifest', 'bundle.json', '-ManifestSha256',
+        (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant(), '-SmokeTest')
+    if ($PreviewHost) {
+        $hostPath = (Resolve-Path -LiteralPath $PreviewHost).Path
+        $hostSha = (Get-FileHash -LiteralPath $hostPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Import-Module (Join-Path $PSScriptRoot '../browser/LocalPreviewHost.psm1') -Force
+        try {
+            $unexpected = Start-LocalPreviewHost -Path $hostPath -Sha256 ('0' * 64) -Frame @{schema=1}
+            [void](Stop-LocalPreviewHost $unexpected)
+            throw 'El bridge lanzó el ejecutable con el hash equivocado.'
+        } catch {
+            if ($_.Exception.Message -cne 'El hash del host WebView2 no coincide con el revisado.') { throw }
+        }
+        $args += @('-PreviewHost', $hostPath, '-PreviewHostSha256', $hostSha)
+    }
+    & $shell @args
     if ($LASTEXITCODE -ne 0) { throw "Falló el fixture del visor gráfico: $LASTEXITCODE" }
 } finally {
     # This directory and its three files were created solely by the fixture.

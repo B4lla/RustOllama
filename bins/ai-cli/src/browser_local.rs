@@ -1,6 +1,7 @@
 //! Explicit human entry point into the inert local browser panel.
 use ai_tool_broker::web_policy::browser::local_view::{
-    Document, MAX_BUNDLE_BYTES, MAX_DOCUMENTS, MAX_FILE_BYTES, Panel, RenderKind, digest, safe_path,
+    Document, MAX_BUNDLE_BYTES, MAX_DOCUMENTS, MAX_FILE_BYTES, Page, Panel, RenderKind, digest,
+    safe_path,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -203,6 +204,10 @@ enum Request {
         start: usize,
         lines: usize,
     },
+    Preview {
+        tab: u64,
+        start: usize,
+    },
     Find {
         tab: u64,
         query: String,
@@ -242,6 +247,10 @@ fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
             let page = panel.page(tab, start, lines).map_err(|e| e.code())?;
             json!({"tab":tab,"path":page.path,"kind":page.kind.label(),"total_lines":page.total_lines,
               "lines":page.lines.into_iter().map(|l|json!({"line":l.number,"text":l.text,"clipped":l.clipped})).collect::<Vec<_>>()})
+        }
+        Preview { tab, start } => {
+            let page = panel.page(tab, start, 32).map_err(|e| e.code())?;
+            preview_value(page)?
         }
         Find { tab, query } => {
             let matches = panel.find(tab, &query).map_err(|e| e.code())?;
@@ -286,6 +295,26 @@ pub fn session(
     Ok(())
 }
 
+/// One schema for both the standalone CLI and the already-loaded session.
+fn preview_value(page: Page<'_>) -> Result<Value, &'static str> {
+    let frame = json!({
+        "schema": 1,
+        "type": "inert_local_source",
+        "path": page.path,
+        "kind": page.kind.label(),
+        "total_lines": page.total_lines,
+        "lines": page.lines.into_iter().map(|line| json!({
+            "line": line.number, "text": line.text, "clipped": line.clipped,
+        })).collect::<Vec<_>>(),
+    });
+    let encoded = serde_json::to_vec(&frame).map_err(|_| "preview_encoding_failed")?;
+    // Allow room for the JSONL session envelope as well as a trailing LF.
+    if encoded.len() > 262_000 {
+        return Err("preview_frame_too_large");
+    }
+    Ok(frame)
+}
+
 /// Transfer one reviewed page to a separate presentation process. This
 /// is data only: no URL, CLI arguments, host handles or executable markup.
 pub fn preview_frame(
@@ -307,20 +336,7 @@ pub fn preview_frame(
     let mut panel = load(root, manifest, sha)?;
     let id = panel.open(path).map_err(|e| failure(e.code()))?;
     let page = panel.page(id, start, 32).map_err(|e| failure(e.code()))?;
-    let frame = json!({
-        "schema": 1,
-        "type": "inert_local_source",
-        "path": page.path,
-        "kind": page.kind.label(),
-        "total_lines": page.total_lines,
-        "lines": page.lines.into_iter().map(|line| json!({
-            "line": line.number, "text": line.text, "clipped": line.clipped,
-        })).collect::<Vec<_>>(),
-    });
-    let encoded = serde_json::to_vec(&frame)?;
-    if encoded.len() > 262_143 {
-        return Err(failure("preview frame exceeds its transport bound"));
-    }
-    out.write_all(&encoded)?;
+    let frame = preview_value(page).map_err(failure)?;
+    serde_json::to_writer(&mut out, &frame)?;
     writeln!(out)
 }

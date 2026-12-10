@@ -49,3 +49,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/validation/f11_webview2_frame_smoke.ps1
+      - name: Exercise local viewer to owned WebView2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/validation/f11_browser_gui_smoke.ps1 -PreviewHost ./native/browser-webview2/bin/Release/net8.0-windows/rustollama-browser-preview.exe
