@@ -1,7 +1,9 @@
 //! F15a/F15b coordinator over the existing DAG. No I/O, network, model,
 //! process, memory allocation authority or authentication. Never accept host
 //! observations, reservation receipts or reviews directly from a model.
+pub mod catalog;
 pub mod gateway;
+use catalog::NodePreference;
 use super::{Access, Completion, Delegation, Error as DagError, Model, Placement, ResultRecord, State, Task};
 use crate::{Revision, tools::ToolKind};
 use ai_domain::{EvidenceId, RunId};
@@ -179,6 +181,27 @@ pub struct Aggregate {
     /// Patches remain separate. Multiple patches never imply a safe merge.
     pub patches: Vec<(String, Digest)>,
 }
+/// Host-facing operational metadata, without task inputs, result bodies,
+/// paths, credentials, or reservation tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskProgress {
+    pub task: String,
+    pub agent: String,
+    pub role: super::Role,
+    pub state: State,
+    pub node: Option<u64>,
+    pub slot_held: bool,
+    pub token_budget: u64,
+    /// Reported only after a validated result. Unknown is never zero.
+    pub reported_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunProgress {
+    pub catalog_revision: Option<u64>,
+    pub tasks: Vec<TaskProgress>,
+}
+
 pub struct Coordinator {
     dag: Delegation,
     epoch: Digest,
@@ -186,13 +209,17 @@ pub struct Coordinator {
     reports: BTreeMap<String, Accepted>,
     used_fences: BTreeSet<Digest>,
     used_evidence: BTreeSet<String>,
+    agent_routes: BTreeMap<String, NodePreference>,
+    catalog_revision: Option<u64>,
+    last_node: BTreeMap<String, u64>,
 }
 impl Coordinator {
     pub fn new(dag: Delegation, epoch: Digest) -> Result<Self, Error> {
         // Cannot wrap a partially executed legacy DAG and lose its authority.
         if !nonzero(epoch) || !dag.entries.is_empty() || dag.stopped { return Err(Error::Invalid); }
         Ok(Self { dag, epoch, dispatches: BTreeMap::new(), reports: BTreeMap::new(),
-            used_fences: BTreeSet::new(), used_evidence: BTreeSet::new() })
+            used_fences: BTreeSet::new(), used_evidence: BTreeSet::new(),
+            agent_routes: BTreeMap::new(), catalog_revision: None, last_node: BTreeMap::new() })
     }
     pub fn advance(&mut self, now: u64) -> Result<(), Error> {
         self.dag.advance(now)?;
@@ -210,6 +237,25 @@ impl Coordinator {
     pub fn reserved_tokens(&self) -> u64 { self.dag.reserved_tokens() }
     pub fn state(&self, scope: &Scope, parent: &RunId, id: &str) -> Result<State, Error> {
         Ok(self.dag.state(scope, parent, id)?)
+    }
+    /// Bounded by the run task limit; scope checked before reading rows.
+    pub fn progress(&self, scope: &Scope, parent: &RunId) -> Result<RunProgress, Error> {
+        self.dag.check(scope, parent)?;
+        let mut tasks = Vec::with_capacity(self.dag.entries.len());
+        for (id, entry) in &self.dag.entries {
+            let agent = self.dag.registry.get(&entry.task.agent).ok_or(Error::Stale)?;
+            tasks.push(TaskProgress {
+                task: id.clone(),
+                agent: entry.task.agent.clone(),
+                role: agent.role,
+                state: entry.state,
+                node: self.last_node.get(id).copied(),
+                slot_held: self.dispatches.contains_key(id),
+                token_budget: entry.task.tokens,
+                reported_tokens: self.reports.get(id).and_then(|r| r.report.result.tokens),
+            });
+        }
+        Ok(RunProgress { catalog_revision: self.catalog_revision, tasks })
     }
     /// Atomic fan-out admission in original dependency order. A failure
     /// rolls back newly inserted tasks and reservations; no effects occurred.
@@ -298,6 +344,10 @@ impl Coordinator {
         let mut best: Option<((u8, u64, u64), &Candidate)> = None;
         for c in candidates {
             if !seen.insert(c.id) { return Err(Error::Invalid); }
+            if matches!(self.agent_routes.get(&agent.id), Some(NodePreference::Pinned(node)) if node.get() != c.node) {
+                rejected.push(Rejected { candidate: c.id, reason: Exclusion::ManualMismatch });
+                continue;
+            }
             match self.eligible(&entry.task, &agent.model, c, rules) {
                 Ok((rank, estimate)) => {
                     let score = (rank, estimate, c.id);
@@ -339,6 +389,7 @@ impl Coordinator {
         self.used_fences.insert(reservation.fence);
         self.used_evidence.insert(reservation.evidence.as_str().to_owned());
         let dispatch = Dispatch { reservation, candidate: c };
+        self.last_node.insert(id.to_owned(), dispatch.candidate.node);
         self.dispatches.insert(id.to_owned(), dispatch.clone());
         Ok(dispatch)
     }

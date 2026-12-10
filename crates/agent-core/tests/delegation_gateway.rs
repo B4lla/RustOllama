@@ -227,3 +227,6 @@ fn blocking_surface_holds_unknown_until_cleanup(){
     x.confirm_stop(release(&d,"a"),d::Completion::Failed).unwrap();
     assert!(x.submit(4,&live(&s),p,a).is_ok());
 }
+
+#[path = "delegation_gateway/catalog_integration.rs"]
+mod catalog_integration;

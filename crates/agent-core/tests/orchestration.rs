@@ -236,3 +236,6 @@ fn advance_expires_reservation_even_without_expire_call() {
     assert_eq!(c.report(&scope(),&parent(),release(&a,"a"),report("a")),Err(o::Error::Stale));
     c.confirm_stop(&scope(),&parent(),release(&a,"a"),d::Completion::Cancelled).unwrap();
 }
+
+#[path = "orchestration/catalog.rs"]
+mod catalog;

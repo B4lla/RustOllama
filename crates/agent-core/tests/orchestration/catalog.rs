@@ -1,0 +1,251 @@
+use super::*;
+use o::catalog::{AgentCatalog, AgentProfile, NodePreference, RunConfig};
+use std::num::NonZeroU64;
+
+fn profile() -> AgentProfile {
+    AgentProfile {
+        id: "agent".into(),
+        role: d::Role::Reviewer,
+        local_model: "fixture".into(),
+        tools: tools(),
+        node: NodePreference::Automatic,
+    }
+}
+
+fn config() -> RunConfig {
+    RunConfig {
+        parent: parent(),
+        epoch: EPOCH,
+        limits: d::Limits {
+            tasks: 8,
+            parallel: 2,
+            tokens: 80,
+            deadline_ms: 100,
+            result_bytes: 256,
+        },
+        parent_tools: tools(),
+        agent_ids: vec!["agent".into()],
+    }
+}
+
+fn open(catalog: &AgentCatalog, revision: u64) -> o::Coordinator {
+    catalog.open_run(&scope(), revision, config()).unwrap()
+}
+
+#[test]
+fn catalog_crud_does_not_change_frozen_runs() {
+    let scope = scope();
+    let mut catalog = AgentCatalog::new(scope.clone(), tools()).unwrap();
+    assert_eq!(catalog.list(&scope).unwrap(), (0, vec![]));
+    assert_eq!(catalog.create(&scope, 0, profile()), Ok(1));
+    let mut old = open(&catalog, 1);
+    let mut updated = profile();
+    updated.role = d::Role::Researcher;
+    updated.local_model = "new-model".into();
+    assert_eq!(catalog.update(&scope, 1, updated.clone()), Ok(2));
+    assert_eq!(catalog.list(&scope).unwrap(), (2, vec![updated]));
+    assert!(matches!(
+        catalog.open_run(&scope, 1, config()),
+        Err(o::Error::Stale)
+    ));
+    let mut new_config = config();
+    new_config.epoch = [12; 32];
+    let mut new = catalog.open_run(&scope, 2, new_config).unwrap();
+    assert_eq!(catalog.remove(&scope, 2, "agent"), Ok(3));
+    assert!(matches!(
+        catalog.open_run(&scope, 3, config()),
+        Err(o::Error::Dag(d::Error::Missing))
+    ));
+
+    submit(&mut old, vec![task("old", &[])]);
+    submit(&mut new, vec![task("new", &[])]);
+    let first = old.progress(&scope, &parent()).unwrap();
+    let second = new.progress(&scope, &parent()).unwrap();
+    assert_eq!(first.catalog_revision, Some(1));
+    assert_eq!(second.catalog_revision, Some(2));
+    assert_eq!(first.tasks[0].role, d::Role::Reviewer);
+    assert_eq!(second.tasks[0].role, d::Role::Researcher);
+    let original = candidate(1, 1, o::Location::Remote, 5);
+    assert!(
+        old.plan(&scope, &parent(), "old", &[original.clone()], rules())
+            .unwrap()
+            .selected
+            .is_some()
+    );
+    let mut changed = original.clone();
+    changed.model = d::Model::Local {
+        model: "new-model".into(),
+    };
+    changed.id = 2;
+    let plan = new
+        .plan(&scope, &parent(), "new", &[original, changed], rules())
+        .unwrap();
+    assert_eq!(plan.selected.unwrap().id, 2);
+    assert_eq!(plan.rejected[0].reason, o::Exclusion::Model);
+}
+
+#[test]
+fn catalog_scope_revision_and_permissions_fail_without_mutation() {
+    let scope = scope();
+    let foreign = Scope {
+        owner: OwnerId::parse("another-owner").unwrap(),
+        ..scope.clone()
+    };
+    let grants = BTreeSet::from([ToolKind::Read, ToolKind::Search]);
+    let mut catalog = AgentCatalog::new(scope.clone(), grants).unwrap();
+    assert_eq!(catalog.create(&scope, 0, profile()), Ok(1));
+    assert_eq!(
+        catalog.create(&scope, 1, profile()),
+        Err(d::Error::Duplicate.into())
+    );
+    assert_eq!(
+        catalog.remove(&foreign, 1, "agent"),
+        Err(d::Error::Scope.into())
+    );
+    assert_eq!(catalog.update(&scope, 0, profile()), Err(o::Error::Stale));
+    let mut escalated = profile();
+    escalated.tools.insert(ToolKind::Replace);
+    assert_eq!(catalog.update(&scope, 1, escalated), Err(o::Error::Denied));
+    assert_eq!(catalog.list(&scope).unwrap(), (1, vec![profile()]));
+    assert!(matches!(
+        catalog.list(&foreign),
+        Err(o::Error::Dag(d::Error::Scope))
+    ));
+
+    let mut restricted = config();
+    restricted.parent_tools.clear();
+    let mut c = catalog.open_run(&scope, 1, restricted).unwrap();
+    assert_eq!(
+        c.submit_batch(&scope, &parent(), vec![task("read", &[])]),
+        Err(o::Error::Dag(d::Error::Denied))
+    );
+    assert_eq!(c.reserved_tokens(), 0);
+
+    let mut broader = config();
+    broader.parent_tools.insert(ToolKind::Test);
+    assert!(matches!(
+        catalog.open_run(&scope, 1, broader),
+        Err(o::Error::Denied)
+    ));
+}
+
+#[test]
+fn pinned_node_is_enforced_at_plan_and_at_reservation() {
+    let scope = scope();
+    let mut catalog = AgentCatalog::new(scope.clone(), tools()).unwrap();
+    let pinned = AgentProfile {
+        node: NodePreference::Pinned(NonZeroU64::new(8).unwrap()),
+        ..profile()
+    };
+    catalog.create(&scope, 0, pinned).unwrap();
+    let mut c = open(&catalog, 1);
+    submit(&mut c, vec![task("a", &[])]);
+    let wrong = candidate(1, 3, o::Location::Remote, 1);
+    let right = candidate(2, 8, o::Location::Remote, 10);
+    let nodes = [wrong.clone(), right.clone()];
+    let plan = c.plan(&scope, &parent(), "a", &nodes, rules()).unwrap();
+    assert_eq!(plan.selected.unwrap().node, 8);
+    assert_eq!(plan.rejected[0].reason, o::Exclusion::ManualMismatch);
+
+    let stale = reserve("a", &wrong, 10);
+    assert_eq!(
+        c.start(&scope, &parent(), "a", &nodes, rules(), stale, true),
+        Err(o::Error::Stale)
+    );
+    let manual = o::Constraints {
+        choice: o::Choice::Manual(wrong.id),
+        ..rules()
+    };
+    assert_eq!(
+        c.start(
+            &scope,
+            &parent(),
+            "a",
+            &nodes,
+            manual,
+            reserve("a", &wrong, 10),
+            true
+        ),
+        Err(o::Error::NoRoute)
+    );
+    let mut unready = right.clone();
+    unready.ready = false;
+    assert!(
+        c.plan(&scope, &parent(), "a", &[wrong, unready], rules())
+            .unwrap()
+            .selected
+            .is_none()
+    );
+    let dispatched = start(&mut c, "a", &right, 10);
+    assert_eq!(dispatched.candidate.node, 8);
+}
+
+#[test]
+fn supervisor_status_distinguishes_held_slot_unknown_usage_and_report() {
+    let mut catalog = AgentCatalog::new(scope(), tools()).unwrap();
+    catalog.create(&scope(), 0, profile()).unwrap();
+    let mut c = open(&catalog, 1);
+    submit(&mut c, vec![task("one", &[]), task("two", &[])]);
+    assert!(
+        c.progress(&scope(), &RunId::parse("other-run").unwrap())
+            .is_err()
+    );
+    let first = start(&mut c, "one", &candidate(1, 1, o::Location::Remote, 4), 10);
+    let second = start(&mut c, "two", &candidate(2, 2, o::Location::Remote, 4), 11);
+    c.lost(&scope(), &parent(), &first).unwrap();
+    let running = c.progress(&scope(), &parent()).unwrap();
+    assert_eq!(running.tasks[0].state, d::State::Unknown);
+    assert!(running.tasks[0].slot_held);
+    assert_eq!(running.tasks[0].node, Some(1));
+    assert_eq!(running.tasks[0].reported_tokens, None);
+    assert_eq!(running.tasks[1].token_budget, 10);
+
+    c.confirm_stop(
+        &scope(),
+        &parent(),
+        release(&first, "one"),
+        d::Completion::Failed,
+    )
+    .unwrap();
+    c.report(&scope(), &parent(), release(&second, "two"), report("two"))
+        .unwrap();
+    let final_status = c.progress(&scope(), &parent()).unwrap();
+    assert!(!final_status.tasks[0].slot_held);
+    assert!(!final_status.tasks[1].slot_held);
+    assert_eq!(final_status.tasks[0].node, Some(1));
+    assert_eq!(final_status.tasks[0].reported_tokens, None);
+    assert_eq!(final_status.tasks[1].state, d::State::AwaitingReview);
+    assert_eq!(final_status.tasks[1].reported_tokens, Some(8));
+}
+
+#[test]
+fn catalog_caps_and_duplicate_selection_preserve_last_good_revision() {
+    let scope = scope();
+    let mut catalog = AgentCatalog::new(scope.clone(), tools()).unwrap();
+    let invalid = AgentProfile {
+        local_model: "not\na model".into(),
+        ..profile()
+    };
+    assert_eq!(catalog.create(&scope, 0, invalid), Err(o::Error::Invalid));
+    assert_eq!(catalog.create(&scope, 0, profile()), Ok(1));
+    for n in 1_u64..128 {
+        let extra = AgentProfile {
+            id: format!("agent-{n}"),
+            ..profile()
+        };
+        assert_eq!(catalog.create(&scope, n, extra), Ok(n + 1));
+    }
+    let overflow = AgentProfile {
+        id: "another".into(),
+        ..profile()
+    };
+    assert_eq!(catalog.create(&scope, 128, overflow), Err(o::Error::Limit));
+    assert_eq!(catalog.list(&scope).unwrap().0, 128);
+
+    let mut duplicate = config();
+    duplicate.agent_ids.push("agent".into());
+    assert!(matches!(
+        catalog.open_run(&scope, 128, duplicate),
+        Err(o::Error::Dag(d::Error::Duplicate))
+    ));
+}

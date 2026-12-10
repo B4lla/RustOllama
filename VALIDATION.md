@@ -1,6 +1,16 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
-**Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
+## PR-12: catálogo y estado de subagentes
+
+Validación del núcleo de F15 en Linux: 84 pruebas de `ai-agent-core` (78
+existentes, 6 nuevas), build del crate. El lockfile se generó offline para
+esta rama histórica que no lo versiona. Clippy estricto de la rama señala
+más de siete argumentos en las dos funciones `start` preexistentes.
+Sin pruebas de integración nativa, proveedor real ni ejecución en nodos.
+[Comandos y alcance](docs/adr/f15-agent-catalog-and-progress.md).
+
+
+**Base histórica 0.0.51, desarrollo sin ejecución.** No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
 
 | Bloque | Evidencia actual |
 |---|---|
