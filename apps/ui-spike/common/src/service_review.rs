@@ -1,0 +1,429 @@
+//! Explicit local metadata review backed by existing F17/F12 contracts.
+//! No authentication, transport, executable installation, agent dispatch,
+//! provider binding retention, real account connection, or credential reads.
+use crate::{Action, ControlSpec, Locale, Panel, Text, catalog_capture::{self, Failure}};
+use ai_domain::{ConversationId, OwnerId, ProjectId, Support, Version, WorkspaceId};
+use ai_provider_gateway as gateway;
+use ai_tool_broker::{Scope as BrokerScope, connectors::{self, ConnectorManager, Manifest, Transport}};
+use serde::Deserialize;
+use sha2::{Digest,Sha256};
+use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf,
+    sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,TryRecvError}},
+    time::{SystemTime,UNIX_EPOCH}};
+
+const MAX_MANIFEST:usize=2048;
+const MAX_PROVIDER:usize=8192;
+#[derive(Clone)]
+pub(crate) struct Config{marketplace:Option<PathBuf>,provider:Option<PathBuf>}
+impl Config{
+    fn path(&self,p:Panel)->Option<&PathBuf>{match p{Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
+}
+pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--service-review").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let i=positions[0];
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--service-review requires absolute manifest and provider-review files (or - for one)");
+    if positions.len()!=1||i==0||i.checked_add(3)!=Some(args.len()){return Err(invalid());}
+    let tail=args.split_off(i);
+    let [_,market,provider]=tail.as_slice()else{return Err(invalid());};
+    let path=|p:&OsString|->io::Result<Option<PathBuf>>{
+        if p=="-"{return Ok(None);}
+        let p=PathBuf::from(p);if !p.is_absolute(){return Err(invalid());}Ok(Some(p))
+    };
+    let marketplace=path(market)?;let provider=path(provider)?;
+    if marketplace==provider{return Err(invalid());}
+    Ok((args,Some(Config{marketplace,provider})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestWire{connector:String,version:String,transport:TransportWire}
+#[derive(Deserialize)]
+#[serde(rename_all="snake_case")]
+enum TransportWire{RemoteHttp,LocalStdio}
+fn valid_version(v:&str)->bool{
+    !v.is_empty()&&v.len()<=128&&v!="."&&v!=".."&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))
+}
+fn manifest(raw:&[u8])->Result<Manifest,Failure>{
+    if raw.len()>MAX_MANIFEST{return Err(Failure::Limit);}
+    let w:ManifestWire=serde_json::from_slice(raw).map_err(|_|Failure::Invalid)?;
+    if !connectors::INITIAL_CATALOG.contains(&w.connector.as_str())||!valid_version(&w.version){return Err(Failure::Invalid);}
+    Ok(Manifest{connector:w.connector,version:w.version,manifest_sha256:Sha256::digest(raw).into(),
+        transport:match w.transport{TransportWire::RemoteHttp=>Transport::RemoteHttp,TransportWire::LocalStdio=>Transport::LocalStdio}})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeWire{owner:String,workspace:String,project:Option<String>,conversation:String}
+impl ScopeWire{
+    fn typed(self)->Result<gateway::Scope,Failure>{
+        Ok(gateway::Scope{owner:OwnerId::parse(&self.owner).map_err(|_|Failure::Invalid)?,
+            workspace:WorkspaceId::parse(&self.workspace).map_err(|_|Failure::Invalid)?,
+            project:self.project.as_deref().map(ProjectId::parse).transpose().map_err(|_|Failure::Invalid)?,
+            conversation:ConversationId::parse(&self.conversation).map_err(|_|Failure::Invalid)?})
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountKeyWire{owner:String,provider:ProviderWire,account:String}
+#[derive(Clone,Copy,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+enum ProviderWire{Local,Codex,Claude}
+impl ProviderWire{
+    fn id(self)->&'static str{match self{Self::Local=>"local",Self::Codex=>"codex",Self::Claude=>"claude"}}
+    fn billing(self)->gateway::Billing{match self{Self::Local=>gateway::Billing::Local,_=>gateway::Billing::Subscription}}
+}
+impl AccountKeyWire{
+    fn typed(self)->Result<gateway::AccountKey,Failure>{
+        Ok(gateway::AccountKey{owner:OwnerId::parse(&self.owner).map_err(|_|Failure::Invalid)?,
+            provider:gateway::ProviderId::parse(self.provider.id()).map_err(|_|Failure::Invalid)?,
+            account:gateway::AccountId::parse(&self.account).map_err(|_|Failure::Invalid)?})
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all="snake_case")]
+enum BillingWire{Api,Subscription,Local,Unknown}
+impl BillingWire{
+    fn typed(self)->gateway::Billing{match self{Self::Api=>gateway::Billing::Api,Self::Subscription=>gateway::Billing::Subscription,
+        Self::Local=>gateway::Billing::Local,Self::Unknown=>gateway::Billing::Unknown}}
+}
+#[derive(Deserialize)]
+#[serde(rename_all="snake_case")]
+enum StateWire{Unknown,Active,Expired,Revoked}
+impl StateWire{
+    fn typed(self)->gateway::AccountState{match self{Self::Unknown=>gateway::AccountState::Unknown,Self::Active=>gateway::AccountState::Active,
+        Self::Expired=>gateway::AccountState::Expired,Self::Revoked=>gateway::AccountState::Revoked}}
+}
+#[derive(Deserialize)]
+#[serde(rename_all="snake_case")]
+enum ModeWire{Inference,NativeAgent}
+impl ModeWire{
+    fn typed(self)->gateway::Mode{match self{Self::Inference=>gateway::Mode::Inference,Self::NativeAgent=>gateway::Mode::NativeAgent}}
+}
+#[derive(Clone,Copy,Default,Deserialize)]
+#[serde(rename_all="snake_case")]
+enum SupportWire{#[default] Unknown,Unsupported,Supported}
+impl SupportWire{
+    fn typed(self)->Support{match self{Self::Unknown=>Support::Unknown,Self::Unsupported=>Support::Unsupported,Self::Supported=>Support::Supported}}
+}
+#[derive(Default,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+struct CapabilityWire{
+    chat:SupportWire,agent:SupportWire,image:SupportWire,reasoning_levels:SupportWire,
+    tool_toggles:SupportWire,native_subagents:SupportWire,context:SupportWire,compaction:SupportWire,
+    resume:SupportWire,fork:SupportWire,token_usage:SupportWire,rate_windows:SupportWire,
+    reset_time:SupportWire,cost:SupportWire,permissions:SupportWire,cancellation:SupportWire,
+}
+impl CapabilityWire{
+    fn typed(self)->gateway::Capabilities{gateway::Capabilities{
+        chat:self.chat.typed(),agent:self.agent.typed(),image:self.image.typed(),reasoning_levels:self.reasoning_levels.typed(),
+        tool_toggles:self.tool_toggles.typed(),native_subagents:self.native_subagents.typed(),context:self.context.typed(),
+        compaction:self.compaction.typed(),resume:self.resume.typed(),fork:self.fork.typed(),token_usage:self.token_usage.typed(),
+        rate_windows:self.rate_windows.typed(),reset_time:self.reset_time.typed(),cost:self.cost.typed(),
+        permissions:self.permissions.typed(),cancellation:self.cancellation.typed(),
+    }}
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionWire{scope:ScopeWire,account:AccountKeyWire,model:String,mode:ModeWire,effort:Option<String>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileWire{scope:ScopeWire,key:AccountKeyWire,state:StateWire,billing:BillingWire,valid_until_ms:u64}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NegotiatedWire{account:AccountKeyWire,model:String,revision:String,major:u16,minor:u16,
+    valid_until_ms:u64,capabilities:CapabilityWire,efforts:Vec<String>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderReviewWire{selection:SelectionWire,profile:ProfileWire,negotiated:NegotiatedWire}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+enum Gate{ContractRejected(gateway::Error),PolicyBlocked,ContractPass(gateway::Harness)}
+struct ProviderReview{provider:ProviderWire,gate:Gate,observed_ms:u64,until_ms:u64,supported:usize,unknown:usize,unsupported:usize}
+fn provider_review(raw:&[u8],now:u64)->Result<ProviderReview,Failure>{
+    if raw.len()>MAX_PROVIDER{return Err(Failure::Limit);}
+    let w:ProviderReviewWire=serde_json::from_slice(raw).map_err(|_|Failure::Invalid)?;
+    let provider=w.selection.account.provider;
+    let selection=gateway::Selection{scope:w.selection.scope.typed()?,account:w.selection.account.typed()?,
+        model:gateway::ModelId::parse(&w.selection.model).map_err(|_|Failure::Invalid)?,mode:w.selection.mode.typed(),
+        effort:w.selection.effort.as_deref().map(gateway::EffortId::parse).transpose().map_err(|_|Failure::Invalid)?};
+    let profile=gateway::AccountSnapshot{scope:w.profile.scope.typed()?,key:w.profile.key.typed()?,
+        state:w.profile.state.typed(),billing:w.profile.billing.typed(),valid_until_ms:w.profile.valid_until_ms};
+    if w.negotiated.efforts.len()>32{return Err(Failure::Limit);}
+    let negotiated=gateway::Negotiated{account:w.negotiated.account.typed()?,
+        model:gateway::ModelId::parse(&w.negotiated.model).map_err(|_|Failure::Invalid)?,
+        revision:gateway::NegotiationId::parse(&w.negotiated.revision).map_err(|_|Failure::Invalid)?,
+        contract:Version::new(w.negotiated.major,w.negotiated.minor).map_err(|_|Failure::Invalid)?,
+        valid_until_ms:w.negotiated.valid_until_ms,capabilities:w.negotiated.capabilities.typed(),
+        efforts:w.negotiated.efforts.iter().map(|e|gateway::EffortId::parse(e).map_err(|_|Failure::Invalid)).collect::<Result<Vec<_>,_>>()?};
+    let c=&negotiated.capabilities;
+    let capabilities=[c.chat,c.agent,c.image,c.reasoning_levels,c.tool_toggles,c.native_subagents,c.context,c.compaction,
+        c.resume,c.fork,c.token_usage,c.rate_windows,c.reset_time,c.cost,c.permissions,c.cancellation];
+    let supported=capabilities.iter().filter(|&&s|s==Support::Supported).count();
+    let unsupported=capabilities.iter().filter(|&&s|s==Support::Unsupported).count();
+    let unknown=capabilities.len()-supported-unsupported;
+    let until_ms=profile.valid_until_ms.min(negotiated.valid_until_ms);
+    // This is a structural review of untrusted declarations. The binding is
+    // dropped immediately. Neither a pass nor these timestamps are authority.
+    let gate=match gateway::Binding::admit(selection,&profile,&negotiated,now){
+        Err(e)=>Gate::ContractRejected(e),
+        Ok(_) if profile.billing!=provider.billing()=>Gate::PolicyBlocked,
+        Ok(binding)=>Gate::ContractPass(binding.harness()),
+    };
+    Ok(ProviderReview{provider,gate,observed_ms:now,until_ms,supported,unknown,unsupported})
+}
+fn now_ms()->Result<u64,Failure>{
+    let t=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|Failure::Invalid)?;
+    u64::try_from(t.as_millis()).map_err(|_|Failure::Invalid)
+}
+fn manager()->Result<ConnectorManager,Failure>{
+    let mut epoch=[0;32];getrandom::fill(&mut epoch).map_err(|_|Failure::Io)?;
+    // Isolated UI metadata namespace, never an authenticated product scope.
+    let scope=BrokerScope{owner:OwnerId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?,
+        workspace:WorkspaceId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?,
+        project:None,conversation:Some(ConversationId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?)};
+    ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
+}
+enum Review{Manifest(Manifest),Provider(ProviderReview)}
+struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum Notice{Failed,MetadataChanged}
+#[derive(Default)]
+pub(crate) struct View{
+    config:Option<Config>,revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
+    manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
+}
+fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
+fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
+fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
+impl View{
+    pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
+    pub(crate) fn visible(&self,p:Panel)->bool{self.config.as_ref().and_then(|c|c.path(p)).is_some()}
+    fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
+    fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
+    fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
+    pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
+        if from==to||!self.visible(from){return;}
+        if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}
+        self.result=None;let _=self.advance();
+    }
+    fn enabled(&self,p:Panel,c:Command)->bool{
+        if !self.visible(p)||self.revision==u64::MAX{return false;}
+        match c{
+            Command::Read=>self.pending.is_none(),
+            Command::Poll=>self.pending.is_some(),
+            Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
+            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
+            Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
+            Command::Rollback=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.previous.contains_key(id)&&self.installed(id).is_some()),
+            Command::Remove=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.installed(id).is_some()),
+        }
+    }
+    fn action(&self,p:Panel,c:Command)->Option<Action>{
+        self.enabled(p,c).then_some(Action::ServiceReview{panel:p,revision:self.revision,command:c})
+    }
+    pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
+        if !self.visible(p){return Vec::new();}
+        let mut controls=vec![
+            ("service-review-read",Text::ServiceReviewRead,Command::Read,false),
+            ("service-review-poll",Text::ServiceReviewPoll,Command::Poll,false),
+            ("service-review-cancel",Text::ServiceReviewCancel,Command::Cancel,false),
+        ];
+        if p==Panel::Studio{
+            controls.extend([
+                ("service-select-vercel",Text::SettingsVercel,Command::Select(0),self.selected==Some(0)),
+                ("service-select-stripe",Text::SettingsStripe,Command::Select(1),self.selected==Some(1)),
+                ("service-select-neon",Text::SettingsNeon,Command::Select(2),self.selected==Some(2)),
+                ("service-select-clerk",Text::SettingsClerk,Command::Select(3),self.selected==Some(3)),
+                ("service-select-supabase",Text::SettingsSupabase,Command::Select(4),self.selected==Some(4)),
+                ("service-review-apply",Text::ServiceMetadataApply,Command::Apply,false),
+                ("service-review-rollback",Text::ServiceMetadataRollback,Command::Rollback,false),
+                ("service-review-remove",Text::ServiceMetadataRemove,Command::Remove,false),
+            ]);
+        }
+        controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
+    }
+    fn read(&mut self,p:Panel)->Option<Notice>{
+        let path=self.config.as_ref()?.path(p)?.clone();self.result=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
+        let(tx,rx)=mpsc::sync_channel(1);
+        let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
+            let result=(||{
+                let bytes=catalog_capture::read_bytes(&path,if p==Panel::Studio{MAX_MANIFEST}else{MAX_PROVIDER},&flag)?;
+                let result=if p==Panel::Studio{Review::Manifest(manifest(&bytes)?)}else{Review::Provider(provider_review(&bytes,now_ms()?)?)};
+                catalog_capture::check(&flag)?;Ok(result)
+            })();
+            let _=tx.send(result);
+        });
+        if worker.is_err(){self.result=Some((p,Err(Failure::Io)));return Some(Notice::Failed);}
+        self.pending=Some(Pending{panel:p,cancel,rx});None
+    }
+    fn poll(&mut self,p:Panel)->Option<Notice>{
+        let pending=self.pending.as_ref()?;
+        let result=match pending.rx.try_recv(){Err(TryRecvError::Empty)=>return None,Ok(r)=>r,Err(TryRecvError::Disconnected)=>Err(Failure::Io)};
+        let origin=pending.panel;
+        let discard=pending.cancel.load(Ordering::Acquire)||p!=origin;
+        self.pending=None;if discard{return None;}
+        let failed=result.is_err();self.result=Some((origin,result));
+        failed.then_some(Notice::Failed)
+    }
+    fn apply_manifest(&mut self)->Result<(),Failure>{
+        let Some((Panel::Studio,Ok(Review::Manifest(m))))=self.result.take()else{return Err(Failure::Invalid);};
+        let previous=self.installed(&m.connector).cloned();
+        let slot=connectors::INITIAL_CATALOG.iter().position(|&id|id==m.connector).ok_or(Failure::Invalid)?;
+        let id=m.connector.clone();
+        if self.manager.is_none(){self.manager=Some(manager()?);}
+        self.manager.as_mut().ok_or(Failure::Invalid)?.install_reviewed(m).map_err(|_|Failure::Invalid)?;
+        if let Some(old)=previous{self.previous.insert(id,old);}else{self.previous.remove(&id);}
+        self.selected=Some(slot as u8);Ok(())
+    }
+    fn rollback(&mut self)->Result<(),Failure>{
+        let id=self.selected_id().ok_or(Failure::Invalid)?;
+        let m=self.previous.get(id).cloned().ok_or(Failure::Invalid)?;
+        self.manager.as_mut().ok_or(Failure::Invalid)?.install_reviewed(m).map_err(|_|Failure::Invalid)?;
+        self.previous.remove(id);self.result=None;Ok(())
+    }
+    fn remove(&mut self)->Result<(),Failure>{
+        let id=self.selected_id().ok_or(Failure::Invalid)?;
+        self.manager.as_mut().ok_or(Failure::Invalid)?.uninstall(id).map_err(|_|Failure::Invalid)?;
+        self.previous.remove(id);self.result=None;Ok(())
+    }
+    pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->(bool,Option<Notice>){
+        if self.action(p,c)!=Some(Action::ServiceReview{panel:p,revision,command:c})||!self.advance(){return (false,None);}
+        let notice=match c{
+            Command::Read=>self.read(p),Command::Poll=>self.poll(p),
+            Command::Cancel=>{if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}self.result=None;None},
+            Command::Select(slot)=>{self.selected=Some(slot);None},
+            Command::Apply|Command::Rollback|Command::Remove=>{
+                let result=match c{Command::Apply=>self.apply_manifest(),Command::Rollback=>self.rollback(),_=>self.remove()};
+                match result{Ok(())=>Some(Notice::MetadataChanged),Err(e)=>{self.result=Some((p,Err(e)));Some(Notice::Failed)}}
+            }
+        };
+        (true,notice)
+    }
+    pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
+        if !self.visible(p){return Vec::new();}
+        let mut rows=vec![if p==Panel::Studio{
+            tr(l,"Connector metadata laboratory · no packages, accounts or tools installed","Laboratorio de metadatos de conectores · sin paquetes, cuentas ni herramientas instalados")
+        }else{tr(l,"Provider contract review · declared input, not authenticated","Revisión de contrato de proveedor · entrada declarada, sin autenticar")}.into()];
+        if p==Panel::Studio{
+            for id in connectors::INITIAL_CATALOG{
+                let status=if let Some(m)=self.installed(id){
+                    format!("{} {} · SHA-256 {}",tr(l,"metadata version","versión de metadatos"),m.version,hex(&m.manifest_sha256))
+                }else{tr(l,"not registered in this window","sin registrar en esta ventana").into()};
+                rows.push(format!("{id}: {status}"));
+            }
+            rows.push(format!("{}: {}",tr(l,"Rollback/remove target","Destino de revertir/eliminar"),self.selected_id().unwrap_or("—")));
+            rows.push(tr(l,"Local metadata only; zero effective tools, no endpoints, execution, connection or persistence.",
+                "Solo metadatos locales; cero herramientas efectivas, sin endpoints, ejecución, conexión ni persistencia.").into());
+        }
+        if let Some(pending)=&self.pending{
+            rows.push(if pending.cancel.load(Ordering::Acquire){tr(l,"Cancelled read draining; poll before retry.","Lectura cancelada en curso; consulta antes de repetir.")}
+                else{tr(l,"Reading bounded file; poll for result.","Leyendo archivo acotado; consulta el resultado.")}.into());
+        }
+        if let Some((origin,result))=&self.result{if *origin==p{match result{
+            Err(e)=>rows.push(catalog_capture::failure_text(l,*e).into()),
+            Ok(Review::Manifest(m))=>{
+                rows.push(format!("{}: {} / {} · SHA-256 {}",tr(l,"Reviewed candidate","Candidato revisado"),m.connector,m.version,hex(&m.manifest_sha256)));
+                rows.push(format!("{}: {}",tr(l,"Declared transport (not opened)","Transporte declarado (no abierto)"),
+                    match m.transport{Transport::RemoteHttp=>"remote_http",Transport::LocalStdio=>"local_stdio"}));
+                rows.push(tr(l,"Confirm registers only this exact metadata snapshot. A newer version discards prior connection metadata.",
+                    "Confirmar registra solo esta captura exacta de metadatos. Una versión nueva descarta metadatos de conexión previos.").into());
+            }
+            Ok(Review::Provider(r))=>{
+                rows.push(format!("{}: {} · {}: {}",tr(l,"Declared provider","Proveedor declarado"),r.provider.id(),
+                    tr(l,"Observed at Unix ms","Observado en Unix ms"),r.observed_ms));
+                rows.push(format!("{}: {} · {}: {} · {}: {}",tr(l,"Declared supported","Soportadas declaradas"),r.supported,
+                    tr(l,"Unsupported","No soportadas"),r.unsupported,tr(l,"Unknown","Desconocidas"),r.unknown));
+                rows.push(format!("{}: {}",tr(l,"Declared earliest expiry Unix ms","Primera caducidad declarada Unix ms"),r.until_ms));
+                let status=match r.gate{
+                    Gate::ContractRejected(e)=>format!("{}: {e:?}",tr(l,"Gateway contract rejected","Contrato gateway rechazado")),
+                    Gate::PolicyBlocked=>tr(l,"Blocked by zero-additional-API-budget billing policy.","Bloqueado por política de presupuesto API adicional cero.").into(),
+                    Gate::ContractPass(h)=>format!("{}: {}",tr(l,"Structural pass only; declared harness","Solo validación estructural; harness declarado"),
+                        match h{gateway::Harness::Host=>"host",gateway::Harness::Provider=>"provider"}),
+                };
+                rows.push(status);
+                rows.push(tr(l,"No authenticated account, quota or capability evidence. Binding discarded. No launch, selection or permission granted.",
+                    "Sin evidencia autenticada de cuenta, cuota o capacidades. Binding descartado. Sin inicio, selección ni permiso.").into());
+            }
+        }}}
+        rows
+    }
+}
+impl Drop for View{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Release);}}}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn config()->io::Result<Config>{let p=std::env::current_dir()?;Ok(Config{marketplace:Some(p.join("manifest")),provider:Some(p.join("provider"))})}
+    fn m(version:&str)->Result<Manifest,Failure>{manifest(format!(r#"{{"connector":"vercel","version":"{version}","transport":"remote_http"}}"#).as_bytes())}
+    fn wire()->serde_json::Value{
+        let scope=serde_json::json!({"owner":"o","workspace":"w","project":null,"conversation":"c"});
+        let key=serde_json::json!({"owner":"o","provider":"codex","account":"a"});
+        serde_json::json!({"selection":{"scope":scope.clone(),"account":key.clone(),"model":"m","mode":"native_agent","effort":null},
+            "profile":{"scope":scope,"key":key.clone(),"state":"active","billing":"subscription","valid_until_ms":100},
+            "negotiated":{"account":key,"model":"m","revision":"r","major":1,"minor":0,"valid_until_ms":90,"capabilities":{"agent":"supported"},"efforts":[]}})
+    }
+    fn review(v:&serde_json::Value,now:u64)->Result<ProviderReview,Failure>{provider_review(v.to_string().as_bytes(),now)}
+    #[test]fn manifest_is_exact_bounded_no_endpoints_or_duplicate_fields(){
+        assert!(m("1.2.3").is_ok());
+        for raw in [r#"{"connector":"unknown","version":"1","transport":"remote_http"}"#,
+            r#"{"connector":"vercel","version":"../x","transport":"remote_http"}"#,
+            r#"{"connector":"vercel","version":"1","version":"2","transport":"remote_http"}"#,
+            r#"{"connector":"vercel","version":"1","transport":"local_stdio","command":"anything"}"#]{
+            assert!(matches!(manifest(raw.as_bytes()),Err(Failure::Invalid)));
+        }
+        assert!(matches!(manifest(&vec![0;MAX_MANIFEST+1]),Err(Failure::Limit)));
+    }
+    #[test]fn exact_bytes_bind_manifest_review()->Result<(),Failure>{
+        let a=m("1")?;let b=manifest(b" {\"connector\":\"vercel\",\"version\":\"1\",\"transport\":\"remote_http\"}")?;
+        assert_ne!(a.manifest_sha256,b.manifest_sha256);Ok(())
+    }
+    #[test]fn gateway_checks_identity_expiry_and_unknown_capability()->Result<(),Failure>{
+        let v=wire();let r=review(&v,10)?;
+        assert_eq!(r.gate,Gate::ContractPass(gateway::Harness::Provider));assert_eq!(r.unknown,15);
+        assert_eq!(review(&v,90)?.gate,Gate::ContractRejected(gateway::Error::Expired));
+        let mut v=wire();v["profile"]["scope"]["workspace"]="other".into();
+        assert_eq!(review(&v,10)?.gate,Gate::ContractRejected(gateway::Error::Scope));
+        let mut v=wire();v["negotiated"]["capabilities"]=serde_json::json!({});
+        assert_eq!(review(&v,10)?.gate,Gate::ContractRejected(gateway::Error::Unsupported));Ok(())
+    }
+    #[test]fn billing_policy_and_extra_fields_fail_closed()->Result<(),Failure>{
+        let mut v=wire();v["profile"]["billing"]="api".into();
+        assert_eq!(review(&v,10)?.gate,Gate::PolicyBlocked);
+        v["profile"]["token"]="not-permitted".into();assert!(matches!(review(&v,10),Err(Failure::Invalid)));Ok(())
+    }
+    #[test]fn metadata_update_rollback_remove_and_stale_controls()->Result<(),Failure>{
+        let mut v=View::default();v.configure(config().map_err(|_|Failure::Io)?);
+        assert!(v.action(Panel::Studio,Command::Apply).is_none());
+        let first=m("1")?;let hash=first.manifest_sha256;v.result=Some((Panel::Studio,Ok(Review::Manifest(first))));
+        assert_eq!(v.apply(Panel::Providers,0,Command::Apply).0,false);
+        assert!(v.apply(Panel::Studio,0,Command::Apply).0);
+        assert!(!v.apply(Panel::Studio,0,Command::Apply).0);
+        assert_eq!(v.installed("vercel").map(|m|m.manifest_sha256),Some(hash));
+        v.result=Some((Panel::Studio,Ok(Review::Manifest(m("2")?))));
+        assert!(v.apply(Panel::Studio,v.revision,Command::Apply).0);
+        assert_eq!(v.installed("vercel").map(|m|m.version.as_str()),Some("2"));
+        assert!(v.apply(Panel::Studio,v.revision,Command::Rollback).0);
+        assert_eq!(v.installed("vercel").map(|m|m.manifest_sha256),Some(hash));
+        assert!(v.action(Panel::Studio,Command::Rollback).is_none());
+        assert!(v.apply(Panel::Studio,v.revision,Command::Remove).0);assert!(v.installed("vercel").is_none());Ok(())
+    }
+    #[test]fn navigation_cancels_and_drains_late_result()->Result<(),Failure>{
+        let mut v=View::default();v.configure(config().map_err(|_|Failure::Io)?);
+        let(tx,rx)=mpsc::sync_channel(1);let cancel=Arc::new(AtomicBool::new(false));
+        v.pending=Some(Pending{panel:Panel::Studio,cancel:Arc::clone(&cancel),rx});
+        v.navigate(Panel::Studio,Panel::Providers);assert!(cancel.load(Ordering::Acquire));
+        assert!(v.action(Panel::Providers,Command::Read).is_none());
+        tx.send(Ok(Review::Manifest(m("1")?))).map_err(|_|Failure::Io)?;
+        assert!(v.apply(Panel::Providers,v.revision,Command::Poll).0);
+        assert!(v.result.is_none());assert!(v.pending.is_none());assert!(v.manager.is_none());Ok(())
+    }
+    #[test]fn startup_requires_explicit_absolute_paths_and_no_duplicate_file()->io::Result<()>{
+        let c=config()?;let Some(p)=c.marketplace else{panic!("missing path");};
+        let args=vec!["fixtures".into(),"--service-review".into(),p.clone().into_os_string(),"-".into()];
+        assert!(split_startup_args(args)?.1.is_some());
+        assert!(split_startup_args(vec!["fixtures".into(),"--service-review".into(),p.clone().into_os_string(),p.into_os_string()]).is_err());
+        assert!(split_startup_args(vec!["fixtures".into(),"--service-review".into(),"relative".into(),"-".into()]).is_err());Ok(())
+    }
+}

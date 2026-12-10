@@ -28,13 +28,13 @@ pub(crate) enum Kind {
     PageFailed, SplitFailed, EditorRejected, DirtyClose, TabLimit,
     WorkerFailed, WorkspaceReadFailed, WorkspaceExternalChanged,
     WorkspaceWriteVerified, WorkspaceWriteRejected, WorkspaceWriteUncertain,
-    GitReadFailed, DiagnosticFailed, Session(Text), WindowFailed,
+    GitReadFailed, DiagnosticFailed, ServiceReviewFailed, ServiceMetadataChanged, Session(Text), WindowFailed,
 }
 impl Kind {
     fn severity(self)->NotificationSeverity {
         use NotificationSeverity::*;
         match self {
-            Self::WorkspaceWriteVerified|Self::Session(Text::SessionSaved)=>Info,
+            Self::WorkspaceWriteVerified|Self::ServiceMetadataChanged|Self::Session(Text::SessionSaved)=>Info,
             Self::EditorRejected|Self::DirtyClose|Self::TabLimit|Self::WorkspaceExternalChanged|
             Self::WorkspaceWriteRejected|Self::Session(Text::SessionDirty|Text::SessionBusy|Text::SessionFull|
                 Text::StudioCheckpointBlocked|Text::ComposeSessionBlocked|Text::WorkspaceSessionBlocked|Text::SessionPartial)=>Warning,
@@ -49,7 +49,8 @@ impl Kind {
             Self::WorkspaceExternalChanged=>Text::NoticeWorkspaceExternalChanged,
             Self::WorkspaceWriteVerified=>Text::NoticeWriteVerified,Self::WorkspaceWriteRejected=>Text::NoticeWriteRejected,
             Self::WorkspaceWriteUncertain=>Text::NoticeWriteUncertain,Self::GitReadFailed=>Text::NoticeGitFailed,
-            Self::DiagnosticFailed=>Text::NoticeDiagnosticFailed,Self::Session(t)=>t,Self::WindowFailed=>Text::WindowFailed,
+            Self::DiagnosticFailed=>Text::NoticeDiagnosticFailed,Self::ServiceReviewFailed=>Text::NoticeServiceReviewFailed,
+            Self::ServiceMetadataChanged=>Text::NoticeServiceMetadataChanged,Self::Session(t)=>t,Self::WindowFailed=>Text::WindowFailed,
         }
     }
 }

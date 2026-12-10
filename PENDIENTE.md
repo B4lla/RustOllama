@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F17/F12 revisión de servicios: Studio registra/actualiza/revierte/elimina metadatos locales de los cinco conectores mediante ConnectorManager, huella de bytes y confirmación; Providers usa Binding::admit para revisar declaraciones tipadas de cuenta, ámbito, negociación, vigencia y capacidades, con política de facturación y descarte de binding. Lectura explícita acotada, cancelación, revisión de un uso, notificaciones tipadas. 7 pruebas escritas, no ejecutadas.
+- [ ] **Residual marketplace/proveedores:** host autenticado, persistencia, instalación de paquetes, OAuth, discovery, herramientas efectivas, ejecución, cuentas reales y cuotas. No se ha habilitado ninguno de esos efectos; el gateway de producto y la selección de toolkit siguen bloqueados. Dependencias de ruta y versiones alineadas con raíz; lockfiles/compilación pendientes.
+
 - [x] F00a/F05 conexión humana PTY experimental GPUI: backend exacto de develop b9d5e52bf44a1078ea8ba9701d73e03b68b75762, feature opt-in, revisión asíncrona de ejecutable/huella, confirmación separada, sesión única, lectura directa de cursor y gaps con bytes escapados, entrada humana ASCII explícita, ETX, resize, recibos, cierre y veto de ventana hasta recibo o reconocimiento de incertidumbre. 6 pruebas de modelo escritas, no ejecutadas.
 - [ ] **Residual terminal:** Floem no tiene veto previo de cierre, PTY humano GPUI sin aceptación Windows/Linux, renderer ANSI/IME, scrollback interactivo, árbol completo/ACL/egress, continuidad de daemon, terminal tools y ejecución agente autorizada. No conectar modelos ni exponer este lab a IPC.
 

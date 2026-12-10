@@ -19,7 +19,13 @@ ai-git-inspect = { path = "../../../crates/git-inspect" }
 ai-workspace = { path = "../../../crates/workspace" }
 ai-model-store = { path = "../../../crates/model-store" }
 ai-terminal = { path = "../../../crates/terminal", optional = true }
-serde_json = "=1.0.144"
+ai-domain = { path = "../../../crates/domain" }
+ai-tool-broker = { path = "../../../crates/tool-broker" }
+ai-provider-gateway = { path = "../../../crates/provider-gateway" }
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+sha2 = "=0.10.8"
+getrandom = "=0.3.2"
 unicode-segmentation = "=1.12.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
