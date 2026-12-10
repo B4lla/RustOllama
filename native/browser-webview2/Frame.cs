@@ -48,6 +48,13 @@ internal sealed record Frame(string Path, string Kind, int TotalLines, IReadOnly
         if (remain.Count != 0) throw new InvalidDataException("Missing property.");
     }
 
+    internal static bool SafePath(string path)
+    {
+        return path.Length is > 0 and <= 256
+            && path.Split('/').All(p => p.Length > 0 && p[0] != '.' && p[^1] != '.'
+                && p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_'));
+    }
+
     internal static Frame Parse(ReadOnlyMemory<byte> data)
     {
         using var json = JsonDocument.Parse(data, new JsonDocumentOptions { MaxDepth = 8 });
@@ -57,13 +64,10 @@ internal sealed record Frame(string Path, string Kind, int TotalLines, IReadOnly
             || root.GetProperty("type").GetString() != "inert_local_source")
             throw new InvalidDataException("Unsupported preview frame.");
         string path = root.GetProperty("path").GetString() ?? "";
-        bool safePath = path.Length is > 0 and <= 256
-            && path.Split('/').All(p => p.Length > 0 && p[0] != '.' && p[^1] != '.'
-                && p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_'));
         string kind = root.GetProperty("kind").GetString() ?? "";
         int total = root.GetProperty("total_lines").GetInt32();
         var rows = root.GetProperty("lines");
-        if (!safePath || kind is not ("text" or "markdown_source" or "code_source")
+        if (!SafePath(path) || kind is not ("text" or "markdown_source" or "code_source")
             || total is < 1 or > 524_289
             || rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() is < 1 or > 32)
             throw new InvalidDataException("Invalid preview metadata.");

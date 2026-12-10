@@ -13,6 +13,8 @@ internal static class Program
     {
         try
         {
+            if (args is ["--workspace-launch", var review, var reviewSha])
+                return WorkspaceLaunch.Run(review, reviewSha);
             if (args.Length > 0 && args[0] is ("--loopback-review" or "--loopback-check"))
                 return LoopbackOwner.Run(args);
             if (args is ["--runtime-available"])

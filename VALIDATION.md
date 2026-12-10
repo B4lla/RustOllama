@@ -89,3 +89,12 @@ el acceso desde WinForms/WebView2 con propietario ligado al arranque y
 rechaza antes del GET una identidad distinta, un listener comodín y un
 extremo TCP inexistente. Ubuntu valida el modo básico, no la tabla TCP
 de Windows. No acredita registro automático del workspace ni egress OS.
+
+## F11 — lanzamiento supervisado de un servidor del workspace
+
+CI Windows compila un fixture Rust con servidor y descendiente reales.
+El recorrido valida directorio de trabajo, argumentos con espacios,
+comillas y barras, registro, fuente inerte y cierre del job al cerrar el
+visor y al terminar abruptamente el supervisor. Rechaza un SHA incorrecto y
+un puerto ocupado sin adoptar su listener. No acredita sandbox, egress ni
+integración F05/F09 de producto.

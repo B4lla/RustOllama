@@ -84,4 +84,4 @@ function Stop-LocalPreviewHost {
     } finally { $Child.Dispose() }
 }
 
-Export-ModuleMember -Function Start-LocalPreviewHost,Stop-LocalPreviewHost
+Export-ModuleMember -Function Get-ReviewedPreviewBinary,Start-LocalPreviewHost,Stop-LocalPreviewHost

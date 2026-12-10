@@ -100,3 +100,50 @@ de la captura. No protege contra un proceso local privilegiado ni contra
 cambios concurrentes en la carpeta de instalación del host .NET que
 hayas elegido como confiable. No habilita aplicaciones activas,
 WebSockets ni acceso a LAN.
+
+## Arrancar y registrar un servidor revisado del workspace
+
+Este modo Windows opcional **ejecuta** el binario y los argumentos del
+manifest. Úsalo sólo con un servidor y un proyecto de confianza. No
+ejecuta un shell por debajo, no instala herramientas y no adopta procesos
+existentes. El servidor debe escuchar él mismo en el puerto revisado y
+sólo en IPv4 loopback; si el listener pertenece a un hijo de npm u otro
+launcher, usa el ejecutable servidor directo.
+
+Guarda un JSON UTF-8 como este. Los hashes deben corresponder al binario
+y al archivo exactos que has revisado; los argumentos son ejemplos de un
+servidor propio, no una interfaz exigida por RustOllama.
+
+~~~json
+{"schema":1,"root":"C:\\work\\mi-app",
+ "executable":"C:\\work\\mi-app\\dev-server.exe",
+ "executable_sha256":"<sha256 del ejecutable>",
+ "args":["--bind","127.0.0.1","--port","4173"],"port":4173,
+ "route":"public/source.html","source_sha256":"<sha256 de la fuente>"}
+~~~
+
+Con el CLI y el host revisados como arriba:
+
+~~~powershell
+$review = (Resolve-Path .\preview-workspace.json).Path
+$reviewSha = (Get-FileHash -LiteralPath $review -Algorithm SHA256).Hash.ToLowerInvariant()
+$args = @('-NoLogo','-NoProfile','-STA','-File','.\scripts\browser\workspace-preview.ps1',
+  '-Cli',$cli,'-CliSha256',$cliSha,'-PreviewHost',$preview,'-PreviewHostSha256',$previewSha,
+  '-Review',$review,'-ReviewSha256',$reviewSha)
+pwsh @args
+~~~
+
+El supervisor fija el directorio, arranca el proceso suspendido, lo
+asigna a un [Job Object de Windows](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+y sólo entonces lo reanuda. No pasa el entorno completo ni la entrada
+del visor al servidor. Espera hasta 12 s por el listener exacto y registra
+PID y hora sin intervención manual. Rust vuelve a verificar el propietario
+de la conexión antes de capturar los bytes revisados. El límite de sesión
+es de 10 min; al cerrar el visor o el supervisor, termina el job propio.
+El host nunca borra archivos del workspace ni termina procesos por PID.
+
+El job controla el ciclo de vida, **no es un sandbox**. La aplicación
+elegida puede leer, escribir o abrir sus propias conexiones según los
+permisos normales. No hay garantía OS de egress; tampoco se abre HTML
+activo, no se exploran procesos ya arrancados y no se modifica el daemon
+del producto. Los binarios, DLLs y directorios deben ser de confianza.

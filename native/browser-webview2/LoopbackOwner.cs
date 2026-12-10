@@ -66,7 +66,10 @@ internal static class LoopbackOwner
         }
     }
 
-    private static bool Listener(uint pid, ushort port)
+    internal static bool PortListening(ushort port) =>
+        Table(AfInet).Concat(Table(AfInet6)).Any(r => r.LocalPort == port && r.State == Listen);
+
+    internal static bool Listener(uint pid, ushort port)
     {
         var ipv4 = Table(AfInet).Where(r => r.LocalPort == port && r.State == Listen).ToArray();
         return ipv4.Length == 1 && ipv4[0].Local == LoopbackV4 && ipv4[0].Pid == pid

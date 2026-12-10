@@ -11,6 +11,8 @@ on:
       - 'scripts/browser/**'
       - 'scripts/validation/f11_browser_gui_smoke.ps1'
       - 'scripts/validation/f11_webview2_frame_smoke.ps1'
+      - 'scripts/validation/f11_workspace_preview_smoke.ps1'
+      - 'scripts/validation/fixtures/f11_workspace_server.rs'
       - 'native/browser-webview2/**'
 permissions:
   contents: read
@@ -60,3 +62,10 @@ jobs:
         run: |
           $env:RUSTOLLAMA_F11_LOOPBACK_HOST = (Resolve-Path -LiteralPath ./native/browser-webview2/bin/Release/net8.0-windows/rustollama-browser-preview.exe).Path
           cargo +1.85.1 test --locked -p ai-cli --test browser_loopback windows_hosted_loopback_ -- --ignored --nocapture --test-threads=1
+      - name: Exercise Windows workspace launch, verified preview and job cleanup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustc +1.85.1 --edition 2024 ./scripts/validation/fixtures/f11_workspace_server.rs -o ./target/f11-workspace-fixture.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/validation/f11_workspace_preview_smoke.ps1 -ServerFixture ./target/f11-workspace-fixture.exe
