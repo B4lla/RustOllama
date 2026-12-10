@@ -414,3 +414,45 @@ async fn operator_reason_is_terminal_and_invalid_transitions_are_rejected() -> T
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn rejected_claim_clock_never_starts_or_changes_journal() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("guarded")?;
+    db.queue_check_job(&job, 100).await?;
+    let before = db.check_job_history(&job).await?;
+    let outcome = db.run_check_job_guarded(&job, |_| Err(StoreError::MaintenanceClock)).await;
+    assert!(matches!(outcome, Err(StoreError::MaintenanceClock)));
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    assert_eq!(db.check_job_history(&job).await?, before);
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.run_check_job(&job).await?, CheckJobState::Passed);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_finish_clock_is_recovered_as_unknown_without_replay() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("guarded")?;
+    db.queue_check_job(&job, 100).await?;
+    let mut observations = 0;
+    let outcome = db.run_check_job_guarded(&job, |_| {
+        observations += 1;
+        if observations == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await;
+    assert_eq!(observations, 2);
+    assert!(matches!(outcome, Err(StoreError::MaintenanceClock)));
+    let running = db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(running.state, CheckJobState::Running);
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_check_jobs(running.updated_ms).await?, 1);
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert!(matches!(db.run_check_job(&job).await, Err(StoreError::JobTransition)));
+    db.close().await;
+    Ok(())
+}

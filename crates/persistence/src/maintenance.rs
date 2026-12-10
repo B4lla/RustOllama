@@ -296,16 +296,31 @@ impl Instance {
     /// explicit recovery as unknown; a terminal ID cannot be executed again.
     /// Exclusive &mut self prevents same-instance recovery while this runs.
     pub async fn run_check_job(&mut self, id: &JobId) -> Result<CheckJobState> {
+        self.run_check_job_guarded(id, |_| Ok(())).await
+    }
+
+    /// The trusted local caller may veto the actual clock sample used by SQL.
+    /// Before claim no job transition is written. After claim, a veto leaves
+    /// the job running until explicit recovery records Unknown, never replay.
+    pub async fn run_check_job_guarded(
+        &mut self,
+        id: &JobId,
+        mut observe: impl FnMut(u64) -> Result<()>,
+    ) -> Result<CheckJobState> {
         let mut tx = self.pool.begin().await?;
+        let claim_ms = now_ms()?;
+        observe(unsigned(claim_ms)?)?;
         let result = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
-            .bind(now_ms()?).bind(id.as_str()).execute(&mut *tx).await?;
+            .bind(claim_ms).bind(id.as_str()).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         let started: i64 = sqlx::query_scalar("SELECT started_ms FROM maintenance_job WHERE job_id=? AND state='running'")
             .bind(id.as_str()).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         let state = if integrity(&self.pool).await.is_ok() { CheckJobState::Passed } else { CheckJobState::Failed };
+        let finish_ms = now_ms()?;
+        observe(unsigned(finish_ms)?)?;
         let result = sqlx::query(include_str!("../queries/finish_check_job.sql"))
-            .bind(state.as_str()).bind(now_ms()?).bind(id.as_str()).bind(started).execute(&self.pool).await?;
+            .bind(state.as_str()).bind(finish_ms).bind(id.as_str()).bind(started).execute(&self.pool).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         Ok(state)
     }

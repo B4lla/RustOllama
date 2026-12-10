@@ -1,7 +1,7 @@
 //! Explicit, foreground laboratory supervisor for the daemon's own fixed
 //! maintenance worker. No shell, external adapters, automatic restart or IPC.
 use ai_persistence::{CheckJobState, Instance};
-use super::stop_signals::StopSignals;
+use super::{maintenance_clock::ClockGuard, stop_signals::StopSignals};
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -201,15 +201,17 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             }
         }
         if stop.load(Ordering::Acquire) { return Ok(true); }
-        let recovered = db.recover_interrupted(super::now_ms()?).await?;
+        let mut clock = ClockGuard::new();
+        let recovered = db.recover_interrupted(clock.sample()?).await?;
         println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         let mut completed = 0;
         let mut waited = false;
         let mut expired = 0u64;
         for _ in 0..BATCH_LIMIT {
             if stop.load(Ordering::Acquire) { break; }
-            let now = super::now_ms()?;
-            expired += db.expire_check_windows(now).await?;
+            expired += db.expire_check_windows(clock.sample()?).await?;
+            if stop.load(Ordering::Acquire) { break; }
+            let now = clock.sample()?;
             let id = match db.next_check_job_at(now).await? {
                 Some(id) => id,
                 None => {
@@ -233,12 +235,24 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
                 }
             };
             if stop.load(Ordering::Acquire) { break; }
-            let state = db.run_check_job(&id).await?;
+            let mut first_sample = true;
+            let mut stopped_before_claim = false;
+            let outcome = db.run_check_job_guarded(&id, |utc| {
+                clock.observe(utc)?;
+                if first_sample && stop.load(Ordering::Acquire) {
+                    stopped_before_claim = true;
+                    return Err(ai_persistence::StoreError::JobTransition);
+                }
+                first_sample = false;
+                Ok(())
+            }).await;
+            if stopped_before_claim { break; }
+            let state = outcome?;
             if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
             completed += 1;
         }
         let stopped = stop.load(Ordering::Acquire);
-        let queue = db.check_queue_snapshot(super::now_ms()?).await?;
+        let queue = db.check_queue_snapshot(clock.sample()?).await?;
         let pending = queue.next_due.is_some();
         let expired_remaining = queue.expired > 0;
         println!("maintenance completed={completed} pending={pending} stop_requested={stopped}");
