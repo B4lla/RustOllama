@@ -12,8 +12,9 @@ pub struct Hint<'a>{pub sequence:u64,pub kind:HintKind,pub label:Option<&'a Labe
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Work{Dirty(Vec<Label>),FullRescan}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Batch{generation:u64,work:Work}
+pub struct Batch{scope:Scope,generation:u64,work:Work}
 impl Batch{
+    pub fn scope(&self)->&Scope{&self.scope}
     pub fn generation(&self)->u64{self.generation}
     pub fn work(&self)->&Work{&self.work}
 }
@@ -47,7 +48,7 @@ impl Queue{
     }
     pub fn pending(&self,scope:&Scope)->Result<Batch,Error>{
         if scope!=&self.scope{return Err(Error::Denied);}
-        Ok(Batch{generation:self.generation,work:if self.rescan{Work::FullRescan}else{Work::Dirty(self.dirty.iter().cloned().collect())}})
+        Ok(Batch{scope:self.scope.clone(),generation:self.generation,work:if self.rescan{Work::FullRescan}else{Work::Dirty(self.dirty.iter().cloned().collect())}})
     }
     /// Acknowledge only after authoritative reconciliation and successful
     /// index updates. New hints during processing invalidate the old batch.

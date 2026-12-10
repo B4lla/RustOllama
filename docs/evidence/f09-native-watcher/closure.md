@@ -17,3 +17,5 @@ cargo test --locked -p ai-context-engine --all-features
 cargo clippy --locked -p ai-context-engine --all-targets --all-features -- -D warnings
 ```
 Siete pruebas nuevas escritas, no ejecutadas (cuatro integración de chunks, tres traducción de eventos; no smoke nativo). No declarar F09 cerrada.
+
+El ciclo de aplicación transaccional y ACK tras commit se amplía en `docs/evidence/f09-index-cycle/closure.md`; el escaneo autenticado real continúa pendiente.

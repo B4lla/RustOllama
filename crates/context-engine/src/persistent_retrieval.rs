@@ -97,6 +97,8 @@ impl CombinedSelection{
 mod embeddings;
 #[cfg(feature="embedding-lab")]
 pub use embeddings::{Candidate,Missing,Write,SemanticSelection,HybridSelection,HybridHit};
+mod reconcile;
+pub use reconcile::{Snapshot,Scan,IndexMode,Applied};
 pub struct IndexDb{conn:SqliteConnection,scope:Scope,limits:Limits,binding:Hash}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
 fn binding(scope:&Scope,l:Limits)->Hash{
@@ -197,52 +199,16 @@ impl IndexDb{
     #[cfg(feature="syntax-lab")]
     pub async fn replace_structured(&mut self,g:&Grant<'_>,expected:u64,previous:Option<&Reference>,text:&str,
         chunking:Chunking,limits:crate::structural_retrieval::Limits,mut cancelled:impl FnMut()->bool)->Result<u64>{
-        use crate::structural_retrieval as s;
-        grant(&self.scope,g)?;
-        if g.reference.original!=g.reference.indexed||g.reference.provenance!=[0;32]{return Err(Error::Unsupported);}
         if text.len()>self.limits.source_bytes{return Err(Error::Capacity);}
-        let sg=s::Grant{scope:&self.scope,source:&g.reference.indexed,admission:g.admission};
-        let convert=|e|match e{
-            s::Error::Denied=>Error::Denied,s::Error::Stale=>Error::Stale,s::Error::Capacity=>Error::Capacity,
-            s::Error::Cancelled=>Error::Cancelled,s::Error::Unsupported=>Error::Unsupported,_=>Error::Invalid,
-        };
-        let analysis=s::analyze(&self.scope,&g.reference.indexed,&sg,text,limits,&mut cancelled).map_err(convert)?;
-        let grammar=match analysis.language(){
-            s::Language::Rust=>"rust@0.24.2",s::Language::Python=>"python@0.25.0",
-            s::Language::JavaScript=>"javascript@0.25.0",s::Language::TypeScript=>"typescript@0.23.2",s::Language::Tsx=>"tsx@0.23.2",
-        };
-        let mut symbols=Vec::new();
-        for sym in analysis.symbols(&sg).map_err(convert)?{
-            let kind=match sym.kind(){
-                s::Kind::Function=>"function",s::Kind::Method=>"method",s::Kind::Class=>"class",s::Kind::Struct=>"struct",
-                s::Kind::Enum=>"enum",s::Kind::Trait=>"trait",s::Kind::Interface=>"interface",s::Kind::Type=>"type",
-                s::Kind::Module=>"module",s::Kind::Constant=>"constant",s::Kind::Variable=>"variable",
-            };
-            let bytes=sym.bytes();
-            let body=text.get(bytes.clone()).ok_or(Error::Integrity)?;
-            symbols.push(StoredSymbol{name:sym.name().to_owned(),kind,bytes,lines:sym.lines(),columns:sym.columns(),hash:content_hash(body.as_bytes())});
-        }
-        let data=SyntaxData{grammar,partial:analysis.partial(),symbols};
+        let data=prepare_syntax(&self.scope,g,text,limits,&mut cancelled)?;
         self.replace_inner(g,expected,previous,text,chunking,Some(data),cancelled).await
     }
     async fn replace_inner(&mut self,g:&Grant<'_>,expected:u64,previous:Option<&Reference>,text:&str,
         chunking:Chunking,syntax:Option<SyntaxData>,mut cancelled:impl FnMut()->bool)->Result<u64>{
-        grant(&self.scope,g)?;
+        let prepared=prepare_source(&self.scope,self.limits,g,text,chunking,syntax,&mut cancelled)?;
         let r=g.reference;
-        if text.len()>self.limits.source_bytes{return Err(Error::Capacity);}
-        if text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){return Err(Error::Invalid);}
-        if content_hash(text.as_bytes())!=r.indexed.hash{return Err(Error::Stale);}
-        if cancelled(){return Err(Error::Cancelled);}
-        // Structured mode uses declaration boundaries only when explicitly
-        // requested with SplitLongLines. WholeLines remains unchanged.
-        #[cfg(feature="syntax-lab")]
-        let chunks=if let Some(data)=syntax.as_ref().filter(|_|chunking==Chunking::SplitLongLines){
-            retrieval::split_structured(text,&r.indexed,self.limits,self.limits.chunks,
-                data.symbols.iter().map(|s|s.bytes.clone()).collect(),&mut cancelled)
-        }else{retrieval::split(text,&r.indexed,self.limits,self.limits.chunks,chunking)};
-        #[cfg(not(feature="syntax-lab"))]
-        let chunks=retrieval::split(text,&r.indexed,self.limits,self.limits.chunks,chunking);
-        let chunks=chunks.map_err(|e|if e==retrieval::Error::Cancelled{Error::Cancelled}else{Error::Retrieval(e)})?;
+        let chunks=&prepared.chunks;
+        let syntax=&prepared.syntax;
         let mut tx=self.conn.begin().await?;
         expect_revision(&mut tx,self.binding,expected).await?;
         let old=get(&mut tx,&r.indexed.label).await?;
@@ -254,34 +220,12 @@ impl IndexDb{
         if size(sources)? >= self.limits.sources
             || size(bytes)?.checked_add(text.len()).is_none_or(|n|n>self.limits.index_bytes)
             || size(count)?.checked_add(chunks.len()).is_none_or(|n|n>self.limits.chunks){return Err(Error::Capacity);}
-        if let Some(data)=&syntax{
+        if let Some(data)=syntax{
             let count:i64=sqlx::query_scalar("SELECT count(*) FROM f09_symbol WHERE label<>?").bind(r.indexed.label.as_str()).fetch_one(&mut *tx).await?;
             if size(count)?.checked_add(data.symbols.len()).is_none_or(|n|n>self.limits.chunks){return Err(Error::Capacity);}
         }
         erase(&mut tx,&r.indexed.label).await?;
-        sqlx::query("INSERT INTO f09_source(label,hash,original_label,original_hash,provenance,bytes,chunking) VALUES(?,?,?,?,?,?,?)")
-            .bind(r.indexed.label.as_str()).bind(r.indexed.hash.as_slice()).bind(r.original.label.as_str())
-            .bind(r.original.hash.as_slice()).bind(r.provenance.as_slice()).bind(num(text.len())?).bind(mode(chunking)).execute(&mut *tx).await?;
-        for c in chunks{
-            if cancelled(){return Err(Error::Cancelled);}
-            let b=c.byte_range();let(l,h)=c.lines();let(c1,c2)=c.byte_columns();
-            let part=text.get(b.clone()).ok_or(Error::Integrity)?;let digest=content_hash(part.as_bytes());
-            let row=sqlx::query("INSERT INTO f09_chunk(label,start_byte,end_byte,first_line,last_line,first_column,end_column,hash) VALUES(?,?,?,?,?,?,?,?)")
-                .bind(r.indexed.label.as_str()).bind(num(b.start)?).bind(num(b.end)?).bind(num(l)?).bind(num(h)?)
-                .bind(num(c1)?).bind(num(c2)?).bind(digest.as_slice()).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO f09_fts(rowid,body) VALUES(?,?)").bind(row.last_insert_rowid()).bind(part).execute(&mut *tx).await?;
-        }
-        if let Some(data)=syntax{
-            sqlx::query("INSERT INTO f09_syntax(label,grammar,partial) VALUES(?,?,?)")
-                .bind(r.indexed.label.as_str()).bind(data.grammar).bind(i64::from(data.partial)).execute(&mut *tx).await?;
-            for sym in data.symbols{
-                if cancelled(){return Err(Error::Cancelled);}
-                sqlx::query("INSERT INTO f09_symbol(label,name,kind,start_byte,end_byte,first_line,last_line,first_column,end_column,hash) VALUES(?,?,?,?,?,?,?,?,?,?)")
-                    .bind(r.indexed.label.as_str()).bind(sym.name).bind(sym.kind).bind(num(sym.bytes.start)?).bind(num(sym.bytes.end)?)
-                    .bind(num(sym.lines.0)?).bind(num(sym.lines.1)?).bind(num(sym.columns.0)?).bind(num(sym.columns.1)?)
-                    .bind(sym.hash.as_slice()).execute(&mut *tx).await?;
-            }
-        }
+        insert_prepared(&mut tx,prepared,&mut cancelled).await?;
         if cancelled(){return Err(Error::Cancelled);}
         let next=bump(&mut tx,expected).await?;tx.commit().await?;Ok(next)
     }
@@ -494,4 +438,84 @@ impl IndexDb{
         sqlx::query("INSERT INTO f09_fts(f09_fts) VALUES('integrity-check')").execute(&mut *tx).await?;
         tx.commit().await?;Ok(())
     }
+}
+
+// Shared preparation and insertion for direct updates and reconciliation.
+#[cfg(feature="syntax-lab")]
+fn prepare_syntax(scope:&Scope,g:&Grant<'_>,text:&str,limits:crate::structural_retrieval::Limits,
+    cancelled:&mut impl FnMut()->bool)->Result<SyntaxData>{
+        use crate::structural_retrieval as s;
+        grant(scope,g)?;
+        if g.reference.original!=g.reference.indexed||g.reference.provenance!=[0;32]{return Err(Error::Unsupported);}
+        let sg=s::Grant{scope:scope,source:&g.reference.indexed,admission:g.admission};
+        let convert=|e|match e{
+            s::Error::Denied=>Error::Denied,s::Error::Stale=>Error::Stale,s::Error::Capacity=>Error::Capacity,
+            s::Error::Cancelled=>Error::Cancelled,s::Error::Unsupported=>Error::Unsupported,_=>Error::Invalid,
+        };
+        let analysis=s::analyze(scope,&g.reference.indexed,&sg,text,limits,&mut *cancelled).map_err(convert)?;
+        let grammar=match analysis.language(){
+            s::Language::Rust=>"rust@0.24.2",s::Language::Python=>"python@0.25.0",
+            s::Language::JavaScript=>"javascript@0.25.0",s::Language::TypeScript=>"typescript@0.23.2",s::Language::Tsx=>"tsx@0.23.2",
+        };
+        let mut symbols=Vec::new();
+        for sym in analysis.symbols(&sg).map_err(convert)?{
+            let kind=match sym.kind(){
+                s::Kind::Function=>"function",s::Kind::Method=>"method",s::Kind::Class=>"class",s::Kind::Struct=>"struct",
+                s::Kind::Enum=>"enum",s::Kind::Trait=>"trait",s::Kind::Interface=>"interface",s::Kind::Type=>"type",
+                s::Kind::Module=>"module",s::Kind::Constant=>"constant",s::Kind::Variable=>"variable",
+            };
+            let bytes=sym.bytes();
+            let body=text.get(bytes.clone()).ok_or(Error::Integrity)?;
+            symbols.push(StoredSymbol{name:sym.name().to_owned(),kind,bytes,lines:sym.lines(),columns:sym.columns(),hash:content_hash(body.as_bytes())});
+        }
+        let data=SyntaxData{grammar,partial:analysis.partial(),symbols};
+    Ok(data)
+}
+struct Prepared<'a>{reference:&'a Reference,text:&'a str,chunking:Chunking,chunks:Vec<retrieval::ChunkRef>,syntax:Option<SyntaxData>}
+fn prepare_source<'a>(scope:&Scope,limits:Limits,g:&Grant<'a>,text:&'a str,chunking:Chunking,syntax:Option<SyntaxData>,
+    cancelled:&mut impl FnMut()->bool)->Result<Prepared<'a>>{
+        grant(scope,g)?;
+        let r=g.reference;
+        if text.len()>limits.source_bytes{return Err(Error::Capacity);}
+        if text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){return Err(Error::Invalid);}
+        if content_hash(text.as_bytes())!=r.indexed.hash{return Err(Error::Stale);}
+        if cancelled(){return Err(Error::Cancelled);}
+        // Structured mode uses declaration boundaries only when explicitly
+        // requested with SplitLongLines. WholeLines remains unchanged.
+        #[cfg(feature="syntax-lab")]
+        let chunks=if let Some(data)=syntax.as_ref().filter(|_|chunking==Chunking::SplitLongLines){
+            retrieval::split_structured(text,&r.indexed,limits,limits.chunks,
+                data.symbols.iter().map(|s|s.bytes.clone()).collect(),&mut *cancelled)
+        }else{retrieval::split(text,&r.indexed,limits,limits.chunks,chunking)};
+        #[cfg(not(feature="syntax-lab"))]
+        let chunks=retrieval::split(text,&r.indexed,limits,limits.chunks,chunking);
+        let chunks=chunks.map_err(|e|if e==retrieval::Error::Cancelled{Error::Cancelled}else{Error::Retrieval(e)})?;
+    Ok(Prepared{reference:r,text,chunking,chunks,syntax})
+}
+async fn insert_prepared(tx:&mut Tx<'_>,prepared:Prepared<'_>,cancelled:&mut impl FnMut()->bool)->Result<()>{
+    let Prepared{reference:r,text,chunking,chunks,syntax}=prepared;
+        sqlx::query("INSERT INTO f09_source(label,hash,original_label,original_hash,provenance,bytes,chunking) VALUES(?,?,?,?,?,?,?)")
+            .bind(r.indexed.label.as_str()).bind(r.indexed.hash.as_slice()).bind(r.original.label.as_str())
+            .bind(r.original.hash.as_slice()).bind(r.provenance.as_slice()).bind(num(text.len())?).bind(mode(chunking)).execute(&mut **tx).await?;
+        for c in chunks{
+            if cancelled(){return Err(Error::Cancelled);}
+            let b=c.byte_range();let(l,h)=c.lines();let(c1,c2)=c.byte_columns();
+            let part=text.get(b.clone()).ok_or(Error::Integrity)?;let digest=content_hash(part.as_bytes());
+            let row=sqlx::query("INSERT INTO f09_chunk(label,start_byte,end_byte,first_line,last_line,first_column,end_column,hash) VALUES(?,?,?,?,?,?,?,?)")
+                .bind(r.indexed.label.as_str()).bind(num(b.start)?).bind(num(b.end)?).bind(num(l)?).bind(num(h)?)
+                .bind(num(c1)?).bind(num(c2)?).bind(digest.as_slice()).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO f09_fts(rowid,body) VALUES(?,?)").bind(row.last_insert_rowid()).bind(part).execute(&mut **tx).await?;
+        }
+        if let Some(data)=syntax{
+            sqlx::query("INSERT INTO f09_syntax(label,grammar,partial) VALUES(?,?,?)")
+                .bind(r.indexed.label.as_str()).bind(data.grammar).bind(i64::from(data.partial)).execute(&mut **tx).await?;
+            for sym in data.symbols{
+                if cancelled(){return Err(Error::Cancelled);}
+                sqlx::query("INSERT INTO f09_symbol(label,name,kind,start_byte,end_byte,first_line,last_line,first_column,end_column,hash) VALUES(?,?,?,?,?,?,?,?,?,?)")
+                    .bind(r.indexed.label.as_str()).bind(sym.name).bind(sym.kind).bind(num(sym.bytes.start)?).bind(num(sym.bytes.end)?)
+                    .bind(num(sym.lines.0)?).bind(num(sym.lines.1)?).bind(num(sym.columns.0)?).bind(num(sym.columns.1)?)
+                    .bind(sym.hash.as_slice()).execute(&mut **tx).await?;
+            }
+        }
+    Ok(())
 }

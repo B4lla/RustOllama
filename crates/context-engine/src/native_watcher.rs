@@ -122,6 +122,14 @@ impl Session{
         self.queue.acknowledge(scope,batch).map_err(|e|if e==index_reconcile::Error::Stale{Error::Stale}else{Error::Queue(e)})?;
         self.known=set;Ok(())
     }
+    /// ACK a committed cache reconciliation, using relative labels from its
+    /// complete managed inventory. Host binds this session to that namespace.
+    /// A late event causes Stale and must trigger a new scan, not rollback.
+    #[cfg(feature="fts-lab")]
+    pub fn acknowledge_applied(&mut self,scope:&Scope,namespace:&Label,applied:&crate::persistent_retrieval::Applied)->Result<(),Error>{
+        if applied.scope()!=scope||applied.namespace()!=namespace{return Err(Error::Denied);}
+        self.acknowledge(scope,applied.batch(),applied.known())
+    }
     pub fn stop(mut self,scope:&Scope)->Result<(),Error>{
         self.check(scope)?;
         self.watcher.unwatch(&self.root).map_err(|_|Error::Backend)
