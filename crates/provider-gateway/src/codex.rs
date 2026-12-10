@@ -3,6 +3,7 @@
 //! authorization from JSON, a response, or a provider notification.
 mod envelope;
 pub mod wire_v2;
+pub mod profile_journal;
 pub use envelope::{classify_line, Incoming, Method};
 
 use crate::{AccountSnapshot, Binding, Failure, Mode, Negotiated, ThreadBinding};

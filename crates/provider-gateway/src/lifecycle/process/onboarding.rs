@@ -161,6 +161,7 @@ pub struct LoginProcess {
     interrupted: bool,
     failed: bool,
     exit: Option<Exit>,
+    handed_off: bool,
 }
 impl LoginProcess {
     pub fn launch(prepared: Prepared, decoder: &wire_v2::Decoder, host: &mut impl Host,
@@ -196,14 +197,14 @@ impl LoginProcess {
         match result {
             Ok((child, input, output, last_now)) => Ok(Self { prepared, claim, attempt, child,
                 input: Some(input), output: Some(output), frames, last_now, initialized: false,
-                interrupted: false, failed: false, exit: None }),
+                interrupted: false, failed: false, exit: None, handed_off: false }),
             Err(e) => { host.launch_uncertain(&prepared, &claim); Err(e) }
         }
     }
     pub fn phase(&self) -> auth::Phase { self.attempt.phase() }
     pub fn initialized(&self) -> bool { self.initialized && !self.failed }
     fn fail(&mut self, host: &mut impl Host, e: Error) -> Error {
-        if !self.failed {
+        if !self.failed && !self.handed_off {
             self.failed = true;
             self.attempt.fail();
             self.input.take();
@@ -214,6 +215,7 @@ impl LoginProcess {
         e
     }
     fn live(&mut self, now: u64, host: &mut impl Host) -> Result<(), Error> {
+        if self.handed_off { return Err(Error::State); }
         if self.failed || self.interrupted || self.exit.is_some() {
             return Err(self.fail(host, Error::State));
         }
@@ -399,12 +401,14 @@ impl LoginProcess {
             || evidence == self.prepared.review.evidence { return Err(self.fail(host, Error::Review)); }
         // Never unlock here. Registration must atomically commit the exact
         // credential generation and transfer the durable claim at the host.
+        self.handed_off = true;
         Ok(Registration { receipt, claim: self.claim.clone(), exit_evidence: evidence,
             fingerprint: self.prepared.fingerprint })
     }
     /// Always available for cleanup, including expired/revoked/cancelled
     /// attempts. Returns direct exit only; never authorization to reuse.
     pub async fn abort(&mut self, host: &mut impl Host, timeout_ms: u64) -> Result<Exit, Error> {
+        if self.handed_off { return Err(Error::State); }
         self.fail(host, Error::State);
         self.stop_child(timeout_ms).await
     }
