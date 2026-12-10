@@ -1,7 +1,7 @@
 # F15: catálogo de subagentes y estado del coordinador
 
 **Alcance:** núcleo en memoria, bajo un supervisor de confianza. No expone un
-endpoint, no arranca procesos y no persiste el catálogo.
+endpoint ni arranca procesos. La persistencia offline se describe en [el ADR posterior](f15-durable-agent-catalog.md).
 
 - El supervisor puede crear, listar, editar y quitar perfiles en el ámbito
   exacto de una conversación. Cada mutación exige la revisión vigente y no

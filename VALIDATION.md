@@ -1,5 +1,13 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12: persistencia offline del catálogo F15
+
+Linux: 85 pruebas de ai-agent-core; 3 pruebas nuevas de comandos entre
+procesos, 7 smoke y 1 de recuperación del daemon pasan (otra omitida por la
+suite); build del daemon correcto. Sin prueba Windows ni datos reales.
+[Uso, comandos y límites](docs/adr/f15-durable-agent-catalog.md).
+
+
 ## PR-12: catálogo y estado de subagentes
 
 Validación del núcleo de F15 en Linux: 84 pruebas de `ai-agent-core` (78

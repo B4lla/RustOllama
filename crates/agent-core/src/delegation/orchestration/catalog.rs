@@ -9,14 +9,19 @@ use crate::{
 };
 use ai_domain::RunId;
 use ai_tool_broker::Scope;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
 };
 
 const MAX_AGENTS: usize = 128;
+pub const MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
+const SCHEMA_VERSION: u16 = 1;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodePreference {
     #[default]
     Automatic,
@@ -24,13 +29,24 @@ pub enum NodePreference {
     Pinned(NonZeroU64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentProfile {
     pub id: String,
     pub role: Role,
     pub local_model: String,
+    #[serde(with = "profile_tools")]
     pub tools: BTreeSet<ToolKind>,
     pub node: NodePreference,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u16,
+    scope: Digest,
+    revision: u64,
+    profiles: Vec<AgentProfile>,
 }
 
 /// A trusted supervisor owns each catalog and must authenticate callers before
@@ -54,6 +70,57 @@ impl AgentCatalog {
             allowed,
             entries: BTreeMap::new(),
         })
+    }
+
+    /// Store configuration only, not current runs, permissions from the
+    /// host, handles, grants or active model sessions.
+    pub fn encode(&self, scope: &Scope) -> Result<Vec<u8>, Error> {
+        self.check_scope(scope)?;
+        let bytes = serde_json::to_vec(&Snapshot {
+            version: SCHEMA_VERSION,
+            scope: scope_digest(scope)?,
+            revision: self.revision,
+            profiles: self.entries.values().cloned().collect(),
+        })
+        .map_err(|_| Error::Invalid)?;
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(bytes)
+    }
+
+    /// The caller supplies the current trusted ceiling. Serialized profiles
+    /// cannot grant any permission or authorize reactivation of work.
+    pub fn decode(scope: Scope, allowed: BTreeSet<ToolKind>, bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(Error::Limit);
+        }
+        let stored: Snapshot = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+        if stored.version != SCHEMA_VERSION {
+            return Err(Error::Invalid);
+        }
+        if stored.scope != scope_digest(&scope)? {
+            return Err(DagError::Scope.into());
+        }
+        if stored.profiles.len() > MAX_AGENTS {
+            return Err(Error::Limit);
+        }
+        if stored.revision < stored.profiles.len() as u64 {
+            return Err(Error::Invalid);
+        }
+        let mut catalog = Self::new(scope, allowed)?;
+        for profile in stored.profiles {
+            catalog.validate(&profile)?;
+            if catalog
+                .entries
+                .insert(profile.id.clone(), profile)
+                .is_some()
+            {
+                return Err(DagError::Duplicate.into());
+            }
+        }
+        catalog.revision = stored.revision;
+        Ok(catalog)
     }
 
     pub fn list(&self, scope: &Scope) -> Result<(u64, Vec<AgentProfile>), Error> {
@@ -201,4 +268,65 @@ fn read_only(tools: &BTreeSet<ToolKind>) -> bool {
     tools
         .iter()
         .all(|tool| matches!(tool, ToolKind::Read | ToolKind::Search))
+}
+
+fn scope_digest(scope: &Scope) -> Result<Digest, Error> {
+    let project = scope.project.as_ref().ok_or(DagError::Scope)?;
+    let conversation = scope.conversation.as_ref().ok_or(DagError::Scope)?;
+    let mut sha = Sha256::new();
+    sha.update(b"rustollama/f15/catalog-scope/v1");
+    for id in [
+        scope.owner.as_str(),
+        scope.workspace.as_str(),
+        project.as_str(),
+        conversation.as_str(),
+    ] {
+        sha.update([0]);
+        sha.update(id.as_bytes());
+    }
+    Ok(sha.finalize().into())
+}
+
+mod profile_tools {
+    use super::*;
+    use serde::{Deserializer, Serializer, de, ser};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Tool {
+        Read,
+        Search,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        values: &BTreeSet<ToolKind>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire: Vec<_> = values
+            .iter()
+            .map(|value| match value {
+                ToolKind::Read => Ok(Tool::Read),
+                ToolKind::Search => Ok(Tool::Search),
+                _ => Err(ser::Error::custom("only read and search are allowed")),
+            })
+            .collect::<Result<_, _>>()?;
+        wire.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeSet<ToolKind>, D::Error> {
+        let tools = Vec::<Tool>::deserialize(deserializer)?;
+        let mut result = BTreeSet::new();
+        for tool in tools {
+            let item = match tool {
+                Tool::Read => ToolKind::Read,
+                Tool::Search => ToolKind::Search,
+            };
+            if !result.insert(item) {
+                return Err(de::Error::custom("duplicate profile tool"));
+            }
+        }
+        Ok(result)
+    }
 }

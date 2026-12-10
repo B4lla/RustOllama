@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Invalid, Scope, Denied, Limit, Duplicate, Missing, State, Stale, Clock, Dependency }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role { Explorer, Researcher, TestRunner, Reviewer, ImplementationWorker, Custom }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access { ReadOnly, IsolatedWrite }

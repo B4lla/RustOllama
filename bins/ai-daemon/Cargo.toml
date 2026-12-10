@@ -14,6 +14,11 @@ tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fs2.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+ai-agent-core = { path = "../../crates/agent-core" }
+ai-tool-broker = { path = "../../crates/tool-broker" }
+tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 tempfile.workspace = true

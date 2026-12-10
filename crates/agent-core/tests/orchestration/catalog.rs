@@ -249,3 +249,57 @@ fn catalog_caps_and_duplicate_selection_preserve_last_good_revision() {
         Err(o::Error::Dag(d::Error::Duplicate))
     ));
 }
+
+#[test]
+fn codec_restores_configuration_not_run_state_and_never_grants_tools() {
+    let scope = scope();
+    let mut catalog = AgentCatalog::new(scope.clone(), tools()).unwrap();
+    let pinned = AgentProfile {
+        node: NodePreference::Pinned(NonZeroU64::new(8).unwrap()),
+        ..profile()
+    };
+    catalog.create(&scope, 0, pinned).unwrap();
+    let mut live = open(&catalog, 1);
+    submit(&mut live, vec![task("queued", &[])]);
+    let bytes = catalog.encode(&scope).unwrap();
+    let decoded = AgentCatalog::decode(scope.clone(), tools(), &bytes).unwrap();
+    assert_eq!(decoded.encode(&scope).unwrap(), bytes);
+    assert_eq!(decoded.list(&scope).unwrap(), catalog.list(&scope).unwrap());
+
+    let mut fresh_config = config();
+    fresh_config.epoch = [12; 32];
+    let fresh = decoded.open_run(&scope, 1, fresh_config).unwrap();
+    assert!(fresh.progress(&scope, &parent()).unwrap().tasks.is_empty());
+    assert_eq!(fresh.reserved_tokens(), 0);
+    assert!(matches!(
+        AgentCatalog::decode(scope.clone(), BTreeSet::new(), &bytes),
+        Err(o::Error::Denied)
+    ));
+
+    let other = Scope {
+        workspace: WorkspaceId::parse("different").unwrap(),
+        ..scope.clone()
+    };
+    assert!(matches!(
+        AgentCatalog::decode(other, tools(), &bytes),
+        Err(o::Error::Dag(d::Error::Scope))
+    ));
+    let mut malformed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    malformed["version"] = 2.into();
+    assert!(matches!(
+        AgentCatalog::decode(
+            scope.clone(),
+            tools(),
+            &serde_json::to_vec(&malformed).unwrap()
+        ),
+        Err(o::Error::Invalid)
+    ));
+    let mut duplicate: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let existing = duplicate["profiles"][0].clone();
+    duplicate["profiles"].as_array_mut().unwrap().push(existing);
+    duplicate["revision"] = 2.into();
+    assert!(matches!(
+        AgentCatalog::decode(scope, tools(), &serde_json::to_vec(&duplicate).unwrap()),
+        Err(o::Error::Dag(d::Error::Duplicate))
+    ));
+}
