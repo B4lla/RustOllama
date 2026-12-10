@@ -1,0 +1,9 @@
+# ADR-055 — Checkpoint transaccional de F16 (laboratorio)
+
+Estado: escrito, no compilado ni ejecutado. D125–D128 avanzan en contrato, no se cierran. F01/F06/F12/F15 mantienen bloqueada la integración.
+
+- Snapshot v1 JSON estricto con scope exacto, generación, reloj UTC y rollback guard, configuración inmutable, pausa, ocurrencias, intento, retry y lease. Límites defensivos del scheduler y 16 MiB de bytes. Validar versión, calendario exacto, IDs/leases, ocupación por job/worker y capacidad. No se serializa autorización, credenciales ni prompts; los metadatos siguen siendo sensibles.
+- CAS de los bytes previos completos (ausencia para alta). Mutar una copia, persistir antes de entregar resultados, incluso errores de dominio que cambian el estado. Conflicto, fallo ambiguo y cancelación de futuro dejan instancia envenenada hasta reapertura. Restaurar siempre pone activos en Unknown, mantiene slot, identidad e intento y persiste antes de devolver estado. Reloj retrocedido bloquea hasta marca previa.
+- SQLx opt-in reutiliza versión de workspace. Base dedicada explícitamente vacía, tabla singleton STRICT, application_id y user_version propios. La marca no autentica; el adaptador no asegura permisos, WAL/fsync ni crash real. No reemplaza las tablas normalizadas de D126 ni permite importar el checkpoint como backup.
+- Un CAS impide sobrescritura por escritores obsoletos, no impide que un worker ya autorizado siga vivo o que un archivo antiguo sustituya al actual. Host confiable, exclusividad, fencing epoch, idempotencia externa y evidencia de liberación siguen pendientes. No se autoriza ni ejecuta efecto alguno; A2/A3/A5 intactas.
+- No se cambia semántica provisional de calendario/reintentos F16. No se declara cumplida la gracia RunOnce, revisión mutable, grant_ref, historial durable completo ni autenticación. No hay nuevos crates externos fuera de las dependencias de workspace ya declaradas.

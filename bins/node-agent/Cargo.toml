@@ -1,5 +1,6 @@
 [package]
 name = "ai-node-agent"
+default-run = "ai-node-agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,3 +13,25 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+# Explicit data-plane laboratory; default node-agent remains inventory-only.
+ai-model-store = { path = "../../crates/model-store", optional = true, features = ["shared-cas-lab"] }
+rustls = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+tokio = { workspace = true, optional = true }
+
+[features]
+cas-replication-cli = ["cas-replication-lab", "dep:tokio"]
+cas-replication-lab = ["dep:ai-model-store", "dep:rustls", "dep:sha2", "dep:getrandom", "dep:fs2", "dep:tempfile"]
+
+[dev-dependencies]
+tokio.workspace = true
+
+[[bin]]
+name = "cas-replication-probe"
+path = "src/bin/cas_replication_probe.rs"
+required-features = ["cas-replication-cli"]

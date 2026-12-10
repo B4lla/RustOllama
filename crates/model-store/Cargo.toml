@@ -1,5 +1,6 @@
 [package]
 name = "ai-model-store"
+default-run = "model-store-probe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +14,22 @@ serde.workspace = true
 serde_json.workspace = true
 fs2.workspace = true
 tempfile.workspace = true
+sqlx = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["blocking", "rustls-tls"] }
+tokio = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+
+[features]
+shared-cas-cli = ["shared-cas-lab", "dep:tokio"]
+shared-cas-lab = ["dep:sqlx"]
+remote-http-lab = ["dep:reqwest"]
+remote-worker-lab = ["shared-cas-lab", "remote-http-lab", "dep:tokio"]
+encrypted-backup-lab = ["shared-cas-lab", "dep:chacha20poly1305", "dep:zeroize", "dep:getrandom"]
+
+[dev-dependencies]
+tokio.workspace = true
 
 [[bin]]
 name = "model-store-probe"
@@ -20,3 +37,8 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "shared-cas-probe"
+path = "src/bin/shared_cas_probe.rs"
+required-features = ["shared-cas-cli"]

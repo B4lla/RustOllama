@@ -1,0 +1,8 @@
+# ADR-069 — Verificación y archivo semántico de migración CAS F03
+
+Estado: código de laboratorio escrito, no compilado ni ejecutado. D27/D28, F00/F01/F02 abiertos.
+
+- La verificación deriva de nuevo el plan y snapshot de origen, rechaza raíces solapadas, exige scope explícito y timestamp original en cada referencia viva de destino, incluido el plan archivado. Comprueba ausencia de recuperación activa y SHA-256/longitud de bytes; lee cada blob distinto una vez por recorrido, con cancelación por bloque de 64 KiB. No usa existencia o tamaño como sustituto del hash.
+- El archivo semántico versionado contiene hash del plan, hash del scope, timestamp de copia y snapshot reproducido (historial de tags y rollback, pins, holds y conjunto retenido). Sólo se publica con confirmación, después de verificar la copia; usa la API CAS existente y su cuota. Una copia parcial o alterada no produce archivo válido. El ID está ligado al plan en el scope; conflictos y tombstones se rechazan.
+- Tras publicar se revalida todo; cancelar tras publicación puede dejar un archivo ya persistido, que debe verificarse explícitamente. Reintento con plan/scope/timestamp idénticos es idempotente; verificación read-only no activa nada. Informe contiene recuentos de referencias y blobs distintos y bytes verificados en el último recorrido, no firma, permiso, lease ni test de crash.
+- El lock es cooperativo, no excluye escritores hostiles. No hay autenticación del operador, importación de semántica activa, cutover, GC de registrados o backup cifrado. Sin cambio de esquema ni dependencias. Tres pruebas Rust escritas, no ejecutadas.

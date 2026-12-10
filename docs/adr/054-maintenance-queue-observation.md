@@ -27,3 +27,7 @@ La consulta histórica y las API que aceptan un instante explícito siguen siend
 ## Selección y claim sin candidato obsoleto
 
 El supervisor usa `run_next_check_job_guarded`: en una transacción SQLite comprueba el suelo temporal, obtiene una muestra UTC real, valida el guard y selecciona/claim el siguiente ID con esa misma muestra. Si no hay candidato, devuelve `Idle(snapshot)` sin mutar el journal; no se trata como error de ejecución. Si existe candidato pero no se puede reclamar, falla cerradamente; no se reintenta un ID incierto. Se mantiene la ruta explícita por ID y el commit previo al check físico, así como el fence de finish y recuperación unknown. El recibo de expiración no reserva el candidato; una ventana que caduque antes del claim ya no provoca abortar todo el lote por un ID obsoleto. La espera usa el snapshot Idle fresco y sigue siendo acotada. No modifica migraciones, permisos, ni F16.
+
+## Compatibilidad con PR-05
+
+Los consumidores de observación y paginación de PR-05 usan el snapshot y el cursor compartidos de PR-02. El supervisor conserva la expiración y el claim guardados de PR-04. El checkpoint y la política del scheduler siguen en el crate de agentes.

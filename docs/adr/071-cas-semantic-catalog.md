@@ -1,0 +1,9 @@
+# ADR-071 — Activación y catálogo semántico F03
+
+Estado: escrito, no compilado ni ejecutado. D27/D28/D17; F00/F01/F02 abiertos.
+
+- SQLite lab v5 aditivo; upgrades explícitos v1–v4. Un catálogo por scope exacto; activación sólo tras revalidar plan/copia/archivo semántico, derivar seed con tags iniciales y eventos legacy raw, y comparar revisión exacta de preview. Seed, hash y membresía se confirman juntos. Reintento idéntico conserva ediciones posteriores; otro plan/tiempo en el mismo scope se rechaza (sin merge).
+- Membresía conserva TODOS los refs del plan, manifiestos, journal, archivo semántico y plan archivado. Trigger bloquea retiro mientras exista el catálogo; GC global ve refs vivas. Política deliberadamente conservadora, sin liberación automática incluso de modelos inicialmente no etiquetados o pins/holds liberados. No equivale a lease física ni a snapshot de workspace real.
+- Replay reutiliza reglas legacy, incluidos IDs de pin/hold ya liberados, generaciones, rollback y cadena SHA-256. Eventos nuevos append-only, CAS por scope/activación/head, timestamp no regresivo, máximo 4096 eventos totales por catálogo; límites globales de 64 catálogos y 16384 miembros/eventos, seed 8 MiB y evento 4 KiB. No se asigna identidad a terceros.
+- Resolución tag verifica manifiesto y pesos por exact-scope y hash; cambios que introducen referencias sólo dentro del conjunto migrado y con bytes verificados. Apertura comprueba seed, membresía, replay y proyecciones; no hace hash masivo de pesos. La vista previa de cutover revalida copia y distingue divergencia de head; no cambia ruta, activa runtime, borra fuente ni otorga permiso de producto.
+- Pendiente catálogo nuevo/admisión posterior, fusión y colisiones explícitas, liberación de retención, cutover/rollback de producto, snapshots y leases reales, auth, backups y reconciliación autenticada. Sin nuevas dependencias, esquema F01/v12 intacto. Seis pruebas Rust y tres SQL escritas, no ejecutadas.

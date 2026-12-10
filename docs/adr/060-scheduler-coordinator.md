@@ -1,0 +1,9 @@
+# ADR-060 — Coordinador F16 de ejecución y ciclo de vida lab
+
+Estado: escrito, no compilado ni ejecutado. D129–D130 avanzan sin superar F01/F06/F12/F15.
+
+- Presupuesto compartido por scope exacto, opt-in e inmutable; sumatoria checked de reservas por job, sin refund ni reset. No admitir legacy con intentos ni slots activos al activar, ni rutas legacy después. Admisión de nuevos jobs no controlados permitida pero no dispatch. Wire v4, validación de suma/estado, guard CAS impide retirar/cambiar cap. Sin DB de producto, cuotas interscope ni consumo medido.
+- Inventario host completo acotado: IDs/sesiones y ofertas exactas; offline/busy/unknown no disponibles, target/modelo/cuenta exactos, broker y evidencia live, orden ready y preferencia host con desempate determinista. Saltar candidatos bloqueados; no inferir rendimiento, fairness física ni autenticación. Plan de un claim y revalidación fresca por generación y CAS. Una vez activado, controlled_claim directo se deniega; sólo claim_selected admite reclamaciones, usa identidad estable y evidencia/reloj frescos.
+- Atención acotada de worker perdido, cancelación, heartbeat, deadline y reconciliación. Pérdida pone Unknown con fence retenido, no libera. Próximo evento UTC o delay relativo desde la sesión de cada worker, nunca comparar timestamps monotónicos absolutos de hosts; sin evento, espera externa. No timer real ni polling.
+- Drain explícito bloquea nuevas reclamaciones e inicio; mantiene activos y no prueba cierre de proceso. Restore drena, Unknown conserva slot; resume sólo sin ocupados. Cierre UI no modifica política, A5 intacta. No autostart/tray real.
+- Falta broker/worker autenticado, inventario fresco verificado, IPC/daemon OS, cuotas globales y fairness, cierre físico, calendario rodante, notificaciones, pruebas. 10 tests Rust escritos, no ejecutados. Sin nuevas dependencias ni cambio F01/v12.
