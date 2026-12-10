@@ -349,3 +349,157 @@ fn worklist_rejects_wrong_step_and_stops_on_failed_quality() -> Result<(),String
     assert_eq!(run.state(),w::State::Failed);
     Ok(())
 }
+
+use ai_performance::experiments::campaign::{collector as col, adapter as ad};
+
+struct Verifier(bool);
+impl col::Verify for Verifier {
+    fn verify(&mut self, _: &col::Bundle, _: &[col::Raw]) -> bool { self.0 }
+}
+fn raw_for(step:w::Step,id:u8,at:u64)->col::Raw {
+    let baseline=matches!(step.phase,w::Phase::Baseline(_) | w::Phase::WarmupBaseline);
+    let elapsed=if step.phase==w::Phase::Soak { MIN_SOAK_MICROS } else if baseline { 100 } else { 80 };
+    let candidate=matches!(step.phase,w::Phase::Candidate(_) | w::Phase::Soak);
+    col::Raw {receipt:w::Receipt{step,trace:d(id),observed_at:at,elapsed_micros:elapsed,
+        completed:true,quality_passed:true,cleanup_confirmed:true},
+        actual_variant:step.variant,counter_scope:d(5),placement_evidence:d(6),quality_evidence:d(7),
+        committed_tokens:10,prefill_wire_bytes:4,decode_wire_bytes:16,prefill_micros:10,
+        decode_micros:20,ttft_samples_micros:vec![10;20],peak_ram_bytes:50,peak_vram_bytes:40,
+        peaks:peaks(),energy_millijoules:Some(10),
+        strategy:if candidate {Some(Strategy::Layer)} else {None},
+        strategy_evidence:if candidate {Some(d(id+50))} else {None}}
+}
+fn completed(m:Manifest)->Result<(w::Campaign,Vec<col::Raw>),String>{
+    let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut run=campaign(m,&c,&s)?;
+    let mut raw=Vec::new();
+    while run.state()==w::State::Ready {
+        let step=run.dispatch(&c,&s,m,100,20).map_err(|e|format!("{e:?}"))?;
+        let r=raw_for(step,100+step.sequence as u8,100);
+        run.finish(r.receipt,100).map_err(|e|format!("{e:?}"))?;
+        raw.push(r);
+    }
+    Ok((run,raw))
+}
+fn bundle(m:Manifest)->col::Bundle{
+    col::Bundle{campaign:d(90),manifest:m,workload:Workload::SingleGeneration,support:support(m),
+        baseline_aggregate:if m.goal==Goal::Speed {Some(d(20))} else {None},
+        candidate_aggregate:d(19),evidence:d(23)}
+}
+fn collection_policy()->col::CollectionPolicy{
+    col::CollectionPolicy{min_ttft_samples:20,max_age:20}
+}
+#[test]
+fn raw_collector_derives_speed_and_pooled_ttft() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let (run,mut raw)=completed(m)?;
+    let idx=raw.iter().position(|r|r.receipt.step.phase==w::Phase::Candidate(0))
+        .ok_or("missing candidate")?;
+    raw[idx].ttft_samples_micros=vec![5;20];
+    let collected=col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100)
+        .map_err(|e|format!("{e:?}"))?;
+    assert_eq!(collected.candidate().candidate.generated_tokens,50);
+    assert_eq!(collected.candidate().candidate.ttft_p95_micros,10);
+    assert_eq!(collected.pairs().len(),5);
+    let eligible=collected.assess_speed(budget(),speed_policy(),100).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(eligible.report().candidate_median_micros,80);
+    Ok(())
+}
+#[test]
+fn raw_collector_capacity_has_no_synthetic_baseline() -> Result<(),String>{
+    let m=manifest(Goal::Capacity);let (run,raw)=completed(m)?;
+    let collected=col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100)
+        .map_err(|e|format!("{e:?}"))?;
+    assert!(collected.baseline().is_none());
+    let eligible=collected.assess_capacity(shortfall(m),quality(m),limits(),&domains(),100)
+        .map_err(|e|format!("{e:?}"))?;
+    assert_eq!(eligible.report().missing_local_bytes,20);
+    Ok(())
+}
+#[test]
+fn raw_collector_rejects_tampering_and_unverified_bundle() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let (run,mut raw)=completed(m)?;
+    assert!(matches!(col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(false),100),
+        Err(col::Error::Unauthenticated)));
+    raw[0].receipt.elapsed_micros+=1;
+    assert!(matches!(col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100),
+        Err(col::Error::Drift)));
+    Ok(())
+}
+#[test]
+fn raw_collector_requires_samples_and_strategy_receipts() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let (run,mut raw)=completed(m)?;
+    let idx=raw.iter().position(|r|r.receipt.step.phase==w::Phase::Candidate(0))
+        .ok_or("missing candidate")?;
+    raw[idx].ttft_samples_micros.pop();
+    assert!(matches!(col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100),
+        Err(col::Error::InsufficientSamples)));
+    raw[idx].ttft_samples_micros.push(10);raw[idx].strategy=None;
+    assert!(matches!(col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100),
+        Err(col::Error::Strategy)));
+    Ok(())
+}
+#[test]
+fn raw_collector_preserves_unknown_energy() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let (run,mut raw)=completed(m)?;
+    let idx=raw.iter().position(|r|r.receipt.step.phase==w::Phase::Candidate(0))
+        .ok_or("missing candidate")?;
+    raw[idx].energy_millijoules=None;
+    let collected=col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100)
+        .map_err(|e|format!("{e:?}"))?;
+    assert_eq!(collected.candidate().candidate.trial.energy_millijoules,None);
+    assert!(collected.assess_speed(budget(),speed_policy(),100).is_err());
+    Ok(())
+}
+struct FixtureAdapter { unknown:bool, no_effect:bool, wrong:bool }
+impl ad::Adapter for FixtureAdapter {
+    fn start(&mut self,step:w::Step,reservation:Digest)->Result<ad::Ticket,ad::StartError>{
+        if self.no_effect{return Err(ad::StartError::NoEffect)}
+        if self.unknown{return Err(ad::StartError::Unknown)}
+        Ok(ad::Ticket{step,execution:d(70),reservation})
+    }
+    fn poll(&mut self,t:ad::Ticket)->ad::Poll {
+        let mut r=raw_for(t.step,100+t.step.sequence as u8,100);
+        if self.wrong{r.receipt.step.sequence+=1;}
+        ad::Poll::Finished(Box::new(r))
+    }
+    fn request_stop(&mut self,_:ad::Ticket){}
+}
+#[test]
+fn driver_collects_one_step_at_a_time() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut driver=ad::Driver::new(FixtureAdapter{unknown:false,no_effect:false,wrong:false},campaign(m,&c,&s)?)
+        .map_err(|e|format!("{e:?}"))?;
+    driver.start(&c,&s,m,d(71),100,20).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(driver.start(&c,&s,m,d(71),100,20),Err(ad::Error::Busy));
+    assert_eq!(driver.poll(100),Ok(true));
+    assert_eq!(driver.raw().len(),1);
+    assert_eq!(driver.campaign().state(),w::State::Ready);
+    Ok(())
+}
+#[test]
+fn driver_unknown_start_does_not_retry() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut driver=ad::Driver::new(FixtureAdapter{unknown:true,no_effect:false,wrong:false},campaign(m,&c,&s)?)
+        .map_err(|e|format!("{e:?}"))?;
+    let step=driver.campaign().steps()[0];
+    assert_eq!(driver.start(&c,&s,m,d(71),100,20),Err(ad::Error::Unknown));
+    assert_eq!(driver.start(&c,&s,m,d(72),100,20),Err(ad::Error::Unknown));
+    driver.reconcile(step,d(73)).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(driver.campaign().state(),w::State::Cancelled);
+    Ok(())
+}
+#[test]
+fn driver_confirmed_no_effect_and_wrong_receipt_are_distinct() -> Result<(),String>{
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut driver=ad::Driver::new(FixtureAdapter{unknown:false,no_effect:true,wrong:false},campaign(m,&c,&s)?)
+        .map_err(|e|format!("{e:?}"))?;
+    assert_eq!(driver.start(&c,&s,m,d(71),100,20),Err(ad::Error::Invalid));
+    assert_eq!(driver.campaign().state(),w::State::Cancelled);
+    let mut driver=ad::Driver::new(FixtureAdapter{unknown:false,no_effect:false,wrong:true},campaign(m,&c,&s)?)
+        .map_err(|e|format!("{e:?}"))?;
+    driver.start(&c,&s,m,d(71),100,20).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(driver.poll(100),Err(ad::Error::Drift));
+    assert_eq!(driver.campaign().state(),w::State::Unknown);
+    assert!(driver.raw().is_empty());
+    Ok(())
+}

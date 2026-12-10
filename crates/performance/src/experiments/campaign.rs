@@ -399,3 +399,8 @@ pub mod registry;
 pub mod integration;
 /// Bounded campaign worklist and step correlation.
 pub mod runner;
+
+/// Authenticated raw receipt collection and evaluator bridge.
+pub mod collector;
+/// Runtime-neutral single-step adapter lifecycle.
+pub mod adapter;

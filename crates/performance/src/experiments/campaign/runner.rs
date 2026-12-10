@@ -92,6 +92,7 @@ impl Campaign {
             seen: BTreeSet::new(), state: State::Ready, started_at: None, last_clock: now })
     }
     pub fn state(&self) -> State { self.state }
+    pub fn spec(&self) -> Spec { self.spec }
     pub fn steps(&self) -> &[Step] { &self.steps }
     pub fn receipts(&self) -> &[Receipt] { &self.receipts }
     pub fn dispatch(&mut self, catalog: &Catalog, settings: &Settings,
@@ -143,6 +144,16 @@ impl Campaign {
             State::Running => State::Unknown,
             _ => return Err(Error::WrongState),
         };
+        Ok(())
+    }
+    /// Only the trusted adapter may attest that a rejected start had no effect.
+    /// No receipt or retry is manufactured.
+    pub(super) fn confirm_no_effect(&mut self, step: Step) -> Result<(), Error> {
+        if self.state != State::Unknown || self.steps.get(self.next) != Some(&step) {
+            return Err(Error::WrongState);
+        }
+        self.state = State::Cancelled;
+        self.started_at = None;
         Ok(())
     }
     pub fn reconcile(&mut self, step: Step, cleanup: Digest) -> Result<(), Error> {

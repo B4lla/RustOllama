@@ -18,3 +18,5 @@ Campañas y estado KV/speculative/MoE: 13 pruebas de contrato Rust nuevas escrit
 Capacidad y journal experimental: 9 tests adicionales escritos, no ejecutados. Store de memoria para pruebas, sin validación de persistencia física ni migraciones nuevas. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
 
 Catálogo, flags, Scheduler/Ledger F21, runner y proyección: 9 pruebas adicionales escritas, no ejecutadas. Sin reserva física, runtime, persistencia de settings ni panel UI conectado. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
+
+Colector de recibos y driver Adapter: 8 pruebas adicionales escritas, no ejecutadas; fixtures no prueban inferencia real ni procedencia autenticada. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
