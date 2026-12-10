@@ -72,4 +72,21 @@ class MaintenanceWindows(unittest.TestCase):
         self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (201,)).fetchone()[-1], 'a')
         self.assertEqual(self.db.execute(sql('maintenance_history_integrity')).fetchone(), (0,))
 
+    def test_joined_inventory_includes_terminal_windows_and_stable_pages(self):
+        self.db.execute(sql('queue_check_job'), ('a', 100, 100))
+        self.schedule('b')
+        self.schedule('c')
+        self.db.execute(sql('cancel_check_job'), (150, 'c'))
+        def page(after, limit, mode):
+            return self.db.execute(sql('list_check_details'), (after, limit, mode)).fetchall()
+        self.assertEqual([r[0] for r in page('', 2, 'all')], ['a', 'b'])
+        self.assertEqual([r[0] for r in page('b', 2, 'all')], ['c'])
+        self.assertEqual([r[0] for r in page('', 16, 'pending')], ['a', 'b'])
+        self.assertEqual([r[0] for r in page('', 16, 'scheduled')], ['b', 'c'])
+        self.assertEqual(page('', 16, 'unsupported'), [])
+        self.assertEqual(self.db.execute(sql('check_job_detail'), ('a',)).fetchone()[-2:], (None, None))
+        self.assertEqual(self.db.execute(sql('check_job_detail'), ('c',)).fetchone()[-2:], (200, 300))
+        self.assertIsNone(self.db.execute(sql('check_job_detail'), ('missing',)).fetchone())
+        self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (150,)).fetchone()[0], 2)
+
 if __name__ == '__main__': unittest.main()

@@ -400,3 +400,145 @@ async fn queue_candidate_and_pending_page_survive_reopen_and_recovery() -> TestR
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn atomic_mixed_admission_rolls_back_on_conflict_and_invalid_window() -> TestResult {
+    use ai_persistence::{CheckAdmission, CheckWindow, CHECK_BATCH_LIMIT};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    let existing = JobId::parse("existing")?;
+    db.queue_check_job(&existing, 100).await?;
+    let entry = |id: &JobId, window| CheckAdmission { id: id.clone(), window };
+    let window = Some(CheckWindow { not_before_ms: 200, expires_ms: 300 });
+    assert!(matches!(db.admit_check_jobs(&[], 100).await, Err(StoreError::InvalidJobBatch)));
+    assert!(matches!(db.admit_check_jobs(&[entry(&a, None), entry(&a, window)], 100).await, Err(StoreError::InvalidJobBatch)));
+    let too_many = (0..=CHECK_BATCH_LIMIT).map(|i| Ok(CheckAdmission {
+        id: JobId::parse(&format!("extra-{i}"))?, window: None,
+    })).collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    assert!(matches!(db.admit_check_jobs(&too_many, 100).await, Err(StoreError::InvalidJobBatch)));
+    assert!(db.admit_check_jobs(&[entry(&a, window), entry(&existing, None)], 100).await.is_err());
+    assert!(db.check_job_detail(&a).await?.is_none());
+    assert!(db.check_job_history(&a).await?.is_none());
+    assert!(db.check_job_window(&a).await?.is_none());
+    assert!(db.admit_check_jobs(&[entry(&a, None), entry(&b, Some(CheckWindow { not_before_ms: 99, expires_ms: 200 }))], 100).await.is_err());
+    assert!(db.check_job_status(&a).await?.is_none());
+    db.admit_check_jobs(&[entry(&a, window), entry(&b, None)], 100).await?;
+    assert_eq!(db.check_queue_snapshot(150).await?.queued, 3);
+    assert_eq!(db.check_job_detail(&a).await?.ok_or(StoreError::Integrity)?.window, window);
+    db.close().await;
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_history(&a).await?.ok_or(StoreError::Integrity)?.len(), 1);
+    assert!(db.admit_check_jobs(&[entry(&a, None)], 100).await.is_err());
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn atomic_cancellation_rejects_missing_terminal_running_and_duplicate_ids() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    let c = JobId::parse("c")?;
+    let missing = JobId::parse("missing")?;
+    for id in [&a, &b, &c] { db.queue_check_job(id, 100).await?; }
+    db.cancel_check_job(&c, 110).await?;
+    for ids in [vec![a.clone(), missing], vec![a.clone(), c.clone()], vec![a.clone(), a.clone()]] {
+        assert!(db.cancel_check_jobs(&ids, 120).await.is_err());
+        assert_eq!(db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    }
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
+        .bind(130_i64).bind(b.as_str()).execute(&pool).await?;
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(db.cancel_check_jobs(&[a.clone(), b.clone()], 140).await.is_err());
+    assert_eq!(db.check_job_history(&a).await?.ok_or(StoreError::Integrity)?.len(), 1);
+    assert_eq!(db.recover_check_queue(150).await?.changed, 1);
+    db.queue_check_job(&JobId::parse("d")?, 160).await?;
+    db.cancel_check_jobs(&[a.clone(), JobId::parse("d")?], 170).await?;
+    assert_eq!(db.check_job_history(&a).await?.ok_or(StoreError::Integrity)?.len(), 2);
+    assert_eq!(db.check_job_status(&b).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.check_queue_snapshot(180).await?.queued, 0);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn joined_inventory_keeps_terminal_windows_and_pages_without_mutation() -> TestResult {
+    use ai_persistence::{CheckInventory, CheckWindow};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let manual = JobId::parse("a")?;
+    let expired = JobId::parse("b")?;
+    let terminal = JobId::parse("c")?;
+    let future = JobId::parse("d")?;
+    db.queue_check_job(&manual, 100).await?;
+    for (id, start, end) in [(&expired, 120, 140), (&terminal, 200, 300), (&future, 200, 300)] {
+        db.schedule_check_job(id, 100, CheckWindow { not_before_ms: start, expires_ms: end }).await?;
+    }
+    db.cancel_check_job(&terminal, 110).await?;
+    let before = db.check_queue_snapshot(150).await?;
+    assert_eq!(before.eligible(), 1);
+    assert_eq!(before.queued_total(), 3);
+    assert_eq!(before.next_due(), Some(&manual));
+    let all = db.list_check_details(CheckInventory::All, None, 2).await?;
+    assert_eq!(all.records.iter().map(|r| r.eligibility(150)).collect::<Vec<_>>(), vec!["unscheduled", "expired"]);
+    assert_eq!(all.next, Some(expired.clone()));
+    let next = db.list_check_details(CheckInventory::All, all.next.as_ref(), 2).await?;
+    assert_eq!(next.records.iter().map(|r| r.eligibility(150)).collect::<Vec<_>>(), vec!["terminal_or_running", "future"]);
+    assert!(next.next.is_none());
+    let pending = db.list_check_details(CheckInventory::Pending, None, 16).await?;
+    assert_eq!(pending.records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["a","b","d"]);
+    let scheduled = db.list_scheduled_checks(None, 16).await?;
+    assert_eq!(scheduled.records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["b","c","d"]);
+    assert!(matches!(db.list_check_details(CheckInventory::All, None, 17).await, Err(StoreError::InvalidJobPage)));
+    assert_eq!(db.check_queue_snapshot(150).await?, before);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_and_recovery_reports_match_committed_state_and_never_replay() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    for i in 0..129 {
+        db.schedule_check_job(&JobId::parse(&format!("expired-{i:03}"))?, 100,
+            CheckWindow { not_before_ms: 120, expires_ms: 140 }).await?;
+    }
+    let active = JobId::parse("active")?;
+    let next = JobId::parse("next")?;
+    db.queue_check_job(&active, 100).await?;
+    db.queue_check_job(&next, 110).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
+        .bind(130_i64).bind(active.as_str()).execute(&pool).await?;
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let first = db.expire_check_queue(150).await?;
+    assert_eq!(first.changed, 128);
+    assert_eq!(first.snapshot.expired, 1);
+    assert_eq!(first.snapshot.running, 1);
+    assert!(!first.snapshot.dispatch_pending());
+    assert_eq!(first.snapshot, db.check_queue_snapshot(150).await?);
+    let recovery = db.recover_check_queue(151).await?;
+    assert_eq!(recovery.changed, 1);
+    assert_eq!(recovery.snapshot.next_job, Some(next.clone()));
+    assert_eq!(db.recover_check_queue(152).await?.changed, 0);
+    let final_batch = db.expire_check_queue(153).await?;
+    assert_eq!(final_batch.changed, 1);
+    assert_eq!(final_batch.snapshot.expired, 0);
+    assert_eq!(final_batch.snapshot.next_job, Some(next.clone()));
+    db.close().await;
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_queue_snapshot(154).await?.next_job, Some(next));
+    assert_eq!(db.check_job_status(&active).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.summarize_check_jobs().await?.cancelled, 129);
+    db.close().await;
+    Ok(())
+}

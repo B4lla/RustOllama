@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] PR-02: admisión/cancelación atómica de lotes explícitos, detalle e inventario con ventanas, compatibilidad de catálogo de PR-05, recibos transaccionales de expiración/recuperación y supervisor. Cinco pruebas Rust y una SQL adicionales escritas; integración v42/guard temporal pendiente, sin ejecución.
+
 - [x] PR-02: candidato y clasificación en un snapshot, selector/supervisor unificados e inventario paginado de queued. Dos pruebas Rust y una SQL adicionales escritas; sin ejecución. Reconciliación de contratos con #1/#5 y reloj de #4 pendiente de integración.
 
 - [x] F01 complemento de 0.0.51: clasificación observacional de la cola fija en un único statement UTC, CLI `lab-check-queue`, resumen coherente del supervisor y drenaje de varios lotes de expirados aunque no haya jobs ejecutables, manteniendo el límite de iteraciones y el handshake. Dos pruebas Rust y una SQL escritas, no ejecutadas; ADR-054.

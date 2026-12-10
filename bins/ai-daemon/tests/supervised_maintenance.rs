@@ -242,3 +242,32 @@ async fn pending_cli_and_candidate_exclude_cancelled_without_claiming() -> TestR
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn batch_cli_admission_cancellation_and_detail_inventory() -> TestResult {
+    async fn call(dir: &std::path::Path, command: &str, args: &[&str]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(timeout(Duration::from_secs(20), Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg(command).arg(dir).args(args).stdin(Stdio::null()).kill_on_drop(true).output()).await??)
+    }
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.close().await;
+    assert!(call(dir.path(), "lab-queue-check-batch", &["a","b"]).await?.status.success());
+    assert!(!call(dir.path(), "lab-queue-check-batch", &["c","a"]).await?.status.success());
+    assert!(!call(dir.path(), "lab-cancel-check-batch", &["a","b"]).await?.status.success());
+    assert!(!call(dir.path(), "lab-cancel-check-batch", &["--confirm","a","missing"]).await?.status.success());
+    let output = call(dir.path(), "lab-check-details", &["pending"]).await?;
+    assert!(output.status.success());
+    let listing = String::from_utf8(output.stdout)?;
+    assert!(listing.contains("job=a state=queued") && listing.contains("job=b state=queued"));
+    assert!(!listing.contains("job=c"));
+    assert!(call(dir.path(), "lab-cancel-check-batch", &["--confirm","a","b"]).await?.status.success());
+    let output = call(dir.path(), "lab-check-details", &["pending"]).await?;
+    assert!(output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("state=queued"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.cancelled, 2);
+    assert_eq!(db.summarize_check_jobs().await?.queued, 0);
+    db.close().await;
+    Ok(())
+}

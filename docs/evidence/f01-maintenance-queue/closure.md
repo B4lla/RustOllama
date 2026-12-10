@@ -26,3 +26,22 @@ cargo test --locked --workspace
 - Comprobar `lab-list-pending-check-jobs <dir> [after-job]`: máximo 16 registros, cursor exclusivo, exclusión de running/terminales, expirados incluidos hasta cancelación; no muta.
 - `lab-check-queue` conserva la línea previa y añade `candidate_job=<id>` o `candidate_absent=true`. No es reserva ni permiso.
 - Integración aún pendiente: resolver contrato de #1/#5 y preservar reloj/fencing de #4/#1; no fusionar por pruebas escritas.
+
+## Operaciones agrupadas (pruebas escritas, no ejecutadas)
+
+- Admitir lotes mixtos de 1–16 IDs, rechazar duplicados y conflictos sin dejar job/ventana/journal parcial, reabrir para comprobar durabilidad.
+- Cancelación exacta de IDs, con rollback si alguno está ausente, activo, terminal o repetido. CLI requiere --confirm para cancelar por lote.
+- Consultar detalle unido y páginas all/pending/scheduled, conservar ventanas terminales y distinguir manual, futuro y expirado.
+- Verificar recibos de expiración de 129 trabajos en dos lotes, bloqueo de candidato activo y recuperación unknown idempotente; comparar snapshot con estado tras commit.
+- PR-01 conserva autoridad v42, cancel_reason y queries v13; PR-04 conserva guard temporal y recuperación de runs; PR-05 conserva F16/F03 y no se sustituye por estos comandos fijos. Resolver conflictos durante integración, no aplicar la rama v12 sobre una DB v42.
+
+Ejemplos offline de laboratorio, directorio privado inicializado y sin daemon activo:
+
+```sh
+ai-daemon lab-queue-check-batch <dir> check-a check-b
+ai-daemon lab-check-details <dir> pending
+ai-daemon lab-cancel-check-batch <dir> --confirm check-a check-b
+ai-daemon lab-list-check-windows <dir>
+ai-daemon lab-expire-check-windows <dir>
+ai-daemon recover-check-jobs <dir>
+```

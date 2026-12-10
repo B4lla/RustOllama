@@ -6,6 +6,8 @@ Complemento F01: diagnóstico de cola y drenaje acotado de expirados. Dos tests 
 
 PR-02: dos pruebas Rust y una prueba SQL adicionales escritas, no ejecutadas; orden del candidato, inventario pendiente, recuperación y observación CLI. Reconciliación de ramas pendiente.
 
+PR-02 (lotes): cinco pruebas Rust y una SQL adicionales escritas, no ejecutadas. Incluyen rollback, inventario, recibos tras mutación y CLI. No se declara integración v42 ni compatibilidad física.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

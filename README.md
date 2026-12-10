@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **PR-02 (lotes), sin ejecución:** alta y cancelación atómica de 1–16 checks, `lab-check-details`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`; informes transaccionales de expiración y recuperación. Solo checks fijos offline, no scheduler F16. Integración con v42 de PR-01 y reloj de PR-04 pendiente.
+
 - **PR-02, sin ejecución:** candidato observado en el snapshot UTC, selección y supervisor coherentes, CLI `lab-list-pending-check-jobs <dir> [after-job]`. Los expirados permanecen pendientes hasta cancelación; recuperar running produce unknown, sin replay. Sin cambio de esquema ni autorización de producto.
 
 - **Complemento 0.0.51, sin ejecución:** `lab-check-queue <dir>` ofrece un snapshot UTC de cola fija, separa no programados, elegibles, futuros y expirados sin alterar registros; el supervisor usa ese snapshot para su resumen y sigue drenando expirados en lotes acotados aunque no haya jobs ejecutables. Mantiene handshake, límites y prohibiciones existentes. ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.

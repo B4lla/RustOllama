@@ -209,9 +209,10 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         for _ in 0..BATCH_LIMIT {
             if stop.load(Ordering::Acquire) { break; }
             let now = super::now_ms()?;
-            expired += db.expire_check_windows(now).await?;
+            let report = db.expire_check_queue(now).await?;
+            expired += report.changed;
             if stop.load(Ordering::Acquire) { break; }
-            let queue = db.check_queue_snapshot(now).await?;
+            let queue = report.snapshot;
             let id = match queue.next_job {
                 Some(id) => id,
                 None => {
