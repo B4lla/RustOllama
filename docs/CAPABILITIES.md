@@ -8,6 +8,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Catálogo local v42 | Alta, listado, nombre editable y retirada lógica con referencias históricas | Persistencia y CLI Linux; conexión a la interfaz y catálogo Windows, pendientes |
 | Historial local v43 | Título y mensajes durables; reenvío exacto sin duplicados; borrado transaccional | SQLx y CLI Linux; no IPC, UI ni validación de comandos Windows |
 | Sesiones de proveedores | Vínculos v22 recuperables con estado local y guardado idempotente; CLI redactada | SQLx y CLI Linux; sin conexión real, UI ni reanudación |
+| Preferencias locales | Tema e idioma con guardado atómico, fuentes y herencia global/proyecto | SQLx y CLI Linux; sin UI ni diagnóstico Windows |
 | Review scheduler v16 | Ventanas, propuestas missed, wakeup, cierre exacto y preflight local CAS | Dos tests escritos; no timer, RRULE, grants ni dispatch |
 | Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
 | Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |

@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: preferencias globales y por proyecto
+
+SQLx comprueba lectura tras reiniciar, precedencia, aislamiento, ámbitos retirados y rollback del primer cambio si falla el segundo. La CLI verifica que un idioma inválido no guarda el tema y que quitar el tema del proyecto no borra el idioma. [Reproducción](docs/adr/093-owner-preference-snapshots.md).
+
 ## PR-01: guardado y recuperación de sesiones de proveedores
 
 La prueba SQLx guarda dos referencias, reabre el almacén, pagina y comprueba el reenvío exacto sin reescritura. Verifica el rechazo por propietario ajeno, cierre, caducidad, revisión nueva y cambio de época. El smoke de Linux inspecciona el estado sin imprimir referencias sensibles. [Comandos](docs/adr/092-saved-provider-sessions.md).

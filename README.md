@@ -6,6 +6,8 @@ Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de re
 
 ## Qué se ha hecho
 
+- PR-01: [preferencias globales y por proyecto](docs/adr/093-owner-preference-snapshots.md) guardadas en una transacción, con consulta conjunta del tema y el idioma y sus fuentes.
+
 - PR-01: [sesiones de proveedores guardadas](docs/adr/092-saved-provider-sessions.md), con reenvío exacto del vínculo y consulta local tras reiniciar. Sin reconexión ni cambio de esquema.
 
 - PR-01: [conversaciones y mensajes](docs/adr/091-conversation-title-replay.md) con título persistente, lectura paginada, reenvío exacto sin duplicados y borrado lógico confirmado (v43).

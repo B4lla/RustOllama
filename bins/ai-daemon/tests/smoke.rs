@@ -290,3 +290,34 @@ async fn provider_session_inspection_does_not_print_provider_handles() -> Result
     assert_eq!(String::from_utf8(call("lab-provider-session", &["missing"])?.stdout)?.trim(), "binding=none");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_project_preferences_save_both_keys_and_show_sources() -> io::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let call = |cmd: &str, args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg(cmd).arg(dir.path()).args(args).output();
+    assert!(call("bootstrap", &[])?.status.success());
+    assert!(call("bind-local-owner", &["local"])?.status.success());
+    assert!(call("lab-create-workspace", &["w"])?.status.success());
+    assert!(call("lab-create-project", &["p", "w"])?.status.success());
+    assert!(call("lab-apply-preferences", &["global", "global", "dark", "en"])?.status.success());
+    assert!(!call("lab-apply-preferences", &["project", "p", "light", "invalid"])?.status.success());
+    let inherited = call("lab-preferences", &["project", "p"])?;
+    assert!(inherited.status.success());
+    assert!(String::from_utf8_lossy(&inherited.stdout).contains("theme value=dark source_kind=global"));
+    let written = call("lab-apply-preferences", &["project", "p", "system", "es"])?;
+    assert!(written.status.success());
+    let saved = call("lab-preferences", &["project", "p"])?;
+    assert!(saved.status.success());
+    assert_eq!(written.stdout, saved.stdout);
+    assert!(String::from_utf8_lossy(&saved.stdout).contains("theme value=system source_kind=project"));
+    let cleared = call("lab-apply-preferences", &["project", "p", "inherit", "keep"])?;
+    assert!(cleared.status.success());
+    let text = String::from_utf8_lossy(&cleared.stdout);
+    assert!(text.contains("theme value=dark source_kind=global"));
+    assert!(text.contains("language value=es source_kind=project"));
+    Ok(())
+}

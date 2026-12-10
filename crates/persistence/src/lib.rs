@@ -79,7 +79,7 @@ pub use local_owner::OwnerSummary;
 pub use maintenance_recovery::{CheckRecoveryPreview, CheckRecoveryReceipt};
 pub use maintenance::{CheckCancelReason, CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueSnapshot, CheckWindow};
 pub use product::ProductPreferences;
-pub use owner_preferences::{PreferenceScope, ResolvedPreference};
+pub use owner_preferences::{OwnerPreferenceSnapshot, PreferenceChange, PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
 pub use restore_audit::{RestoreAudit, MAX_RESTORE_AUDIT_ROWS};
 pub use sessions::SessionSummary;
@@ -135,6 +135,7 @@ pub enum StoreError {
     MissingDatabase,
     UnsupportedSchema(i64),
     InvalidScope,
+    InvalidPreferencePatch,
     CatalogUnavailable,
     InvalidCatalogPage,
     InvalidProjectName,
@@ -234,6 +235,7 @@ impl fmt::Display for StoreError {
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
             Self::InvalidConversationTitle => f.write_str("conversation title must be 1–256 UTF-8 bytes without control characters or outer whitespace"),
             Self::InvalidProjectName => f.write_str("project name must be 1–256 UTF-8 bytes without control characters or outer whitespace"),
+            Self::InvalidPreferencePatch => f.write_str("preference patch must contain one change per key"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),
             Self::IntegerRange => f.write_str("integer outside SQLite range"),
