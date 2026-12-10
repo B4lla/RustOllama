@@ -1,6 +1,20 @@
 //! Standalone, offline CAS laboratory. Private trusted directory, one cooperating
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod compatibility;
+pub mod marketplace;
+pub mod download;
+pub mod download_retry;
+pub mod storage;
+pub mod gc_marks;
+pub mod volume_quota;
+pub mod versioned_tags;
+pub mod upstream;
+#[cfg(feature="download-http-lab")]
+pub mod upstream_http;
+#[cfg(feature="download-http-lab")]
+pub mod redirect_download;
+#[cfg(feature="download-http-lab")]
+pub mod download_http;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;
@@ -258,8 +272,7 @@ impl Store {
         publish(temp, &path)
     }
     pub fn resolve_tag(&self, tag: &str) -> Result<String> {
-        let bytes = read_record(&self.tag_path(tag)?)?;
-        let id = String::from_utf8(bytes).map_err(|_| Error::InvalidId)?;
+        let id = versioned_tags::resolve(self, tag)?;
         self.inspect(&id)?;
         Ok(id)
     }

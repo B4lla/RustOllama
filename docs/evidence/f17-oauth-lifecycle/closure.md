@@ -1,0 +1,15 @@
+# F17 — callback nativo y renovación OAuth
+
+RFC 8252, RFC 6749 sección 6 y RFC 9700: https://www.rfc-editor.org/rfc/rfc8252.html ; https://www.rfc-editor.org/rfc/rfc6749.html ; https://www.rfc-editor.org/rfc/rfc9700.html .
+
+Feature oauth-loopback-lab usa Tokio net existente. Bind exclusivo IPv4 127.0.0.1 puerto efímero antes de crear Plan PKCE, acción explícita de host. Recibe una conexión y un GET HTTP/1.1 exacto al callback; host/port, header count y tamaño, sin body, upgrade, transfer-encoding ni otras rutas. Consume flow y listener, comprueba state/issuer/expiry mediante OAuth existente; timeout/cancelación y respuesta estática sin reflejar código/state, no-store. No abre navegador automáticamente, no escucha LAN. Tráfico local malformado puede abortar intento; host reinicia explícitamente, no retry automático. Reloj/autoridad autenticados por host. No prueba de identidad del proceso local; PKCE protege el código. 
+
+Rotación opt-in antes de aprobación del browser, evidencia de política de servidor suministrada por host, límite local candidato 24 h, hasta 128 renovaciones, ningún scope añadido automáticamente. Default sigue rechazando refresh token no solicitado. Plan consume Token anterior y su secreto, nuevo permiso Credential=Ask por binding/resource/metadata/nonce/revisión; reutiliza TokenRequest y POST exacto existente, sin nueva superficie HTTP. Exige refresh token distinto en cada renovación, no acepta ausencia ni mismo secreto, scopes subconjunto del último token, access expiry limitada por la autorización local. Nueva authorization ID invalida asociación de discovery anterior; host debe retirar observaciones y persistir revocación antes de renovar. Sin retry tras errores/resultado ambiguo, no garantiza replay detection del servidor; éste debe implementar rotación segura (o soportar mecanismo sender-constrained, no implementado aquí). Sólo en memoria del principal, sin vault, refresh automático, zeroization garantizada, revocación remota ni exportación de secretos. No aumentar presupuesto ni permisos. 
+
+Cinco pruebas nuevas escritas, no ejecutadas; una prueba local de listener y una de parser incluidas. 
+```sh
+cargo generate-lockfile
+cargo test --locked -p ai-tool-broker --features oauth-loopback-lab,mcp-http-lab --test marketplace_connections
+cargo test --locked -p ai-tool-broker --all-features
+```
+Pendiente discovery HTTP de metadata, SSE/legacy, vault/revocación remota, UI/daemon/journal y pruebas de integración reales. F17 no cerrada.

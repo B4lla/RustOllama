@@ -10,6 +10,24 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| F17 paquetes propios firmados | Ed25519 estricto, trust revisado, staging, journal y proyección firmada | Ocho pruebas escritas; sin sandbox/ejecución ni trust durable |
+| F17 cierre MCP legacy | DELETE exacto y fence Closing, cierre local y revocación separada | Cinco pruebas escritas; sin red real ni host integrado |
+| F17 custodia y logout OAuth | Custodia efímera, refresh exacto, revocación RFC 7009 opt-in y recibos | Diez pruebas escritas; fence remoto e invalidación; sin vault/journal/host ni conexión real |
+| F17 mantenimiento local | Preferencias globales revisadas y preview de retención A4/A5 | Cinco pruebas escritas; schema staged; sin borrado/servicio/IPC |
+| F03/F17 inventario almacenamiento | Uso, reservas, auditoría y preview de limpieza | Tres pruebas escritas; sin GC destructivo |
+| F03/F17 descarga de modelos | Checkpoint persistente, rango HTTPS, hash/CAS y descarte de partial | Cuatro pruebas escritas; sin descarga real, leases ni GC |
+| F17 MCP legacy | Handshake 2025, sesión, POST JSON/SSE, discovery | Cinco pruebas escritas; sin red real ni invocación |
+| F17 discovery OAuth | Well-known resource/issuer, selección y GET exacto | Cuatro pruebas escritas; sin red real ni OIDC/DCR |
+| F17 MCP SSE | Decoder incremental de respuesta exacta en tools/list | Cuatro pruebas escritas; sin red real ni legacy |
+| F17 callback y renovación | Loopback efímero y refresh rotatorio opt-in, autorización exacta | Cinco pruebas escritas; sin vault ni activación UI |
+| F17 transporte OAuth/MCP | POST opt-in token exchange y tools/list JSON con pin/approval | Tres pruebas escritas; sin red real, vault o SSE |
+| F17 OAuth y descubrimiento MCP | PKCE público y callback exacto, tools/list moderno, handoff journal | Seis pruebas escritas; sin conexión real, vault o journal integrado |
+| F17 Registry y artefactos | Búsqueda acotada, revisión y conciliación; HTTPS opt-in; staging SHA256 local | Ocho pruebas escritas; sin red ejecutada, firma/instalador/sandbox |
+| F17 perfiles y reset | CRUD por owner, revisión de aplicación a scope, reset selectivo con valores heredados | Seis pruebas escritas; schema staged, sin UI/IPC |
+| F17 settings de ejecución | 20 campos adicionales, preview heredado, mapper runtime y budgets host | Cinco pruebas escritas; sin activación del schema, sampling, UI ni scheduler |
+| F17 caché y settings avanzados | Cache SQLite TTL/generación y marks; adapter avanzado con fragmento de migración pendiente | Cinco pruebas escritas; no migración de producto ni host integrado |
+| Marketplace modelos y settings | Catálogo offline, join CAS, favoritos/tags, fit medido; JSON v2 y transacción tema/idioma | Siete pruebas escritas, no ejecutadas; sin descarga, schema avanzado o UI |
+| Marketplace F17a | Catálogo JSON offline, filtros/TTL, revisión de versiones, integración ConnectorManager | Seis pruebas escritas, no ejecutadas; sin conexión, firmas reales o paquetes |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |
 | Ejecución estructurada | Probe manual escrito; ruta/hash, argv, captura acotada, timeout/cancelación del hijo directo | Rust no ejecutado; sin sandbox ni árbol de procesos |
 | Daemon foreground / mantenimiento offline | Modo Linux diagnóstico opt-in bajo lease existente, ping/status y idle; mantenimiento offline conservado | 2 tests nuevos escritos, Rust/proceso real pendientes |
@@ -77,6 +95,16 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
+| F03/F17 mark/sweep modelos | Journal de marcas, gracia 24 h, preview y revalidación | Cinco pruebas escritas; sin unlink ni autoridad runtime |
+| F03/F17 etiquetas versionadas | Adopción legacy, actualización, rollback y retirada con refs históricas | Cuatro pruebas escritas; sin GC destructivo ni autoridad durable |
+| F03/F17 configuración bibliotecas | Cuota y binding por biblioteca/volumen, revisión CAS, SQL staged | Tres pruebas escritas; sin paths OS ni daemon |
+| F17 aislamiento de extensiones | Cápsula inerte y admisión por evidencia/activación, fence | Tres pruebas escritas; sin sandbox OS ni spawn |
+| F17 diario vault | Custodia CAS, intent history, quarantine y purge revisada | Cuatro pruebas escritas; SQL staged, sin daemon |
+| F17 vault OAuth conectores | Transferencia opt-in Credential Manager/Secret Service, locator/review/erase | Cinco pruebas escritas; sin journal ni OS verificado |
+| F17 recuperación de descargas | Retry acotado, backoff, restart revisado, generación durable e inventario | Nueve pruebas escritas; sin scheduler ni red real |
+| F17 descarga upstream/CDN | Origen inmutable revisado, GET Range por salto, cuota, ETag y renovación de review | Cuatro pruebas escritas; sin red real, auth ni Xet |
+| F17 fuentes de modelos | HF búsqueda/revisión, Ollama manifiesto, GET opt-in, cache offline y merge | Siete pruebas escritas; sin red real ni descarga de proveedores |
+| F03/F17 cuota de modelos | Admisión lógica por volumen, margen libre real y revalidación descarga | Seis pruebas escritas; sin cuota física ni daemon |
 | Sync distribuido / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 

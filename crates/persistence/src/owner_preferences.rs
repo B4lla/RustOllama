@@ -5,13 +5,13 @@ use ai_domain::{ProjectId, SessionId, WorkspaceId};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreferenceScope { Global, Workspace(WorkspaceId), Project(ProjectId), Session(SessionId) }
 impl PreferenceScope {
-    fn parts(&self) -> (i64, &str) {
+    pub(crate) fn parts(&self) -> (i64, &str) {
         match self {
             Self::Global => (0, "global"), Self::Workspace(id) => (1, id.as_str()),
             Self::Project(id) => (2, id.as_str()), Self::Session(id) => (3, id.as_str()),
         }
     }
-    fn parse(kind: i64, id: &str) -> Result<Self> {
+    pub(crate) fn parse(kind: i64, id: &str) -> Result<Self> {
         match kind {
             0 if id == "global" => Ok(Self::Global),
             1 => WorkspaceId::parse(id).map(Self::Workspace).map_err(|_| StoreError::Integrity),

@@ -103,6 +103,15 @@ impl ConnectorManager {
         self.installed.remove(connector);
         Ok(())
     }
+    /// Invalidate selected account observations without changing installed
+    /// metadata. One revision fence for the entire set.
+    pub(crate) fn invalidate_connectors(&mut self,ids:&std::collections::BTreeSet<String>)->Result<(),Error>{
+        if ids.is_empty(){return Ok(());}
+        self.bump()?;
+        self.accounts.retain(|key,_|!ids.contains(&key.connector));
+        Ok(())
+    }
+    pub fn scope(&self) -> &Scope { &self.scope }
     pub fn installed(&self) -> impl Iterator<Item = &Manifest> { self.installed.values() }
     /// Revokes old observations before processing refresh. Never fall back to an
     /// earlier account or cached schema when validation fails. Host must supply

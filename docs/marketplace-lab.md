@@ -20,3 +20,59 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 17 tests escritos (12 + 3 + 2), no ejecutados por ausencia de Cargo. No se conectan cuentas, no se realizan llamadas de red, no se inicia MCP ni se modifica SQLite. El catálogo no está persistido, la UI, instalación real, rollback de paquetes, skills/extensiones y ajustes restantes están pendientes.
+
+## Catálogo offline F17a
+
+`marketplace_catalog` implementa JSON estricto, TTL, filtros, paginación y revisión de cambios de versión ligada al ConnectorManager. Ver `docs/evidence/f17-marketplace-catalog/closure.md`. No acredita instalación física ni proveedores conectados.
+
+## Modelos y settings portables
+
+`ai-model-store::marketplace` correlaciona catálogo y manifiestos locales; `ai-persistence::portable_settings` importa JSON v2/v1 con preview y aplica tema/idioma por transacción. Los campos avanzados no se aplican sin schema. Ver `docs/evidence/f17-models-settings/closure.md`.
+
+## Persistencia y preferencias avanzadas
+
+Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags exactos. Adaptador de settings avanzado preparado con fragmento SQL pendiente de migración coordinada. Ver `docs/evidence/f17-settings-cache/closure.md`.
+
+## Preferencias de ejecución
+
+`portable_settings::execution` prepara parámetros locales y budgets contra baseline/ceilings admitidos, no ejecuta ni autoriza. Los nuevos campos requieren fragmento SQL coordinado. Ver `docs/evidence/f17-execution-settings/closure.md`.
+
+## Perfiles nombrados y reset
+
+`portable_settings::named_profiles` conserva perfiles versionados por owner, `portable_settings::reset` prepara retirada de overrides exactos con herencia. Ver `docs/evidence/f17-profiles-reset/closure.md`.
+
+## Registry y artefactos
+
+`registry_sync` prepara resultados por búsqueda y `registry_http` (opt-in) trae páginas con autorización DNS/GET; `connector_artifact` verifica y publica bytes locales sin ejecución. Ver `docs/evidence/f17-registry-artifacts/closure.md`.
+
+## OAuth, descubrimiento y journal
+
+`connector_oauth`, `mcp_discovery` e `installation_journal` desarrollan flujo PKCE, descubrimiento moderno y handoff de instalación. Sin conexión real ni activación automática. Ver `docs/evidence/f17-marketplace-connections/closure.md`.
+
+## Transporte HTTPS OAuth/MCP
+
+`connector_http` feature mcp-http-lab ejecuta únicamente token exchange y tools/list JSON bajo autorización explícita. Ver `docs/evidence/f17-mcp-http/closure.md`; sin invocación ni credenciales reales.
+
+## Callback y renovación OAuth
+
+`oauth-loopback-lab` recibe callback local de una sola vez; `connector_oauth` admite renovación rotatoria explícita mediante el POST existente. Ver `docs/evidence/f17-oauth-lifecycle/closure.md`.
+
+## Respuestas SSE
+
+`mcp_sse` procesa un POST tools/list moderno con respuesta SSE incremental y respuesta final exacta; sin reanudación. Ver `docs/evidence/f17-mcp-sse/closure.md`.
+
+## Discovery OAuth
+
+`oauth_discovery` y `connector_http::fetch_metadata` preparan y adquieren los dos documentos well-known sin enviar credenciales. Ver `docs/evidence/f17-oauth-discovery/closure.md`.
+
+## Compatibilidad MCP 2025
+
+`mcp_legacy` y `connector_http::fetch_legacy` implementan handshake y descubrimiento explícitos Streamable HTTP 2025, sin downgrade. Ver `docs/evidence/f17-mcp-legacy/closure.md`.
+
+## Descarga de modelos
+
+`ai-model-store::download` reanuda tramos persistidos y publica a CAS; `download-http-lab` trae rangos HTTPS autorizados. Ver `docs/evidence/f17-model-download/closure.md`.
+
+## Inventario y limpieza
+
+`ai-model-store::storage` contabiliza uso y prepara preview no destructivo. Ver `docs/evidence/f17-model-storage/closure.md`.

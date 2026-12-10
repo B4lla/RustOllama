@@ -4,6 +4,51 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F17 despliegue inerte por activación de extensión firmada, cápsula privada rehash, review Execute y contrato de aislamiento/fence de proceso con revocación; tres pruebas escritas no ejecutadas. Sin spawn ni sandbox físico. Ver `docs/evidence/f17-extension-isolation/closure.md`.
+
+- [x] F17 diario SQLite staged de custodia OS: slot único, intent exacto, CAS, historial anti-replay, quarantine de crash e invalidación sin perder locator; cuatro pruebas escritas no ejecutadas. Adapter host/PR #1 y vault OS real pendientes. Ver `docs/evidence/f17-vault-journal/closure.md`.
+
+- [x] F17 vault OS opt-in de conectores OAuth, transferencia de custodia Park/Take/Erase, locator y review exactos, comprobación readback/ausencia y estado Parked; cinco pruebas escritas no ejecutadas. Host journal/identidad/no roaming/lockfile/validación real pendientes. Ver `docs/evidence/f17-connector-vault/closure.md`.
+
+- [x] F17 D30 gate retry por checkpoint con tres reintentos transitorios, backoff/jitter, intentos nuevos DNS/Ask y restart explícito de parcial con recovery, generación durable e inventario de descargas; nueve pruebas escritas no ejecutadas. Sin scheduler/daemon, retry durable ni pruebas red. Ver `docs/evidence/f17-download-retry/closure.md`.
+
+- [x] F17 D29/D30 review de descarga por origen HF/Ollama exacto, rango ligado a licencia/review, redirecciones HTTPS explícitas por salto con DNS/Ask/peer y cuota previa, renovación exacta de ventana y separación de APIs legacy; cuatro pruebas escritas no ejecutadas. Sin red real, auth, Xet nativo o retry. Ver `docs/evidence/f17-upstream-download/closure.md`.
+
+- [x] F17 D29 adaptadores metadata HF search/revision LFS y Ollama Registry v2 manifest, ETag/304, promoción revisada sin descarga, HTTPS opt-in, cache offline y merge incremental; siete pruebas escritas no ejecutadas. Sin paginación completa, persistencia host de snapshot, redirects/CDN ni validación real. Ver `docs/evidence/f17-upstream-models/closure.md`.
+
+- [x] F03/F17 settings de bibliotecas/volumen owner-local, binding opaco inmutable, política de cuota revisada y CAS, SQL staged; tres pruebas escritas no ejecutadas. Rutas OS, adapter daemon, reservas compartidas y schema PR #1 pendientes. Ver `docs/evidence/f17-library-settings/closure.md`.
+
+- [x] F03/F17 D28 tags versionados con adopción legacy, preview, update/rollback/retirada terminal, protección de historia en inventario; cuatro pruebas escritas no ejecutadas. Sin borrado físico ni CAS autoritativo PR #1. Ver `docs/evidence/f17-versioned-tags/closure.md`.
+
+- [x] F03/F17 D28/D30 admisión conservadora por volumen, reserva de partial/copia staging, margen OS, checks antes de import/descarga/resume/append/install; seis pruebas escritas, no ejecutadas. Sin cuota de bloques físicos ni shared reservations, settings persistente o host. Ver `docs/evidence/f17-volume-quota/closure.md`.
+
+- [x] F03/F17 D28 journal mark de orphan blobs con CAS, persistencia, gracia 24 h, reset cobertura/pin y dry-run sweep revalidable; cinco pruebas escritas, no ejecutadas. Sin unlink ni leases runtime/autoridad durable; ver `docs/evidence/f17-model-gc/closure.md`.
+
+- [x] F17 D133/D139 firma estricta Ed25519 de paquetes propios, manifiesto canónico, trust roots revisados y retirados, staging con recibo criptográfico y handoff journal con permisos exactos y proyección firmada correlacionada; ocho pruebas escritas, no ejecutadas. Feature opt-in, dependencia candidata pendiente lockfile/auditoría, sin ejecución ni instalación de terceros. Ver `docs/evidence/f17-signed-packages/closure.md`.
+
+- [x] F17 cierre MCP legacy DELETE explícito por sesión/target, fase Closing de custodia y transición a logout/revocación OAuth; cinco pruebas escritas, no ejecutadas. Sin cierre tras discovery incompleto, journal durable ni host/IPC/invocación integrados. Ver `docs/evidence/f17-mcp-session-close/closure.md`.
+
+- [x] F17 custodia OAuth en memoria, refresh por autorización/generación y logout local con revocación remota RFC 7009 opt-in, revisión separada y resultado ambiguo sin replay; fence de revocación pendiente y hook de invalidación de instalación; diez pruebas escritas, no ejecutadas. Vault OS, journal/epoch durable, cierre MCP, integración host/UI y validación proveedor pendientes. Ver `docs/evidence/f17-connector-custody/closure.md`.
+
+- [x] F17 D17–D19: settings globales de mantenimiento no portables con preview/CAS, política A4/A5 explícita y preview de retención acotado sin borrado. Cinco pruebas escritas, no ejecutadas. Schema staged; faltan integración owner/backup/restore, ruta privada, cuota por volumen, servicios OS, retención efectiva e IPC/UI. Ver `docs/evidence/f17-maintenance-settings/closure.md`.
+
+- [x] F17a (rama independiente): catálogo offline JSON v1 acotado, procedencia por evidencia host, TTL, filtros/paginación y revisión install/update/rollback/remove metadata-only conectada a ConnectorManager; seis pruebas escritas, no ejecutadas.
+- [x] F17 marketplace de modelos offline con filtros/favoritos/tags y join CAS, verificación explícita y fit por benchmark; settings JSON v2 y aplicación transaccional tema/idioma en scope con preview exacto; siete pruebas escritas, no ejecutadas.
+- [x] F17 caché SQLite reconstruible con TTL original, favoritos/tags restaurables, adaptador transaccional avanzado y fragmento SQL no numerado; cinco pruebas escritas, no ejecutadas.
+- [x] F17 20 preferencias adicionales de ejecución/recursos/agente/jobs/UI, SQL staged, resolución por ámbito con preview proyectado, mapper runtime y límites host; cinco pruebas escritas, no ejecutadas.
+- [x] F17 perfiles nombrados CRUD/revisión/activación explícita y reset selectivo de overrides con preview de herencia y transacción; seis pruebas escritas, no ejecutadas.
+- [x] F03/F17 descarga por rangos HTTPS opt-in, checkpoint persistente/reanudación, reserva/progreso/hash, publicación CAS y descarte explícito de partial; cuatro pruebas escritas, no ejecutadas.
+- [x] F03/F17 inventario CAS acotado, espacio/reservas, auditoría de blobs y preview de reclamación con refs compartidas/pins/tags; tres pruebas escritas, no ejecutadas.
+- [ ] F17 residual modelos/settings: persistencia marks y catálogo autoritativo, integración de descarga/GC, catálogos proveedor y validación de procedencia, integrar fragmento de schema avanzado y backup/restore en migración coordinada PR #1, hot reload, UI, integrar perfiles/reset en UI/IPC y schema, adapter sampling/harness/scheduler, otros ajustes y validación. Ver `docs/evidence/f17-models-settings/closure.md`.
+- [x] F17a Registry v0.1 búsqueda paginada acotada, status/procedencia/review, adapter HTTPS opt-in con DNS/peer pin, reconciliación e invalidación, staging local de artefactos por hash sin ejecución; ocho pruebas escritas, no ejecutadas.
+- [x] F17a OAuth PKCE público pre-registrado con state/iss/resource/review, descubrimiento MCP 2026-07-28 paginado y publicación Off, handoff de instalación a journal PR #1; seis pruebas escritas, no ejecutadas.
+- [x] F17a HTTPS POST opt-in para OAuth token exchange y tools/list JSON moderno con DNS/peer pin, approvals exactos y token/target binding; tres pruebas escritas, no ejecutadas.
+- [x] F17a callback loopback efímero y rotación OAuth opt-in con renovación lineal y reutilización del transporte POST, cinco pruebas escritas, no ejecutadas.
+- [x] F17a SSE moderno acotado integrado en transporte tools/list, cuatro pruebas escritas, no ejecutadas.
+- [x] F17a discovery OAuth resource/issuer well-known, selección explícita y GET HTTPS acotado sin credenciales; cuatro pruebas escritas, no ejecutadas.
+- [x] F17a MCP Streamable HTTP 2025 explícito, handshake/sesión/tools/list y HTTPS JSON/SSE sin downgrade; cinco pruebas escritas, no ejecutadas.
+- [ ] F17a residual: persistencia autoritativa, firmas verificadas, integración/cache UI y validación de Registry fetch, endpoints/OAuth por conector, vault, transporte MCP, paquetes/sandbox, UI y validación. Ver `docs/evidence/f17-marketplace-catalog/closure.md`.
+
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).
 - [ ] **Desarrollo residual 0.0.51:** scheduler de producto (recurrencia/TZDB/DST, revisión/ocurrencia/attempt, autorización, fencing, pausa, motivos de vencimiento, reloj/suspensión, integración con daemon, leases y productores reales), identidad OS/app y autorización IPC/ACK, procesos huérfanos y árbol, UI/tray/autostart, ACL Windows y endurecimiento de almacenamiento/TOCTOU/sidecars, cifrado/vault/CAS, inventario autenticado y rotación automática, reconciliación autenticada y limpieza de staging huérfano, integración F02–F25. El timer fijo no es un servicio residente ni una autorización de agentes. Las ventanas bloquean copias de laboratorio incluso si terminales. F00a/F00b y dependencias del plan siguen abiertas.
 - [ ] **Validación 0.0.51 diferida:** toda compilación, ejecución, SQL y pruebas; resolver lockfile/toolchain y seguir `docs/evidence/f01-maintenance-windows/closure.md`. No se declaran fases cerradas.

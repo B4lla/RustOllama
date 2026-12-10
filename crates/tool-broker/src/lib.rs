@@ -1,6 +1,26 @@
 //! F05 lab: pure authorization decisions. Not an authenticated service or OS sandbox.
 pub mod toolset;
 pub mod connectors;
+pub mod marketplace_catalog;
+pub mod registry_sync;
+pub mod connector_artifact;
+#[cfg(feature="signed-package-lab")]
+pub mod signed_package;
+#[cfg(feature="signed-package-lab")]
+pub mod extension_isolation;
+pub mod connector_oauth;
+pub mod oauth_discovery;
+#[cfg(feature="oauth-loopback-lab")]
+pub mod oauth_loopback;
+pub mod mcp_discovery;
+pub mod mcp_legacy;
+#[cfg(feature="mcp-http-lab")]
+pub mod mcp_sse;
+#[cfg(feature="mcp-http-lab")]
+pub mod connector_http;
+pub mod installation_journal;
+#[cfg(feature="registry-http-lab")]
+pub mod registry_http;
 pub mod web_policy;
 
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};

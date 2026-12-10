@@ -596,3 +596,115 @@ ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, tam
 ### 0.0.51 — Ventanas persistentes (ADR-053)
 
 D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
+
+### F17a catálogo offline
+
+- D133: esquema JSON candidato, evidencia exacta del host separada de metadata, TTL hasta 30 días y revisión Ask hasta 5 min. Resolver firma/verificador, fuente Registry y endpoints oficiales, almacenamiento autoritativo, OAuth/vault y transporte antes de activar. Ver `docs/evidence/f17-marketplace-catalog/closure.md`.
+
+### F17 modelos y settings
+
+- D138/D140/D19: catálogo model-store JSON v1, metadata claims y verificación CAS separadas; JSON settings v2 allowlist, rango zoom candidato 50–200, migración v1 y aplicación de tema/idioma transaccional. Coordinar esquema avanzado con PR #1, persistencia de marks, defaults, reload y UI. Ver `docs/evidence/f17-models-settings/closure.md`.
+
+### F17 cache y settings avanzados
+
+- D133/D138/D140: caché dedicada reconstruible, TTL original y marcas exactas; fragmento SQL advanced_preferences.sql sin numerar, integrar con schema PR #1, backup/restore/integrity y guards. No activar fuera de migración coordinada. Ver `docs/evidence/f17-settings-cache/closure.md`.
+
+### F17 perfiles de ejecución
+
+- D19/D49/D72/D116/D129: 20 preferencias adicionales, fixed-point sampling, caps candidatos, baseline/ceilings de host y clasificación de impacto. Sin ampliar presupuesto API A2 ni cambiar política por import. Sampling bloqueado en Profile actual y 400k no aplicable a ventana local. Coordinar migración y adapters antes de activación. Ver `docs/evidence/f17-execution-settings/closure.md`.
+
+### F17 perfiles y restablecimiento
+
+- D19/D140: perfiles nombrados por propietario con ID estable, revisión y aplicación explícita; cap candidato 128 registros incluyendo tombstones. Reset sólo overrides seleccionados, no defaults inventados. Integrar fragmento con backup/restore/owner lifecycle, definir mantenimiento de tombstones y conectar UI/IPC. Ver `docs/evidence/f17-profiles-reset/closure.md`.
+
+### F17 Registry y artefactos
+
+- D133/D136/D139: API pública v0.1, búsqueda acotada, TTL de snapshot candidato 24 h, review externo por versión y endpoint, no trust por listing. registry-http-lab reutiliza reqwest/tokio con TLS/net; verificar lock/advisories y TLS. Artefacto local cap 256 MiB y firma atestiguada, staging sin ejecución; falta verificador firma, journal/refcounts, ACL/sandbox, paquetes y UI. Ver `docs/evidence/f17-registry-artifacts/closure.md`.
+
+### F17 OAuth y conexiones
+
+- D133/D136/D139: subconjunto OAuth público pre-registrado PKCE S256 y MCP 2026-07-28 tools/list, no fallback, TTL acotados, sin refresh, DCR/CIMD, listener o transporte efectivo. Reusar PR #1/#13 para journal/vault/invocación; no habilitar sin transacción de producto y ACL. Ver `docs/evidence/f17-marketplace-connections/closure.md`.
+
+### F17 transporte OAuth/MCP
+
+- D133/D136/D139: mcp-http-lab reutiliza TLS/net, POST restrictivo y aprobación separada por peer/intent, auth ID exacto, sin retry ni fallback, JSON-only. Integrar listener, metadata discovery, vault, journal, SSE/legacy y UI antes de activar. Ver `docs/evidence/f17-mcp-http/closure.md`.
+
+### F17 callback y renovación
+
+- D133/D136/D139: loopback IPv4 efímero opt-in; refresh rotatorio opt-in con evidencia de política del servidor, cap candidato 24h/128 renovaciones, sin retry ni persistencia. Integrar vault y retirada de observaciones antes de renovación. Ver `docs/evidence/f17-oauth-lifecycle/closure.md`.
+
+### F17 SSE moderno
+
+- D133/D136/D139: subconjunto SSE message para POST tools/list moderno, cap 256 KiB/128 eventos, sin reconnect o server requests. Pendiente legacy, MRTR e integración real. Ver `docs/evidence/f17-mcp-sse/closure.md`.
+
+### F17 discovery OAuth
+
+- D133/D136/D139: rutas well-known RFC 9728/8414, selección explícita de issuer, GET con autorizaciones separadas y cap 64 KiB. No fallback OIDC ni discovery por header, no vault. Ver `docs/evidence/f17-oauth-discovery/closure.md`.
+
+### F17 MCP legacy
+
+- D133/D136/D139: selección explícita de 2025-06-18/2025-11-25; handshake, sesión y descubrimiento sin fallback ni reconexión. TTL local candidato 5 min, falta cierre remoto, invocación e integración. Ver `docs/evidence/f17-mcp-legacy/closure.md`.
+
+### F03/F17 descarga de modelos
+
+- Descarga directa HTTPS por rangos acotados, ETag fuerte y SHA-256, reserva lógica, checkpoint reanudable bajo lock CAS. Cap candidato 8 MiB/rango y 64 jobs. Sin redirects/credenciales/GC de blobs; integrar host, leases y catálogos. Ver `docs/evidence/f17-model-download/closure.md`.
+
+### F03/F17 almacenamiento
+
+- Inventario acotado y preview informativo de reclamación, bloquea referencias incompletas, tags y pins; GC destructivo pendiente de leases/refcounts y journal. Ver `docs/evidence/f17-model-storage/closure.md`.
+
+### F17 mantenimiento local
+
+- A4/A5 no se reabren. Settings de autostart/tray no portables; política de retención fija inicial y dry-run informativo. Límite candidato 32768 entradas, validar contra inventario real. Pendiente coordinar owner lifecycle, rutas privadas verificadas, cuota por volumen, esquema principal y autorización/ejecución OS; no borrar ni activar servicios automáticamente.
+
+### F17 custodia OAuth y revocación
+
+- Cap candidato 256 cuentas incluyendo retiradas por scope; TTL de revocación 5 min. Validar lifecycle durable y reconexión con autoridad host; no garantizar borrado seguro, ni compatibilidad de revocación de proveedor por metadata. No nueva política de acceso ni presupuesto; A2/A3 permanecen.
+
+### F17 cierre MCP legacy
+
+- TTL candidato 60 s. Cierre sólo de sesión observada; 404 y 405 no equivalen a revocación OAuth. Sin retry tras incertidumbre; reconciliación y coordinación de invocaciones y cierre de discovery incompleto pendientes.
+
+### F17 firma de paquetes propios
+
+- Candidato formato v1 canónico RawStdio sin scripts/args/deps; Ed25519 estricto y trust roots revisados, cap 256 claves y tombstones. Pendiente aprobar formato de distribución, procedencia de claves, rotación durable y sandbox OS. No equiparar firma a permiso de ejecución. No cambio de A2/A3.
+
+### F03/F17 journal GC
+
+- D28 mantiene gracia 24 h aprobada. Candidatos: journal 4 MiB y review sweep 5 min; cobertura continua host/epoch y refcounts autoritativos pendientes. No habilitar unlink con snapshots de laboratorio.
+
+### F03/F17 cuota de volumen
+
+- Candidato headroom metadata 256 KiB por operación, margen OS y límite lógico configurables; validar cuota física, identidad estable de volumen y reservas compartidas antes de producción. No considerar longitudes de archivos como bloques físicos.
+
+### F03/F17 tags versionados
+
+- Candidatos historial máximo 64 revisiones, review 5 min y retirada terminal; no descartar history refs automáticamente. Integrar CAS general, owner lifecycle y leases antes de producción.
+
+### F03/F17 configuración de bibliotecas
+
+- Candidatos 64 bibliotecas por owner y una por volumen/locator hasta reserva compartida; sin default de cuota ni path. Binding estable y verificación privada OS pendientes; coordinar SQL staged con PR #1.
+
+### F17 fuentes de modelos
+
+- Candidato TTL <=24 h, metadata cap 512 KiB, 50 resultados HF primera página, Ollama Registry v2 legado explícito. Promoción single-file sólo tras review host; no inferir licencias, no redirect/auth/descarga automática. Compatibilidad real y política CDN pendientes.
+
+### F17 redirecciones CDN
+
+- Candidatos tres saltos, 120 s por cadena, review 5 min, URLs HTTPS absolutas canónicas y allowlist exacta host por destino. Auth, Xet nativo, redirects relativos y retries pendientes; no persistir URLs firmadas.
+
+### F17 recuperación D30
+
+- Tres retries aprobados; candidatos backoff 500/1000/2000 ms + jitter 0–249 ms, Retry-After delta hasta 120 s. Gate en memoria; scheduler durable y reconciliación host pendientes. Reinicio sólo revisado y sobre parcial exacto.
+
+### F17 vault conectores
+
+- Candidatos keyring 3.6.3/zeroize 1.8.1 opt-in, registro máximo 2560 B y review 60 s. Windows enterprise persistence requiere prueba de no roaming; Linux colección privada no sync. Journal autoritativo y worker bloqueante pendientes, sin fallback ni chunking de secretos.
+
+### F17 diario vault
+
+- Candidatos 4096 registros/16384 intents por owner sin eviction; slot único activo o incierto; no restore automático de custodia. Coordinar schema staged, backup exclusion, owner lifecycle y host fence con PR #1.
+
+### F17 aislamiento de extensiones
+
+- Candidatos cápsula raw inerte por activación, memoria 2 GiB, CPU 1000 millicores, salida 16 MiB, scratch 256 MiB, vida <=5 min y review <=60 s. No sustituir aislamiento OS con evidencia booleana o Job Object. Supervisor físico y recuperación durable pendientes.
