@@ -178,6 +178,11 @@ impl ProjectSession {
 
     pub fn buffer_view(&self, path: &str) -> Result<BufferView> { Ok(self.buffer(path)?.view(path)) }
 
+    pub fn highlight_buffer(&self, path: &str, expected: &str) -> Result<super::Highlight> {
+        let buffer = self.buffer(path)?;
+        super::highlight(super::language_for_path(path), &buffer.text, expected)
+    }
+
     /// Optimistic buffer edit; nothing is written to the workspace.
     pub fn edit(&mut self, path: &str, expected: &str, text: String) -> Result<BufferView> {
         check_text(&text)?;

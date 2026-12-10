@@ -32,3 +32,7 @@ Ocho pruebas nuevas en diff.rs y dos en structure.rs (50+2=52 acumuladas en revi
 ## Incremento: asociación de carpetas y Git local
 
 Once pruebas escritas en binding.rs (una Unix-only), no ejecutadas: registro/reapertura/detach, lock, revisión obsoleta/solapamientos, Git local y cambios HEAD, detached/ref inválido, gitdir indirecto, corrupción y deriva de registro, IDs/rutas, symlink. No prueba de Git real, ACL, identidad de handles ni lifecycle F01. Sin cambios SQL.
+
+## Incremento: resaltado y protocolo LSP
+
+Diez pruebas escritas en language.rs, no ejecutadas: spans UTF-8, idiomas y plain, límites, UTF-16/CRLF, framing múltiple y negativo, lifecycle y respuesta correlacionada, obsolescencia/cancel/diagnósticos, rechazo de server requests y negociación. No evidencia de language server real, transporte supervisado ni UI. Sin dependencias nuevas.

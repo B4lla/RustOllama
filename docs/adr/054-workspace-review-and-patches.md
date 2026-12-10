@@ -31,3 +31,6 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 ## Incremento: asociación local de carpetas
 - Registro auxiliar privado por IDs compatibles con F01, sin crear autoridad ni duplicar owner/catalog. Rutas canónicas, control separado, revisión ligada a registro y HEAD observado, registro/detach explícitos, reopen en sesiones. Lock cooperativo y JSON con escritura temporal; no merge de registros, multi-owner, ACL, identidad OS ni protección ante escritores externos. D233 sigue abierto para producto.
 - Importación local de Git estándar sólo por marcador .git directorio y HEAD sintáctico; no lee config/refs ni sigue gitdir, no clona, ejecuta Git ni acredita integridad del repositorio. Importación remota y worktrees requieren contratos F08/F05.
+
+## Incremento: código y LSP
+- Lexer local por hash/offsets UTF-8 y límites explícitos; el toolkit interpreta categorías. No parser completo ni incremental. Cliente LSP de mensajes JSON-RPC con framing acotado y UTF-16, full sync opt-in, requests de lectura correlacionadas con versión, diagnóstico con versión obligatoria, cancelación, shutdown; ningún server request se autoriza. Sin proceso, red, comandos, edits o instalación. Autoridad/URI, supervisión F05, timeouts, incremental y consumo UI pendientes. No cerrar integración LSP de producto.
