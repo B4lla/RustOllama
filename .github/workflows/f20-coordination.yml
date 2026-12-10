@@ -1,0 +1,24 @@
+name: F20 distributed coordination
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/f20-coordination.yml'
+      - 'Cargo.lock'
+      - 'crates/runtime-llamacpp/**'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
+      - run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-journal,rpc-layer-trace
+      - run: cargo +1.85.1 clippy --locked -p ai-runtime-llamacpp --features rpc-journal,rpc-layer-trace --all-targets -- -D warnings

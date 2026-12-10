@@ -142,9 +142,12 @@ version = "0.0.51"
 dependencies = [
  "ai-gguf-format",
  "ai-runtime",
+ "fs2",
  "getrandom",
  "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

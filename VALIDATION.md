@@ -142,3 +142,10 @@ El cambio de terminal se aplicó sobre el workspace validado, conservando
 su lockfile y resolviendo sólo las dependencias opcionales de PTY y VT.
 La feature sigue deshabilitada por defecto. Los contratos locales
 no sustituyen el CI específico de ConPTY y sesión Linux.
+
+## F20: coordinación extraída
+
+Linux, Rust 1.85.1: 61 pruebas del crate con `rpc-journal,rpc-layer-trace`,
+build, formato y Clippy estricto. Incluye contratos de placement,
+supervisor, inspección offline y recuperación del journal. La ejecución
+en dos hosts y sus transportes no se validan en esta extracción.

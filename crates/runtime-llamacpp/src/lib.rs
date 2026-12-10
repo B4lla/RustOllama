@@ -1,4 +1,10 @@
 //! Candidate adapter for the documented llama-server interface. Laboratory only.
 pub mod distributed;
 pub mod gguf;
+pub mod placement_search;
+#[cfg(feature = "rpc-journal")]
+pub mod rpc_journal;
+#[cfg(feature = "rpc-layer-trace")]
+pub mod rpc_layer_trace;
+pub mod rpc_supervisor;
 pub mod sse;
