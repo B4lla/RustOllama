@@ -18,6 +18,7 @@ const MAX_CHAT_LINE: usize = 6 * MAX_WIRE_BYTES + 1024;
 pub enum DriverError {
     Journal(JournalError),
     InvalidConfiguration,
+    Prompt(crate::prompt::PromptError),
     StaleModel,
     StalePrompt,
     StaleTool,
@@ -132,6 +133,7 @@ struct ActiveModel {
     next_sequence: u32,
     chat: ChatProgress,
     review_usage: Option<Usage>,
+    exposed: Option<BTreeSet<ToolKind>>,
 }
 
 pub struct Driver<S: JournalSink> {
@@ -159,6 +161,23 @@ impl<S: JournalSink> Driver<S> {
     pub fn model_pin(&self) -> &ModelPin { &self.pin }
     pub fn revision(&self) -> Revision { self.harness().revision }
     pub fn remaining_tokens(&self) -> u64 { self.harness().limits.total_tokens - self.harness().tokens }
+
+    /// Build a local prompt from the current revision, available profiles and
+    /// exact pending feedback. The host tokenizer sees the final serialized
+    /// document; it must apply the actual runtime's template/tokenization.
+    /// No state or feedback is consumed when assembly/counting fails.
+    pub fn begin_context(&mut self, now: u64, input: crate::prompt::ContextInput,
+        tokenizer: &mut impl crate::prompt::Tokenizer) -> Result<crate::prompt::ContextRequest> {
+        self.tick(now)?;
+        if self.phase() != Phase::PrepareModel { return Err(DriverError::State); }
+        let assembled = crate::prompt::assemble(self.harness(), &self.pin, &self.tools,
+            self.feedback(), self.remaining_tokens(), input, tokenizer).map_err(DriverError::Prompt)?;
+        let exposed = assembled.catalog.kinds();
+        let request = self.begin(now, assembled.prompt)?;
+        self.active.as_mut().ok_or(DriverError::State)?.exposed = Some(exposed);
+        Ok(crate::prompt::ContextRequest { request, catalog: assembled.catalog,
+            omitted: assembled.omitted, feedback_delivery: assembled.feedback_delivery })
+    }
 
     pub fn phase(&self) -> Phase {
         if self.journal.poisoned() { return Phase::StorageFailed; }
@@ -224,7 +243,7 @@ impl<S: JournalSink> Driver<S> {
         let request = ModelRequest { binding: binding.clone(), turn: input.turn,
             text: prompt.text, deadline_ms: self.harness().limits.deadline_ms };
         self.active = Some(ActiveModel { binding, turn: input.turn, kind: None, next_sequence: 0,
-            chat: ChatProgress::default(), review_usage: None });
+            chat: ChatProgress::default(), review_usage: None, exposed: None });
         Ok(request)
     }
     fn active(&self, binding: &ModelBinding) -> Result<&ActiveModel> {
@@ -270,6 +289,9 @@ impl<S: JournalSink> Driver<S> {
             (Some(OutputKind::Tool), EndReason::Tool) => {
                 let r = self.journal.finish_model(now, binding.turn, Some(usage), None);
                 self.settle(r)?;
+                let allowed = self.active.as_ref().and_then(|a| a.exposed.as_ref())
+                    .is_none_or(|kinds| self.harness().pending().is_some_and(|(call, _)| kinds.contains(&call.kind())));
+                if !allowed { return self.abort(now, Failure::InvalidTool(crate::tools::ToolError::Disabled)); }
                 self.active = None;
                 Ok(())
             }

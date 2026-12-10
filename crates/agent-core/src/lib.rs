@@ -11,6 +11,7 @@ pub mod session;
 pub mod journal;
 pub mod profiles;
 pub mod driver;
+pub mod prompt;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
