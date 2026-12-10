@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 (ADR-094): CLI de retiro/mark/prepare/review/quarantine/restore/purge/cancel de GC local; consumidor daemon de restore cifrado full/delta con broker OS, digest y guard de tombstones. Cuatro pruebas escritas, no ejecutadas. Configuración de backups diarios ya disponible ADR-082–084. Sin integración producto, autostart ni reserva física.
+
 - [x] F03 (ADR-093): preview/import/export de archivos generales, comprobación de hash y revisión, no overwrite, cuota de pico, CLI opt-in y cuatro pruebas escritas (una Unix-only), no ejecutadas. Objetivos locales de hash/dedup/cuota implementados; F03 producto sigue abierto.
 
 - [x] F16 (ADR-092): binding local UID/dev/inode de DB fuente y journal, sidecar create_new/sync y comprobación antes/después de abrir SQLite. Dos pruebas escritas, no ejecutadas; sin rebind automático ni prueba de autenticidad.

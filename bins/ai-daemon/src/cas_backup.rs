@@ -7,6 +7,8 @@ use ai_model_store::{Error,Result,shared::{SharedCas,BackupManager,BackupJournal
 use std::{ffi::OsString,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,SystemTime,UNIX_EPOCH}};
 use zeroize::Zeroizing;
 use super::stop_signals::StopSignals;
+#[path = "cas_backup/restore.rs"]
+mod restore;
 
 const SERVICE:&str="RustAI.CAS.Backup.Lab.v1";
 const HELP:&str="Windows/Linux CAS backup laboratory (disposable/private CAS only):
@@ -24,6 +26,10 @@ const HELP:&str="Windows/Linux CAS backup laboratory (disposable/private CAS onl
   ai-daemon lab-cas-backup-recover <cas> <manager> <journal> <parent> <scratch> --confirm
   ai-daemon lab-cas-backup-fail <cas> <manager> <journal> <parent> <scratch> <expected-run-id> --confirm
   ai-daemon lab-serve-cas-backups <cas> <manager> <journal> <parent> <scratch> --confirm
+  ai-daemon lab-cas-restore-preview <authority> <bundle> <scratch> <key-id> <max-bytes> --confirm-scratch
+  ai-daemon lab-cas-restore-apply <authority> <bundle> <scratch> <key-id> <max-bytes> <destination> <margin> <review-sha> --confirm-restore
+  ai-daemon lab-cas-delta-restore-preview <authority> <base> <delta> <scratch> <base-key-id> <delta-key-id> <max-bytes> --confirm-scratch
+  ai-daemon lab-cas-delta-restore-apply <authority> <base> <delta> <scratch> <base-key-id> <delta-key-id> <max-bytes> <destination> <margin> <review-sha> --confirm-restore
   All roots must already exist, be distinct and have operator-verified private ACLs.
   Foreground service uses full backups only, stops on any error or unresolved claim.\n  Purge irreversibly removes a reviewed archived encrypted bundle; no secure erasure or key deletion.
   Keys are stored in the current user's native credential store (Windows Credential Manager or Linux Secret Service). No export or delete.
@@ -300,6 +306,20 @@ pub(crate) async fn run(args:&[OsString])->std::result::Result<bool,Box<dyn std:
         if args.len()!=2||args[1]!="--confirm"{return Err(invalid().into());}
         let id=tokio::task::spawn_blocking(create_key).await??;
         println!("cas_backup_key_id={id}");return Ok(true);
+    }
+    if restore::recognizes(cmd) {
+        let request=restore::parse(cmd,&args[1..])?;
+        let mut signals=StopSignals::register()?;
+        let stop=Arc::new(AtomicBool::new(false));let worker_stop=Arc::clone(&stop);
+        let mut worker=tokio::task::spawn_blocking(move||{
+            let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            rt.block_on(restore::execute(request,worker_stop))
+        });
+        let outcome=tokio::select!{
+            result=&mut worker=>result,
+            _=signals.wait()=>{stop.store(true,Ordering::Release);worker.await},
+        };
+        outcome??;return Ok(true);
     }
     if !matches!(cmd,"lab-cas-backup-configure"|"lab-cas-backup-status"|"lab-cas-backup-step"|"lab-cas-backup-recover"|"lab-cas-backup-fail"|"lab-serve-cas-backups"|"lab-cas-backup-retention"|"lab-cas-backup-archive"|"lab-cas-backup-reactivate"|"lab-cas-key-dependencies"|"lab-cas-backup-purge-preview"|"lab-cas-backup-purge"|"lab-cas-backup-purge-resume"){return Ok(false);}
     let (roots,command)=parse(cmd,&args[1..])?;

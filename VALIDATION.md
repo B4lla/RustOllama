@@ -90,3 +90,5 @@ F16 host Linux (ADR-091): tres pruebas escritas, no ejecutadas. `cargo test --lo
 F16 binding local (ADR-092): dos pruebas escritas, no ejecutadas; reemplazo de archivos y recorrido de fixture persistente. Mismo comando ADR-091; sin validación física de crash ni identidad autenticada.
 
 F03 archivos generales (ADR-093): cuatro pruebas escritas (una Unix-only), no ejecutadas; `cargo test --locked -p ai-model-store --features shared-cas-lab --test shared_files --test store`. CLI opt-in, sin esquema nuevo ni dependencias externas.
+
+F03 consumidores GC/restore (ADR-094): cuatro pruebas escritas, no ejecutadas. Ver comandos en ADR-094. Sin nueva dependencia/migración, no se borraron ni restauraron datos reales.
