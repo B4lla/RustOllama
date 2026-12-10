@@ -6,12 +6,19 @@ use serde_json::Value;
 
 const MAX_LINE_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method { TextDelta, TurnCompleted, Unknown }
+pub enum Method { TextDelta, TurnCompleted, ItemStarted, ItemCompleted, CommandOutput, FileOutput, CommandApproval, FileApproval, RequestResolved, Unknown }
 impl Method {
     fn classify(name: &str) -> Self {
         match name {
             "item/agentMessage/delta" => Self::TextDelta,
             "turn/completed" => Self::TurnCompleted,
+            "item/started" => Self::ItemStarted,
+            "item/completed" => Self::ItemCompleted,
+            "item/commandExecution/outputDelta" => Self::CommandOutput,
+            "item/fileChange/outputDelta" => Self::FileOutput,
+            "item/commandExecution/requestApproval" => Self::CommandApproval,
+            "item/fileChange/requestApproval" => Self::FileApproval,
+            "serverRequest/resolved" => Self::RequestResolved,
             _ => Self::Unknown,
         }
     }

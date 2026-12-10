@@ -1,6 +1,8 @@
 //! Bounded JSONL transport boundary for a host-supervised Codex connection.
 //! No process launch, SDK schema, permissions, credentials or background task.
 //! The caller owns a trusted, serialized, deadline-bounded I/O endpoint.
+pub mod approval;
+use approval::{Challenge, Decision, Gate, Proposal, RequestId};
 use super::{CodexDispatch, Error as DispatchError, Digest, NativeLink};
 use crate::{codex, framing, AccountSnapshot, Negotiated};
 use crate::lifecycle::{Observation, Pool, sessions::Book};
@@ -36,6 +38,9 @@ pub enum Decoded {
         turn: codex::NativeTurnRef,
         evidence: EvidenceId,
     },
+    Item { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, evidence: EvidenceId },
+    Approval(Proposal),
+    Resolved { thread: codex::NativeThreadRef, request: RequestId },
     Terminal {
         thread: codex::NativeThreadRef,
         turn: codex::NativeTurnRef,
@@ -50,10 +55,11 @@ pub struct Transport {
     decoder: framing::Decoder,
     frame_limit: usize,
     failed: bool,
+    approvals: Gate,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default() })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -68,6 +74,8 @@ impl Transport {
     pub fn pending_bytes(&self) -> usize { self.decoder.pending_bytes() }
     pub fn terminal(&self) -> Option<codex::Outcome> { self.dispatch.terminal() }
     pub fn failed(&self) -> bool { self.failed }
+    pub fn approval(&self) -> Option<&Challenge> { self.approvals.pending() }
+    pub fn approval_unresolved(&self) -> bool { self.approvals.unresolved() }
 
     fn healthy(&self) -> Result<(), Error> {
         if self.failed { Err(Error::Closed) } else { Ok(()) }
@@ -104,6 +112,7 @@ impl Transport {
         params: Option<Map<String, Value>>, writer: &mut impl Write,
     ) -> Result<codex::Ticket, Error> {
         self.healthy()?;
+        if self.approvals.unresolved() { return Err(Error::Unsupported); }
         let limit = self.frame_limit;
         let result = self.dispatch.send(pool, now, operation, account, negotiated, policy,
             |ticket| Self::write_frame(writer, limit, ticket.operation().method(), Some(ticket.id()), params));
@@ -147,13 +156,14 @@ impl Transport {
             return Err(Error::Correlation);
         }
         let dispatch = &mut self.dispatch;
+        let approvals = &mut self.approvals;
         let mut cause = None;
         let result = self.decoder.push(chunk, |line| {
             let frame = (|| -> Result<(), Error> {
                 let envelope = codex::classify_line(line.as_bytes())
                     .map_err(|_| Error::Decode)?;
                 match envelope {
-                    codex::Incoming::ServerRequest(_) |
+                    codex::Incoming::ServerRequest(method) if !matches!(method, codex::Method::CommandApproval | codex::Method::FileApproval) => return Err(Error::Unsupported),
                     codex::Incoming::Notification(codex::Method::Unknown) => return Err(Error::Unsupported),
                     codex::Incoming::Success(id) | codex::Incoming::ErrorReply(id)
                         if dispatch.pending().map(codex::Ticket::id) != Some(id) => return Err(Error::Correlation),
@@ -170,8 +180,31 @@ impl Transport {
                             .map_err(|_| Error::Correlation)?;
                         evidence(reference).map_err(|_| Error::Sink)?;
                     },
+                    (codex::Incoming::Notification(codex::Method::ItemStarted | codex::Method::ItemCompleted |
+                        codex::Method::CommandOutput | codex::Method::FileOutput),
+                        Decoded::Item { thread, turn, evidence: reference }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                        evidence(reference).map_err(|_| Error::Sink)?;
+                    },
+                    (codex::Incoming::ServerRequest(method), Decoded::Approval(proposal)) => {
+                        dispatch.session.check_turn(connection, &proposal.thread, &proposal.turn)
+                            .map_err(|_| Error::Correlation)?;
+                        if dispatch.session.binding().capabilities().permissions != ai_domain::Support::Supported {
+                            return Err(Error::Unsupported);
+                        }
+                        let id = RequestId::from_frame(line)?;
+                        let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
+                        approvals.register(now, &dispatch.lease, connection, dispatch.session.thread(),
+                            w.review.policy_revision, method, id, proposal)?;
+                    },
+                    (codex::Incoming::Notification(codex::Method::RequestResolved),
+                        Decoded::Resolved { thread, request }) => {
+                        if dispatch.session.native_thread() != Some(&thread) { return Err(Error::Correlation); }
+                        approvals.resolve(&request)?;
+                    },
                     (codex::Incoming::Notification(codex::Method::TurnCompleted),
                         Decoded::Terminal { thread, turn, outcome }) => {
+                        if approvals.unresolved() { return Err(Error::Correlation); }
                         dispatch.finish_turn(pool, now, connection, &thread, &turn, outcome)?;
                     },
                     _ => return Err(Error::Correlation),
@@ -191,6 +224,22 @@ impl Transport {
                 Err(cause.unwrap_or(Error::Frame(error)))
             },
         }
+    }
+
+    /// One exact response; the broker approval is consumed even on error.
+    /// No session-wide permissions or policy amendments are encoded.
+    pub fn answer_approval(&mut self, pool: &mut Pool, now: u64, challenge: &Challenge,
+        decision: Decision, account: &AccountSnapshot, negotiated: &Negotiated, policy_revision: Digest,
+        policy: &ai_tool_broker::Policy, grant: Option<ai_tool_broker::Approval>,
+        writer: &mut impl Write) -> Result<(), Error> {
+        self.healthy()?;
+        self.dispatch.check(pool, now, account, negotiated, policy_revision)?;
+        let bytes = self.approvals.answer(now, challenge, policy_revision, decision, policy, grant, self.frame_limit)?;
+        if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+            self.poison(pool);
+            return Err(Error::Closed);
+        }
+        Ok(())
     }
 
     /// EOF or reader failure is loss of the live connection, never success,
@@ -213,6 +262,7 @@ impl Transport {
         -> Result<codex::Session, Error> {
         self.healthy()?;
         self.dispatch.active(pool, now)?;
+        if self.approvals.unresolved() { self.poison(pool); return Err(Error::Correlation); }
         if self.decoder.pending_bytes() != 0 {
             self.poison(pool);
             return Err(Error::Frame(framing::Error::Truncated));
