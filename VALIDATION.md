@@ -42,3 +42,7 @@ Seis pruebas escritas, no ejecutadas. PKCE y metadata/receipt, tools/list modern
 ## F17 transporte OAuth/MCP
 
 Tres pruebas nuevas escritas, no ejecutadas. HTTPS POST restringido, sin credenciales reales, listener, vault, SSE o invocación. Ver `docs/evidence/f17-mcp-http/closure.md`.
+
+## F17 callback y renovación OAuth
+
+Cinco pruebas nuevas escritas, no ejecutadas. Listener local opt-in y rotación de token en memoria, sin vault ni apertura de navegador. Ver `docs/evidence/f17-oauth-lifecycle/closure.md`.

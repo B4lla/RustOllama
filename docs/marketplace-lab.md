@@ -52,3 +52,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Transporte HTTPS OAuth/MCP
 
 `connector_http` feature mcp-http-lab ejecuta únicamente token exchange y tools/list JSON bajo autorización explícita. Ver `docs/evidence/f17-mcp-http/closure.md`; sin invocación ni credenciales reales.
+
+## Callback y renovación OAuth
+
+`oauth-loopback-lab` recibe callback local de una sola vez; `connector_oauth` admite renovación rotatoria explícita mediante el POST existente. Ver `docs/evidence/f17-oauth-lifecycle/closure.md`.

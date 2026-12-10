@@ -146,3 +146,63 @@ mod transport_tests{
         assert_eq!(result.err(),Some(h::Error::Denied));
     }
 }
+
+fn rotating(s:&Scope)->o::TokenRequest{
+    let e=entry();let p=o::Plan::new(bind(s),&e,metadata(&e),49152,1,1000,true).unwrap()
+        .rotating_refresh(o::Rotation{evidence:[12;32],until:100000}).unwrap();
+    let policy=ask(p.request());let approval=policy.approve(p.request(),1,1000).unwrap();
+    let b=p.authorize_browser(&policy,approval,&bind(s),2).unwrap();
+    let q=format!("state={}&code=abc&iss=https%3A%2F%2Fauth.example.com",state(&b.authorization_url()));
+    let uri=b.redirect_uri().to_owned();let x=b.callback(&uri,&q,&bind(s),3).unwrap();
+    let p=ask(x.request());let a=p.approve(x.request(),3,1000).unwrap();x.authorize_exchange(&p,a,&bind(s),4).unwrap()
+}
+fn refresh_request(s:&Scope)->o::TokenRequest{
+    let t=rotating(s).accept(br#"{"access_token":"access1","token_type":"Bearer","expires_in":10,"refresh_token":"refresh1"}"#,&bind(s),5,true).unwrap();
+    let old=t.authorization_id();
+    let plan=t.prepare_refresh(&bind(s),11000,true).unwrap();
+    let p=ask(plan.request());let a=p.approve(plan.request(),11000,12000).unwrap();
+    let t=plan.authorize(&p,a,&bind(s),11001).unwrap();
+    assert_ne!(t.authorization_id(),old);assert!(t.body().contains("grant_type=refresh_token"));assert!(t.body().contains("refresh_token=refresh1"));t
+}
+#[test]
+fn refresh_rotation_replaces_token_and_authorization_generation(){
+    let s=scope();let t=refresh_request(&s);
+    let next=t.accept(br#"{"access_token":"access2","token_type":"Bearer","expires_in":20,"refresh_token":"refresh2"}"#,&bind(&s),11002,true).unwrap();
+    assert_eq!(next.generation(),1);assert_eq!(next.refresh_until(),Some(100000));
+    assert_eq!(next.bearer(&bind(&s),"https://example.com/mcp",11003).unwrap(),"access2");
+}
+#[test]
+fn rejects_missing_reused_refresh_and_scope_escalation(){
+    let s=scope();
+    for raw in [br#"{"access_token":"a","token_type":"Bearer","expires_in":10}"#.as_slice(),
+        br#"{"access_token":"a","token_type":"Bearer","expires_in":10,"refresh_token":"refresh1"}"#,
+        br#"{"access_token":"a","token_type":"Bearer","expires_in":10,"refresh_token":"refresh2","scope":"tools:write"}"#]{
+        assert!(refresh_request(&s).accept(raw,&bind(&s),11002,true).is_err());
+    }
+}
+#[test]
+fn refresh_rejects_revoked_or_expired_binding(){
+    let s=scope();let token=rotating(&s).accept(br#"{"access_token":"access1","token_type":"Bearer","expires_in":10,"refresh_token":"refresh1"}"#,&bind(&s),5,true).unwrap();
+    let mut changed=bind(&s);changed.account_epoch=2;
+    assert_eq!(token.prepare_refresh(&changed,6,true).err(),Some(o::Error::Denied));
+    let token=rotating(&s).accept(br#"{"access_token":"access1","token_type":"Bearer","expires_in":10,"refresh_token":"refresh1"}"#,&bind(&s),5,true).unwrap();
+    assert_eq!(token.prepare_refresh(&bind(&s),100000,true).err(),Some(o::Error::Expired));
+}
+#[cfg(feature="oauth-loopback-lab")]
+#[tokio::test]
+async fn callback_uses_ephemeral_loopback_and_one_approved_flow(){
+    use ai_tool_broker::oauth_loopback::Listener;
+    use tokio::{net::TcpStream,io::{AsyncReadExt,AsyncWriteExt}};
+    let s=scope();let e=entry();let listener=Listener::bind(true).await.unwrap();let port=listener.port();
+    let p=o::Plan::new(bind(&s),&e,metadata(&e),port,1,1000,true).unwrap();
+    let policy=ask(p.request());let approval=policy.approve(p.request(),1,1000).unwrap();
+    let b=p.authorize_browser(&policy,approval,&bind(&s),2).unwrap();let st=state(&b.authorization_url());let binding=bind(&s);
+    let client=async{
+        let mut sock=TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();
+        let request=format!("GET /oauth/callback?state={st}&code=abc&iss=https%3A%2F%2Fauth.example.com HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        sock.write_all(request.as_bytes()).await.unwrap();let mut raw=Vec::new();sock.read_to_end(&mut raw).await.unwrap();
+        let response=String::from_utf8(raw).unwrap();assert!(response.starts_with("HTTP/1.1 200"));assert!(!response.contains(&st));
+    };
+    let(server,())=tokio::join!(listener.receive(b,&binding,||Some(3),std::future::pending()),client);
+    assert!(server.is_ok());
+}

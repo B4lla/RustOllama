@@ -111,9 +111,9 @@ impl Binding{
     }
 }
 /// Not Debug/Clone/Serialize: contains secret verifier and state.
-pub struct Plan{binding:Binding,metadata:Metadata,redirect:String,verifier:String,state:String,issued:u64,expires:u64,request:Request}
+pub struct Plan{binding:Binding,metadata:Metadata,redirect:String,verifier:String,state:String,issued:u64,expires:u64,request:Request,rotation:Option<Rotation>}
 pub struct BrowserFlow{plan:Plan}
-pub struct Exchange{binding:Binding,metadata:Metadata,redirect:String,verifier:String,code:String,issued:u64,expires:u64,request:Request}
+pub struct Exchange{binding:Binding,metadata:Metadata,redirect:String,verifier:String,code:String,issued:u64,expires:u64,request:Request,rotation:Option<Rotation>}
 fn make_request(b:&Binding,action:Action,domain:&[u8],meta:&Metadata,redirect:&str,secret:&str,issued:u64,expires:u64)->Request{
     let mut h=Sha256::new();h.update(domain);b.feed(&mut h);h.update(meta.digest());field(&mut h,redirect.as_bytes());
     h.update(hash(secret.as_bytes()));h.update(issued.to_le_bytes());h.update(expires.to_le_bytes());
@@ -134,10 +134,20 @@ impl Plan{
         let verifier=b64(&randomness[..32]);let state=b64(&randomness[32..]);
         randomness.fill(0);
         let request=make_request(&binding,Action::Credential,b"f17-oauth-browser-v1",&metadata,&redirect,&state,now,expires);
-        Ok(Self{binding,metadata,redirect,verifier,state,issued:now,expires,request})
+        Ok(Self{binding,metadata,redirect,verifier,state,issued:now,expires,request,rotation:None})
     }
     pub fn request(&self)->&Request{&self.request}
     pub fn metadata(&self)->&Metadata{&self.metadata}
+    /// Explicit opt-in before browser approval. Host must have reviewed
+    /// issuer's rotation/replay-detection policy for this public client.
+    /// No inferred support from mere issuance of a refresh token.
+    pub fn rotating_refresh(mut self,review:Rotation)->Result<Self,Error>{
+        if self.rotation.is_some()||review.evidence==[0;32]||review.until<=self.expires
+            ||review.until.checked_sub(self.issued).is_none_or(|d|d>86_400_000){return Err(Error::Invalid);}
+        self.request.fingerprint=rotation_hash(self.request.fingerprint,&review);
+        self.rotation=Some(review);Ok(self)
+    }
+    pub fn refresh_until(&self)->Option<u64>{self.rotation.as_ref().map(|r|r.until)}
     /// Trusted UI confirms account, resource, issuer and scopes, then
     /// consumes its approval. URL includes state, never code/verifier/token.
     pub fn authorize_browser(self,policy:&Policy,approval:Approval,live:&Binding,now:u64)->Result<BrowserFlow,Error>{
@@ -155,6 +165,7 @@ impl BrowserFlow{
         format!("{}?{}",p.metadata.authorization,form(&pairs))
     }
     pub fn redirect_uri(&self)->&str{&self.plan.redirect}
+    pub fn deadline(&self)->u64{self.plan.expires}
     /// Host must deliver an actual GET on the exact bound loopback listener.
     /// Consume even on failure. Error responses never reach token endpoint.
     pub fn callback(self,callback_uri:&str,query:&str,live:&Binding,now:u64)->Result<Exchange,Error>{
@@ -166,13 +177,14 @@ impl BrowserFlow{
         match m.get("iss"){Some(i) if i!=&p.metadata.issuer=>return Err(Error::Denied),None if p.metadata.iss_required=>return Err(Error::Denied),_=>{}}
         if m.contains_key("error"){return Err(Error::Provider);}
         let code=m.remove("code").filter(|c|text(c,4096)).ok_or(Error::Parse)?;
-        let request=make_request(&p.binding,Action::Credential,b"f17-oauth-exchange-v1",&p.metadata,&p.redirect,&code,p.issued,p.expires);
-        Ok(Exchange{binding:p.binding,metadata:p.metadata,redirect:p.redirect,verifier:p.verifier,code,issued:p.issued,expires:p.expires,request})
+        let mut request=make_request(&p.binding,Action::Credential,b"f17-oauth-exchange-v1",&p.metadata,&p.redirect,&code,p.issued,p.expires);
+        if let Some(r)=&p.rotation{request.fingerprint=rotation_hash(request.fingerprint,r);}
+        Ok(Exchange{binding:p.binding,metadata:p.metadata,redirect:p.redirect,verifier:p.verifier,code,issued:p.issued,expires:p.expires,request,rotation:p.rotation})
     }
 }
 /// Exact token request, linear, no Debug or arbitrary redirect. Only trusted
 /// local adapter may access body. No token exchange performed here.
-pub struct TokenRequest{binding:Binding,metadata:Metadata,body:String,expires:u64,issued:u64,authorization:Hash}
+pub struct TokenRequest{binding:Binding,metadata:Metadata,body:String,expires:u64,issued:u64,authorization:Hash,rotation:Option<Rotation>,previous_refresh:Option<Hash>,scope_ceiling:Option<Vec<String>>,generation:u32}
 impl Exchange{
     pub fn request(&self)->&Request{&self.request}
     pub fn authorize_exchange(self,policy:&Policy,approval:Approval,live:&Binding,now:u64)->Result<TokenRequest,Error>{
@@ -181,14 +193,14 @@ impl Exchange{
         authorize(&self.request,policy,approval,now)?;
         let body=form(&[("grant_type","authorization_code"),("code",&self.code),("client_id",&self.metadata.client_id),
             ("redirect_uri",&self.redirect),("code_verifier",&self.verifier),("resource",&self.metadata.resource)]);
-        Ok(TokenRequest{binding:self.binding,metadata:self.metadata,body,expires:self.expires,issued:self.issued,authorization:self.request.fingerprint})
+        Ok(TokenRequest{binding:self.binding,metadata:self.metadata,body,expires:self.expires,issued:self.issued,authorization:self.request.fingerprint,rotation:self.rotation,previous_refresh:None,scope_ceiling:None,generation:0})
     }
 }
 #[derive(Deserialize)]
 struct WireToken{access_token:String,token_type:String,expires_in:u64,scope:Option<String>,refresh_token:Option<String>}
 /// Secret material stays on the principal. No Debug, Clone, serde or raw
-/// token in credential metadata. No refresh flow in this restricted client.
-pub struct Token{binding:Binding,resource:String,issuer:String,access:String,expires:u64,issued:u64,authorization:Hash,scopes:Vec<String>}
+/// token in credential metadata. Rotation is opt-in and in-memory only.
+pub struct Token{binding:Binding,metadata:Metadata,access:String,expires:u64,issued:u64,authorization:Hash,scopes:Vec<String>,refresh:Option<Refresh>,generation:u32}
 impl TokenRequest{
     pub fn endpoint(&self)->&str{&self.metadata.token}
     pub fn authorization_id(&self)->Hash{self.authorization}
@@ -204,13 +216,18 @@ impl TokenRequest{
         if raw.len()>MAX_RESPONSE{return Err(Error::Capacity);}
         let t:WireToken=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
         if !t.token_type.eq_ignore_ascii_case("bearer")||!bearer_valid(&t.access_token)||!(1..=86400).contains(&t.expires_in){return Err(Error::Invalid);}
-        // This profile deliberately declines offline access; don't persist
-        // or silently accept a refresh token. OAuth server may issue one.
-        if t.refresh_token.is_some(){return Err(Error::Invalid);}
-        let scopes=t.scope.map_or_else(||self.metadata.scopes.clone(),|s|s.split_ascii_whitespace().map(str::to_owned).collect());
-        if !words(&scopes)||scopes.iter().any(|s|!self.metadata.scopes.contains(s)){return Err(Error::Denied);}
-        let expires=now.checked_add(t.expires_in.checked_mul(1000).ok_or(Error::Capacity)?).ok_or(Error::Capacity)?;
-        Ok(Token{binding:self.binding,resource:self.metadata.resource,issuer:self.metadata.issuer,access:t.access_token,expires,issued:now,authorization:self.authorization,scopes})
+        let ceiling=self.scope_ceiling.as_ref().unwrap_or(&self.metadata.scopes);
+        let scopes=t.scope.map_or_else(||ceiling.clone(),|s|s.split_ascii_whitespace().map(str::to_owned).collect());
+        if !words(&scopes)||scopes.iter().any(|s|!ceiling.contains(s)){return Err(Error::Denied);}
+        let refresh=match (self.rotation,t.refresh_token){
+            (None,None)=>None,
+            (Some(r),Some(secret)) if now<r.until&&text(&secret,16384)&&self.previous_refresh!=Some(hash(secret.as_bytes()))=>Some(Refresh{rotation:r,secret}),
+            (Some(_),None) if self.previous_refresh.is_none()=>None,
+            _=>return Err(Error::Invalid),
+        };
+        let mut expires=now.checked_add(t.expires_in.checked_mul(1000).ok_or(Error::Capacity)?).ok_or(Error::Capacity)?;
+        if let Some(r)=&refresh{expires=expires.min(r.rotation.until);}
+        Ok(Token{binding:self.binding,metadata:self.metadata,access:t.access_token,expires,issued:now,authorization:self.authorization,scopes,refresh,generation:self.generation})
     }
 }
 fn bearer_valid(s:&str)->bool{
@@ -222,9 +239,54 @@ impl Token{
     pub fn authorization_id(&self)->Hash{self.authorization}
     pub fn expires(&self)->u64{self.expires}
     pub fn scopes(&self)->&[String]{&self.scopes}
-    pub fn issuer(&self)->&str{&self.issuer}
+    pub fn issuer(&self)->&str{&self.metadata.issuer}
     pub fn bearer(&self,live:&Binding,resource:&str,now:u64)->Result<&str,Error>{
-        if live!=&self.binding||resource!=self.resource{return Err(Error::Denied);}
+        if live!=&self.binding||resource!=self.metadata.resource{return Err(Error::Denied);}
         if now<self.issued||now>=self.expires{return Err(Error::Expired);}Ok(&self.access)
+    }
+}
+
+/// Host-reviewed server rotation and bounded local credential lifetime.
+/// This evidence is not proof of actual server replay detection.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Rotation{pub evidence:Hash,pub until:u64}
+fn rotation_hash(prior:Hash,r:&Rotation)->Hash{
+    let mut h=Sha256::new();h.update(b"f17-refresh-consent-v1");h.update(prior);h.update(r.evidence);h.update(r.until.to_le_bytes());h.finalize().into()
+}
+struct Refresh{rotation:Rotation,secret:String}
+/// Consumes old Token, including access token, before exchange. No automatic
+/// retry or fallback after failure. Refresh material never leaves principal.
+pub struct RefreshPlan{binding:Binding,metadata:Metadata,refresh:Refresh,scopes:Vec<String>,generation:u32,issued:u64,expires:u64,request:Request}
+impl Token{
+    pub fn generation(&self)->u32{self.generation}
+    pub fn refresh_until(&self)->Option<u64>{self.refresh.as_ref().map(|r|r.rotation.until)}
+    pub fn prepare_refresh(self,live:&Binding,now:u64,host_authorized:bool)->Result<RefreshPlan,Error>{
+        if !host_authorized||live!=&self.binding{return Err(Error::Denied);}
+        let refresh=self.refresh.ok_or(Error::Denied)?;
+        if now<self.issued||now>=refresh.rotation.until{return Err(Error::Expired);}
+        let generation=self.generation.checked_add(1).filter(|n|*n<=128).ok_or(Error::Capacity)?;
+        let expires=now.checked_add(TTL).ok_or(Error::Capacity)?.min(refresh.rotation.until);
+        let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Random)?;
+        let mut h=Sha256::new();h.update(b"f17-refresh-v1");self.binding.feed(&mut h);h.update(self.metadata.digest());
+        h.update(self.authorization);h.update(refresh.rotation.evidence);h.update(refresh.rotation.until.to_le_bytes());
+        h.update(generation.to_le_bytes());h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(nonce);
+        for s in &self.scopes{field(&mut h,s.as_bytes());}
+        let request=Request{scope:self.binding.scope.clone(),action:Action::Credential,fingerprint:h.finalize().into()};
+        Ok(RefreshPlan{binding:self.binding,metadata:self.metadata,refresh,scopes:self.scopes,generation,issued:now,expires,request})
+    }
+}
+impl RefreshPlan{
+    pub fn request(&self)->&Request{&self.request}
+    pub fn authorize(self,policy:&Policy,approval:Approval,live:&Binding,now:u64)->Result<TokenRequest,Error>{
+        if live!=&self.binding{return Err(Error::Stale);}
+        if now<self.issued||now>=self.expires{return Err(Error::Expired);}
+        authorize(&self.request,policy,approval,now)?;
+        let scope=self.scopes.join(" ");
+        let mut pairs=vec![("grant_type","refresh_token"),("refresh_token",self.refresh.secret.as_str()),("client_id",self.metadata.client_id.as_str()),("resource",self.metadata.resource.as_str())];
+        if !scope.is_empty(){pairs.push(("scope",&scope));}
+        let body=form(&pairs);
+        let previous_refresh=Some(hash(self.refresh.secret.as_bytes()));
+        Ok(TokenRequest{binding:self.binding,metadata:self.metadata,body,expires:self.expires,issued:self.issued,
+            authorization:self.request.fingerprint,rotation:Some(self.refresh.rotation),previous_refresh,scope_ceiling:Some(self.scopes),generation:self.generation})
     }
 }
