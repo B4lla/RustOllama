@@ -968,6 +968,44 @@ impl Journal {
         publish_anchor(store, previous, next)?;
         Ok(next)
     }
+    /// Called only with an exact quarantined worker view from the supervisor.
+    /// An expired retained or active run keeps its hold. A stale event
+    /// cannot fence a different run, account or parked child.
+    pub(crate) fn commit_worker_fence(&mut self, store: &mut impl AnchorStore, now: u64,
+        worker: &crate::lifecycle::View, evidence: &EvidenceId,
+    ) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        if worker.surface != crate::lifecycle::Surface::CodexAppServer
+            || worker.phase != crate::lifecycle::Phase::Quarantined {
+            return Err(Error::Review);
+        }
+        let account = &worker.thread.binding().selection().account;
+        let key = Key::from(account);
+        let slot = self.state.profiles.get(&key).ok_or(Error::State)?;
+        if slot.hold.as_deref() != Some(worker.last_run.as_str()) { return Err(Error::Stale); }
+        match slot.status {
+            Status::Revoked | Status::Uncertain => return Ok(previous),
+            Status::InUse => {
+                let claim = self.state.scoped.get(&key).ok_or(Error::Review)?;
+                if claim.stamp.thread != worker.thread.id().as_str() { return Err(Error::Stale); }
+                if self.state.retained_active.get(&key).is_some_and(|c|
+                    c.worker_epoch != worker.worker.epoch || c.worker_id != worker.worker.id) {
+                    return Err(Error::Stale);
+                }
+            },
+            Status::Parked => {
+                let c = self.state.parked.get(&key).ok_or(Error::State)?;
+                let saved = self.state.checkpoints.get(&(key.clone(), worker.thread.id().as_str().into())).ok_or(Error::Stale)?;
+                if c.worker_epoch != worker.worker.epoch || c.worker_id != worker.worker.id
+                    || saved.run != worker.last_run.as_str() { return Err(Error::Stale); }
+            },
+            _ => return Err(Error::State),
+        }
+        let generation = slot.generation;
+        self.append(now, evidence, Change::Fence { key, generation })?;
+        self.publish_current(store, previous)
+    }
+
     pub fn commit_revoke(&mut self, store: &mut impl AnchorStore, now: u64, account: &AccountKey,
         generation: u64, confirmed: bool, evidence: &EvidenceId) -> Result<Anchor, Error> {
         let previous = self.require_published(store)?;

@@ -527,7 +527,13 @@ impl Pool {
         let mut affected = Vec::new();
         for (id, w) in &mut self.workers {
             if &w.review.binding.selection().account == account {
-                Self::quarantine(w, Uncertain::Revoked);
+                // Do not invalidate an already-issued physical stop
+                // receipt when revocation arrives during shutdown.
+                if matches!(w.state, State::Stopping(_)) {
+                    w.uncertain = true;
+                } else {
+                    Self::quarantine(w, Uncertain::Revoked);
+                }
                 affected.push(WorkerId { epoch: self.epoch, id: *id });
             }
         }

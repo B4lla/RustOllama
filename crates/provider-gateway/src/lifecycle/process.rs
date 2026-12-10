@@ -7,6 +7,7 @@ pub mod reuse;
 pub mod compact;
 pub mod onboarding;
 pub mod logout;
+pub mod retirement;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated, ThreadBinding};
@@ -791,24 +792,35 @@ impl Process {
         Ok(direct)
     }
 
-    pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
+    /// Signal the owned direct child and close its pipes immediately.
+    /// This does not certify process-tree exit. Stop/reap remains mandatory.
+    /// Safe to repeat for the same stopping incarnation, never another run.
+    pub fn request_stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<(), Error> {
         pool.advance(now)?;
         if stop.worker != self.start.worker
             || !matches!(&pool.worker(stop.worker)?.state, State::Stopping(current) if current == &stop) {
             return Err(Error::State);
         }
-        let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
+        Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
         self.closed = true;
         self.parked.take();
         self.input.take();
         self.output.take();
+        if self.child.try_wait().map_err(|_| Error::Io)?.is_none() {
+            if self.child.start_kill().is_err() {
+                if self.child.try_wait().map_err(|_| Error::Io)?.is_none() { return Err(Error::Io); }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
+        self.request_stop(pool, now, stop)?;
+        let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
         let status = match self.child.try_wait().map_err(|_| Error::Io)? {
             Some(status) => status,
-            None => {
-                self.child.start_kill().map_err(|_| Error::Io)?;
-                tokio::time::timeout(duration, self.child.wait()).await
-                    .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?
-            },
+            None => tokio::time::timeout(duration, self.child.wait()).await
+                .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?,
         };
         Ok(DirectExit { worker: stop.worker, code: status.code() })
     }
@@ -852,6 +864,14 @@ mod tests {
     fn review() -> LaunchReview {
         LaunchReview { fingerprint: [9;32], evidence: EvidenceId::parse("launch").unwrap(),
             expires_ms: 20, confirmed: true, release_verified: true, profile_verified: true }
+    }
+    #[test]
+    fn revocation_preserves_the_in_flight_physical_stop() {
+        let (mut pool, start, account, _) = fixture();
+        let stop = pool.stop(2, start.worker).unwrap();
+        assert_eq!(pool.revoke(3, &account.key).unwrap(), vec![start.worker]);
+        assert_eq!(ExitScope::current(&pool, stop).unwrap().stop, stop);
+        assert!(pool.views()[0].requires_reconciliation);
     }
     #[test]
     fn cleanup_requires_exact_stop_and_independent_tree_evidence() {
