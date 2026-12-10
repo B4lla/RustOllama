@@ -692,3 +692,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 redirecciones CDN
 
 - Candidatos tres saltos, 120 s por cadena, review 5 min, URLs HTTPS absolutas canónicas y allowlist exacta host por destino. Auth, Xet nativo, redirects relativos y retries pendientes; no persistir URLs firmadas.
+
+### F17 recuperación D30
+
+- Tres retries aprobados; candidatos backoff 500/1000/2000 ms + jitter 0–249 ms, Retry-After delta hasta 120 s. Gate en memoria; scheduler durable y reconciliación host pendientes. Reinicio sólo revisado y sobre parcial exacto.

@@ -96,3 +96,31 @@ fn quota_denies_append_when_other_committed_bytes_consume_budget(){
     assert!(matches!(s.append(r,206,&cr,"\"v1\"",&bytes[..64],true,true),Err(Error::Store(StoreError::Quota))));
     assert_eq!(s.progress().received,0);
 }
+
+#[test]
+fn reviewed_restart_clears_only_this_partial_and_invalidates_old_ranges(){
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();
+    let original=s.next().unwrap();append(&mut s,&bytes);
+    let review=s.preview_restart(10,[1;32],true).unwrap();assert_eq!(review.discarded_bytes(),64);
+    let h=review.fingerprint();let stale=s.preview_restart(10,[2;32],true).unwrap();
+    assert_eq!(s.restart(review,h,11,true).unwrap().received,0);
+    assert!(s.validate_range(&original).is_err());assert!(s.restart(stale,[0;32],11,true).is_err());
+    assert_eq!(fs::metadata(path(d.path(),&id)).unwrap().len(),0);
+    let r=s.next().unwrap();let cr=format!("bytes {}-{}/{}",r.start(),r.end(),bytes.len());
+    s.append(r,206,&cr,"\"v2\"",&bytes[..64],true,true).unwrap();
+    drop(s);drop(store);let mut store=Store::open(d.path()).unwrap();
+    let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();assert_eq!(s.progress().received,64);
+}
+#[test]
+fn restart_requires_confirmation_and_fresh_checkpoint(){
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();append(&mut s,&bytes);
+    let a=s.preview_restart(1,[1;32],true).unwrap();assert!(s.restart(a,[0;32],2,true).is_err());
+    let a=s.preview_restart(1,[1;32],true).unwrap();let h=a.fingerprint();
+    assert!(s.restart(a,h,300001,true).is_err());
+    let a=s.preview_restart(2,[2;32],true).unwrap();let h=a.fingerprint();
+    append(&mut s,&bytes);assert!(s.restart(a,h,3,true).is_err());
+    assert_eq!(s.progress().received,128);
+}

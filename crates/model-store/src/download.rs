@@ -92,7 +92,7 @@ fn reserve(root:&Path,owner:Hash,spec:&Spec,b:Budget)->Result<()>{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Progress{pub received:u64,pub total:u64,pub checkpoint:Hash}
 /// Exact range request; ETag is private to the adapter and never logged.
-pub struct Range{job:String,url:String,owner:Hash,start:u64,end:u64,total:u64,etag:Option<String>,checkpoint:Hash,upstream_window:Option<(u64,u64)>}
+pub struct Range{job:String,url:String,owner:Hash,start:u64,end:u64,total:u64,etag:Option<String>,checkpoint:Hash,upstream_window:Option<(u64,u64)>,generation:u64}
 impl Range{
     pub fn url(&self)->&str{&self.url}
     pub fn start(&self)->u64{self.start}
@@ -105,11 +105,11 @@ impl Range{
     pub fn fingerprint(&self)->Hash{
         let mut h=Sha256::new();h.update(b"f17-model-range-v1");field(&mut h,self.job.as_bytes());h.update(self.owner);
         field(&mut h,self.url.as_bytes());h.update(self.start.to_le_bytes());h.update(self.end.to_le_bytes());h.update(self.total.to_le_bytes());
-        h.update(self.checkpoint);if let Some((i,e))=self.upstream_window{h.update([1]);h.update(i.to_le_bytes());h.update(e.to_le_bytes());}else{h.update([0]);}if let Some(e)=&self.etag{h.update(hash(e.as_bytes()));}h.finalize().into()
+        h.update(self.checkpoint);h.update(self.generation.to_le_bytes());if let Some((i,e))=self.upstream_window{h.update([1]);h.update(i.to_le_bytes());h.update(e.to_le_bytes());}else{h.update([0]);}if let Some(e)=&self.etag{h.update(hash(e.as_bytes()));}h.finalize().into()
     }
     pub(crate) fn etag(&self)->Option<&str>{self.etag.as_deref()}
 }
-pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool,quota:Option<super::volume_quota::Policy>}
+pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool,quota:Option<super::volume_quota::Policy>,retry:super::download_retry::Gate,generation:u64}
 impl<'a> Session<'a>{
     /// Explicit resume under the existing exclusive Store lock. Rehash
     /// checkpointed prefix once; truncate only uncommitted crash tail.
@@ -146,7 +146,7 @@ impl<'a> Session<'a>{
         if prefix!=c.prefix{return Err(Error::Integrity);}
         if size>c.received{file.set_len(c.received)?;file.sync_all()?;}
         #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
-        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None})
+        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None,retry:super::download_retry::Gate::default(),generation:0})
     }
     /// Product candidate: reserve the outstanding partial and second
     /// staging copy before any checkpoint or payload write. Revalidate
@@ -205,6 +205,24 @@ impl<'a> Session<'a>{
         self.check_quota()?;self.spec=spec;Ok(())
     }
     pub fn owner(&self)->Hash{self.spec.owner}
+    pub fn retry_state(&self)->super::download_retry::State{self.retry.state()}
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn begin_attempt(&mut self,r:&Range,now:u64,nonce:Hash)->Result<super::download_retry::Attempt>{
+        self.preflight_upstream(r,now)?;
+        let p=self.progress();self.retry.begin(p,now,nonce).map_err(|_|Error::Stale)
+    }
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn check_attempt(&self,a:super::download_retry::Attempt,now:u64)->Result<()>{
+        self.retry.check(a,self.progress(),now).map_err(|_|Error::Stale)
+    }
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn fail_attempt(&mut self,a:super::download_retry::Attempt,now:u64,f:super::download_retry::Failure)->Result<()>{
+        let p=self.progress();self.retry.fail(a,p,now,f).map_err(|_|Error::Stale)?;Ok(())
+    }
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn commit_attempt(&mut self,a:super::download_retry::Attempt,before:Progress,now:u64)->Result<()>{
+        let after=self.progress();self.retry.committed(a,before,after,now).map_err(|_|Error::Stale)
+    }
     #[cfg(feature="download-http-lab")]
     pub(crate) fn preflight_upstream(&self,r:&Range,now:u64)->Result<()>{
         self.validate_range(r)?;
@@ -216,7 +234,7 @@ impl<'a> Session<'a>{
         if self.failed||self.c.received==self.c.total{return Err(Error::Incomplete);}
         let n=(self.c.total-self.c.received).min(self.budget.chunk_bytes);
         Ok(Range{job:self.spec.id.clone(),url:self.spec.url.clone(),owner:self.spec.owner,start:self.c.received,end:self.c.received+n-1,total:self.c.total,
-            etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_window:self.spec.upstream_window})
+            etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_window:self.spec.upstream_window,generation:self.generation})
     }
     pub fn validate_range(&self,r:&Range)->Result<()>{if r.fingerprint()!=self.next()?.fingerprint(){return Err(Error::Stale);}Ok(())}
     /// Strict single-part 206 response with exact Content-Range and strong
@@ -282,6 +300,40 @@ impl<'a> Session<'a>{
         let imported=self.store.import(&path,Some(&source),Some(&e.blob_sha256),limits,&mut progress)?;
         if imported.manifest.bytes!=self.c.total{return Err(Error::Integrity);}Ok(imported)
     }
+    /// Explicit restart review for a changed representation. Never reset
+    /// merely because the remote returned 200, 416 or a new ETag.
+    pub fn preview_restart(&self,now:u64,nonce:Hash,authorized:bool)->Result<RestartReview>{
+        if !authorized||self.failed||nonce==[0;32]||now==0||self.c.received==0{return Err(Error::Denied);}
+        if matches!(self.retry.state(),super::download_retry::State::InFlight{..}){return Err(Error::Denied);}
+        if self.spec.upstream_window.is_some_and(|(i,e)|now<i||now>=e){return Err(Error::Denied);}
+        let current=read_checkpoint(&self.dir)?;
+        if current!=self.c||super::existing(&self.dir.join("part"))?.len()!=self.c.received{return Err(Error::Stale);}
+        let expires=now.checked_add(300_000).ok_or(Error::Capacity)?;
+        let mut h=Sha256::new();h.update(b"f17-download-restart-v1");h.update(self.spec.owner);field(&mut h,self.spec.id.as_bytes());
+        h.update(hash(&serde_json::to_vec(&current).map_err(|_|Error::Integrity)?));h.update(nonce);
+        h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(self.generation.to_le_bytes());
+        Ok(RestartReview{owner:self.spec.owner,job:self.spec.id.clone(),checkpoint:current,issued:now,expires,generation:self.generation,fingerprint:h.finalize().into()})
+    }
+    /// Publish zero checkpoint before truncating the partial. If interrupted
+    /// after the checkpoint write, reopen verifies empty prefix and trims
+    /// only the uncommitted tail. Any error fences this session until reopen.
+    pub fn restart(&mut self,review:RestartReview,confirmed:Hash,now:u64,authorized:bool)->Result<Progress>{
+        if !authorized||self.failed||confirmed!=review.fingerprint||review.owner!=self.spec.owner
+            ||review.job!=self.spec.id||review.generation!=self.generation||review.checkpoint!=self.c||now<review.issued||now>=review.expires
+            ||self.spec.upstream_window.is_some_and(|(i,e)|now<i||now>=e)
+            ||matches!(self.retry.state(),super::download_retry::State::InFlight{..}){return Err(Error::Denied);}
+        self.check_quota()?;
+        if read_checkpoint(&self.dir)?!=self.c||super::existing(&self.dir.join("part"))?.len()!=self.c.received{return Err(Error::Stale);}
+        let generation=self.generation.checked_add(1).ok_or(Error::Capacity)?;
+        let result=(||{
+            let next=Checkpoint{received:0,prefix:hash(b""),etag:None,..self.c.clone()};
+            save(&self.dir,&next,false)?;
+            let f=OpenOptions::new().write(true).open(self.dir.join("part"))?;
+            f.set_len(0)?;f.sync_all()?;
+            self.c=next;self.hasher=Sha256::new();self.retry.reset(now);self.generation=generation;Ok(self.progress())
+        })();
+        if result.is_err(){self.failed=true;}result
+    }
     /// Only this job's private partial/checkpoint; never a CAS blob, tag or
     /// manifest. No recursive deletion, unknown files abort.
     pub fn discard(self,expected:Progress,confirmed:bool)->Result<()>{
@@ -295,6 +347,9 @@ impl<'a> Session<'a>{
         Ok(())
     }
 }
+
+pub struct RestartReview{owner:Hash,job:String,checkpoint:Checkpoint,issued:u64,expires:u64,generation:u64,fingerprint:Hash}
+impl RestartReview{pub fn fingerprint(&self)->Hash{self.fingerprint}pub fn discarded_bytes(&self)->u64{self.checkpoint.received}}
 
 /// Internal read-only storage accounting, validates checkpoint and actual
 /// length. A crash tail counts toward physical usage, not progress.

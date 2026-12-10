@@ -114,3 +114,7 @@ F17 cache/merge upstream: dos pruebas adicionales escritas, no ejecutadas. Sin p
 Tres pruebas Rust escritas, no ejecutadas; sin red real. Ver `docs/evidence/f17-upstream-download/closure.md`.
 
 F17 renovación de review upstream: una prueba adicional escrita no ejecutada; APIs legacy rechazan upstream, host mantiene fence de publicación.
+
+## F17 recuperación de descargas
+
+Seis pruebas Rust nuevas escritas, no ejecutadas. Sin fixtures HTTP reales ni validación de power-loss. Ver `docs/evidence/f17-download-retry/closure.md`.
