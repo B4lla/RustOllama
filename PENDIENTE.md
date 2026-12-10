@@ -312,3 +312,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 observación física Linux: PID/start ticks/boot/ns, executable dev/inode, cgroup v2 populated; sin efectos de proceso.
 - [ ] F14 backend físico Linux/Windows: integrar handles/containment y terminal sin captura, reconciliación OS independiente, autorización/gasto, daemon/UI.
+
+
+- [x] F14 Windows read-only identity (opt-in WinSafe 0.0.24) and ObservedHost physical observation gate; 4 new test functions written.
+- [ ] F14 Windows Job Object/native terminal, Linux containment, handles, optional dependency audit/lockfile/MSRV/build, real account isolation and billing, daemon/UI.

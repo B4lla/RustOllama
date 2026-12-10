@@ -13,6 +13,13 @@ serde_json.workspace = true
 sha2.workspace = true
 fs2.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Optional Win32 query-only lab; v0.0.24 declares MSRV 1.84.
+winsafe = { version = "=0.0.24", default-features = false, features = ["kernel"], optional = true }
+
+[features]
+claude-windows-observation = ["dep:winsafe"]
+
 [dev-dependencies]
 tempfile.workspace = true
 

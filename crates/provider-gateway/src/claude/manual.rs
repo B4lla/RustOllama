@@ -300,3 +300,6 @@ pub mod host;
 
 /// Read-only native OS identity and cgroup observation primitives.
 pub mod os_identity;
+
+/// Optional host decorator that requires physical OS identity observations.
+pub mod observed;

@@ -9,7 +9,8 @@ pub enum Error { Unsupported, Invalid, Missing, Denied, Io, Changed, Limit }
 pub enum ProcessState { RunningOrSleeping, ZombieOrDead, Other }
 
 /// A sampled identity, not a retained kernel handle. The 64-bit fingerprint
-/// binds boot, PID namespace, PID and start ticks; not an auth token.
+/// binds boot/namespace/start ticks on Linux, creation FILETIME on Windows;
+/// not an auth token or retained handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
     pub process: ProcessRef,
@@ -24,16 +25,21 @@ pub enum Comparison {
 pub fn sample(pid: u32) -> Result<Sample, Error> {
     #[cfg(target_os = "linux")]
     { linux::sample(pid, None) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(windows, feature = "claude-windows-observation"))]
+    { windows::sample(pid, None) }
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "claude-windows-observation"))))]
     { let _ = pid; Err(Error::Unsupported) }
 }
 
-/// Compare live executable object with exact reviewed path (Linux dev/inode).
+/// Compare live executable with exact reviewed path (Linux dev/inode;
+/// Windows canonical image path, NOT loaded-file identity).
 /// No signature or executable hash assertion; never follows deleted paths.
 pub fn sample_executable(pid: u32, executable: &Path) -> Result<Sample, Error> {
     #[cfg(target_os = "linux")]
     { linux::sample(pid, Some(executable)) }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(windows, feature = "claude-windows-observation"))]
+    { windows::sample(pid, Some(executable)) }
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "claude-windows-observation"))))]
     { let _ = (pid, executable); Err(Error::Unsupported) }
 }
 pub fn compare(expected: &ProcessRef) -> Result<Comparison, Error> {
@@ -234,3 +240,6 @@ mod linux {
         }
     }
 }
+
+#[cfg(all(windows, feature = "claude-windows-observation"))]
+mod windows;

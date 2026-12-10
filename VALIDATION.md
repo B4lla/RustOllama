@@ -44,3 +44,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 identidad física Linux
 
 7 pruebas nuevas activas Linux, 2 en no-Linux, no ejecutadas. Sin spawn o release físico. Ver docs/evidence/f14-claude-os-identity/closure.md.
+
+
+### F14 Windows observation
+
+4 new test functions written, not run; 58 cumulative across platform variants. Windows feature and third-party dependency unvalidated. Ver docs/evidence/f14-claude-windows-observation/closure.md.

@@ -745,7 +745,7 @@ mod os_identity_tests {
         assert_eq!(os::group_sample(std::path::Path::new("/sys/fs/cgroup")), Err(os::Error::Invalid));
         assert_eq!(os::sample(0), Err(os::Error::Invalid));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "claude-windows-observation"))))]
     #[test]
     fn unsupported_platform_does_not_invent_identity() {
         assert_eq!(os::sample(std::process::id()), Err(os::Error::Unsupported));
@@ -754,5 +754,70 @@ mod os_identity_tests {
     fn zero_identity_cannot_be_compared() {
         assert_eq!(os::compare(&ProcessRef { pid: 0, start_identity: 10 }), Err(os::Error::Invalid));
         assert_eq!(os::compare(&ProcessRef { pid: 7, start_identity: 0 }), Err(os::Error::Invalid));
+    }
+}
+
+#[cfg(all(windows, feature = "claude-windows-observation"))]
+mod windows_identity_tests {
+    use ai_provider_gateway::claude::manual::os_identity as os;
+    #[test]
+    fn current_process_has_stable_filetime_identity() {
+        let pid = std::process::id();
+        let executable = std::env::current_exe().unwrap();
+        let s = os::sample_executable(pid, &executable).unwrap();
+        assert_eq!(s.process.pid, pid); assert_ne!(s.process.start_identity, 0);
+        assert!(matches!(os::compare(&s.process), Ok(os::Comparison::Same(_))));
+        let mut wrong = s.process; wrong.start_identity ^= 1;
+        if wrong.start_identity != 0 { assert_eq!(os::compare(&wrong), Ok(os::Comparison::Different)); }
+    }
+    #[test]
+    fn windows_rejects_zero_pid_and_wrong_image() {
+        assert_eq!(os::sample(0), Err(os::Error::Invalid));
+        let root = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert!(os::sample_executable(std::process::id(), &root).is_err());
+    }
+}
+
+#[cfg(any(target_os = "linux", all(windows, feature = "claude-windows-observation")))]
+mod observed_host_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{observed::ObservedHost, os_identity as os, supervisor as s,
+        journal::Lifecycle};
+    struct Host { process: ProcessRef, stop_called: bool }
+    impl s::Host for Host {
+        fn inspect(&mut self, _: &Verified) -> Result<s::Isolation, s::BackendError> {
+            Err(s::BackendError::Unavailable)
+        }
+        fn launch(&mut self, h: &Handoff, _: &s::Isolation) -> Result<s::Launch, s::BackendError> {
+            Ok(s::Launch::Spawned(SpawnProof { review: h.review().clone(), process: self.process.clone(),
+                observed_target: h.target().clone(), evidence: evidence("fixture") }))
+        }
+        fn observe(&mut self, r: &Review) -> Result<s::Observation, s::BackendError> {
+            Ok(s::Observation::Released(ReleaseProof { review: r.clone(), process: Some(self.process.clone()),
+                end: End::ProcessTreeReleased, evidence: evidence("release"), reconciliation: Some(evidence("recovery")) }))
+        }
+        fn stop(&mut self, _: &Review, p: Option<&ProcessRef>) -> Result<(), s::BackendError> {
+            assert!(p.is_none()); self.stop_called = true; Ok(())
+        }
+    }
+    #[test]
+    fn physical_liveness_vetoes_fake_release_and_recovery() {
+        let process = os::sample(std::process::id()).unwrap().process;
+        let mut host = ObservedHost::new(Host { process: process.clone(), stop_called: false });
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        assert_eq!(s::Host::observe(&mut host, &r), Ok(s::Observation::Unknown));
+        let history = Lifecycle { process: Some(process), ..Lifecycle::default() };
+        assert_eq!(s::Host::reconcile(&mut host, &r, &history), Ok(s::Observation::Unknown));
+    }
+    #[test]
+    fn wrong_target_spawn_is_not_exposed_as_verified() {
+        let process = os::sample(std::process::id()).unwrap().process;
+        let mut host = ObservedHost::new(Host { process, stop_called: false });
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        let h = confirm(&mut g, &r, &v);
+        let i = s::Isolation { verified: v, native_login_only: true, no_transcript_retention: true,
+            no_model_input: true, no_shell_or_headless: true, isolated_account_config: true,
+            process_tree_contained: true, evidence: evidence("isolation") };
+        assert_eq!(s::Host::launch(&mut host, &h, &i), Ok(s::Launch::Unknown));
     }
 }

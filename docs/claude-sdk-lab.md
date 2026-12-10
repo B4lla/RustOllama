@@ -53,3 +53,6 @@ F14 recibos persistentes y correlación de recovery: identidad histórica, no pr
 
 
 F14 observación física Linux escrita, Windows Unsupported. No prueba containment ni release. Ver docs/evidence/f14-claude-os-identity/closure.md.
+
+
+F14 Windows read-only observation optional and OS-checking host decorator written; no actual native terminal or process containment. Ver docs/evidence/f14-claude-windows-observation/closure.md.
