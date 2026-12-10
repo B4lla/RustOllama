@@ -120,3 +120,6 @@ rechaza ejecutables con permiso de escritura para grupo u otros, limita
 ambos streams y espera al hijo directo antes de publicar AGP1. Se ha
 repetido inventario y matmul con CPU real en Linux; no hay resultado físico
 para Arc/Vulkan/SYCL, ni se ha probado el cargador Windows en un equipo Intel.
+
+Para el primer ensayo de generación local con GGUF en Vulkan, continuar con
+[la guía de comparación con CPU](../../docs/arc-gguf-lab.md).

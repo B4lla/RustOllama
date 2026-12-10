@@ -17,7 +17,7 @@ pub mod arc_probe;
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;
 
-#[cfg(feature = "rpc-lab-runner")]
+#[cfg(any(feature = "rpc-lab-runner", feature = "arc-lab"))]
 pub mod rpc_layer_trace;
 
 #[cfg(feature = "rpc-lab-runner")]

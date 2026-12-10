@@ -1,5 +1,8 @@
 //! Explicit two-host laboratory path. The operator owns both hosts, worker,
 //! SSH account and link; the application does not discover or enroll peers.
+use super::reviewed_probe::{Capped, TextSummary, collect, summarize};
+#[cfg(test)]
+use super::reviewed_probe::MAX_OUTPUT;
 use super::{Config, GenerationOptions, create_key, failure, generate, ready, stop};
 use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
 use ai_runtime_llamacpp::{
@@ -20,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::AsyncReadExt,
     net::{TcpListener as AsyncListener, TcpStream},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::oneshot,
@@ -31,8 +34,6 @@ pub(crate) const HELP: &str = "llama-probe rpc-worker <private-manifest.json> --
 const MAX_MANIFEST: u64 = 16 * 1024;
 const MAX_BINARY: u64 = 2 << 30;
 const MAX_MODEL: u64 = 128 << 30;
-const MAX_OUTPUT: usize = 1024 * 1024;
-const MAX_START_TRACE: u64 = 16 << 20;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const READY_MARKER: &[u8] = b"rpc_worker_ready_v1\n";
 const REAPED_MARKER: &[u8] = b"rpc_worker_direct_child_reaped_v1\n";
@@ -98,59 +99,6 @@ struct RemoteWorker {
     manifest: String,
 }
 
-struct Capped(Vec<u8>);
-impl Write for Capped {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_OUTPUT.saturating_sub(self.0.len()) {
-            return Err(failure("generated output exceeded laboratory byte limit"));
-        }
-        self.0.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct TextSummary {
-    hash: [u8; 32],
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-}
-
-fn summarize(bytes: &[u8]) -> io::Result<TextSummary> {
-    let mut hash = Sha256::new();
-    let mut prompt_tokens = None;
-    let mut completion_tokens = None;
-    for line in bytes
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let row: serde_json::Value =
-            serde_json::from_slice(line).map_err(|_| failure("invalid local stream evidence"))?;
-        match row["type"].as_str() {
-            Some("text") => {
-                let content = row["content"]
-                    .as_str()
-                    .ok_or_else(|| failure("invalid text event"))?;
-                hash.update(content.as_bytes());
-            }
-            Some("usage") => {
-                prompt_tokens = row["usage"]["prompt_tokens"].as_u64();
-                completion_tokens = row["usage"]["completion_tokens"].as_u64();
-            }
-            Some("finish" | "done") => {}
-            _ => return Err(failure("unknown local stream event")),
-        }
-    }
-    Ok(TextSummary {
-        hash: hash.finalize().into(),
-        prompt_tokens,
-        completion_tokens,
-    })
-}
 
 fn source(commit: &str) -> io::Result<()> {
     if commit != UPSTREAM_COMMIT {
@@ -539,53 +487,6 @@ async fn finish_forward(
     }
 }
 
-async fn collect(
-    mut logs: impl AsyncRead + Unpin,
-    mut trace: Trace,
-    tx: oneshot::Sender<Observed>,
-) -> io::Result<()> {
-    let mut tx = Some(tx);
-    let mut bytes = [0; 4096];
-    let mut line = Vec::new();
-    let mut clipped = false;
-    let mut total = 0u64;
-    loop {
-        let n = logs.read(&mut bytes).await?;
-        if n == 0 {
-            break;
-        }
-        if tx.is_some() {
-            total += n as u64;
-            if total > MAX_START_TRACE {
-                return Err(failure("placement trace exceeded startup limit"));
-            }
-        }
-        for &byte in &bytes[..n] {
-            if byte == b'\n' {
-                if clipped && line.starts_with(rpc_layer_trace::PREFIX.as_bytes()) {
-                    return Err(failure("oversized layer-placement trace"));
-                }
-                if !clipped {
-                    if let Some(view) = trace.observe(&line)? {
-                        if let Some(tx) = tx.take() {
-                            let _ = tx.send(view);
-                        }
-                    }
-                }
-                line.clear();
-                clipped = false;
-            } else if line.len() < 4096 {
-                line.push(byte);
-            } else {
-                clipped = true;
-            }
-        }
-    }
-    if tx.is_some() || line.starts_with(rpc_layer_trace::PREFIX.as_bytes()) {
-        return Err(failure("incomplete layer-placement trace"));
-    }
-    Ok(())
-}
 
 fn private_model_command(config: &Config, key: &Path) -> Command {
     let mut cmd = config.command(key);

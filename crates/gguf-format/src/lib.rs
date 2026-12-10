@@ -113,12 +113,27 @@ fn skip_value(r: &mut io::Take<impl Read>, kind: u32) -> io::Result<()> {
 /// The caller supplies the byte budget (including the header). Unknown values
 /// are streamed/discarded rather than allocating token vocabulary arrays.
 pub fn read_metadata(reader: impl Read, budget: u64) -> io::Result<Metadata> {
+    Ok(read_prefix(reader, budget, false)?.0)
+}
+
+/// Declared standard Llama decoder layer count for the strict lab profile.
+/// This is not a tensor audit or a claim that the model executes on a device.
+pub fn read_llama_block_count(reader: impl Read, budget: u64) -> io::Result<u32> {
+    let (meta, blocks) = read_prefix(reader, budget, true)?;
+    if meta.architecture.as_deref() != Some("llama") {
+        return Err(invalid());
+    }
+    blocks.filter(|n| *n > 0).ok_or_else(invalid)
+}
+
+fn read_prefix(reader: impl Read, budget: u64, read_llama: bool) -> io::Result<(Metadata, Option<u32>)> {
     let mut r = reader.take(budget);
     let h = read_header(&mut r)?;
     if h.metadata > r.limit() / 13 { return Err(invalid()); }
     let mut out = Metadata { version: h.version, tensors: h.tensors, entries: h.metadata,
         name: None, architecture: None, license: None, file_type: None, context_length: None };
     let mut contexts = std::collections::BTreeMap::new();
+    let mut blocks = None;
     // Bound the number of retained architecture context candidates independently.
     for _ in 0..h.metadata {
         let key = string(&mut r)?;
@@ -135,6 +150,9 @@ pub fn read_metadata(reader: impl Read, budget: u64) -> io::Result<Metadata> {
         } else if key == "general.file_type" {
             if kind != 4 || out.file_type.is_some() { return Err(invalid()); }
             out.file_type = Some(u32le(&mut r)?);
+        } else if read_llama && key == "llama.block_count" {
+            if kind != 4 || blocks.is_some() { return Err(invalid()); }
+            blocks = Some(u32le(&mut r)?);
         } else if key.ends_with(".context_length") && matches!(kind, 4 | 10) {
             let n = if kind == 4 { u64::from(u32le(&mut r)?) } else { u64le(&mut r)? };
             if contexts.len() >= 128 || contexts.insert(key, n).is_some() { return Err(invalid()); }
@@ -149,7 +167,7 @@ pub fn read_metadata(reader: impl Read, budget: u64) -> io::Result<Metadata> {
     // This does NOT establish that the descriptor block or tensors are valid.
     let mut next = [0; 1];
     r.read_exact(&mut next)?;
-    Ok(out)
+    Ok((out, blocks))
 }
 
 #[cfg(test)]
@@ -168,6 +186,26 @@ mod metadata_tests {
         bytes.extend_from_slice(name.as_bytes());
         bytes.extend_from_slice(&kind.to_le_bytes());
     }
+    #[test]
+    fn arc_lab_reads_only_unambiguous_standard_llama_blocks() {
+        let fixture = |arch: &str, counts: &[u32]| {
+            let mut data = prefix(1 + counts.len() as u64);
+            for n in counts {
+                key(&mut data, "llama.block_count", 4);
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            key(&mut data, "general.architecture", 8);
+            data.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+            data.extend_from_slice(arch.as_bytes());
+            data.push(0);
+            data
+        };
+        assert!(matches!(read_llama_block_count(fixture("llama", &[2]).as_slice(), 1024), Ok(2)));
+        for data in [fixture("qwen", &[2]), fixture("llama", &[]), fixture("llama", &[0]), fixture("llama", &[2,2])] {
+            assert!(read_llama_block_count(data.as_slice(), 1024).is_err());
+        }
+    }
+
     #[test]
     fn rejects_metadata_only() {
         let data = prefix(0);

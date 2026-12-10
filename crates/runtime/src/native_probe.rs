@@ -53,6 +53,10 @@ fn trusted(path: &Path, dir: bool) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
+pub fn reviewed_directory(raw: &OsStr) -> io::Result<PathBuf> {
+    trusted(Path::new(raw), true)
+}
+
 /// Verify reviewed local bytes. The operator must keep the file and its parents
 /// immutable until the native helper has exited; this is not a filesystem sandbox.
 pub fn reviewed_file(

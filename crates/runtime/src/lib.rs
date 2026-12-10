@@ -11,6 +11,7 @@ use std::{fmt, time::Duration};
 pub enum BackendRequest {
     Cpu,
     Cuda,
+    Vulkan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,7 @@ impl Profile {
         }
         if self.gpu_layers > 1024
             || (self.backend == BackendRequest::Cpu && self.gpu_layers != 0)
-            || (self.backend == BackendRequest::Cuda && self.gpu_layers == 0)
+            || (self.backend != BackendRequest::Cpu && self.gpu_layers == 0)
         {
             return Err(ConfigError::Layers);
         }

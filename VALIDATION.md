@@ -105,3 +105,18 @@ físicos ni a Arc, SYCL, Vulkan o NPU.
 - No se midió persistencia tras reinicio/pérdida de energía, ACL Windows,
   SDK nativo Arc/NPU físico ni utilidad de un modelo auxiliar real. Sin
   autorización de producto ni fallback automático.
+
+
+## F22 — generación GGUF Vulkan con referencia CPU
+
+- Rust 1.85.1 Linux: 180 pruebas de `ai-runtime`, `ai-runtime-llamacpp` y
+  `ai-gguf-format`, Clippy estricto y build de binarios aprobados.
+- `f22_arc_generation_fixture.py`: servidor doble acepta el recorrido
+  coincidente; rechaza ID incorrecto sin iniciar ejecución, salida en CPU
+  antes de enviar prompt al candidato y texto divergente sin publicar salida.
+  Servidor llama.cpp real CPU de `1579b02`: referencia ejecutada y petición
+  Vulkan no disponible sin fallback; claves y puertos cerrados. No se usó
+  Vulkan hardware ni software en esta comprobación.
+- El fixture RPC de dos procesos CPU pasó después de compartir el lector de
+  trazas. Pendientes: prueba física Arc/125H, Windows SDK/ACL, perfiles de
+  rendimiento y despacho de producto.

@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 default = []
 rpc-mtls = ["dep:rustls", "dep:tokio-rustls", "dep:sha2"]
-arc-lab = ["ai-runtime/native-probe-lab"]
+arc-lab = ["ai-runtime/native-probe-lab", "dep:serde", "dep:sha2"]
 rpc-lab-runner = ["dep:serde", "dep:sha2"]
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 
