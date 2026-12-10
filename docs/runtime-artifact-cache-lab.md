@@ -1,7 +1,7 @@
 # F20/F22 — caché física de artefactos de runtime
 
 `ai-runtime::artifact_cache` es un laboratorio local independiente, no un
-reemplazo del GGUF model-store ni del CAS F03, y no un consumidor de SDK.
+reemplazo del GGUF model-store ni del CAS F03, y no instala un runtime. El adaptador nativo opt-in usa este almacén según el apartado final.
 Dos namespaces, RpcTensor (pesos/tensores inmutables, no KV/activaciones)
 y OpenVinoCompiled (blob de compilación opaco), en raíces distintas,
 cada una vinculada a scope y nodo. No compartir blobs entre nodos o scopes.
@@ -71,6 +71,19 @@ del formato compilado mediante las APIs de OpenVINO, sin conectar los blobs
 al almacén de arriba. Lo exporta a un stream acotado y lo reimporta con otro
 Core en el mismo proceso, dispositivo y build; conserva sólo métricas y
 resultados. Ver [instrucciones](../native/openvino-probe/README.md#exportación-y-reimportación-de-un-ir-compilado).
-La frontera de persistencia sigue cerrada: faltan identidad física y del
-driver, confianza de procedencia, política de actualización, ejecución de
-importación en otro proceso, leases y decisión de producto.
+La reimportación en memoria no es un hit de disco. La ruta persistente sigue
+siendo un diagnóstico separado del producto:
+
+- `ir-cache-store` exporta y valida la importación mediante un proceso nativo
+  diferente. Sólo tras obtener la huella exacta de las formas y salidas se
+  publica por el almacén, de forma atómica y sin reemplazar entradas.
+- `ir-cache-load` requiere recibo externo con hash, longitud y huella de salida;
+  verifica scope/nodo, XML/BIN, helper, build, ID exacto, evidencia revisada de
+  hardware/driver y configuración fija. Revalida el contenido leído antes de
+  pasarlo por stdin a otro helper, mantiene el lock hasta terminar y nunca
+  recompila en un miss, expirada o corrupta.
+- El nuevo tag de clave native IR no se confunde con GenAI/GGUF. El recibo no
+  es una firma ni es suficiente si el directorio, runtime o evidencia no son
+  confiables. No reutilizar entre nodos, builds o drivers. No hay acceso de la
+  app, GC, ACL garantizada, lease durable ni verificación automática de la
+  identidad física. Las entradas antiguas requieren revisión manual.

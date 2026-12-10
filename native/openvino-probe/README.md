@@ -154,6 +154,38 @@ la importación. No se publica el blob ni se activa la caché del producto.
 Si falla el plugin o la comparación numérica, se devuelve código distinto
 de cero y no se emite resumen.
 
+## Caché local: guarda una vez, recarga en otro proceso
+
+Requiere los valores del IR revisado de arriba y cuatro datos locales:
+`$cache` es un directorio absoluto que aún no existe, bajo un padre privado;
+`$scope` es el SHA-256 de la identidad de tu laboratorio, `$deviceReview`
+el SHA-256 de la evidencia revisada que vincula el ID OpenVINO y el
+dispositivo físico, y `$driverReview` el SHA-256 del inventario de las
+versiones y archivos del driver/SDK usados (cambiarlo tras actualizar).
+Usar ACL privadas en Windows; los hashes no autentican por sí mismos.
+`$node` es un entero positivo que identifica el nodo dentro del scope.
+
+```powershell
+$device = 'CPU' # Cambiar sólo por un ID exacto revisado del inventario.
+$node = 1
+$row = & $runner $probe $hash $lab $build 60 ir-cache-store $device $xml $x $bin $b $cache $scope $node $deviceReview $driverReview
+if ($LASTEXITCODE -ne 0) { throw 'Compiled IR was not published' }
+$receipt = ($row -split "	")[2]
+& $runner $probe $hash $lab $build 60 ir-cache-load $device $xml $x $bin $b $cache $scope $node $deviceReview $driverReview 3600 $receipt
+```
+
+Conservar el recibo `OVK1` fuera del directorio de caché, bajo control del
+operador. `OVS1` sólo se produce tras compilar, exportar, reimportar en un
+helper distinto y comprobar las seis salidas. Se publica sin sobreescritura.
+`ir-cache-load` exige el recibo revisado, edad máxima explícita en segundos
+(3600 en el ejemplo), clave exacta y SHA-256 del blob; si todo coincide,
+importa sin recompilar y comprueba la huella de las formas y todas las salidas
+f32 antes de emitir `OVH1`. No usar los comandos internos del helper para
+importar blobs de origen desconocido. Si cambia un dato del modelo, del
+helper/SDK o de la revisión de dispositivo/driver, no hay fallback ni se
+reutiliza el recibo. Esta caché no tiene GC automático y opera en laboratorio
+con cuota de 256 MiB lógicos, 32 entradas y 64 MiB máximo por blob.
+
 ## Referencias oficiales consultadas
 
 - https://docs.openvino.ai/2025/api/c_cpp_api/classov_1_1_core.html

@@ -1,4 +1,6 @@
 //! Explicit OpenVINO laboratory runner; no product routing or device fallback.
+#[path = "ov_support/cache.rs"]
+mod cache;
 #[path = "ov_support/ir.rs"]
 mod ir;
 
@@ -18,6 +20,9 @@ ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> ir-c
 
 ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> ir-roundtrip <exact-device-id> <xml> <xml-sha256> <bin> <bin-sha256> <absolute-tolerance> <relative-tolerance>
 
+ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> ir-cache-store <device> <xml> <xml-sha> <bin> <bin-sha> <cache-dir> <scope-sha> <node-id> <device-review-sha> <driver-review-sha>
+ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> ir-cache-load <device> <xml> <xml-sha> <bin> <bin-sha> <cache-dir> <scope-sha> <node-id> <device-review-sha> <driver-review-sha> <max-age-seconds> <reviewed-OVK1-receipt>
+
 Laboratory only, reviewed local files. No fallback, downloads, reservations or physical release claims.
 ";
 
@@ -28,6 +33,13 @@ enum Mode<'a> {
     Ir(&'a str, ir::Model),
     IrCompare(&'a str, ir::Model, Tolerance),
     IrRoundtrip(&'a str, ir::Model, Tolerance),
+    CacheStore(cache::Profile<'a>, ir::Model),
+    CacheLoad(
+        cache::Profile<'a>,
+        ir::Model,
+        &'a std::ffi::OsStr,
+        cache::Receipt,
+    ),
 }
 
 impl<'a> Mode<'a> {
@@ -69,6 +81,39 @@ impl<'a> Mode<'a> {
                     device,
                     ir::Model::reviewed(xml, xml_sha, bin, bin_sha)?,
                     policy,
+                ))
+            }
+            [mode, device, xml, x, bin, b, root, scope, node, hw, driver]
+                if mode == "ir-cache-store" =>
+            {
+                let profile = cache::Profile::parse(device, root, scope, node, hw, driver)?;
+                Ok(Self::CacheStore(
+                    profile,
+                    ir::Model::reviewed(xml, x, bin, b)?,
+                ))
+            }
+            [
+                mode,
+                device,
+                xml,
+                x,
+                bin,
+                b,
+                root,
+                scope,
+                node,
+                hw,
+                driver,
+                ttl,
+                receipt,
+            ] if mode == "ir-cache-load" => {
+                let profile = cache::Profile::parse(device, root, scope, node, hw, driver)?;
+                let receipt = cache::Receipt::parse(receipt)?;
+                Ok(Self::CacheLoad(
+                    profile,
+                    ir::Model::reviewed(xml, x, bin, b)?,
+                    ttl,
+                    receipt,
                 ))
             }
             _ => Err(err("invalid mode")),
@@ -127,6 +172,10 @@ async fn run(args: &[OsString]) -> io::Result<()> {
         }
         Mode::IrRoundtrip(device, model, policy) => {
             return model.roundtrip(&helper, build, device, policy).await;
+        }
+        Mode::CacheStore(profile, model) => return profile.store(&helper, &model, build).await,
+        Mode::CacheLoad(profile, model, age, receipt) => {
+            return profile.load(&helper, &model, build, age, receipt).await;
         }
         Mode::Compare(device) => {
             // The CPU reference is a separate, positively checked process, not fallback.

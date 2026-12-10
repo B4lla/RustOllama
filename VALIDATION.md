@@ -88,3 +88,20 @@ físicos ni a Arc, SYCL, Vulkan o NPU.
 - Linux CPU, build OpenVINO 2025.4.0, CMake 3.31.6, binario nativo local. La fixture de puntuación exportó un blob de 3.502 bytes. Otro `ov::Core` en el mismo proceso lo importó; las seis salidas originales y seis importadas fueron exactamente `-1.109375`. El lanzador comparó 36 pares sin error en tres invocaciones; la solicitud NPU sin dispositivo no emitió resumen.
 - Rust 1.85.1: 172 tests aptos de ambos paquetes con todas las features, Clippy estricto y build de binarios aprobados. Pruebas de rechazo para segunda captura ausente/extra, cambio de build o ID, blob por encima del límite y discrepancia de resultados.
 - No se importó un blob de disco, no se midió cold-start entre procesos y no se ejecutó el SDK en Windows ni en Arc/NPU físicos. No se infiere velocidad de producción.
+
+
+## F22 — cache persistente OpenVINO de laboratorio
+
+- OpenVINO 2025.4.0 en Linux CPU compiló y exportó 3.502 bytes. El proceso
+  nativo independiente de store importó sin desviaciones; el comando
+  `ir-cache-load` posterior abrió el caché del disco, verificó recibo y bytes
+  y ejecutó la importación sin compilar. El cambio de evidencia de dispositivo
+  y un byte alterado se rechazaron sin imprimir resultado. Se usó un directorio
+  de prueba desechable; no se tocó una caché de usuario.
+- Rust 1.85.1: 174 pruebas de ambos crates, Clippy estricto y build aprobados.
+  La prueba de CLI registra export/import/import y verifica que una entrada
+  caducada, corrupta o con otro driver falla antes de invocar el helper,
+  y que una salida importada distinta no publica caché.
+- No se midió persistencia tras reinicio/pérdida de energía, ACL Windows,
+  SDK nativo Arc/NPU físico ni utilidad de un modelo auxiliar real. Sin
+  autorización de producto ni fallback automático.

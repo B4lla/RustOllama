@@ -38,6 +38,14 @@ impl Model {
         })
     }
 
+    pub fn digest(&self) -> Hash {
+        self.digest
+    }
+
+    pub fn paths(&self) -> io::Result<(&str, &str)> {
+        Ok((path_arg(&self.xml, "xml")?, path_arg(&self.bin, "bin")?))
+    }
+
     async fn run(&self, helper: &Helper, build: &str, device: &str) -> io::Result<(Run, Vec<u8>)> {
         let data = helper
             .capture(

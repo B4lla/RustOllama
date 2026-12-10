@@ -325,3 +325,103 @@ fn roundtrip_reports_only_matching_import_for_reviewed_device() {
         "reviewed device, build or tolerance",
     );
 }
+
+#[test]
+fn persists_only_verified_blob_and_loads_it_without_compiling() {
+    let dir = scratch();
+    let xml = dir.path().join("model.xml");
+    let bin = dir.path().join("model.bin");
+    fs::write(&xml, b"reviewed graph fixture").unwrap();
+    fs::write(&bin, []).unwrap();
+    for path in [&xml, &bin] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let x = format!("{:x}", Sha256::digest(fs::read(&xml).unwrap()));
+    let b = format!("{:x}", Sha256::digest([]));
+    let stash = dir.path().join("cache");
+    let scope = "1".repeat(64);
+    let device_review = "2".repeat(64);
+    let driver_review = "3".repeat(64);
+    let mut store = [
+        "ir-cache-store",
+        "CPU",
+        xml.to_str().unwrap(),
+        &x,
+        bin.to_str().unwrap(),
+        &b,
+        stash.to_str().unwrap(),
+        &scope,
+        "1",
+        &device_review,
+        &driver_review,
+    ];
+    let run = ir_capture("CPU", -1.0);
+    let runner = |imported: &str| {
+        format!(
+            "case \"$1\" in
+            ir-cache-export)
+                echo export >> calls
+                printf 'OVX1\\t{}\\t8\\n'
+                {}
+                printf 'blob-123'
+                ;;
+            ir-cache-import)
+                echo import >> calls
+                [ \"$(cat)\" = blob-123 ] || exit 9
+                {}
+                ;;
+            *) exit 99 ;;
+        esac",
+            run.len(),
+            report(&run),
+            report(imported)
+        )
+    };
+    let bad = fixture(&dir, &runner(&ir_capture("CPU", 0.0)), "4", &store);
+    rejected(bad, "imported output differs");
+    assert!(!stash.exists());
+    fs::remove_file(dir.path().join("calls")).unwrap();
+
+    let script = runner(&run);
+    let output = fixture(&dir, &script, "4", &store);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("OVS1\tpublished\tOVK1:"));
+    let receipt = text.split('\t').nth(2).unwrap();
+    let artifact = stash.join(receipt.split(':').nth(1).unwrap());
+    assert!(artifact.is_file());
+    store[0] = "ir-cache-load";
+    let mut load = store.to_vec();
+    load.extend(["600", receipt]);
+
+    let result = fixture(&dir, &script, "4", &load);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).starts_with("OVH1\tCPU\tcompiled_bytes=8"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "export\nimport\nimport\n"
+    );
+
+    let other_driver = "4".repeat(64);
+    load[10] = &other_driver;
+    rejected(
+        fixture(&dir, &script, "4", &load),
+        "cache receipt does not match",
+    );
+    load[10] = &driver_review;
+
+    let saved = fs::read(&artifact).unwrap();
+    let mut outdated = saved.clone();
+    outdated[104..112].copy_from_slice(&1u64.to_be_bytes());
+    fs::write(&artifact, outdated).unwrap();
+    rejected(fixture(&dir, &script, "4", &load), "Stale");
+
+    let mut corrupted = saved;
+    *corrupted.last_mut().unwrap() ^= 1;
+    fs::write(&artifact, corrupted).unwrap();
+    rejected(fixture(&dir, &script, "4", &load), "Integrity");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "export\nimport\nimport\n"
+    );
+}

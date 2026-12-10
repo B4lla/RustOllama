@@ -59,8 +59,20 @@ pub struct OvKey{
     /// Source/conversion provenance and precision (not inferred from filename).
     pub source:Digest,pub conversion:Digest,pub precision:Digest,
 }
+/// Native static IR is not GenAI/GGUF. A distinct type and wire tag avoid
+/// collisions with previous cache keys and retain their byte encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeOvKey {
+    pub model: Digest,
+    pub helper: Digest,
+    pub build: Digest,
+    pub exact_device: Digest,
+    pub device_review: Digest,
+    pub driver_review: Digest,
+    pub configuration: Digest,
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Key{Rpc(RpcKey),OpenVino(OvKey)}
+pub enum Key{Rpc(RpcKey),OpenVino(OvKey),NativeOpenVino(NativeOvKey)}
 fn add(h:&mut Sha256,d:Digest)->Result<()>{
     if d==[0;32]{return Err(Error::Invalid);}h.update(d);Ok(())
 }
@@ -81,6 +93,12 @@ pub fn identity(space:Space,key:Key)->Result<Digest>{
                 match t.format{Format::Gguf=>1,Format::OpenVinoIr=>2},
                 match t.task{Task::Generation=>1,Task::Embedding=>2,Task::Reranking=>3,Task::Classification=>4,Task::ToolSelection=>5,Task::Subagent=>6}]);
             for d in [t.device_id,t.model,t.runtime,t.driver,t.configuration,k.target.compiler,k.target.options,k.source,k.conversion,k.precision]{add(&mut h,d)?;}
+        }
+        (Namespace::OpenVinoCompiled, Key::NativeOpenVino(k)) => {
+            h.update([3]);
+            for digest in [k.model,k.helper,k.build,k.exact_device,k.device_review,k.driver_review,k.configuration] {
+                add(&mut h,digest)?;
+            }
         }
         _=>return Err(Error::Scope),
     }

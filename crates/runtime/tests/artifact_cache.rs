@@ -313,3 +313,58 @@ fn symlink_entry_rejected() {
         Err(Error::UnsafePath)
     ));
 }
+
+#[test]
+fn native_openvino_key_has_its_own_layout_and_binds_all_reviewed_fields() {
+    let space = scope(Namespace::OpenVinoCompiled);
+    let native = NativeOvKey {
+        model: [2; 32],
+        helper: [3; 32],
+        build: [4; 32],
+        exact_device: [5; 32],
+        device_review: [6; 32],
+        driver_review: [7; 32],
+        configuration: [8; 32],
+    };
+    let expected = identity(space, Key::NativeOpenVino(native)).unwrap();
+    assert_ne!(expected, identity(space, Key::OpenVino(ov())).unwrap());
+    for candidate in [
+        NativeOvKey {
+            model: [42; 32],
+            ..native
+        },
+        NativeOvKey {
+            helper: [42; 32],
+            ..native
+        },
+        NativeOvKey {
+            build: [42; 32],
+            ..native
+        },
+        NativeOvKey {
+            exact_device: [42; 32],
+            ..native
+        },
+        NativeOvKey {
+            device_review: [42; 32],
+            ..native
+        },
+        NativeOvKey {
+            driver_review: [42; 32],
+            ..native
+        },
+        NativeOvKey {
+            configuration: [42; 32],
+            ..native
+        },
+    ] {
+        assert_ne!(
+            identity(space, Key::NativeOpenVino(candidate)).unwrap(),
+            expected
+        );
+    }
+    assert!(matches!(
+        identity(scope(Namespace::RpcTensor), Key::NativeOpenVino(native)),
+        Err(Error::Scope)
+    ));
+}

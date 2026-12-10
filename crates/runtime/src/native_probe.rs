@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
@@ -145,12 +145,27 @@ impl Helper {
     }
 
     pub async fn capture(&self, args: &[&str], stdout_cap: usize) -> io::Result<Vec<u8>> {
+        self.capture_with_input(args, stdout_cap, None).await
+    }
+
+    /// The caller bounds and verifies these bytes before sending them. Input,
+    /// output, stderr and process exit share one deadline and cancellation.
+    pub async fn capture_with_input(
+        &self,
+        args: &[&str],
+        stdout_cap: usize,
+        input: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
         let mut command = Command::new(&self.executable);
         command
             .args(args)
             .current_dir(&self.private_dir)
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -172,6 +187,7 @@ impl Helper {
         let mut child = command
             .spawn()
             .map_err(|_| err("native probe could not start"))?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let result = async {
@@ -181,8 +197,16 @@ impl Helper {
                 biased;
                 signal = tokio::signal::ctrl_c() => { signal?; Err(err("cancelled")) }
                 result = timeout(self.deadline, async {
-                    let (data, _, status) = tokio::try_join!(
-                        bounded(stdout, stdout_cap, true), bounded(stderr, MAX_STDERR, false), child.wait()
+                    let (data, _, status, ()) = tokio::try_join!(
+                        bounded(stdout, stdout_cap, true), bounded(stderr, MAX_STDERR, false), child.wait(),
+                        async {
+                            if let Some(bytes) = input {
+                                let mut stdin = stdin.ok_or_else(|| err("stdin unavailable"))?;
+                                stdin.write_all(bytes).await?;
+                                stdin.shutdown().await?;
+                            }
+                            Ok(())
+                        }
                     )?;
                     if !status.success() {
                         return Err(err("native probe failed"));

@@ -20,6 +20,11 @@
 #include <streambuf>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 constexpr std::size_t max_elements=4096, max_devices=32, trials=6;
@@ -72,6 +77,17 @@ class CompiledBlob final : public std::streambuf {
     }
 public:
     std::size_t size() const { return bytes_.size(); }
+    void write_blob(std::ostream& out) const {
+        out.write(bytes_.data(),static_cast<std::streamsize>(bytes_.size()));
+    }
+    void read_blob(std::istream& in) {
+        char buffer[8192];
+        while(in) {
+            in.read(buffer,sizeof(buffer));
+            xsputn(buffer,in.gcount());
+        }
+        require(in.eof()&&!in.bad()&&!bytes_.empty());
+    }
     void prepare_import() {
         require(!reading_&&!bytes_.empty());
         reading_=true;
@@ -232,47 +248,52 @@ void run(ov::Core& core,std::ostream& out,const std::string& device,
     const auto compile_ns=elapsed(compiling);
     run_trials(compiled,out,device,shape,xml.empty()?"graph":"ir",read_ns,compile_ns);
 }
+std::uint64_t compile_export(std::ostream& fresh,CompiledBlob& blob,const std::string& device,
+                             const std::string& xml,const std::string& bin) {
+    ov::Core core;
+    require(device_id(device)&&available(core).count(device)==1);
+    const auto reading=Clock::now();
+    const auto model=core.read_model(xml,bin);
+    const auto read_ns=elapsed(reading);
+    const auto shape=reviewed_shapes(model);
+    const auto compiling=Clock::now();
+    auto compiled=core.compile_model(model,device);
+    const auto compile_ns=elapsed(compiling);
+    run_trials(compiled,fresh,device,shape,"ir",read_ns,compile_ns);
+
+    std::ostream stream(&blob);
+    const auto exporting=Clock::now();
+    compiled.export_model(stream);
+    stream.flush();
+    const auto export_ns=elapsed(exporting);
+    require(stream.good()&&blob.size()>0);
+    return export_ns;
+}
+void import_run(std::ostream& out,CompiledBlob& blob,const std::string& device) {
+    ov::Core core;
+    require(device_id(device)&&available(core).count(device)==1);
+    const auto preparing=Clock::now();
+    blob.prepare_import();
+    std::istream stream(&blob);
+    const auto prepare_ns=elapsed(preparing);
+    const auto loading=Clock::now();
+    auto compiled=core.import_model(stream,device);
+    const auto import_ns=elapsed(loading);
+    require(!stream.bad()&&(!stream.fail()||stream.eof()));
+    require(compiled.inputs().size()==1&&compiled.outputs().size()==1);
+    require(compiled.input().get_partial_shape().is_static()
+        &&compiled.output().get_partial_shape().is_static());
+    const Shapes shape{compiled.input().get_shape(),compiled.output().get_shape()};
+    run_trials(compiled,out,device,shape,"ir",prepare_ns,import_ns);
+}
 void roundtrip(std::ostream& out,const std::string& device,const std::string& xml,const std::string& bin) {
     CompiledBlob blob;
-    Shapes shape;
     std::ostringstream fresh, imported;
     fresh.imbue(std::locale::classic());
     imported.imbue(std::locale::classic());
-    std::uint64_t export_ns{};
-    {
-        ov::Core core;
-        require(device_id(device)&&available(core).count(device)==1);
-        const auto reading=Clock::now();
-        const auto model=core.read_model(xml,bin);
-        const auto read_ns=elapsed(reading);
-        shape=reviewed_shapes(model);
-        const auto compiling=Clock::now();
-        auto compiled=core.compile_model(model,device);
-        const auto compile_ns=elapsed(compiling);
-        run_trials(compiled,fresh,device,shape,"ir",read_ns,compile_ns);
-
-        std::ostream stream(&blob);
-        const auto exporting=Clock::now();
-        compiled.export_model(stream);
-        stream.flush();
-        export_ns=elapsed(exporting);
-        require(stream.good()&&blob.size()>0);
-    }
-    {
-        ov::Core core;
-        require(available(core).count(device)==1);
-        const auto preparing=Clock::now();
-        blob.prepare_import();
-        std::istream stream(&blob);
-        const auto prepare_ns=elapsed(preparing);
-        const auto loading=Clock::now();
-        auto compiled=core.import_model(stream,device);
-        const auto import_ns=elapsed(loading);
-        require(!stream.bad()&&(!stream.fail()||stream.eof()));
-        run_trials(compiled,imported,device,shape,"ir",prepare_ns,import_ns);
-    }
-    // A native import call, not a persistent cache hit. No raw blob exported
-    // to the caller, no untrusted compiled binary accepted as input.
+    const auto export_ns=compile_export(fresh,blob,device,xml,bin);
+    import_run(imported,blob,device);
+    // A native import call, not a persistent cache hit.
     out<<"OVR1\t"<<blob.size()<<'\t'<<export_ns<<'\n'<<fresh.str()<<imported.str();
 }
 
@@ -287,14 +308,36 @@ int main(int argc,char** argv) {
         } else if(argc==3&&std::string(argv[1])=="graph") {
             ov::Core core;
             run(core,out,argv[2],"","");
-        } else if(argc==5&&(std::string(argv[1])=="ir"||std::string(argv[1])=="ir-roundtrip")) {
+        } else if(argc==5&&(std::string(argv[1])=="ir"||std::string(argv[1])=="ir-roundtrip"
+                              ||std::string(argv[1])=="ir-cache-export")) {
             const auto xml=reviewed_path(argv[3],".xml",64ULL*1024*1024);
             const auto bin=reviewed_path(argv[4],".bin",4ULL*1024*1024*1024);
+            if(std::string(argv[1])=="ir-cache-export") {
+                CompiledBlob blob;
+                compile_export(out,blob,argv[2],xml,bin);
+                const auto capture=out.str();
+#ifdef _WIN32
+                require(_setmode(_fileno(stdout),_O_BINARY)!=-1);
+#endif
+                std::cout.imbue(std::locale::classic());
+                std::cout<<"OVX1\t"<<capture.size()<<'\t'<<blob.size()<<'\n'<<capture;
+                blob.write_blob(std::cout);
+                return std::cout.good()?0:1;
+            }
             if(std::string(argv[1])=="ir-roundtrip") roundtrip(out,argv[2],xml,bin);
             else {
                 ov::Core core;
                 run(core,out,argv[2],xml,bin);
             }
+        } else if(argc==3&&std::string(argv[1])=="ir-cache-import") {
+            // Internal mode: the Rust runner has already verified the reviewed
+            // receipt and artifact bytes. Never use raw vendor blobs here.
+#ifdef _WIN32
+            require(_setmode(_fileno(stdin),_O_BINARY)!=-1);
+#endif
+            CompiledBlob blob;
+            blob.read_blob(std::cin);
+            import_run(out,blob,argv[2]);
         } else {
             std::cerr<<"usage: rust-ai-ov-probe inventory | graph DEVICE | ir DEVICE XML BIN | ir-roundtrip DEVICE XML BIN\n";
             return 2;
