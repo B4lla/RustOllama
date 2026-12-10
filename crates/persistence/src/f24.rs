@@ -4,11 +4,10 @@
 use crate::Instance;
 use ai_domain::{OwnerId,ProjectId,WorkspaceId};
 use ai_performance::{experiments::campaign::{adapter,backend,codec,integration,runner,sqlite,trial,State},transport::Digest};
-use std::{collections::BTreeMap,marker::PhantomData,ops::{Deref,DerefMut}};
+use std::{collections::BTreeSet,marker::PhantomData,ops::{Deref,DerefMut}};
 use sha2::{Digest as _,Sha256};
 
 const MAX_SCOPES:usize=512;
-const MAX_PROJECTS:usize=4096;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Owner, Scope, Invalid, SchemaUnavailable, Corrupt, Limit, Storage,
     Admission(sqlite::Error), Trial(trial::Error), Backend(backend::Error) }
@@ -49,9 +48,9 @@ fn present(d:Digest)->bool{d!=[0;32]}
 impl Instance {
     async fn f24_schema(&self)->Result<(),Error>{
         let count:i64=sqlx::query_scalar(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('f24_journal_heads','f24_journal_events','f24_settings','f24_trial_steps')")
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('f24_journal_heads','f24_journal_events','f24_settings','f24_trial_steps','f24_scope_bindings')")
             .fetch_one(&self.pool).await?;
-        match count{0=>Err(Error::SchemaUnavailable),4=>Ok(()),_=>Err(Error::Corrupt)}
+        match count{0=>Err(Error::SchemaUnavailable),5=>Ok(()),_=>Err(Error::Corrupt)}
     }
     async fn f24_owner(&self,uid:u32)->Result<OwnerId,Error>{
         let owner:Option<String>=sqlx::query_scalar("SELECT owner_id FROM local_owner WHERE singleton=1 AND linux_uid=?")
@@ -68,7 +67,24 @@ impl Instance {
         let (workspace,retired,parent_retired)=row.ok_or(Error::Scope)?;
         if require_live&&(retired||parent_retired){return Err(Error::Scope);}
         let workspace=WorkspaceId::parse(&workspace).map_err(|_|Error::Corrupt)?;
-        Ok(project_scope(&owner,&workspace,project))
+        let scope=project_scope(&owner,&workspace,project);
+        // Existing bindings are verified before using them. Retired scopes
+        // remain available only for explicit physical cleanup.
+        let binding:Option<(Vec<u8>,String)>=sqlx::query_as(
+            "SELECT scope,workspace_id FROM f24_scope_bindings WHERE owner_id=? AND project_id=?")
+            .bind(owner.as_str()).bind(project.as_str()).fetch_optional(&self.pool).await?;
+        match binding {
+            Some((stored,w)) if stored.as_slice()==scope.as_slice()&&w==workspace.as_str()=>Ok(scope),
+            Some(_)=>Err(Error::Corrupt),
+            None if require_live=>{
+                let n=sqlx::query("INSERT INTO f24_scope_bindings(scope,owner_id,workspace_id,project_id) VALUES(?,?,?,?)")
+                    .bind(scope.as_slice()).bind(owner.as_str()).bind(workspace.as_str()).bind(project.as_str())
+                    .execute(&self.pool).await?.rows_affected();
+                if n!=1{return Err(Error::Corrupt);}
+                Ok(scope)
+            }
+            None=>Err(Error::Scope),
+        }
     }
     /// Explicit startup recovery under the existing exclusive instance lease.
     /// Check every stored scope against the authoritative local catalog,
@@ -78,29 +94,33 @@ impl Instance {
         if !present(boot){return Err(Error::Invalid);}
         self.f24_schema().await?;
         let owner=self.f24_owner(uid).await?;
-        let projects:Vec<(String,String)>=sqlx::query_as(
-            "SELECT p.workspace_id,p.project_id FROM owner_project p JOIN owner_workspace w
-             ON p.owner_id=w.owner_id AND p.workspace_id=w.workspace_id
-             WHERE p.owner_id=? ORDER BY p.project_id LIMIT ?")
-            .bind(owner.as_str()).bind((MAX_PROJECTS+1) as i64).fetch_all(&self.pool).await?;
-        if projects.len()>MAX_PROJECTS{return Err(Error::Limit);}
-        let mut allowed=BTreeMap::new();
-        for (workspace,project) in projects{
+        let rows:Vec<(Vec<u8>,String,String,String,Option<String>,Option<String>)>=sqlx::query_as(
+            "SELECT b.scope,b.owner_id,b.workspace_id,b.project_id,p.workspace_id,w.workspace_id
+             FROM f24_scope_bindings b
+             LEFT JOIN owner_project p ON p.owner_id=b.owner_id AND p.project_id=b.project_id
+             LEFT JOIN owner_workspace w ON w.owner_id=b.owner_id AND w.workspace_id=b.workspace_id
+             ORDER BY b.scope LIMIT ?")
+            .bind((MAX_SCOPES+1) as i64).fetch_all(&self.pool).await?;
+        if rows.len()>MAX_SCOPES{return Err(Error::Limit);}
+        let mut allowed=BTreeSet::new();
+        for (raw,owner_id,workspace,project,actual_workspace,parent) in rows{
+            if owner_id!=owner.as_str()||actual_workspace.as_deref()!=Some(workspace.as_str())
+                ||parent.as_deref()!=Some(workspace.as_str()){return Err(Error::Scope);}
             let w=WorkspaceId::parse(&workspace).map_err(|_|Error::Corrupt)?;
             let p=ProjectId::parse(&project).map_err(|_|Error::Corrupt)?;
-            if allowed.insert(project_scope(&owner,&w,&p),p).is_some(){return Err(Error::Corrupt);}
+            let scope:Digest=raw.try_into().map_err(|_|Error::Corrupt)?;
+            if project_scope(&owner,&w,&p)!=scope||!allowed.insert(scope){return Err(Error::Corrupt);}
         }
         let scopes:Vec<Vec<u8>>=sqlx::query_scalar(
             "SELECT scope FROM f24_journal_heads UNION SELECT scope FROM f24_journal_events
              UNION SELECT scope FROM f24_settings UNION SELECT scope FROM f24_trial_steps LIMIT ?")
             .bind((MAX_SCOPES+1) as i64).fetch_all(&self.pool).await?;
         if scopes.len()>MAX_SCOPES{return Err(Error::Limit);}
-        let mut bound=Vec::with_capacity(scopes.len());
         for raw in scopes{
             let scope:Digest=raw.try_into().map_err(|_|Error::Corrupt)?;
-            if !allowed.contains_key(&scope){return Err(Error::Scope);}
-            bound.push(scope);
+            if !allowed.contains(&scope){return Err(Error::Scope);}
         }
+        let bound=allowed;
         let mut report=Recovery{scopes:bound.len(),unresolved_admissions:0,legacy_admissions:0,unresolved_trials:0};
         // Every scope was checked before performing the first quarantine write.
         for scope in bound{
@@ -194,7 +214,7 @@ mod tests{
         db.bind_local_owner(42,&owner).await?;
         db.create_workspace(42,&workspace).await?;
         db.create_project(42,&project,&workspace).await?;
-        if migrate{sqlx::raw_sql(include_str!("../../performance/tests/fixtures/f24_schema.sql")).execute(&db.pool).await?;}
+        if migrate{sqlx::raw_sql(include_str!("../proposals/f24_owner_schema.sql")).execute(&db.pool).await?;}
         Ok((dir,db,owner,workspace,project))
     }
     #[tokio::test]
@@ -221,19 +241,60 @@ mod tests{
     #[tokio::test]
     async fn recovery_rejects_unbound_scope_before_quarantine()->Result<(),Box<dyn std::error::Error>>{
         let (_dir,mut db,_,_,_)=fixture(true).await?;
-        sqlx::query("INSERT INTO f24_journal_heads(scope,revision) VALUES(?,0)").bind(d(99).as_slice())
+        // A bad but structurally valid scope digest is not trusted.
+        let owner=OwnerId::parse("f24-owner").map_err(|_|"owner")?;
+        sqlx::query("INSERT INTO f24_scope_bindings(scope,owner_id,workspace_id,project_id) VALUES(?,?,?,?)")
+            .bind(d(99).as_slice()).bind(owner.as_str()).bind("f24-workspace").bind("f24-project")
             .execute(&db.pool).await?;
-        assert_eq!(db.recover_f24_metadata(42,d(1)).await,Err(Error::Scope));
+        assert_eq!(db.recover_f24_metadata(42,d(1)).await,Err(Error::Corrupt));
         db.close().await;Ok(())
     }
     #[tokio::test]
     async fn recovery_includes_retired_projects_and_reads_existing_pool()->Result<(),Box<dyn std::error::Error>>{
         let (_dir,mut db,owner,workspace,project)=fixture(true).await?;
         let scope=project_scope(&owner,&workspace,&project);
+        let handle=db.f24_project(42,&project,d(1)).await?;
+        assert_eq!(handle.scope(),scope);drop(handle);
         sqlx::query("INSERT INTO f24_journal_heads(scope,revision) VALUES(?,0)").bind(scope.as_slice())
             .execute(&db.pool).await?;
         db.retire_project(42,&project).await?;
         let report=db.recover_f24_metadata(42,d(1)).await?;
         assert_eq!(report.scopes,1);assert!(report.metadata_clear());db.close().await;Ok(())
+    }
+
+    #[tokio::test]
+    async fn scope_fk_blocks_unbound_journals_and_foreign_workspace()->Result<(),Box<dyn std::error::Error>>{
+        let (_dir,mut db,owner,_,project)=fixture(true).await?;
+        let wrong=WorkspaceId::parse("other-workspace").map_err(|_|"workspace")?;
+        db.create_workspace(42,&wrong).await?;
+        assert!(sqlx::query("INSERT INTO f24_scope_bindings(scope,owner_id,workspace_id,project_id) VALUES(?,?,?,?)")
+            .bind(d(99).as_slice()).bind(owner.as_str()).bind(wrong.as_str()).bind(project.as_str())
+            .execute(&db.pool).await.is_err());
+        assert!(sqlx::query("INSERT INTO f24_journal_heads(scope,revision) VALUES(?,0)")
+            .bind(d(99).as_slice()).execute(&db.pool).await.is_err());
+        let h=db.f24_project(42,&project,d(1)).await?;let scope=h.scope();drop(h);
+        assert!(sqlx::query("UPDATE f24_scope_bindings SET scope=? WHERE scope=?")
+            .bind(d(99).as_slice()).bind(scope.as_slice()).execute(&db.pool).await.is_err());
+        db.close().await;Ok(())
+    }
+    #[tokio::test]
+    async fn trial_schema_fences_duplicate_and_terminal_replay()->Result<(),Box<dyn std::error::Error>>{
+        let (_dir,mut db,_,_,project)=fixture(true).await?;
+        let h=db.f24_project(42,&project,d(1)).await?;let scope=h.scope();drop(h);
+        let insert="INSERT INTO f24_trial_steps(scope,campaign,sequence,state,payload,digest) VALUES(?,?,?,0,?,?)";
+        sqlx::query(insert).bind(scope.as_slice()).bind(d(7).as_slice()).bind(1i64).bind(&b"x"[..])
+            .bind(d(8).as_slice()).execute(&db.pool).await?;
+        assert!(sqlx::query(insert).bind(scope.as_slice()).bind(d(7).as_slice()).bind(2i64).bind(&b"x"[..])
+            .bind(d(8).as_slice()).execute(&db.pool).await.is_err());
+        assert!(sqlx::query("UPDATE f24_trial_steps SET state=2 WHERE scope=?")
+            .bind(scope.as_slice()).execute(&db.pool).await.is_err());
+        sqlx::query("UPDATE f24_trial_steps SET state=4 WHERE scope=?")
+            .bind(scope.as_slice()).execute(&db.pool).await?;
+        db.retire_project(42,&project).await?;
+        sqlx::query("UPDATE f24_trial_steps SET state=3 WHERE scope=?")
+            .bind(scope.as_slice()).execute(&db.pool).await?;
+        assert!(sqlx::query(insert).bind(scope.as_slice()).bind(d(7).as_slice()).bind(2i64).bind(&b"x"[..])
+            .bind(d(8).as_slice()).execute(&db.pool).await.is_err());
+        db.close().await;Ok(())
     }
 }
