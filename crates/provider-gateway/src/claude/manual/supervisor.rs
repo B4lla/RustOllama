@@ -244,7 +244,11 @@ impl<H: Host> Supervisor<H> {
         }
         match self.host.launch(&handoff, &live) {
             Ok(Launch::Spawned(proof)) => {
-                if proof.review != preview.review { self.quarantine(); return Err(Error::Correlation); }
+                if proof.review != preview.review || proof.process.pid == 0 || proof.process.start_identity == 0 {
+                    self.quarantine();
+                    let _ = self.request_stop_inner();
+                    return Err(Error::Correlation);
+                }
                 if let Some(a) = &mut self.active { a.process = Some(proof.process.clone()); }
                 if let Some(j) = &mut self.journal {
                     if let Err(e) = j.record_spawn(&proof) {
@@ -345,7 +349,9 @@ impl<H: Host> Supervisor<H> {
             Ok(Observation::Released(proof)) => self.accept_release(&proof, now)?,
             Ok(Observation::Alive(process)) | Ok(Observation::DirectChildExited(process))
                 if self.active.as_ref().and_then(|a| a.process.as_ref()) != Some(&process) => {
-                    self.quarantine(); return Err(Error::Correlation);
+                    self.quarantine();
+                    let _ = self.request_stop_inner();
+                    return Err(Error::Correlation);
                 }
             Ok(Observation::DirectChildExited(process)) => {
                 if let Some(a) = &mut self.active {

@@ -49,3 +49,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 Windows observation
 
 4 new test functions written, not run; 58 cumulative across platform variants. Windows feature and third-party dependency unvalidated. Ver docs/evidence/f14-claude-windows-observation/closure.md.
+
+
+### F14 Windows Job lab
+
+3 native test cases and 1 ignored fixture written, not run. 62 test functions cumulative including variants and fixture. No production backend; dependency audit/build pending. Ver docs/evidence/f14-claude-windows-job/closure.md.

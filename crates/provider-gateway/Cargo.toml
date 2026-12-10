@@ -16,9 +16,11 @@ fs2.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Optional Win32 query-only lab; v0.0.24 declares MSRV 1.84.
 winsafe = { version = "=0.0.24", default-features = false, features = ["kernel"], optional = true }
+win32job = { version = "=2.0.3", optional = true }
 
 [features]
 claude-windows-observation = ["dep:winsafe"]
+claude-windows-job-lab = ["claude-windows-observation", "dep:win32job"]
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -316,3 +316,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 Windows read-only identity (opt-in WinSafe 0.0.24) and ObservedHost physical observation gate; 4 new test functions written.
 - [ ] F14 Windows Job Object/native terminal, Linux containment, handles, optional dependency audit/lockfile/MSRV/build, real account isolation and billing, daemon/UI.
+
+
+- [x] F14 Windows Job Object lab: suspended fixture, assign-before-resume, owned handles, member count, kill-on-close and stop; 3 native test cases plus ignored fixture written.
+- [ ] F14 Windows product custody: atomic JOB_LIST or verified custodian, retained job termination/query, pre-resume persistent receipt, terminal/account security, dependency review and native build; no real CLI start yet.

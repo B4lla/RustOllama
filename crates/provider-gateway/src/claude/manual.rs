@@ -303,3 +303,7 @@ pub mod os_identity;
 
 /// Optional host decorator that requires physical OS identity observations.
 pub mod observed;
+
+/// Windows Job Object custody lab, not a provider launch backend.
+#[cfg(all(windows, feature = "claude-windows-job-lab"))]
+pub mod windows_job;

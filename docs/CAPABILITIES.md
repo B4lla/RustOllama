@@ -107,3 +107,6 @@ F14 observación física Linux escrita, Windows Unsupported. No prueba containme
 
 
 F14 Windows read-only observation optional and OS-checking host decorator written; no actual native terminal or process containment. Ver docs/evidence/f14-claude-windows-observation/closure.md.
+
+
+F14 Windows Job Object lab written behind feature; only fixture can create/resume, no real provider launch or atomic custody claim. Ver docs/evidence/f14-claude-windows-job/closure.md.
