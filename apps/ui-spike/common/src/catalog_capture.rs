@@ -17,6 +17,7 @@ pub(crate) enum CatalogRequest {
     Chats(PathBuf),
     History(crate::history_capture::HistoryCapture),
     Preferences(crate::preferences_capture::Capture),
+    Operations(crate::operations_capture::Request),
     Library { workspaces: PathBuf, projects: PathBuf, workspace: String },
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,7 +35,7 @@ impl Row {
         match self { Self::Chat { id, .. } | Self::Workspace { id, .. } | Self::Project { id, .. } => id }
     }
 }
-pub(crate) struct Snapshot { rows: Vec<Row>, chats: usize, workspaces: usize, projects: usize, scope: Option<String>, history: Option<crate::history_capture::Snapshot>, preferences: Option<crate::preferences_capture::Snapshot> }
+pub(crate) struct Snapshot { rows: Vec<Row>, chats: usize, workspaces: usize, projects: usize, scope: Option<String>, history: Option<crate::history_capture::Snapshot>, preferences: Option<crate::preferences_capture::Snapshot>, operations: Option<crate::operations_capture::Snapshot> }
 
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 &&
@@ -162,12 +163,14 @@ impl CatalogRequest {
     pub(crate) fn run(self, flag: &AtomicBool) -> Result<Snapshot, Failure> {
         let snapshot = match self {
             Self::History(capture) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
-                history: Some(capture.run(flag)?), preferences: None },
+                history: Some(capture.run(flag)?), preferences: None, operations: None },
             Self::Preferences(capture) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
-                history: None, preferences: Some(capture.run(flag)?) },
+                history: None, preferences: Some(capture.run(flag)?), operations: None },
+            Self::Operations(request) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
+                history: None, preferences: None, operations: Some(request.run(flag)?) },
             Self::Chats(path) => {
                 let rows = read(&path, Kind::Chats, flag)?;
-                Snapshot { chats: rows.len(), rows, workspaces: 0, projects: 0, scope: None, history: None, preferences: None }
+                Snapshot { chats: rows.len(), rows, workspaces: 0, projects: 0, scope: None, history: None, preferences: None, operations: None }
             }
             Self::Library { workspaces, projects, workspace } => {
                 let mut rows = read(&workspaces, Kind::Workspaces, flag)?;
@@ -175,7 +178,7 @@ impl CatalogRequest {
                 let projects = read(&projects, Kind::Projects(&workspace), flag)?;
                 let project_count = projects.len();
                 rows.extend(projects);
-                Snapshot { rows, chats: 0, workspaces: count, projects: project_count, scope: Some(workspace), history: None, preferences: None }
+                Snapshot { rows, chats: 0, workspaces: count, projects: project_count, scope: Some(workspace), history: None, preferences: None, operations: None }
             }
         };
         check(flag)?;
@@ -204,15 +207,18 @@ impl Snapshot {
     }
     pub(crate) fn next(&self, start: usize) -> Option<usize> {
         if let Some(history) = &self.history { return history.next(start); }
+        if let Some(operations) = &self.operations { return operations.next(start); }
         start.checked_add(PAGE).filter(|&n| n < self.rows.len())
     }
     pub(crate) fn previous(&self, start: usize) -> Option<usize> {
         if let Some(history) = &self.history { return history.previous(start); }
+        if let Some(operations) = &self.operations { return operations.previous(start); }
         (start >= PAGE && start < self.rows.len() && start % PAGE == 0).then(|| start - PAGE)
     }
     pub(crate) fn lines(&self, locale: Locale, start: usize) -> Vec<String> {
         if let Some(history) = &self.history { return history.lines(locale, start); }
         if let Some(preferences) = &self.preferences { return preferences.lines(locale); }
+        if let Some(operations) = &self.operations { return operations.lines(locale, start); }
         let mut lines = vec![header(locale).into()];
         if let Some(scope) = &self.scope {
             lines.push(format!("{}: {}; {}: {}; {}: {scope}", tr(locale, "Captured workspaces", "Espacios capturados"),

@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04/F12/F21/F20 revisión operativa: Models (list/usage CAS), Providers (política capturada, no cuenta), Jobs (resumen/página mantenimiento, cursor y estados), Cluster (estimación local std de paralelismo disponible). Worker compartido, controles específicos, límites, validación y paginación, cancelación y descarte. 10 pruebas escritas, no ejecutadas.
+- [ ] **Residual operativo de producto:** IPC autenticado, inventario/modelos completos y activación, perfiles y negociación de proveedores, cuotas, ejecución/programación de automatizaciones y telemetría RAM/GPU/NPU/nodos remotos. No se han inferido permisos, identidad, capacidad ni disponibilidad a partir de las capturas.
+
 - [x] F00a/F01 preferencias: capturas explícitas de lab-resolve-preference para tema/idioma, ámbito y fuente declarados, validación de herencia estructural, límites y lectura atómica en memoria del par, controles separados del diagnóstico, aplicación local explícita de campos soportados con acción de un uso. 8 pruebas escritas, no ejecutadas.
 - [ ] **Residual preferencias de producto:** autenticación, verificación de ascendencia y origen, IPC de lectura/escritura, seguimiento de tema OS y persistencia de ajustes autorizada; no se han modificado capturas ni base de datos.
 
