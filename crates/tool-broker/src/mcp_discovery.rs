@@ -40,6 +40,7 @@ impl Target{
 pub struct Page{target:Target,epoch:Hash,id:u64,body:Vec<u8>,request:Request}
 impl Page{
     pub fn endpoint(&self)->&str{&self.target.endpoint}
+    pub fn id(&self)->u64{self.id}
     pub fn target(&self)->&Target{&self.target}
     pub fn body(&self)->&[u8]{&self.body}
     pub fn request(&self)->&Request{&self.request}

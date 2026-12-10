@@ -1,5 +1,5 @@
 //! Opt-in restricted HTTPS POST transport for OAuth code exchange and MCP
-//! tools/list (JSON responses only). No tool invocation, redirect, automatic
+//! tools/list (JSON or one bounded SSE response). No tool invocation, redirect, automatic
 //! retry, arbitrary POST, token export, proxy or refresh. Host owns clock,
 //! authorization, vault and synchronization with authoritative revocation.
 use crate::{Scope,Request,Action,Authorized,Approval,Policy,Decision,
@@ -91,8 +91,8 @@ fn authorize(request:&Request,policy:&Policy,approval:Approval,now:u64)->Result<
     let a=policy.authorize(request,Some(approval),now).map_err(|_|Error::Denied)?;
     if !a.matches(request,now){return Err(Error::Denied);}Ok(())
 }
-async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8],token:Option<&str>,cancel:C)->Result<Vec<u8>,Error>{
-    if digest(body)!=post.body_hash||(post.kind==Kind::Tools)!=token.is_some()||post.authorization==[0;32]{return Err(Error::Stale);}
+async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8],token:Option<&str>,expected_id:Option<u64>,cancel:C)->Result<Vec<u8>,Error>{
+    if digest(body)!=post.body_hash||(post.kind==Kind::Tools)!=token.is_some()||(post.kind==Kind::Tools)!=expected_id.is_some()||post.authorization==[0;32]{return Err(Error::Stale);}
     let client=reqwest::Client::builder().use_rustls_tls().https_only(true).no_proxy()
         .redirect(reqwest::redirect::Policy::none()).referer(false).http1_only()
         .no_gzip().no_brotli().no_deflate().no_zstd()
@@ -119,14 +119,30 @@ async fn send<C:Future<Output=()>>(remote:&RemotePolicy,post:&Post<'_>,body:&[u8
         if response.status()!=reqwest::StatusCode::OK{return Err(Error::Transport);}
         if response.headers().get("content-encoding").is_some_and(|v|v.as_bytes()!=b"identity"){return Err(Error::Unsupported);}
         let content=response.headers().get("content-type").and_then(|v|v.to_str().ok()).ok_or(Error::Invalid)?;
-        if content.split(';').next().map(str::trim)!=Some("application/json"){return Err(Error::Unsupported);}
+        let media=content.split(';').next().map(str::trim);
+        let mut sse=match media{
+            Some("application/json")=>None,
+            Some("text/event-stream") if post.kind==Kind::Tools=>{
+                Some(crate::mcp_sse::Decoder::new(expected_id.ok_or(Error::Invalid)?,post.kind.max()).map_err(|_|Error::Invalid)?)
+            },
+            _=>return Err(Error::Unsupported),
+        };
         if response.content_length().is_some_and(|n|n>post.kind.max() as u64){return Err(Error::Capacity);}
-        let mut bytes=Vec::new();
+        let mut bytes=Vec::new();let mut received=0usize;
         while let Some(chunk)=response.chunk().await.map_err(|_|Error::Transport)?{
             let n=chunk.len();budget.charge(n as u64,n as u64).map_err(|_|Error::Capacity)?;
-            if bytes.len().checked_add(n).is_none_or(|v|v>post.kind.max()){return Err(Error::Capacity);}
-            bytes.extend_from_slice(&chunk);
+            received=received.checked_add(n).ok_or(Error::Capacity)?;
+            if received>post.kind.max(){return Err(Error::Capacity);}
+            if let Some(decoder)=sse.as_mut(){
+                match decoder.feed(&chunk){
+                    Ok(Some(response))=>return Ok(response),Ok(None)=>{},
+                    Err(crate::mcp_sse::Error::Capacity)=>return Err(Error::Capacity),
+                    Err(crate::mcp_sse::Error::Unsupported)=>return Err(Error::Unsupported),
+                    Err(_)=>return Err(Error::Invalid),
+                }
+            }else{bytes.extend_from_slice(&chunk);}
         }
+        if sse.is_some(){return Err(Error::Transport);}
         Ok(bytes)
     };
     tokio::select!{biased; _=cancel=>Err(Error::Cancelled),r=exchange=>r}
@@ -139,7 +155,7 @@ pub async fn exchange<C:Future<Output=()>>(remote:&RemotePolicy,token:oauth::Tok
     let now=current().ok_or(Error::Denied)?;
     let p=token_post(remote,&token,live,now,answers,selected)?;
     authorize(p.request(),policy,approval,now)?;
-    let raw=send(remote,&p,token.body().as_bytes(),None,cancel).await?;
+    let raw=send(remote,&p,token.body().as_bytes(),None,None,cancel).await?;
     drop(p);
     let now=current().ok_or(Error::Denied)?;
     token.accept(&raw,live,now,true).map_err(Error::OAuth)
@@ -156,7 +172,7 @@ pub async fn fetch_tools<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut 
     authorize(page.request(),policy,page_approval,now)?;
     authorize(p.request(),policy,post_approval,now)?;
     let access=bearer(&page,live,token,now)?;
-    let raw=match send(remote,&p,page.body(),Some(access),cancel).await{
+    let raw=match send(remote,&p,page.body(),Some(access),Some(page.id()),cancel).await{
         Ok(raw)=>raw,Err(e)=>{session.abort_transport();return Err(e);}
     };
     drop(p);

@@ -14,3 +14,5 @@ cargo test --locked -p ai-tool-broker --all-features
 cargo clippy --locked -p ai-tool-broker --all-targets --all-features -- -D warnings
 ```
 Tres pruebas nuevas escritas, no ejecutadas; sin token real ni conexión a proveedor. Revisión MSRV/lockfile y TLS pendiente. F17 no cerrada.
+
+El transporte tools/list añade SSE moderno acotado en `docs/evidence/f17-mcp-sse/closure.md`; token exchange continúa JSON-only y legacy sigue pendiente.

@@ -632,3 +632,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 callback y renovación
 
 - D133/D136/D139: loopback IPv4 efímero opt-in; refresh rotatorio opt-in con evidencia de política del servidor, cap candidato 24h/128 renovaciones, sin retry ni persistencia. Integrar vault y retirada de observaciones antes de renovación. Ver `docs/evidence/f17-oauth-lifecycle/closure.md`.
+
+### F17 SSE moderno
+
+- D133/D136/D139: subconjunto SSE message para POST tools/list moderno, cap 256 KiB/128 eventos, sin reconnect o server requests. Pendiente legacy, MRTR e integración real. Ver `docs/evidence/f17-mcp-sse/closure.md`.

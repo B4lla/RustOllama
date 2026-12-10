@@ -56,3 +56,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Callback y renovación OAuth
 
 `oauth-loopback-lab` recibe callback local de una sola vez; `connector_oauth` admite renovación rotatoria explícita mediante el POST existente. Ver `docs/evidence/f17-oauth-lifecycle/closure.md`.
+
+## Respuestas SSE
+
+`mcp_sse` procesa un POST tools/list moderno con respuesta SSE incremental y respuesta final exacta; sin reanudación. Ver `docs/evidence/f17-mcp-sse/closure.md`.
