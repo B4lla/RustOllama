@@ -62,3 +62,7 @@ Cinco pruebas escritas, no ejecutadas. Handshake explícito 2025 y transporte re
 ## F03/F17 descarga reanudable
 
 Cuatro pruebas escritas, no ejecutadas. Ranges/checkpoint/CAS y HTTPS opt-in; sin descarga real ni GC de blobs. Ver `docs/evidence/f17-model-download/closure.md`.
+
+## F03/F17 inventario de almacenamiento
+
+Tres pruebas escritas, no ejecutadas. Auditoría y preview no destructivo; GC depende de leases autoritativos. Ver `docs/evidence/f17-model-storage/closure.md`.

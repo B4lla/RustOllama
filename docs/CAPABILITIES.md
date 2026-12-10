@@ -10,6 +10,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| F03/F17 inventario almacenamiento | Uso, reservas, auditoría y preview de limpieza | Tres pruebas escritas; sin GC destructivo |
 | F03/F17 descarga de modelos | Checkpoint persistente, rango HTTPS, hash/CAS y descarte de partial | Cuatro pruebas escritas; sin descarga real, leases ni GC |
 | F17 MCP legacy | Handshake 2025, sesión, POST JSON/SSE, discovery | Cinco pruebas escritas; sin red real ni invocación |
 | F17 discovery OAuth | Well-known resource/issuer, selección y GET exacto | Cuatro pruebas escritas; sin red real ni OIDC/DCR |

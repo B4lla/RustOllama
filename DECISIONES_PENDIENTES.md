@@ -648,3 +648,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F03/F17 descarga de modelos
 
 - Descarga directa HTTPS por rangos acotados, ETag fuerte y SHA-256, reserva lógica, checkpoint reanudable bajo lock CAS. Cap candidato 8 MiB/rango y 64 jobs. Sin redirects/credenciales/GC de blobs; integrar host, leases y catálogos. Ver `docs/evidence/f17-model-download/closure.md`.
+
+### F03/F17 almacenamiento
+
+- Inventario acotado y preview informativo de reclamación, bloquea referencias incompletas, tags y pins; GC destructivo pendiente de leases/refcounts y journal. Ver `docs/evidence/f17-model-storage/closure.md`.

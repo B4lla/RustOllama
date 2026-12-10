@@ -183,3 +183,11 @@ impl<'a> Session<'a>{
         Ok(())
     }
 }
+
+/// Internal read-only storage accounting, validates checkpoint and actual
+/// length. A crash tail counts toward physical usage, not progress.
+pub(super) fn accounting(dir:&Path)->Result<(u64,u64)>{
+    let c=read_checkpoint(dir)?;
+    let len=super::regular(&dir.join("part"))?.map_or(0,|m|m.len());
+    if len<c.received||len>c.total{return Err(Error::Integrity);}Ok((c.total,len))
+}

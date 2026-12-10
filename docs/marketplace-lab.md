@@ -72,3 +72,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Descarga de modelos
 
 `ai-model-store::download` reanuda tramos persistidos y publica a CAS; `download-http-lab` trae rangos HTTPS autorizados. Ver `docs/evidence/f17-model-download/closure.md`.
+
+## Inventario y limpieza
+
+`ai-model-store::storage` contabiliza uso y prepara preview no destructivo. Ver `docs/evidence/f17-model-storage/closure.md`.
