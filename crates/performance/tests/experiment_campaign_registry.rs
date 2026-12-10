@@ -896,7 +896,7 @@ mod trial_supervisor_tests{
         fn authorize(&mut self,_:&tr::Plan,_:tr::Route,_:Digest)->bool{self.0}
         fn started(&mut self,_:&tr::Record,_:ad::Ticket)->bool{self.0}
         fn no_effect(&mut self,_:&tr::Record)->Option<Digest>{self.0.then_some(d(170))}
-        fn finished(&mut self,_:&tr::Record,_:ad::Ticket,_:&col::Raw,_:Digest)->Option<Digest>{self.0.then_some(d(171))}
+        fn finished(&mut self,r:&tr::Record,_:ad::Ticket,_:&col::Raw,_:Digest)->Option<Digest>{self.0.then_some(d(170+r.plan.step.sequence as u8))}
         fn cleanup(&mut self,_:&tr::Record,_:Digest,_:Digest)->bool{self.0}
     }
     async fn pool()->Result<sqlx::SqlitePool,String>{
@@ -913,6 +913,68 @@ mod trial_supervisor_tests{
     }
 
 
+
+    #[tokio::test]
+    async fn completed_trial_archive_and_replay_fence_survive_restart()->Result<(),String>{
+        use ai_performance::experiments::campaign::provenance;
+        let p=pool().await?;let m=manifest(Goal::Capacity);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let review=run.review();let mut plan=plan(&run);
+        let j=tr::Journal::new(p.clone(),m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        while sup.campaign().state()==w::State::Ready{
+            plan.step=sup.campaign().steps()[sup.raw().len()];
+            plan.job=u64::from(plan.step.sequence);
+            sup.start(&mut l,&c,&s,m,plan.clone(),&mut a,101,20).await.map_err(|e|format!("{e:?}"))?;
+            assert!(sup.poll(&mut l,&c,&s,m,&mut a,101,20).await.map_err(|e|format!("{e:?}"))?);
+        }
+        assert_eq!(sup.campaign().state(),w::State::Complete);assert_eq!(l.available(1),Ok(80));
+        let (_,sealed)=sup.seal(bundle(m)).await.map_err(|e|format!("{e:?}"))?;
+        assert!(!sealed.is_empty());
+        let mut blobs=std::collections::BTreeMap::new();
+        for r in sup.raw(){
+            let b=provenance::encode_raw(r).map_err(|e|format!("{e:?}"))?;
+            blobs.insert(cod::hash(&b),b);
+        }
+        drop(sup);
+        let new=tr::Journal::new(p.clone(),m.key.scope,d(142)).map_err(|e|format!("{e:?}"))?;
+        let archive=new.archive(review,|scope,id,max|{
+            if scope!=m.key.scope{return None;}
+            blobs.get(&id).filter(|v|v.len()<=max).cloned()
+        }).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(archive.boot,d(140));assert_eq!(archive.records.len(),7);assert_eq!(archive.raw.len(),7);
+        assert!(matches!(new.archive(review,|_,_,_|Some(vec![0])).await,Err(tr::Error::Corrupt)));
+        let run=campaign(m,&c,&s)?;let mut retry=self::plan(&run);
+        retry.boot=d(142);
+        let mut sup=tr::Supervisor::new(new,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut fresh=ledger()?;
+        assert_eq!(sup.start(&mut fresh,&c,&s,m,retry,&mut a,101,20).await,Err(tr::Error::Conflict));
+        assert_eq!(fresh.available(1),Ok(80));assert_eq!(sup.campaign().state(),w::State::Ready);Ok(())
+    }
+    #[tokio::test]
+    async fn partial_history_is_inspectable_but_not_archivable_or_replayed()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let review=run.review();let plan=plan(&run);
+        let j=tr::Journal::new(p.clone(),m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        sup.start(&mut l,&c,&s,m,plan.clone(),&mut a,100,20).await.map_err(|e|format!("{e:?}"))?;
+        sup.poll(&mut l,&c,&s,m,&mut a,101,20).await.map_err(|e|format!("{e:?}"))?;
+        drop(sup);
+        let j=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(j.history(review).await.map_err(|e|format!("{e:?}"))?.len(),1);
+        assert!(matches!(j.archive(review,|_,_,_|None).await,Err(tr::Error::Busy)));
+        let mut wrong=review;wrong.approval=d(99);
+        assert_eq!(j.history(wrong).await,Err(tr::Error::Corrupt));
+        let run=campaign(m,&c,&s)?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        assert_eq!(sup.start(&mut l,&c,&s,m,plan,&mut a,101,20).await,Err(tr::Error::Conflict));
+        assert_eq!(l.available(1),Ok(80));Ok(())
+    }
     #[tokio::test]
     async fn incomplete_campaign_cannot_seal_or_read_completed_history()->Result<(),String>{
         let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;

@@ -96,12 +96,25 @@ pub fn decode(bytes:&[u8],expected:Digest)->Result<Document,Error>{
         .map_err(|_|Error::Invalid)?;
     shape(&d)?;Ok(d)
 }
-pub fn raw_digest(raw:&collector::Raw)->Result<Digest,Error>{
+/// Exact bytes written to the existing scoped CAS by the host.
+pub fn encode_raw(raw:&collector::Raw)->Result<Vec<u8>,Error>{
     if raw.peaks.len()>collector::MAX_DOMAINS||raw.ttft_samples_micros.len()>collector::MAX_TTFT_PER_RUN{
         return Err(Error::Limit);
     }
-    let bytes=codec::encode("f24-raw-receipt",raw,MAX_ARTIFACT_BYTES).map_err(|_|Error::Invalid)?;
-    Ok(codec::hash(&bytes))
+    codec::encode("f24-raw-receipt",raw,MAX_ARTIFACT_BYTES).map_err(|_|Error::Invalid)
+}
+pub fn raw_digest(raw:&collector::Raw)->Result<Digest,Error>{
+    Ok(codec::hash(&encode_raw(raw)?))
+}
+/// Bounded canonical decoding and integrity check, not authentication.
+pub fn decode_raw(bytes:&[u8],expected:Digest)->Result<collector::Raw,Error>{
+    if bytes.len()>MAX_ARTIFACT_BYTES{return Err(Error::Limit);}
+    if codec::hash(bytes)!=expected{return Err(Error::Integrity);}
+    let raw:collector::Raw=codec::decode("f24-raw-receipt",bytes,MAX_ARTIFACT_BYTES).map_err(|_|Error::Invalid)?;
+    if raw.peaks.len()>collector::MAX_DOMAINS||raw.ttft_samples_micros.len()>collector::MAX_TTFT_PER_RUN{
+        return Err(Error::Limit);
+    }
+    Ok(raw)
 }
 pub struct Verifier<S> {
     source:S, clock:Digest, now:u64, max_age:u64, max_total:u64,

@@ -46,6 +46,36 @@ pub enum State { Ready, Running, Complete, Failed, Cancelled, Unknown }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Invalid, Drift, Disabled, Expired, Busy, WrongState, Duplicate, Unconfirmed }
 
+/// Deterministic worklist derivation for read-only historical audits as well
+/// as new campaigns. This does not validate a current execution permission.
+pub(super) fn worklist(review:Review)->Result<Vec<Step>,Error>{
+    let spec=review.spec;
+    if !spec.manifest.valid()||!super::present(spec.campaign)||!super::present(spec.work)
+        ||!super::present(review.approval)||spec.catalog_revision==0||spec.settings_revision==0
+        ||spec.deadline==0||!(super::MIN_REPEATS..=super::MAX_REPEATS).contains(&spec.repeats){
+        return Err(Error::Invalid);
+    }
+        let mut steps = Vec::new();
+        let mut push = |phase: Phase, variant: Digest| {
+            let sequence = steps.len() as u32 + 1;
+            steps.push(Step { campaign: spec.campaign, sequence,
+                phase, variant, work: spec.work, temperature: spec.manifest.temperature });
+        };
+        let candidate = spec.manifest.key.variant;
+        let baseline = spec.manifest.baseline_variant;
+        if spec.manifest.goal == Goal::Speed { push(Phase::WarmupBaseline, baseline); }
+        push(Phase::WarmupCandidate, candidate);
+        for n in 0..spec.repeats as u16 {
+            // Alternating order minimizes directional temperature/load bias;
+            // cold/warm resetting is an explicit host responsibility.
+            if spec.manifest.goal == Goal::Speed && n % 2 == 0 { push(Phase::Baseline(n), baseline); }
+            push(Phase::Candidate(n), candidate);
+            if spec.manifest.goal == Goal::Speed && n % 2 != 0 { push(Phase::Baseline(n), baseline); }
+        }
+        push(Phase::Soak, candidate);
+    Ok(steps)
+}
+
 pub struct Campaign {
     spec: Spec,
     approval: Digest,
@@ -71,30 +101,14 @@ impl Campaign {
         if settings.effective(spec.manifest.key, catalog, now, max_age) == Mode::Off {
             return Err(Error::Disabled);
         }
-        let mut steps = Vec::new();
-        let mut push = |phase: Phase, variant: Digest| {
-            let sequence = steps.len() as u32 + 1;
-            steps.push(Step { campaign: spec.campaign, sequence,
-                phase, variant, work: spec.work, temperature: spec.manifest.temperature });
-        };
-        let candidate = spec.manifest.key.variant;
-        let baseline = spec.manifest.baseline_variant;
-        if spec.manifest.goal == Goal::Speed { push(Phase::WarmupBaseline, baseline); }
-        push(Phase::WarmupCandidate, candidate);
-        for n in 0..spec.repeats as u16 {
-            // Alternating order minimizes directional temperature/load bias;
-            // cold/warm resetting is an explicit host responsibility.
-            if spec.manifest.goal == Goal::Speed && n % 2 == 0 { push(Phase::Baseline(n), baseline); }
-            push(Phase::Candidate(n), candidate);
-            if spec.manifest.goal == Goal::Speed && n % 2 != 0 { push(Phase::Baseline(n), baseline); }
-        }
-        push(Phase::Soak, candidate);
+        let steps=worklist(review)?;
         Ok(Self { spec, approval:review.approval, steps, next: 0, receipts: Vec::new(),
             seen: BTreeSet::new(), state: State::Ready, started_at: None, last_clock: now })
     }
     pub fn state(&self) -> State { self.state }
     pub fn spec(&self) -> Spec { self.spec }
     pub fn approval(&self) -> Digest { self.approval }
+    pub fn review(&self) -> Review { Review { spec:self.spec,approval:self.approval } }
     pub fn steps(&self) -> &[Step] { &self.steps }
     pub fn receipts(&self) -> &[Receipt] { &self.receipts }
     pub fn dispatch(&mut self, catalog: &Catalog, settings: &Settings,

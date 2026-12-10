@@ -149,6 +149,16 @@ impl Instance {
         let scope=self.f24_scope(uid,project,true).await?;
         Ok(Project{instance:self,scope,boot})
     }
+    /// Read-only history for an owned project, including retired projects.
+    /// Never converts a historical review into a current permission.
+    pub async fn f24_trial_history(&self,uid:u32,project:&ProjectId,boot:Digest,
+        review:runner::Review)->Result<Vec<trial::Record>,Error>{
+        self.f24_schema().await?;
+        let scope=self.f24_scope(uid,project,false).await?;
+        if review.spec.manifest.key.scope!=scope{return Err(Error::Scope);}
+        let journal=trial::Journal::new(self.pool.clone(),scope,boot)?;
+        Ok(journal.history(review).await?)
+    }
     /// Explicit cleanup of old trial records, also for retired projects.
     /// Scope is derived from the owner/project catalog, never from the receipt.
     pub async fn reconcile_f24_trial(&mut self,uid:u32,project:&ProjectId,boot:Digest,

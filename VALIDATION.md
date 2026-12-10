@@ -40,3 +40,5 @@ F24 propuesta SQL owner-scope SHA-256 967f8aae60e54604f4783bf268e13434f073891f11
 F24 coherencia D190 y recuperación: 4 pruebas Rust adicionales escritas, 2 existentes reforzadas, no ejecutadas; comparación de energía all-or-none, expiración warmup, catálogo Unknown, aprobación exacta. `cargo test -p ai-performance --test experiments`; `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
 
 F24 lifecycle: 3 pruebas nuevas escritas, no ejecutadas; Unknown durable y cleanup, duplicación de tickets, bloqueo de sellado incompleto. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+F24 historial offline: 2 pruebas Rust escritas, no ejecutadas; ciclo completo capacity, auditoría de blobs por hash y rechazo de replay completo/parcial antes de reserva. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.

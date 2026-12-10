@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 
 const MAX_RECORD_BYTES:usize=32*1024;
 const MAX_RECOVERY:usize=512;
+/// Explicit per-scope history bound. Never automatically delete evidence.
+pub const MAX_TRIAL_RECORDS:i64=4096;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error {Invalid,Drift,Disabled,Expired,Busy,Unauthorized,RecoveryRequired,
     Storage,Conflict,Corrupt,Uncertain,Ledger(planning::Error),Runner(runner::Error)}
@@ -107,6 +109,15 @@ pub trait Authority {
     fn finished(&mut self,record:&Record,ticket:adapter::Ticket,raw:&Raw,raw_digest:Digest)->Option<Digest>;
     fn cleanup(&mut self,record:&Record,recovery_boot:Digest,receipt:Digest)->bool;
 }
+/// Historical, read-only data. Deliberately cannot yield a runnable Campaign
+/// or an Eligible decision; an old clock/approval is not current permission.
+#[derive(Debug)]
+pub struct Archive {
+    pub review:runner::Review,
+    pub boot:Digest,
+    pub records:Vec<Record>,
+    pub raw:Vec<Raw>,
+}
 pub struct Journal {pool:SqlitePool,scope:Digest,boot:Digest}
 impl Journal {
     pub fn new(pool:SqlitePool,scope:Digest,boot:Digest)->Result<Self,Error>{
@@ -118,9 +129,17 @@ impl Journal {
         let bytes=r.bytes()?;let digest=codec::hash(&bytes);
         let mut tx=self.pool.begin().await.map_err(|_|Error::Storage)?;
         // Scope-level single unresolved trial; central daemon also gates all scopes.
-        let n=sqlx::query("INSERT INTO f24_trial_steps(scope,campaign,sequence,state,payload,digest) SELECT ?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM f24_trial_steps WHERE scope=? AND state IN (0,1,4)) ON CONFLICT(scope,campaign,sequence) DO NOTHING")
+        let n=sqlx::query("INSERT INTO f24_trial_steps(scope,campaign,sequence,state,payload,digest)
+            SELECT ?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM f24_trial_steps WHERE scope=? AND state IN (0,1,4))
+            AND (SELECT count(*) FROM f24_trial_steps WHERE scope=?) < ?
+            AND (SELECT count(*) FROM f24_trial_steps WHERE scope=? AND campaign=?) = ?
+            AND NOT EXISTS(SELECT 1 FROM f24_trial_steps WHERE scope=? AND campaign=? AND state<>2)
+            ON CONFLICT(scope,campaign,sequence) DO NOTHING")
             .bind(self.scope.as_slice()).bind(r.plan.step.campaign.as_slice()).bind(i64::from(r.plan.step.sequence))
             .bind(r.state.code()).bind(bytes).bind(digest.as_slice()).bind(self.scope.as_slice())
+            .bind(self.scope.as_slice()).bind(MAX_TRIAL_RECORDS)
+            .bind(self.scope.as_slice()).bind(r.plan.step.campaign.as_slice()).bind(i64::from(r.plan.step.sequence)-1)
+            .bind(self.scope.as_slice()).bind(r.plan.step.campaign.as_slice())
             .execute(&mut *tx).await.map_err(|_|Error::Storage)?.rows_affected();
         if n!=1{return Err(Error::Conflict);}
         tx.commit().await.map_err(|_|Error::Uncertain)
@@ -157,41 +176,104 @@ impl Journal {
         }
         Ok(out)
     }
-    /// Read a completed campaign's immutable terminal records in worklist
-    /// order. No runtime is started and no previous approval is reissued.
-    /// Caller must still resolve raw bytes in scoped CAS and authenticate them.
-    pub async fn completed(&self,campaign:&runner::Campaign)->Result<Vec<Record>,Error>{
-        if campaign.state()!=runner::State::Complete{return Err(Error::Busy);}
-        let spec=campaign.spec();
+    /// Verify a bounded ordered history prefix, without opening a runtime.
+    /// The caller supplies the original reviewed specification, not a new
+    /// opt-in. A terminal cancellation/uncertain step must be last.
+    pub async fn history(&self,review:runner::Review)->Result<Vec<Record>,Error>{
+        let spec=review.spec;
         if spec.manifest.key.scope!=self.scope{return Err(Error::Drift);}
-        let expected=campaign.steps();
+        let expected=runner::worklist(review).map_err(Error::Runner)?;
         let rows:Vec<(i64,i64,Option<Vec<u8>>,Vec<u8>)>=sqlx::query_as(
             "SELECT sequence,state,CASE WHEN length(payload)<=? THEN payload ELSE NULL END,digest
              FROM f24_trial_steps WHERE scope=? AND campaign=? ORDER BY sequence LIMIT ?")
             .bind(MAX_RECORD_BYTES as i64).bind(self.scope.as_slice()).bind(spec.campaign.as_slice())
             .bind((expected.len()+1) as i64).fetch_all(&self.pool).await.map_err(|_|Error::Storage)?;
-        if rows.len()!=expected.len(){return Err(Error::Corrupt);}
-        let mut out=Vec::with_capacity(rows.len());
+        if rows.len()>expected.len(){return Err(Error::Corrupt);}
+        let count=rows.len();
+        let mut out=Vec::with_capacity(count);
         let mut seen=BTreeSet::new();
-        for ((seq,state,bytes,digest),step) in rows.into_iter().zip(expected){
+        let mut jobs=BTreeSet::new();
+        for (i,((seq,state,bytes,digest),step)) in rows.into_iter().zip(&expected).enumerate(){
             let bytes=bytes.ok_or(Error::Corrupt)?;
             if digest.as_slice()!=codec::hash(&bytes).as_slice(){return Err(Error::Corrupt);}
             let r:Record=codec::decode("f24-trial-record",&bytes,MAX_RECORD_BYTES).map_err(|_|Error::Corrupt)?;
             r.bytes()?;
-            if seq!=i64::from(step.sequence)||state!=State::Finished.code()||r.state!=State::Finished
+            if seq!=i64::from(step.sequence)||state!=r.state.code()
+                ||(i+1<count&&r.state!=State::Finished)
                 ||r.plan.scope!=self.scope||r.plan.step!=*step||r.plan.manifest!=spec.manifest
-                ||r.plan.approval!=campaign.approval()||r.plan.catalog_revision!=spec.catalog_revision
+                ||r.plan.approval!=review.approval||r.plan.catalog_revision!=spec.catalog_revision
                 ||r.plan.settings_revision!=spec.settings_revision||r.plan.deadline>spec.deadline{
                 return Err(Error::Corrupt);
             }
             if out.first().is_some_and(|first:&Record|first.plan.boot!=r.plan.boot
-                ||first.plan.pool_snapshot!=r.plan.pool_snapshot){return Err(Error::Corrupt);}
+                ||first.plan.pool_snapshot!=r.plan.pool_snapshot)||!jobs.insert(r.plan.job){
+                return Err(Error::Corrupt);
+            }
             for d in [Some(r.reservation),r.execution,r.raw,r.cleanup].into_iter().flatten(){
                 if !seen.insert(d){return Err(Error::Corrupt);}
             }
             out.push(r);
         }
         Ok(out)
+    }
+    pub async fn completed(&self,campaign:&runner::Campaign)->Result<Vec<Record>,Error>{
+        if campaign.state()!=runner::State::Complete{return Err(Error::Busy);}
+        let records=self.history(campaign.review()).await?;
+        if records.len()!=campaign.steps().len()||records.iter().any(|r|r.state!=State::Finished){
+            return Err(Error::Corrupt);
+        }
+        Ok(records)
+    }
+    /// Read back exact raw CAS bytes for historical inspection, even after
+    /// restart. Scope authorization is enforced by the host read callback.
+    /// Never issues an approval, reconstructs a runnable campaign or claims
+    /// the old physical observations remain fresh.
+    pub async fn archive(&self,review:runner::Review,
+        mut read:impl FnMut(Digest,Digest,usize)->Option<Vec<u8>>)->Result<Archive,Error>{
+        let records=self.history(review).await?;
+        if records.len()!=runner::worklist(review).map_err(Error::Runner)?.len()
+            ||records.iter().any(|r|r.state!=State::Finished){return Err(Error::Busy);}
+        let boot=records.first().ok_or(Error::Corrupt)?.plan.boot;
+        let mut raw=Vec::with_capacity(records.len());
+        let mut bytes_total=0usize;
+        let mut samples=0usize;
+        let mut last=0;
+        let mut traces=BTreeSet::new();
+        for r in &records{
+            let digest=r.raw.ok_or(Error::Corrupt)?;
+            let remaining=(codec::MAX_BUNDLE_BYTES-64*1024).checked_sub(bytes_total).ok_or(Error::Corrupt)?;
+            let limit=remaining.min(provenance::MAX_ARTIFACT_BYTES);
+            if limit==0{return Err(Error::Corrupt);}
+            let bytes=read(self.scope,digest,limit).ok_or(Error::Storage)?;
+            if bytes.len()>limit{return Err(Error::Corrupt);}
+            bytes_total=bytes_total.checked_add(bytes.len()).ok_or(Error::Corrupt)?;
+            let v=provenance::decode_raw(&bytes,digest).map_err(|_|Error::Corrupt)?;
+            let receipt=v.receipt;
+            if receipt.step!=r.plan.step||v.actual_variant!=r.plan.step.variant
+                ||receipt.observed_at<last||receipt.observed_at>=r.plan.deadline
+                ||!super::present(receipt.trace)||receipt.elapsed_micros==0
+                ||!receipt.cleanup_confirmed||!receipt.completed||!receipt.quality_passed
+                ||(receipt.step.phase==runner::Phase::Soak&&receipt.elapsed_micros<super::MIN_SOAK_MICROS)
+                ||!traces.insert(receipt.trace){return Err(Error::Corrupt);}
+            samples=samples.checked_add(v.ttft_samples_micros.len()).ok_or(Error::Corrupt)?;
+            if samples>super::collector::MAX_TTFT_TOTAL{return Err(Error::Corrupt);}
+            last=receipt.observed_at;raw.push(v);
+        }
+        Ok(Archive{review,boot,records,raw})
+    }
+    async fn preflight(&self,campaign:&runner::Campaign,raw:&[Raw],plan:&Plan)->Result<(),Error>{
+        let records=self.history(campaign.review()).await?;
+        if records.len()!=raw.len(){return Err(Error::Conflict);}
+        for (r,v) in records.iter().zip(raw){
+            if r.state!=State::Finished||r.plan.boot!=self.boot||r.plan.pool_snapshot!=plan.pool_snapshot
+                ||r.plan.job==plan.job||r.raw!=Some(provenance::raw_digest(v).map_err(|_|Error::Corrupt)?){
+                return Err(Error::Conflict);
+            }
+        }
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM f24_trial_steps WHERE scope=?")
+            .bind(self.scope.as_slice()).fetch_one(&self.pool).await.map_err(|_|Error::Storage)?;
+        if count>=MAX_TRIAL_RECORDS{return Err(Error::Conflict);}
+        Ok(())
     }
     /// Called only at startup while the daemon holds the exclusive instance
     /// lease. Quarantine every unresolved durable record, retaining all
@@ -284,6 +366,7 @@ impl<A:Adapter> Supervisor<A>{
             ||self.campaign.steps().get(self.campaign.receipts().len())!=Some(&plan.step){return Err(Error::Drift);}
         if now>=plan.deadline{return Err(Error::Expired);}
         let reservation=plan.digest()?;let route=plan.route()?;
+        self.journal.preflight(&self.campaign,&self.raw,&plan).await?;
         if !authority.authorize(&plan,route,reservation){return Err(Error::Unauthorized);}
         ledger.reserve(plan.job,&plan.ledger_demands()).map_err(Error::Ledger)?;
         if let Err(e)=self.campaign.dispatch(catalog,settings,current,now,max_age){
