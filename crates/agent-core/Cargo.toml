@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-scheduler-lab-operator = ["scheduler-lab-notice-host", "scheduler-lab-calendar", "dep:tokio", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize"]
+scheduler-lab-operator = ["scheduler-lab-notice-host", "scheduler-lab-calendar", "dep:tokio", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:win32job"]
 scheduler-lab-os-keyring = ["scheduler-lab-operator", "dep:keyring"]
 scheduler-lab-notice-host = ["scheduler-lab-sqlite", "dep:fs2", "dep:tempfile"]
 # Isolated F16 checkpoint experiment; never enabled by the product daemon.
@@ -34,6 +34,7 @@ getrandom = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+win32job = { version = "=2.0.3", optional = true }
 keyring = { workspace = true, optional = true, features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

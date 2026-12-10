@@ -5,6 +5,11 @@ mod local_dispatch;
 #[cfg(target_os="linux")]
 #[path="bin/scheduler_probe/linux_fence.rs"]
 mod linux_fence;
+#[cfg(windows)]
+#[path="bin/scheduler_probe/windows_fence.rs"]
+mod windows_fence;
+#[path="bin/scheduler_probe/fence_evidence.rs"]
+mod fence_evidence;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]

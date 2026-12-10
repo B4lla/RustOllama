@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-109): adaptador Windows Job Objects opt-in con API segura, intención/observación durable de fencing, revisión Linux tras reinicio y bloqueo de recuperación si grupo observado vivo. Tres pruebas escritas (una ignorada), no ejecutadas.
+- [ ] F16 producto: revisión win32job/lockfile, prueba física Linux/Windows, recovery acreditada, broker/worker autenticado, proveedores, IPC, rotación y retención de claves.
+
 - [x] F16 (ADR-108): preflight del host antes de Claim y adaptador Linux cgroup v2 delegado por intento, attach antes de prompt, kill/wait/empty, rechazo de descendientes. Tres tests escritos no ejecutados.
 - [ ] F16 producto: Windows Job Objects, fencing probado en host delegado, reconciliación de crash, broker/worker autenticado, proveedores, gestión claves, IPC y compilación/lockfile.
 

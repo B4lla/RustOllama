@@ -100,6 +100,11 @@ impl Parent{
 pub(super) struct Fence{path:PathBuf,id:Identity,parent:Identity}
 impl Fence{
     pub(super) fn path(&self)->&Path{&self.path}
+    pub(super) fn evidence(&self)->Result<super::fence_evidence::Backend>{
+        self.check()?;
+        Ok(super::fence_evidence::Backend::Linux{path:self.path.clone(),dev:self.id.dev,ino:self.id.ino,
+            parent_dev:self.parent.dev,parent_ino:self.parent.ino,boot_id:boot_id()?})
+    }
     fn check(&self)->Result<()>{
         let parent=self.path.parent().ok_or("missing cgroup parent")?;
         if checked_dir(parent,self.parent.dev)?!=self.parent||checked_dir(&self.path,self.id.dev)?!=self.id{
@@ -149,6 +154,31 @@ impl Fence{
         if !self.empty()?{return Err("cgroup not empty".into());}
         self.check()?;fs::remove_dir(&self.path)?;Ok(())
     }
+}
+fn boot_id()->Result<String>{
+    let raw=read_small(Path::new("/proc/sys/kernel/random/boot_id"),128)?;
+    let id=raw.trim();
+    if id.len()!=36||!id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'){return Err("invalid boot identity".into());}
+    Ok(id.into())
+}
+/// Read-only after restart. No killing or adopting a recorded path.
+/// None is absence of reliable observation, never release evidence.
+pub(super) fn observe_record(record:&super::fence_evidence::Backend,attempt:&str)->Result<Option<bool>>{
+    use super::fence_evidence::Backend;
+    let Backend::Linux{path,dev,ino,parent_dev,parent_ino,boot_id:recorded}=record else{return Err("wrong fence backend".into());};
+    digest(attempt)?;
+    if path.file_name().and_then(|s|s.to_str())!=Some(format!("attempt-{attempt}").as_str()){return Err("fence path mismatch".into());}
+    if boot_id()?!=*recorded{return Ok(None);}
+    let parent=Parent::prepare(path.parent().ok_or("invalid fence parent")?)?;
+    if parent.id!=(Identity{dev:*parent_dev,ino:*parent_ino}){return Err("fence parent identity changed".into());}
+    match fs::symlink_metadata(path){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e.into()),Ok(_)=>{}
+    }
+    let id=checked_dir(path,*dev)?;
+    if id!=(Identity{dev:*dev,ino:*ino}){return Err("fence identity changed".into());}
+    let f=Fence{path:path.clone(),id,parent:parent.id};
+    Ok(Some(!f.empty()?))
 }
 #[cfg(test)]
 mod tests{

@@ -2,8 +2,9 @@
 //! All local operations share scheduler/result locks with serve-local.
 use super::{Root,Result,Path,Scope,File,Read,directory,private_file,error,output};
 use super::local_dispatch::{ResultRecord,result_id};
-use super::sealed_result::{Vault,KeySpec,MAX_SEALED,LEGACY_WORKER,SEALED_WORKER};
+use super::sealed_result::{Vault,KeySpec,MAX_SEALED,local_worker,fenced_worker};
 use zeroize::Zeroizing;
+use super::fence_evidence::{self,Observation};
 use crate::scheduler::{State,durable::{recovery::{RecoverySession,Action,Attempt},sqlite::SqliteCheckpointStore}};
 use serde::Serialize;
 use sha2::{Sha256,Digest};
@@ -34,7 +35,7 @@ fn validate(raw:Zeroizing<Vec<u8>>,a:&Attempt)->Result<Material>{
     Ok(Material{raw,receipt})
 }
 fn read_result(root:&Root,a:&Attempt,vault:&Vault)->Result<Option<Material>>{
-    if a.lease.worker!=vault.worker(){return Err("attempt result mode mismatch".into());}
+    if !vault.accepts_worker(&a.lease.worker){return Err("attempt result mode mismatch".into());}
     let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
     let path=root.path.join(vault.filename(&id));
     match fs::symlink_metadata(&path){
@@ -52,7 +53,7 @@ async fn attempt_history(store:&mut SqliteCheckpointStore<'_>,scope:&Scope,a:&mu
     let records=store.attempts(scope,&a.lease.job,a.lease.due_ms).await.map_err(error)?;
     let mut matches=records.iter().filter(|r|r.attempt==a.lease.attempt&&!r.baseline);
     let worker=matches.next().and_then(|r|r.worker.as_deref()).ok_or("attempt worker history unavailable")?;
-    if matches.next().is_some()||!matches!(worker,LEGACY_WORKER|SEALED_WORKER)||
+    if matches.next().is_some()||!local_worker(worker)||
         (a.retained_lease&&a.lease.worker!=worker){return Err("attempt worker history mismatch".into());}
     a.lease.worker=worker.into();Ok(())
 }
@@ -66,7 +67,8 @@ pub(super) async fn status(root:&Path,scope:Scope,results:&Path,job:&str,due:u64
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     attempt_history(&mut store,&scope,&mut a).await?;
     let m=read_result(&results,&a,&vault)?;
-    output(&serde_json::json!({"attempt":a,"result":m.as_ref().map(|m|&m.receipt),"authenticated_with_local_key":vault.sealed()&&m.is_some(),"product_identity_verified":false}))?;
+    let fence=observe_fence(&root,&a)?;
+    output(&serde_json::json!({"fence":fence,"attempt":a,"result":m.as_ref().map(|m|&m.receipt),"authenticated_with_local_key":vault.sealed()&&m.is_some(),"product_identity_verified":false}))?;
     drop(store);conn.close().await?;Ok(())
 }
 pub(super) async fn export(root:&Path,scope:Scope,results:&Path,job:&str,due:u64,expected:&str,destination:&Path,key:Option<&KeySpec>)->Result<()>{
@@ -89,6 +91,10 @@ pub(super) async fn export(root:&Path,scope:Scope,results:&Path,job:&str,due:u64
     #[cfg(unix)] File::open(parent)?.sync_all()?;
     output(&m.receipt)?;drop(store);conn.close().await?;Ok(())
 }
+fn observe_fence(root:&Root,a:&Attempt)->Result<Observation>{
+    let id=result_id(&a.binding_sha256,&a.lease,a.revision)?;
+    fence_evidence::observe(&root.path,&id)
+}
 pub(super) async fn recover(root:&Path,scope:Scope,results:&Path,job:&str,due:u64,action_name:&str,expected:Option<&str>,key:Option<&KeySpec>)->Result<()>{
     let action=action(action_name)?;
     let (root,results)=lock_pair(root,results)?;
@@ -100,6 +106,10 @@ pub(super) async fn recover(root:&Path,scope:Scope,results:&Path,job:&str,due:u6
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     attempt_history(&mut store,&scope,&mut a).await?;
     let m=read_result(&results,&a,&vault)?;
+    let fence=observe_fence(&root,&a)?;
+    if action!=Action::Quarantine&&fence==Observation::Live{return Err("known cgroup still populated; cannot release lease".into());}
+    // Missing evidence is not proof of absence. Recovery still requires
+    // independent operator confirmation, even with an empty observation.
     let result_sha=m.as_ref().map(|m|m.receipt.sha256.as_str());
     let mut q=RecoverySession::open(store,scope).await.map_err(error)?;
     if q.attempt(job,due).map_err(error)?!=a{return Err("checkpoint changed".into());}
@@ -108,7 +118,7 @@ pub(super) async fn recover(root:&Path,scope:Scope,results:&Path,job:&str,due:u6
         Some(expected)=>q.apply(job,due,action,result_sha,expected,true).await.map_err(error)?,
     };
     output(&serde_json::json!({"review":review,"applied":expected.is_some(),"result":m.as_ref().map(|m|&m.receipt),
-        "authenticated_with_local_key":vault.sealed()&&m.is_some(),"physical_release_verified_by_program":false}))?;
+        "authenticated_with_local_key":vault.sealed()&&m.is_some(),"fence":fence,"fenced_worker":fenced_worker(&a.lease.worker),"physical_release_verified_by_program":false}))?;
     drop(q);conn.close().await?;Ok(())
 }
 #[cfg(test)]

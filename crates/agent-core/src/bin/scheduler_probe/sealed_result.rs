@@ -13,6 +13,10 @@ pub(super) const MAX_PLAIN:u64=6*1024*1024;
 pub(super) const MAX_SEALED:u64=MAX_PLAIN+8+24+16;
 pub(super) const SEALED_WORKER:&str="local-probe-sealed";
 pub(super) const LEGACY_WORKER:&str="local-probe";
+pub(super) const FENCED_WORKER:&str="local-probe-fenced";
+pub(super) const FENCED_SEALED_WORKER:&str="local-probe-fenced-sealed";
+pub(super) fn fenced_worker(worker:&str)->bool{matches!(worker,FENCED_WORKER|FENCED_SEALED_WORKER)}
+pub(super) fn local_worker(worker:&str)->bool{matches!(worker,LEGACY_WORKER|SEALED_WORKER|FENCED_WORKER|FENCED_SEALED_WORKER)}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct KeySpec{
@@ -146,6 +150,8 @@ impl Vault{
         }
     }
     pub(super) fn worker(&self)->&'static str{if self.key.is_some(){SEALED_WORKER}else{LEGACY_WORKER}}
+    pub(super) fn worker_for(&self,fenced:bool)->&'static str{match (fenced,self.sealed()){(true,true)=>FENCED_SEALED_WORKER,(true,false)=>FENCED_WORKER,(false,_)=>self.worker()}}
+    pub(super) fn accepts_worker(&self,worker:&str)->bool{worker==self.worker_for(fenced_worker(worker))}
     pub(super) fn sealed(&self)->bool{self.key.is_some()}
     pub(super) fn filename(&self,id:&str)->String{
         format!("{id}.{}",if self.sealed(){"sealed"}else{"json"})

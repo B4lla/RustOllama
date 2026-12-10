@@ -8,6 +8,7 @@ use serde::{Deserialize,Serialize};
 use sqlx::Connection;
 use super::service_control::{self,Session,Stage,Stop,Signals};
 use super::sealed_result::{Vault,KeySpec};
+use super::fence_evidence::{self,Backend};
 use zeroize::Zeroizing;
 use std::sync::{Arc,atomic::AtomicBool};
 use sha2::{Digest,Sha256};
@@ -31,6 +32,9 @@ struct Config{
     #[cfg(target_os="linux")]
     #[serde(default)]
     cgroup_parent:Option<PathBuf>,
+    #[cfg(windows)]
+    #[serde(default)]
+    windows_job:bool,
     #[cfg(windows)]
     #[serde(default)]
     windows_notice:Option<super::windows_notice::NoticeConfig>,
@@ -128,14 +132,14 @@ fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<
     Ok(ResultRecord{lease:message.lease.clone(),revision:message.revision,text,prompt_tokens:p,completion_tokens:c,total_tokens:t,finish})
 }
 struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf,
-    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Vault,
+    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Vault,scheduler_root:PathBuf,
     #[cfg(target_os="linux")]
     fence:Option<super::linux_fence::Parent>,
 }
 impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
         let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
-        if r.lease.worker!=self.vault.worker(){return Err("result worker mode mismatch".into());}
+        if !self.vault.accepts_worker(&r.lease.worker){return Err("result worker mode mismatch".into());}
         let raw=Zeroizing::new(serde_json::to_vec(r)?);
         if raw.len() as u64>MAX_OUTPUT*6{return Err("result cap".into());}
         let mut count=0;for f in std::fs::read_dir(&self.results)?{
@@ -176,11 +180,18 @@ impl Local{
         for name in ["PATH","SystemRoot","WINDIR","TEMP","TMP","TMPDIR","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES"]{
             if let Some(value)=std::env::var_os(name){cmd.env(name,value);}
         }
+        let attempt_id=result_id(&c.binding_sha256,&m.lease,m.revision)?;
+        #[cfg(windows)]
+        let mut windows_fence=if c.windows_job{
+            let f=super::windows_fence::Fence::create()?;
+            fence_evidence::prepare(&self.scheduler_root,&attempt_id,Backend::Windows)?;
+            Some(f)
+        }else{None};
         #[cfg(target_os="linux")]
         let fence=match &self.fence{
             Some(parent)=>{
-                let id=result_id(&c.binding_sha256,&m.lease,m.revision)?;
-                let f=parent.create(&id)?;
+                let f=parent.create(&attempt_id)?;
+                fence_evidence::prepare(&self.scheduler_root,&attempt_id,f.evidence()?)?;
                 // Paths/attempt identity only. The group is never adopted
                 // automatically after a crash.
                 output(&serde_json::json!({"state":"fence_prepared","lease":m.lease,"cgroup":f.path()}))?;
@@ -210,7 +221,16 @@ impl Local{
                 return Err("cgroup attach failed; execution quarantined".into());
             }
         }
+        #[cfg(windows)]
+        if let Some(f)=&windows_fence{
+            if f.attach(&child).is_err(){
+                drop(windows_fence.take());
+                let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
+                return Err("Windows job attach failed; execution quarantined".into());
+            }
+        }
         let (Some(mut input),Some(output))=(child.stdin.take(),child.stdout.take()) else{
+            #[cfg(windows)] drop(windows_fence.take());
             #[cfg(target_os="linux")]
             if let Some(f)=&fence{let _=f.kill();}
             let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
@@ -235,6 +255,7 @@ impl Local{
         let status=match result{
             Some(Ok(Ok(s)))=>s,
             _=>{
+                #[cfg(windows)] drop(windows_fence.take());
                 #[cfg(target_os="linux")]
                 if let Some(f)=&fence{let _=f.kill();}
                 let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
@@ -252,6 +273,16 @@ impl Local{
                 return Err("unexpected descendants after probe exit".into());
             }
             f.remove_empty()?;
+            fence_evidence::record_empty(&self.scheduler_root,&attempt_id)?;
+        }
+        #[cfg(windows)]
+        if let Some(f)=windows_fence.take(){
+            if !f.empty()?{
+                drop(f); // kill-on-close; no proof of completed termination
+                return Err("unexpected Windows job descendants; execution quarantined".into());
+            }
+            drop(f);
+            fence_evidence::record_empty(&self.scheduler_root,&attempt_id)?;
         }
         // Existing llama-probe success means its own stop/reap and key cleanup
         // succeeded. Not proof against arbitrary descendants or hostile binary.
@@ -273,6 +304,8 @@ impl Executor for Local{
         if let Some(path)=&self.c.cgroup_parent{
             super::linux_fence::Parent::prepare(path).map_err(|_|DispatchError::Unavailable)?;
         }
+        #[cfg(windows)]
+        if self.c.windows_job{super::windows_fence::Fence::create().map_err(|_|DispatchError::Unavailable)?;}
         Ok(())
     }
     async fn execute(&mut self,message:ResolvedMessage,max_tokens:u64,runtime_ms:u64)->Execution{
@@ -321,7 +354,14 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         None=>message_store(&root,&msg)?,
     };
     let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
-    let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:vault.worker().into()};
+    let fenced=cfg!(windows)&&{
+        #[cfg(windows)]{c.windows_job}
+        #[cfg(not(windows))]{false}
+    }||cfg!(target_os="linux")&&{
+        #[cfg(target_os="linux")]{fence.is_some()}
+        #[cfg(not(target_os="linux"))]{false}
+    };
+    let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:vault.worker_for(fenced).into()};
     let max_runs=c.max_runs;
     #[cfg(windows)]
     let mut notice=match &c.windows_notice{
@@ -336,7 +376,7 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     #[cfg(any(windows,target_os="linux"))]
     if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone(),
-        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault,
+        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault,scheduler_root:root.path.clone(),
         #[cfg(target_os="linux")]
         fence,
     };
