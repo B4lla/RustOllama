@@ -139,6 +139,20 @@ impl Shell {
         let k = &event.keystroke;
         let m = k.modifiers;
         let Some(key) = keyboard(&k.key, k.key_char.as_deref(), m.shift, m.control || m.platform, m.alt) else { return; };
+        if let Some(token)=self.model.workspace_draft_token(){
+            let handled=match key{
+                Key::Copy|Key::Cut=>{
+                    if let Some(text)=self.model.workspace_draft_selection(token){
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if key==Key::Cut{self.model.workspace_draft_key(token,Key::Cut)}else{true}
+                    }else{false}
+                }
+                Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.workspace_draft_key(token,Key::Paste(&text))),
+                _=>self.model.workspace_draft_key(token,key),
+            };
+            if handled{cx.stop_propagation();cx.notify();}
+            return;
+        }
         if let Some(token)=self.model.explorer_token(){
             let handled=match key{
                 Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.explorer_key(token,Key::Paste(&text))),
@@ -925,6 +939,11 @@ impl Render for Shell {
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.workspace_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
             .children(self.model.workspace_summary().into_iter().map(|line| div().child(line)))
+            .children(self.model.workspace_draft_token().is_some().then(||div().id("workspace-draft-input").track_focus(&self.editor_focus)
+                .tab_index(0).p(px(SPACE_SMALL)).bg(rgb(palette.control))
+                .child(locale.text(Text::WorkspaceInput)).child(self.model.workspace_draft_input())
+                .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                .on_key_down(cx.listener(Self::editor_key))))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.git_capture_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
             .children(self.model.git_capture_summary().into_iter().map(|line| div().child(line)))

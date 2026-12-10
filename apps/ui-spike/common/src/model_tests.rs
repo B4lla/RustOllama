@@ -3499,3 +3499,36 @@
         assert!(model.explorer_token().is_some());
         Ok(())
     }
+
+
+    #[test]
+    fn workspace_draft_participates_in_window_close_and_is_not_checkpointed()->io::Result<()>{
+        let t=tempfile::tempdir()?;let fixture=t.path().join("fixture");let source=t.path().join("source");
+        let control=t.path().join("control");let session=t.path().join("session");
+        for dir in [&fixture,&source,&control,&session]{fs::create_dir(dir)?;}
+        fs::write(fixture.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(source.join("a.txt"),"original")?;
+        let mut m=Model::new(fixture)?;m.attach_session(&session)?;m.workspace_view.configure(source,control);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        let get=|m:&Model,id|m.workspace_controls().into_iter().find(|s|s.id==id)
+            .and_then(|s|s.action).ok_or_else(||invalid("workspace control"));
+        assert!(m.dispatch(get(&m,"workspace-open")?));
+        assert!(m.dispatch(get(&m,"workspace-load")?));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace request"))?;assert!(m.complete_workspace(req.run()));
+        let action=m.presentation_display().rows[0].action.ok_or_else(||invalid("entry"))?;
+        assert!(m.dispatch(action));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace request"))?;assert!(m.complete_workspace(req.run()));
+        assert!(m.dispatch(get(&m,"workspace-begin-draft")?));
+        let token=m.workspace_draft_token().ok_or_else(||invalid("draft token"))?;
+        assert!(m.workspace_draft_key(token,Key::Insert("modified "),));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.dispatch(Action::SaveSession));assert_eq!(m.session_status,Text::WorkspaceSessionBlocked);
+        assert!(!m.request_window_close());assert!(m.close_review_summary().contains("Unsaved workspace draft"));
+        let confirm=m.close_confirm_action().ok_or_else(||invalid("close confirmation"))?;
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        assert!(m.dispatch(get(&m,"workspace-open")?));
+        assert!(m.workspace_draft_token().is_some());
+        assert!(!matches!(confirm,Action::ConfirmClose(id) if m.confirm_window_close(id)));
+        let child=m.fork_window()?;assert!(!child.workspace_view.dirty_state().1);
+        Ok(())
+    }

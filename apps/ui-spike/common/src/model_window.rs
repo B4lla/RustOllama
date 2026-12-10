@@ -71,7 +71,8 @@ impl Model {
         if !window && (targets.is_empty() || (matches!(scope, CloseScope::Discard(_)) && dirty == 0)) { return None; }
         Some(CloseSnapshot { panel:self.display.panel, active, tabs, targets, dirty,
             composer:window.then(|| (self.composer.revision(), self.composer.has_draft())),
-            studio:window.then(|| (self.studio.revision, self.studio.any_dirty())) })
+            studio:window.then(|| (self.studio.revision, self.studio.any_dirty())),
+            workspace:window.then(||self.workspace_view.dirty_state()) })
     }
     pub fn close_request_action(&self, scope: CloseScope) -> Option<Action> {
         self.close_snapshot(scope)?;
@@ -92,7 +93,8 @@ impl Model {
         self.composition_cancel();
         let Some(snapshot) = self.close_snapshot(CloseScope::Window) else { return false; };
         if snapshot.dirty == 0 && !snapshot.composer.is_some_and(|(_,dirty)| dirty)
-            && !snapshot.studio.is_some_and(|(_,dirty)| dirty) {
+            && !snapshot.studio.is_some_and(|(_,dirty)| dirty)
+            && !snapshot.workspace.is_some_and(|(_,dirty)| dirty) {
             self.close_review = None;
             return true;
         }
@@ -128,8 +130,10 @@ impl Model {
             r.snapshot.targets.len(),self.text(Text::CloseDirty),r.snapshot.dirty);
         if r.snapshot.composer.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseChatDraft))); }
         if r.snapshot.studio.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseSkillDrafts))); }
+        if r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::WorkspaceUnsaved))); }
         if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,dirty)| dirty)
-            || r.snapshot.studio.is_some_and(|(_,dirty)| dirty) {
+            || r.snapshot.studio.is_some_and(|(_,dirty)| dirty)
+            || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) {
             summary.push_str(&format!(" · {}",self.text(Text::CloseLoss)));
         }
         summary

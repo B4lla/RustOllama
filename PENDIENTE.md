@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 borrador workspace en memoria: Buffer existente 64 KiB, edición por teclado, selección/clipboard y undo/redo, hash baseline/borrador, revisión de intervalo, original/borrador paginados, comprobación externa hash por worker sin escritura, conservación al navegar, descarte confirmado, guardas cierre/checkpoint. Seis tests escritos, no ejecutados.
+- [ ] **Residual workspace editable:** UI de edición multilinea nativa/IME/puntero, multiarchivo, CAS y checkpoint/rollback autorizados, cierre OS Floem, pruebas Windows y GPUI/Floem. No persistencia de borradores ni mutación del archivo original.
+
 - [x] F00a/F04 visor nativo de workspace real de confianza: apertura explícita, listado/lectura mediante ai-workspace, lock cooperativo externo por operación, paginación, navegación padre/raíz, preview UTF-8 por bytes escapados con hash y límites, cancelación y separación de fixtures. Siete tests escritos, no ejecutados.
 - [ ] **Residual workspace nativo:** pruebas GPUI/Floem y Windows, validación lock/paths, identidad y permisos de producto, buffers editables y escritura CAS/recuperación autorizadas. F04 no es sandbox, F00a/ADR-001 abiertos.
 

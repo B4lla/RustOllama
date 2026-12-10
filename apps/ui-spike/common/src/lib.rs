@@ -12,6 +12,7 @@ mod diagnostic_view;
 mod diagnostic_queue;
 mod git_capture;
 mod workspace_view;
+mod workspace_draft;
 pub use workspace_view::{WorkspaceCommand, WorkspaceRequest, WorkspaceCompletion};
 pub use git_capture::{GitCaptureCommand, GitCaptureRequest, GitCaptureCompletion, GitCaptureFilter};
 pub use diagnostic_queue::{DiagnosticRequest, DiagnosticCompletion};
@@ -232,6 +233,7 @@ struct CloseSnapshot {
     dirty: usize,
     composer: Option<(u64, bool)>,
     studio: Option<(u64, bool)>,
+    workspace: Option<(u64, bool)>,
 }
 struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 
@@ -485,6 +487,21 @@ impl Model {
     }
     pub fn workspace_summary(&self) -> Vec<String> {
         if self.workspace_active() { self.workspace_view.summary(self.locale()) } else { Vec::new() }
+    }
+    pub fn workspace_draft_token(&self) -> Option<u64> {
+        if self.workspace_active() { self.workspace_view.draft_token() } else { None }
+    }
+    pub fn workspace_draft_input(&self) -> String {
+        if self.workspace_draft_token().is_none(){return String::new();}
+        self.workspace_view.draft_input()
+    }
+    pub fn workspace_draft_selection(&self, revision:u64) -> Option<String> {
+        if self.workspace_draft_token()!=Some(revision){return None;}
+        self.workspace_view.draft_selection(revision)
+    }
+    pub fn workspace_draft_key(&mut self, revision:u64, key:Key<'_>) -> bool {
+        if self.workspace_draft_token()!=Some(revision){return false;}
+        let locale=self.locale();self.workspace_view.draft_key(revision,key,locale)
     }
     pub fn workspace_ready(&self) -> bool { self.workspace_view.ready() }
     pub fn take_workspace(&mut self) -> Option<WorkspaceRequest> { self.workspace_view.take() }

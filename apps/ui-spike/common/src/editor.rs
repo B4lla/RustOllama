@@ -37,7 +37,7 @@ impl ExternalObservation {
 
 // One contiguous replacement per side, derived using character-safe
 // common prefix/suffix. Conservative, not a general three-way merge.
-fn changed_span<'a>(base:&str,other:&'a str)->(Range<usize>,&'a str){
+pub(crate) fn changed_span<'a>(base:&str,other:&'a str)->(Range<usize>,&'a str){
     let prefix=base.chars().zip(other.chars()).take_while(|(a,b)|a==b)
         .map(|(c,_)|c.len_utf8()).sum::<usize>();
     let suffix=base[prefix..].chars().rev().zip(other[prefix..].chars().rev())
@@ -81,7 +81,7 @@ pub(crate) fn classify(bytes: Vec<u8>) -> Loaded {
         _ => Loaded::Unsupported,
     }
 }
-fn supported(text: &str) -> bool {
+pub(crate) fn supported(text: &str) -> bool {
     text.len() <= MAX_BUFFER_BYTES
         && text.split_inclusive('\n').all(|line| line.len() <= MAX_LINE_BYTES)
         && !text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
@@ -124,7 +124,7 @@ pub(crate) struct Buffer {
     lines:LineMap,
 }
 impl Buffer {
-    fn new(text: String) -> Self {
+    pub(crate) fn new(text: String) -> Self {
         let lines=LineMap::build(&text);
         Self { original: text.clone(), text, undo: Vec::new(), redo: Vec::new(),lines }
     }
@@ -134,12 +134,13 @@ impl Buffer {
     pub fn line_number(&self,head:usize)->usize{self.lines.number(head)}
     pub fn visible_line(&self,line:usize)->Option<(usize,&str)>{self.lines.visible(&self.text,line)}
     fn reindex(&mut self){self.lines=LineMap::build(&self.text);}
-    fn dirty(&self) -> bool { self.text != self.original }
+    pub(crate) fn dirty(&self) -> bool { self.text != self.original }
+    pub(crate) fn original(&self) -> &str { &self.original }
     fn push(stack: &mut Vec<String>, text: String) {
         if stack.len() == MAX_HISTORY { stack.remove(0); }
         stack.push(text);
     }
-    fn replace(&mut self, range: Range<usize>, text: &str) -> Result<bool, EditError> {
+    pub(crate) fn replace(&mut self, range: Range<usize>, text: &str) -> Result<bool, EditError> {
         if range.start > range.end || range.end > self.text.len()
             || !self.text.is_char_boundary(range.start) || !self.text.is_char_boundary(range.end) {
             return Err(EditError::InvalidRange);
@@ -191,7 +192,7 @@ impl Buffer {
         if self.text.is_empty() || self.text.ends_with('\n') { "// UI spike edit\n" }
         else { "\n// UI spike edit\n" }
     }
-    fn can(&self, command: EditCommand) -> bool {
+    pub(crate) fn can(&self, command: EditCommand) -> bool {
         match command {
             EditCommand::Comment => self.text.len() + self.comment().len() <= MAX_BUFFER_BYTES,
             EditCommand::Undo => !self.undo.is_empty(),
@@ -199,7 +200,7 @@ impl Buffer {
             EditCommand::Discard => self.dirty(),
         }
     }
-    fn edit(&mut self, command: EditCommand) -> Result<bool, EditError> {
+    pub(crate) fn edit(&mut self, command: EditCommand) -> Result<bool, EditError> {
         match command {
             EditCommand::Comment => {
                 let end = self.text.len();
