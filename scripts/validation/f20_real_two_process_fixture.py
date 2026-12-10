@@ -128,6 +128,8 @@ def run_case(root, args, blocker):
     if blocker:
         if result.returncode == 0 or result.stdout or "stream_complete" in stderr:
             raise RuntimeError("an incompatible layer plan admitted generation")
+        if "reviewed layer split was not observed" not in stderr:
+            raise RuntimeError(f"wrong-layer case failed for an unrelated reason: {stderr}")
     else:
         if result.returncode != 0:
             raise RuntimeError(stderr)

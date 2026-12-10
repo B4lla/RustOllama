@@ -100,7 +100,7 @@ generación; se usa una clave efímera local para el servidor HTTP.
 
 ## Ejecución y diagnóstico
 
-Primero conciliar `Cargo.lock` con el workspace. Después:
+Desde la raíz del workspace, usar el lockfile versionado:
 
 ```sh
 cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-lab-runner --bin llama-probe
@@ -167,7 +167,10 @@ PYTHONPATH="$LLAMA_SOURCE/gguf-py" python3 scripts/validation/f20_real_two_proce
 Requiere Python 3.11+ y NumPy; no descarga modelos. Aserciones: una capa local
 y otra RPC observadas, cuatro tokens de texto sintético idénticos a la
 referencia, payload en ambas direcciones, recibo de cierre y puertos cerrados.
-Un reparto incompatible debe rechazarse sin salida ni generación.
+Un reparto incompatible debe rechazarse sin salida y con el diagnóstico
+específico de colocación, no por un fallo ajeno. El job `Native CPU RPC
+two-process fixture` ejecuta esta misma prueba en Ubuntu: compila desde el
+commit upstream fijado y no descarga pesos. No acredita uso de OpenSSH ni LAN.
 El runner desactiva el ajuste automático (`--fit off`): la versión fijada
 puede emitir un mapa preliminar de ajuste de memoria antes del mapa real;
 no se usa ese mapa preliminar como autorización para enviar el prompt.
