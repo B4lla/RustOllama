@@ -56,3 +56,11 @@ cargo test -p ai-performance --test experiment_strategy_state
 ```sh
 cargo test --locked -p ai-performance --test experiment_campaign_registry
 ```
+
+## Catálogo, planificación y proyección
+
+`campaign::integration` introduce catálogo revisionado por key exacta, flags Off/TrialOnly/ReviewedUse (por defecto Off, invalidación por cambios de catálogo, expiración o soporte), y Scheduler que **reutiliza** `planning::Ledger` de F21. Reserva antes de admitir en Registry; rechazo sin efecto libera contabilidad; error ambiguo conserva reservas y obliga a reconciliar. Cierre sólo tras recibo de liberación física y restauración de configuración estable. No hay doble calculador de memoria ni dispatch real. El host debe reconstruir el ledger y autenticar reservas/recibos al reabrir; no crear schedulers en paralelo sobre pools compartidos. Settings es memoria, no persistencia; la proyección por scope y paginación es un modelo de datos para Workbench, no un panel nativo conectado.
+
+`campaign::runner` crea una lista acotada warmup/A-B alternado/soak, separada para Speed y Capacity, correlaciona un único paso en vuelo, verifica revisión y configuración antes de cada dispatch lógico, detiene ante fallo o incertidumbre y nunca repite un paso incierto. El host debe realizar los resets cold/warm, reservar recursos y autenticar los recibos; runner no ejecuta ni convierte recibos en mediciones F24 automáticamente. Mantener tiempo de control y duraciones de medición separados; los campos now/expiry usan el reloj del host.
+
+9 tests adicionales escritos en experiment_campaign_registry, sin ejecución. Sin dependencias ni SQL nuevos. Pendiente adaptadores físicos, persistencia real, consumidores daemon/Workbench, evidencias autenticadas y gates F21/F23.

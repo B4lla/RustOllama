@@ -199,3 +199,153 @@ fn journal_discard_is_terminal_and_replay_rejects_corruption() -> Result<(),Stri
     assert!(matches!(r::Registry::open(store),Err(r::Error::Corrupt)));
     Ok(())
 }
+
+use ai_performance::experiments::campaign::{integration as i, runner as w};
+use ai_performance::planning as pl;
+
+fn catalog(m: Manifest) -> Result<i::Catalog,String> {
+    i::Catalog::new(1,vec![support(m)]).map_err(|e|format!("{e:?}"))
+}
+fn settings(m: Manifest,c:&i::Catalog,mode:i::Mode) -> Result<i::Settings,String> {
+    let mut s=i::Settings::default();
+    s.update(0,i::Setting {key:m.key,mode,catalog_revision:c.revision(),review:d(80),
+        expires_at:120},c,100,20).map_err(|e|format!("{e:?}"))?;
+    Ok(s)
+}
+fn ledger() -> Result<pl::Ledger,String> {
+    pl::Ledger::new(&[pl::Pool{id:1,node:1,kind:pl::PoolKind::HostRam,budget:100,
+        os_reserve:10,margin:10}],pl::Limits{pools:1,demands:4,candidates:4,jobs:8})
+        .map_err(|e|format!("{e:?}"))
+}
+fn plan(m:Manifest,attempt:u8,job:u64,settings_revision:u64)->i::ReservationPlan {
+    i::ReservationPlan {review:i::ReservationReview{attempt:d(attempt),key:m.key,
+        catalog_revision:1,settings_revision,pool_snapshot:d(81),plan:d(82),
+        scheduler_receipt:d(attempt+10),job,expires_at:112},
+        demands:vec![pl::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
+}
+#[test]
+fn catalog_and_flags_are_exact_and_default_off() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let mut c=catalog(m)?;
+    let s=settings(m,&c,i::Mode::ReviewedUse)?;
+    assert_eq!(i::Settings::default().effective(m.key,&c,100,20),i::Mode::Off);
+    assert_eq!(s.effective(m.key,&c,100,20),i::Mode::ReviewedUse);
+    let mut key=m.key;key.driver=d(99);
+    assert_eq!(s.effective(key,&c,100,20),i::Mode::Off);
+    assert_eq!(s.effective(m.key,&c,116,20),i::Mode::Off);
+    c.replace(1,i::Catalog::new(2,vec![support(m)]).map_err(|e|format!("{e:?}"))?)
+        .map_err(|e|format!("{e:?}"))?;
+    assert_eq!(s.effective(m.key,&c,100,20),i::Mode::Off);
+    Ok(())
+}
+#[test]
+fn upstream_only_is_trial_not_activation() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let mut u=support(m);u.support=Support::UpstreamOnly;u.physical=d(0);
+    let c=i::Catalog::new(1,vec![u]).map_err(|e|format!("{e:?}"))?;
+    assert!(settings(m,&c,i::Mode::ReviewedUse).is_err());
+    let s=settings(m,&c,i::Mode::TrialOnly)?;
+    assert_eq!(s.effective(m.key,&c,100,20),i::Mode::TrialOnly);
+    Ok(())
+}
+#[test]
+fn scheduler_reserves_real_f21_ledger_and_releases_only_after_cleanup() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let mut s=settings(m,&c,i::Mode::ReviewedUse)?;
+    let mut reg=r::Registry::open(Memory::default()).map_err(|e|format!("{e:?}"))?;
+    reg.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).map_err(|e|format!("{e:?}"))?;
+    let mut sched=i::Scheduler::new(reg,ledger()?,d(81)).map_err(|e|format!("{e:?}"))?;
+    let p=plan(m,60,1,s.revision());
+    sched.admit(&c,&s,m,review(m,60,61),&p,100,20).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(sched.available(1),Ok(30));
+    s.update(1,i::Setting{key:m.key,mode:i::Mode::Off,catalog_revision:1,review:d(83),
+        expires_at:120},&c,100,20).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(sched.invalidated(&c,&s,100,20),Ok(vec![d(60)]));
+    sched.stop(d(60)).map_err(|e|format!("{e:?}"))?;
+    let mut clean=i::Cleanup{attempt:d(60),job:1,pool_snapshot:d(81),stable_config:m.stable_config,
+        receipt:d(84),physical_released:false};
+    assert_eq!(sched.confirm_cleanup(clean),Err(i::Error::Invalid));
+    assert_eq!(sched.available(1),Ok(30));
+    clean.physical_released=true;
+    sched.confirm_cleanup(clean).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(sched.available(1),Ok(80));
+    Ok(())
+}
+#[test]
+fn scheduler_rejects_insufficient_memory_without_journal_admit() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+    let mut reg=r::Registry::open(Memory::default()).map_err(|e|format!("{e:?}"))?;
+    reg.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).map_err(|e|format!("{e:?}"))?;
+    let mut sched=i::Scheduler::new(reg,ledger()?,d(81)).map_err(|e|format!("{e:?}"))?;
+    let mut p=plan(m,60,1,s.revision());p.demands[0].weights=90;
+    assert_eq!(sched.admit(&c,&s,m,review(m,60,61),&p,100,20),
+        Err(i::Error::Ledger(pl::Error::Insufficient)));
+    assert_eq!(sched.entries().map_err(|e|format!("{e:?}"))?[0].state,State::AwaitingReview);
+    assert_eq!(sched.available(1),Ok(80));
+    Ok(())
+}
+#[test]
+fn scheduler_deterministic_rejection_releases_accounting() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+    let mut reg=r::Registry::open(Memory::default()).map_err(|e|format!("{e:?}"))?;
+    reg.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).map_err(|e|format!("{e:?}"))?;
+    let mut sched=i::Scheduler::new(reg,ledger()?,d(81)).map_err(|e|format!("{e:?}"))?;
+    let p=plan(m,60,1,s.revision());let mut bad=review(m,60,61);bad.evidence=d(99);
+    assert_eq!(sched.admit(&c,&s,m,bad,&p,100,20),Err(i::Error::Journal(r::Error::Drift)));
+    assert_eq!(sched.available(1),Ok(80));
+    assert_eq!(sched.admit(&c,&s,m,review(m,60,61),&p,100,20),Err(i::Error::Duplicate));
+    Ok(())
+}
+#[test]
+fn rows_filter_scope_and_do_not_mix_capacity_with_speed() -> Result<(),String> {
+    let m=manifest(Goal::Capacity);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+    let mut reg=r::Registry::open(Memory::default()).map_err(|e|format!("{e:?}"))?;
+    reg.register_capacity(d(60),capacity(m,shortfall(m),&runs()).map_err(|e|format!("{e:?}"))?)
+        .map_err(|e|format!("{e:?}"))?;
+    let entries=reg.entries().map_err(|e|format!("{e:?}"))?;
+    let rows=i::rows(entries,&c,&s,m.key.scope,100,20,0,10).map_err(|e|format!("{e:?}"))?;
+    assert!(matches!(rows[0].metrics,i::Metrics::Capacity{missing_local_bytes:20,..}));
+    assert!(i::rows(entries,&c,&s,d(99),100,20,0,10).map_err(|e|format!("{e:?}"))?.is_empty());
+    Ok(())
+}
+fn campaign(m:Manifest,c:&i::Catalog,s:&i::Settings)->Result<w::Campaign,String>{
+    let spec=w::Spec{campaign:d(90),manifest:m,repeats:5,work:d(91),
+        catalog_revision:c.revision(),settings_revision:s.revision(),deadline:115};
+    w::Campaign::new(spec,w::Review{spec,approval:d(92)},c,s,100,20).map_err(|e|format!("{e:?}"))
+}
+#[test]
+fn worklist_alternates_and_capacity_never_fabricates_baseline() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let r=campaign(m,&c,&s)?;
+    assert_eq!(r.steps().len(),13);
+    assert_eq!(r.steps()[2].phase,w::Phase::Baseline(0));
+    assert_eq!(r.steps()[4].phase,w::Phase::Candidate(1));
+    let m=manifest(Goal::Capacity);let r=campaign(m,&c,&s)?;
+    assert_eq!(r.steps().len(),7);
+    assert!(!r.steps().iter().any(|s|matches!(s.phase,w::Phase::Baseline(_)|w::Phase::WarmupBaseline)));
+    Ok(())
+}
+#[test]
+fn worklist_uncertain_cleanup_blocks_replay_and_reconciles() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut run=campaign(m,&c,&s)?;
+    let step=run.dispatch(&c,&s,m,100,20).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(run.dispatch(&c,&s,m,100,20),Err(w::Error::WrongState));
+    let receipt=w::Receipt{step,trace:d(93),observed_at:101,elapsed_micros:100,
+        completed:true,quality_passed:true,cleanup_confirmed:false};
+    assert_eq!(run.finish(receipt,101),Err(w::Error::Unconfirmed));
+    assert_eq!(run.state(),w::State::Unknown);
+    run.reconcile(step,d(94)).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(run.state(),w::State::Cancelled);
+    Ok(())
+}
+#[test]
+fn worklist_rejects_wrong_step_and_stops_on_failed_quality() -> Result<(),String> {
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut run=campaign(m,&c,&s)?;
+    let step=run.dispatch(&c,&s,m,100,20).map_err(|e|format!("{e:?}"))?;
+    let mut receipt=w::Receipt{step,trace:d(93),observed_at:101,elapsed_micros:100,
+        completed:true,quality_passed:false,cleanup_confirmed:true};
+    receipt.step.sequence+=1;
+    assert_eq!(run.finish(receipt,101),Err(w::Error::Drift));
+    receipt.step=step;run.finish(receipt,101).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(run.state(),w::State::Failed);
+    Ok(())
+}

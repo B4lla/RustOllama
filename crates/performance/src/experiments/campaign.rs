@@ -394,3 +394,8 @@ impl Gate {
 pub mod capacity;
 /// Versioned append-only registry and reviewed one-shot admission.
 pub mod registry;
+
+/// F21 ledger, exact compatibility/settings and Workbench projection.
+pub mod integration;
+/// Bounded campaign worklist and step correlation.
+pub mod runner;
