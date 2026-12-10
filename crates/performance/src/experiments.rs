@@ -220,3 +220,6 @@ pub fn evaluate(
         },
     })
 }
+
+/// Reviewable repeated experiment campaigns and explicit rollback gate.
+pub mod campaign;
