@@ -1,6 +1,8 @@
 //! F11c: generated artifact preview lifecycle, sharing the existing Pool.
 //! This is an offline contract, NOT an HTML sandbox, browser or IPC server.
 //! Host must verify identity, content, process and actual isolation.
+pub mod controls;
+pub mod export;
 use super::{Error,Hash,Pool,Mode,Open,Launch,Ready,Phase,Audience,valid};
 use crate::{Scope,Action,Request,Policy,Decision,Approval};
 use sha2::{Digest,Sha256};
@@ -34,11 +36,14 @@ pub struct Manifest{pub entry:String,pub files:Vec<File>}
 impl Manifest{
     pub fn fingerprint(&self)->Result<Hash,Error>{
         if self.files.is_empty()||self.files.len()>MAX_FILES||!path(&self.entry){return Err(Error::Limit);}
-        let mut names=BTreeSet::new();let mut total=0u64;let mut previous=None;
+        let mut names=BTreeSet::new();let mut prefixes=std::collections::BTreeMap::new();let mut total=0u64;let mut previous=None;
         for f in &self.files{
             if !path(&f.path)||!f.path.ends_with(f.kind.suffix())||!valid(f.digest)
                 ||f.bytes==0||f.bytes>MAX_FILE as u64||previous.is_some_and(|p:&str|p>=f.path.as_str())
                 ||!names.insert(f.path.to_ascii_lowercase()){return Err(Error::Invalid);}
+            for prefix in f.path.match_indices('/').map(|(i,_)|&f.path[..i]){
+                if prefixes.insert(prefix.to_ascii_lowercase(),prefix).is_some_and(|old|old!=prefix){return Err(Error::Invalid);}
+            }
             previous=Some(f.path.as_str());total=total.checked_add(f.bytes).ok_or(Error::Limit)?;
         }
         if total>MAX_BYTES as u64{return Err(Error::Limit);}
@@ -112,14 +117,14 @@ pub struct Exit{
 }
 /// Sidecar borrows the same browser Pool for all effects; it cannot start
 /// an independent host or exceed the pool's tab/profile budget.
-struct Active{start:Start,live:Option<Live>,last_activity:u64}
+struct Active{start:Start,live:Option<Live>,last_activity:u64,requests:u32,served_bytes:u64}
 pub struct Gate{
     pending:Option<Intent>,active:std::collections::BTreeMap<super::Tab,Active>,
-    origins:BTreeSet<Hash>,evidence:BTreeSet<Hash>,next:u64,now:u64,pool:Option<u64>,
+    evidence:BTreeSet<Hash>,now:u64,pool:Option<u64>,
 }
 impl Gate{
     pub fn new(now:u64)->Self{
-        Self{pending:None,active:std::collections::BTreeMap::new(),origins:BTreeSet::new(),evidence:BTreeSet::new(),next:0,now,pool:None}
+        Self{pending:None,active:std::collections::BTreeMap::new(),evidence:BTreeSet::new(),now,pool:None}
     }
     fn clock(&mut self,pool:&mut Pool,now:u64)->Result<(),Error>{
         if now<self.now||self.pool.is_some_and(|p|p!=pool.instance){return Err(Error::Stale);}
@@ -142,12 +147,12 @@ impl Gate{
     pub fn review(&mut self,pool:&mut Pool,now:u64,r:Review)->Result<Intent,Error>{
         self.clock(pool,now)?;Self::check_review(&r,pool,now)?;
         if self.pending.is_some(){return Err(Error::State);}
-        if self.origins.contains(&r.binding.origin){return Err(Error::Denied);}
-        if self.origins.len()>=4096{return Err(Error::Limit);}
+        if pool.artifact_origins.contains(&r.binding.origin){return Err(Error::Denied);}
+        if pool.artifact_origins.len()>=4096{return Err(Error::Limit);}
         self.fresh(r.evidence)?;
-        self.next=self.next.checked_add(1).ok_or(Error::Limit)?;
+        pool.next_artifact_review=pool.next_artifact_review.checked_add(1).ok_or(Error::Limit)?;
         let mut h=Sha256::new();field(&mut h,b"rustollama-artifact-open-v1");field(&mut h,&pool.instance.to_be_bytes());
-        field(&mut h,&self.next.to_be_bytes());field(&mut h,r.scope.owner.as_str().as_bytes());
+        field(&mut h,&pool.next_artifact_review.to_be_bytes());field(&mut h,r.scope.owner.as_str().as_bytes());
         field(&mut h,r.scope.workspace.as_str().as_bytes());
         field(&mut h,r.scope.project.as_ref().map_or("",|x|x.as_str()).as_bytes());
         field(&mut h,r.scope.conversation.as_ref().map_or("",|x|x.as_str()).as_bytes());
@@ -155,7 +160,7 @@ impl Gate{
         for b in [r.profile,r.policy_revision,r.binding.revision,r.binding.manifest,r.binding.origin,r.evidence]{field(&mut h,&b);}
         field(&mut h,&r.binding.idle_ms.to_be_bytes());field(&mut h,&r.expires_ms.to_be_bytes());
         let request=Request{scope:r.scope.clone(),action:Action::Execute,fingerprint:h.finalize().into()};
-        let intent=Intent{review:r,request,pool:pool.instance,id:self.next};
+        let intent=Intent{review:r,request,pool:pool.instance,id:pool.next_artifact_review};
         self.pending=Some(intent.clone());Ok(intent)
     }
     pub fn cancel_review(&mut self,intent:&Intent)->Result<(),Error>{
@@ -172,12 +177,12 @@ impl Gate{
         let token=policy.authorize(&intent.request,Some(approval),now).map_err(|_|Error::Denied)?;
         if !token.matches(&intent.request,now){return Err(Error::Denied);}
         let r=&intent.review;self.fresh(r.evidence)?;
-        if self.origins.contains(&r.binding.origin){return Err(Error::Denied);}
+        if pool.artifact_origins.contains(&r.binding.origin){return Err(Error::Denied);}
         let launch=pool.open_reviewed(Open{scope:r.scope.clone(),profile:r.profile,audience:Audience::Human,
             mode:Mode::Artifact(r.binding.clone()),policy_revision:r.policy_revision,evidence:r.evidence,expires_ms:expiry})?;
         let start=Start{launch,intent,approval_expires_ms:expiry};
-        self.origins.insert(start.intent.review.binding.origin);self.evidence.insert(start.intent.review.evidence);
-        self.active.insert(start.launch.tab,Active{start:start.clone(),live:None,last_activity:now});Ok(start)
+        pool.artifact_origins.insert(start.intent.review.binding.origin);self.evidence.insert(start.intent.review.evidence);
+        self.active.insert(start.launch.tab,Active{start:start.clone(),live:None,last_activity:now,requests:0,served_bytes:0});Ok(start)
     }
     fn check_live(a:&Active,l:&Live,policy:&Policy,now:u64)->Result<(),Error>{
         let r=&a.start.intent.review;
@@ -185,6 +190,7 @@ impl Gate{
             ||l.observed_ms>now||now>=l.valid_until_ms||l.valid_until_ms-l.observed_ms>MAX_IDLE
             ||!valid(l.evidence)||!l.isolation.matches(&r.binding)||policy.decide(&a.start.intent.request)!=Decision::Ask{return Err(Error::Denied);}
         if let Some(old)=&a.live{
+            if now>=old.valid_until_ms{return Err(Error::Stale);}
             if l.isolation.host!=old.isolation.host||l.observed_ms<old.observed_ms
                 ||l.observed_ms==old.observed_ms&&l!=old
                 ||l.observed_ms>old.observed_ms&&l.evidence==old.evidence{return Err(Error::Stale);}
@@ -195,6 +201,9 @@ impl Gate{
         self.clock(pool,now)?;let tab=l.start.launch.tab;
         let a=self.active.get(&tab).ok_or(Error::Stale)?;
         if a.start!=l.start||a.live.is_some(){return Err(Error::Stale);}
+        if now.saturating_sub(a.last_activity)>=a.start.intent.review.binding.idle_ms{
+            Self::quarantine(pool,tab);return Err(Error::Stale);
+        }
         if let Err(e)=Self::check_live(a,&l,policy,now).and_then(|_|self.fresh(l.evidence))
             .and_then(|_|self.fresh(l.isolation.evidence)){
             Self::quarantine(pool,tab);return Err(e);
@@ -240,7 +249,14 @@ impl Gate{
         self.revalidate(pool,now,l,policy)?;
         if !path(path_requested)||bytes.len()>MAX_FILE{return Err(Error::Denied);}
         let f=l.start.intent.review.manifest.files.iter().find(|f|f.path==path_requested).ok_or(Error::Denied)?;
-        if f.bytes!=bytes.len() as u64||f.digest!=hash(bytes)||std::str::from_utf8(bytes).is_err(){return Err(Error::Evidence);}
+        if f.bytes!=bytes.len() as u64||f.digest!=hash(bytes)||std::str::from_utf8(bytes).is_err(){
+            Self::quarantine(pool,l.start.launch.tab);return Err(Error::Evidence);
+        }
+        let a=self.active.get_mut(&l.start.launch.tab).ok_or(Error::Stale)?;
+        if a.requests>=256||a.served_bytes.checked_add(f.bytes).is_none_or(|n|n>8*1024*1024){
+            Self::quarantine(pool,l.start.launch.tab);return Err(Error::Limit);
+        }
+        a.requests+=1;a.served_bytes+=f.bytes;
         Ok(Resource{start:l.start.clone(),path:f.path.clone(),digest:f.digest,bytes:f.bytes,mime:f.kind.mime()})
     }
     /// Host drives timers even when UI is hidden. Returns stop intents;

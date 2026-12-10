@@ -120,3 +120,68 @@ fn stale_live_receipt_cannot_extend_authority(){
     assert_eq!(g.revalidate(&mut pool,3,&l,&p),Err(b::Error::Stale));
     assert_eq!(pool.views()[0].phase,b::Phase::Unknown);
 }
+
+#[test]
+fn separate_gates_share_origin_and_review_identity(){
+    let (mut pool,_g,s,_)=setup();let mut other=a::Gate::new(1);
+    let mut r=review();r.profile=[30;32];
+    assert_eq!(other.review(&mut pool,2,r.clone()),Err(b::Error::Denied));
+    r.binding.origin=[31;32];r.evidence=[32;32];
+    let i=other.review(&mut pool,2,r).unwrap();assert_ne!(i.id,s.intent.id);
+}
+#[test]
+fn old_live_receipt_cannot_be_resurrected_after_expiry(){
+    let (mut pool,mut g,_,p,mut l)=ready();
+    l.observed_ms=10;l.valid_until_ms=12;l.evidence=[20;32];
+    g.revalidate(&mut pool,10,&l,&p).unwrap();
+    l.observed_ms=13;l.valid_until_ms=30;l.evidence=[21;32];
+    assert_eq!(g.revalidate(&mut pool,13,&l,&p),Err(b::Error::Stale));
+    assert_eq!(pool.views()[0].phase,b::Phase::Unknown);
+}
+#[test]
+fn repeated_resources_cannot_exceed_request_budget(){
+    let (mut pool,mut g,_,p,l)=ready();
+    for _ in 0..256{g.resource(&mut pool,3,&l,&p,"app.js",JS).unwrap();}
+    assert_eq!(g.resource(&mut pool,3,&l,&p,"app.js",JS),Err(b::Error::Limit));
+    assert_eq!(pool.views()[0].phase,b::Phase::Unknown);
+}
+#[test]
+fn calculator_updates_are_atomic_and_revision_bound(){
+    use a::controls::*;
+    let spec=Spec{inputs:vec![Input{id:"n".into(),min:0,max:10,step:1,initial:2}],
+        steps:vec![Step{id:"result".into(),operation:Operation::Divide,left:Operand::Literal(10),right:Operand::Input("n".into())}],
+        output:"result".into()};
+    let mut c=Calculator::new(spec).unwrap();assert_eq!(c.view().output,5);
+    assert_eq!(c.update(0,&[("n".into(),0)]),Err(b::Error::Limit));assert_eq!(c.view().revision,0);
+    assert_eq!(c.update(0,&[("n".into(),3)]).unwrap().output,3);
+    assert_eq!(c.update(0,&[("n".into(),4)]),Err(b::Error::Stale));
+}
+fn export_gate()->a::export::Gate{
+    a::export::Gate::new(1,a::export::Review{scope:scope(),artifact:"artifact".into(),revision:[1;32],
+        policy_revision:[2;32],kind:a::Kind::JavaScript,source:hash(JS),bytes:JS.len() as u64,
+        destination:[3;32],evidence:[4;32],expires_ms:20}).unwrap()
+}
+fn export_policy(i:&a::export::Intent)->Policy{
+    Policy::new(vec![Rule{scope:scope(),action:Action::Write,decision:Decision::Ask,fingerprint:Some(i.request.fingerprint)}])
+}
+#[test]
+fn export_requires_its_own_write_approval_and_never_overwrites(){
+    let mut g=export_gate();let i=g.intent().clone();let p=export_policy(&i);
+    let grant=p.approve(&i.request,1,10).unwrap();
+    assert_eq!(g.authorize(2,&i,&p,grant,[2;32],JS,false),Err(b::Error::Denied));
+    assert_eq!(g.state(),a::export::State::Rejected);
+    let mut g=export_gate();let i=g.intent().clone();let p=export_policy(&i);
+    let grant=p.approve(&i.request,1,10).unwrap();
+    let d=g.authorize(2,&i,&p,grant,[2;32],JS,true).unwrap();
+    g.finish(3,&d,&p,[2;32],[3;32],hash(JS),[5;32],true).unwrap();
+    assert_eq!(g.state(),a::export::State::Completed);
+}
+#[test]
+fn uncertain_export_cannot_be_retried_or_publish_late_success(){
+    let mut g=export_gate();let i=g.intent().clone();let p=export_policy(&i);
+    let d=g.authorize(2,&i,&p,p.approve(&i.request,1,10).unwrap(),[2;32],JS,true).unwrap();
+    assert_eq!(g.finish(10,&d,&p,[2;32],[3;32],hash(JS),[5;32],true),Err(b::Error::Denied));
+    assert_eq!(g.state(),a::export::State::Unknown);
+    assert_eq!(g.finish(11,&d,&p,[2;32],[3;32],hash(JS),[6;32],true),Err(b::Error::Stale));
+    g.reconcile(&d,[7;32],true,true).unwrap();assert_eq!(g.state(),a::export::State::Reconciled);
+}

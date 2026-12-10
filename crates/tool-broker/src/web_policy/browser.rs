@@ -69,12 +69,13 @@ struct Entry {
 pub struct Pool {
     scope:Scope,instance:u64,now:u64,next:u64,entries:BTreeMap<Tab,Entry>,
     profiles:BTreeSet<Hash>,hosts:BTreeSet<Hash>,
+    artifact_origins:BTreeSet<Hash>,next_artifact_review:u64,
 }
 impl Pool {
     pub fn new(scope:Scope,now:u64)->Result<Self,Error> {
         if scope.conversation.is_none() { return Err(Error::Scope); }
         let instance=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Limit)?;
-        Ok(Self{scope,instance,now,next:0,entries:BTreeMap::new(),profiles:BTreeSet::new(),hosts:BTreeSet::new()})
+        Ok(Self{scope,instance,now,next:0,entries:BTreeMap::new(),profiles:BTreeSet::new(),hosts:BTreeSet::new(),artifact_origins:BTreeSet::new(),next_artifact_review:0})
     }
     pub fn advance(&mut self,now:u64)->Result<(),Error> {
         if now<self.now { return Err(Error::Clock); }
