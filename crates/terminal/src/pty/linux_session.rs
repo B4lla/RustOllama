@@ -6,11 +6,17 @@ use rustix::{
     fd::{AsFd, OwnedFd},
     io::Errno,
     process::{
-        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, getsid, pidfd_open,
-        pidfd_send_signal, waitid,
+        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, pidfd_open, pidfd_send_signal,
+        waitid,
     },
 };
-use std::{fs, path::Path, thread, time::Instant};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+    thread,
+    time::Instant,
+};
 
 const OBSERVE_EXIT: WaitIdOptions = WaitIdOptions::EXITED
     .union(WaitIdOptions::NOHANG)
@@ -49,7 +55,7 @@ impl Anchor {
             .and_then(|pid| i32::try_from(pid).ok())
             .and_then(Pid::from_raw)
             .ok_or(Error::ScopeUnavailable)?;
-        if leader == getpid() || getsid(Some(leader)) != Ok(leader) {
+        if leader == getpid() || session_number(leader) != Ok(Some(leader.as_raw_pid())) {
             return Err(Error::ScopeUnavailable);
         }
         let fd = pidfd_open(leader, PidfdFlags::empty()).map_err(|_| Error::ScopeUnavailable)?;
@@ -157,11 +163,49 @@ impl Anchor {
     }
 
     fn belongs(&self, pid: Pid) -> Result<bool> {
-        match getsid(Some(pid)) {
-            Ok(session) => Ok(session == self.leader),
-            Err(Errno::SRCH) => Ok(false),
-            Err(_) => Err(Error::Io),
-        }
+        Ok(session_number(pid)? == Some(self.leader.as_raw_pid()))
+    }
+}
+
+fn proc_disappeared(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(Errno::SRCH.raw_os_error())
+}
+
+fn session_number(pid: Pid) -> Result<Option<i32>> {
+    let path = format!("/proc/{}/stat", pid.as_raw_pid());
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if proc_disappeared(&e) => return Ok(None),
+        Err(_) => return Err(Error::Io),
+    };
+    let mut bytes = Vec::new();
+    match file.take(4097).read_to_end(&mut bytes) {
+        Ok(n) if n <= 4096 => parse_session(&bytes).ok_or(Error::Io),
+        Err(e) if proc_disappeared(&e) => Ok(None),
+        _ => Err(Error::Io),
+    }
+}
+
+/// Read field (6) from proc_pid_stat(5). The name can contain spaces,
+/// arbitrary bytes and parentheses. No positive typed Pid is constructed
+/// from the kernel's session field: SID zero has no userspace membership.
+fn parse_session(stat: &[u8]) -> Option<Option<i32>> {
+    let open = stat.iter().position(|b| *b == b'(')?;
+    let close = stat.iter().rposition(|b| *b == b')')?;
+    if close <= open || stat.get(close + 1) != Some(&b' ') {
+        return None;
+    }
+    let field = stat
+        .get(close + 2..)?
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|f| !f.is_empty())
+        .nth(3)?;
+    let value = std::str::from_utf8(field).ok()?.parse::<i32>().ok()?;
+    match value {
+        0 => Some(None),
+        1.. => Some(Some(value)),
+        _ => None,
     }
 }
 
@@ -185,4 +229,24 @@ fn dead(fd: &OwnedFd) -> Result<bool> {
         return Err(Error::Io);
     }
     Ok(flags.intersects(PollFlags::IN | PollFlags::HUP))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_session;
+
+    #[test]
+    fn sid_zero_is_no_membership_not_a_pid() {
+        assert_eq!(parse_session(b"20 (kworker) I 2 0 0 0 -1 0"), Some(None));
+    }
+
+    #[test]
+    fn session_field_follows_the_last_paren_of_a_byte_name() {
+        assert_eq!(
+            parse_session(b"207 (a) b\xff) S 31 200 198 0"),
+            Some(Some(198))
+        );
+        assert_eq!(parse_session(b"207 (name) S 31 200"), None);
+        assert_eq!(parse_session(b"207 (name) S 31 200 -2 0"), None);
+    }
 }

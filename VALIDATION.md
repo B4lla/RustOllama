@@ -61,3 +61,12 @@ lockfile: se reutiliza el rustix ya fijado. El workflow conserva las
 regresiones de Windows y Ubuntu y añade los dos smokes de sesión en
 Linux. No se declaran cubiertos procesos fuera de sesión, todo el
 árbol, un Job Object de Windows ni aislamiento del sistema.
+
+### Regresión Linux con SID 0
+
+Ubuntu CI mostró que el inventario podía recibir un SID sin pertenencia
+de usuario. El laboratorio lee ahora el campo de sesión en
+[`/proc/PID/stat`](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
+sin convertir cero en un PID positivo. Hay pruebas de SID cero, nombre
+con paréntesis y bytes no UTF-8 y rechazo de registros truncados/inválidos.
+No se amplía el conjunto de procesos elegibles para una señal.
