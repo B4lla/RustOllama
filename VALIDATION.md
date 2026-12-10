@@ -20,3 +20,5 @@ F04 estructura: doce pruebas adicionales escritas (una Unix-only), cuatro comand
 F04 sesiones/buffers: once pruebas adicionales escritas, no ejecutadas. `cargo test --locked -p ai-workspace --test session`. No cierre de gates de producto.
 
 F04 diff/sondeo/binarios: diez pruebas adicionales escritas (52 en los cuatro archivos de integración incremental), no ejecutadas. Validar `cargo test --locked -p ai-workspace` y clippy. Sin cierre de gates de producto.
+
+F04 binding: once pruebas adicionales escritas (63 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test binding`. Sin cierre F01/F04 de producto.

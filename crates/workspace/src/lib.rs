@@ -9,6 +9,8 @@ mod tree;
 mod revision;
 mod structure;
 mod session;
+mod binding;
+pub use binding::{FolderBinding, FolderBindings, FolderOrigin, BindingReview, inspect_git_root, GitRoot, GitHead};
 mod diff;
 pub use diff::{diff_text, DiffInput, TextVersion, TextDiff, DiffHunk, BufferSide};
 pub use session::{ProjectPoll, BufferView, BufferStatus, BufferObservation, Resolution, ProjectSession, ProjectSessions, ProjectView, ProjectKind};

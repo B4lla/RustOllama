@@ -28,3 +28,7 @@ Once pruebas Rust escritas en session.rs: apertura múltiple/aislamiento, alias/
 ## Incremento: diff, sondeo y binarios
 
 Ocho pruebas nuevas en diff.rs y dos en structure.rs (50+2=52 acumuladas en review/structure/session/diff): reconstrucción exacta, CRLF/Unicode/newline, altas/bajas y vacíos, fallback DP/líneas, hash/NUL, comparación de topología, sondeo y errores, diff de buffers, restauración/redo binaria y creación revisada. No ejecutadas. Comandos: `cargo test --locked -p ai-workspace --test diff` y `cargo test --locked -p ai-workspace --test structure`.
+
+## Incremento: asociación de carpetas y Git local
+
+Once pruebas escritas en binding.rs (una Unix-only), no ejecutadas: registro/reapertura/detach, lock, revisión obsoleta/solapamientos, Git local y cambios HEAD, detached/ref inválido, gitdir indirecto, corrupción y deriva de registro, IDs/rutas, symlink. No prueba de Git real, ACL, identidad de handles ni lifecycle F01. Sin cambios SQL.

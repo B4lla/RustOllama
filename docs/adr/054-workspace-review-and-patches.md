@@ -27,3 +27,7 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 ## Incremento: diff de texto, sondeo y binarios
 - Diff de dos versiones exactas por hash, LCS de líneas con límites y fallback exacto no granular; API de buffer selecciona base/local/disco. Sin normalización ni escritura. Comparación de topología incluye directorios vacíos y cambios de tipo. Poll explícito conserva baseline sólo tras observación consistente; consumidor debe programarlo, no watcher OS ni autoría/ABA.
 - Delete-file y checkpoint inverso soportan binarios elegibles hasta 1 MiB; alta binaria no acepta texto mal clasificado. No restauración de metadata/ACL, borrado recursivo, CAS ni garantía contra carreras. PR #5 y #14 llevan CAS y sync; integrar sus contratos al reconciliar ramas, no introducir un segundo CAS.
+
+## Incremento: asociación local de carpetas
+- Registro auxiliar privado por IDs compatibles con F01, sin crear autoridad ni duplicar owner/catalog. Rutas canónicas, control separado, revisión ligada a registro y HEAD observado, registro/detach explícitos, reopen en sesiones. Lock cooperativo y JSON con escritura temporal; no merge de registros, multi-owner, ACL, identidad OS ni protección ante escritores externos. D233 sigue abierto para producto.
+- Importación local de Git estándar sólo por marcador .git directorio y HEAD sintáctico; no lee config/refs ni sigue gitdir, no clona, ejecuta Git ni acredita integridad del repositorio. Importación remota y worktrees requieren contratos F08/F05.
