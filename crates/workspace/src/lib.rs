@@ -6,6 +6,8 @@ use std::{fmt, fs::{self, File, Metadata, OpenOptions}, io::{self, Read, Write},
 
 mod patch;
 mod tree;
+mod revision;
+pub use revision::RevisionPatchReview;
 pub use patch::{RangeEdit, Patch, Hunk, PatchReview, MergeInput, MergeOutcome, merge_preview};
 pub use tree::{Manifest, ManifestFile, FileKind, TreeHit, TreeSearch, ChangeKind, Change, RenameHint, ManifestDiff, compare_manifests, MAX_TREE_BYTES};
 

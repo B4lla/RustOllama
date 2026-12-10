@@ -12,3 +12,7 @@ cargo run --locked -p ai-workspace --bin workspace-probe -- --help
 ```
 
 Requiere lockfile vigente, toolchain y resolución. No ejecutado. Revisar además fallo de disco, writers no cooperantes, carrera de symlink/junction y ACL Windows, colisiones y alias, metadata/CRLF, presupuestos y archivos grandes. La captura quiescente no es snapshot de producto. No usar con repos reales ni datos sensibles.
+
+## Incremento: revisión global vinculada
+
+Siete pruebas adicionales escritas (19 en review.rs, una Unix-only): búsqueda y truncación, aplicar/revertir, deriva de archivo ajeno, confirmación y approval distintos, altas/bajas/cambios, observación incompleta/raíz distinta, frontera de exclusión. Cinco comandos nuevos, sin dependencias ni migraciones. Mismos comandos de validación anteriores; no ejecutados. Sin watcher, snapshot durable ni atomicidad frente a terceros.

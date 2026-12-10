@@ -51,3 +51,17 @@ cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB
 El JSON de patch es {"path":"file.txt","expected_sha256":"HASH_REAL","edits":[{"start":0,"end":3,"replacement":"one"}]}; los offsets son bytes del original, no caracteres ni offsets del texto ya editado. Sustituir HASH_REAL por el SHA-256 actual. Comparación recibe {"base":MANIFEST_ANTERIOR,"target":MANIFEST_NUEVO}; merge recibe {"base_sha256":"HASH_BASE","base":"abc","local":"Abc","incoming":"abC"} con hash real del base. El merge devuelve texto candidato o conflicto y nunca escribe el proyecto; para aplicar se revisa un patch nuevo contra el contenido local vigente.
 
 Los manifiestos no son snapshots atómicos ni almacenan los blobs; no usarlos como input autorizado de pruebas remotas. Excluidos no se enumeran; unobserved indica archivos no observados (por ejemplo enlaces o grandes) y bloquea diff de borrado. Sin Git obligatorio, sin auto-rename ni resolución automática de conflictos. El JSON y los hunks pueden contener código local: no enviar ni persistir fuera del laboratorio.
+
+## Revisión global vinculada (incremento F04)
+ 
+```sh
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" revision > revision.json
+REV=$(python -c 'import json; print(json.load(open("revision.json"))["manifest_sha256"])')
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" search-at "$REV" dos 10
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" review-at "$REV" < patch.json
+# Tras revisar el resultado, copiar approval_sha256 (no review_sha256).
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" apply-at "$REV" "$APPROVAL" --confirm < patch.json
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" changes-since < revision.json
+```
+
+`patch.json`, `revision.json` y la salida deben estar fuera de la raíz observada. Los cinco comandos nuevos son opt-in: los anteriores siguen disponibles como fixtures de archivo. La revisión estricta rechaza observaciones con unobserved, revisa el árbol antes y después de buscar/revisar, y rechaza cambios observables incluso fuera del archivo destino antes de aplicar. Changes-since compara observaciones y no atribuye autoría ni emite eventos. Los contenidos excluidos, cambios de permisos, directorios vacíos y cambios ABA no quedan cubiertos. No es CAS atómico, snapshot durable, watcher ni autorización; la confirmación no habilita uso en proyectos reales.

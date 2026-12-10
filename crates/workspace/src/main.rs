@@ -14,6 +14,11 @@ workspace-probe <absolute-root> <absolute-control-dir> compare-manifests < compa
 workspace-probe <absolute-root> <absolute-control-dir> review-patch < patch.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> apply-patch <review-sha256> --confirm < patch.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> merge-preview < merge.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> revision\n\
+workspace-probe <absolute-root> <absolute-control-dir> changes-since < manifest.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> search-at <manifest-sha256> <literal> <max-matches>\n\
+workspace-probe <absolute-root> <absolute-control-dir> review-at <manifest-sha256> < patch.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> apply-at <manifest-sha256> <approval-sha256> --confirm < patch.json\n\
 Existing UTF-8 edits only; one control directory per root; no hostile concurrent writers.\n\
 Checkpoints contain plaintext source. No sandbox, agent or daemon integration.";
 
@@ -44,7 +49,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match shape.as_slice() {
         ["list"] | ["list", _] | ["read", _, _, _] | ["search", _, _, _]
         | ["replace", _, _] | ["rollback", _] | ["manifest"] | ["search-tree", _, _]
-        | ["compare-manifests"] | ["review-patch"] | ["apply-patch", _, "--confirm"] | ["merge-preview"] => {},
+        | ["compare-manifests"] | ["review-patch"] | ["apply-patch", _, "--confirm"] | ["merge-preview"]
+        | ["revision"] | ["changes-since"] | ["search-at", _, _, _] | ["review-at", _]
+        | ["apply-at", _, _, "--confirm"] => {},
         _ => return Err("invalid command; use --help".into()),
     }
     let workspace = Workspace::open(Path::new(root), Path::new(control))?;
@@ -61,6 +68,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["rollback", checkpoint] => emit(&workspace.rollback(checkpoint)?),
         ["manifest"] => emit(&workspace.manifest()?),
+        ["revision"] => emit(&workspace.revision()?),
+        ["changes-since"] => {
+            let base: Manifest = input_json()?;
+            emit(&workspace.changes_since(&base)?)
+        }
+        ["search-at", expected, needle, limit] =>
+            emit(&workspace.search_tree_at(expected, needle, limit.parse()?)?),
+        ["review-at", expected] => {
+            let patch: Patch = input_json()?;
+            emit(&workspace.review_patch_at(expected, &patch)?)
+        }
+        ["apply-at", expected, approval, "--confirm"] => {
+            let patch: Patch = input_json()?;
+            emit(&workspace.apply_patch_at(expected, &patch, approval, true)?)
+        }
         ["search-tree", needle, limit] => emit(&workspace.search_tree(needle, limit.parse()?)?),
         ["compare-manifests"] => {
             let input: Comparison = input_json()?;

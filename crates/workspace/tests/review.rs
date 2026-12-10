@@ -178,3 +178,96 @@ fn tree_does_not_follow_links_or_accept_case_collisions() {
         .filter(|e| e.file_name() == "Case" || e.file_name() == "case").count();
     if names == 2 { assert!(w.manifest().is_err()); }
 }
+
+#[test]
+fn revision_search_and_truncation_are_bound() {
+    let f = Fixture::new(); let w = f.open();
+    fs::write(f.root.join("a"), "uno uno").unwrap();
+    let rev = w.revision().unwrap();
+    let result = w.search_tree_at(&rev.manifest_sha256, "uno", 1).unwrap();
+    assert!(result.truncated);
+    assert_eq!(result.manifest_sha256, rev.manifest_sha256);
+    fs::write(f.root.join("a"), "new").unwrap();
+    assert!(matches!(w.search_tree_at(&rev.manifest_sha256, "uno", 1), Err(Error::Conflict)));
+}
+
+#[test]
+fn revision_review_apply_and_undo() {
+    let f = Fixture::new(); let w = f.open();
+    let rev = w.revision().unwrap();
+    let p = patch(&f, vec![edit(0, 3, "one")]);
+    let review = w.review_patch_at(&rev.manifest_sha256, &p).unwrap();
+    let applied = w.apply_patch_at(&rev.manifest_sha256, &p, &review.approval_sha256, true).unwrap();
+    assert_eq!(review.patch.after_sha256, applied.after);
+    assert!(w.require_revision(&rev.manifest_sha256).is_err());
+    assert!(w.apply_patch_at(&rev.manifest_sha256, &p, &review.approval_sha256, true).is_err());
+    w.rollback(&applied.checkpoint).unwrap();
+    assert_eq!(w.revision().unwrap(), rev);
+}
+
+#[test]
+fn revision_blocks_drift_in_unrelated_file_and_does_not_checkpoint() {
+    let f = Fixture::new(); let w = f.open();
+    fs::write(f.root.join("other.txt"), "base").unwrap();
+    let rev = w.revision().unwrap();
+    let p = patch(&f, vec![edit(0, 3, "one")]);
+    let review = w.review_patch_at(&rev.manifest_sha256, &p).unwrap();
+    fs::write(f.root.join("other.txt"), "external").unwrap();
+    assert!(w.apply_patch_at(&rev.manifest_sha256, &p, &review.approval_sha256, true).is_err());
+    assert_eq!(digest(&fs::read(f.file()).unwrap()), p.expected_sha256);
+    assert_eq!(fs::read_dir(&f.control).unwrap().count(), 1);
+    let next = w.revision().unwrap();
+    assert!(w.apply_patch_at(&next.manifest_sha256, &p, &review.approval_sha256, true).is_err());
+}
+
+#[test]
+fn revision_rejects_wrong_approval_and_missing_confirmation() {
+    let f = Fixture::new(); let w = f.open();
+    let rev = w.revision().unwrap();
+    let p = patch(&f, vec![edit(0, 3, "one")]);
+    let review = w.review_patch_at(&rev.manifest_sha256, &p).unwrap();
+    assert!(w.apply_patch_at(&rev.manifest_sha256, &p, &review.approval_sha256, false).is_err());
+    assert!(w.apply_patch_at(&rev.manifest_sha256, &p, &review.patch.review_sha256, true).is_err());
+    let other_patch = patch(&f, vec![edit(0, 3, "two")]);
+    assert!(w.apply_patch_at(&rev.manifest_sha256, &other_patch, &review.approval_sha256, true).is_err());
+    assert!(w.require_revision("bad").is_err());
+    assert_eq!(fs::read_dir(&f.control).unwrap().count(), 1);
+}
+
+#[test]
+fn revision_reports_external_add_remove_and_modify() {
+    let f = Fixture::new(); let w = f.open();
+    fs::write(f.root.join("old.txt"), "old").unwrap();
+    let base = w.revision().unwrap();
+    fs::remove_file(f.root.join("old.txt")).unwrap();
+    fs::write(f.root.join("new.txt"), "new").unwrap();
+    fs::write(f.file(), "modified").unwrap();
+    let diff = w.changes_since(&base).unwrap();
+    assert_eq!(diff.changes.len(), 3);
+    for kind in [ChangeKind::Added, ChangeKind::Removed, ChangeKind::Modified] {
+        assert!(diff.changes.iter().any(|c| c.kind == kind));
+    }
+}
+
+#[test]
+fn strict_revision_rejects_unobserved_and_other_root() {
+    let f = Fixture::new(); let w = f.open();
+    let base = w.revision().unwrap();
+    let other = Fixture::new(); let w2 = other.open();
+    assert!(w2.require_revision(&base.manifest_sha256).is_err());
+    assert!(w2.changes_since(&base).is_err());
+    fs::write(f.root.join("large"), vec![b'x'; MAX_FILE + 1]).unwrap();
+    assert!(w.revision().is_err());
+    assert!(w.changes_since(&base).is_err());
+    assert!(w.search_tree_at(&base.manifest_sha256, "uno", 5).is_err());
+}
+
+#[test]
+fn strict_revision_documents_excluded_content_boundary() {
+    let f = Fixture::new(); let w = f.open();
+    fs::write(f.root.join(".env"), "first").unwrap();
+    let base = w.revision().unwrap();
+    fs::write(f.root.join(".env"), "second").unwrap();
+    assert_eq!(base, w.revision().unwrap());
+    assert!(w.changes_since(&base).unwrap().changes.is_empty());
+}
