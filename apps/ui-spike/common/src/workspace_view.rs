@@ -3,7 +3,7 @@
 //! Default read-only. Explicit F04 laboratory opt-in allows reviewed mutations, not product authority.
 use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, InputMode, git_capture::escaped};
 use crate::workspace_draft::{Draft, External};
-use crate::workspace_search::{self, QueryInput, Results as GlobalResults, Landing};
+use crate::workspace_search::{self, QueryInput, Results as GlobalResults, Landing, Query};
 use crate::workspace_write::{self, Plan, Outcome, Status, Receipt, Rejection};
 use crate::{ConflictChoice, workspace_conflict::{self, Extra, Choice, Review}};
 use ai_workspace::{Workspace, Error, Listing, FileView, MAX_FILE};
@@ -43,11 +43,11 @@ pub enum WorkspaceCommand {
     BrowseFiles, OpenDrafts, ActivateDraft(usize),
     PinDraft(usize), PinPrevious, PinNext, UnpinDraft,
     FindDraft, GotoDraft, ReplaceDraft, SubmitInput, CancelInput, SearchNext, SearchPrevious, ClearSearch, ReplaceOne, ReplaceAll, FocusSpan(usize),
-    BeginGlobalSearch, SubmitGlobalSearch, CancelGlobalSearch, OpenSearchHit(usize), BackToSearch,
+    BeginGlobalSearch, SubmitGlobalSearch, CancelGlobalSearch, ToggleGlobalAsciiCase, ToggleGlobalWholeWord, OpenSearchHit(usize), BackToSearch,
 }
 impl WorkspaceCommand{
     pub fn focuses_editor(self)->bool{
-        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch)
+        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -126,7 +126,7 @@ impl Payload {
     fn len(&self)->usize {match self{Self::Directory(d)=>d.entries.len(),Self::File(p)=>p.spans.len(),Self::Mutation(_)=>0,Self::GlobalSearch(results)=>results.hits.len()}}
 }
 pub struct WorkspaceRequest {
-    revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>, mutation:Option<Plan>, scan:Option<String>,
+    revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>, mutation:Option<Plan>, scan:Option<Query>,
 }
 pub struct WorkspaceCompletion { revision:u64, location:Location, result:Result<Payload,Failure> }
 impl WorkspaceRequest {
@@ -463,7 +463,7 @@ impl WorkspaceView{
         if self.config.is_none()||self.revision==u64::MAX||self.mutation_in_flight(){return false;}
         if let Some(input)=&self.global_input{
             return self.active&&!self.busy()&&match command{
-                SubmitGlobalSearch=>input.valid(),CancelGlobalSearch=>true,_=>false,
+                SubmitGlobalSearch=>input.valid(),CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord=>true,_=>false,
             };
         }
         if let Some(plan)=&self.write_review{
@@ -565,7 +565,7 @@ impl WorkspaceView{
             OpenSearchHit(index)=>self.active&&!self.busy()&&!drafting&&index>=self.start&&index<self.start.saturating_add(PAGE)
                 &&matches!(&self.payload,Some(Payload::GlobalSearch(results)) if results.hits.get(index).is_some_and(|hit|self.parked_index(&hit.path).is_none())),
             BackToSearch=>self.active&&!self.busy()&&self.back_results.is_some()&&self.can_park(),
-            SubmitGlobalSearch|CancelGlobalSearch=>false,
+            SubmitGlobalSearch|CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord=>false,
         }
     }
     fn action(&self,command:WorkspaceCommand)->Option<Action>{
@@ -577,8 +577,14 @@ impl WorkspaceView{
         let spec=|id,label,command|ControlSpec{id,label,action:self.action(command),selected:false};
         if !self.active{return vec![spec("workspace-open",if self.open_count()>0{Text::WorkspaceResume}else{Text::WorkspaceOpen},Open)];}
         if self.draft_list{return vec![spec("workspace-close",Text::WorkspaceClose,Close),spec("workspace-browse",Text::WorkspaceBrowse,BrowseFiles)];}
-        if self.global_input.is_some(){return vec![spec("workspace-global-submit",Text::WorkspaceGlobalRun,SubmitGlobalSearch),
-            spec("workspace-global-cancel-input",Text::CloseCancel,CancelGlobalSearch)];}
+        if let Some(input)=&self.global_input{
+            let mut ascii=spec("workspace-global-ascii",Text::WorkspaceGlobalAsciiCase,ToggleGlobalAsciiCase);
+            ascii.selected=input.ignore_ascii_case();
+            let mut word=spec("workspace-global-word",Text::WorkspaceGlobalWholeWord,ToggleGlobalWholeWord);
+            word.selected=input.whole_word();
+            return vec![ascii,word,spec("workspace-global-submit",Text::WorkspaceGlobalRun,SubmitGlobalSearch),
+                spec("workspace-global-cancel-input",Text::CloseCancel,CancelGlobalSearch)];
+        }
         if let Some(draft)=self.draft.as_ref().filter(|d|d.input_active()){
             let mut input=vec![spec("workspace-submit-input",Text::WorkspaceSubmitInput,SubmitInput),spec("workspace-cancel-input",Text::CloseCancel,CancelInput)];
             if draft.input_hint()==Text::ReplaceHint{
@@ -592,7 +598,7 @@ impl WorkspaceView{
         if self.open_count()>0{result.push(spec("workspace-open-drafts",Text::WorkspaceOpenDrafts,OpenDrafts));}
         if self.back_results.is_some(){result.push(spec("workspace-back-results",Text::WorkspaceBackResults,BackToSearch));}
         if self.draft.is_none()&&!matches!(self.location,Location::File(_)){
-            result.push(spec("workspace-global-find",Text::WorkspaceGlobalFind,BeginGlobalSearch));
+            result.push(spec("workspace-global-find",if matches!(&self.payload,Some(Payload::GlobalSearch(_))){Text::WorkspaceGlobalEdit}else{Text::WorkspaceGlobalFind},BeginGlobalSearch));
         }
         if self.draft.is_some(){
             result.push(spec("workspace-browse",Text::WorkspaceBrowse,BrowseFiles));
@@ -707,11 +713,20 @@ impl WorkspaceView{
                 self.active=false;self.failure=None;self.back_results=None;
             }
             Cancel=>self.cancel(),
-            BeginGlobalSearch=>self.global_input=Some(QueryInput::default()),
+            BeginGlobalSearch=>self.global_input=Some(match &self.payload{
+                Some(Payload::GlobalSearch(results))=>QueryInput::from_query(&results.query),
+                _=>QueryInput::default(),
+            }),
+            ToggleGlobalAsciiCase=>{
+                let Some(input)=self.global_input.as_mut()else{return false;};input.toggle_ascii_case();
+            }
+            ToggleGlobalWholeWord=>{
+                let Some(input)=self.global_input.as_mut()else{return false;};input.toggle_whole_word();
+            }
             CancelGlobalSearch=>self.global_input=None,
             SubmitGlobalSearch=>{
                 let Some(input)=self.global_input.take()else{return false;};
-                let query=input.query();
+                let query=input.request();
                 let Some((root,control))=self.config.clone()else{return false;};
                 self.clear();self.failure=None;self.back_results=None;
                 self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),
@@ -981,8 +996,11 @@ impl WorkspaceView{
         lines.push(format!("{}: {}/{} · {}: {}",tr(locale,"Open drafts","Borradores abiertos"),self.open_count(),MAX_OPEN_DRAFTS,
             tr(locale,"Need preservation","Requieren conservación"),self.attention_count()));
         if let Some(input)=&self.global_input{
-            lines.push(tr(locale,"Search scope is the displayed directory and its descendants. Literal, case-sensitive, disk only; confirm before scanning.",
-                "El ámbito es el directorio mostrado y sus descendientes. Literal, sensible a mayúsculas, solo disco; confirma antes de buscar.").into());
+            lines.push(tr(locale,"Search scope is the displayed directory and its descendants. Literal, disk only; confirm before scanning.",
+                "El ámbito es el directorio mostrado y sus descendientes. Literal, solo disco; confirma antes de buscar.").into());
+            lines.push(input.request().mode_label(locale));
+            lines.push(tr(locale,"Case folding affects ASCII A–Z only; word boundaries follow Unicode segmentation.",
+                "La equivalencia de mayúsculas solo afecta ASCII A–Z; los límites de palabra siguen la segmentación Unicode.").into());
             if input.rejected(){lines.push(tr(locale,"Invalid or oversized query","Consulta inválida o demasiado larga").into());}
             return lines;
         }
@@ -1651,6 +1669,36 @@ mod global_search_view_tests{
         assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));assert!(key(&mut v,Key::Paste("needle")));
         assert!(key(&mut v,Key::Escape));assert!(!v.ready());assert!(v.global_input.is_none());
         Ok(())
+    }
+    #[test]
+    fn global_modes_are_revision_bound_and_repeat_query_is_explicit()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        std::fs::write(root.join("outside.txt"),"NEEDLE needle_x")?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));
+        assert!(key(&mut v,Key::Paste("needle")));
+        let old=v.revision;
+        assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalAsciiCase));
+        assert!(!v.apply(old,WorkspaceCommand::ToggleGlobalWholeWord,Locale::En));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalWholeWord));
+        assert!(v.controls().iter().any(|c|c.id=="workspace-global-ascii"&&c.selected));
+        assert!(v.controls().iter().any(|c|c.id=="workspace-global-word"&&c.selected));
+        assert!(key(&mut v,Key::Enter));finish(&mut v)?;
+        assert_eq!(v.display().rows.len(),3);
+        assert!(v.display().rows[0].text.contains("NEEDLE"));
+        assert!(apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));finish(&mut v)?;
+        assert!(matches!(v.hit_status,Some(HitStatus::Verified{line:1,offset:0,..})));
+        assert!(apply(&mut v,WorkspaceCommand::BackToSearch));
+        assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));
+        assert!(!v.ready());
+        assert!(v.global_input.as_ref().is_some_and(|i|i.query()=="needle"&&i.ignore_ascii_case()&&i.whole_word()));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalAsciiCase));
+        assert!(key(&mut v,Key::Escape));
+        assert!(!v.ready());assert_eq!(v.display().rows.len(),3);
+        assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));
+        assert!(v.global_input.as_ref().is_some_and(QueryInput::ignore_ascii_case));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalAsciiCase));
+        assert!(key(&mut v,Key::Enter));finish(&mut v)?;
+        assert_eq!(v.display().rows.len(),2);Ok(())
     }
     #[test]
     fn results_pagination_rejects_nonvisible_indices_and_uses_same_scope()->io::Result<()>{

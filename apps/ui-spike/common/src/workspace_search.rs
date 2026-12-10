@@ -3,7 +3,8 @@
 use ai_workspace::{Workspace, FileView, MAX_FILE};
 use crate::{Key, Locale, Selection, InputMode, input::Input, search::Search, unicode, git_capture::escaped,
     workspace_view::Failure};
-use std::{collections::VecDeque,sync::atomic::{AtomicBool,Ordering}};
+use std::{borrow::Cow,collections::VecDeque,sync::atomic::{AtomicBool,Ordering}};
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_DIRECTORIES:usize=64;
 const MAX_DEPTH:usize=12;
@@ -14,6 +15,40 @@ const MAX_READ_BUDGET:usize=64*MAX_FILE;
 const MAX_HITS:usize=1024;
 const SNIPPET:usize=160;
 
+/// Literal matching policy; ASCII folding preserves original UTF-8 byte offsets.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct Query{
+    text:String,
+    pub(crate) ignore_ascii_case:bool,
+    pub(crate) whole_word:bool,
+}
+impl From<&str> for Query{
+    fn from(text:&str)->Self{Self{text:text.to_owned(),ignore_ascii_case:false,whole_word:false}}
+}
+impl Query{
+    fn normalized<'a>(&self,text:&'a str)->Cow<'a,str>{
+        if self.ignore_ascii_case{Cow::Owned(text.to_ascii_lowercase())}else{Cow::Borrowed(text)}
+    }
+    fn boundaries(&self,line:&str)->Option<Vec<usize>>{
+        self.whole_word.then(||line.split_word_bound_indices().map(|(i,_)|i)
+            .chain(std::iter::once(line.len())).collect())
+    }
+    fn accepts(boundaries:Option<&[usize]>,start:usize,end:usize)->bool{
+        boundaries.is_none_or(|b|b.binary_search(&start).is_ok()&&b.binary_search(&end).is_ok())
+    }
+    fn matches_at(&self,line:&str,start:usize)->bool{
+        let Some(end)=start.checked_add(self.text.len())else{return false;};
+        let Some(value)=line.get(start..end)else{return false;};
+        let exact=if self.ignore_ascii_case{value.eq_ignore_ascii_case(&self.text)}else{value==self.text};
+        exact&&Self::accepts(self.boundaries(line).as_deref(),start,end)
+    }
+    pub(crate) fn mode_label(&self,locale:Locale)->String{
+        format!("{} · {}",if self.ignore_ascii_case{tr(locale,"Ignore ASCII case","Ignorar mayúsculas ASCII")}
+            else{tr(locale,"Case sensitive","Distinguir mayúsculas")},
+            if self.whole_word{tr(locale,"Whole word boundaries","Límites de palabra completa")}
+            else{tr(locale,"Any substring","Cualquier subcadena")})
+    }
+}
 #[derive(Clone,Debug)]
 pub(crate) struct Hit{
     pub(crate) path:String,
@@ -23,19 +58,22 @@ pub(crate) struct Hit{
     pub(crate) excerpt:String,
 }
 impl Hit{
-    pub(crate) fn matches(&self,file:&FileView,query:&str)->bool{
+    pub(crate) fn matches(&self,file:&FileView,query:&Query)->bool{
         if file.offset!=0||file.total_bytes!=file.text.len()||file.sha256!=self.hash
             ||ai_workspace::digest(file.text.as_bytes())!=self.hash{return false;}
-        let Some(end)=self.offset.checked_add(query.len())else{return false;};
-        if file.text.get(self.offset..end)!=Some(query){return false;}
-        file.text.as_bytes()[..self.offset].iter().filter(|&&b|b==b'\n').count()+1==self.line
+        let Some(prefix)=file.text.get(..self.offset)else{return false;};
+        let Some(suffix)=file.text.get(self.offset..)else{return false;};
+        let start=prefix.rfind('\n').map_or(0,|i|i+1);
+        let end=self.offset+suffix.find('\n').map_or(suffix.len(),|i|i+1);
+        prefix.as_bytes().iter().filter(|&&b|b==b'\n').count()+1==self.line
+            &&query.matches_at(&file.text[start..end],self.offset-start)
     }
 }
 #[derive(Clone,Debug)]
-pub(crate) struct Landing{pub(crate) hit:Hit,pub(crate) query:String}
+pub(crate) struct Landing{pub(crate) hit:Hit,pub(crate) query:Query}
 
 pub(crate) struct Results{
-    pub(crate) query:String,
+    pub(crate) query:Query,
     pub(crate) hits:Vec<Hit>,
     directories:usize,
     entries:usize,
@@ -50,8 +88,9 @@ fn check(flag:&AtomicBool)->Result<(),Failure>{if flag.load(Ordering::Acquire){E
 impl Results{
     pub(crate) fn summary(&self,locale:Locale)->Vec<String>{
         vec![
-            format!("{}: {} · {} {}",tr(locale,"Disk-only literal search","Búsqueda literal solo en disco"),escaped(self.query.as_bytes(),256),
+            format!("{}: {} · {} {}",tr(locale,"Disk-only literal search","Búsqueda literal solo en disco"),escaped(self.query.text.as_bytes(),256),
                 self.hits.len(),tr(locale,"retained matches","coincidencias retenidas")),
+            self.query.mode_label(locale),
             format!("{}: {} · {}: {} · {}: {} / {} · {}: {}",
                 tr(locale,"Directories","Directorios"),self.directories,tr(locale,"Entries","Entradas"),self.entries,
                 tr(locale,"Readable / attempted files","Archivos legibles / intentados"),self.files,self.attempted,
@@ -64,9 +103,10 @@ impl Results{
         ]
     }
 }
-pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:String,flag:&AtomicBool)->Result<Results,Failure>{
-    Search::validate_query(&query).map_err(|_|Failure::Invalid)?;
+pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:Query,flag:&AtomicBool)->Result<Results,Failure>{
+    Search::validate_query(&query.text).map_err(|_|Failure::Invalid)?;
     check(flag)?;
+    let needle=query.normalized(&query.text).into_owned();
     let mut result=Results{query,hits:Vec::new(),directories:0,entries:0,attempted:0,files:0,bytes:0,skipped:0,limited:false};
     let mut queue=VecDeque::from([(scope.map(str::to_owned),0usize)]);
     'scan:while let Some((directory,depth))=queue.pop_front(){
@@ -113,8 +153,14 @@ pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:String,flag:&At
             let mut offset=0usize;
             for (index,line) in file.text.split_inclusive('\n').enumerate(){
                 check(flag)?;
-                for (relative,matched) in line.match_indices(result.query.as_str()){
+                let normalized=result.query.normalized(line);
+                let mut candidates=normalized.match_indices(needle.as_str()).peekable();
+                if candidates.peek().is_none(){offset+=line.len();continue;}
+                let boundaries=result.query.boundaries(line);
+                check(flag)?;
+                for (relative,matched) in candidates{
                     check(flag)?;
+                    if !Query::accepts(boundaries.as_deref(),relative,relative+matched.len()){continue;}
                     if result.hits.len()>=MAX_HITS{result.limited=true;break 'scan;}
                     let start=relative.saturating_sub(40);
                     let end=(relative+matched.len()).saturating_add(40).min(line.len()).min(start+SNIPPET);
@@ -131,16 +177,29 @@ pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:String,flag:&At
 }
 
 /// Reuse the bounded literal-query input while keeping the document caret separate.
-pub(crate) struct QueryInput{input:Input,selection:Selection,rejected:bool}
+pub(crate) struct QueryInput{input:Input,selection:Selection,rejected:bool,ignore_ascii_case:bool,whole_word:bool}
 impl Default for QueryInput{
     fn default()->Self{
         let mut input=Input::default();input.open(InputMode::Find);
-        Self{input,selection:Selection::default(),rejected:false}
+        Self{input,selection:Selection::default(),rejected:false,ignore_ascii_case:false,whole_word:false}
     }
 }
 impl QueryInput{
     pub(crate) fn valid(&self)->bool{Search::validate_query(&self.input.draft).is_ok()}
     pub(crate) fn query(&self)->String{self.input.draft.clone()}
+    pub(crate) fn from_query(query:&Query)->Self{
+        let mut input=Self::default();
+        input.input.draft=query.text.clone();
+        input.selection=Selection::collapsed(query.text.len());
+        input.ignore_ascii_case=query.ignore_ascii_case;
+        input.whole_word=query.whole_word;
+        input
+    }
+    pub(crate) fn request(&self)->Query{Query{text:self.query(),ignore_ascii_case:self.ignore_ascii_case,whole_word:self.whole_word}}
+    pub(crate) fn ignore_ascii_case(&self)->bool{self.ignore_ascii_case}
+    pub(crate) fn whole_word(&self)->bool{self.whole_word}
+    pub(crate) fn toggle_ascii_case(&mut self){self.ignore_ascii_case=!self.ignore_ascii_case;}
+    pub(crate) fn toggle_whole_word(&mut self){self.whole_word=!self.whole_word;}
     pub(crate) fn selected(&self)->Option<String>{
         let range=self.selection.range();
         if range.is_empty(){return None;}
@@ -195,9 +254,9 @@ mod tests{
         let r=scan(&w,Some("src"),"needle".into(),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
         assert_eq!(r.hits.len(),3);assert_eq!(r.hits[0].offset,3);assert_eq!(r.hits[1].line,2);
         assert_eq!(r.files,2);assert!(r.skipped>=2);
-        let hit=&r.hits[0];assert!(hit.matches(&w.read(&hit.path,0,MAX_FILE)?,"needle"));
+        let hit=&r.hits[0];assert!(hit.matches(&w.read(&hit.path,0,MAX_FILE)?,&Query::from("needle")));
         std::fs::write(root.join("src/a"),"other needle")?;
-        assert!(!hit.matches(&w.read(&hit.path,0,MAX_FILE)?,"needle"));Ok(())
+        assert!(!hit.matches(&w.read(&hit.path,0,MAX_FILE)?,&Query::from("needle")));Ok(())
     }
     #[test]
     fn bounded_hits_and_cancel_do_not_return_unlimited_or_partial_cancelled_data()->Result<(),Box<dyn std::error::Error>>{
@@ -234,5 +293,62 @@ mod tests{
         assert!(q.key(Key::SelectAll));assert_eq!(q.selected().as_deref(),Some("é needle"));
         assert!(q.key(Key::Paste("\n")));assert!(q.rejected());assert_eq!(q.query(),"é needle");
         assert!(q.key(Key::Insert("new")));assert!(q.valid());assert_eq!(q.query(),"new");
+    }
+}
+
+#[cfg(test)]
+mod matching_tests{
+    use super::*;
+    #[test]
+    fn ascii_case_preserves_utf8_offsets_and_does_not_fold_non_ascii()->Result<(),Box<dyn std::error::Error>>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        std::fs::write(root.join("a"),"é NEEDLE needle\r\nÉ needle")?;
+        let w=Workspace::open(&root,&control)?;
+        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:false};
+        let r=scan(&w,None,q.clone(),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(r.hits.iter().map(|h|(h.line,h.offset)).collect::<Vec<_>>(),vec![(1,3),(1,10),(2,21)]);
+        let file=w.read("a",0,MAX_FILE)?;
+        assert!(r.hits.iter().all(|h|h.matches(&file,&q)));
+        assert!(!r.hits[0].matches(&file,&Query::from("needle")));
+        let accented=Query{text:"é".into(),ignore_ascii_case:true,whole_word:false};
+        let r=scan(&w,None,accented,&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(r.hits.len(),1);Ok(())
+    }
+    #[test]
+    fn word_boundaries_reject_embedded_and_combining_matches(){
+        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:true};
+        for (line,at,expected) in [("NEEDLE!",0,true),("xneedle",1,false),("needle_x",0,false),
+            ("needle\u{301}",0,false),("é needle",3,true),("needle\r\n",0,true),("x needle y",2,true)]{
+            assert_eq!(q.matches_at(line,at),expected,"{line:?}");
+        }
+        assert!(!q.matches_at("é needle",1));
+        assert!(!q.matches_at("needle",usize::MAX));
+    }
+    #[test]
+    fn whole_word_scan_and_reread_use_same_policy()->Result<(),Box<dyn std::error::Error>>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        std::fs::write(root.join("a"),"needle needle_x NEEDLE\nneedle\u{301} needle.")?;
+        let w=Workspace::open(&root,&control)?;
+        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:true};
+        let r=scan(&w,None,q.clone(),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(r.hits.len(),3);
+        let file=w.read("a",0,MAX_FILE)?;
+        assert!(r.hits.iter().all(|h|h.matches(&file,&q)));
+        let forged=Hit{path:"a".into(),hash:file.sha256.clone(),line:1,offset:7,excerpt:String::new()};
+        assert!(!forged.matches(&file,&q));Ok(())
+    }
+    #[test]
+    fn query_reopen_preserves_modes_text_and_independent_selection(){
+        let mut input=QueryInput::default();
+        assert!(input.key(Key::Paste("é needle")));
+        input.toggle_ascii_case();input.toggle_whole_word();
+        let q=input.request();let mut reopened=QueryInput::from_query(&q);
+        assert_eq!(reopened.request(),q);assert!(reopened.selected().is_none());
+        assert!(reopened.key(Key::SelectAll));assert!(reopened.key(Key::Paste("other")));
+        reopened.toggle_whole_word();
+        assert_eq!(input.request(),q);assert!(!reopened.whole_word());
+        assert!(reopened.ignore_ascii_case());
     }
 }

@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 búsqueda de directorio: opciones independientes de mayúsculas ASCII y límites Unicode de palabra, offsets originales, misma política en relectura, controles EN/ES por revisión y edición/repetición explícita con cancelación sin perder resultados previos. 5 tests escritos, no ejecutados.
+- [ ] **Residual opciones de búsqueda:** overlay de borradores, equivalencia Unicode completa, regex/índice persistente, evidencia de foco y controles de ambos toolkits, seguridad de producto. ADR-001 sigue abierta.
+
 - [x] F00a/F04 búsqueda recursiva explícita en disco bajo directorio seleccionado: worker cancelable y presupuestos de recorrido/E/S/resultados; ruta/línea/offset/hash, paginación, relectura y navegación verificada, retorno conservando borrador, exclusiones F04 y guardas por revisión. 10 tests escritos, no ejecutados.
 - [ ] **Residual búsqueda real:** overlay de borradores sin guardar, regex/índice persistente, evidencia toolkits/Windows, permisos y seguridad de producción. La búsqueda de disco no representa una captura atómica ni cubre archivos excluidos.
 
