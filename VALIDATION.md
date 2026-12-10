@@ -100,3 +100,5 @@ F03 grant de archivos de proyecto (ADR-096): tres pruebas escritas, no ejecutada
 F16 editor durable (ADR-097): cuatro pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_editor`; sin ejecución de tareas o proveedor; Cargo.lock no disponible mediante consulta de contenido.
 
 F16 mensajes (ADR-098): tres pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages`. Sin llamada proveedor, dispatch real, cifrado/ACL validada ni pruebas de crash.
+
+F16 dispatcher local (ADR-099): tres pruebas fixture escritas, no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch`. No llamada runtime ni proveedor, no prueba de hardware, fencing o ACL. Cargo.lock/compilación pendientes.

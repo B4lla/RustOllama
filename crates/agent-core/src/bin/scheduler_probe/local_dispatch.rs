@@ -1,0 +1,184 @@
+//! Local llama-probe consumer. Trusted pre-provisioned binaries/GGUF only.
+//! No shell, inherited cloud credentials, tool calls, remote endpoints, or
+//! automatic retry after any ambiguous process/output/commit result.
+use super::{Result,Root,private_file,directory,message_store,digest,error,output,Scope,Path,File,Read};
+use ai_agent_core::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
+    messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step}};
+use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
+use std::{path::PathBuf,process::Stdio,time::{Duration,SystemTime,UNIX_EPOCH},io::Write};
+use tokio::{process::Command,io::{AsyncReadExt,AsyncWriteExt}};
+const MAX_OUTPUT:u64=1024*1024;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config{
+    job:String,binding_sha256:String,valid_until_ms:u64,
+    probe:PathBuf,probe_sha256:String,server:PathBuf,server_sha256:String,
+    model:PathBuf,model_sha256:String,runtime_dir:PathBuf,
+    backend:String,port:u16,context:u32,max_output:u32,threads:u32,gpu_layers:u32,
+    startup_seconds:u64,generation_seconds:u64,max_runs:u32,
+}
+fn now()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)}
+fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
+fn read_config(p:&Path,expected:&str)->Result<Config>{
+    directory(p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(p)?;
+    if m.len()==0||m.len()>16384{return Err("config size".into());}
+    let mut b=Vec::new();File::open(p)?.take(16385).read_to_end(&mut b)?;
+    if b.len() as u64!=m.len()||hash(&b)!=expected{return Err("config changed".into());}
+    let c:Config=serde_json::from_slice(&b)?;
+    for h in [&c.binding_sha256,&c.probe_sha256,&c.server_sha256,&c.model_sha256]{digest(h)?;}
+    if !matches!(c.backend.as_str(),"cpu"|"cuda")||c.port<1024||!(128..=131072).contains(&c.context)||
+        c.max_output==0||c.max_output>=c.context||c.max_output>8192||!(1..=256).contains(&c.threads)||
+        c.gpu_layers>1024||(c.backend=="cpu"&&c.gpu_layers!=0)||(c.backend=="cuda"&&c.gpu_layers==0)||
+        !(1..=1800).contains(&c.startup_seconds)||!(1..=1800).contains(&c.generation_seconds)||
+        !(1..=32).contains(&c.max_runs){return Err("invalid runtime profile".into());}
+    Ok(c)
+}
+fn verify_file(p:&Path,expected:&str)->Result<PathBuf>{
+    // Existing probe only trusts canonical pre-provisioned files; no symlink
+    // or reparse traversal. These checks do not prove protection against a
+    // hostile local writer changing a binary after review.
+    let p=std::path::absolute(p)?;
+    let parent=p.parent().ok_or("invalid path")?;
+    let parent=directory(parent)?;
+    let p=parent.join(p.file_name().ok_or("invalid filename")?);
+    let meta=private_file(&p)?;
+    if meta.len()==0{return Err("empty runtime input".into());}
+    let mut f=File::open(&p)?;let mut h=Sha256::new();let mut b=[0_u8;65536];let mut bytes=0u64;
+    loop{let n=f.read(&mut b)?;if n==0{break;}bytes=bytes.checked_add(n as u64).ok_or("size")?;
+        if bytes>meta.len(){return Err("runtime input changed".into());}h.update(&b[..n]);}
+    if bytes!=meta.len()||format!("{:x}",h.finalize())!=expected{return Err("runtime input changed".into());}
+    Ok(p)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,tag="type",rename_all="snake_case")]
+enum Event{Text{content:String},Finish{reason:String},Usage{usage:Usage},Done}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Usage{prompt_tokens:Option<u64>,completion_tokens:Option<u64>,total_tokens:Option<u64>}
+#[derive(Serialize)]
+struct ResultRecord{lease:ai_agent_core::scheduler::Lease,revision:[u8;32],text:String,
+    prompt_tokens:u64,completion_tokens:u64,total_tokens:u64,finish:String}
+fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<ResultRecord>{
+    if raw.len() as u64>MAX_OUTPUT{return Err("output cap".into());}
+    let mut text=String::new();let mut finish=None;let mut usage=None;let mut done=false;
+    for line in raw.split(|b|*b==b'\n').filter(|l|!l.is_empty()){
+        if done{return Err("trailing events".into());}
+        match serde_json::from_slice::<Event>(line)?{
+            Event::Text{content} if finish.is_none()=>text.push_str(&content),
+            Event::Finish{reason} if finish.is_none()&&matches!(reason.as_str(),"stop"|"length")=>finish=Some(reason),
+            Event::Usage{usage:u} if usage.is_none()=>usage=Some(u),
+            Event::Done if finish.is_some()=>done=true,
+            _=>return Err("invalid event sequence".into()),
+        }
+    }
+    let finish=finish.ok_or("missing finish")?;let u=usage.ok_or("missing usage")?;
+    let (Some(p),Some(c),Some(t))=(u.prompt_tokens,u.completion_tokens,u.total_tokens) else{return Err("missing usage".into());};
+    if !done||p.checked_add(c)!=Some(t)||t>budget||c>max_output{return Err("invalid usage or incomplete output".into());}
+    Ok(ResultRecord{lease:message.lease.clone(),revision:message.revision,text,prompt_tokens:p,completion_tokens:c,total_tokens:t,finish})
+}
+struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf}
+impl Local{
+    fn publish(&self,r:&ResultRecord)->Result<()>{
+        let id=hash(&serde_json::to_vec(&("rustollama-local-result-v1",&self.c.binding_sha256,&r.lease,r.revision))?);
+        let raw=serde_json::to_vec(r)?;
+        if raw.len() as u64>MAX_OUTPUT*6{return Err("result cap".into());}
+        let mut count=0;for f in std::fs::read_dir(&self.results)?{
+            let f=f?;private_file(&f.path())?;
+            if f.file_name()=="scheduler-editor.lock"{continue;}
+            count+=1;if count>=512{return Err("result capacity".into());}
+        }
+        let mut t=tempfile::NamedTempFile::new_in(&self.results)?;t.write_all(&raw)?;t.as_file().sync_all()?;
+        t.persist_noclobber(self.results.join(format!("{id}.json"))).map_err(|_|"result exists or publication failed")?;
+        #[cfg(unix)] File::open(&self.results)?.sync_all()?;
+        Ok(())
+    }
+    async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<()>{
+        let c=&self.c;
+        let required=(c.startup_seconds+c.generation_seconds+5).checked_mul(1000).ok_or("runtime limit")?;
+        if required>runtime||u64::from(c.context)>budget{return Err("runtime profile exceeds grant".into());}
+        let mut cmd=Command::new(&self.probe);
+        cmd.arg("chat").arg(&self.server).arg(&self.model).arg(&self.dir).arg(&c.backend)
+            .arg(c.port.to_string()).arg(c.context.to_string()).arg(c.max_output.to_string())
+            .arg(c.threads.to_string()).arg(c.gpu_layers.to_string()).arg(c.startup_seconds.to_string())
+            .arg(c.generation_seconds.to_string()).current_dir(&self.dir).env_clear()
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        for name in ["PATH","SystemRoot","WINDIR","TEMP","TMP","TMPDIR","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES"]{
+            if let Some(value)=std::env::var_os(name){cmd.env(name,value);}
+        }
+        let mut child=cmd.spawn()?;
+        let mut input=child.stdin.take().ok_or("stdin unavailable")?;
+        let mut out=child.stdout.take().ok_or("stdout unavailable")?.take(MAX_OUTPUT+1);
+        let mut raw=Vec::new();
+        // Drain output concurrently with prompt write; timeout is not proof
+        // of child-tree exit. Any failure remains uncertain, never replay.
+        let result=tokio::time::timeout(Duration::from_millis(runtime),async{
+            let write=async{input.write_all(m.text().as_bytes()).await?;input.shutdown().await?;drop(input);Ok::<(),std::io::Error>(())};
+            let read=async{out.read_to_end(&mut raw).await?;if raw.len() as u64>MAX_OUTPUT{return Err(std::io::Error::other("output cap"));}Ok(())};
+            tokio::try_join!(write,read)?;
+            child.wait().await
+        }).await;
+        let status=match result{
+            Ok(Ok(s))=>s,
+            _=>{
+                let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
+                return Err("runtime completion uncertain".into());
+            },
+        };
+        // Existing llama-probe success means its own stop/reap and key cleanup
+        // succeeded. Not proof against arbitrary descendants or hostile binary.
+        if !status.success(){return Err("runtime completion uncertain".into());}
+        let r=decode(&raw,m,budget,u64::from(c.max_output))?;self.publish(&r)
+    }
+}
+impl Executor for Local{
+    async fn execute(&mut self,message:ResolvedMessage,max_tokens:u64,runtime_ms:u64)->Execution{
+        if self.run(&message,max_tokens,runtime_ms).await.is_ok(){Execution::Completed}else{Execution::Uncertain}
+    }
+}
+pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,config:&Path,sha:&str)->Result<()>{
+    let c=read_config(config,sha)?;
+    let t=now()?;if c.valid_until_ms<=t||c.valid_until_ms-t>86_400_000{return Err("approval must expire within 24h".into());}
+    let root=Root::lock(root)?;
+    let result_root=Root::lock(results)?;
+    let dir=directory(&c.runtime_dir)?;let msg=directory(messages)?;
+    let roots=[&root.path,&result_root.path,&dir,&msg];
+    for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct roots required".into());}}}
+    let messages=message_store(&root,&msg)?;
+    let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
+    let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:"local-probe".into()};
+    let max_runs=c.max_runs;
+    let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone()};
+    let mut conn=root.connect(false,false).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let mut q=DurableScheduler::restore(store,scope.clone(),now()?).await.map_err(error)?;
+    let binding=q.dispatch_binding(&scope,&grant.job).map_err(error)?;
+    if binding.sha256!=grant.binding_sha256||grant.valid_until_ms>binding.expires_ms||
+        u64::from(worker.c.context)>binding.max_tokens||
+        (worker.c.startup_seconds+worker.c.generation_seconds+5)*1000>binding.max_runtime_ms{
+        return Err("approved configuration mismatch".into());
+    }
+    let mut runs=0u32;
+    while runs<max_runs{
+        let at=now()?;if at>=grant.valid_until_ms{break;}
+        // No polling commits when idle before next observed wakeup.
+        // On signal during execution drop the future, leave durable lease
+        // unresolved and stop. No success is recorded without reconciliation.
+        let step=tokio::select!{
+            biased;
+            signal=tokio::signal::ctrl_c()=>{signal?;return Err("service stopped; review any occupied lease".into());},
+            step=q.dispatch_step(&scope,&grant,&messages,&mut worker,at)=>step.map_err(error)?,
+        };
+        match step{
+            Step::Completed{lease}=>{runs+=1;output(&serde_json::json!({"state":"completed","lease":lease}))?;},
+            Step::NeedsReview{lease}=>{output(&serde_json::json!({"state":"uncertain","lease":lease}))?;return Err("execution needs review".into());},
+            Step::Idle{next_ms}=>{
+                let Some(next)=next_ms else{break;};
+                let delay=next.min(grant.valid_until_ms).saturating_sub(now()?).max(1);
+                tokio::select!{signal=tokio::signal::ctrl_c()=>{signal?;break;},_=tokio::time::sleep(Duration::from_millis(delay))=>{}}
+            }
+        }
+    }
+    drop(q);conn.close().await?;Ok(())
+}

@@ -17,6 +17,8 @@ pub mod sqlite;
 pub mod editor;
 #[cfg(feature = "scheduler-lab-operator")]
 pub mod messages;
+#[cfg(feature = "scheduler-lab-operator")]
+pub mod dispatch;
 
 const LEGACY_VERSION: u32 = 1;
 const TIMELINE_VERSION: u32 = 2;

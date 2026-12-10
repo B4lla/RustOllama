@@ -1,5 +1,7 @@
 //! Explicit local offline F16 lab. No prompt material, execution, auth, or
 //! product DB. Use a disposable private directory and cooperating writers.
+#[path="scheduler_probe/local_dispatch.rs"]
+mod local_dispatch;
 use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},messages::{MessageStore,MAX_MESSAGE_BYTES,prompt_digest},sqlite::SqliteCheckpointStore};
 use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
 use ai_tool_broker::Scope;
@@ -14,6 +16,8 @@ scheduler-probe message-digest ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- PRO
 scheduler-probe message-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt
 scheduler-probe message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt MESSAGE_DIR GENERATION REVIEW_SHA --confirm-private-message
 scheduler-probe message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR
+scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
+scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
 scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
 scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe occurrences ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB AFTER_DUE|- LIMIT
@@ -172,6 +176,18 @@ async fn run(a:&[String])->Result<()>{
             let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
             let job=s.revision(&scope,id,rev).await.map_err(error)?.ok_or("job revision missing")?;
             output(&messages.verify(&scope,&job).map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("dispatch-review",[id,rev])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let job=s.revision(&scope,id,rev).await.map_err(error)?.ok_or("job missing")?;
+            output(&ai_agent_core::scheduler::durable::dispatch::job_binding(&scope,&job).map_err(error)?)?;
+            drop(s);conn.close().await?;
+        },
+        ("serve-local",[messages,results,config,sha,c]) if c=="--confirm-local"=>{
+            digest(sha)?;
+            local_dispatch::serve(Path::new(&a[1]),scope,Path::new(messages),Path::new(results),Path::new(config),sha).await?;
         },
         ("jobs",[after,limit])=>{
             let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
