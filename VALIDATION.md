@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+## F20/F21/F22 independiente
+
+21 pruebas nuevas escritas (10 placement_search, 11 accelerator_session), sin ejecución, compilación ni medición física. No RPC, SDK Intel ni detección real. Sin fases cerradas. Ver docs/distributed-inference-lab.md y docs/accelerator-lab.md.

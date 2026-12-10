@@ -35,3 +35,13 @@ cargo test --locked -p ai-runtime --test accelerator
 cargo clippy --locked -p ai-runtime --all-targets -- -D warnings
 python scripts/validation/f22_accelerator_contract.py
 ```
+
+## F22 — intentos, deadlines y fallback
+
+`accelerator_session` coordina un job puro con incarnation/job/attempt, clave exacta de dispositivo/backend y observación vigente de memoria compartida. Un intento primario y como máximo un fallback explícito CPU/Arc, en el mismo nodo/pool y con mismo formato/modelo/config/tarea; usa el contrato de elegibilidad anterior. Deadline acumulado y de intento, confirmación de dispositivo efectivo, política de calidad exacta y limpieza positiva; una terminación tardía no es éxito. Si el dispositivo efectivo difiere, exige stop. Cancelación no inicia fallback, pérdida o limpieza incierta bloquea hasta reconciliación positiva terminal sin replay. Nueva observación de memoria y pico/evidencia para fallback. No es una reserva global ni autorización; el host debe asegurar exclusión entre sesiones, fencing durable, reloj confiable y reconciliación física.
+
+```sh
+cargo test --locked -p ai-runtime --test accelerator_session
+cargo test --locked -p ai-runtime --test accelerator
+```
+11 pruebas nuevas escritas, no ejecutadas. No inicia runtimes, no detecta Intel, no convierte modelos ni afirma que una tarea esté soportada. Pendiente integración física, adapter y caché, exclusión F21 y autoridad de sesión.

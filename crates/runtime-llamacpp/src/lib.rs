@@ -2,3 +2,5 @@
 pub mod gguf;
 pub mod distributed;
 pub mod sse;
+
+pub mod placement_search;

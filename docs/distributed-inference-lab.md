@@ -31,3 +31,15 @@ python scripts/validation/f20_traffic_contract.py
 ```
 
 Primero generar/revisar lockfile según README. El script Python calcula sólo aritmética de fixture sintética; no ejecuta Rust. Sin verificación de versiones upstream ni hardware. Véase ADR-021, D160–D168 y VALIDATION.md.
+
+## F20/F21 — búsqueda de candidatos
+
+`placement_search` enumera hasta tres segmentos contiguos, un segmento por dispositivo y por nodo remoto, con participación del coordinador. Cada capa aporta pesos, KV, scratch y tiempos estimados para workload exacto, con coste fijo de dispositivo. Los pools físicos se agregan por ID, sin sumar CPU/iGPU/NPU ni tratar RAM remota como local. El host suministra presupuesto incremental, calibración por dispositivo y tráfico por segmento remoto, tasas por dirección y RTT; sin calibración del segmento se excluye. Se suman tiempos estimados y tráfico de coordinador, sin asumir pipeline o overlap. No calcula flags llama.cpp ni selecciona una colocación medida.
+
+Límites defensivos: 1024 capas, 8 dispositivos/pools, máximo 1 millón de evaluaciones y 64 resultados; la búsqueda puede ser incompleta y se informa. Orden por coste estimado, nodos y desempate estable. No estima carga inicial ni certifica calidad. El contraste con `Placement` valida rangos efectivos, cobertura y revisiones conforme al contrato anterior, no vincula todas las asignaciones físicas ni reemplaza evidencia del colector. No usar predicciones como recibos de ranking medido.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --test placement_search
+cargo test --locked -p ai-runtime-llamacpp --test distributed
+```
+10 pruebas nuevas escritas, no ejecutadas. Requiere calibración física, IDs autenticados, runtime/protocolo fijados, reservas F21 y RPC seguro antes de producto.

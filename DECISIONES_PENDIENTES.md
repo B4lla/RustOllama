@@ -596,3 +596,7 @@ ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, tam
 ### 0.0.51 — Ventanas persistentes (ADR-053)
 
 D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
+
+## F20/F21/F22 — búsqueda e intentos
+
+D162/D172/D173/D182/D183 avanzan parcialmente. Caps de búsqueda, orden por suma de tiempos estimados y scratch conservador son decisiones defensivas de laboratorio, no SLA ni modelo de coste físico validado; no inferir tráfico por frontera ni usar predicciones como medición. El contrato de intento permite un único fallback explícito tras limpieza, exige mismo pool y no crea leases globales. Pendiente evidencia auténtica de picos/calibración, compatibilidad de runtime y versiones, reservas distribuidas, conversión/compilación/caché y supervisor OS. D160–D186 permanecen abiertas; sin cambio A1–A5.
