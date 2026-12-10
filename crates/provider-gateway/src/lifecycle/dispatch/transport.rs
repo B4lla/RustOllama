@@ -1,0 +1,230 @@
+//! Bounded JSONL transport boundary for a host-supervised Codex connection.
+//! No process launch, SDK schema, permissions, credentials or background task.
+//! The caller owns a trusted, serialized, deadline-bounded I/O endpoint.
+use super::{CodexDispatch, Error as DispatchError, Digest, NativeLink};
+use crate::{codex, framing, AccountSnapshot, Negotiated};
+use crate::lifecycle::{Observation, Pool, sessions::Book};
+use ai_domain::EvidenceId;
+use serde_json::{Value, Map};
+use std::io::Write;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Dispatch(DispatchError),
+    Frame(framing::Error),
+    Decode,
+    Correlation,
+    Unsupported,
+    Closed,
+    Limit,
+    Sink,
+}
+impl From<DispatchError> for Error {
+    fn from(e: DispatchError) -> Self { Self::Dispatch(e) }
+}
+impl From<framing::Error> for Error {
+    fn from(e: framing::Error) -> Self { Self::Frame(e) }
+}
+
+/// Output of the trusted, version-pinned schema decoder, not a wire schema.
+/// The decoder verifies native IDs, payload and evidence redaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decoded {
+    Reply(codex::Reply),
+    Text {
+        thread: codex::NativeThreadRef,
+        turn: codex::NativeTurnRef,
+        evidence: EvidenceId,
+    },
+    Terminal {
+        thread: codex::NativeThreadRef,
+        turn: codex::NativeTurnRef,
+        outcome: codex::Outcome,
+    },
+}
+
+/// No raw prompt, stderr, response or native credential is retained or logged.
+/// Only one bounded frame may remain pending across calls.
+pub struct Transport {
+    dispatch: CodexDispatch,
+    decoder: framing::Decoder,
+    frame_limit: usize,
+    failed: bool,
+}
+impl Transport {
+    pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false })
+    }
+    pub fn phase(&self) -> codex::Phase { self.dispatch.phase() }
+    pub fn pending(&self) -> Option<&codex::Ticket> { self.dispatch.pending() }
+    pub fn pending_bytes(&self) -> usize { self.decoder.pending_bytes() }
+    pub fn terminal(&self) -> Option<codex::Outcome> { self.dispatch.terminal() }
+    pub fn failed(&self) -> bool { self.failed }
+
+    fn healthy(&self) -> Result<(), Error> {
+        if self.failed { Err(Error::Closed) } else { Ok(()) }
+    }
+    fn poison(&mut self, pool: &mut Pool) {
+        self.failed = true;
+        self.dispatch.quarantine(pool);
+    }
+    /// Encode the envelope ourselves: the caller cannot override id/method.
+    /// Params remain opaque; the host must validate them against the exact
+    /// release schema, policy, account and native thread/turn before dispatch.
+    fn write_frame(
+        writer: &mut impl Write, limit: usize, method: &str,
+        id: Option<u64>, params: Option<Map<String, Value>>,
+    ) -> Result<(), ()> {
+        let mut object = Map::new();
+        object.insert("method".to_owned(), Value::String(method.to_owned()));
+        if let Some(id) = id { object.insert("id".to_owned(), Value::from(id)); }
+        if let Some(params) = params { object.insert("params".to_owned(), Value::Object(params)); }
+        // serde's writer stops at the limit instead of allocating an
+        // unbounded encoded frame from a large params object.
+        let mut bytes = Limited::new(limit);
+        serde_json::to_writer(&mut bytes, &object).map_err(|_| ())?;
+        bytes.write_all(b"\n").map_err(|_| ())?;
+        writer.write_all(&bytes.data).map_err(|_| ())?;
+        writer.flush().map_err(|_| ())
+    }
+
+    /// The caller must supply a deadline-bounded writer. No async or
+    /// blocking subprocess supervision is implemented here. A partial write,
+    /// flush failure, or encoding failure poisons the lease, without replay.
+    pub fn send(&mut self, pool: &mut Pool, now: u64, operation: codex::Operation,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        params: Option<Map<String, Value>>, writer: &mut impl Write,
+    ) -> Result<codex::Ticket, Error> {
+        self.healthy()?;
+        let limit = self.frame_limit;
+        let result = self.dispatch.send(pool, now, operation, account, negotiated, policy,
+            |ticket| Self::write_frame(writer, limit, ticket.operation().method(), Some(ticket.id()), params));
+        if matches!(&result, Err(DispatchError::Transport)) { self.failed = true; }
+        result.map_err(Into::into)
+    }
+
+    pub fn initialized(&mut self, pool: &mut Pool, now: u64, account: &AccountSnapshot,
+        negotiated: &Negotiated, policy: Digest, writer: &mut impl Write,
+    ) -> Result<(), Error> {
+        self.healthy()?;
+        let limit = self.frame_limit;
+        let result = self.dispatch.initialized(pool, now, account, negotiated, policy,
+            |_| Self::write_frame(writer, limit, "initialized", None, None));
+        if matches!(&result, Err(DispatchError::Transport)) { self.failed = true; }
+        result.map_err(Into::into)
+    }
+
+    pub fn bind_native(&mut self, pool: &mut Pool, book: &mut Book, now: u64,
+        link: NativeLink, account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<(), Error> {
+        self.healthy()?;
+        self.dispatch.bind_native(pool, book, now, link, account, negotiated, policy)?;
+        Ok(())
+    }
+
+    /// Consume ordered bytes from exactly this authenticated connection.
+    /// The decoder and evidence sink are synchronous and trusted.
+    /// Unknown notifications and server requests are deliberately fail-closed
+    /// until their schemas/approval broker are implemented. A partial batch
+    /// may already have delivered evidence; it must never be resubmitted.
+    pub fn receive(
+        &mut self, pool: &mut Pool, now: u64, connection: &codex::ConnectionId, chunk: &[u8],
+        mut decode: impl FnMut(codex::Incoming, &str) -> Result<Decoded, Error>,
+        mut evidence: impl FnMut(EvidenceId) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        self.healthy()?;
+        self.dispatch.active(pool, now)?;
+        if connection != self.dispatch.session.connection() {
+            // A stale connection cannot poison a new worker's lease.
+            return Err(Error::Correlation);
+        }
+        let dispatch = &mut self.dispatch;
+        let mut cause = None;
+        let result = self.decoder.push(chunk, |line| {
+            let frame = (|| -> Result<(), Error> {
+                let envelope = codex::classify_line(line.as_bytes())
+                    .map_err(|_| Error::Decode)?;
+                match envelope {
+                    codex::Incoming::ServerRequest(_) |
+                    codex::Incoming::Notification(codex::Method::Unknown) => return Err(Error::Unsupported),
+                    codex::Incoming::Success(id) | codex::Incoming::ErrorReply(id)
+                        if dispatch.pending().map(codex::Ticket::id) != Some(id) => return Err(Error::Correlation),
+                    _ => {}
+                }
+                let decoded = decode(envelope, line)?;
+                match (envelope, decoded) {
+                    (codex::Incoming::Success(_) | codex::Incoming::ErrorReply(_), Decoded::Reply(reply)) => {
+                        dispatch.reply(pool, now, connection, envelope, reply)?;
+                    },
+                    (codex::Incoming::Notification(codex::Method::TextDelta),
+                        Decoded::Text { thread, turn, evidence: reference }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn)
+                            .map_err(|_| Error::Correlation)?;
+                        evidence(reference).map_err(|_| Error::Sink)?;
+                    },
+                    (codex::Incoming::Notification(codex::Method::TurnCompleted),
+                        Decoded::Terminal { thread, turn, outcome }) => {
+                        dispatch.finish_turn(pool, now, connection, &thread, &turn, outcome)?;
+                    },
+                    _ => return Err(Error::Correlation),
+                }
+                Ok(())
+            })();
+            if let Err(error) = frame {
+                cause = Some(error);
+                return Err(framing::Error::Consumer);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                self.poison(pool);
+                Err(cause.unwrap_or(Error::Frame(error)))
+            },
+        }
+    }
+
+    /// EOF or reader failure is loss of the live connection, never success,
+    /// even when the last frame had a newline or the turn had a terminal.
+    /// The supervisor must reconcile the physical worker and its effects.
+    pub fn disconnected(&mut self, pool: &mut Pool, now: u64) -> Result<(), Error> {
+        self.healthy()?;
+        self.dispatch.active(pool, now)?;
+        let result = self.decoder.finish();
+        self.poison(pool);
+        match result {
+            Ok(()) => Err(Error::Closed),
+            Err(error) => Err(Error::Frame(error)),
+        }
+    }
+
+    /// Return the reusable protocol session only with no buffered bytes and
+    /// independently verified terminal/idle evidence. No implicit checkpoint.
+    pub fn finish(mut self, pool: &mut Pool, now: u64, observation: Observation)
+        -> Result<codex::Session, Error> {
+        self.healthy()?;
+        self.dispatch.active(pool, now)?;
+        if self.decoder.pending_bytes() != 0 {
+            self.poison(pool);
+            return Err(Error::Frame(framing::Error::Truncated));
+        }
+        self.dispatch.finish(pool, now, observation).map_err(Into::into)
+    }
+}
+
+/// A bounded encoder buffer. Never send a partial oversized JSON object.
+struct Limited { data: Vec<u8>, limit: usize }
+impl Limited {
+    fn new(limit: usize) -> Self { Self { data: Vec::new(), limit } }
+}
+impl Write for Limited {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.data.len().checked_add(bytes.len()).is_none_or(|n| n > self.limit) {
+            return Err(std::io::Error::other("frame limit"));
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}

@@ -1,5 +1,7 @@
 //! F12b/F13 lease-bound native dispatch lab, not a vendor transport.
 //! A trusted host must serialize revocation, schema encoding and I/O.
+pub mod transport;
+
 use super::{Digest, Error as LifecycleError, Lease, Observation, Outcome, Pool, State, Surface, Uncertain};
 use super::sessions::{Book, NativeRef, PendingRun};
 use crate::{codex, AccountSnapshot, Negotiated};

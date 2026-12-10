@@ -305,3 +305,98 @@ fn dispatch_claude_sdk_remains_denied_by_approved_budget(){
     assert_eq!(b.admit(&mut p,1,&seg,run("claude-run"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::Budget));
     assert!(p.views().is_empty());
 }
+
+use l::dispatch::transport::{Transport, Decoded, Error as TransportError};
+fn transport_fixture(p:&mut l::Pool,b:&s::Book,lease:&l::Lease,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated))->Transport {
+    Transport::new(open_dispatch(p,b,lease,f),4096).unwrap()
+}
+fn tx(t:&mut Transport,p:&mut l::Pool,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated),op:c::Operation,wire:&mut Vec<u8>)->c::Ticket{
+    t.send(p,3,op,&f.2,&f.3,f.1.policy_revision,None,wire).unwrap()
+}
+fn rx_reply(t:&mut Transport,p:&mut l::Pool,ticket:&c::Ticket,reply:c::Reply){
+    let frame=format!("{{\"id\":{},\"result\":{{}}}}\n",ticket.id());
+    assert_eq!(t.receive(p,3,&connection(),frame.as_bytes(),|_,_|Ok(Decoded::Reply(reply.clone())),|_|panic!("unexpected text")),Ok(1));
+}
+fn tx_running(t:&mut Transport,p:&mut l::Pool,b:&mut s::Book,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated),wire:&mut Vec<u8>){
+    let ticket=tx(t,p,f,c::Operation::Initialize,wire);rx_reply(t,p,&ticket,c::Reply::Initialized);
+    t.initialized(p,3,&f.2,&f.3,f.1.policy_revision,wire).unwrap();
+    let ticket=tx(t,p,f,c::Operation::StartThread,wire);rx_reply(t,p,&ticket,c::Reply::Thread(native_thread()));
+    t.bind_native(p,b,3,native_link(f),&f.2,&f.3,f.1.policy_revision).unwrap();
+    let ticket=tx(t,p,f,c::Operation::StartTurn,wire);rx_reply(t,p,&ticket,c::Reply::Turn(native_turn()));
+}
+#[test]
+fn transport_frames_partial_batches_and_correlates_outgoing_envelope(){
+    let (mut p,b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);let mut wire=vec![];
+    let ticket=tx(&mut t,&mut p,&f,c::Operation::Initialize,&mut wire);
+    let value:serde_json::Value=serde_json::from_slice(&wire).unwrap();
+    assert_eq!(value["id"].as_u64(),Some(ticket.id()));assert_eq!(value["method"].as_str(),Some("initialize"));
+    let frame=format!("{{\"id\":{},\"result\":{{}}}}\r\n",ticket.id());
+    let bytes=frame.as_bytes();
+    assert_eq!(t.receive(&mut p,3,&connection(),&bytes[..5],|_,_|panic!("partial"),|_|panic!("text")),Ok(0));
+    assert_eq!(t.pending_bytes(),5);
+    assert_eq!(t.receive(&mut p,3,&connection(),&bytes[5..],|_,_|Ok(Decoded::Reply(c::Reply::Initialized)),|_|panic!("text")),Ok(1));
+    t.initialized(&mut p,3,&f.2,&f.3,f.1.policy_revision,&mut wire).unwrap();
+    let line=wire.split(|b|*b==b'\n').nth(1).unwrap();
+    let notification:serde_json::Value=serde_json::from_slice(line).unwrap();
+    assert_eq!(notification["method"].as_str(),Some("initialized"));assert!(notification.get("id").is_none());
+}
+#[test]
+fn transport_text_and_terminal_in_same_batch_require_exact_turn(){
+    let (mut p,mut b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);
+    tx_running(&mut t,&mut p,&mut b,&f,&mut vec![]);
+    let mut seen=vec![];
+    let input=b"{\"method\":\"item/agentMessage/delta\",\"params\":{}}\n{\"method\":\"turn/completed\",\"params\":{}}\n";
+    assert_eq!(t.receive(&mut p,4,&connection(),input,|kind,_|match kind{
+        c::Incoming::Notification(c::Method::TextDelta)=>Ok(Decoded::Text{thread:native_thread(),turn:native_turn(),evidence:ev("delta")}),
+        _=>Ok(Decoded::Terminal{thread:native_thread(),turn:native_turn(),outcome:c::Outcome::Completed}),
+    },|id|{seen.push(id);Ok(())}),Ok(2));
+    assert_eq!(seen,vec![ev("delta")]);assert_eq!(t.terminal(),Some(c::Outcome::Completed));
+    assert!(t.finish(&mut p,5,obs(lease.worker,2,&f.1)).is_ok());
+}
+#[test]
+fn transport_unknown_request_and_bad_correlation_poison_without_decode(){
+    let (mut p,b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);
+    let ticket=tx(&mut t,&mut p,&f,c::Operation::Initialize,&mut vec![]);
+    let stale=c::ConnectionId::parse("stale").unwrap();
+    assert_eq!(t.receive(&mut p,3,&stale,b"bad",|_,_|panic!("decode"),|_|panic!("sink")),Err(TransportError::Correlation));
+    assert!(!t.failed());assert_eq!(t.pending().unwrap().id(),ticket.id());
+    let input=b"{\"id\":\"request\",\"method\":\"unknown/approval\"}\n";
+    assert_eq!(t.receive(&mut p,3,&connection(),input,|_,_|panic!("unsupported decode"),|_|panic!("sink")),Err(TransportError::Unsupported));
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);assert!(t.failed());
+    assert_eq!(t.receive(&mut p,3,&connection(),input,|_,_|panic!("replay"),|_|panic!("sink")),Err(TransportError::Closed));
+}
+#[test]
+fn transport_truncation_and_eof_never_count_as_success(){
+    let (mut p,b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);
+    assert_eq!(t.receive(&mut p,3,&connection(),b"{",|_,_|panic!("partial"),|_|panic!("sink")),Ok(0));
+    assert_eq!(t.disconnected(&mut p,3),Err(TransportError::Frame(ai_provider_gateway::framing::Error::Truncated)));
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+    let (mut p,b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);
+    assert_eq!(t.disconnected(&mut p,3),Err(TransportError::Closed));assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+}
+#[test]
+fn transport_oversize_never_writes_and_partial_writer_failure_quarantines(){
+    let (mut p,b,lease,f)=dispatch_fixture();let mut t=Transport::new(open_dispatch(&mut p,&b,&lease,&f),64).unwrap();
+    let mut params=serde_json::Map::new();params.insert("large".into(),serde_json::Value::String("x".repeat(256)));
+    let mut wire=vec![];
+    assert!(t.send(&mut p,3,c::Operation::Initialize,&f.2,&f.3,f.1.policy_revision,Some(params),&mut wire).is_err());
+    assert!(wire.is_empty());assert!(t.failed());assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+    struct Partial(bool);
+    impl std::io::Write for Partial{
+        fn write(&mut self,b:&[u8])->std::io::Result<usize>{
+            if self.0{return Err(std::io::Error::other("closed"))}self.0=true;Ok(b.len().min(1))
+        }
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let (mut p,b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);
+    assert!(t.send(&mut p,3,c::Operation::Initialize,&f.2,&f.3,f.1.policy_revision,None,&mut Partial(false)).is_err());
+    assert!(t.failed());assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+}
+#[test]
+fn transport_rejects_text_for_another_turn_and_does_not_emit_evidence(){
+    let (mut p,mut b,lease,f)=dispatch_fixture();let mut t=transport_fixture(&mut p,&b,&lease,&f);
+    tx_running(&mut t,&mut p,&mut b,&f,&mut vec![]);
+    let input=b"{\"method\":\"item/agentMessage/delta\"}\n";
+    assert_eq!(t.receive(&mut p,4,&connection(),input,|_,_|Ok(Decoded::Text{thread:native_thread(),turn:c::NativeTurnRef::parse("wrong").unwrap(),evidence:ev("bad")}),|_|panic!("uncorrelated text")),Err(TransportError::Correlation));
+    assert!(t.failed());assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+}
