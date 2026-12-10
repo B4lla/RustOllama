@@ -18,5 +18,8 @@ yaml-rust2 = { version = "=0.10.4", default-features = false, optional = true }
 [features]
 skill-studio-lab = ["dep:yaml-rust2"]
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

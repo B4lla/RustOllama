@@ -25,3 +25,11 @@ CRUD en memoria, importación/exportación de paquetes revisados, asignaciones w
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-lab --test skill_library
 ```
+
+## Snapshot, archivos y contexto por turno
+
+Codec binario v1 acotado y canónico, receipt independiente, restauración con revalidación de paquetes, identidad y membresía, lectura/escritura por streams; importación física SKILL.md o carpeta y exportación no destructiva a staging, rechazo de links, tamaños y paths; ensamblado de fragmentos no confiables AGENTS + skill + recursos UTF-8 explícitos, presupuesto y revalidación. Seis pruebas escritas (una sólo Unix), no ejecutadas. El host debe implementar CAS/commit de receipt y bytes, ACL/contención de handles, publicación atómica, tokenizer y envío a proveedor; el FS exige árbol autorizado y sin escritores concurrentes. No se toca la migración compartida.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-lab --test skill_storage_context
+```

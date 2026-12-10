@@ -159,7 +159,7 @@ pub enum ResourceKind { Reference, Script, Asset, Other }
 /// Deliberately conservative portable relative resource paths. No hidden,
 /// reserved, credential or build paths; no absolute/URL/traversal semantics.
 /// Host is still responsible for handle-level filesystem containment.
-fn resource_path(path: &str) -> Result<ResourceKind> {
+pub(super) fn resource_path(path: &str) -> Result<ResourceKind> {
     if path.is_empty() || path.len() > 512 || path == "SKILL.md" { return Err(Error::Invalid); }
     let parts: Vec<_> = path.split('/').collect();
     if parts.len() > 16 { return Err(Error::Limit); }

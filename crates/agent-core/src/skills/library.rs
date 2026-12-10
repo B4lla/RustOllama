@@ -4,6 +4,10 @@ use super::{studio::{self, Package, PackageReview, Resource, ResourceKind}, Acti
 use ai_tool_broker::Scope;
 use std::collections::BTreeMap;
 
+pub mod snapshot;
+pub mod context;
+pub mod package_io;
+
 const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ASSIGNMENTS: usize = 4096;
 type Result<T> = std::result::Result<T, Error>;
