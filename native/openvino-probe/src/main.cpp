@@ -13,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -96,7 +97,7 @@ std::string reviewed_path(const char* raw,const char* ext,std::uintmax_t cap) {
     require(std::filesystem::file_size(p)<=cap);
     return s;
 }
-void effective(const ov::CompiledModel& model,const std::string& requested) {
+void effective(ov::CompiledModel& model,const std::string& requested) {
     const auto devices=model.get_property(ov::execution_devices);
     // No ambiguous GPU/GPU.0 aliases or silent CPU fallback.
     require(devices.size()==1&&devices.front()==requested);
@@ -144,7 +145,7 @@ void run(ov::Core& core,std::ostream& out,const std::string& device,
     const auto count=elements(input_shape);
     elements(output_shape);
     start=Clock::now();
-    const auto compiled=core.compile_model(model,device);
+    auto compiled=core.compile_model(model,device);
     const auto compile_ns=elapsed(start);
     effective(compiled,device);
     require(compiled.input().get_shape()==input_shape&&compiled.output().get_shape()==output_shape);
