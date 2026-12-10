@@ -69,3 +69,11 @@ incluidas 20 de series y recursos, Clippy estricto, build y fmt.
 Los dos subcomandos one-shot emitieron JSON válido. No se validan
 hardware, medidas físicas, datos adicionales de Windows,
 telemetría ni capacidad reservable.
+
+## F02/F02a: pool residente de laboratorio
+
+Rust 1.85.1 en Linux: 19 contratos de admisión, aislamiento, reservas y
+cuarentena más 16 de aceleradores del crate; build, formato y Clippy
+estricto. El estado Starting conserva sólo los valores usados para la
+admisión del lease, sin duplicar la solicitud completa. El pool no
+arranca procesos ni mide la memoria física; esos objetivos siguen abiertos.
