@@ -579,7 +579,7 @@ mod resident_tests {
 #[cfg(feature="agent-manual-tools-lab")]
 mod manual_tool_tests {
     use super::*;
-    use ai_agent_core::manual_tools::{ManualWorkspace,ReadTarget,GitCapture,inspect_git};
+    use ai_agent_core::manual_tools::{ManualWorkspace,ReadTarget,GitCapture,ManualApproval,git_approval_request,inspect_git};
     use ai_agent_core::profiles::{Profile,ProfileCatalog};
 
     fn scope()->Scope {
@@ -602,9 +602,24 @@ mod manual_tool_tests {
         let b=begin(&mut d,1);d.native_delta(1,&b,0,OutputKind::Tool,raw).unwrap();
         d.native_end(1,&b,EndReason::Tool,usage()).unwrap();d
     }
-    fn approved(d:&mut Driver<Sink>)->(Policy,ai_tool_broker::Approval,ai_agent_core::resilience::CallBinding) {
-        let p=policy(d,Decision::Ask);let (b,r)=d.pending_request().unwrap();
-        let a=p.approve(r,2,20).unwrap();d.evaluate(2,&p).unwrap();(p,a,b)
+    fn approved(d:&mut Driver<Sink>,exact:ai_tool_broker::Request)->(Policy,ManualApproval) {
+        let (_,r)=d.pending_request().unwrap();
+        let p=Policy::new(vec![
+            Rule { scope:r.scope.clone(),action:r.action,decision:Decision::Ask,fingerprint:Some(r.fingerprint) },
+            Rule { scope:exact.scope.clone(),action:exact.action,decision:Decision::Ask,fingerprint:Some(exact.fingerprint) }
+        ]);
+        let a=ManualApproval { call:p.approve(r,2,20).unwrap(),target:p.approve(&exact,2,20).unwrap() };
+        d.evaluate(2,&p).unwrap();(p,a)
+    }
+    fn approved_read(d:&mut Driver<Sink>,ws:&ManualWorkspace)->(Policy,ManualApproval,ReadTarget) {
+        let t=target(d.pending_request().unwrap().0);
+        let exact=ws.approval_request(d,&t).unwrap();
+        let (p,a)=approved(d,exact);(p,a,t)
+    }
+    fn approved_git(d:&mut Driver<Sink>)->(Policy,ManualApproval,GitCapture) {
+        let c=git_capture(d.pending_request().unwrap().0);
+        let exact=git_approval_request(d,&c).unwrap();
+        let (p,a)=approved(d,exact);(p,a,c)
     }
     fn workspace(dir:&PrivateDir)->ManualWorkspace {
         let root=dir.0.join("root");let control=dir.0.join("control");
@@ -620,8 +635,8 @@ mod manual_tool_tests {
     #[test]
     fn actual_workspace_read_preserves_line_boundaries_and_feedback() {
         let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
-        let (p,a,b)=approved(&mut d);
-        assert_eq!(ws.execute(&mut d,&p,a,target(b),ev("read"),3,||3,None).unwrap(),Next::Continue);
+        let (p,a,t)=approved_read(&mut d,&ws);
+        assert_eq!(ws.execute(&mut d,&p,a,t,ev("read"),3,||3,None).unwrap(),Next::Continue);
         let ai_agent_core::session::Feedback::Read(bytes)=&d.feedback().unwrap().output else { panic!("read"); };
         let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();
         assert_eq!(v["text"],"uno\né dos\n");assert_eq!(v["returned_lines"],2);assert_eq!(v["eof"],false);
@@ -631,7 +646,7 @@ mod manual_tool_tests {
     fn actual_workspace_search_returns_line_and_byte_offset() {
         let dir=PrivateDir::new();let ws=workspace(&dir);
         let mut d=proposed(ToolKind::Search,r#"{"tool":"search","arguments":{"path":"src/a","needle":"dos"}}"#);
-        let (p,a,b)=approved(&mut d);ws.execute(&mut d,&p,a,target(b),ev("search"),3,||3,None).unwrap();
+        let (p,a,t)=approved_read(&mut d,&ws);ws.execute(&mut d,&p,a,t,ev("search"),3,||3,None).unwrap();
         let ai_agent_core::session::Feedback::Search(bytes)=&d.feedback().unwrap().output else { panic!("search"); };
         let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();
         assert_eq!(v["matches"][0]["line"],2);assert_eq!(v["matches"][0]["byte_offset"],7);
@@ -639,22 +654,22 @@ mod manual_tool_tests {
     #[test]
     fn manual_target_and_scope_mismatch_do_not_dispatch() {
         let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
-        let (p,a,b)=approved(&mut d);let mut t=target(b);t.path="src/other".into();
+        let (p,a,mut t)=approved_read(&mut d,&ws);t.path="src/other".into();
         assert!(ws.execute(&mut d,&p,a,t,ev("bad"),3,||3,None).is_err());
         assert_eq!(d.phase(),Phase::Approval);assert!(d.harness().receipts().is_empty());
     }
     #[test]
     fn changed_file_cannot_yield_successful_receipt() {
         let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
-        let (p,a,b)=approved(&mut d);std::fs::write(dir.0.join("root/src/a"),"changed").unwrap();
-        assert!(ws.execute(&mut d,&p,a,target(b),ev("bad"),3,||3,None).is_err());
+        let (p,a,t)=approved_read(&mut d,&ws);std::fs::write(dir.0.join("root/src/a"),"changed").unwrap();
+        assert!(ws.execute(&mut d,&p,a,t,ev("bad"),3,||3,None).is_err());
         assert_eq!(d.harness().state(),RunState::Interrupted);assert!(d.feedback().is_none());
     }
     #[test]
     fn expired_manual_approval_never_reads_or_returns_feedback() {
         let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
-        let (p,a,b)=approved(&mut d);
-        assert!(ws.execute(&mut d,&p,a,target(b),ev("bad"),20,||3,None).is_err());
+        let (p,a,t)=approved_read(&mut d,&ws);
+        assert!(ws.execute(&mut d,&p,a,t,ev("bad"),20,||3,None).is_err());
         assert!(d.feedback().is_none());assert!(d.harness().receipts().is_empty());
     }
     fn git_capture(binding:ai_agent_core::resilience::CallBinding)->GitCapture {
@@ -665,8 +680,8 @@ mod manual_tool_tests {
     #[test]
     fn git_capture_uses_real_decoder_and_preserves_paths() {
         let mut d=proposed(ToolKind::GitInspect,r#"{"tool":"git_inspect","arguments":{"profile":"status"}}"#);
-        let (p,a,b)=approved(&mut d);
-        inspect_git(&mut d,&p,a,git_capture(b),ev("git"),3,||3,None).unwrap();
+        let (p,a,c)=approved_git(&mut d);
+        inspect_git(&mut d,&p,a,c,ev("git"),3,||3,None).unwrap();
         let ai_agent_core::session::Feedback::GitInspected(bytes)=&d.feedback().unwrap().output else { panic!("git"); };
         let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();
         assert_eq!(v["capture_only"],true);assert_eq!(v["branch"]["utf8"],"develop");
@@ -676,7 +691,7 @@ mod manual_tool_tests {
     fn git_capture_drift_and_wrong_profile_never_yield_success() {
         for drift in [false,true] {
             let mut d=proposed(ToolKind::GitInspect,r#"{"tool":"git_inspect","arguments":{"profile":"status"}}"#);
-            let (p,a,b)=approved(&mut d);let mut c=git_capture(b);
+            let (p,a,mut c)=approved_git(&mut d);
             if drift { c.after=b"# branch.oid (initial)\0# branch.head changed\0".to_vec(); }
             else { c.profile_fingerprint=[8;32]; }
             assert!(inspect_git(&mut d,&p,a,c,ev("git"),3,||3,None).is_err());
@@ -684,4 +699,48 @@ mod manual_tool_tests {
             assert!(d.harness().receipts().is_empty());
         }
     }
+    #[test]
+    fn exact_target_hash_is_covered_by_separate_approval() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
+        let (p,a,mut target)=approved_read(&mut d,&ws);
+        target.expected_sha256=ai_workspace::digest(b"changed");
+        // Even if the replacement hash matches the current file, the
+        // original operator confirmation was for different bytes.
+        std::fs::write(dir.0.join("root/src/a"),b"changed").unwrap();
+        assert!(matches!(ws.execute(&mut d,&p,a,target,ev("bad"),3,||3,None),
+            Err(ai_agent_core::manual_tools::Error::Authorization)));
+        assert_eq!(d.phase(),Phase::Approval);assert!(d.harness().receipts().is_empty());
+    }
+    #[test]
+    fn exact_target_approval_cannot_move_to_another_root() {
+        let dir=PrivateDir::new();let first=workspace(&dir);
+        let root=dir.0.join("root2");let control=dir.0.join("control2");
+        std::fs::create_dir(&root).unwrap();std::fs::create_dir(&control).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a"),"uno\né dos\ntres\n").unwrap();
+        let second=ManualWorkspace::open(&root,&control,scope(),R).unwrap();
+        let mut d=proposed(ToolKind::Read,READ);let (p,a,target)=approved_read(&mut d,&first);
+        assert!(matches!(second.execute(&mut d,&p,a,target,ev("bad"),3,||3,None),
+            Err(ai_agent_core::manual_tools::Error::Authorization)));
+        assert_eq!(d.phase(),Phase::Approval);
+    }
+    #[test]
+    fn revocation_of_target_rule_blocks_even_valid_original_approval() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
+        let (_,a,target)=approved_read(&mut d,&ws);
+        let revoked=policy(&d,Decision::Ask);
+        assert!(matches!(ws.execute(&mut d,&revoked,a,target,ev("bad"),3,||3,None),
+            Err(ai_agent_core::manual_tools::Error::Authorization)));
+        assert_eq!(d.phase(),Phase::Approval);
+    }
+    #[test]
+    fn changed_git_capture_requires_new_approval_even_if_bookends_match() {
+        let mut d=proposed(ToolKind::GitInspect,r#"{"tool":"git_inspect","arguments":{"profile":"status"}}"#);
+        let (p,a,mut c)=approved_git(&mut d);
+        c.before=b"# branch.oid (initial)\0# branch.head other\0".to_vec();c.after=c.before.clone();
+        assert!(matches!(inspect_git(&mut d,&p,a,c,ev("bad"),3,||3,None),
+            Err(ai_agent_core::manual_tools::Error::Authorization)));
+        assert_eq!(d.phase(),Phase::Approval);
+    }
+
 }

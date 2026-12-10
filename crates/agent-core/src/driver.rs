@@ -450,6 +450,9 @@ impl<S: JournalSink> Driver<S> {
     /// enforce read permission and data export policy. No automatic prompt use.
     pub fn retained_artifact(&self, store: &crate::artifacts::ArtifactStore,
         evidence: &EvidenceId, index: usize) -> Result<Vec<u8>> {
+        // A receipt in memory is not durable if the sink failed after the
+        // effect. Only separately verified recovery may expose its bytes.
+        if self.journal.poisoned() { return Err(DriverError::State); }
         store.load_live(self.harness(), evidence, index).map_err(DriverError::Artifact)
     }
 

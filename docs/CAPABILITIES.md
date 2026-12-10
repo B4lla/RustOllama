@@ -101,3 +101,5 @@ F06a: 68 pruebas nuevas escritas, no ejecutadas; retención local opt-in de arte
 F06a: puente opt-in a Pool F02 y HTTP/SSE loopback de llama-server ya aprovisionado; admisión, correlación y cancelación lógica. 75 pruebas nuevas acumuladas escritas, no ejecutadas; sin lanzamiento, tokenizer o validación física.
 
 F06a: puente manual opt-in a Workspace y parser Git, aprobación exacta obligatoria; 82 pruebas nuevas acumuladas escritas, no ejecutadas. No sandbox ni ejecución autónoma.
+
+F06a: aprobación manual ligada al target físico nominal y capturas exactas; hardening de cancelación, admisión y retención ante fallo del journal. 86 pruebas nuevas acumuladas escritas, no ejecutadas.

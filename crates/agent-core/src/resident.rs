@@ -78,6 +78,11 @@ impl ResidentTurn {
             || admission.key.configuration!=configuration(&request.binding.model,effective)
             || admission.queue_deadline_ms>deadline || admission.lease_ms>deadline.saturating_sub(now)
             || request.turn.max_output>8192 {
+            // The owned request cannot be retried after a rejected
+            // admission. Do not strand an active model turn.
+            if driver.stop_target()==Some(StopTarget::Model(request.binding.clone())) {
+                driver.interrupt(elapsed)?;
+            }
             return Err(Error::Invalid);
         }
         let request_id=match pool.enqueue(now,admission) {
@@ -157,8 +162,15 @@ impl ResidentTurn {
         endpoint:&Endpoint,mut now:impl FnMut()->u64,live:impl Fn()->bool,cancel:C)->Result<()> {
         let State::Leased(lease)=self.state else { return Err(Error::State); };
         let started=now();
-        self.live(driver,pool,started,lease)?;
-        if endpoint.runner!=lease.runner || endpoint.key!=self.key { return Err(Error::Stale); }
+        if let Err(error)=self.live(driver,pool,started,lease) {
+            // Do not stop a different pool incarnation or a newer lease.
+            if self.verify_pool(pool).is_ok() { let _=self.abort(driver,pool,started); }
+            return Err(error);
+        }
+        if endpoint.runner!=lease.runner || endpoint.key!=self.key {
+            self.abort(driver,pool,started)?;
+            return Err(Error::Stale);
+        }
         if !live() { self.abort(driver,pool,started)?;return Err(Error::Revoked); }
         let request=self.request.take().ok_or(Error::State)?;
         let deadline=self.deadline_ms.min(lease.deadline_ms);
@@ -235,7 +247,12 @@ impl ResidentTurn {
     pub fn complete<S:JournalSink>(&mut self,driver:&mut Driver<S>,pool:&mut Pool,now:u64,health:Health)->Result<()> {
         let State::Drained(lease)=self.state else { return Err(Error::State); };
         self.live(driver,pool,now,lease)?;
-        pool.finish(now,lease,pool::Finish::Completed,Some(health))?;
+        if let Err(error)=pool.finish(now,lease,pool::Finish::Completed,Some(health)) {
+            // Bad health quarantines the runner. Preserve the stop state
+            // instead of leaving the model turn active with an unusable lease.
+            self.abort(driver,pool,now)?;
+            return Err(error.into());
+        }
         self.state=State::Finished;
         driver.chat_response_end(self.elapsed(now)?,&self.binding,true)?;
         Ok(())
@@ -246,6 +263,12 @@ impl ResidentTurn {
     /// Never stop a different request that reused the runner.
     pub fn abort<S:JournalSink>(&mut self,driver:&mut Driver<S>,pool:&mut Pool,now:u64)->Result<Option<Stop>> {
         self.verify_pool(pool)?;
+        // A previously completed handle cannot interrupt final review,
+        // a subsequent turn, or another run sharing the same Driver type.
+        if self.state==State::Finished { return Ok(None); }
+        if driver.harness().run!=self.binding.run {
+            return Err(Error::Stale);
+        }
         if driver.stop_target().is_some() && driver.stop_target()!=Some(StopTarget::Model(self.binding.clone())) {
             return Err(Error::Stale);
         }
