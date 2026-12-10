@@ -1,5 +1,5 @@
 //! Immutable private local message material. Checkpoint stores only digest.
-//! Not encrypted at rest; trusted operator/cooperating local writers only.
+//! Optional authenticated encryption; legacy mode is explicit. Trusted local operator only.
 //! Never expose material by a hash-only lookup, in diagnostics, or on stdout.
 use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire};
 use crate::{Revision,scheduler::{Authorization,Context,Error,Job,Lease,Target}};
@@ -8,6 +8,16 @@ use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Component,Path,PathBuf}};
 use tempfile::NamedTempFile;
+use chacha20poly1305::{XChaCha20Poly1305,XNonce,aead::{Aead,KeyInit,Payload}};
+use zeroize::Zeroizing;
+const MARKER:&str="message-vault.v1";
+const MAGIC:&[u8;8]=b"RSPRM001";
+const OVERHEAD:u64=48;
+#[derive(Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct VaultBinding{version:u32,root:PathBuf,scope:ScopeWire,key_sha256:String}
+struct Sealed{binding:VaultBinding,key:Zeroizing<[u8;32]>}
+
 
 pub const MAX_MESSAGE_BYTES:usize=64*1024;
 const MAX_RECORD_BYTES:u64=512*1024;
@@ -30,7 +40,7 @@ struct Record{version:u32,binding:Binding,text:String}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct MessageReceipt{pub binding_sha256:String,pub bytes:usize,pub prompt_sha256:String,pub reused:bool}
 /// No Debug/Serialize; caller must not log or persist the text elsewhere.
-pub struct ResolvedMessage{pub lease:Lease,pub revision:Revision,pub target:Target,text:String}
+pub struct ResolvedMessage{pub lease:Lease,pub revision:Revision,pub target:Target,text:Zeroizing<String>}
 impl ResolvedMessage{pub fn text(&self)->&str{&self.text}}
 fn hex(b:&[u8])->String{b.iter().map(|n|format!("{n:02x}")).collect()}
 pub fn prompt_digest(text:&str)->Result<Revision>{
@@ -63,7 +73,7 @@ fn no_link(m:&fs::Metadata)->Result<()>{
 fn directory(p:&Path)->Result<PathBuf>{
     let p=std::path::absolute(p)?;
     if p.components().any(|c|matches!(c,Component::ParentDir)){return Err(MessageError::Denied);}
-    for a in p.ancestors(){let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err(MessageError::Denied);}}
+    for a in p.ancestors(){if !a.has_root(){continue;}let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err(MessageError::Denied);}}
     #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if fs::symlink_metadata(&p)?.mode()&0o077!=0{return Err(MessageError::Denied);}}
     Ok(p.canonicalize()?)
 }
@@ -76,69 +86,131 @@ fn checked_file(p:&Path)->Result<fs::Metadata>{
 fn present(p:&Path)->Result<bool>{
     match fs::symlink_metadata(p){Ok(_)=>{checked_file(p)?;Ok(true)},Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
-fn read(p:&Path)->Result<Record>{
+fn read_bytes(p:&Path,max:u64)->Result<Vec<u8>>{
     let m=checked_file(p)?;
-    if m.len()==0||m.len()>MAX_RECORD_BYTES{return Err(MessageError::Limit);}
-    let mut raw=Vec::new();File::open(p)?.take(MAX_RECORD_BYTES+1).read_to_end(&mut raw)?;
-    if raw.len() as u64!=m.len()||raw.len() as u64>MAX_RECORD_BYTES{return Err(MessageError::Invalid);}
-    let r:Record=serde_json::from_slice(&raw).map_err(|_|MessageError::Invalid)?;
-    if r.version!=1{return Err(MessageError::Invalid);}
-    receipt(&r.binding,&r.text,false)?;
-    Ok(r)
+    if m.len()==0||m.len()>max{return Err(MessageError::Limit);}
+    let mut raw=Vec::new();File::open(p)?.take(max+1).read_to_end(&mut raw)?;
+    if raw.len() as u64!=m.len()||raw.len() as u64>max{return Err(MessageError::Invalid);}
+    Ok(raw)
 }
-pub struct MessageStore{root:PathBuf,_lease:File}
+fn write_new(root:&Path,path:&Path,raw:&[u8])->Result<()>{
+    let mut tmp=NamedTempFile::new_in(root)?;
+    tmp.write_all(raw)?;tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|_|MessageError::Conflict)?;
+    #[cfg(unix)] File::open(root)?.sync_all()?;
+    Ok(())
+}
+pub struct MessageStore{root:PathBuf,_lease:File,sealed:Option<Sealed>}
 impl MessageStore{
-    /// Explicit existing private directory, distinct from scheduler root.
-    /// No implicit directory provisioning; Windows ACL is operator-managed.
-    pub fn open(root:&Path)->Result<Self>{
+    fn lock(root:&Path)->Result<Self>{
         let root=directory(root)?;
         let p=root.join(LOCK);present(&p)?;
         let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
         let lease=opts.open(&p)?;checked_file(&p)?;
         fs2::FileExt::try_lock_exclusive(&lease).map_err(|_|MessageError::Busy)?;
-        let s=Self{root,_lease:lease};s.inventory()?;Ok(s)
+        Ok(Self{root,_lease:lease,sealed:None})
+    }
+    /// Legacy only; never silently open a sealed root.
+    pub fn open(root:&Path)->Result<Self>{
+        let s=Self::lock(root)?;
+        if present(&s.root.join(MARKER))?{return Err(MessageError::Denied);}
+        s.inventory()?;Ok(s)
+    }
+    fn vault_binding(&self,scope:&Scope,key:&[u8;32])->VaultBinding{
+        VaultBinding{version:1,root:self.root.clone(),scope:ScopeWire::from(scope),key_sha256:hex(&Sha256::digest(key))}
+    }
+    /// New, empty private root only. No overwrite or automatic conversion.
+    pub fn initialize_sealed(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>,confirmed:bool)->Result<Self>{
+        if !confirmed{return Err(MessageError::Denied);}
+        let mut s=Self::lock(root)?;
+        for e in fs::read_dir(&s.root)?{
+            let e=e?;checked_file(&e.path())?;
+            if e.file_name()!=LOCK{return Err(MessageError::Conflict);}
+        }
+        let binding=s.vault_binding(scope,&key);
+        let raw=encoded(&binding)?;
+        if raw.len()>16384{return Err(MessageError::Limit);}
+        write_new(&s.root,&s.root.join(MARKER),&raw)?;
+        s.sealed=Some(Sealed{binding,key});Ok(s)
+    }
+    pub fn open_sealed(root:&Path,scope:&Scope,key:Zeroizing<[u8;32]>)->Result<Self>{
+        let mut s=Self::lock(root)?;
+        let binding=s.vault_binding(scope,&key);
+        let stored:VaultBinding=serde_json::from_slice(&read_bytes(&s.root.join(MARKER),16384)?)
+            .map_err(|_|MessageError::Invalid)?;
+        if stored!=binding{return Err(MessageError::Denied);}
+        s.sealed=Some(Sealed{binding,key});s.inventory()?;Ok(s)
+    }
+    pub fn is_sealed(&self)->bool{self.sealed.is_some()}
+    fn check_scope(&self,scope:&Scope)->Result<()>{
+        if self.sealed.as_ref().is_some_and(|s|s.binding.scope!=ScopeWire::from(scope)){return Err(MessageError::Denied);}
+        Ok(())
+    }
+    fn aad(b:&Binding)->Result<Vec<u8>>{
+        encoded(&("rustollama-sealed-message-v1",b))
+    }
+    fn seal(&self,b:&Binding,raw:&[u8])->Result<Zeroizing<Vec<u8>>>{
+        if raw.is_empty()||raw.len() as u64>MAX_RECORD_BYTES{return Err(MessageError::Limit);}
+        let Some(s)=&self.sealed else{return Ok(Zeroizing::new(raw.to_vec()));};
+        let cipher=XChaCha20Poly1305::new_from_slice(&s.key[..]).map_err(|_|MessageError::Invalid)?;
+        let mut nonce=[0_u8;24];getrandom::fill(&mut nonce).map_err(|_|MessageError::Io)?;
+        let ct=cipher.encrypt(XNonce::from_slice(&nonce),Payload{msg:raw,aad:&Self::aad(b)?}).map_err(|_|MessageError::Invalid)?;
+        let mut out=Zeroizing::new(Vec::with_capacity(32+ct.len()));
+        out.extend_from_slice(MAGIC);out.extend_from_slice(&nonce);out.extend_from_slice(&ct);Ok(out)
+    }
+    fn read(&self,p:&Path,b:&Binding)->Result<Record>{
+        let raw=Zeroizing::new(read_bytes(p,MAX_RECORD_BYTES+OVERHEAD)?);
+        let plain=if let Some(s)=&self.sealed{
+            if raw.len()<49||&raw[..8]!=MAGIC{return Err(MessageError::Invalid);}
+            let cipher=XChaCha20Poly1305::new_from_slice(&s.key[..]).map_err(|_|MessageError::Invalid)?;
+            Zeroizing::new(cipher.decrypt(XNonce::from_slice(&raw[8..32]),Payload{msg:&raw[32..],aad:&Self::aad(b)?}).map_err(|_|MessageError::Conflict)?)
+        }else{raw};
+        if plain.len() as u64>MAX_RECORD_BYTES{return Err(MessageError::Limit);}
+        let r:Record=serde_json::from_slice(&plain).map_err(|_|MessageError::Invalid)?;
+        if r.version!=1||r.binding!=*b{return Err(MessageError::Conflict);}
+        receipt(&r.binding,&r.text,false)?;Ok(r)
     }
     fn inventory(&self)->Result<usize>{
         let mut count=0;
         for e in fs::read_dir(&self.root)?{
             let e=e?;let n=e.file_name().into_string().map_err(|_|MessageError::Invalid)?;
             checked_file(&e.path())?;
-            if n==LOCK{continue;}
-            let key=n.strip_suffix(".json").ok_or(MessageError::Invalid)?;
+            if n==LOCK||self.is_sealed()&&n==MARKER{continue;}
+            let key=n.strip_suffix(if self.is_sealed(){".sealed"}else{".json"}).ok_or(MessageError::Invalid)?;
             if key.len()!=64||!key.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(MessageError::Invalid);}
             count+=1;if count>MAX_RECORDS{return Err(MessageError::Limit);}
-            if e.metadata()?.len()>MAX_RECORD_BYTES{return Err(MessageError::Limit);}
+            if e.metadata()?.len()>MAX_RECORD_BYTES+if self.is_sealed(){OVERHEAD}else{0}{return Err(MessageError::Limit);}
         }
         Ok(count)
     }
-    fn path(&self,b:&Binding)->Result<PathBuf>{Ok(self.root.join(format!("{}.json",id(b)?)))}
+    fn path(&self,b:&Binding)->Result<PathBuf>{Ok(self.root.join(format!("{}.{}",id(b)?,if self.is_sealed(){"sealed"}else{"json"})))}
     /// Publish message before admitting its checkpoint reference. Idempotent
     /// exact retry; never overwrite. An interrupted edit may leave an inert
     /// orphan; no automatic removal or execution from the message store.
     pub fn publish(&self,scope:&Scope,job:&Job,text:&str,confirmed:bool)->Result<MessageReceipt>{
         if !confirmed{return Err(MessageError::Denied);}
+        self.check_scope(scope)?;
         let b=binding(scope,job)?;let mut result=receipt(&b,text,false)?;let path=self.path(&b)?;
         if present(&path)?{
-            let old=read(&path)?;
+            let old=self.read(&path,&b)?;
             if old.binding!=b||old.text!=text{return Err(MessageError::Conflict);}
             result.reused=true;return Ok(result);
         }
         if self.inventory()?>=MAX_RECORDS{return Err(MessageError::Limit);}
-        let raw=encoded(&Record{version:1,binding:b,text:text.into()})?;
-        if raw.len() as u64>MAX_RECORD_BYTES{return Err(MessageError::Limit);}
-        let mut tmp=NamedTempFile::new_in(&self.root)?;
-        tmp.write_all(&raw)?;tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(path).map_err(|_|MessageError::Conflict)?;
-        #[cfg(unix)] File::open(&self.root)?.sync_all()?;
+        let record=Record{version:1,binding:b,text:text.into()};
+        let raw=Zeroizing::new(encoded(&record)?);
+        let material=self.seal(&record.binding,&raw)?;
+        write_new(&self.root,&path,&material)?;
         Ok(result)
     }
-    fn resolve(&self,scope:&Scope,job:&Job)->Result<String>{
+    fn resolve(&self,scope:&Scope,job:&Job)->Result<Zeroizing<String>>{
+        self.check_scope(scope)?;
         let b=binding(scope,job)?;let path=self.path(&b)?;
         if !present(&path)?{return Err(MessageError::Missing);}
-        let r=read(&path)?;
+        let r=self.read(&path,&b)?;
         if r.binding!=b{return Err(MessageError::Conflict);}
-        Ok(r.text)
+        Ok(Zeroizing::new(r.text))
     }
     pub fn verify(&self,scope:&Scope,job:&Job)->Result<MessageReceipt>{
         let text=self.resolve(scope,job)?;receipt(&binding(scope,job)?,&text,true)

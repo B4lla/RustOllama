@@ -67,3 +67,41 @@ fn immutable_scope_and_revision_binding_and_tamper(){
     std::fs::write(p,serde_json::to_vec(&v).unwrap()).unwrap();
     assert!(m.verify(&s,&j).is_err());
 }
+
+#[test]
+fn sealed_message_scope_key_and_ciphertext_are_checked(){
+    use zeroize::Zeroizing;
+    let d=private_temp();let s=scope();let j=job("private message material");
+    let key=||Zeroizing::new([7_u8;32]);
+    let m=MessageStore::initialize_sealed(d.path(),&s,key(),true).unwrap();
+    assert!(m.is_sealed());
+    assert!(!m.publish(&s,&j,"private message material",true).unwrap().reused);
+    assert!(m.publish(&s,&j,"private message material",true).unwrap().reused);
+    let mut other=s.clone();other.project=None;assert!(m.verify(&other,&j).is_err());
+    let path=std::fs::read_dir(d.path()).unwrap().map(|e|e.unwrap().path())
+        .find(|p|p.extension().is_some_and(|e|e=="sealed")).unwrap();
+    let mut bytes=std::fs::read(&path).unwrap();
+    assert!(!bytes.windows(b"private message material".len()).any(|w|w==b"private message material"));
+    drop(m);
+    assert!(MessageStore::open(d.path()).is_err());
+    assert!(MessageStore::open_sealed(d.path(),&other,key()).is_err());
+    assert!(MessageStore::open_sealed(d.path(),&s,Zeroizing::new([8;32])).is_err());
+    let m=MessageStore::open_sealed(d.path(),&s,key()).unwrap();
+    assert!(m.verify(&s,&j).is_ok());
+    let last=bytes.len()-1;bytes[last]^=1;std::fs::write(&path,bytes).unwrap();
+    assert!(m.verify(&s,&j).is_err());
+}
+#[tokio::test]
+async fn sealed_material_is_resolved_only_after_durable_start(){
+    use zeroize::Zeroizing;
+    let d=private_temp();let s=scope();let j=job("sealed");
+    let m=MessageStore::initialize_sealed(d.path(),&s,Zeroizing::new([9;32]),true).unwrap();
+    m.publish(&s,&j,"sealed",true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();q.advance(10).await.unwrap();
+    let auth=Authorization{scope:s.clone(),job:j.id.clone(),revision:j.revision,policy:j.policy,target:j.target.clone(),preapproved:true,valid_until_ms:90};
+    let l=q.claim(&s,&j.id,10,"w",20,&auth).await.unwrap();
+    let r=q.start_with_message(&s,&l,&auth,&m).await.unwrap();
+    assert_eq!(r.text(),"sealed");assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Running);
+}

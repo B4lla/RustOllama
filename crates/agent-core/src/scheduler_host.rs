@@ -31,6 +31,10 @@ scheduler-probe message-digest ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- PRO
 scheduler-probe message-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt
 scheduler-probe message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt MESSAGE_DIR GENERATION REVIEW_SHA --confirm-private-message
 scheduler-probe message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR
+scheduler-probe message-vault-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR KEY_REF KEY_SHA --confirm-empty-vault
+scheduler-probe sealed-message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt MESSAGE_DIR KEY_REF KEY_SHA GENERATION REVIEW_SHA --confirm-private-message
+scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR KEY_REF KEY_SHA
+scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
@@ -61,7 +65,7 @@ scheduler-probe occurrence-history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe attempts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS
 EDIT.json is a bounded, private JSON enum: Register, Replace, Control, Advance or Extend.
 Register/Replace accept Job (prompt/policy/revision digests; model/account references) and optional CalendarDraft.
-Message material is plaintext in a separate existing private directory; no printing of text.\nNo provider call or product permission grant. Local serve claims only its approved job. Advance updates only laboratory clock.
+Message material is private; sealed vaults require exact key, legacy is plaintext. KEY_REF is a private file or keyring:<id> with OS-keyring feature. No printing of text.\nNo provider call or product permission grant. Local serve claims only its approved job. Advance updates only laboratory clock.
 Apply requires operator confirmation that no external scheduler/worker is using this root.
 ";
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -86,7 +90,7 @@ fn no_link(m:&fs::Metadata)->Result<()>{
 fn directory(p:&Path)->Result<PathBuf>{
     let p=std::path::absolute(p)?;
     if p.components().any(|c|matches!(c,Component::ParentDir)){return Err("unsafe path".into());}
-    for a in p.ancestors(){let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err("not directory".into());}}
+    for a in p.ancestors(){if !a.has_root(){continue;}let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err("not directory".into());}}
     #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if fs::symlink_metadata(&p)?.permissions().mode()&0o077!=0{return Err("private directory required".into());}}
     Ok(p.canonicalize()?)
 }
@@ -120,6 +124,13 @@ fn message_store(root:&Root,path:&Path)->Result<MessageStore>{
     let p=directory(path)?;
     if p.starts_with(&root.path)||root.path.starts_with(&p){return Err("separate message directory required".into());}
     MessageStore::open(&p).map_err(error)
+}
+fn sealed_message_store(root:&Root,path:&Path,scope:&Scope,spec:&sealed_result::KeySpec,init:bool)->Result<MessageStore>{
+    let p=directory(path)?;
+    if p.starts_with(&root.path)||root.path.starts_with(&p){return Err("separate message directory required".into());}
+    let key=sealed_result::key(spec,&[root.path.as_path(),p.as_path()])?;
+    if init{MessageStore::initialize_sealed(&p,scope,key,true).map_err(error)}
+    else{MessageStore::open_sealed(&p,scope,key).map_err(error)}
 }
 struct Root{path:PathBuf,_lease:File}
 impl Root{
@@ -205,6 +216,46 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
             let mut q=EditorSession::open(store,scope).await.map_err(error)?;
             let (review,message)=q.apply_message(&edit,&text,&messages,generation,h,true).await.map_err(error)?;
             output(&serde_json::json!({"review":review,"message":message}))?;drop(q);conn.close().await?;
+        },
+        ("keyring-key-create",[c]) if c=="--confirm-os-keyring"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=crate::scheduler::durable::recovery::RecoverySession::open(store,scope).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            sealed_result::create_os_key()?;
+        },
+        ("message-vault-init",[messages,key,sha,c]) if c=="--confirm-empty-vault"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=crate::scheduler::durable::recovery::RecoverySession::open(store,scope.clone()).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            let _messages=sealed_message_store(&root,Path::new(messages),&scope,&spec,true)?;
+            output(&serde_json::json!({"sealed":true,"key_sha256":sha,"existing_messages_migrated":false}))?;
+        },
+        ("sealed-message-apply",[edit,prompt,messages,key,sha,g,h,c]) if c=="--confirm-private-message"=>{
+            let edit=read_edit(Path::new(edit))?;let text=zeroize::Zeroizing::new(read_message(Path::new(prompt))?);
+            let generation=n(g)?;digest(h)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            let messages=sealed_message_store(&root,Path::new(messages),&scope,&spec,false)?;
+            let mut conn=root.connect(false,false).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let mut q=EditorSession::open(store,scope).await.map_err(error)?;
+            let (review,message)=q.apply_message(&edit,&text,&messages,generation,h,true).await.map_err(error)?;
+            output(&serde_json::json!({"review":review,"message":message,"sealed":true}))?;drop(q);conn.close().await?;
+        },
+        ("sealed-message-verify",[id,rev,messages,key,sha])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            let messages=sealed_message_store(&root,Path::new(messages),&scope,&spec,false)?;
+            let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let job=s.revision(&scope,id,rev).await.map_err(error)?.ok_or("job revision missing")?;
+            output(&serde_json::json!({"message":messages.verify(&scope,&job).map_err(error)?,"sealed":true}))?;
+            drop(s);conn.close().await?;
         },
         ("message-verify",[id,rev,messages])=>{
             let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;

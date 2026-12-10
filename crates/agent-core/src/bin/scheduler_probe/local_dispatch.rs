@@ -1,7 +1,7 @@
 //! Local llama-probe consumer. Trusted pre-provisioned binaries/GGUF only.
 //! No shell, inherited cloud credentials, tool calls, remote endpoints, or
 //! automatic retry after any ambiguous process/output/commit result.
-use super::{Result,Root,private_file,directory,message_store,digest,error,output,Scope,Path,File,Read};
+use super::{Result,Root,private_file,directory,message_store,sealed_message_store,digest,error,output,Scope,Path,File,Read};
 use crate::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
     messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step,JobBinding,inspect_binding}};
 use serde::{Deserialize,Serialize};
@@ -26,6 +26,8 @@ struct Config{
     control_dir:Option<PathBuf>,
     #[serde(default)]
     result_key:Option<KeySpec>,
+    #[serde(default)]
+    message_key:Option<KeySpec>,
     #[cfg(windows)]
     #[serde(default)]
     windows_notice:Option<super::windows_notice::NoticeConfig>,
@@ -50,6 +52,9 @@ fn read_config(p:&Path,expected:Option<&str>)->Result<(Config,String)>{
         c.gpu_layers>1024||(c.backend=="cpu"&&c.gpu_layers!=0)||(c.backend=="cuda"&&c.gpu_layers==0)||
         !(1..=1800).contains(&c.startup_seconds)||!(1..=1800).contains(&c.generation_seconds)||
         !(1..=32).contains(&c.max_runs){return Err("invalid runtime profile".into());}
+    if let Some(key)=&c.message_key{
+        if c.result_key.as_ref().is_none_or(|r|r.sha256==key.sha256){return Err("sealed prompts require a distinct sealed result key".into());}
+    }
     Ok((c,sha))
 }
 fn validate_binding(c:&Config,b:&JobBinding,at:u64)->Result<()>{
@@ -69,7 +74,7 @@ pub(super) async fn review(root:&Root,scope:&Scope,path:&Path)->Result<()>{
     validate_binding(&c,&binding,now()?)?;
     output(&serde_json::json!({"config_sha256":sha,"binding":binding,"model_sha256":c.model_sha256,
         "backend":c.backend,"max_runs":c.max_runs,"valid_until_ms":c.valid_until_ms,
-        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"authorization":"operator_review_only"}))?;
+        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"sealed_messages_requested":c.message_key.is_some(),"authorization":"operator_review_only"}))?;
     conn.close().await?;Ok(())
 }
 fn verify_file(p:&Path,expected:&str)->Result<PathBuf>{
@@ -222,13 +227,11 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let dir=directory(&c.runtime_dir)?;let msg=directory(messages)?;
     let roots=[&root.path,&result_root.path,&dir,&msg];
     for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct roots required".into());}}}
-    if let Some(spec)=&c.result_key{
-        let parent=directory(spec.path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
-        if roots.iter().any(|r|parent.starts_with(r)||r.starts_with(&parent)){return Err("key directory overlaps data".into());}
-        if let Some(ctl)=&c.control_dir{
-            let ctl=directory(ctl)?;
-            if parent.starts_with(&ctl)||ctl.starts_with(&parent){return Err("key directory overlaps control".into());}
-        }
+    for spec in [&c.result_key,&c.message_key].into_iter().flatten(){
+        let mut key_roots:Vec<&Path>=roots.iter().map(|p|p.as_path()).collect();
+        let control_path=c.control_dir.as_ref().map(|p|directory(p)).transpose()?;
+        if let Some(ctl)=&control_path{key_roots.push(ctl.as_path());}
+        super::sealed_result::validate_key_location(spec,&key_roots)?;
     }
     let vault=Vault::open(&root,&result_root,&scope,c.result_key.as_ref())?;
     let control=if let Some(path)=&c.control_dir{
@@ -237,7 +240,10 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         Some(Arc::new(Session::create(&root.path,&ctl,&scope,&c.job,sha,t)?))
     }else{None};
     let result:Result<()>=async{
-    let messages=message_store(&root,&msg)?;
+    let messages=match &c.message_key{
+        Some(spec)=>sealed_message_store(&root,&msg,&scope,spec,false)?,
+        None=>message_store(&root,&msg)?,
+    };
     let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
     let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:vault.worker().into()};
     let max_runs=c.max_runs;

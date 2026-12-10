@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-107): vault de prompts, claves separadas para resultados, soporte opcional de keyring Windows/Linux y CLI de inicialización/verificación. Dos pruebas escritas no ejecutadas.
+- [ ] F16 producto: broker/worker autenticado, proveedores, fencing físico, IPC, política de rotación/retención y validación keyring/ACL/compilación/lockfile.
+
 - [x] F16 (ADR-106): vault local de resultados XChaCha20-Poly1305, clave explícita, intento durable separado, revisión/export/recuperación autenticada sin fallback. Dos tests escritos, no ejecutados.
 - [ ] F16 producto: cifrado de prompts, keyring/rotación, autorización autenticada de worker/proveedor, fencing físico, IPC y compilación/lockfile. No clave generada ni ejecución real.
 

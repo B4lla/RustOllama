@@ -53,8 +53,11 @@ fn publish(path:&Path,raw:&[u8])->Result<()>{
     #[cfg(unix)] File::open(parent)?.sync_all()?;
     Ok(())
 }
-fn key(spec:&KeySpec,roots:&[&Path])->Result<Zeroizing<[u8;32]>>{
+pub(super) fn key(spec:&KeySpec,roots:&[&Path])->Result<Zeroizing<[u8;32]>>{
     digest(&spec.sha256)?;
+    if let Some(id)=spec.path.to_str().and_then(|p|p.strip_prefix("keyring:")){
+        return os_key(id,&spec.sha256);
+    }
     let p=exclusive_parent(&spec.path,roots)?;
     if private_file(&p)?.len()!=32{return Err("key must be exactly 32 random bytes".into());}
     let mut k=Zeroizing::new([0_u8;32]);
@@ -63,6 +66,48 @@ fn key(spec:&KeySpec,roots:&[&Path])->Result<Zeroizing<[u8;32]>>{
         return Err("result key mismatch".into());
     }
     Ok(k)
+}
+pub(super) fn validate_key_location(spec:&KeySpec,roots:&[&Path])->Result<()>{
+    if let Some(id)=spec.path.to_str().and_then(|p|p.strip_prefix("keyring:")){
+        if !valid_id(id){return Err("invalid keyring reference".into());}
+        return Ok(());
+    }
+    exclusive_parent(&spec.path,roots)?;Ok(())
+}
+fn valid_id(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+#[cfg(all(feature="scheduler-lab-os-keyring",any(windows,target_os="linux")))]
+const SERVICE:&str="RustOllama.Scheduler.Lab.Keys.v1";
+fn os_key(id:&str,expected:&str)->Result<Zeroizing<[u8;32]>>{
+    if !valid_id(id){return Err("invalid keyring reference".into());}
+    #[cfg(all(feature="scheduler-lab-os-keyring",any(windows,target_os="linux")))]
+    {
+        let entry=keyring::Entry::new(SERVICE,id).map_err(|_|"keyring unavailable")?;
+        let raw=Zeroizing::new(entry.get_secret().map_err(|_|"keyring secret unavailable")?);
+        if raw.len()!=32||sha(&raw)!=expected{return Err("keyring secret mismatch".into());}
+        let mut k=Zeroizing::new([0_u8;32]);k[..].copy_from_slice(&raw);Ok(k)
+    }
+    #[cfg(not(all(feature="scheduler-lab-os-keyring",any(windows,target_os="linux"))))]
+    {let _=expected;Err("OS keyring support not enabled".into())}
+}
+pub(super) fn create_os_key()->Result<()>{
+    #[cfg(all(feature="scheduler-lab-os-keyring",any(windows,target_os="linux")))]
+    {
+        // Fresh random ID, no operator-chosen credential names, no overwrite.
+        let mut id=[0_u8;16];getrandom::fill(&mut id).map_err(|_|"OS randomness unavailable")?;
+        let id:String=id.iter().map(|b|format!("{b:02x}")).collect();
+        let entry=keyring::Entry::new(SERVICE,&id).map_err(|_|"keyring unavailable")?;
+        match entry.get_secret(){
+            Err(keyring::Error::NoEntry)=>{},
+            Ok(old)=>{drop(Zeroizing::new(old));return Err("keyring ID already exists".into());},
+            Err(_)=>return Err("keyring unavailable".into()),
+        }
+        let mut k=Zeroizing::new([0_u8;32]);getrandom::fill(&mut k[..]).map_err(|_|"OS randomness unavailable")?;
+        entry.set_secret(&k[..]).map_err(|_|"keyring write failed")?;
+        let fingerprint=sha(&k[..]);os_key(&id,&fingerprint)?;
+        output(&serde_json::json!({"key_ref":format!("keyring:{id}"),"key_sha256":fingerprint,"key_material_printed":false}))
+    }
+    #[cfg(not(all(feature="scheduler-lab-os-keyring",any(windows,target_os="linux"))))]
+    {Err("OS keyring support not enabled".into())}
 }
 pub(super) fn create_key(root:&Path,path:&Path)->Result<()>{
     let root=directory(root)?;

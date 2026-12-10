@@ -66,7 +66,7 @@ pub(super) async fn status(root:&Path,scope:Scope,results:&Path,job:&str,due:u64
     let mut store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     attempt_history(&mut store,&scope,&mut a).await?;
     let m=read_result(&results,&a,&vault)?;
-    output(&serde_json::json!({"attempt":a,"result":m.as_ref().map(|m|&m.receipt),"authenticated_with_local_key":vault.sealed(),"product_identity_verified":false}))?;
+    output(&serde_json::json!({"attempt":a,"result":m.as_ref().map(|m|&m.receipt),"authenticated_with_local_key":vault.sealed()&&m.is_some(),"product_identity_verified":false}))?;
     drop(store);conn.close().await?;Ok(())
 }
 pub(super) async fn export(root:&Path,scope:Scope,results:&Path,job:&str,due:u64,expected:&str,destination:&Path,key:Option<&KeySpec>)->Result<()>{
@@ -108,7 +108,7 @@ pub(super) async fn recover(root:&Path,scope:Scope,results:&Path,job:&str,due:u6
         Some(expected)=>q.apply(job,due,action,result_sha,expected,true).await.map_err(error)?,
     };
     output(&serde_json::json!({"review":review,"applied":expected.is_some(),"result":m.as_ref().map(|m|&m.receipt),
-        "authenticated_with_local_key":vault.sealed(),"physical_release_verified_by_program":false}))?;
+        "authenticated_with_local_key":vault.sealed()&&m.is_some(),"physical_release_verified_by_program":false}))?;
     drop(q);conn.close().await?;Ok(())
 }
 #[cfg(test)]
