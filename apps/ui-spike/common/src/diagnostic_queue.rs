@@ -46,13 +46,16 @@ pub(crate) struct DiagnosticQueue {
     catalog: Option<CatalogCapture>,
     history: Option<crate::history_capture::HistoryCapture>,
     history_active: bool,
+    preferences: Option<crate::preferences_capture::Capture>,
+    preferences_active: bool,
+    preferences_applied: bool,
     catalog_result: Option<Result<CatalogSnapshot, CatalogFailure>>,
     catalog_start: usize,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, history: None, history_active: false, catalog_result: None, catalog_start: 0 }
+            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, history: None, history_active: false, preferences: None, preferences_active: false, preferences_applied: false, catalog_result: None, catalog_start: 0 }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -78,9 +81,14 @@ impl DiagnosticQueue {
         self.history = Some(capture);
         if self.phase == Phase::Idle { self.phase = Phase::Ready; }
     }
+    pub(crate) fn configure_preferences(&mut self, capture: crate::preferences_capture::Capture) {
+        self.preferences = Some(capture);
+        if self.phase == Phase::Idle { self.phase = Phase::Ready; }
+    }
+    fn preferences_configured(&self, panel: Panel) -> bool { panel == Panel::Settings && self.preferences.is_some() }
     fn catalog_configured(&self, panel: Panel) -> bool { self.catalog.is_some() && catalog_capture::supports(panel) }
     fn history_configured(&self, panel: Panel) -> bool { panel == Panel::Chat && self.history.is_some() }
-    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog_configured(panel) || self.history_configured(panel) }
+    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog_configured(panel) || self.history_configured(panel) || self.preferences_configured(panel) }
     pub(crate) fn visible(&self, panel: Panel) -> bool {
         self.catalog_panel(panel) || crate::diagnostic_view::supports_panel(panel)
     }
@@ -88,7 +96,7 @@ impl DiagnosticQueue {
         self.catalog_configured(panel) || (crate::diagnostic_view::supports_panel(panel) && self.supported())
     }
     fn clear_observation(&mut self) {
-        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0; self.history_active = false;
+        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0; self.history_active = false; self.preferences_active = false; self.preferences_applied = false;
     }
     fn replay_for(&self, panel: Panel) -> Option<ReplayScope> {
         if panel == Panel::Audit { self.replay.clone() } else { None }
@@ -110,6 +118,28 @@ impl DiagnosticQueue {
         (self.history_configured(panel) && self.pending.is_none() && self.running.is_none()
             && self.revision < u64::MAX).then_some(Action::HistoryCaptureRead(self.revision))
     }
+    fn preferences_read_action(&self, panel: Panel) -> Option<Action> {
+        (self.preferences_configured(panel) && self.pending.is_none() && self.running.is_none()
+            && self.revision < u64::MAX).then_some(Action::PreferencesCaptureRead(self.revision))
+    }
+    fn preferences_apply_action(&self, panel: Panel) -> Option<Action> {
+        if !self.preferences_configured(panel) || self.origin != Some(panel) || !self.preferences_active ||
+            self.preferences_applied || self.phase != Phase::Observed || self.revision == u64::MAX { return None; }
+        self.catalog_result.as_ref()?.as_ref().ok()?.appearance()?;
+        Some(Action::PreferencesCaptureApply(self.revision))
+    }
+    pub(crate) fn take_appearance(&mut self, panel: Panel, revision: u64) -> Option<(Option<crate::Theme>, Option<Locale>)> {
+        if self.preferences_apply_action(panel) != Some(Action::PreferencesCaptureApply(revision)) { return None; }
+        let appearance = self.catalog_result.as_ref()?.as_ref().ok()?.appearance()?;
+        if !self.advance() { return None; }
+        self.preferences_applied = true;
+        Some(appearance)
+    }
+    pub(crate) fn invalidate_appearance_action(&mut self) {
+        if self.preferences_active && !self.preferences_applied && self.phase == Phase::Observed {
+            let _ = self.advance();
+        }
+    }
     fn cancel_action(&self) -> Option<Action> {
         (self.phase == Phase::Working && (self.pending.is_some() || self.running.is_some()))
             .then_some(Action::DiagnosticCancel(self.revision))
@@ -122,14 +152,18 @@ impl DiagnosticQueue {
         let capture = self.catalog_panel(panel);
         if !self.visible(panel) || (!capture && self.directory.is_none()) { return Vec::new(); }
         let mut controls = Vec::new();
-        if !capture || self.catalog_configured(panel) {
-            controls.push(ControlSpec { id: "diagnostic-refresh", label: if capture { Text::CatalogRead } else { Text::DiagnosticRefresh }, action: self.refresh_action_for(panel), selected: false });
+        if !capture || self.catalog_configured(panel) || (self.preferences_configured(panel) && self.directory.is_some()) {
+            controls.push(ControlSpec { id: "diagnostic-refresh", label: if self.catalog_configured(panel) { Text::CatalogRead } else { Text::DiagnosticRefresh }, action: self.refresh_action_for(panel), selected: false });
         }
         if self.history_configured(panel) {
             controls.push(ControlSpec { id: "history-capture-read", label: Text::HistoryCaptureRead, action: self.history_action(panel), selected: false });
         }
+        if self.preferences_configured(panel) {
+            controls.push(ControlSpec { id: "preferences-capture-read", label: Text::PreferencesCaptureRead, action: self.preferences_read_action(panel), selected: false });
+            controls.push(ControlSpec { id: "preferences-capture-apply", label: Text::PreferencesCaptureApply, action: self.preferences_apply_action(panel), selected: false });
+        }
         controls.push(ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_action(), selected: false });
-        if capture {
+        if self.catalog_configured(panel) || self.history_configured(panel) {
             for (id, label, next) in [("catalog-previous", Text::Previous, false), ("catalog-next", Text::Next, true)] {
                 controls.push(ControlSpec { id, label, action: self.catalog_page_action(panel, next), selected: false });
             }
@@ -155,8 +189,11 @@ impl DiagnosticQueue {
             return true;
         }
         let history = self.history_action(panel) == Some(action);
-        if history || self.refresh_action_for(panel) == Some(action) {
-            let catalog = if history {
+        let preferences = self.preferences_read_action(panel) == Some(action);
+        if history || preferences || self.refresh_action_for(panel) == Some(action) {
+            let catalog = if preferences {
+                self.preferences.clone().map(CatalogRequest::Preferences)
+            } else if history {
                 self.history.clone().map(CatalogRequest::History)
             } else { self.catalog.as_ref().and_then(|capture| capture.request(panel)) };
             let directory = if catalog.is_some() { PathBuf::new() }
@@ -164,6 +201,7 @@ impl DiagnosticQueue {
             if !self.advance() { return false; }
             self.clear_observation(); // never display a previous result as fresh
             self.history_active = history;
+            self.preferences_active = preferences;
             self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
@@ -180,7 +218,9 @@ impl DiagnosticQueue {
             flag.store(true, Ordering::Release);
             self.phase = Phase::Cancelling;
         } else { return; }
+        let preferences = self.preferences_active;
         self.clear_observation();
+        self.preferences_active = preferences;
         let _ = self.advance();
     }
     pub(crate) fn origin(&self)->Panel{self.origin.unwrap_or(Panel::Overview)}
@@ -231,7 +271,9 @@ impl DiagnosticQueue {
         if *running != revision { return false; }
         let cancelled = flag.load(Ordering::Acquire);
         self.running = None;
+        let preferences = self.preferences_active;
         self.clear_observation();
+        self.preferences_active = preferences;
         self.phase = if cancelled { Phase::Cancelled } else { Phase::WorkerFailed };
         let _ = self.advance();
         true
@@ -241,7 +283,10 @@ impl DiagnosticQueue {
             || self.catalog_result.as_ref().is_some_and(Result::is_err)
     }
     pub(crate) fn lines(&self, panel:Panel, locale: Locale) -> Vec<String> {
-        if self.catalog_panel(panel) { return self.catalog_lines(panel, locale); }
+        if self.preferences_configured(panel) && (self.preferences_active || self.directory.is_none()) {
+            return self.catalog_lines(panel, locale);
+        }
+        if self.catalog_configured(panel) || self.history_configured(panel) { return self.catalog_lines(panel, locale); }
         if !crate::diagnostic_view::supports_panel(panel){return Vec::new();}
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines_for(panel,locale); }
@@ -266,11 +311,19 @@ impl DiagnosticQueue {
     fn catalog_lines(&self, panel: Panel, locale: Locale) -> Vec<String> {
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         let history = self.history_configured(panel) && (self.history_active || !self.catalog_configured(panel));
-        let header = if history { crate::history_capture::header(locale) } else { catalog_capture::header(locale) };
+        let header = if self.preferences_configured(panel) { crate::preferences_capture::header(locale) }
+            else if history { crate::history_capture::header(locale) } else { catalog_capture::header(locale) };
         if self.origin == Some(panel) {
             if let Some(result) = &self.catalog_result {
                 return match result {
-                    Ok(snapshot) => snapshot.lines(locale, self.catalog_start),
+                    Ok(snapshot) => {
+                        let mut lines = snapshot.lines(locale, self.catalog_start);
+                        if self.preferences_active && self.preferences_applied {
+                            lines.push(tr("Apply action consumed; no database write. Read again for another review.",
+                                "Acción de aplicar consumida; sin escritura en base de datos. Lee de nuevo para otra revisión.").into());
+                        }
+                        lines
+                    }
                     Err(error) => vec![header.into(), catalog_capture::failure_text(locale, *error).into(),
                         tr("No records retained. Read explicitly again.", "Sin registros conservados. Repite la lectura explícitamente.").into()],
                 };
@@ -312,6 +365,64 @@ mod tests {
         q.phase = Phase::Working;
         q.pending = Some(DiagnosticRequest { revision: q.revision,
             directory: PathBuf::from("unused"), replay: None, catalog: None, cancelled: Arc::new(AtomicBool::new(false)) });
+    }
+    #[test]
+    fn preference_capture_coexists_with_diagnostics_and_requires_one_use_apply() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let t = dir.path().join("theme"); let l = dir.path().join("language");
+        std::fs::write(&t, "value=dark source_kind=global source_id=global\n")?;
+        std::fs::write(&l, "value=es source_kind=global source_id=global\n")?;
+        let args = vec!["fixtures".into(), "--preferences-capture".into(), t.into_os_string(), l.into_os_string(),
+            "global".into(), "global".into()];
+        let (_, Some(capture)) = crate::preferences_capture::split_startup_args(args)? else { panic!("missing capture"); };
+        let mut q = DiagnosticQueue::default();
+        q.configure(dir.path().join("unused-diagnostic")); q.configure_preferences(capture);
+        assert!(!q.ready());
+        assert_eq!(q.controls_for(Panel::Settings).len(), 4);
+        assert!(q.preferences_read_action(Panel::Overview).is_none());
+        assert!(q.preferences_apply_action(Panel::Settings).is_none());
+        let Some(read) = q.preferences_read_action(Panel::Settings) else { panic!("missing read"); };
+        assert!(q.apply_on(Panel::Settings, read));
+        assert!(!q.apply_on(Panel::Settings, read));
+        let Some(request) = q.take() else { panic!("missing request"); };
+        assert!(q.complete(request.run()));
+        let Some(Action::PreferencesCaptureApply(rev)) = q.preferences_apply_action(Panel::Settings) else { panic!("missing apply"); };
+        q.invalidate_appearance_action();
+        assert!(q.take_appearance(Panel::Settings, rev).is_none());
+        let Some(Action::PreferencesCaptureApply(rev)) = q.preferences_apply_action(Panel::Settings) else { panic!("missing apply"); };
+        assert!(q.take_appearance(Panel::Overview, rev).is_none());
+        assert_eq!(q.take_appearance(Panel::Settings, rev), Some((Some(crate::Theme::Dark), Some(Locale::Es))));
+        assert!(q.take_appearance(Panel::Settings, rev).is_none());
+        q.navigate(Panel::Settings, Panel::Overview);
+        assert!(q.catalog_result.is_none());
+        Ok(())
+    }
+    #[test]
+    fn model_explicit_apply_updates_window_only_and_does_not_touch_files() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        let t = dir.path().join("theme"); let l = dir.path().join("language");
+        let theme = "value=dark source_kind=global source_id=global\n";
+        let language = "value=es source_kind=global source_id=global\n";
+        std::fs::write(&t, theme)?; std::fs::write(&l, language)?;
+        let args = vec!["fixtures".into(), "--preferences-capture".into(), t.clone().into_os_string(), l.clone().into_os_string(),
+            "global".into(), "global".into()];
+        let (_, Some(capture)) = crate::preferences_capture::split_startup_args(args)? else { panic!("missing capture"); };
+        let mut model = crate::Model::new(dir.path().to_path_buf())?;
+        model.diagnostic.configure_preferences(capture);
+        assert!(model.dispatch(Action::Select(Panel::Settings)));
+        let Some(read) = model.diagnostic.preferences_read_action(Panel::Settings) else { panic!("missing read"); };
+        assert!(model.dispatch(read));
+        let Some(work) = model.take_diagnostic() else { panic!("missing request"); };
+        assert!(model.complete_diagnostic(work.run()));
+        assert_eq!(model.preferences(), crate::Preferences::default());
+        let Some(apply) = model.diagnostic.preferences_apply_action(Panel::Settings) else { panic!("missing apply"); };
+        assert!(model.dispatch(apply)); assert!(!model.dispatch(apply));
+        assert_eq!(model.preferences().theme, crate::Theme::Dark);
+        assert_eq!(model.locale(), Locale::Es);
+        assert_eq!(std::fs::read_to_string(t)?, theme);
+        assert_eq!(std::fs::read_to_string(l)?, language);
+        Ok(())
     }
     #[test]
     fn history_capture_is_explicit_inert_and_cleared_on_navigation() -> std::io::Result<()> {

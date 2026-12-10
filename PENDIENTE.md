@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F01 preferencias: capturas explícitas de lab-resolve-preference para tema/idioma, ámbito y fuente declarados, validación de herencia estructural, límites y lectura atómica en memoria del par, controles separados del diagnóstico, aplicación local explícita de campos soportados con acción de un uso. 8 pruebas escritas, no ejecutadas.
+- [ ] **Residual preferencias de producto:** autenticación, verificación de ascendencia y origen, IPC de lectura/escritura, seguimiento de tema OS y persistencia de ajustes autorizada; no se han modificado capturas ni base de datos.
+
 - [x] F00a/F01 historial offline: captura explícita de lab-read-messages, conversación/cursor declarados, lectura compartida con catálogo, revisión de hasta 16 mensajes y 2 MiB de captura, validación estricta de campos, secuencias y escapes, paginación completa del cuerpo escapado sin Markdown ni reutilización, cancelación y descarte al salir de Chat. 8 pruebas escritas, no ejecutadas.
 - [ ] **Residual historial de producto:** autenticación del origen, conversación y cursor reales, IPC autorizado, streaming, selección y edición de conversaciones persistidas; la captura no acredita existencia, permisos ni completitud.
 
