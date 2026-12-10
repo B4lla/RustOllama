@@ -131,7 +131,7 @@ impl Process {
         self.parked.take();
         self.input.take();
         self.output.take();
-        let _ = self.child.start_kill();
+        self.signal_failure();
     }
 
     pub(super) fn persist_retention(&mut self, book: &Book, now: u64,

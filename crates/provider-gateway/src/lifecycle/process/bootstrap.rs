@@ -152,7 +152,7 @@ impl Process {
             }
         }
         // Physical exit/reconciliation remains the caller's responsibility.
-        let _ = self.child.start_kill();
+        self.signal_failure();
     }
     async fn bootstrap_write(&mut self, pool: &mut Pool, gate: &Gate, account: &AccountSnapshot,
         negotiated: &Negotiated, bytes: &[u8], timeout_ms: u64, clock: &mut impl FnMut() -> u64,
