@@ -1,7 +1,7 @@
 //! Explicit, foreground laboratory supervisor for the daemon's own fixed
 //! maintenance worker. No shell, external adapters, automatic restart or IPC.
 use ai_persistence::{CheckDispatchOutcome, CheckJobState, Instance};
-use super::{maintenance_clock::ClockGuard, stop_signals::StopSignals};
+use super::{maintenance_clock::StartupRecovery, stop_signals::StopSignals};
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -72,24 +72,28 @@ async fn reconcile_reaped_worker(dir: &Path) {
 /// Explicit single fixed check, using the same clock, durable recovery and
 /// error reconciliation as the supervised batch. Never execute another ID.
 pub async fn run_single_check(dir: &Path, id: &ai_domain::JobId) -> Result<CheckJobState, ai_persistence::StoreError> {
-    use ai_persistence::StoreError;
-    let mut clock = ClockGuard::new();
-    let _ = clock.sample();
+    let mut startup = StartupRecovery::begin();
     let mut db = Instance::open(dir).await?;
-    let mut recovered = false;
     let result = async {
-        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
-        recovered = true;
-        if recovery.clock_blocked { return Err(StoreError::MaintenanceClock); }
+        startup.recover(&mut db).await?;
+        startup.admit(&db).await?;
+        let clock = startup.clock()?;
         db.run_check_job_guarded(id, |utc| clock.observe(utc)).await
     }.await;
-    if recovered && result.is_err() {
+    if startup.admitted() && result.is_err() {
         if let Err(error) = db.recover_check_jobs_preserving_timestamp().await {
             eprintln!("maintenance recovery deferred: {error}");
         }
     }
     db.close().await;
     result
+}
+
+// Abort a still-pending pipe reader on every early return, including errors
+// in stop/reap and output timeout. The child itself remains kill-on-drop.
+struct DrainTask<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for DrainTask<T> {
+    fn drop(&mut self) { self.0.abort(); }
 }
 
 /// The child owns the storage lease, not the supervisor. There is no PID-file
@@ -136,17 +140,18 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     }
     // This is the daemon's own fixed worker, not a generic subprocess logger.
     // Drain concurrently with wait and cap output even if the child misbehaves.
-    let mut drain = tokio::spawn(async move {
+    let mut drain = DrainTask(tokio::spawn(async move {
         let mut bytes = Vec::new();
         output.take(MAX_WORKER_OUTPUT + 1).read_to_end(&mut bytes).await?;
         if bytes.len() as u64 > MAX_WORKER_OUTPUT {
             return Err(io::Error::other("worker output limit exceeded"));
         }
         Ok::<_, io::Error>(bytes)
-    });
+    }));
     // A failed output drain is also a supervisor failure, not a reason
     // to wait out the entire run budget. Successful EOF may precede wait.
     let mut early_output = None;
+    let mut stopped_after_eof = false;
     let outcome = tokio::select! {
         biased;
         _ = signals.wait() => {
@@ -157,13 +162,13 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         }
         _ = tokio::time::sleep(RUN_LIMIT) => None,
         status = child.wait() => Some(status),
-        output = &mut drain => {
+        output = &mut drain.0 => {
             match output {
                 Ok(Ok(bytes)) => {
                     early_output = Some(bytes);
                     tokio::select! {
                         biased;
-                        _ = signals.wait() => None,
+                        _ = signals.wait() => { stopped_after_eof = true; None },
                         status = timeout(REAP_LIMIT, child.wait()) => status.ok(),
                     }
                 }
@@ -177,7 +182,7 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         Some(Ok(status)) if status.success() => {
             let bytes = match early_output {
                 Some(bytes) => bytes,
-                None => timeout(REAP_LIMIT, drain).await
+                None => timeout(REAP_LIMIT, &mut drain.0).await
                     .map_err(|_| io::Error::other("worker output drain timed out"))?
                     .map_err(|_| io::Error::other("worker output drain failed"))??,
             };
@@ -197,7 +202,11 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         None => {
             stop_and_reap(&mut child).await?;
             reconcile_reaped_worker(dir).await;
-            Err(io::Error::other("maintenance supervisor timed out; inspect durable job status"))
+            Err(io::Error::other(if stopped_after_eof {
+                "supervisor stopped; inspect durable job status"
+            } else {
+                "maintenance supervisor timed out; inspect durable job status"
+            }))
         }
     }
 }
@@ -254,10 +263,8 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     if stop.load(Ordering::Acquire) {
         return Err(io::Error::other("worker stopped before opening storage").into());
     }
-    let mut clock = ClockGuard::new();
-    let _ = clock.sample();
+    let mut startup = StartupRecovery::begin();
     let mut db = Instance::open(dir).await?;
-    let mut startup_recovered = false;
     let result = async {
         if stop.load(Ordering::Acquire) { return Ok(true); }
         // Storage is open and leased, but no recovery or job claim has happened.
@@ -271,18 +278,11 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             }
         }
         if stop.load(Ordering::Acquire) { return Ok(true); }
-        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
-        startup_recovered = true;
-        let recovered = recovery.report;
-        if recovery.clock_blocked {
-            eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
-            return Err(ai_persistence::StoreError::MaintenanceClock);
-        }
-        // Recovery is safe even if a previous process recorded a later time:
-        // it marks unknown, never replays. Dispatch and expiry must wait for
-        // the wall clock to reach the durable maintenance timestamp floor.
-        let now = clock.sample()?;
-        db.ensure_check_clock_floor(now).await?;
+        let recovered = startup.recover(&mut db).await?;
+        if stop.load(Ordering::Acquire) { return Ok(true); }
+        startup.admit(&db).await?;
+        if stop.load(Ordering::Acquire) { return Ok(true); }
+        let clock = startup.clock()?;
         println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         let mut completed = 0;
         let mut waited = false;
@@ -360,7 +360,7 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     // maintenance execution. If its batch fails, classify a durable running
     // claim immediately without trusting a potentially discontinuous clock.
     // If even this write fails, the next startup still handles the claim.
-    if startup_recovered && result.is_err() {
+    if startup.admitted() && result.is_err() {
         match db.recover_check_jobs_preserving_timestamp().await {
             Ok(count) => eprintln!("maintenance abnormal exit; unknown_maintenance_jobs={count}"),
             Err(error) => eprintln!("maintenance recovery deferred: {error}"),

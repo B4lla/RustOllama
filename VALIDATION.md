@@ -50,3 +50,5 @@ Base: `fa440f9b269545e2cdca64b42f0c46f78327d5f7` (0.0.87/v41). Ocho pruebas escr
 ## Candidato PR-04 sobre v43
 
 Doce tests trasladados más pruebas del reloj, no ejecutados en este candidato. Los resultados históricos de PR-01 no certifican esta integración. Cargo.lock sin cambio, resolver dependencia Windows y ejecutar comandos de [evidencia](docs/evidence/f01-pr04-integration-v43.md).
+
+Gate común de recuperación: dos unitarios async, un test de persistencia y un subprocess escritos, no ejecutados. Comprobar rechazo antes de admisión, suelo durable posterior, ausencia de readiness ante reloj bloqueado y cancelación del drenaje. Sin evidencia de autoridad externa ni compatibilidad física.

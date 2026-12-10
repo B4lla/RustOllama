@@ -546,3 +546,29 @@ async fn manual_expiry_rejects_future_floor() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn supervised_startup_refuses_future_run_floor_and_preserves_queued() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("future-run")?;
+    let at = i64::MAX as u64;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse("corr")?,
+        version: Version::V1, sequence: 1, created_ms: at, timestamp_ms: at,
+        origin: Origin::Local, state: RunState::Queued,
+    })?).await?;
+    let job = JobId::parse("queued-check")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(!output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("maintenance ready"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 1);
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}

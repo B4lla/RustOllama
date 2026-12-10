@@ -20,3 +20,7 @@ cargo build --locked --workspace
 ```
 
 Comparar contra HEAD actual de PR-01/02/05 antes de cualquier merge; este candidato es una base fija, no una integración completa de scheduler F16, autoridad de proveedores/nodos, UI ni fencing físico. No se ejecutó Cargo ni se alteró SQL. Verificar suspensión física por OS, dependencia y lockfile, migraciones preexistentes y contratos de recuperación del producto.
+
+## Gate común de recuperación y admisión
+
+StartupRecovery impone una única secuencia Fresh→Attempted→Recovered→Ready, bloquea errores y no permite obtener el reloj de despacho antes de readiness. Se usa en serve, IPC diagnóstico, worker supervisado y ejecución manual. Tras commit vuelve a leer el suelo combinado de runs/checks y muestrea el reloj; los consumidores sensibles a stop vuelven a comprobarlo antes de publicar readiness. El fallback tras salida no se ejecuta en el hijo si no llegó a admitir; el padre conserva recuperación bajo lease después de reap confirmado. DrainTask cancela el lector asíncrono pendiente al salir por cualquier rama y distingue parada tras EOF. Cuatro tests escritos, no ejecutados. No altera SQL, autoridad remota, scheduler, ni lockfile; preserva selección/claim atómicos y schema v43.
