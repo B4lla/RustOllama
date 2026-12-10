@@ -277,7 +277,11 @@ async fn generate(
     }) {
         return Err(failure("runtime did not return SSE"));
     }
-    let mut decoder = if options.require_phase_timings { Decoder::with_pinned_timings() } else { Decoder::default() };
+    let mut decoder = if options.require_phase_timings {
+        Decoder::with_pinned_timings()
+    } else {
+        Decoder::default()
+    };
     let mut first_text_ms = None;
     let mut usage: Option<ReportedUsage> = None;
     while let Some(chunk) = response
@@ -302,26 +306,32 @@ async fn generate(
     let phases = if options.require_phase_timings {
         let sample = decoder.finish_measured()?;
         if sample.generated_tokens > u64::from(config.profile.max_output)
-            || sample.prompt_tokens + sample.generated_tokens > u64::from(config.profile.context) {
-            return Err(failure("native phase measurements exceed the reviewed benchmark budget"));
+            || sample.prompt_tokens + sample.generated_tokens > u64::from(config.profile.context)
+        {
+            return Err(failure(
+                "native phase measurements exceed the reviewed benchmark budget",
+            ));
         }
         let visible = first_text_ms
-            .ok_or_else(|| failure("Arc laboratory comparison requires visible generated text"))?;
+            .ok_or_else(|| failure("measured generation requires visible generated text"))?;
         Some((sample, visible))
     } else {
         decoder.finish()?;
         None
     };
     if let Some((sample, visible)) = phases {
-        eprintln!("{}", json!({
-            "measurement": "pinned_llama_cpp_reported_phases",
-            "backend_requested": config.profile.backend,
-            "prefill_ms": sample.prefill_ms,
-            "decode_ms": sample.decode_ms,
-            "prompt_tokens": sample.prompt_tokens,
-            "generated_tokens": sample.generated_tokens,
-            "first_visible_text_ms": visible,
-        }));
+        eprintln!(
+            "{}",
+            json!({
+                "measurement": "pinned_llama_cpp_reported_phases",
+                "backend_requested": config.profile.backend,
+                "prefill_ms": sample.prefill_ms,
+                "decode_ms": sample.decode_ms,
+                "prompt_tokens": sample.prompt_tokens,
+                "generated_tokens": sample.generated_tokens,
+                "first_visible_text_ms": visible,
+            })
+        );
     }
     eprintln!(
         "{}",

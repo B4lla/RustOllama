@@ -125,8 +125,8 @@ El coordinador registra el payload que atraviesa su proxy loopback en ambas
 direcciones, en carga y en la ventana conjunta de generación. La salida se
 retiene si falta tráfico en una dirección. Hay límite de conexiones, buffers y
 bytes; la razón exacta bytes/token usa tokens de completado reportados o N/D
-si el runtime no los suministra. No son bytes de cable ni excluyen overhead de
-GGML; no separan prefill/decode ni atribuyen tráfico a tensores específicos.
+si el runtime no los suministra. No son bytes de cable y sí incluyen overhead de GGML. Los contadores de
+payload no separan prefill/decode ni atribuyen tráfico a tensores específicos.
 
 `rpc-compare` corre primero una referencia local sin RPC (puede fallar si el
 modelo no cabe localmente). Reutiliza el mismo GGUF, prompt, presupuesto,
@@ -174,3 +174,42 @@ commit upstream fijado y no descarga pesos. No acredita uso de OpenSSH ni LAN.
 El runner desactiva el ajuste automático (`--fit off`): la versión fijada
 puede emitir un mapa preliminar de ajuste de memoria antes del mapa real;
 no se usa ese mapa preliminar como autorización para enviar el prompt.
+
+
+## Perfiles de transporte y medidas comparables
+
+En el manifiesto del coordinador, `relay_profile` es opcional; sin él se
+mantiene `baseline`. Cada perfil actúa sólo en los sockets del relay
+loopback del coordinador: no cambia cifrado, SSH remoto, framing GGML ni
+colocación del modelo.
+
+| Perfil | Buffer por sentido y conexión | TCP_NODELAY | Máximo de buffers del relay |
+|---|---:|:---:|---:|
+| `baseline` | 32 KiB | no | 512 KiB |
+| `low_latency` | 32 KiB | sí | 512 KiB |
+| `bulk` | 128 KiB | no | 2 MiB |
+
+Para seleccionar una interfaz directa sin cambiar la ruta global, se puede
+añadir `ssh.source_ipv4` con una IPv4 privada local, distinta del destino
+revisado. Se pasa a [OpenSSH como dirección de origen](https://man.openbsd.org/ssh.1).
+No es un selector de NIC ni una prueba de enlace: si el sistema no tiene esa
+IP o no alcanza el destino, el intento falla. No hay fallback, descubrimiento,
+multipath, compresión ni RDMA. No se modifica la configuración de red.
+
+Activa `"measure_native_phases": true` y ejecuta `rpc-compare` con el mismo
+modelo, prompt, placement y backend entre perfiles. El resultado exige texto
+exacto y recuentos iguales a la referencia, timings del upstream fijado y
+caché de prompt cero. Mide hasta primer texto, prefill/decode del runtime
+y duración total. Registra también bytes y llamadas de escritura al socket
+en ambos sentidos; no cuenta paquetes, retransmisiones, cifrado ni overhead
+IP/SSH. Cambia sólo un perfil a la vez; para volver atrás elimina
+`relay_profile` o usa `baseline`.
+
+La matriz automatizada se activa al añadir `--transport-matrix` al comando
+reproducible anterior. Ejecuta tres muestras por perfil alternando el orden,
+recarga procesos, mide CPU acumulada de los hijos del fixture y exige
+calidad, ambas direcciones y cierre comprobado en cada muestra. Es CPU y
+loopback con transporte simulado: **el resultado no elige automáticamente
+un perfil ni acredita mejoras en una LAN física**. Antes de cambiar el
+default, repetir en tus equipos con modelos reales, ancho de banda/RTT y
+consumo por equipo, y medir estabilidad bajo carga.

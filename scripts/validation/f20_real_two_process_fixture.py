@@ -9,6 +9,8 @@ import hashlib
 import json
 from pathlib import Path
 import socket
+import resource
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -95,7 +97,7 @@ def free_ports():
             sock.close()
 
 
-def run_case(root, args, blocker):
+def run_case(root, args, blocker, profile="baseline", measured=False):
     ports = free_ports()
     server, forward, worker = ports
     native = args.native_bin
@@ -109,6 +111,7 @@ def run_case(root, args, blocker):
         "source_commit": COMMIT, "llama_server": artifact(native / "llama-server"),
         "model": artifact(root / "synthetic.gguf"), "private_dir": str(root),
         "server_port": server, "local_device": "CPU", "repeating_layers": 3 if blocker else 2,
+        "relay_profile": profile, "measure_native_phases": measured,
         "local_layers": 2 if blocker else 1, "context": 256, "max_output": 4,
         "threads": 2, "startup_seconds": 25, "generation_seconds": 15,
         "ssh": {
@@ -120,10 +123,14 @@ def run_case(root, args, blocker):
         },
     }))
     action = "rpc-chat" if blocker else "rpc-compare"
+    before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
     result = subprocess.run(
         [args.runner, action, coordinator_config, "--confirm-isolated-lab"],
         input=b"ab", capture_output=True, timeout=100, check=False,
     )
+    cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
+    fixture_cpu_ms = 1000 * (cpu.ru_utime + cpu.ru_stime - before_cpu.ru_utime - before_cpu.ru_stime)
+    sample = None
     stderr = result.stderr.decode("utf-8")
     if blocker:
         if result.returncode == 0 or result.stdout or "stream_complete" in stderr:
@@ -140,9 +147,24 @@ def run_case(root, args, blocker):
         counters = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
         if not any(r.get("same_text") is True for r in counters):
             raise RuntimeError("distributed generation differs from its synthetic baseline")
-        if not any(r.get("generation_request_bytes", 0) > 0
-                   and r.get("generation_response_bytes", 0) > 0 for r in counters):
+        sample = next((r for r in counters
+                       if r.get("measurement") == "coordinator_loopback_payload_not_wire_bytes"), None)
+        if not sample or sample["generation_request_bytes"] <= 0 or sample["generation_response_bytes"] <= 0:
             raise RuntimeError("bidirectional RPC payload was not observed")
+        if sample["relay_profile"] != profile or sample["connections_through_generation"] < 1:
+            raise RuntimeError("the reviewed relay profile was not observed")
+        expected_bytes = 128 * 1024 if profile == "bulk" else 32 * 1024
+        if sample["relay_buffer_bytes_per_direction"] != expected_bytes                 or sample["relay_tcp_nodelay"] != (profile == "low_latency")                 or sample["relay_max_user_buffer_bytes"] != 16 * expected_bytes:
+            raise RuntimeError("wrong relay settings or memory bound")
+        if measured:
+            phases = sample["generation_phases"]
+            baseline = next(r["local_phases"] for r in counters if r.get("same_text") is True)
+            if (not phases or not baseline or phases["completion_tokens"] != 4
+                or phases["prompt_tokens"] != baseline["prompt_tokens"]
+                or sample["generation_request_write_calls"] <= 0
+                or sample["generation_response_write_calls"] <= 0):
+                raise RuntimeError("missing native phases, token parity or write observations")
+        sample["fixture_child_cpu_ms"] = fixture_cpu_ms
         if "local_layers=1 remote_layers=1" not in stderr \
                 or "remote_cleanup=direct_child_reaped" not in stderr:
             raise RuntimeError("layer observation or managed worker receipt absent")
@@ -152,6 +174,31 @@ def run_case(root, args, blocker):
             if verify.connect_ex(("127.0.0.1", number)) == 0:
                 raise RuntimeError("fixture port remains open after cleanup")
 
+    return sample
+
+
+def compare_transport(root, args):
+    profiles = ["baseline", "low_latency", "bulk"]
+    results = {p: [] for p in profiles}
+    # Rotate first position to avoid giving one profile all cold starts.
+    for index in range(len(profiles)):
+        for p in profiles[index:] + profiles[:index]:
+            results[p].append(run_case(root, args, blocker=False, profile=p, measured=True))
+    summary = {}
+    for p, samples in results.items():
+        fields = ["load_ms", "generation_wall_ms", "load_request_bytes", "load_response_bytes",
+                  "generation_request_bytes", "generation_response_bytes",
+                  "generation_request_write_calls", "generation_response_write_calls",
+                  "fixture_child_cpu_ms"]
+        row = {f: round(statistics.median(sample[f] for sample in samples), 3) for f in fields}
+        for f in ("first_visible_ms", "prefill_ms", "decode_ms"):
+            row[f] = round(statistics.median(s["generation_phases"][f] for s in samples), 3)
+        row["runs"] = len(samples)
+        row["max_relay_user_buffer_bytes"] = samples[0]["relay_max_user_buffer_bytes"]
+        summary[p] = row
+    print(json.dumps({"schema": 1, "transport": "loopback_fixture_not_ssh_or_wire",
+                      "comparison": "native_cpu_transport_profiles_synthetic", "medians": summary}))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -159,6 +206,7 @@ def main():
     parser.add_argument("--native-bin", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--transport-matrix", action="store_true")
     args = parser.parse_args()
     source = subprocess.check_output(
         ["git", "-C", args.upstream, "rev-parse", "HEAD"], text=True
@@ -180,6 +228,8 @@ def main():
         synthetic_model(root / "synthetic.gguf")
         run_case(root, args, blocker=False)
         run_case(root, args, blocker=True)
+        if args.transport_matrix:
+            compare_transport(root, args)
     print("PASS: real two-process CPU RPC and exact baseline, wrong split blocked, ports closed")
 
 

@@ -3,10 +3,11 @@
 use super::reviewed_probe::{Capped, TextSummary, collect, summarize};
 use super::{Config, GenerationOptions, create_key, failure, generate, ready, stop};
 use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
+use ai_runtime_llamacpp::phase_timings::PhaseTimings;
 use ai_runtime_llamacpp::{
     gguf,
     rpc_layer_trace::{self, Observed, Trace, UPSTREAM_COMMIT},
-    rpc_payload_proxy::{self, Counters, Snapshot},
+    rpc_payload_proxy::{self, Counters, RelayProfile, Snapshot},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -73,6 +74,10 @@ struct Chat {
     threads: u16,
     startup_seconds: u16,
     generation_seconds: u16,
+    #[serde(default)]
+    relay_profile: RelayProfile,
+    #[serde(default)]
+    measure_native_phases: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +87,8 @@ struct Ssh {
     known_hosts: PathBuf,
     identity: PathBuf,
     host: Ipv4Addr,
+    #[serde(default)]
+    source_ipv4: Option<Ipv4Addr>,
     user: String,
     ssh_port: u16,
     forward_port: u16,
@@ -96,7 +103,6 @@ struct RemoteWorker {
     launcher: String,
     manifest: String,
 }
-
 
 fn source(commit: &str) -> io::Result<()> {
     if commit != UPSTREAM_COMMIT {
@@ -342,6 +348,9 @@ fn ssh_arguments(ssh: &Ssh, known_hosts: &str, identity: &str) -> io::Result<Vec
     }
     if ssh.ssh_port == 0
         || !ssh.host.is_private()
+        || ssh
+            .source_ipv4
+            .is_some_and(|source| !source.is_private() || source == ssh.host)
         || ssh.user.is_empty()
         || ssh.user.len() > 32
         || !ssh
@@ -400,6 +409,11 @@ fn ssh_arguments(ssh: &Ssh, known_hosts: &str, identity: &str) -> io::Result<Vec
     .map(|arg| (*arg).to_owned())
     .collect();
     args.push(format!("UserKnownHostsFile={known_hosts}"));
+    // An operator may select the source address of a reviewed direct IP
+    // link. OpenSSH must bind that exact address or the run fails.
+    if let Some(source) = ssh.source_ipv4 {
+        args.extend(["-b".to_owned(), source.to_string()]);
+    }
     if ssh.managed_worker.is_none() {
         args.push("-N".to_owned());
     }
@@ -485,7 +499,6 @@ async fn finish_forward(
     }
 }
 
-
 fn private_model_command(config: &Config, key: &Path) -> Command {
     let mut cmd = config.command(key);
     cmd.env_remove("PATH")
@@ -497,12 +510,35 @@ fn private_model_command(config: &Config, key: &Path) -> Command {
     cmd
 }
 
+type NativeSample = (PhaseTimings, u128);
+
+fn phase_json((phases, first_visible_ms): NativeSample) -> serde_json::Value {
+    serde_json::json!({
+        "first_visible_ms": first_visible_ms,
+        "prefill_ms": phases.prefill_ms,
+        "decode_ms": phases.decode_ms,
+        "prefill_tokens_per_second": phases.prefill_tokens_per_second(),
+        "decode_tokens_per_second": phases.decode_tokens_per_second(),
+        "prompt_tokens": phases.prompt_tokens,
+        "completion_tokens": phases.generated_tokens,
+    })
+}
+
+struct RunObservation {
+    placement: Observed,
+    load_ms: u128,
+    generation_ms: u128,
+    load: Snapshot,
+    complete: Snapshot,
+    phases: Option<NativeSample>,
+}
+
 async fn baseline(
     config: &Config,
     review: &Chat,
     prompt: &str,
     client: &reqwest::Client,
-) -> io::Result<(TextSummary, u128)> {
+) -> io::Result<(TextSummary, u128, Option<NativeSample>)> {
     let local = Config {
         executable: config.executable.clone(),
         model: config.model.clone(),
@@ -531,24 +567,24 @@ async fn baseline(
     let base = format!("http://127.0.0.1:{}", local.port);
     let load_start = Instant::now();
     let mut output = Capped(Vec::new());
-    let run: io::Result<u128> = tokio::select! {
+    let run: io::Result<(u128, Option<NativeSample>)> = tokio::select! {
         signal = tokio::signal::ctrl_c() => signal.and(Err(failure("cancelled"))),
         result = async {
             timeout(local.profile.startup_deadline, ready(&mut child, client, &base, &key))
                 .await.map_err(|_| failure("local baseline startup timed out"))??;
             let load_ms = load_start.elapsed().as_millis();
             let gen_start = Instant::now();
-            timeout(local.profile.generation_deadline, generate(client, &base, &key, &local, prompt,
-                GenerationOptions { load_ms, deterministic: true, require_phase_timings: false }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
-            Ok(gen_start.elapsed().as_millis())
+            let phases = timeout(local.profile.generation_deadline, generate(client, &base, &key, &local, prompt,
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
+            Ok((gen_start.elapsed().as_millis(), phases))
         } => result,
     };
     let closed = stop(&mut child).await;
     let removed = api_key.close();
     closed?;
     removed?;
-    let elapsed = run?;
-    Ok((summarize(&output.0)?, elapsed))
+    let (elapsed, phases) = run?;
+    Ok((summarize(&output.0)?, elapsed, phases))
 }
 
 fn model_command(config: &Config, key: &Path, r: &Chat, proxy_port: u16) -> Command {
@@ -708,6 +744,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
         listener,
         review.ssh.forward_port,
         Arc::clone(&totals),
+        review.relay_profile,
         proxy_stop,
     ));
     let child = model_command(&config, api_key.path(), &review, proxy_port).spawn();
@@ -735,7 +772,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
     let started = Instant::now();
     let mut output = Capped(Vec::new());
     let mut proxy_ended = false;
-    let run: io::Result<(Observed, u128, Snapshot, Snapshot)> = tokio::select! {
+    let run: io::Result<RunObservation> = tokio::select! {
         biased;
         signal = tokio::signal::ctrl_c() => signal.and(Err(failure("cancelled"))),
         status = forward.wait() => Err(failure(if status.is_ok() {
@@ -755,11 +792,15 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             if child.try_wait()?.is_some() { return Err(failure("model exited before generation")); }
             let after_load = totals.snapshot();
             let gen_start = Instant::now();
-            timeout(generation_limit, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms: started.elapsed().as_millis(), deterministic: true, require_phase_timings: false },
+            let load_ms = started.elapsed().as_millis();
+            let phases = timeout(generation_limit, generate(&client, &base, &key, &config, &prompt,
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases },
                 &mut output))
                 .await.map_err(|_| failure("generation timed out"))??;
-            Ok((view, gen_start.elapsed().as_millis(), after_load, totals.snapshot()))
+            Ok(RunObservation {
+                placement: view, load_ms, generation_ms: gen_start.elapsed().as_millis(),
+                load: after_load, complete: totals.snapshot(), phases,
+            })
         } => result,
     };
     let model_alive = child.try_wait();
@@ -792,7 +833,14 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             return Err(failure("runtime trace did not close"));
         }
     };
-    let (view, generation_ms, load, complete) = run?;
+    let RunObservation {
+        placement: view,
+        load_ms,
+        generation_ms,
+        load,
+        complete,
+        phases,
+    } = run?;
     monitor?;
     if !proxy_live || model_alive?.is_some() || forward_alive?.is_some() {
         return Err(failure("one of the local children exited before cleanup"));
@@ -806,6 +854,15 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
         ));
     }
     let remote = summarize(&output.0)?;
+    if let Some((local_text, _, Some((local, _)))) = comparison.as_ref() {
+        if !phases.is_some_and(|(remote, _)| local.same_work(remote))
+            || local_text.hash != remote.hash
+        {
+            return Err(failure(
+                "distributed benchmark did not match the reviewed local output and token work",
+            ));
+        }
+    }
     let bytes_per_token = remote.completion_tokens.filter(|n| *n > 0).map(|tokens| {
         serde_json::json!({"payload_bytes": request + response, "reported_completion_tokens": tokens})
     });
@@ -813,6 +870,21 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
         "{}",
         serde_json::json!({
             "measurement": "coordinator_loopback_payload_not_wire_bytes",
+            "relay_profile": review.relay_profile.label(),
+            "relay_tcp_nodelay": review.relay_profile.tcp_nodelay(),
+            "relay_buffer_bytes_per_direction": review.relay_profile.buffer_bytes(),
+            "relay_max_user_buffer_bytes": review.relay_profile.max_user_buffer_bytes(),
+            "ssh_source_binding_requested": review.ssh.source_ipv4.is_some(),
+            "connections_through_generation": complete.connections,
+            "load_ms": load_ms,
+            "generation_wall_ms": generation_ms,
+            "generation_phases": phases.map(phase_json),
+            "load_request_write_calls": load.request_writes,
+            "load_response_write_calls": load.response_writes,
+            "generation_request_write_calls": complete.request_writes.saturating_sub(load.request_writes),
+            "generation_response_write_calls": complete.response_writes.saturating_sub(load.response_writes),
+            "generation_request_read_chunks": complete.request_chunks.saturating_sub(load.request_chunks),
+            "generation_response_read_chunks": complete.response_chunks.saturating_sub(load.response_chunks),
             "load_request_bytes": load.request_bytes,
             "load_response_bytes": load.response_bytes,
             "generation_request_bytes": request,
@@ -820,13 +892,14 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             "generation_bytes_per_token_ratio": bytes_per_token,
         })
     );
-    if let Some((local, local_ms)) = comparison {
+    if let Some((local, local_ms, local_phases)) = comparison {
         eprintln!(
             "{}",
             serde_json::json!({
                 "comparison": "exact_text_not_numerical_parity",
                 "same_text": local.hash == remote.hash,
                 "local_generation_ms": local_ms, "distributed_generation_ms": generation_ms,
+                "local_phases": local_phases.map(phase_json),
                 "local_prompt_tokens": local.prompt_tokens, "distributed_prompt_tokens": remote.prompt_tokens,
                 "local_completion_tokens": local.completion_tokens,
                 "distributed_completion_tokens": remote.completion_tokens,
@@ -904,6 +977,7 @@ mod tests {
             known_hosts: "/p/hosts".into(),
             identity: "/p/key".into(),
             host: Ipv4Addr::new(192, 168, 0, 2),
+            source_ipv4: None,
             user: "rpc_worker".to_owned(),
             ssh_port: 22,
             forward_port: 15052,
@@ -944,6 +1018,30 @@ mod tests {
         peer.managed_worker.as_mut().unwrap().launcher = "/opt/w;id".to_owned();
         assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
         assert!(!safe_remote_path("/opt/../launcher"));
+    }
+
+    #[test]
+    fn direct_link_binding_is_explicit_and_never_uses_a_public_or_peer_address() {
+        let mut peer = known_peer();
+        let base = ssh_arguments(&peer, "/p/hosts", "/p/key").unwrap();
+        assert!(!base.contains(&"-b".to_owned()));
+        peer.source_ipv4 = Some(Ipv4Addr::new(192, 168, 0, 1));
+        let tuned = ssh_arguments(&peer, "/p/hosts", "/p/key").unwrap();
+        assert!(
+            tuned
+                .windows(2)
+                .any(|p| p[0] == "-b" && p[1] == "192.168.0.1")
+        );
+        assert!(tuned.contains(&"StrictHostKeyChecking=yes".to_owned()));
+        for refused in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(192, 168, 0, 2),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ] {
+            peer.source_ipv4 = Some(refused);
+            assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
+        }
     }
 
     #[test]
@@ -1027,7 +1125,10 @@ mod tests {
     #[test]
     fn output_is_bounded_and_comparison_ignores_stream_chunking() {
         let mut cap = Capped(Vec::new());
-        assert!(cap.write_all(&vec![0; crate::reviewed_probe::MAX_OUTPUT + 1]).is_err());
+        assert!(
+            cap.write_all(&vec![0; crate::reviewed_probe::MAX_OUTPUT + 1])
+                .is_err()
+        );
         assert!(cap.0.is_empty());
         let a =
             summarize(b"{\"type\":\"text\",\"content\":\"ab\"}\n{\"type\":\"done\"}\n").unwrap();

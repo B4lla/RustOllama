@@ -71,7 +71,7 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \
             "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f20_real_two_process_fixture.py \
             --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
-            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private"
+            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private" --transport-matrix
       - name: Check Arc gates with a mock backend and a real CPU reference
         run: |
           PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \

@@ -157,3 +157,17 @@ En la ejecución Windows de `4f7720d`, Clippy encontró una importación usada
 sólo por tests Unix. Se eliminó del alcance general y se referencia la
 constante sólo en el test que la usa. Windows se comprueba por CI del nuevo
 commit, no mediante la ejecución Linux anterior.
+
+
+## F23 — perfiles de relay y medición comparativa
+
+Con llama.cpp CPU del commit fijado, GGUF sintético y SSH simulado en el
+mismo host, se probaron tres invocaciones por perfil, 1 capa local y 1 remota,
+4 tokens idénticos y cierre comprobado por muestra. Una ejecución local:
+182/181/221 ms de generación total (baseline/low_latency/bulk), y
+48/49/89 ms al primer texto. Todas observaron 198.809 B de ida y 4.307 B
+de vuelta durante generación. El máximo de buffers pasó de 512 KiB a
+2 MiB con bulk. Ninguna evidencia justifica cambiar el default ni extrapolar
+a Ethernet física; las duraciones son una muestra sintética, no un SLA.
+Las pruebas de contrato cubren direcciones SSH rechazadas, uso de memoria,
+transferencia bidireccional más grande que el buffer, cuota y half-close.
