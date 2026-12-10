@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
+
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.
 
 - **0.0.50, sin ejecución:** backup y restore adquieren leases cooperativas en ambos directorios; restore prepara el candidato aislado con `VACUUM INTO` y verifica SHA-256, longitud y metadatos de la fuente antes/después, con las conexiones de origen cerradas antes de publicar. No se crea una copia raw adicional. Inicialización/snapshot sincronizan el directorio padre Linux después de la publicación create-only, con error explícito de durabilidad desconocida. Supervisor fijo con handshake S/prepared/R y salida acotada; sin claim ni recuperación antes de R. Ver ADR-052 y `docs/evidence/f01-sealed-publication-handshake/closure.md`. Los directorios de copias pasan a contener `instance.lock`; no eliminarlo mientras otro proceso pueda usarlo. No implica cifrado, autenticación, ni prueba ante corte eléctrico.
@@ -28,7 +30,7 @@
 
 ## Cómo probar
 
-Requiere Rust/rustup, linker C (MSVC Build Tools y Windows SDK en Windows) y dependencias de compilación de SQLite incluidas por SQLx según resolución. El pin es candidato. No hay Cargo.lock vigente: generar con Cargo y revisar versiones, features, licencias y MSRV antes de versionarlo. El anterior se conserva como referencia en `docs/evidence/f00/Cargo.lock.reference`.
+Requiere Rust 1.85.1, compilador C y enlazador. En Windows x64 se necesitan MSVC Build Tools con el componente C++ x64 y Windows SDK. Usar el `Cargo.lock` del repositorio con `--locked`. La revisión inicial de la resolución figura en ADR-044 y el estado de compilación en `VALIDATION.md`. El lockfile histórico se conserva en `docs/evidence/f00/Cargo.lock.reference`.
 
 ```sh
 rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
