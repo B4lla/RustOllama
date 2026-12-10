@@ -1,5 +1,7 @@
 # Estado de fases
 
+PR-01: el diagnóstico offline detecta referencias CAS eliminadas, adjuntos revocados y ámbitos retirados que reaparecerían. No aplica cambios. Siguen pendientes cifrado, vault y claves, inventario físico consistente, reconciliación autenticada y restauración real (D243/D244). [ADR-096](docs/adr/096-restore-content-audit.md).
+
 Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas CAS, retención y huérfanos (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo

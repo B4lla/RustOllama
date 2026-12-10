@@ -6,6 +6,8 @@ Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de re
 
 ## Qué se ha hecho
 
+- PR-01: [auditoría offline de archivos y adjuntos antes de restaurar](docs/adr/096-restore-content-audit.md). Detecta supresiones ausentes, reapariciones y divergencias por ámbito sin modificar los datos.
+
 - PR-01: [copias de laboratorio con recibo verificado y reinicio en frío](docs/adr/095-reviewed-fixture-snapshots.md); las copias de datos reales siguen bloqueadas hasta resolver cifrado y restauración coordinada.
 
 - PR-01: [inventario de modelos instalados, adjuntos y referencias de archivos](docs/adr/094-persisted-model-and-file-inventory.md) sobre los metadatos locales existentes, sin nuevo esquema ni lecturas del contenido.

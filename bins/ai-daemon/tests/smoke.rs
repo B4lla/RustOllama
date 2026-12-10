@@ -372,3 +372,42 @@ async fn offline_inventory_recovers_models_and_attachment_metadata() -> Result<(
     assert!(!call("lab-list-attachment-refs", &["workspace", "unrelated"])?.status.success());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn offline_restore_content_outputs_counts_and_refuses_resurrection() -> Result<(), Box<dyn std::error::Error>> {
+    use ai_domain::OwnerId;
+    use ai_persistence::{BlobMetadata, CasNamespace, CasObject, Instance, PreferenceScope};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let authority = tempfile::tempdir()?;
+    let candidate = tempfile::tempdir()?;
+    let uid = ai_ipc::linux::local_uid()?;
+    let owner = OwnerId::parse("private-owner-test")?;
+    let object = CasObject { namespace: CasNamespace::Artifact, id: "private-reference-test".into() };
+    let blob = BlobMetadata { hash: [7; 32], bytes: 42, committed_ms: 10 };
+    let scope = PreferenceScope::Global;
+    for dir in [&authority, &candidate] {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let mut db = Instance::initialize(dir.path()).await?;
+        db.bind_local_owner(uid, &owner).await?;
+        db.record_cas_reference(uid, &scope, &object, blob, 11, false).await?;
+        db.close().await;
+    }
+    let audit = || Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg("lab-audit-restore-content").arg(authority.path()).arg(candidate.path()).output();
+    let clean = audit()?;
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    assert!(String::from_utf8(clean.stdout)?.contains("metadata_clear=true restore_authorized=false"));
+    let mut db = Instance::open(authority.path()).await?;
+    db.tombstone_cas_reference(uid, &scope, &object, blob.hash, 12).await?;
+    db.close().await;
+    let stale = audit()?;
+    assert!(!stale.status.success());
+    let stdout = String::from_utf8(stale.stdout)?;
+    assert!(stdout.contains("resurrected=1"));
+    assert!(stdout.contains("metadata_clear=false restore_authorized=false"));
+    assert!(!stdout.contains(&object.id));
+    assert!(!stdout.contains(owner.as_str()));
+    Ok(())
+}

@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: auditoría de supresiones y reinicio
+
+Linux, Rust 1.85.1, Cargo `--locked --offline`: cinco pruebas de auditoría de contenido, doce smoke del daemon y cuatro de cierre/arranque/copia (una auxiliar ignorada en ejecución normal; invocada por el test de terminación real). Se corrigió el binding mutable del fixture de reinicio. Windows: pendiente de GitHub Actions en este incremento; la nueva CLI de auditoría está limitada a Linux. [Comandos y alcance](docs/adr/096-restore-content-audit.md).
+
 ## PR-01: copias revisadas y reinicio
 
 Casos: exportación, revisión y restauración de la misma copia, recibo erróneo sin publicación, destino con otro archivo, conservación del origen y cuarentena. La prueba con procesos reales comprueba el historial y la configuración después del reinicio. [Comandos y límites](docs/adr/095-reviewed-fixture-snapshots.md).

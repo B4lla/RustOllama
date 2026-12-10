@@ -35,7 +35,7 @@ fn event(sequence: u64, state: RunState) -> Result<RunEvent, Box<dyn Error>> {
 async fn crash_fixture_child() -> TestResult {
     let dir = std::env::var_os(FIXTURE_ENV).ok_or_else(|| io::Error::other("missing fixture directory"))?;
     let dir = Path::new(&dir);
-    let db = Instance::initialize(dir).await?;
+    let mut db = Instance::initialize(dir).await?;
     let owner = OwnerId::parse("fixture-owner")?;
     let workspace = WorkspaceId::parse("fixture-workspace")?;
     let project = ProjectId::parse("fixture-project")?;
