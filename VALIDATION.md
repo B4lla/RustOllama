@@ -54,3 +54,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 Windows Job lab
 
 3 native test cases and 1 ignored fixture written, not run. 62 test functions cumulative including variants and fixture. No production backend; dependency audit/build pending. Ver docs/evidence/f14-claude-windows-job/closure.md.
+
+
+### F14 Windows atomic lab
+
+6 new active tests + ignored fixture written, not run; 69 total functions incl. platform variants/fixtures. No real provider launch. Ver docs/evidence/f14-claude-windows-atomic/closure.md.

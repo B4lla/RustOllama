@@ -17,10 +17,13 @@ fs2.workspace = true
 # Optional Win32 query-only lab; v0.0.24 declares MSRV 1.84.
 winsafe = { version = "=0.0.24", default-features = false, features = ["kernel"], optional = true }
 win32job = { version = "=2.0.3", optional = true }
+# Separate atomic-creation experiment; keep disabled until dependency/native validation.
+windows-spawn = { version = "=0.1.0", optional = true }
 
 [features]
 claude-windows-observation = ["dep:winsafe"]
 claude-windows-job-lab = ["claude-windows-observation", "dep:win32job"]
+claude-windows-atomic-lab = ["claude-windows-observation", "dep:windows-spawn"]
 
 [dev-dependencies]
 tempfile.workspace = true

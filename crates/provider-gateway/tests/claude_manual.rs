@@ -821,3 +821,52 @@ mod observed_host_tests {
         assert_eq!(s::Host::launch(&mut host, &h, &i), Ok(s::Launch::Unknown));
     }
 }
+
+mod resume_receipt_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::journal as j;
+    fn reserve() -> (tempfile::TempDir, j::Journal, Review) {
+        let d = tempfile::tempdir().unwrap(); let root = std::fs::canonicalize(d.path()).unwrap();
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        let mut j = j::Journal::open(&root).unwrap(); j.reserve(&r).unwrap();
+        (d,j,r)
+    }
+    fn spawn(j: &mut j::Journal, r: &Review) {
+        j.record_spawn(&SpawnProof { review: r.clone(), process: process(),
+            observed_target: r.verified.target.clone(), evidence: evidence("spawn") }).unwrap();
+    }
+    #[test]
+    fn resume_requires_spawn_and_single_ordered_ack() {
+        let (_d, mut j, r) = reserve();
+        assert_eq!(j.record_resume(&r), Err(j::Error::Correlation));
+        spawn(&mut j,&r);
+        assert_eq!(j.record_resume_ack(&r), Err(j::Error::Correlation));
+        j.record_resume(&r).unwrap();
+        assert_eq!(j.record_resume(&r), Err(j::Error::Correlation));
+        j.record_resume_ack(&r).unwrap();
+        assert_eq!(j.record_resume_ack(&r), Err(j::Error::Correlation));
+        j.record_exit(&r,&process()).unwrap(); j.record_stop(&r).unwrap();
+        j.record_stop_ack(&r).unwrap(); // all six events in one durable sequence
+        let h = j.lifecycle(&r).unwrap();
+        assert!(h.resume_requested && h.resume_acknowledged && h.stop_acknowledged && h.direct_child_exited);
+        j.clear_after_release(&release(&r)).unwrap();
+    }
+    #[test]
+    fn ambiguous_resume_requires_independent_reconciliation() {
+        let (_d, mut j, r) = reserve(); spawn(&mut j,&r);
+        j.record_resume(&r).unwrap(); j.record_stop(&r).unwrap(); j.record_stop_ack(&r).unwrap();
+        assert_eq!(j.record_resume_ack(&r), Err(j::Error::Correlation));
+        assert_eq!(j.clear_after_release(&release(&r)), Err(j::Error::Reconciliation));
+        let mut proof = release(&r); proof.reconciliation = Some(evidence("independent"));
+        j.clear_after_release(&proof).unwrap();
+    }
+    #[test]
+    fn restart_preserves_pending_resume_without_authorizing_replay() {
+        let (d, mut j, r) = reserve(); spawn(&mut j,&r); j.record_resume(&r).unwrap(); drop(j);
+        let root = std::fs::canonicalize(d.path()).unwrap(); let mut j = j::Journal::open(&root).unwrap();
+        let history = j.lifecycle(&r).unwrap();
+        assert!(history.resume_requested && !history.resume_acknowledged);
+        assert_eq!(j.record_resume_ack(&r), Err(j::Error::Correlation));
+        assert_eq!(j.clear_after_release(&release(&r)), Err(j::Error::Reconciliation));
+    }
+}

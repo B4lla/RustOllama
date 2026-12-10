@@ -307,3 +307,7 @@ pub mod observed;
 /// Windows Job Object custody lab, not a provider launch backend.
 #[cfg(all(windows, feature = "claude-windows-job-lab"))]
 pub mod windows_job;
+
+/// Atomic Windows job-at-creation fixture; never a production provider launch.
+#[cfg(all(windows, feature = "claude-windows-atomic-lab"))]
+pub mod windows_atomic;

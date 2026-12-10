@@ -59,3 +59,6 @@ F14 Windows read-only observation optional and OS-checking host decorator writte
 
 
 F14 Windows Job Object lab written behind feature; only fixture can create/resume, no real provider launch or atomic custody claim. Ver docs/evidence/f14-claude-windows-job/closure.md.
+
+
+F14 Windows JOB_LIST fixture and durable resume receipts written; product launch, independent tree/terminal release, isolation and native validation pending. Ver docs/evidence/f14-claude-windows-atomic/closure.md.

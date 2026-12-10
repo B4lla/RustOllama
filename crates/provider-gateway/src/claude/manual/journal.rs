@@ -167,6 +167,14 @@ impl Journal {
         if proof.observed_target != proof.review.verified.target { return Err(Error::Correlation); }
         self.append_event(&proof.review, Event::Spawn(&proof.process, &proof.evidence))
     }
+    /// Persist before consuming the native suspended-child handle.
+    /// No new permission is derived from these historical receipts.
+    pub fn record_resume(&mut self, review: &Review) -> Result<(), Error> {
+        self.append_event(review, Event::Resume)
+    }
+    pub fn record_resume_ack(&mut self, review: &Review) -> Result<(), Error> {
+        self.append_event(review, Event::ResumeAck)
+    }
     pub fn record_stop(&mut self, review: &Review) -> Result<(), Error> {
         self.append_event(review, Event::Stop)
     }
@@ -230,7 +238,8 @@ impl Journal {
                 return Err(Error::Correlation);
             }
         }
-        if events.stop_requested && !events.stop_acknowledged && proof.reconciliation.is_none() {
+        if ((events.stop_requested && !events.stop_acknowledged) ||
+            (events.resume_requested && !events.resume_acknowledged)) && proof.reconciliation.is_none() {
             return Err(Error::Reconciliation);
         }
         // Remove receipts only after validated release, then reservation.
