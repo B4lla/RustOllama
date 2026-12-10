@@ -128,3 +128,7 @@ Cinco pruebas Rust escritas, no ejecutadas; sin Windows/Linux vault real, no loc
 ## F17 diario vault
 
 Cuatro pruebas Rust escritas, no ejecutadas. SQL staged, sin integración OS/daemon, no lockfile. Ver `docs/evidence/f17-vault-journal/closure.md`.
+
+## F17 aislamiento de extensiones
+
+Tres pruebas escritas, no ejecutadas. Sin ejecución de paquetes ni evidencia de sandbox OS. Ver `docs/evidence/f17-extension-isolation/closure.md`.

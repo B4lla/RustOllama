@@ -238,6 +238,7 @@ pub struct InstalledArtifact{verified:Verified,receipt:artifact::Receipt}
 impl InstalledArtifact{
     pub fn manifest(&self)->&Manifest{self.verified.manifest()}
     pub fn evidence(&self)->Hash{self.verified.evidence()}
+    pub(crate) fn private_source(&self)->Result<std::path::PathBuf,Error>{Ok(self.receipt.private_source()?)}
     pub fn verify(&self,trust:&TrustBook,scope:&Scope,entry:&Entry,now:u64,
         cancelled:impl FnMut()->bool)->Result<(),Error>{
         self.verified.check(trust,scope,entry,now)?;

@@ -52,6 +52,11 @@ impl Receipt{
     pub fn bytes(&self)->u64{self.bytes}
     pub fn manifest(&self)->Hash{self.manifest}
     pub fn evidence(&self)->Hash{self.evidence}
+    #[cfg(feature="signed-package-lab")]
+    pub(crate) fn private_source(&self)->Result<PathBuf,Error>{
+        if verify_private_root(&self.root)?!=self.root{return Err(Error::Stale);}
+        checked(&self.root.join(hex(self.artifact)),false)
+    }
     /// Rehash exact staged file before metadata installation or later use.
     /// This does not authorize execution and cannot substitute sandbox.
     pub fn verify(&self,scope:&Scope,entry:&Entry,mut cancelled:impl FnMut()->bool)->Result<(),Error>{

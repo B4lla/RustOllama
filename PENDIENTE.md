@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F17 despliegue inerte por activación de extensión firmada, cápsula privada rehash, review Execute y contrato de aislamiento/fence de proceso con revocación; tres pruebas escritas no ejecutadas. Sin spawn ni sandbox físico. Ver `docs/evidence/f17-extension-isolation/closure.md`.
+
 - [x] F17 diario SQLite staged de custodia OS: slot único, intent exacto, CAS, historial anti-replay, quarantine de crash e invalidación sin perder locator; cuatro pruebas escritas no ejecutadas. Adapter host/PR #1 y vault OS real pendientes. Ver `docs/evidence/f17-vault-journal/closure.md`.
 
 - [x] F17 vault OS opt-in de conectores OAuth, transferencia de custodia Park/Take/Erase, locator y review exactos, comprobación readback/ausencia y estado Parked; cinco pruebas escritas no ejecutadas. Host journal/identidad/no roaming/lockfile/validación real pendientes. Ver `docs/evidence/f17-connector-vault/closure.md`.

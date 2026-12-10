@@ -704,3 +704,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 diario vault
 
 - Candidatos 4096 registros/16384 intents por owner sin eviction; slot único activo o incierto; no restore automático de custodia. Coordinar schema staged, backup exclusion, owner lifecycle y host fence con PR #1.
+
+### F17 aislamiento de extensiones
+
+- Candidatos cápsula raw inerte por activación, memoria 2 GiB, CPU 1000 millicores, salida 16 MiB, scratch 256 MiB, vida <=5 min y review <=60 s. No sustituir aislamiento OS con evidencia booleana o Job Object. Supervisor físico y recuperación durable pendientes.

@@ -6,6 +6,8 @@ pub mod registry_sync;
 pub mod connector_artifact;
 #[cfg(feature="signed-package-lab")]
 pub mod signed_package;
+#[cfg(feature="signed-package-lab")]
+pub mod extension_isolation;
 pub mod connector_oauth;
 pub mod oauth_discovery;
 #[cfg(feature="oauth-loopback-lab")]

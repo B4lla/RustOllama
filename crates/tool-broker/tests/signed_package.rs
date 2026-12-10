@@ -156,3 +156,68 @@ fn expired_staging_review_does_not_publish(){
     assert!(plan.execute(&trust,&scope,&e,review,&p,6,||Some(10),||false).is_err());
     assert_eq!(std::fs::read_dir(root).unwrap().count(),0);
 }
+
+fn capsule_fixture()->(tempfile::TempDir,Scope,s::TrustBook,c::Entry,s::InstalledArtifact,j::Head,ai_tool_broker::extension_isolation::Capsule){
+    use ai_tool_broker::extension_isolation::Deployment;
+    let(scope,mut trust,sign,m,e)=fixture();let proof=verify(&mut trust,&scope,&sign,&m,&e,3);
+    let d=tempfile::tempdir().unwrap();let root=d.path().join("store");let dest=d.path().join("capsules");
+    for p in [&root,&dest]{
+        std::fs::create_dir(p).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(p,std::fs::Permissions::from_mode(0o700)).unwrap();}
+    }
+    let file=d.path().join("pkg");std::fs::write(&file,b"fixture").unwrap();
+    let plan=proof.prepare_stage(&trust,&scope,&e,&file,&root,[5;32],5,true).unwrap();
+    let p=ask(plan.request());let review=plan.approve(&p,5,100,true).unwrap();
+    let a=plan.execute(&trust,&scope,&e,review,&p,6,||Some(7),||false).unwrap();
+    let head=j::Head{installation:e.key.id.clone(),revision:1,activation:1,
+        active:Some(j::Version{revision:1,installed:c::Installed{key:e.key.clone(),digest:c::entry_digest(&e).unwrap(),manifest:e.manifest_sha256}}),retired:false};
+    let plan=Deployment::prepare(&scope,&head,&e,&a,&trust,m.permissions,&dest,[6;32],8,true).unwrap();
+    let p=ask(plan.request());let approval=p.approve(plan.request(),8,100).unwrap();
+    let cap=plan.materialize(&scope,&head,&e,&a,&trust,&p,approval,9,||Some(10),||false).unwrap();
+    (d,scope,trust,e,a,head,cap)
+}
+fn isolation()->ai_tool_broker::extension_isolation::Isolation{
+    use ai_tool_broker::extension_isolation::{Isolation,Sandbox,Limits};
+    Isolation{backend:Sandbox::LinuxUnprivilegedLxc,host:[1;32],policy:[2;32],evidence:[3;32],expires_ms:900,
+        dedicated_identity:true,no_network:true,no_host_mounts:true,read_only_payload:true,private_scratch:true,
+        no_inherited_secrets:true,kill_tree:true,enforced_limits:Limits{memory_bytes:1024*1024,cpu_millis:100,
+            output_bytes:1024,lifetime_ms:100,scratch_bytes:1024}}
+}
+#[test]
+fn isolated_capsule_is_inert_and_tamper_blocks_launch(){
+    use ai_tool_broker::extension_isolation::Launch;
+    let(d,scope,trust,e,a,head,cap)=capsule_fixture();
+    let dir=std::fs::read_dir(d.path().join("capsules")).unwrap().next().unwrap().unwrap().path();
+    let file=dir.join("payload");assert_eq!(std::fs::read(&file).unwrap(),b"fixture");
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode()&0o111,0);}
+    let i=isolation();assert!(Launch::preview(&cap,&scope,&head,&e,&a,&trust,i,i.enforced_limits,[4;32],11,true).is_ok());
+    std::fs::write(file,b"tamper!").unwrap();
+    assert!(Launch::preview(&cap,&scope,&head,&e,&a,&trust,i,i.enforced_limits,[4;32],12,true).is_err());
+}
+#[test]
+fn launch_rejects_egress_secrets_and_activation_drift(){
+    use ai_tool_broker::extension_isolation::{Launch,Sandbox};
+    let(_d,scope,trust,e,a,mut head,cap)=capsule_fixture();
+    let i=isolation();let mut bad=i;bad.no_network=false;
+    assert!(Launch::preview(&cap,&scope,&head,&e,&a,&trust,bad,bad.enforced_limits,[4;32],11,true).is_err());
+    let mut bad=i;bad.no_inherited_secrets=false;
+    assert!(Launch::preview(&cap,&scope,&head,&e,&a,&trust,bad,bad.enforced_limits,[4;32],11,true).is_err());
+    let mut bad=i;bad.backend=Sandbox::WindowsAppContainer;
+    assert!(Launch::preview(&cap,&scope,&head,&e,&a,&trust,bad,bad.enforced_limits,[4;32],11,true).is_err());
+    let plan=Launch::preview(&cap,&scope,&head,&e,&a,&trust,i,i.enforced_limits,[4;32],11,true).unwrap();
+    let p=ask(plan.request());let approval=p.approve(plan.request(),11,100).unwrap();head.activation+=1;
+    assert!(plan.authorize(&cap,&scope,&head,&e,&a,&trust,i,&p,approval,12).is_err());
+}
+#[test]
+fn launch_fence_requires_verified_tree_absence_after_revocation(){
+    use ai_tool_broker::extension_isolation::{Launch,Fence,State};
+    let(_d,scope,trust,e,a,head,cap)=capsule_fixture();let i=isolation();
+    let plan=Launch::preview(&cap,&scope,&head,&e,&a,&trust,i,i.enforced_limits,[4;32],11,true).unwrap();
+    let p=ask(plan.request());let approval=p.approve(plan.request(),11,100).unwrap();
+    let permit=plan.authorize(&cap,&scope,&head,&e,&a,&trust,i,&p,approval,12).unwrap();
+    let mut f=Fence::default();let d=f.begin(permit,&cap,&scope,&head,&e,&a,&trust,i,13,true).unwrap();
+    assert_eq!(d.capsule(),cap.id());f.started(d.id(),[8;32],14,true).unwrap();
+    assert!(f.usable(d.id(),[8;32],15,true));assert!(!f.usable(d.id(),[8;32],16,false));
+    assert_eq!(f.state(),State::Stopping);assert!(f.settled(d.id(),17,false).is_err());
+    assert_eq!(f.state(),State::Uncertain);f.settled(d.id(),18,true).unwrap();assert_eq!(f.state(),State::Idle);
+}
