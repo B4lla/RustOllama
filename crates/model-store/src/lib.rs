@@ -4,6 +4,7 @@ pub mod compatibility;
 pub mod marketplace;
 pub mod download;
 pub mod storage;
+pub mod gc_marks;
 #[cfg(feature="download-http-lab")]
 pub mod download_http;
 

@@ -668,3 +668,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 firma de paquetes propios
 
 - Candidato formato v1 canónico RawStdio sin scripts/args/deps; Ed25519 estricto y trust roots revisados, cap 256 claves y tombstones. Pendiente aprobar formato de distribución, procedencia de claves, rotación durable y sandbox OS. No equiparar firma a permiso de ejecución. No cambio de A2/A3.
+
+### F03/F17 journal GC
+
+- D28 mantiene gracia 24 h aprobada. Candidatos: journal 4 MiB y review sweep 5 min; cobertura continua host/epoch y refcounts autoritativos pendientes. No habilitar unlink con snapshots de laboratorio.
