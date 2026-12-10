@@ -5,6 +5,7 @@ use super::{Result,Root,private_file,directory,message_store,digest,error,output
 use ai_agent_core::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
     messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step}};
 use serde::{Deserialize,Serialize};
+use sqlx::Connection;
 use sha2::{Digest,Sha256};
 use std::{path::PathBuf,process::Stdio,time::{Duration,SystemTime,UNIX_EPOCH},io::Write};
 use tokio::{process::Command,io::{AsyncReadExt,AsyncWriteExt}};
@@ -20,6 +21,9 @@ struct Config{
     #[cfg(windows)]
     #[serde(default)]
     windows_notice:Option<super::windows_notice::NoticeConfig>,
+    #[cfg(target_os="linux")]
+    #[serde(default)]
+    linux_notice:Option<super::linux_notice::NoticeConfig>,
 }
 fn now()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)}
 fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
@@ -161,8 +165,13 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         Some(config)=>Some(super::windows_notice::WindowsSink::prepare(&config.powershell_sha256)?),
         None=>None,
     };
-    #[cfg(windows)]
-    if notice.is_some(){super::windows_notice::ensure_initialized(&root,&scope).await?;}
+    #[cfg(target_os="linux")]
+    let mut notice=match &c.linux_notice{
+        Some(config)=>Some(super::linux_notice::LinuxSink::prepare(&config.notify_send_sha256)?),
+        None=>None,
+    };
+    #[cfg(any(windows,target_os="linux"))]
+    if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone()};
     let mut conn=root.connect(false,false).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
@@ -173,8 +182,8 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         (worker.c.startup_seconds+worker.c.generation_seconds+5)*1000>binding.max_runtime_ms{
         return Err("approved configuration mismatch".into());
     }
-    #[cfg(windows)]
-    if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
+    #[cfg(any(windows,target_os="linux"))]
+    if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
     let mut runs=0u32;
     while runs<max_runs{
         let at=now()?;if at>=grant.valid_until_ms{break;}
@@ -189,18 +198,18 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         match step{
             Step::Completed{lease}=>{
                 runs+=1;output(&serde_json::json!({"state":"completed","lease":lease}))?;
-                #[cfg(windows)]
-                if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
+                #[cfg(any(windows,target_os="linux"))]
+                if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
             },
             Step::NeedsReview{lease}=>{
                 output(&serde_json::json!({"state":"uncertain","lease":lease}))?;
-                #[cfg(windows)]
-                if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
+                #[cfg(any(windows,target_os="linux"))]
+                if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
                 return Err("execution needs review".into());
             },
             Step::Idle{next_ms}=>{
-                #[cfg(windows)]
-                if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
+                #[cfg(any(windows,target_os="linux"))]
+                if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
                 let Some(next)=next_ms else{break;};
                 let delay=next.min(grant.valid_until_ms).saturating_sub(now()?).max(1);
                 tokio::select!{signal=tokio::signal::ctrl_c()=>{signal?;break;},_=tokio::time::sleep(Duration::from_millis(delay))=>{}}

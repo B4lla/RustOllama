@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Notificaciones desktop F16 (lab) | Journal fijo compartido Windows/Linux, UID/bus/helper Linux pin, entrega automática opt-in y recibos | 2 Rust escritas, no ejecutadas; sin prueba física, provisión AUMID ni producto |
 | Notificaciones Windows F16 (lab) | Toast WinRT por script fijo, AUMID propio preprovisionado, journal y drain opcional en serve-local | 2 Windows-only escritas, no ejecutadas; sin provisión, prueba de display, ACL ni integración producto |
 | Recuperación de resultado F16 (lab) | Consulta/export, cuarentena y resolución explícita por digest y CAS | 3 Rust escritas, no ejecutadas; sin prueba de release físico, autenticación de material ni IPC |
 | Dispatcher local F16 (lab) | Grant exacto, llama-probe foreground, resultado y Unknown durable | 3 fixture escritas, no ejecutadas; sin prueba runtime, autorización producto, fence físico ni IPC |

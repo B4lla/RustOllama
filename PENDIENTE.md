@@ -4,8 +4,11 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-102): journal y formato desktop común, adaptador Linux UID/bus/helper pin, drain automático Linux/Windows y página de recibos; import SQLx corregido. Dos tests escritos, no ejecutados.
+- [ ] F16 notificaciones: provisión AUMID Windows, integración producto/IPC y exclusividad de fuente (no combinar journal antiguo Linux), validación física/compilación/lockfile.
+
 - [x] F16 (ADR-101): consumidor Windows toast (AUMID preprovisionado, journal durable, revisión) y drain opcional en servicio local. Dos tests Windows-only escritos, no ejecutados.
-- [ ] F16 notificaciones: provisionar identidad/shortcut propio, integrar daemon/IPC y Linux automático; validar toast/ACL, lockfile/compilación. No duplicar consumidores de una misma fuente.
+- [ ] F16 notificaciones: provisionar identidad/shortcut propio, integrar daemon/IPC; validar toast/ACL, lockfile/compilación. No duplicar consumidores de una misma fuente.
 
 - [x] F16 (ADR-100): consulta/export de resultado, revisión de cuarentena y resolución offline de intento local exacto por CAS, digest y confirmación de salida. Tres pruebas escritas, no ejecutadas.
 - [ ] F16 producto: fencing real, cancelación de árbol de procesos, notificaciones Windows, autenticación de material, cifrado/retención, IPC y autorización.

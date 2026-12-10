@@ -1,5 +1,5 @@
-//! Explicit local offline F16 lab. No prompt material, execution, auth, or
-//! product DB. Use a disposable private directory and cooperating writers.
+//! Explicit local F16 lab. No product DB, provider or authenticated IPC.
+//! Use disposable private directories and cooperating writers.
 #[path="scheduler_probe/local_dispatch.rs"]
 mod local_dispatch;
 #[path="scheduler_probe/local_recovery.rs"]
@@ -7,13 +7,19 @@ mod local_recovery;
 #[cfg(windows)]
 #[path="scheduler_probe/windows_notice.rs"]
 mod windows_notice;
+#[cfg(target_os="linux")]
+#[path="scheduler_probe/linux_notice.rs"]
+mod linux_notice;
+#[cfg(any(windows,target_os="linux"))]
+#[path="scheduler_probe/desktop_notice.rs"]
+mod desktop_notice;
 use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},messages::{MessageStore,MAX_MESSAGE_BYTES,prompt_digest},sqlite::SqliteCheckpointStore};
 use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
 use ai_tool_broker::Scope;
 use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode,SqliteSynchronous}};
 use std::{fs::{self,File,OpenOptions},io::{Read,self},path::{Path,PathBuf,Component},process::ExitCode,time::Duration};
 
-const HELP:&str="Offline scheduler laboratory; explicit scope; no dispatch
+const HELP:&str="Scheduler laboratory; explicit scope; local opt-in dispatch only
 scheduler-probe init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- NOW_MS PARALLEL --confirm-private
 scheduler-probe preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json
 scheduler-probe apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json GENERATION REVIEW_SHA --confirm-quiescent
@@ -27,10 +33,11 @@ scheduler-probe result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESU
 scheduler-probe result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
 scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel
 scheduler-probe recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
-Windows only (registered RustOllama.Scheduler.Lab AUMID, private ACLs):
+Windows/Linux desktop notifications (Windows registered RustOllama.Scheduler.Lab AUMID):
 scheduler-probe notice-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-private
 scheduler-probe notice-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
-scheduler-probe notice-drain ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- POWERSHELL_SHA LIMIT --confirm-notify
+scheduler-probe notice-drain ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- HELPER_SHA LIMIT --confirm-notify
+scheduler-probe notice-receipts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- THROUGH LIMIT
 scheduler-probe notice-resolve ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- REVIEW_SHA accepted|discard --confirm-exclusive
 scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
 scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
@@ -40,7 +47,7 @@ scheduler-probe occurrence-history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe attempts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS
 EDIT.json is a bounded, private JSON enum: Register, Replace, Control, Advance or Extend.
 Register/Replace accept Job (prompt/policy/revision digests; model/account references) and optional CalendarDraft.
-Message material is plaintext in a separate existing private directory; no printing of text.\nNo provider call, worker claim or permission grant. Advance updates only laboratory clock.
+Message material is plaintext in a separate existing private directory; no printing of text.\nNo provider call or product permission grant. Local serve claims only its approved job. Advance updates only laboratory clock.
 Apply requires operator confirmation that no external scheduler/worker is using this root.
 ";
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -217,28 +224,37 @@ async fn run(a:&[String])->Result<()>{
             digest(sha)?;
             local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(sha)).await?;
         },
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux"))]
         ("notice-init",[confirm]) if confirm=="--confirm-private"=>{
             let root=Root::lock(Path::new(&a[1]))?;
-            windows_notice::init(&root,&scope).await?;
+            desktop_notice::init(&root,&scope).await?;
         },
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux"))]
         ("notice-status",[])=>{
             let root=Root::lock(Path::new(&a[1]))?;
-            windows_notice::status(&root,&scope).await?;
+            desktop_notice::status(&root,&scope).await?;
         },
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux"))]
         ("notice-drain",[sha,limit,confirm]) if confirm=="--confirm-notify"=>{
             digest(sha)?;let limit=n(limit)?;
             let root=Root::lock(Path::new(&a[1]))?;
+            #[cfg(windows)]
             let mut sink=windows_notice::WindowsSink::prepare(sha)?;
-            windows_notice::drain(&root,&scope,&mut sink,limit).await?;
+            #[cfg(target_os="linux")]
+            let mut sink=linux_notice::LinuxSink::prepare(sha)?;
+            desktop_notice::drain(&root,&scope,&mut sink,limit).await?;
         },
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux"))]
         ("notice-resolve",[sha,resolution,confirm]) if confirm=="--confirm-exclusive"=>{
             digest(sha)?;
             let root=Root::lock(Path::new(&a[1]))?;
-            windows_notice::resolve(&root,&scope,sha,resolution).await?;
+            desktop_notice::resolve(&root,&scope,sha,resolution).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-receipts",[after,through,limit])=>{
+            let after=optional(after).map(n::<u64>).transpose()?;let through=n(through)?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::receipts(&root,&scope,after,through,limit).await?;
         },
         ("jobs",[after,limit])=>{
             let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
