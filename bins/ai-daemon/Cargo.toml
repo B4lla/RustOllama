@@ -14,7 +14,7 @@ ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["scheduler-lab-sqlite", "scheduler-lab-calendar"] }
+ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["scheduler-lab-notice-host", "scheduler-lab-calendar"] }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 sqlx = { workspace = true, optional = true }
 fs2.workspace = true

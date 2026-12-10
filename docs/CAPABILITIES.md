@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Fuente e identidad de notificaciones F16 (lab) | Binding único cooperante y MSI fuente per-user AUMID | 2 Rust escritas, no ejecutadas; sin prueba MSI/WinRT ni integración de producto |
 | Control servicio F16 (lab) | Mailbox privado sesión única, status/drain/cancel, kill/reap hijo directo y cuarentena durable | 3 Rust escritas, no ejecutadas; sin IPC autenticado, fence de árbol ni prueba física |
 | Notificaciones desktop F16 (lab) | Journal fijo compartido Windows/Linux, UID/bus/helper Linux pin, entrega automática opt-in y recibos | 2 Rust escritas, no ejecutadas; sin prueba física, provisión AUMID ni producto |
 | Notificaciones Windows F16 (lab) | Toast WinRT por script fijo, AUMID propio preprovisionado, journal y drain opcional en serve-local | 2 Windows-only escritas, no ejecutadas; sin provisión, prueba de display, ACL ni integración producto |

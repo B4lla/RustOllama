@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Optional lab MSI only. No service, custom action, auto-start, elevation,
+     credential access or data directory installation. Build with explicit
+     reviewed scheduler-probe.exe supplied by the operator. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="RustOllama Scheduler Lab" Manufacturer="RustOllama"
+           Version="0.1.0" UpgradeCode="D04D7CD3-7D99-43EB-A077-2F09A605ECEA"
+           Scope="perUser" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer scheduler lab is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="RustOllamaLabFolder" Name="RustOllamaSchedulerLab">
+        <Component Id="LabExecutable" Guid="4E015C03-179C-4439-8DC0-95DFD8A5E29E">
+          <File Id="SchedulerProbe" Source="$(var.ProbeExe)" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="LabShortcut" Guid="9D62B764-ED79-46B9-94EF-E69BD75FB8B0">
+        <Shortcut Id="SchedulerLabShortcut" Name="RustOllama Scheduler Lab"
+                  Target="[#SchedulerProbe]" Arguments="--help" WorkingDirectory="RustOllamaLabFolder">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="RustOllama.Scheduler.Lab" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\RustOllama\SchedulerLab"
+                       Name="ShortcutInstalled" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="SchedulerLab" Title="RustOllama Scheduler Lab" Level="1">
+      <ComponentRef Id="LabExecutable" />
+      <ComponentRef Id="LabShortcut" />
+    </Feature>
+  </Package>
+</Wix>

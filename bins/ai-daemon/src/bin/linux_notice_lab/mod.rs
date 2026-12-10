@@ -5,6 +5,7 @@ use ai_agent_core::scheduler::durable::sqlite::{
     DeliveryJournal, DeliveryResolution, DrainStop, SqliteCheckpointStore, MAX_DRAIN_STEPS,
 };
 use ai_agent_core::scheduler::durable::StoreFailure;
+use ai_agent_core::scheduler::durable::sqlite::notice_source::{SourceLease,Mode};
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
 use ai_tool_broker::Scope;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
@@ -16,6 +17,7 @@ usage:
 commands:
   init --confirm-private
   status
+  adopt --confirm-exclusive-source
   receipts <after|-> <through> <limit>
   drain <1..8> --confirm-notify
   resolve <review-sha256> <accepted|discard> --confirm-exclusive
@@ -153,11 +155,12 @@ impl Roots {
         Ok((source, journal))
     }
 }
-enum Command { Init, Status, Receipts(Option<u64>,u64,u32), Drain(u32), Resolve(String,DeliveryResolution) }
+enum Command { Init, Adopt, Status, Receipts(Option<u64>,u64,u32), Drain(u32), Resolve(String,DeliveryResolution) }
 fn command(name: &OsString, tail: &[OsString]) -> Result<Command> {
     match (arg(name)?,tail) {
         ("init",[confirm]) if confirm=="--confirm-private" => Ok(Command::Init),
         ("status",[]) => Ok(Command::Status),
+        ("adopt",[confirm]) if confirm=="--confirm-exclusive-source" => Ok(Command::Adopt),
         ("receipts",[after,through,limit]) => {
             let after=if after=="-" {None} else {Some(number(after)?)};
             let limit=number(limit)?;
@@ -190,6 +193,12 @@ async fn run(args: &[OsString]) -> Result<()> {
     let scope=scope(&args[3..7])?;
     let roots=Roots::open(Path::new(&args[1]),Path::new(&args[2]))?;
     let _lease=roots.lock()?;
+    // New installs reserve the source before journal creation; existing
+    // unbound journals require explicit adoption, preserving their cursor.
+    let _source_lease=if matches!(&command,Command::Adopt){None}else{
+        Some(SourceLease::acquire(&roots.source,&roots.journal.join("notice-delivery.sqlite3"),
+            if matches!(&command,Command::Init){Mode::Bind}else{Mode::Existing}).map_err(|_|LabError::Path)?)
+    };
     let (mut source,mut journal)=roots.connections(matches!(&command,Command::Init)).await?;
     let mut store=SqliteCheckpointStore::open(&mut source).await?;
     if matches!(&command,Command::Init) {
@@ -200,6 +209,11 @@ async fn run(args: &[OsString]) -> Result<()> {
     let mut consumer=DeliveryJournal::open(&mut journal).await?;
     match command {
         Command::Init=>return Err(LabError::Arguments),
+        Command::Adopt=>{
+            let r=consumer.inspect(&mut store,&scope).await?;
+            let _source_lease=SourceLease::acquire(&roots.source,&roots.journal.join("notice-delivery.sqlite3"),Mode::Bind).map_err(|_|LabError::Path)?;
+            println!("adopted; cursor={} pending={}; no replay",r.committed_cursor,r.pending.is_some());
+        },
         Command::Status=>{
             let r=consumer.inspect(&mut store,&scope).await?;
             println!("origin={} cursor={} source={} pending={}",r.origin_generation,r.committed_cursor,r.source_generation,r.pending.is_some());

@@ -39,6 +39,7 @@ scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- R
 scheduler-probe recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
 Windows/Linux desktop notifications (Windows registered RustOllama.Scheduler.Lab AUMID):
 scheduler-probe notice-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-private
+scheduler-probe notice-adopt ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-exclusive-source
 scheduler-probe notice-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe notice-drain ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- HELPER_SHA LIMIT --confirm-notify
 scheduler-probe notice-receipts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- THROUGH LIMIT
@@ -238,6 +239,11 @@ async fn run(a:&[String])->Result<()>{
         ("notice-init",[confirm]) if confirm=="--confirm-private"=>{
             let root=Root::lock(Path::new(&a[1]))?;
             desktop_notice::init(&root,&scope).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-adopt",[confirm]) if confirm=="--confirm-exclusive-source"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::adopt(&root,&scope).await?;
         },
         #[cfg(any(windows,target_os="linux"))]
         ("notice-status",[])=>{

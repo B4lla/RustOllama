@@ -110,3 +110,5 @@ F16 Windows toast (ADR-101): dos tests Windows-only escritos, no ejecutados. `ca
 F16 paridad desktop (ADR-102): dos pruebas escritas, no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe`. Sin ejecución de helper/WinRT, pruebas de escritorio ni compilación. Cargo.lock devuelve 404.
 
 F16 control local (ADR-103): tres pruebas escritas, no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch`. No ejecución física, señales, cancelación o aislamiento de árbol probados. Cargo.lock/compilación pendientes.
+
+F16 fuente de notificaciones e identidad Windows (ADR-104): dos tests escritos no ejecutados. `cargo test -p ai-agent-core --features scheduler-lab-operator --lib notice_source`; `cargo test -p ai-daemon --features linux-scheduler-notice-lab --bin ai-daemon-notice-lab`. MSI fuente no compilada, instalada ni validada. Cargo.lock/compilación pendientes.

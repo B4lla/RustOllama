@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-104): exclusividad de journal por fuente para ambos consumidores actualizados, adopción explícita sin reset y fuente MSI per-user AUMID Windows. Dos pruebas escritas, no ejecutadas.
+- [ ] F16 producto: daemon/IPC y autoridad de producto, firma/packaging definitivo, exclusión de consumidores antiguos y validación física/compilación/lockfile.
+
 - [x] F16 (ADR-103): control local de sesión de un solo uso, stop/drain/cancel, status, intento de kill/reap hijo directo, CancelRequested/Unknown sin replay, presupuesto temporal fresco. Tres tests escritos, no ejecutados.
 - [ ] F16 producto: integración daemon/IPC, fencing Job Object/cgroup y salida de árbol acreditada, proveedores, ACL/cifrado, identidad Windows, lockfile/compilación. Control por mailbox no es IPC autenticado.
 

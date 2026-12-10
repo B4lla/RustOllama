@@ -7,7 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-scheduler-lab-operator = ["scheduler-lab-sqlite", "scheduler-lab-calendar", "dep:tokio", "dep:fs2", "dep:tempfile"]
+scheduler-lab-operator = ["scheduler-lab-notice-host", "scheduler-lab-calendar", "dep:tokio"]
+scheduler-lab-notice-host = ["scheduler-lab-sqlite", "dep:fs2", "dep:tempfile"]
 # Isolated F16 checkpoint experiment; never enabled by the product daemon.
 scheduler-lab-sqlite = ["dep:sqlx"]
 # Optional IANA calendar, not linked by the product daemon.

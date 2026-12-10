@@ -4,6 +4,7 @@ use super::{Root,Result,Scope,PathBuf,private_file,optional_file,error,output};
 use ai_agent_core::scheduler::{presentation::Notice,durable::sqlite::{DeliveryJournal,DeliveryResolution,DrainStop,NoticeBatch,NoticeSink,SqliteCheckpointStore,MAX_DRAIN_STEPS}};
 use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode,SqliteSynchronous}};
 use std::{fs::OpenOptions,time::Duration};
+use ai_agent_core::scheduler::durable::sqlite::notice_source::{SourceLease,Mode};
 const NAME:&str="scheduler-notice.sqlite3";
 pub(super) fn message(batch:&NoticeBatch)->Option<String>{
     if batch.records.is_empty()||batch.records.len()>96||batch.scanned_through>batch.through_generation{return None;}
@@ -42,6 +43,7 @@ async fn journal(root:&Root,install:bool)->Result<SqliteConnection>{
 // as editor and service. Source generation anchors reject mismatch. No
 // physical file ID proof, clone detection or protection of hostile local writers.
 pub(super) async fn init(root:&Root,scope:&Scope)->Result<()>{
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Bind).map_err(error)?;
     let mut source=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut source).await.map_err(error)?;
     let mut conn=journal(root,true).await?;
@@ -49,7 +51,20 @@ pub(super) async fn init(root:&Root,scope:&Scope)->Result<()>{
     drop(store);source.close().await?;conn.close().await?;
     output(&serde_json::json!({"initialized":true,"historical_notices_submitted":false}))
 }
+/// Existing journals created before ADR-104 require explicit exclusive
+/// adoption. Validate history and pending state before establishing binding.
+/// No cursor reset and no retry of old deliveries.
+pub(super) async fn adopt(root:&Root,scope:&Scope)->Result<()>{
+    let mut source=root.connect(false,true).await?;
+    let mut store=SqliteCheckpointStore::open(&mut source).await.map_err(error)?;
+    let mut conn=journal(root,false).await?;
+    let mut j=DeliveryJournal::open(&mut conn).await.map_err(error)?;
+    let r=j.inspect(&mut store,scope).await.map_err(error)?;
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Bind).map_err(error)?;
+    output(&serde_json::json!({"adopted":true,"cursor":r.committed_cursor,"pending":r.pending.is_some(),"replayed":false}))
+}
 pub(super) async fn ensure_initialized(root:&Root,scope:&Scope)->Result<()>{
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Existing).map_err(error)?;
     let mut source=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut source).await.map_err(error)?;
     let mut conn=journal(root,false).await?;
@@ -59,6 +74,7 @@ pub(super) async fn ensure_initialized(root:&Root,scope:&Scope)->Result<()>{
     Ok(())
 }
 pub(super) async fn status(root:&Root,scope:&Scope)->Result<()>{
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Existing).map_err(error)?;
     let mut source=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut source).await.map_err(error)?;
     let mut conn=journal(root,false).await?;
@@ -69,6 +85,7 @@ pub(super) async fn status(root:&Root,scope:&Scope)->Result<()>{
 }
 fn hex(b:&[u8])->String{b.iter().map(|n|format!("{n:02x}")).collect()}
 pub(super) async fn resolve(root:&Root,scope:&Scope,expected:&str,resolution:&str)->Result<()>{
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Existing).map_err(error)?;
     let resolution=match resolution{"accepted"=>DeliveryResolution::ConfirmAccepted,"discard"=>DeliveryResolution::DiscardUncertain,
         _=>return Err("invalid notice resolution".into())};
     let mut source=root.connect(false,true).await?;
@@ -81,6 +98,7 @@ pub(super) async fn resolve(root:&Root,scope:&Scope,expected:&str,resolution:&st
     output(&serde_json::json!({"state":format!("{state:?}"),"replayed":false}))
 }
 pub(super) async fn drain(root:&Root,scope:&Scope,sink:&mut impl NoticeSink,limit:u32)->Result<()>{
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Existing).map_err(error)?;
     if !(1..=MAX_DRAIN_STEPS).contains(&limit){return Err("notice drain bound".into());}
     let mut source=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut source).await.map_err(error)?;
@@ -98,6 +116,7 @@ pub(super) async fn drain(root:&Root,scope:&Scope,sink:&mut impl NoticeSink,limi
 }
 
 pub(super) async fn receipts(root:&Root,scope:&Scope,after:Option<u64>,through:u64,limit:u32)->Result<()>{
+    let _source_lease=SourceLease::acquire(&root.path,&root.path.join(NAME),Mode::Existing).map_err(error)?;
     if !(1..=32).contains(&limit){return Err("receipt page limit".into());}
     let mut source=root.connect(false,true).await?;
     let mut store=SqliteCheckpointStore::open(&mut source).await.map_err(error)?;

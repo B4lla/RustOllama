@@ -8,6 +8,8 @@ use sqlx::{Connection, SqliteConnection};
 mod archive;
 mod notices;
 mod notice_delivery;
+#[cfg(feature="scheduler-lab-notice-host")]
+pub mod notice_source;
 pub use notice_delivery::{DeliveryJournal, DeliveryStatus, DeliveryReview, DeliveryResolution, SinkResult, NoticeSink, StepResult, DeliveryInspection, DeliveryReceipt, ReceiptPage, DrainReport, DrainStop, MAX_DRAIN_STEPS, MAX_DELIVERY_BATCHES};
 pub use notices::{NoticeBatch, NoticeCount, MAX_NOTICE_GENERATIONS};
 pub use archive::{AdmissionLimits, ArchiveBoundary, ArchiveCursor, ArchivePage, ArchiveRecord, ArchiveVerifier, JournalUsage};
