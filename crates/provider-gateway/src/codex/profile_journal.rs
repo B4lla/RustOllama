@@ -472,6 +472,16 @@ impl Journal {
         }
         Ok(key)
     }
+    /// Persist the initial scoped intent and publish its anchor before
+    /// any admission/spawn. An ambiguous publication is not rolled back.
+    pub fn commit_acquire(&mut self, now: u64, store: &mut impl AnchorStore,
+        review: &SelectionReview, segment: &Segment, previous_checkpoint: Option<Digest>,
+    ) -> Result<Anchor, Error> {
+        let previous = store.current()?;
+        let next = self.acquire_checkpointed(now, previous, review, segment, previous_checkpoint)?;
+        publish_anchor(store, previous, next)?;
+        Ok(next)
+    }
     /// Durable intent before admission/spawn; exact old checkpoint required
     /// for known threads. Legacy acquire cannot bypass this after first save.
     pub fn acquire_checkpointed(&mut self,now:u64,anchor:Anchor,review:&SelectionReview,segment:&Segment,previous:Option<Digest>)->Result<Anchor,Error>{
@@ -637,6 +647,24 @@ impl Journal {
         Ok(next)
     }
 
+    /// Close the exact retained hold after independent exit verification.
+    pub fn commit_parked_exit(&mut self, now: u64, store: &mut impl AnchorStore,
+        review: &ParkExitReview) -> Result<Anchor, Error> {
+        let previous = store.current()?;
+        let next = self.release_parked(now, previous, review)?;
+        publish_anchor(store, previous, next)?;
+        Ok(next)
+    }
+
+    /// Close an active checkpoint after independent exit verification.
+    pub fn commit_release(&mut self, now: u64, store: &mut impl AnchorStore,
+        review: &ReleaseReview, book: &Book, thread: &ThreadId) -> Result<Anchor, Error> {
+        let previous = store.current()?;
+        let next = self.release_checkpointed(now, previous, review, book, thread)?;
+        publish_anchor(store, previous, next)?;
+        Ok(next)
+    }
+
     /// Caller stores this head in an independently protected monotonic
     /// registry. It is not a signature or proof against same-file rollback.
     pub fn anchor(&self)->Result<Anchor,Error>{self.healthy()?;Ok(Anchor{sequence:self.state.sequence,tail:self.tail})}
@@ -735,7 +763,7 @@ pub trait AnchorStore {
     fn current(&mut self) -> Result<Anchor, Error>;
     fn compare_and_swap(&mut self, previous: Anchor, next: Anchor) -> Result<(), Error>;
 }
-fn publish_anchor(store: &mut impl AnchorStore, previous: Anchor, next: Anchor) -> Result<(), Error> {
+pub(crate) fn publish_anchor(store: &mut impl AnchorStore, previous: Anchor, next: Anchor) -> Result<(), Error> {
     if previous.sequence.checked_add(1) != Some(next.sequence) || previous.tail == next.tail {
         return Err(Error::Integrity);
     }
@@ -1069,6 +1097,51 @@ mod tests {
         wrong.history = [77;32];
         assert!(ActiveScope::new(&journal, anchor, 1, wrong, lease.clone(), connection.clone(), 4).is_err());
         let guard = ActiveScope::new(&journal, anchor, 1, segment.clone(), lease.clone(), connection.clone(), 4).unwrap();
+        // A concrete host must fail closed if the independent authority
+        // rejects, and must not project data after a durable interruption.
+        {
+            use crate::codex::wire_v2::{Host, journal_host::{Authority, JournalHost, Phase}};
+            use crate::codex::{Method, NativeThreadRef, NativeTurnRef};
+            use crate::lifecycle::dispatch::transport::Error as WireError;
+            use crate::codex::wire_v2::auth_events::Fault;
+            struct Store(Anchor);
+            impl AnchorStore for Store {
+                fn current(&mut self) -> Result<Anchor, Error> { Ok(self.0) }
+                fn compare_and_swap(&mut self, old: Anchor, new: Anchor) -> Result<(), Error> {
+                    if self.0 != old { return Err(Error::Stale); } self.0 = new; Ok(())
+                }
+            }
+            struct Deny;
+            impl Host for Deny {
+                fn thread(&mut self, _: &str) -> Result<NativeThreadRef, WireError> { Err(WireError::Unsupported) }
+                fn turn(&mut self, _: &str) -> Result<NativeTurnRef, WireError> { Err(WireError::Unsupported) }
+                fn delta(&mut self, _: Method, _: &NativeThreadRef, _: &NativeTurnRef, _: &str, _: &str) -> Result<EvidenceId, WireError> { Err(WireError::Unsupported) }
+                fn telemetry_evidence(&mut self, _: Method) -> Result<EvidenceId, WireError> { Err(WireError::Unsupported) }
+                fn quota_identity_verified(&mut self, _: Digest, _: Option<&str>) -> bool { false }
+            }
+            impl Authority for Deny {
+                fn review_park(&mut self, _: &Retention, _: u64, _: u64) -> Result<ParkReview, WireError> { Err(WireError::Unsupported) }
+                fn review_successor(&mut self, _: &Retention, _: &Lease, _: u64, _: u64) -> Result<(SelectionReview, ParkReview), WireError> { Err(WireError::Unsupported) }
+                fn interruption_evidence(&mut self, _: &ActiveReview<'_>, _: Fault) -> Result<EvidenceId, WireError> { Err(WireError::Unsupported) }
+            }
+            let mut store = Store(anchor);
+            let mut authority = Deny;
+            let mut host = JournalHost::attach(&mut journal, &mut store, &mut authority,
+                1, segment.clone(), lease.clone(), connection.clone(), 4).unwrap();
+            let review = ActiveReview { lease: &lease, connection: &connection, thread: &segment.thread,
+                identity: [6;32], profile: [1;32], release: [2;32], policy: [4;32], now_ms: 4 };
+            assert_eq!(host.phase(), Phase::Active);
+            assert!(host.review_active_authentication(&review).is_err());
+            let other = ConnectionId::parse("other").unwrap();
+            let stale = ActiveReview { connection: &other, ..review };
+            assert_eq!(host.fence_active_authentication(&stale, Fault::HostReviewLost), Err(WireError::Correlation));
+            assert_eq!(host.phase(), Phase::Active);
+            let review = ActiveReview { connection: &connection, ..stale };
+            assert!(host.fence_active_authentication(&review, Fault::HostReviewLost).is_err());
+            assert_eq!(host.phase(), Phase::Blocked);
+            assert!(host.review_active_authentication(&review).is_err());
+            assert!(host.thread("ignored").is_err());
+        }
         let mut review = ActiveReview { lease: &lease, connection: &connection, thread: &segment.thread,
             identity: [6;32], profile: [1;32], release: [2;32], policy: [4;32], now_ms: 4 };
         assert!(guard.check(&journal, anchor, &review, |_, generation| { assert_eq!(generation, 1); Ok(()) }).is_ok());
