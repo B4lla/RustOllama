@@ -2,6 +2,7 @@
 """Independent SQLite-level checks of the actual migration and selected Rust SQL.
 Not an execution of SQLx, Rust, daemon, or platform file locks.
 """
+from contextlib import closing
 from pathlib import Path
 import re
 import sqlite3
@@ -105,7 +106,7 @@ def main():
                 restored = p / 'restored.sqlite3'
                 restored.touch()
                 check.execute('VACUUM INTO ?', (str(restored),))
-                with sqlite3.connect(restored) as rdb:
+                with closing(sqlite3.connect(restored)) as rdb:
                     assert rdb.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
                     assert rdb.execute('PRAGMA user_version').fetchone() == (1,)
                     assert rdb.execute(resolve, (0,'global','theme')).fetchone() == ('system',0)

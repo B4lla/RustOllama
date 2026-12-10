@@ -1,6 +1,6 @@
-# ADR-054 — Skill Studio y resolución de instrucciones F10/F10a
+# ADR-055 — Skill Studio y resolución de instrucciones F10/F10a
 
-Estado: laboratorio independiente sin compilación. Número concurrente con otras PR, reconciliar al integrar. F06/F07/F04c no aceptadas.
+Estado: laboratorio independiente sin compilación. Número reconciliado durante la integración de PR-07. F06/F07/F04c no aceptadas.
 
 - Formato según https://agentskills.io/specification; YAML real mediante candidato yaml-rust2 =0.10.4 opt-in (API exacta https://docs.rs/yaml-rust2/0.10.4/yaml_rust2/parser/struct.Parser.html). Sin default features. Resolver lockfile, auditoría, MSRV y licencias. No afirmar conformidad completa: ASCII y límites bytes del catálogo anterior, sin aliases/tags, claves duplicadas, merge keys o tipos no compatibles. Parser iterativo por eventos y recursión propia acotada. Frontmatter 16 KiB, 512 eventos, profundidad 12, fuente 256 KiB. Campos desconocidos validados sintácticamente y preservados en fuente original, no interpretados.
 - Review de paquete a partir de bytes del host; hash incluye origen, metadata, fuente y manifest de recursos ordenado; límite 128 archivos, 2 MiB por recurso, 8 MiB paquete, 32 MiB catálogo. Excluir paths ambiguos, secretos conocidos y case aliases ASCII, no protección contra TOCTOU ni detector de secretos. No leer disco, resolver enlaces, instalar, exportar o ejecutar. Inspección por review exacto y ruta, sin conceder permiso.

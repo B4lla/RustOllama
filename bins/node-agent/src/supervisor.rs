@@ -15,7 +15,13 @@ pub enum State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Clock, Busy, Stale, Expired, InvalidState }
+pub enum Error {
+    Clock,
+    Busy,
+    Stale,
+    Expired,
+    InvalidState,
+}
 
 pub struct Supervisor {
     state: State,
@@ -24,15 +30,25 @@ pub struct Supervisor {
 }
 
 impl Default for Supervisor {
-    fn default() -> Self { Self { state: State::Idle, last_generation: 0, now: 0 } }
+    fn default() -> Self {
+        Self {
+            state: State::Idle,
+            last_generation: 0,
+            now: 0,
+        }
+    }
 }
 
 impl Supervisor {
-    pub fn state(&self) -> State { self.state }
+    pub fn state(&self) -> State {
+        self.state
+    }
 
     /// Returns the generation requiring stop, including when a start is in flight.
     pub fn tick(&mut self, now: u64) -> Result<Option<u64>, Error> {
-        if now < self.now { return Err(Error::Clock); }
+        if now < self.now {
+            return Err(Error::Clock);
+        }
         self.now = now;
         if let State::Starting(lease) | State::Running(lease) = self.state {
             if now >= lease.expires_at {
@@ -44,9 +60,15 @@ impl Supervisor {
     }
 
     pub fn start(&mut self, lease: Lease) -> Result<(), Error> {
-        if self.state != State::Idle { return Err(Error::Busy); }
-        if lease.generation <= self.last_generation { return Err(Error::Stale); }
-        if lease.expires_at <= self.now { return Err(Error::Expired); }
+        if self.state != State::Idle {
+            return Err(Error::Busy);
+        }
+        if lease.generation <= self.last_generation {
+            return Err(Error::Stale);
+        }
+        if lease.expires_at <= self.now {
+            return Err(Error::Expired);
+        }
         self.last_generation = lease.generation;
         self.state = State::Starting(lease);
         Ok(())
@@ -68,9 +90,17 @@ impl Supervisor {
             State::Running(old) => (old, false),
             _ => return Err(Error::InvalidState),
         };
-        if lease.generation != old.generation { return Err(Error::Stale); }
-        if lease.expires_at <= old.expires_at || lease.expires_at <= self.now { return Err(Error::Expired); }
-        self.state = if starting { State::Starting(lease) } else { State::Running(lease) };
+        if lease.generation != old.generation {
+            return Err(Error::Stale);
+        }
+        if lease.expires_at <= old.expires_at || lease.expires_at <= self.now {
+            return Err(Error::Expired);
+        }
+        self.state = if starting {
+            State::Starting(lease)
+        } else {
+            State::Running(lease)
+        };
         Ok(())
     }
 
@@ -88,8 +118,8 @@ impl Supervisor {
     /// Lost process observation: block new starts until trusted host reconciliation.
     pub fn lost(&mut self, generation: u64) -> Result<(), Error> {
         match self.state {
-            State::Starting(lease) | State::Running(lease) if lease.generation == generation => {},
-            State::Stopping(id) | State::Uncertain(id) if id == generation => {},
+            State::Starting(lease) | State::Running(lease) if lease.generation == generation => {}
+            State::Stopping(id) | State::Uncertain(id) if id == generation => {}
             _ => return Err(Error::InvalidState),
         }
         self.state = State::Uncertain(generation);
