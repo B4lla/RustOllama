@@ -14,6 +14,7 @@ mod catalog_capture;
 mod history_capture;
 mod preferences_capture;
 mod operations_capture;
+mod model_inventory;
 mod git_capture;
 mod workspace_view;
 mod workspace_draft;
@@ -249,7 +250,7 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
-    DiagnosticRefresh(u64), DiagnosticCancel(u64), HistoryCaptureRead(u64), PreferencesCaptureRead(u64), PreferencesCaptureApply(u64), OperationsRead { revision: u64, panel: Panel }, CatalogPage { revision: u64, next: bool },
+    DiagnosticRefresh(u64), DiagnosticCancel(u64), HistoryCaptureRead(u64), PreferencesCaptureRead(u64), PreferencesCaptureApply(u64), OperationsRead { revision: u64, panel: Panel }, ModelInventoryRead(u64), CatalogPage { revision: u64, next: bool },
     GitCapture { revision: u64, command: GitCaptureCommand },
     WorkspaceView { revision: u64, command: WorkspaceCommand },
     ToggleFolder(usize),
@@ -622,7 +623,7 @@ impl Model {
                 if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
                 return true;
             }
-            Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) | Action::HistoryCaptureRead(_) | Action::PreferencesCaptureRead(_) | Action::OperationsRead { .. } | Action::CatalogPage { .. } => {
+            Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) | Action::HistoryCaptureRead(_) | Action::PreferencesCaptureRead(_) | Action::OperationsRead { .. } | Action::ModelInventoryRead(_) | Action::CatalogPage { .. } => {
                 return self.diagnostic.apply_on(self.display.panel,action);
             }
             Action::PreferencesCaptureApply(revision) => {
@@ -1243,7 +1244,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1266,6 +1267,7 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
 pub fn model_from_args() -> io::Result<Model> {
     let (args, replay_scope) = diagnostic_view::split_replay_args(std::env::args_os().skip(1).collect())?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
+    let (args, inventory) = model_inventory::split_startup_args(args)?;
     let (args, operations) = operations_capture::split_startup_args(args)?;
     let (args, preferences_capture) = preferences_capture::split_startup_args(args)?;
     let (args, history) = history_capture::split_startup_args(args)?;
@@ -1282,6 +1284,7 @@ pub fn model_from_args() -> io::Result<Model> {
     if let Some(capture) = history { model.diagnostic.configure_history(capture); }
     if let Some(capture) = preferences_capture { model.diagnostic.configure_preferences(capture); }
     if let Some(capture) = operations { model.diagnostic.configure_operations(capture); }
+    if let Some(request) = inventory { model.diagnostic.configure_inventory(request); }
     if let Some(dir) = diagnostic_dir {
         model.diagnostic.configure(dir);
         if let Some(scope) = replay_scope { model.diagnostic.configure_replay(scope); }

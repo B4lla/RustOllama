@@ -18,10 +18,11 @@ pub(crate) enum CatalogRequest {
     History(crate::history_capture::HistoryCapture),
     Preferences(crate::preferences_capture::Capture),
     Operations(crate::operations_capture::Request),
+    ModelInventory(crate::model_inventory::Request),
     Library { workspaces: PathBuf, projects: PathBuf, workspace: String },
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Cancelled }
+pub(crate) enum Failure { Io, UnsafeFile, Changed, Limit, Invalid, Cancelled, Busy }
 #[derive(Clone, Copy)]
 enum Kind<'a> { Chats, Workspaces, Projects(&'a str) }
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +36,7 @@ impl Row {
         match self { Self::Chat { id, .. } | Self::Workspace { id, .. } | Self::Project { id, .. } => id }
     }
 }
-pub(crate) struct Snapshot { rows: Vec<Row>, chats: usize, workspaces: usize, projects: usize, scope: Option<String>, history: Option<crate::history_capture::Snapshot>, preferences: Option<crate::preferences_capture::Snapshot>, operations: Option<crate::operations_capture::Snapshot> }
+pub(crate) struct Snapshot { rows: Vec<Row>, chats: usize, workspaces: usize, projects: usize, scope: Option<String>, history: Option<crate::history_capture::Snapshot>, preferences: Option<crate::preferences_capture::Snapshot>, operations: Option<crate::operations_capture::Snapshot>, inventory: Option<crate::model_inventory::Snapshot> }
 
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 &&
@@ -163,14 +164,16 @@ impl CatalogRequest {
     pub(crate) fn run(self, flag: &AtomicBool) -> Result<Snapshot, Failure> {
         let snapshot = match self {
             Self::History(capture) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
-                history: Some(capture.run(flag)?), preferences: None, operations: None },
+                history: Some(capture.run(flag)?), preferences: None, operations: None, inventory: None },
             Self::Preferences(capture) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
-                history: None, preferences: Some(capture.run(flag)?), operations: None },
+                history: None, preferences: Some(capture.run(flag)?), operations: None, inventory: None },
             Self::Operations(request) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
-                history: None, preferences: None, operations: Some(request.run(flag)?) },
+                history: None, preferences: None, operations: Some(request.run(flag)?), inventory: None },
+            Self::ModelInventory(request) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
+                history: None, preferences: None, operations: None, inventory: Some(request.run(flag)?) },
             Self::Chats(path) => {
                 let rows = read(&path, Kind::Chats, flag)?;
-                Snapshot { chats: rows.len(), rows, workspaces: 0, projects: 0, scope: None, history: None, preferences: None, operations: None }
+                Snapshot { chats: rows.len(), rows, workspaces: 0, projects: 0, scope: None, history: None, preferences: None, operations: None, inventory: None }
             }
             Self::Library { workspaces, projects, workspace } => {
                 let mut rows = read(&workspaces, Kind::Workspaces, flag)?;
@@ -178,7 +181,7 @@ impl CatalogRequest {
                 let projects = read(&projects, Kind::Projects(&workspace), flag)?;
                 let project_count = projects.len();
                 rows.extend(projects);
-                Snapshot { rows, chats: 0, workspaces: count, projects: project_count, scope: Some(workspace), history: None, preferences: None, operations: None }
+                Snapshot { rows, chats: 0, workspaces: count, projects: project_count, scope: Some(workspace), history: None, preferences: None, operations: None, inventory: None }
             }
         };
         check(flag)?;
@@ -196,6 +199,7 @@ pub(crate) fn failure_text(locale: Locale, failure: Failure) -> &'static str {
         Failure::Limit => tr(locale, "Capture exceeds page or byte limit", "La captura excede los límites de página o bytes"),
         Failure::Invalid => tr(locale, "Invalid catalog capture", "Captura de catálogo inválida"),
         Failure::Cancelled => tr(locale, "Capture cancelled", "Captura cancelada"),
+        Failure::Busy => tr(locale, "Store busy; retry explicitly", "Almacén ocupado; reintenta explícitamente"),
     }
 }
 pub(crate) fn header(locale: Locale) -> &'static str {
@@ -208,17 +212,20 @@ impl Snapshot {
     pub(crate) fn next(&self, start: usize) -> Option<usize> {
         if let Some(history) = &self.history { return history.next(start); }
         if let Some(operations) = &self.operations { return operations.next(start); }
+        if let Some(inventory) = &self.inventory { return inventory.next(start); }
         start.checked_add(PAGE).filter(|&n| n < self.rows.len())
     }
     pub(crate) fn previous(&self, start: usize) -> Option<usize> {
         if let Some(history) = &self.history { return history.previous(start); }
         if let Some(operations) = &self.operations { return operations.previous(start); }
+        if let Some(inventory) = &self.inventory { return inventory.previous(start); }
         (start >= PAGE && start < self.rows.len() && start % PAGE == 0).then(|| start - PAGE)
     }
     pub(crate) fn lines(&self, locale: Locale, start: usize) -> Vec<String> {
         if let Some(history) = &self.history { return history.lines(locale, start); }
         if let Some(preferences) = &self.preferences { return preferences.lines(locale); }
         if let Some(operations) = &self.operations { return operations.lines(locale, start); }
+        if let Some(inventory) = &self.inventory { return inventory.lines(locale, start); }
         let mut lines = vec![header(locale).into()];
         if let Some(scope) = &self.scope {
             lines.push(format!("{}: {}; {}: {}; {}: {scope}", tr(locale, "Captured workspaces", "Espacios capturados"),

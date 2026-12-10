@@ -51,13 +51,15 @@ pub(crate) struct DiagnosticQueue {
     preferences_applied: bool,
     operations: Option<crate::operations_capture::Capture>,
     operations_active: bool,
+    inventory: Option<crate::model_inventory::Request>,
+    inventory_active: bool,
     catalog_result: Option<Result<CatalogSnapshot, CatalogFailure>>,
     catalog_start: usize,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, history: None, history_active: false, preferences: None, preferences_active: false, preferences_applied: false, operations: None, operations_active: false, catalog_result: None, catalog_start: 0 }
+            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, history: None, history_active: false, preferences: None, preferences_active: false, preferences_applied: false, operations: None, operations_active: false, inventory: None, inventory_active: false, catalog_result: None, catalog_start: 0 }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -91,11 +93,16 @@ impl DiagnosticQueue {
         self.operations = Some(capture);
         if self.phase == Phase::Idle { self.phase = Phase::Ready; }
     }
+    pub(crate) fn configure_inventory(&mut self, request: crate::model_inventory::Request) {
+        self.inventory = Some(request);
+        if self.phase == Phase::Idle { self.phase = Phase::Ready; }
+    }
+    fn inventory_configured(&self, panel: Panel) -> bool { panel == Panel::Models && self.inventory.is_some() }
     fn operations_configured(&self, panel: Panel) -> bool { self.operations.is_some() && crate::operations_capture::supports(panel) }
     fn preferences_configured(&self, panel: Panel) -> bool { panel == Panel::Settings && self.preferences.is_some() }
     fn catalog_configured(&self, panel: Panel) -> bool { self.catalog.is_some() && catalog_capture::supports(panel) }
     fn history_configured(&self, panel: Panel) -> bool { panel == Panel::Chat && self.history.is_some() }
-    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog_configured(panel) || self.history_configured(panel) || self.preferences_configured(panel) || self.operations_configured(panel) }
+    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog_configured(panel) || self.history_configured(panel) || self.preferences_configured(panel) || self.operations_configured(panel) || self.inventory_configured(panel) }
     pub(crate) fn visible(&self, panel: Panel) -> bool {
         self.catalog_panel(panel) || crate::diagnostic_view::supports_panel(panel)
     }
@@ -103,7 +110,7 @@ impl DiagnosticQueue {
         self.catalog_configured(panel) || (crate::diagnostic_view::supports_panel(panel) && self.supported())
     }
     fn clear_observation(&mut self) {
-        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0; self.history_active = false; self.preferences_active = false; self.preferences_applied = false; self.operations_active = false;
+        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0; self.history_active = false; self.preferences_active = false; self.preferences_applied = false; self.operations_active = false; self.inventory_active = false;
     }
     fn replay_for(&self, panel: Panel) -> Option<ReplayScope> {
         if panel == Panel::Audit { self.replay.clone() } else { None }
@@ -124,6 +131,10 @@ impl DiagnosticQueue {
     fn history_action(&self, panel: Panel) -> Option<Action> {
         (self.history_configured(panel) && self.pending.is_none() && self.running.is_none()
             && self.revision < u64::MAX).then_some(Action::HistoryCaptureRead(self.revision))
+    }
+    fn inventory_action(&self, panel: Panel) -> Option<Action> {
+        (self.inventory_configured(panel) && self.pending.is_none() && self.running.is_none()
+            && self.revision < u64::MAX).then_some(Action::ModelInventoryRead(self.revision))
     }
     fn operations_action(&self, panel: Panel) -> Option<Action> {
         (self.operations_configured(panel) && self.pending.is_none() && self.running.is_none()
@@ -173,11 +184,14 @@ impl DiagnosticQueue {
             controls.push(ControlSpec { id: "preferences-capture-read", label: Text::PreferencesCaptureRead, action: self.preferences_read_action(panel), selected: false });
             controls.push(ControlSpec { id: "preferences-capture-apply", label: Text::PreferencesCaptureApply, action: self.preferences_apply_action(panel), selected: false });
         }
+        if self.inventory_configured(panel) {
+            controls.push(ControlSpec { id: "model-inventory-read", label: Text::ModelInventoryRead, action: self.inventory_action(panel), selected: false });
+        }
         if self.operations_configured(panel) {
             controls.push(ControlSpec { id: "operations-read", label: if panel == Panel::Cluster { Text::ResourcesRead } else { Text::OperationsRead }, action: self.operations_action(panel), selected: false });
         }
         controls.push(ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_action(), selected: false });
-        if self.catalog_configured(panel) || self.history_configured(panel) || (self.operations_configured(panel) && matches!(panel, Panel::Models | Panel::Jobs)) {
+        if self.catalog_configured(panel) || self.history_configured(panel) || self.inventory_configured(panel) || (self.operations_configured(panel) && matches!(panel, Panel::Models | Panel::Jobs)) {
             for (id, label, next) in [("catalog-previous", Text::Previous, false), ("catalog-next", Text::Next, true)] {
                 controls.push(ControlSpec { id, label, action: self.catalog_page_action(panel, next), selected: false });
             }
@@ -205,8 +219,11 @@ impl DiagnosticQueue {
         let history = self.history_action(panel) == Some(action);
         let preferences = self.preferences_read_action(panel) == Some(action);
         let operations = self.operations_action(panel) == Some(action);
-        if history || preferences || operations || self.refresh_action_for(panel) == Some(action) {
-            let catalog = if operations {
+        let inventory = self.inventory_action(panel) == Some(action);
+        if history || preferences || operations || inventory || self.refresh_action_for(panel) == Some(action) {
+            let catalog = if inventory {
+                self.inventory.clone().map(CatalogRequest::ModelInventory)
+            } else if operations {
                 self.operations.as_ref().and_then(|capture| capture.request(panel)).map(CatalogRequest::Operations)
             } else if preferences {
                 self.preferences.clone().map(CatalogRequest::Preferences)
@@ -220,6 +237,7 @@ impl DiagnosticQueue {
             self.history_active = history;
             self.preferences_active = preferences;
             self.operations_active = operations;
+            self.inventory_active = inventory;
             self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
@@ -238,9 +256,13 @@ impl DiagnosticQueue {
         } else { return; }
         let preferences = self.preferences_active;
         let operations = self.operations_active;
+        let inventory = self.inventory_active;
+        let history = self.history_active;
         self.clear_observation();
         self.preferences_active = preferences;
         self.operations_active = operations;
+        self.inventory_active = inventory;
+        self.history_active = history;
         let _ = self.advance();
     }
     pub(crate) fn origin(&self)->Panel{self.origin.unwrap_or(Panel::Overview)}
@@ -293,9 +315,13 @@ impl DiagnosticQueue {
         self.running = None;
         let preferences = self.preferences_active;
         let operations = self.operations_active;
+        let inventory = self.inventory_active;
+        let history = self.history_active;
         self.clear_observation();
         self.preferences_active = preferences;
         self.operations_active = operations;
+        self.inventory_active = inventory;
+        self.history_active = history;
         self.phase = if cancelled { Phase::Cancelled } else { Phase::WorkerFailed };
         let _ = self.advance();
         true
@@ -305,6 +331,7 @@ impl DiagnosticQueue {
             || self.catalog_result.as_ref().is_some_and(Result::is_err)
     }
     pub(crate) fn lines(&self, panel:Panel, locale: Locale) -> Vec<String> {
+        if self.inventory_configured(panel) && (self.inventory_active || !self.operations_configured(panel)) { return self.catalog_lines(panel, locale); }
         if self.operations_configured(panel) && (self.operations_active || !crate::diagnostic_view::supports_panel(panel) || self.directory.is_none()) {
             return self.catalog_lines(panel, locale);
         }
@@ -336,7 +363,8 @@ impl DiagnosticQueue {
     fn catalog_lines(&self, panel: Panel, locale: Locale) -> Vec<String> {
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         let history = self.history_configured(panel) && (self.history_active || !self.catalog_configured(panel));
-        let header = if self.operations_configured(panel) { crate::operations_capture::header(panel, locale) }
+        let header = if self.inventory_configured(panel) && (self.inventory_active || !self.operations_configured(panel)) { crate::model_inventory::header(locale) }
+            else if self.operations_configured(panel) { crate::operations_capture::header(panel, locale) }
             else if self.preferences_configured(panel) { crate::preferences_capture::header(locale) }
             else if history { crate::history_capture::header(locale) } else { catalog_capture::header(locale) };
         if self.origin == Some(panel) {
@@ -356,6 +384,7 @@ impl DiagnosticQueue {
             }
         }
         let status = match self.phase {
+            Phase::Working if self.inventory_active => tr("Reading local model store…", "Consultando almacén local de modelos…"),
             Phase::Working if panel == Panel::Cluster => tr("Reading local resource hint…", "Consultando estimación de recursos locales…"),
             Phase::Working => tr("Reading capture…", "Leyendo captura…"),
             Phase::Cancelling => tr("Cancelling previous read…", "Cancelando lectura anterior…"),
@@ -393,6 +422,23 @@ mod tests {
         q.phase = Phase::Working;
         q.pending = Some(DiagnosticRequest { revision: q.revision,
             directory: PathBuf::from("unused"), replay: None, catalog: None, cancelled: Arc::new(AtomicBool::new(false)) });
+    }
+    #[test]
+    fn inventory_cancel_drops_late_result() -> std::io::Result<()> {
+        let dir=tempfile::tempdir()?;
+        let args=vec!["fixtures".into(),"--model-store-view".into(),dir.path().as_os_str().to_owned()];
+        let (_,Some(request))=crate::model_inventory::split_startup_args(args)? else{panic!("missing request");};
+        let mut q=DiagnosticQueue::default();q.configure_inventory(request);
+        assert!(!q.ready());
+        assert!(q.inventory_action(Panel::Providers).is_none());
+        let Some(read)=q.inventory_action(Panel::Models) else{panic!("missing read");};
+        assert!(q.apply_on(Panel::Models,read));
+        let Some(work)=q.take() else{panic!("missing request");};
+        q.navigate(Panel::Models,Panel::Chat);
+        assert!(q.complete(work.run()));
+        assert!(q.catalog_result.is_none());assert!(!q.failed());
+        assert!(!q.apply_on(Panel::Models,read));
+        Ok(())
     }
     #[test]
     fn operations_controls_are_panel_bound_and_cancel_late_results() -> std::io::Result<()> {

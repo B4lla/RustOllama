@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 inventario directo CAS: lectura sin inicialización/escritura, lock compartido existente, límites, cancelación, hashes de manifiestos, tamaños observados y blobs ausentes/discrepantes, metadatos numéricos y paginación en Models. 10 pruebas escritas (una Unix-only), no ejecutadas.
+- [ ] **Residual modelos:** admisión, carga/descarga, rehash de blobs, selección/activación y conexión daemon; directorio confiable y escritores cooperativos, sin garantía ACL Windows.
+
 - [x] F00a/F04/F12/F21/F20 revisión operativa: Models (list/usage CAS), Providers (política capturada, no cuenta), Jobs (resumen/página mantenimiento, cursor y estados), Cluster (estimación local std de paralelismo disponible). Worker compartido, controles específicos, límites, validación y paginación, cancelación y descarte. 10 pruebas escritas, no ejecutadas.
 - [ ] **Residual operativo de producto:** IPC autenticado, inventario/modelos completos y activación, perfiles y negociación de proveedores, cuotas, ejecución/programación de automatizaciones y telemetría RAM/GPU/NPU/nodos remotos. No se han inferido permisos, identidad, capacidad ni disponibilidad a partir de las capturas.
 

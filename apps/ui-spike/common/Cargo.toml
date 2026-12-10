@@ -16,6 +16,7 @@ diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
 ai-performance = { path = "../../../crates/performance" }
 ai-git-inspect = { path = "../../../crates/git-inspect" }
 ai-workspace = { path = "../../../crates/workspace" }
+ai-model-store = { path = "../../../crates/model-store" }
 serde_json = "=1.0.144"
 unicode-segmentation = "=1.12.0"
 
