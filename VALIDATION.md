@@ -66,3 +66,7 @@ Cuatro pruebas escritas, no ejecutadas. Ranges/checkpoint/CAS y HTTPS opt-in; si
 ## F03/F17 inventario de almacenamiento
 
 Tres pruebas escritas, no ejecutadas. Auditoría y preview no destructivo; GC depende de leases autoritativos. Ver `docs/evidence/f17-model-storage/closure.md`.
+
+## F17 mantenimiento local
+
+Cinco pruebas Rust escritas, no ejecutadas. Fragmento SQL de fixture no numerado; sin efecto OS ni retención efectiva. Comandos y límites: `docs/evidence/f17-maintenance-settings/closure.md`.

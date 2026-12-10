@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F17 D17–D19: settings globales de mantenimiento no portables con preview/CAS, política A4/A5 explícita y preview de retención acotado sin borrado. Cinco pruebas escritas, no ejecutadas. Schema staged; faltan integración owner/backup/restore, ruta privada, cuota por volumen, servicios OS, retención efectiva e IPC/UI. Ver `docs/evidence/f17-maintenance-settings/closure.md`.
+
 - [x] F17a (rama independiente): catálogo offline JSON v1 acotado, procedencia por evidencia host, TTL, filtros/paginación y revisión install/update/rollback/remove metadata-only conectada a ConnectorManager; seis pruebas escritas, no ejecutadas.
 - [x] F17 marketplace de modelos offline con filtros/favoritos/tags y join CAS, verificación explícita y fit por benchmark; settings JSON v2 y aplicación transaccional tema/idioma en scope con preview exacto; siete pruebas escritas, no ejecutadas.
 - [x] F17 caché SQLite reconstruible con TTL original, favoritos/tags restaurables, adaptador transaccional avanzado y fragmento SQL no numerado; cinco pruebas escritas, no ejecutadas.

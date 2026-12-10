@@ -652,3 +652,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F03/F17 almacenamiento
 
 - Inventario acotado y preview informativo de reclamación, bloquea referencias incompletas, tags y pins; GC destructivo pendiente de leases/refcounts y journal. Ver `docs/evidence/f17-model-storage/closure.md`.
+
+### F17 mantenimiento local
+
+- A4/A5 no se reabren. Settings de autostart/tray no portables; política de retención fija inicial y dry-run informativo. Límite candidato 32768 entradas, validar contra inventario real. Pendiente coordinar owner lifecycle, rutas privadas verificadas, cuota por volumen, esquema principal y autorización/ejecución OS; no borrar ni activar servicios automáticamente.
