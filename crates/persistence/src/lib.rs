@@ -73,7 +73,7 @@ pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MA
 pub use model_import::{GgufImportDraft,GgufManifest,ImportedGguf};
 pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
 pub use events::{EventRecord, RecoveryReport};
-pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
+pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
 pub use maintenance_recovery::{CheckRecoveryPreview, CheckRecoveryReceipt};
 pub use maintenance::{CheckCancelReason, CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueSnapshot, CheckWindow};
@@ -136,6 +136,7 @@ pub enum StoreError {
     CatalogUnavailable,
     InvalidCatalogPage,
     InvalidProjectName,
+    InvalidConversationTitle,
     OwnerBinding,
     ReplayGrant,
     RunBinding,
@@ -229,6 +230,7 @@ impl fmt::Display for StoreError {
             Self::ReplayGrant => f.write_str("replay grant unavailable"),
             Self::CatalogUnavailable => f.write_str("catalog transition unavailable"),
             Self::InvalidCatalogPage => f.write_str("invalid catalog page limit"),
+            Self::InvalidConversationTitle => f.write_str("conversation title must be 1–256 UTF-8 bytes without control characters or outer whitespace"),
             Self::InvalidProjectName => f.write_str("project name must be 1–256 UTF-8 bytes without control characters or outer whitespace"),
             Self::InvalidScope => f.write_str("invalid or missing configuration scope"),
             Self::InvalidEvent => f.write_str("invalid event identity, sequence, version or state"),

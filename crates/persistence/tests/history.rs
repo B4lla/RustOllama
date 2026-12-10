@@ -40,6 +40,57 @@ async fn history_persists_and_paginates_without_duplicates() -> TestResult {
     Ok(())
 }
 #[tokio::test]
+async fn named_chat_and_exact_message_retry_survive_reopen() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+    let chat = ConversationId::parse("chat")?;
+    let msg = MessageId::parse("m1")?;
+    assert!(db.create_named_conversation(42, &chat, " bad ", 100).await.is_err());
+    assert!(db.create_named_conversation(43, &chat, "Otro usuario", 100).await.is_err());
+    assert!(db.list_conversations(42, None, 1).await?.is_empty());
+    db.create_named_conversation(42, &chat, "Primer título", 100).await?;
+    assert!(db.create_named_conversation(42, &chat, "No sustituir", 101).await.is_err());
+    assert_eq!(db.list_conversations(42, None, 1).await?[0].title.as_deref(), Some("Primer título"));
+    assert!(db.rename_conversation(43, &chat, "Sin acceso").await.is_err());
+    db.rename_conversation(42, &chat, "Notas del proyecto").await?;
+    assert_eq!(db.append_message(42, &chat, &msg, MessageRole::User, "Hola", 101).await?, 1);
+    db.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.list_conversations(42, None, 1).await?[0].title.as_deref(), Some("Notas del proyecto"));
+    assert!(db.append_message(43, &chat, &msg, MessageRole::User, "Hola", 102).await.is_err());
+    assert!(db.append_message(42, &chat, &msg, MessageRole::Assistant, "Hola", 102).await.is_err());
+    assert!(db.append_message(42, &chat, &msg, MessageRole::User, "Distinto", 102).await.is_err());
+    assert_eq!(db.append_message(42, &chat, &msg, MessageRole::User, "Hola", 103).await?, 1);
+    let next = MessageId::parse("m2")?;
+    assert_eq!(db.append_message(42, &chat, &next, MessageRole::Assistant, "Adiós", 104).await?, 2);
+    let messages = db.read_messages(42, &chat, 0, 16).await?;
+    assert_eq!(messages.len(), 2);
+    assert_eq!((messages[0].created_ms, messages[0].body.as_str()), (101, "Hola"));
+    db.delete_conversation(42, &chat, 105).await?;
+    assert!(db.rename_conversation(42, &chat, "No resucitar").await.is_err());
+    assert!(db.append_message(42, &chat, &msg, MessageRole::User, "Hola", 105).await.is_err());
+    assert!(db.read_messages(42, &chat, 0, 1).await?.is_empty());
+    assert!(db.list_conversations(42, None, 1).await?.is_empty());
+    db.close().await;
+
+    // Check deletion physically removed the SQLite rows (not a secure erasure claim).
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")),
+    ).await?;
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM conversation WHERE deleted_ms IS NOT NULL),
+                (SELECT count(*) FROM conversation_title),
+                (SELECT count(*) FROM conversation_message)",
+    ).fetch_one(&pool).await?;
+    assert_eq!(counts, (1, 0, 0));
+    pool.close().await;
+    Instance::check(dir.path()).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn wrong_uid_cannot_access_and_caps_apply() -> TestResult {
     let dir = private_dir()?;
     let mut db = Instance::initialize(dir.path()).await?;
@@ -101,6 +152,29 @@ async fn explicit_v5_upgrade_preserves_preferences_and_jobs() -> TestResult {
     let db = Instance::open(dir.path()).await?;
     assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
     assert!(db.product_preferences().await?.autostart_requested);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_create_rolls_back_if_writing_the_title_fails() -> TestResult {
+    let dir = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")),
+    ).await?;
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject_test_title BEFORE INSERT ON conversation_title
+         BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+    ).execute(&pool).await?;
+    pool.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
+    let chat = ConversationId::parse("chat")?;
+    assert!(db.create_named_conversation(42, &chat, "Pending title", 100).await.is_err());
+    assert!(db.list_conversations(42, None, 16).await?.is_empty());
+    db.create_conversation(42, &chat, 101).await?;
     db.close().await;
     Ok(())
 }

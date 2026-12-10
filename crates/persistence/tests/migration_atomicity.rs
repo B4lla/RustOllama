@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0040_credential_broker.sql"),
     include_str!("../migrations/0041_cas_quota_retention.sql"),
     include_str!("../migrations/0042_project_display_name.sql"),
+    include_str!("../migrations/0043_conversation_title.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -519,5 +520,42 @@ async fn v42_late_trigger_conflict_does_not_publish_name_table() -> TestResult {
     .await?;
     assert_eq!((version, leaked), (41, 0));
     pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_conversation_upgrade_preserves_messages_and_replay_receipts() -> TestResult {
+    use ai_domain::{ConversationId, MessageId};
+    use ai_persistence::MessageRole;
+    let dir = private_dir()?;
+    legacy(dir.path(), 42).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::raw_sql(
+        "INSERT INTO local_owner VALUES(1,42,'alice');
+         INSERT INTO conversation VALUES('alice','active',100,NULL);
+         INSERT INTO conversation VALUES('alice','deleted',100,NULL);
+         INSERT INTO conversation_message VALUES('alice','active',1,'m1','user','legacy',101);
+         UPDATE conversation SET deleted_ms=102 WHERE conversation_id='deleted';",
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    Instance::upgrade(dir.path()).await?;
+    let mut db = Instance::open(dir.path()).await?;
+    let chat = ConversationId::parse("active")?;
+    let deleted = ConversationId::parse("deleted")?;
+    let msg = MessageId::parse("m1")?;
+    let rows = db.list_conversations(42, None, 16).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, chat);
+    assert_eq!(rows[0].title, None);
+    assert_eq!(db.append_message(42, &chat, &msg, MessageRole::User, "legacy", 110).await?, 1);
+    assert!(db.create_named_conversation(42, &deleted, "Not revived", 111).await.is_err());
+    let messages = db.read_messages(42, &chat, 0, 16).await?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!((messages[0].body.as_str(), messages[0].created_ms), ("legacy", 101));
+    db.close().await;
+    Instance::check(dir.path()).await?;
     Ok(())
 }

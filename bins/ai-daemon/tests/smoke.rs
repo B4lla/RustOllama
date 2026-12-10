@@ -97,21 +97,37 @@ fn offline_history_roundtrip_and_confirmation() -> io::Result<()> {
     assert!(call("init", &[])?.status.success());
     assert!(!call("lab-create-chat", &["chat"])?.status.success());
     assert!(call("bind-local-owner", &["alice"])?.status.success());
-    assert!(call("lab-create-chat", &["chat"])?.status.success());
-    let mut child = Command::new(exe).arg("lab-append-message").arg(dir.path())
-        .args(["chat", "m1", "user"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing stdin"))?;
-    stdin.write_all(b"fixture\x1b[31m")?;
-    drop(stdin);
-    assert!(child.wait_with_output()?.status.success());
+    let input = |cmd: &str, args: &[&str], data: &[u8]| -> io::Result<std::process::Output> {
+        let mut child = Command::new(exe).arg(cmd).arg(dir.path()).args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing stdin"))?;
+        stdin.write_all(data)?;
+        drop(stdin);
+        child.wait_with_output()
+    };
+    assert!(!input("lab-create-chat", &["chat", "--title-stdin"], b"bad\n")?.status.success());
+    assert!(input("lab-create-chat", &["chat", "--title-stdin"], b"First title")?.status.success());
+    assert!(input("lab-rename-chat", &["chat"], b"Second title")?.status.success());
+    let listed = call("lab-list-chats", &[])?;
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("title=Second title"));
+    for _ in 0..2 {
+        let appended = input("lab-append-message", &["chat", "m1", "user"], b"fixture\x1b[31m")?;
+        assert!(appended.status.success());
+        assert_eq!(String::from_utf8_lossy(&appended.stdout).trim(), "sequence=1");
+    }
+    assert!(!input("lab-append-message", &["chat", "m1", "assistant"], b"fixture\x1b[31m")?.status.success());
     let read = call("lab-read-messages", &["chat", "0"])?;
     assert!(read.status.success());
     let text = String::from_utf8_lossy(&read.stdout);
+    assert_eq!(text.lines().count(), 1);
     assert!(text.contains("body=fixture\\u{1b}[31m"));
     assert!(!text.contains('\x1b'));
     assert!(!call("lab-delete-chat", &["chat"])?.status.success());
     assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
     assert!(call("lab-read-messages", &["chat", "0"])?.stdout.is_empty());
+    assert!(call("lab-list-chats", &[])?.stdout.is_empty());
+    assert!(!input("lab-rename-chat", &["chat"], b"Not revived")?.status.success());
     assert!(!call("lab-create-chat", &["chat"])?.status.success());
     Ok(())
 }

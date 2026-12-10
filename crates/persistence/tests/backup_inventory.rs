@@ -57,7 +57,8 @@ async fn fixture_inventory_stays_unknown_for_cas_even_if_sqlite_empty() -> TestR
     let dir = private_dir()?;
     Instance::initialize(dir.path()).await?.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.tables.len(), 130);
+    assert_eq!(report.tables.len(), 131);
+    assert_eq!(report.tables.iter().find(|t| t.table == "conversation_title").map(|t| t.rows), Some(0));
     assert_eq!(report.tables.iter().find(|t| t.table == "owner_project_name").map(|t| t.rows), Some(0));
     assert!(!report.fixture_blocked);
     assert_eq!(report.cas, CasInventory::Unknown);

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] PR-01: historial local con alta atómica del chat y título, guardado de mensajes con reenvío exacto, lectura paginada y purga de título y mensajes al borrar el chat. Ver [ADR-091](docs/adr/091-conversation-title-replay.md).
+- [ ] Conectar el historial a la interfaz y al IPC de producto, y reconciliar retención con copias coordinadas.
+
 - [x] PR-01: crear, nombrar, listar y retirar proyectos en el catálogo de persistencia. Sin mover archivos ni reescribir conversaciones. [ADR-090](docs/adr/090-project-display-name.md).
 - [ ] F04: conectar el catálogo a la aplicación e implementar el flujo de proyectos en Windows y la importación de carpetas.
 

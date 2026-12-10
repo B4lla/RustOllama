@@ -47,6 +47,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0040_credential_broker.sql"),
     include_str!("../migrations/0041_cas_quota_retention.sql"),
     include_str!("../migrations/0042_project_display_name.sql"),
+    include_str!("../migrations/0043_conversation_title.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 /// Latest schema supported by this binary. A newer store is never opened for writing.
@@ -435,6 +436,12 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
             let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;
             if bad != 0 { return Err(StoreError::Integrity); }
         }
+    }
+    if version >= 43 {
+        let retired_titles: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM conversation_title JOIN conversation USING(owner_id,conversation_id) WHERE deleted_ms IS NOT NULL",
+        ).fetch_one(&mut *conn).await?;
+        if retired_titles != 0 { return Err(StoreError::Integrity); }
     }
     Ok(())
 }
