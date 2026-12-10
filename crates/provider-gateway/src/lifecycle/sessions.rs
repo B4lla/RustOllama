@@ -77,6 +77,7 @@ pub(crate) struct CompletedCheckpoint {
     pub pending: PendingRun, pub segment: Segment, pub native: NativeRef,
     pub terminal: EvidenceId, pub evidence: EvidenceId,
 }
+#[derive(Clone)]
 struct Chat{current:Segment,visible:bool}
 pub struct Book{
     epoch:Digest,now:u64,chats:BTreeMap<(String,String,String,String),Chat>,
@@ -133,6 +134,17 @@ impl Book{
         let c=self.chats.get(&key(scope))?;
         Some(ChatView{current:c.current.clone(),visible:c.visible,awaiting_context:self.pending.contains_key(c.current.thread.id().as_str()),
             awaiting_checkpoint:self.runs.contains_key(c.current.thread.id().as_str())})
+    }
+    /// Stage a no-transfer handoff without changing the visible Book.
+    /// Pool clock advancement is retained; no worker is created. Only the
+    /// durable Codex transaction may publish this staged Book.
+    pub(crate) fn stage_account_switch(&self, p: &mut Pool, now: u64, r: Handoff) -> Result<Self, Error> {
+        if r.kind != Kind::Switch || !r.selected.is_empty() { return Err(Error::Denied); }
+        let mut candidate = Self { epoch: self.epoch, now: self.now, chats: self.chats.clone(),
+            segments: self.segments.clone(), pending: self.pending.clone(), native: self.native.clone(),
+            runs: self.runs.clone(), evidence: self.evidence.clone(), completed: self.completed.clone() };
+        if candidate.handoff(p, now, r)?.is_some() { return Err(Error::State); }
+        Ok(candidate)
     }
     /// Explicit segment change. Source history remains immutable and is
     /// not implicitly sent to the destination. Move is a new segment in

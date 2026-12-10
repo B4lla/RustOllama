@@ -7,7 +7,7 @@ use crate::{AccountId, AccountKey, AccountSnapshot, AccountState, Billing, Scope
 use crate::codex::{ConnectionId, wire_v2::auth_events::ActiveReview};
 use crate::lifecycle::{Lease, process::reuse::Retention};
 use crate::codex::checkpoint::{Anchor, Stamp, Claim, Saved, RestoreReview, CheckpointView};
-use crate::lifecycle::{Pool, sessions::{Book, Segment}};
+use crate::lifecycle::{Pool, sessions::{Book, Segment, Handoff, Kind}};
 use crate::lifecycle::{Digest, process::onboarding::{Prepared, Registration}};
 use ai_domain::{EvidenceId, OwnerId, RunId};
 use fs2::FileExt;
@@ -91,6 +91,8 @@ enum Change {
         identity: Digest, identity_evidence: String, exit_evidence: String },
     ActivateRegistration { key: Key, generation: u64, claim: String, staged: String },
     Remove { key: Key, generation: u64 },
+    SwitchAccount { key: Key, target: Key, source_generation: u64, target_generation: u64,
+        source: Stamp, destination: Stamp, selection_evidence: String },
     Acquire { key: Key, generation: u64, run: String },
     Release { key: Key, generation: u64, run: String },
     AcquireScoped { key: Key, generation: u64, run: String, claim: Claim },
@@ -113,10 +115,16 @@ struct Header { version: u8, journal: Digest }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record { entry: Entry, checksum: Digest }
+#[derive(Clone)]
+struct SwitchRecord {
+    source_key: Key, target_key: Key, source: Stamp, destination: Stamp,
+    target_generation: u64, evidence: String,
+}
 #[derive(Clone, Default)]
 struct State {
     profiles: BTreeMap<Key, Profile>,
     registration_pending: BTreeMap<Key, String>,
+    switches: BTreeMap<String, SwitchRecord>,
     evidence: BTreeSet<String>,
     runs: BTreeSet<String>,
     scoped: BTreeMap<Key, Claim>,
@@ -134,7 +142,8 @@ impl State {
         }
         let key = match &e.change {
             Change::Enroll { key, .. } | Change::Register { key, .. } | Change::StageRegistration { key, .. }
-            | Change::ActivateRegistration { key, .. } | Change::Remove { key, .. } | Change::Acquire { key, .. }
+            | Change::ActivateRegistration { key, .. } | Change::Remove { key, .. }
+            | Change::SwitchAccount { key, .. } | Change::Acquire { key, .. }
             | Change::Release { key, .. } | Change::Revoke { key, .. } | Change::Fence { key, .. }
             | Change::Reconcile { key, .. } | Change::BeginLogout { key, .. }
             | Change::FinishLogout { key, .. } | Change::AcquireScoped { key, .. }
@@ -197,6 +206,42 @@ impl State {
                 // Keep tombstone and historical checkpoint reservations to
                 // prevent reuse of old identities or native thread mappings.
             },
+            Change::SwitchAccount { target, source_generation, target_generation, source, destination, selection_evidence, .. } => {
+                let old = self.profiles.get(key).ok_or(Error::State)?;
+                let new = self.profiles.get(target).ok_or(Error::State)?;
+                if key == target || !target.valid() || key.owner != target.owner
+                    || key.provider != "codex" || target.provider != "codex"
+                    || old.generation != *source_generation || new.generation != *target_generation
+                    || !matches!(old.status, Status::Ready | Status::Revoked | Status::LoggedOut | Status::Removed)
+                    || new.status != Status::Ready || old.hold.is_some() || new.hold.is_some()
+                    || new.identity.is_none() || old.policy != source.policy || new.policy != destination.policy
+                    || self.scoped.contains_key(key) || self.scoped.contains_key(target)
+                    || self.parked.contains_key(key) || self.parked.contains_key(target)
+                    || self.retained_active.contains_key(key) || self.retained_active.contains_key(target)
+                    || !source.valid() || !destination.valid() || source.thread == destination.thread
+                    || source.history == destination.history
+                    || source.generation.checked_add(1) != Some(destination.generation)
+                    || self.switches.contains_key(&source.thread) || self.switches.contains_key(&destination.thread)
+                    || self.switches.values().any(|r| r.destination.thread == destination.thread)
+                    || self.checkpoints.keys().any(|(_, t)| t == &destination.thread)
+                    || self.checkpoints.iter().any(|((k,t), saved)| t == &source.thread
+                        && (k != key || saved.stamp != *source))
+                    || !valid_id(selection_evidence) || selection_evidence == &e.evidence
+                    || self.evidence.contains(selection_evidence) {
+                    return Err(Error::Review);
+                }
+                if let Some(prior) = self.switches.values().find(|r| r.destination.thread == source.thread) {
+                    if &prior.target_key != key || !prior.destination.same_segment(source) {
+                        return Err(Error::Stale);
+                    }
+                }
+                if self.switches.len() >= 4096 { return Err(Error::Limit); }
+                self.switches.insert(source.thread.clone(), SwitchRecord {
+                    source_key: key.clone(), target_key: target.clone(), source: source.clone(),
+                    destination: destination.clone(), target_generation: *target_generation, evidence: e.evidence.clone(),
+                });
+                self.evidence.insert(selection_evidence.clone());
+            },
             Change::Acquire { generation, run, .. } => {
                 if self.scoped.contains_key(key)||self.checkpoints.keys().any(|(k,_)|k==key){return Err(Error::State);}
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
@@ -218,7 +263,11 @@ impl State {
                 let p=self.profiles.get_mut(key).ok_or(Error::State)?;
                 if p.generation!=*generation||p.status!=Status::Ready||p.hold.is_some()||p.identity.is_none()
                     ||!valid_id(run)||self.runs.contains(run)||self.scoped.contains_key(key)||!claim.stamp.valid()
-                    ||p.policy!=claim.stamp.policy{return Err(Error::State);}
+                    ||p.policy!=claim.stamp.policy||self.switches.contains_key(&claim.stamp.thread){return Err(Error::State);}
+                if self.switches.values().any(|r| r.destination.thread==claim.stamp.thread
+                    && (&r.target_key!=key || r.target_generation!=*generation || !r.destination.same_segment(&claim.stamp))) {
+                    return Err(Error::Stale);
+                }
                 let existing=self.checkpoints.get(&(key.clone(),claim.stamp.thread.clone()));
                 match (existing,claim.previous){
                     (None,None)=>{if self.checkpoints.len()>=4096{return Err(Error::Limit);}},
@@ -581,7 +630,8 @@ impl Journal {
         self.healthy()?;
         let key = Key::from(&review.snapshot.key);
         let p = self.state.profiles.get(&key).ok_or(Error::State)?;
-        if review.snapshot.scope != review.scope || review.scope.owner != review.snapshot.key.owner
+        if now < self.state.now || review.snapshot.key.provider.as_str() != "codex"
+            || review.snapshot.scope != review.scope || review.scope.owner != review.snapshot.key.owner
             || review.snapshot.billing != Billing::Subscription || review.snapshot.state != AccountState::Active
             || now >= review.snapshot.valid_until_ms || review.observed_ms > now || now >= review.expires_ms
             || review.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS
@@ -593,6 +643,88 @@ impl Journal {
         }
         Ok(key)
     }
+    /// Switch the current Codex conversation to a different explicit
+    /// account, without copying any old native state or messages.
+    /// Stage Book first, then append+publish; never expose the new segment
+    /// on a failed publication. A successful switch is not a run grant.
+    pub fn commit_manual_switch(&mut self, store: &mut impl AnchorStore, pool: &mut Pool,
+        book: &mut Book, now: u64, review: &ManualSwitchReview,
+        negotiated: &Negotiated,
+    ) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        let (source_key, target_key, source, destination) = self.check_manual_switch(pool, now, review, negotiated)?;
+        let candidate = book.stage_account_switch(pool, now, review.handoff.clone()).map_err(|_| Error::Review)?;
+        self.append(now, &review.handoff.evidence, Change::SwitchAccount {
+            key: source_key, target: target_key, source_generation: review.source_generation,
+            target_generation: review.target.generation, source, destination,
+            selection_evidence: review.target.evidence.as_str().into(),
+        })?;
+        let next = self.publish_current(store, previous)?;
+        *book = candidate;
+        Ok(next)
+    }
+
+    /// Restore the exact published switch after a crash between journal
+    /// publication and Book replacement. Requires fresh authority, the
+    /// original handoff identity and the exact authoritative old segment.
+    /// It never restores a worker, grants a run or repeats a provider RPC.
+    pub fn recover_manual_switch(&self, store: &mut impl AnchorStore, pool: &mut Pool,
+        book: &mut Book, now: u64, review: &ManualSwitchReview,
+        negotiated: &Negotiated,
+    ) -> Result<(), Error> {
+        self.require_published(store)?;
+        let (source_key, target_key, source, destination) = self.check_manual_switch(pool, now, review, negotiated)?;
+        let saved = self.state.switches.get(&source.thread).ok_or(Error::State)?;
+        if saved.source_key != source_key || saved.target_key != target_key || saved.source != source
+            || saved.destination != destination || saved.target_generation != review.target.generation
+            || saved.evidence != review.handoff.evidence.as_str()
+            || self.state.switches.contains_key(&destination.thread)
+            || self.state.evidence.contains(review.target.evidence.as_str())
+            || self.state.checkpoints.keys().any(|(_, t)| t == &destination.thread) {
+            return Err(Error::Stale);
+        }
+        let candidate = book.stage_account_switch(pool, now, review.handoff.clone()).map_err(|_| Error::Review)?;
+        *book = candidate;
+        Ok(())
+    }
+
+    fn check_manual_switch(&self, pool: &mut Pool, now: u64, review: &ManualSwitchReview,
+        negotiated: &Negotiated,
+    ) -> Result<(Key, Key, Stamp, Stamp), Error> {
+        let h = &review.handoff;
+        if h.kind != Kind::Switch || !h.confirmed || !h.selected.is_empty()
+            || review.observed_ms > now || now >= h.expires_ms
+            || h.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS
+            || !review.source_history_verified || !review.empty_target_verified || !review.no_live_workers
+            || h.evidence == review.target.evidence { return Err(Error::Review); }
+        let a = h.source.thread.binding().selection();
+        let b = h.target.thread.binding().selection();
+        let source_key = Key::from(&a.account);
+        let target_key = self.check_selection(now, &review.target)?;
+        let old = self.state.profiles.get(&source_key).ok_or(Error::State)?;
+        let new = self.state.profiles.get(&target_key).ok_or(Error::State)?;
+        if a.scope != b.scope || b.scope != review.target.scope || b.account != review.target.snapshot.key
+            || a.account == b.account || old.generation != review.source_generation
+            || !matches!(old.status, Status::Ready | Status::Revoked | Status::LoggedOut | Status::Removed)
+            || old.hold.is_some() || new.hold.is_some() || new.status != Status::Ready
+            || self.state.scoped.contains_key(&source_key) || self.state.scoped.contains_key(&target_key)
+            || self.state.parked.contains_key(&source_key) || self.state.parked.contains_key(&target_key)
+            || self.state.retained_active.contains_key(&source_key) || self.state.retained_active.contains_key(&target_key)
+            || h.target.policy_revision != review.target.policy || h.source.history == h.target.history {
+            return Err(Error::Review);
+        }
+        h.target.thread.binding().revalidate(&review.target.snapshot, negotiated, now).map_err(|_| Error::Stale)?;
+        pool.advance(now).map_err(|_| Error::Review)?;
+        if pool.views().iter().any(|w| {
+            let account = &w.thread.binding().selection().account;
+            account == &a.account || account == &b.account
+        }) || pool.retired().any(|r| r.reconciliation.is_none() && (r.account == a.account || r.account == b.account)) {
+            return Err(Error::Busy);
+        }
+        Ok((source_key, target_key, Stamp::from_segment(&h.source).ok_or(Error::Review)?,
+            Stamp::from_segment(&h.target).ok_or(Error::Review)?))
+    }
+
     /// Persist the initial scoped intent and publish its anchor before
     /// any admission/spawn. An ambiguous publication is not rolled back.
     pub fn commit_acquire(&mut self, now: u64, store: &mut impl AnchorStore,
@@ -809,7 +941,7 @@ impl Journal {
         let key=Key::from(&segment.thread.binding().selection().account);
         let p=self.state.profiles.get(&key).ok_or(Error::State)?;
         let saved=self.state.checkpoints.get(&(key.clone(),stamp.thread.clone())).ok_or(Error::State)?;
-        if self.anchor()?!=review.anchor||now<self.state.now||now<review.observed_ms||now>=review.expires_ms
+        if self.state.switches.contains_key(&stamp.thread) || self.anchor()?!=review.anchor||now<self.state.now||now<review.observed_ms||now>=review.expires_ms
             ||review.expires_ms-review.observed_ms>MAX_TTL_MS||!review.confirmed||!review.ownership_verified
             ||!review.history_verified||!review.no_unresolved_effects||!review.no_live_workers||!review.registry_verified
             ||!review.current_segment_verified||!review.local_session_live||!review.read_only_profile_verified
@@ -1041,6 +1173,13 @@ pub struct RemovalReview {
     pub registry_removed: bool, pub credentials_removed: bool, pub profile_cleanup_verified: bool,
     pub no_live_workers: bool, pub effects_resolved: bool,
 }
+/// Explicit user-authorized no-transfer Codex account switch. The target
+/// selection review is metadata only; its run ID is not reserved or used.
+pub struct ManualSwitchReview {
+    pub handoff: Handoff, pub target: SelectionReview, pub source_generation: u64,
+    pub observed_ms: u64, pub source_history_verified: bool,
+    pub empty_target_verified: bool, pub no_live_workers: bool,
+}
 pub struct SelectionReview {
     pub snapshot: AccountSnapshot, pub scope: Scope, pub generation: u64,
     pub profile: Digest, pub identity: Digest, pub release: Digest, pub policy: Digest,
@@ -1131,6 +1270,80 @@ mod tests {
         assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Removed);
         assert!(j.append(7, &ev("new"), enroll(&account, [8;32])).is_err());
         assert!(j.commit_revoke(&mut store, 7, &account, 4, true, &ev("again")).is_err());
+    }
+    #[test]
+    fn manual_switch_persists_old_thread_fence_and_recovers_exact_destination() {
+        use crate::{Binding, Capabilities, Mode, ModelId, NegotiationId, Selection, ThreadBinding, ThreadOrigin};
+        use crate::lifecycle::Limits;
+        use ai_domain::{ConversationId, WorkspaceId, Support, Version};
+        struct Store(Anchor);
+        impl AnchorStore for Store {
+            fn current(&mut self) -> Result<Anchor, Error> { Ok(self.0) }
+            fn compare_and_swap(&mut self, old: Anchor, new: Anchor) -> Result<(), Error> {
+                if self.0 != old { return Err(Error::Stale); } self.0 = new; Ok(())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("profiles.log");
+        let a = key("a"); let b = key("b");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut j, &a);
+        j.append(3, &ev("claim-b"), enroll(&b, [8;32])).unwrap();
+        j.append(4, &ev("registry-b"), Change::Register { key: Key::from(&b), generation: 1,
+            claim: "claim-b".into(), fingerprint: [5;32], identity: [6;32],
+            identity_evidence: "identity-b".into(), exit_evidence: "exit-b".into() }).unwrap();
+        let scope = Scope { owner: a.owner.clone(), workspace: WorkspaceId::parse("ws").unwrap(),
+            project: None, conversation: ConversationId::parse("chat").unwrap() };
+        let build = |account: &AccountKey, id: &str, origin, generation, history| {
+            let snapshot = AccountSnapshot { key: account.clone(), scope: scope.clone(),
+                state: AccountState::Active, billing: Billing::Subscription, valid_until_ms: 1000 };
+            let model = ModelId::parse("model").unwrap();
+            let n = Negotiated { account: account.clone(), model: model.clone(),
+                revision: NegotiationId::parse("fresh").unwrap(), contract: Version::V1,
+                valid_until_ms: 1000, capabilities: Capabilities { agent: Support::Supported, ..Capabilities::default() }, efforts: vec![] };
+            let binding = Binding::admit(Selection { scope: scope.clone(), account: account.clone(),
+                model, mode: Mode::NativeAgent, effort: None }, &snapshot, &n, 4).unwrap();
+            let segment = Segment { thread: ThreadBinding::new(ThreadId::parse(id).unwrap(), binding, origin).unwrap(),
+                workspace_revision: [7;32], policy_revision: [4;32], history, generation };
+            (segment, snapshot, n)
+        };
+        let (source, _, _) = build(&a, "source", ThreadOrigin::New, 1, [9;32]);
+        let (destination, snapshot, negotiated) = build(&b, "destination",
+            ThreadOrigin::Handoff { previous: source.thread.id().clone(), review: ev("switch") }, 2, [10;32]);
+        let mut review = ManualSwitchReview {
+            handoff: Handoff { source: source.clone(), target: destination.clone(), kind: Kind::Switch,
+                selected: vec![], evidence: ev("switch"), expires_ms: 30, confirmed: true,
+                cloud_transfer_confirmed: false, cross_project_confirmed: false },
+            target: SelectionReview { snapshot, scope: scope.clone(), generation: 1, profile: [8;32],
+                identity: [6;32], release: [2;32], policy: [4;32], run: RunId::parse("prospective").unwrap(),
+                observed_ms: 5, expires_ms: 30, evidence: ev("select-b"), confirmed: true, registry_verified: true,
+                official_route_verified: true, zero_additional_api_cost: true },
+            source_generation: 1, observed_ms: 5, source_history_verified: true, empty_target_verified: false, no_live_workers: true,
+        };
+        let limits = Limits { workers: 2, startup_ms: 10, run_ms: 20, idle_ms: 5, stop_ms: 5 };
+        let mut pool = Pool::new([7;32], limits, 0).unwrap();
+        let mut book = Book::new([7;32], 0).unwrap();
+        book.register(&mut pool, 4, source.clone(), ev("book"), true).unwrap();
+        let mut store = Store(j.anchor().unwrap());
+        assert!(j.commit_manual_switch(&mut store, &mut pool, &mut book, 5, &review, &negotiated).is_err());
+        assert_eq!(book.view(&scope).unwrap().current, source);
+        review.empty_target_verified = true;
+        j.commit_manual_switch(&mut store, &mut pool, &mut book, 5, &review, &negotiated).unwrap();
+        assert_eq!(book.view(&scope).unwrap().current, destination);
+        assert!(pool.views().is_empty());
+        assert!(!j.view(&b).unwrap().unwrap().held);
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        assert!(j.append(6, &ev("old-run"), Change::AcquireScoped { key: Key::from(&a), generation: 1,
+            run: "old-run".into(), claim: Claim { stamp: Stamp::from_segment(&source).unwrap(), previous: None } }).is_err());
+        let mut pool = Pool::new([8;32], limits, 0).unwrap();
+        let mut book = Book::new([8;32], 0).unwrap();
+        book.register(&mut pool, 5, source.clone(), ev("restored-book"), true).unwrap();
+        assert!(j.recover_manual_switch(&mut store, &mut pool, &mut book, 6, &review, &negotiated).is_err());
+        review.target.evidence = ev("fresh-recovery");
+        j.recover_manual_switch(&mut store, &mut pool, &mut book, 6, &review, &negotiated).unwrap();
+        assert_eq!(book.view(&scope).unwrap().current, destination);
+        assert!(j.recover_manual_switch(&mut store, &mut pool, &mut book, 6, &review, &negotiated).is_err());
     }
     #[test]
     fn onboarding_fence_retains_claim_and_prevents_reenrollment() {
