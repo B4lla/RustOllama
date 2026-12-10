@@ -46,3 +46,13 @@ cargo test --locked -p ai-performance --test experiments
 ```sh
 cargo test -p ai-performance --test experiment_strategy_state
 ```
+
+## Capacidad y registro experimental
+
+`campaign::capacity` exige déficit de memoria de la variante local, referencia de calidad del mismo modelo/quant/corpus, cinco o más ensayos, soak, límites por dominio, TTFT, tiempo y tráfico; energía opcional sólo por política explícita. No inventa latencia local ni calcula speedup. Los picos deben incluir todos los dominios y el host verifica las reservas reales y los recibos de shortfall/referencia. `campaign::registry` proyecta resultados y descartes en un journal v1 con revisión CAS, revisión humana exacta, opt-in por attempt, recibo scheduler y exclusión por scope/modelo. Una escritura ambigua exige reapertura; al reabrir se persiste Unknown para admisiones interrumpidas, nunca se vuelve a emitir permiso. Rollback sólo tras confirmar cleanup y configuración estable. No hay activación automática. El store debe autenticar los registros y persistirlos transaccionalmente; la implementación SQL/CAS de producción se coordina con PR #1 (migraciones hasta 0041), no se asigna otra migración en esta rama.
+
+9 tests de contrato nuevos escritos (incluyen los primeros de campaign); sin ejecutar. El store de tests es memoria, no prueba durabilidad física.
+
+```sh
+cargo test --locked -p ai-performance --test experiment_campaign_registry
+```

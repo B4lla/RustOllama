@@ -203,6 +203,7 @@ pub struct Eligible {
     evidence: Digest,
     report: Report,
     valid_until: u64,
+    assessed_at: u64,
 }
 impl Eligible {
     pub fn report(&self) -> Report { self.report }
@@ -294,9 +295,9 @@ pub fn assess(
     }
     check_totals(baseline, pairs.iter().map(|p| p.baseline))?;
     check_totals(candidate.candidate, pairs.iter().map(|p| p.candidate))?;
-    let Outcome::EligibleForReview(comparison) =
-        super::evaluate(baseline, candidate, policy, now, true) else {
-        return Err(Error::Evaluation(super::evaluate(baseline, candidate, policy, now, true)));
+    let outcome = super::evaluate(baseline, candidate, policy, now, true);
+    let Outcome::EligibleForReview(comparison) = outcome else {
+        return Err(Error::Evaluation(outcome));
     };
     base_times.sort_unstable();
     candidate_times.sort_unstable();
@@ -309,7 +310,7 @@ pub fn assess(
     }
     let valid_until = oldest.checked_add(max_age).ok_or(Error::Invalid)?;
     if now > valid_until { return Err(Error::Stale); }
-    Ok(Eligible { manifest, support, evidence, valid_until, report: Report {
+    Ok(Eligible { manifest, support, evidence, valid_until, assessed_at: now, report: Report {
         repeats: pairs.len(), baseline_median_micros: base_times[pairs.len() / 2],
         candidate_median_micros: candidate_times[pairs.len() / 2],
         baseline_min_micros: baseline_min, candidate_max_micros: candidate_max, comparison,
@@ -355,7 +356,7 @@ impl Gate {
         if current != self.eligible.manifest || support != self.eligible.support {
             return Err(Error::Drift);
         }
-        if now > review.expires_at || now > self.eligible.valid_until {
+        if now < self.eligible.assessed_at || now > review.expires_at || now > self.eligible.valid_until {
             return Err(Error::Expired);
         }
         self.state = State::Admitted;
@@ -388,3 +389,8 @@ impl Gate {
         Ok(())
     }
 }
+
+/// Separate capacity-only evaluation.
+pub mod capacity;
+/// Versioned append-only registry and reviewed one-shot admission.
+pub mod registry;
