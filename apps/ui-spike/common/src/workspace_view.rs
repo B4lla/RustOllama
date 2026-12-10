@@ -273,9 +273,13 @@ impl WorkspaceView{
         if self.extra.is_some()||self.draft_list{return None;}
         self.draft.as_ref().filter(|d|d.code_enabled()&&!d.show_original)
     }
-    fn code_path(&self)->bool{
-        matches!(&self.location,Location::File(path) if path.rsplit_once('.').is_some_and(|(_,ext)|ext.eq_ignore_ascii_case("rs")))
+    fn code_language(&self)->Option<crate::code_view::Language>{
+        match &self.location{
+            Location::File(path)=>crate::code_view::Language::from_path(path),
+            _=>None,
+        }
     }
+    fn code_path(&self)->bool{self.code_language().is_some()}
     fn total(&self)->usize{
         if let Some(draft)=self.code_draft(){return draft.code_count();}
         if self.batch.is_some(){
@@ -1026,8 +1030,9 @@ impl WorkspaceView{
                 self.reveal_caret();
             }
             ToggleCodeView=>{
+                let Some(language)=self.code_language()else{return false;};
                 let Some(draft)=self.draft.as_mut()else{return false;};
-                if !draft.toggle_code(){return false;}self.reveal_caret();
+                if !draft.toggle_code(language){return false;}self.reveal_caret();
             }
             ToggleCodeFold(line)=>{
                 let Some(draft)=self.draft.as_mut()else{return false;};
@@ -1331,9 +1336,13 @@ impl WorkspaceView{
         if let Some(draft)=&self.draft{
             lines.extend(draft.summary(locale));
             if self.back_results.is_some(){lines.push(tr(locale,"Back to search preserves this draft; results remain earlier disk or buffer observations.","Volver a resultados conserva este borrador; los resultados siguen siendo observaciones anteriores de disco o buffer.").into());}
-            if self.code_draft().is_some(){
-                lines.push(tr(locale,"Rust lexical code view · physical lines · selection and search highlights · fold body only. Edits reset fold ranges.",
-                    "Vista léxica Rust · líneas físicas · selección y búsqueda resaltadas · pliega solo el cuerpo. Editar reinicia los pliegues.").into());
+            if let Some(language)=self.code_draft().and_then(Draft::code_language){
+                lines.push(format!("{} · {}",language.name(),tr(locale,
+                    "Lexical code view · physical lines · selection and search highlights",
+                    "Vista léxica · líneas físicas · selección y búsqueda resaltadas")));
+                lines.push(if matches!(language,crate::code_view::Language::Rust|crate::code_view::Language::Json){
+                    tr(locale,"Fold body only; edits reset fold ranges.","Solo pliega el cuerpo; editar reinicia los pliegues.")
+                }else{tr(locale,"No structural folding for this language.","Sin plegado estructural para este lenguaje.")}.into());
                 lines.push(tr(locale,"Gutter selects line start; no pixel-precise caret or language server. Escaped preview remains available.",
                     "El margen selecciona el inicio de línea; sin cursor por píxel ni servidor de lenguaje. La vista escapada sigue disponible.").into());
             }else if self.draft_token().is_some(){
@@ -2261,6 +2270,25 @@ mod global_search_view_tests{
         assert!(apply(v,WorkspaceCommand::BeginDraft));Ok(())
     }
     #[test]
+    fn real_json_view_keeps_language_on_edit_and_unfolds_for_navigation()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        let text="{\n \"a\": [\n  true\n ]\n}\n";
+        std::fs::write(root.join("z.json"),text)?;
+        assert!(apply(&mut v,WorkspaceCommand::Load));finish(&mut v)?;
+        let index=v.display().rows.iter().position(|r|r.text.contains("z.json")).ok_or_else(||io::Error::other("JSON file"))?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(index)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(v.summary(Locale::Es).join(" ").contains("JSON"));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeFold(1)));
+        assert!(apply(&mut v,WorkspaceCommand::GotoDraft));
+        assert!(key(&mut v,Key::Paste("3")));assert!(key(&mut v,Key::Enter));
+        assert!(v.display().rows.iter().any(|r|r.code.as_ref().is_some_and(|c|c.spans.iter().any(|s|s.kind==crate::CodeKind::Keyword&&s.text=="true"))));
+        assert!(key(&mut v,Key::End));assert!(key(&mut v,Key::Paste(" ")));
+        assert_eq!(v.code_draft().and_then(Draft::code_language),Some(crate::code_view::Language::Json));
+        assert_eq!(std::fs::read_to_string(root.join("z.json"))?,text);Ok(())
+    }
+    #[test]
     fn real_rust_code_view_preserves_text_and_localizes_toggle()->io::Result<()>{
         let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
         let text="fn main() {\r\n let 日本 = 42; // comment\r\n}\r\n";
@@ -2324,7 +2352,7 @@ mod global_search_view_tests{
         assert!(v.display().rows.iter().all(|r|r.code.is_none()));Ok(())
     }
     #[test]
-    fn real_rust_mode_is_retained_per_draft_and_non_rust_stays_raw()->io::Result<()>{
+    fn real_rust_mode_is_retained_per_draft_and_unsupported_stays_raw()->io::Result<()>{
         let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
         rust_draft(&mut v,&root,"fn f() {\n x();\n}\n")?;
         assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));

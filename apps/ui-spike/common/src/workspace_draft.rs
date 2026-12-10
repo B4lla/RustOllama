@@ -2,7 +2,7 @@
 //! The baseline is the captured hash, not an authorization or live filesystem claim.
 use crate::{Key, Locale, Selection, EditCommand, InputMode, Motion, Text, editor::{self, Buffer, Loaded},
     input::{self, Input, ReplacementReview}, search::Search,
-    git_capture::escaped, unicode, workspace_view::Preview, code_view::{CodeLine,Syntax}};
+    git_capture::escaped, unicode, workspace_view::Preview, code_view::{CodeLine,Language,Syntax}};
 use ai_workspace::{digest, FileView};
 use std::sync::atomic::AtomicBool;
 
@@ -69,7 +69,7 @@ impl Draft {
         self.clear_search();self.refresh_code();
     }
     pub(crate) fn head(&self)->usize{self.selection.head}
-    // The raw byte preview is always available. Only opt-in Rust drafts
+    // The raw byte preview is always available. Only opt-in supported drafts
     // use lexical rendering; bare carriage returns and other controls
     // cannot enter a native code row.
     fn code_safe(text:&str)->bool{
@@ -77,19 +77,20 @@ impl Draft {
             &&!text.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\r'|'\n'))
     }
     pub(crate) fn code_enabled(&self)->bool{self.code.is_some()}
+    pub(crate) fn code_language(&self)->Option<Language>{self.code.as_ref().map(Syntax::language)}
     pub(crate) fn can_toggle_code(&self)->bool{
         self.code_enabled()||Self::code_safe(self.buffer.text())
     }
-    pub(crate) fn toggle_code(&mut self)->bool{
+    pub(crate) fn toggle_code(&mut self,language:Language)->bool{
         if self.input_active()||!self.can_toggle_code(){return false;}
         self.collapsed.clear();
-        self.code=if self.code.is_some(){None}else{Some(Syntax::build(self.buffer.text()))};
+        self.code=if self.code.is_some(){None}else{Some(Syntax::build_for(self.buffer.text(),language))};
         true
     }
     fn refresh_code(&mut self){
         self.collapsed.clear();
-        if self.code.is_some(){
-            self.code=Self::code_safe(self.buffer.text()).then(||Syntax::build(self.buffer.text()));
+        if let Some(language)=self.code_language(){
+            self.code=Self::code_safe(self.buffer.text()).then(||Syntax::build_for(self.buffer.text(),language));
         }
     }
     pub(crate) fn code_count(&self)->usize{self.buffer.line_count()}

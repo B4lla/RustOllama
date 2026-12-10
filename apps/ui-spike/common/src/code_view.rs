@@ -1,4 +1,4 @@
-//! Bounded Rust-oriented lexical presentation for small fixture buffers.
+//! Bounded language-aware lexical presentation for fixture and workspace buffers.
 //! This is not a compiler, language server, or parser.
 use crate::{Palette, Selection, PAGE_SIZE};
 use std::ops::Range;
@@ -49,8 +49,42 @@ impl CodeLine {
 pub(crate) struct Fold { pub start: usize, pub end: usize }
 #[derive(Debug)]
 struct Token { bytes: Range<usize>, kind: CodeKind }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Language { #[default] Rust, Python, Json, Toml, Sql }
+impl Language {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        let (_, ext) = path.rsplit_once('.')?;
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => Some(Self::Rust), "py" | "pyi" => Some(Self::Python),
+            "json" => Some(Self::Json), "toml" => Some(Self::Toml),
+            "sql" => Some(Self::Sql), _ => None,
+        }
+    }
+    pub(crate) fn name(self) -> &'static str {
+        match self { Self::Rust => "Rust", Self::Python => "Python", Self::Json => "JSON",
+            Self::Toml => "TOML", Self::Sql => "SQL" }
+    }
+    fn keyword(self, s: &str) -> bool {
+        match self {
+            Self::Rust => keyword(s),
+            Self::Python => matches!(s, "False"|"None"|"True"|"and"|"as"|"assert"|"async"|"await"|
+                "break"|"class"|"continue"|"def"|"del"|"elif"|"else"|"except"|"finally"|"for"|
+                "from"|"global"|"if"|"import"|"in"|"is"|"lambda"|"nonlocal"|"not"|"or"|"pass"|
+                "raise"|"return"|"try"|"while"|"with"|"yield"),
+            Self::Json => matches!(s, "true"|"false"|"null"),
+            Self::Toml => matches!(s, "true"|"false"),
+            Self::Sql => matches!(s.to_ascii_lowercase().as_str(), "select"|"from"|"where"|"join"|
+                "inner"|"left"|"right"|"full"|"outer"|"on"|"as"|"and"|"or"|"not"|"null"|"is"|
+                "true"|"false"|"insert"|"into"|"values"|"update"|"set"|"delete"|"returning"|
+                "create"|"alter"|"drop"|"table"|"view"|"index"|"group"|"by"|"order"|"having"|
+                "limit"|"offset"|"with"|"union"|"all"|"distinct"|"case"|"when"|"then"|"else"|
+                "end"|"begin"|"commit"|"rollback"|"primary"|"foreign"|"key"|"references"|
+                "constraint"|"check"|"default"|"exists"|"in"|"between"|"like"|"asc"|"desc"),
+        }
+    }
+}
 #[derive(Debug, Default)]
-pub(crate) struct Syntax { tokens: Vec<Token>, folds: Vec<Fold>, limited: bool }
+pub(crate) struct Syntax { tokens: Vec<Token>, folds: Vec<Fold>, limited: bool, language: Language }
 
 fn keyword(s: &str) -> bool {
     matches!(s, "as"|"async"|"await"|"break"|"const"|"continue"|"crate"|"dyn"|"else"|"enum"|
@@ -100,7 +134,95 @@ fn number_end(bytes:&[u8],start:usize)->usize{
 
 impl Syntax {
     pub(crate) fn build(text: &str) -> Self {
-        Self::scan(text).unwrap_or_else(|| Self { limited: true, ..Self::default() })
+        Self::build_for(text, Language::Rust)
+    }
+    pub(crate) fn build_for(text: &str, language: Language) -> Self {
+        let result = if language == Language::Rust { Self::scan(text) }
+            else { Self::scan_other(text, language) };
+        result.unwrap_or_else(|| Self { limited: true, language, ..Self::default() })
+    }
+    pub(crate) fn language(&self) -> Language { self.language }
+
+    // Only JSON has unambiguous structural delimiters in this small lexer.
+    // Python indentation, TOML tables and SQL procedural syntax are not folded.
+    fn scan_other(text: &str, language: Language) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let mut out = Self { language, ..Self::default() };
+        let mut stack: Vec<(char, usize)> = Vec::new();
+        let mut line = 1usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let start = i;
+            let c = char_at(text, i)?;
+            let mut kind = CodeKind::Plain;
+            let hash_comment = matches!(language, Language::Python | Language::Toml) && c == '#';
+            let sql = language == Language::Sql;
+            if hash_comment || (sql && bytes[i..].starts_with(b"--")) {
+                i = text[i..].find('\n').map_or(bytes.len(), |n| i+n);
+                kind = CodeKind::Comment;
+            } else if sql && bytes[i..].starts_with(b"/*") {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth != 0 {
+                    if bytes[i..].starts_with(b"/*") { depth += 1; i += 2; }
+                    else if bytes[i..].starts_with(b"*/") { depth -= 1; i += 2; }
+                    else { i += char_at(text, i)?.len_utf8(); }
+                    if depth > MAX_DEPTH { return None; }
+                }
+                if depth != 0 { return None; }
+                kind = CodeKind::Comment;
+            } else if sql && c == '$' {
+                // PostgreSQL-style dollar strings; parameters such as $1 stay plain.
+                if let Some(delimiter) = dollar_delimiter(&text[i..]) {
+                    i += delimiter.len();
+                    i += text[i..].find(delimiter)? + delimiter.len();
+                    kind = CodeKind::String;
+                } else { i += 1; }
+            } else if c == '"' || (c == '\'' && language != Language::Json) {
+                i = other_quote_end(text, i, c, language)?;
+                kind = CodeKind::String;
+            } else if c.is_ascii_digit() || (language == Language::Json && c == '-'
+                && bytes.get(i+1).is_some_and(u8::is_ascii_digit)) {
+                let first = i + usize::from(c == '-');
+                i = other_number_end(bytes, first, language);
+                kind = CodeKind::Number;
+            } else if ident(c) {
+                i += c.len_utf8();
+                while let Some(ch) = char_at(text, i) {
+                    if !ident(ch) { break; }
+                    i += ch.len_utf8();
+                }
+                if language.keyword(&text[start..i]) { kind = CodeKind::Keyword; }
+            } else {
+                if language == Language::Json {
+                    match c {
+                        '{' | '[' => {
+                            if stack.len() >= MAX_DEPTH { return None; }
+                            stack.push((c,line));
+                        }
+                        '}' | ']' => {
+                            let (open, first) = stack.pop()?;
+                            if !matches!((open,c), ('{','}') | ('[',']')) { return None; }
+                            if line > first+1 {
+                                if out.folds.len() == MAX_FOLDS { return None; }
+                                out.folds.push(Fold { start: first, end: line-1 });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += c.len_utf8();
+            }
+            line += bytes[start..i].iter().filter(|&&b| b == b'\n').count();
+            if kind != CodeKind::Plain {
+                if out.tokens.len() == MAX_TOKENS { return None; }
+                out.tokens.push(Token { bytes: start..i, kind });
+            }
+        }
+        if !stack.is_empty() { out.folds.clear(); }
+        out.folds.sort_unstable_by_key(|f| (f.start, std::cmp::Reverse(f.end)));
+        out.folds.dedup_by_key(|f| f.start);
+        Some(out)
     }
 
     fn scan(text: &str) -> Option<Self> {
@@ -291,6 +413,75 @@ impl Syntax {
     }
 }
 
+// Recognize only bounded ASCII dollar tags, including the empty tag.
+fn dollar_delimiter(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'$') { return None; }
+    if bytes.get(1) == Some(&b'$') { return s.get(..2); }
+    if !bytes.get(1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') { return None; }
+    let mut at = 2;
+    while bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { at += 1; }
+    if bytes.get(at) == Some(&b'$') { s.get(..=at) } else { None }
+}
+
+fn other_number_end(bytes: &[u8], start: usize, language: Language) -> usize {
+    if language == Language::Python { return number_end(bytes, start); }
+    let mut at = digit_run(bytes, start, 10);
+    if bytes.get(at) == Some(&b'.') && bytes.get(at+1).is_some_and(u8::is_ascii_digit) {
+        at = digit_run(bytes, at+1, 10);
+    }
+    if matches!(bytes.get(at), Some(b'e'|b'E')) {
+        let mut first = at+1;
+        if matches!(bytes.get(first), Some(b'+'|b'-')) { first += 1; }
+        if bytes.get(first).is_some_and(u8::is_ascii_digit) { at = digit_run(bytes, first, 10); }
+    }
+    at
+}
+
+fn other_quote_end(text: &str, start: usize, quote: char, language: Language) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let q = quote as u8;
+    let triple = matches!(language, Language::Python | Language::Toml)
+        && bytes.get(start..start+3) == Some(&[q,q,q][..]);
+    let width = if triple { 3 } else { 1 };
+    let mut at = start+width;
+    while at < bytes.len() {
+        let c = char_at(text, at)?;
+        if c == quote {
+            if triple {
+                if bytes.get(at..at+3) == Some(&[q,q,q][..]) {
+                    let mut end = at+3;
+                    // TOML permits one or two trailing quotes in multiline strings.
+                    if language == Language::Toml {
+                        while bytes.get(end) == Some(&q) && end < at+5 { end += 1; }
+                        if bytes.get(end) == Some(&q) { return None; }
+                    }
+                    return Some(end);
+                }
+            } else if language == Language::Sql && bytes.get(at+1) == Some(&q) {
+                at += 2;
+                continue;
+            } else { return Some(at+1); }
+        }
+        if c == '\\' {
+            // SQL backslash semantics depend on dialect/session; fail to plain
+            // projection rather than confidently color the wrong remainder.
+            if language == Language::Sql { return None; }
+            if !(language == Language::Toml && quote == '\'') {
+                at += 1;
+                let escaped = char_at(text, at)?;
+                if language == Language::Json && matches!(escaped, '\r'|'\n') { return None; }
+                if escaped == '\r' && bytes.get(at+1) == Some(&b'\n') { at += 1; }
+                at += escaped.len_utf8();
+                continue;
+            }
+        }
+        if !triple && language != Language::Sql && matches!(c,'\n'|'\r') { return None; }
+        at += c.len_utf8();
+    }
+    None
+}
+
 fn raw_start(bytes: &[u8]) -> Option<(usize, usize)> {
     if bytes.first() != Some(&b'r') { return None; }
     let count = bytes[1..].iter().take_while(|&&b| b == b'#').count();
@@ -309,6 +500,72 @@ fn quoted_end(text: &str, at: usize, quote: char) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supported_workspace_extensions_are_explicit_and_case_insensitive() {
+        for (path, expected) in [("src/x.RS",Language::Rust),("x.py",Language::Python),
+            ("x.pyi",Language::Python),("x.JSON",Language::Json),("Cargo.toml",Language::Toml),
+            ("query.sql",Language::Sql)] {
+            assert_eq!(Language::from_path(path),Some(expected));
+        }
+        assert_eq!(Language::from_path("x.txt"),None);
+        assert_eq!(Language::from_path("README"),None);
+        assert_eq!(Language::from_path("x.json.bak"),None);
+    }
+    #[test]
+    fn json_nested_folds_exclude_string_delimiters_and_preserve_rows() {
+        let text = "{\n \"key\": [\n  \"} ]\", -12.5e+2, true\n ]\n}\n";
+        let s = Syntax::build_for(text,Language::Json);
+        assert!(!s.limited);
+        assert_eq!(s.fold(1),Some(Fold{start:1,end:4}));
+        assert_eq!(s.fold(2),Some(Fold{start:2,end:3}));
+        assert!(s.tokens.iter().any(|t|t.kind==CodeKind::Number && &text[t.bytes.clone()]=="-12.5e+2"));
+        assert!(s.tokens.iter().any(|t|t.kind==CodeKind::Keyword && &text[t.bytes.clone()]=="true"));
+        assert!(Syntax::build_for("{]",Language::Json).limited);
+        assert!(Syntax::build_for("{\n[]",Language::Json).folds().is_empty());
+    }
+    #[test]
+    fn python_triple_strings_comments_and_keywords_are_opaque() {
+        let text = "def f():\n    \"\"\"# not a comment\n    return\"\"\"\n    return 42 # note\n";
+        let s = Syntax::build_for(text,Language::Python);
+        assert!(!s.limited);
+        assert!(s.folds().is_empty());
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::Comment).count(),1);
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::Keyword).count(),2);
+        assert!(s.tokens.iter().any(|t|t.kind==CodeKind::String && text[t.bytes.clone()].contains("return")));
+        assert!(Syntax::build_for("'unterminated",Language::Python).limited);
+    }
+    #[test]
+    fn toml_literal_and_multiline_strings_keep_hash_inside() {
+        let text = "enabled = true\npath = 'C:\\work#one'\nbody = \"\"\"line\n# inside\"\"\"\n# outside\n";
+        let s = Syntax::build_for(text,Language::Toml);
+        assert!(!s.limited);
+        assert!(s.folds().is_empty());
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::String).count(),2);
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::Comment).count(),1);
+        assert!(s.tokens.iter().any(|t|t.kind==CodeKind::Keyword && &text[t.bytes.clone()]=="true"));
+    }
+    #[test]
+    fn sql_doubled_quotes_dollar_strings_and_nested_comments() {
+        let text = "SeLeCt 'it''s', $tag$-- text$tag$, \"a\"\"b\" /* outer /* nested */ end */ FROM t -- note";
+        let s = Syntax::build_for(text,Language::Sql);
+        assert!(!s.limited);
+        assert!(s.folds().is_empty());
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::String).count(),3);
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::Comment).count(),2);
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::Keyword).count(),2);
+        assert!(Syntax::build_for("select $$incomplete",Language::Sql).limited);
+        assert!(Syntax::build_for("select 'a\\b'",Language::Sql).limited);
+    }
+    #[test]
+    fn alternate_lexers_fail_plain_on_token_budget_and_keep_language() {
+        let text = "true ".repeat(MAX_TOKENS+1);
+        let s = Syntax::build_for(&text,Language::Json);
+        assert!(s.limited);
+        assert_eq!(s.language(),Language::Json);
+        assert!(s.tokens.is_empty() && s.folds().is_empty());
+        let line = s.line(1,0,&text,None,&[],&[]);
+        assert_eq!(line.spans.iter().map(|s|s.text.as_str()).collect::<String>(),text);
+    }
     #[test]
     fn prefixed_literals_and_raw_identifiers_do_not_create_false_folds(){
         let text="fn x() {\n let r#type = br#\"a\" } { b\"#;\n let z = cr#\"c\" { d\"#;\n let x = b'{' ; let y = c\"}\";\n}\n";

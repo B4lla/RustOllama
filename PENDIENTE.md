@@ -1,7 +1,8 @@
 # Estado de fases
 
 - [x] F00a/F04 vista de código real .rs opt-in: léxico Rust, spans de selección/búsqueda, pliegues revisionados y por lote, navegación física con salto de páginas ocultas, revelado del cursor y fallback escapado. 5 tests escritos, no ejecutados.
-- [ ] **Residual vista de código:** otros lenguajes, LSP/diagnósticos, puntero/IME, edición secundaria real, validación de ambos toolkits.
+- [x] F00a/F04 vista léxica multilenguaje opt-in: Python, JSON, TOML y SQL además de Rust; detección por extensión, conservación al editar, plegado JSON, fallback acotado y controles localizados. 7 tests escritos, no ejecutados.
+- [ ] **Residual vista de código:** otros lenguajes (incluidos JS/TS), gramáticas completas, LSP/diagnósticos, puntero/IME, edición secundaria real, validación de ambos toolkits.
 
 - [x] F00a/F04 reemplazo multifichero revisado en memoria: capturas editables acotadas, selección explícita, recálculo de coincidencias según política, recuentos/hash/extractos, preflight conjunto, commit de borradores por movimientos tras staging, undo individual y sin escritura de disco. 9 tests escritos, no ejecutados.
 - [ ] **Residual reemplazo multifichero:** reobservación de disco al revisar, diff completo, regex/índice, undo global y transacción durable autorizada, seguridad y aceptación nativa.
