@@ -65,3 +65,18 @@ cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB
 ```
 
 `patch.json`, `revision.json` y la salida deben estar fuera de la raíz observada. Los cinco comandos nuevos son opt-in: los anteriores siguen disponibles como fixtures de archivo. La revisión estricta rechaza observaciones con unobserved, revisa el árbol antes y después de buscar/revisar, y rechaza cambios observables incluso fuera del archivo destino antes de aplicar. Changes-since compara observaciones y no atribuye autoría ni emite eventos. Los contenidos excluidos, cambios de permisos, directorios vacíos y cambios ABA no quedan cubiertos. No es CAS atómico, snapshot durable, watcher ni autorización; la confirmación no habilita uso en proyectos reales.
+
+## Operaciones estructurales revisadas
+
+```sh
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" structure
+# Copiar structure_sha256 como STRUCT; guardar el JSON fuera de la raíz.
+printf '{"op":"create_file","path":"new.txt","text":"hola"}' > operation.json
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" review-structure "$STRUCT" < operation.json
+# Tras revisar before/after, affected_paths y la operación original, copiar approval.
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" apply-structure "$STRUCT" "$APPROVAL" --confirm < operation.json
+# Copiar checkpoint, comprobar estado actual y confirmar undo:
+cargo run --locked -p ai-workspace --bin workspace-probe -- "$LAB/project" "$LAB/control" undo-structure "$CHECKPOINT" --confirm
+```
+
+Variantes JSON: {"op":"create_directory","path":"src"}, {"op":"move","from":"src","to":"lib"}, {"op":"delete_file","path":"new.txt"}, {"op":"delete_directory","path":"lib"}. Padres existentes; no overwrite, case-only rename, ni borrado recursivo. Move admite carpetas no vacías totalmente observadas, incluidas vacías anidadas y archivos binarios, pero rechaza subárboles con entradas excluidas. Delete-file es UTF-8 sin NUL, hasta 1 MiB; undo restaura bytes, no ACL, modo, timestamps ni ownership. Delete-directory sólo vacío. El checkpoint inverso se publica antes del efecto y contiene texto sin cifrar para delete; undo exige estado posterior exacto y publica otro checkpoint para redo. Si hay error tras el efecto, observar el estado y comparar con before/after del review; no repetir automáticamente. Hash estructural incluye directorios vacíos y cuentas excluidas, no contenido excluido ni metadata de permisos. fs::rename no es no-clobber atómico frente a terceros; no ejecutar sobre un workspace vivo. Sin cuota/GC, watcher ni integración de producto.

@@ -15,3 +15,7 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 ## Incremento: revisión global opt-in
 - Revision estricta utiliza Manifest v1 y rechaza unobserved. Search-at verifica el digest antes y después (también si truncado). Changes-since compara observaciones; no es watcher. Review-at comprueba pertenencia del archivo/hash a la revisión y vuelve a comprobar el árbol. Approval liga digest de manifest y review ID bajo dominio distinto; apply-at requiere confirmación y reobserva antes de reutilizar el flujo existente.
 - No se cambia el contrato de patch anterior. La revisión cubre archivos elegibles, no directorios vacíos, permisos, contenido excluido ni modificaciones ABA. No elimina TOCTOU ni otorga permisos. Los comandos nuevos siguen siendo laboratorio offline; integración F01/F04b pendiente.
+
+## Incremento: operaciones estructurales
+- Structure v1 añade topología y cuentas excluidas por directorio a los hashes de archivos de la observación estricta. Plan proyecta postestado y checkpoint inverso antes de mutar; approval liga operación, pre/post y checkpoint. Reobservación previa y posterior, confirmación explícita, undo sólo si coincide el postestado; redo con checkpoint inverso.
+- Crear texto/carpeta, mover archivo o árbol elegible (no excluidos en subárbol), borrar texto o carpeta vacía. Sin overwrite ni rename sólo de mayúsculas; no borrado recursivo. No ACL/metadata restaurada, cuota, watcher ni CAS atómico; rename portable no protege frente a terceros. Sigue siendo fixture.

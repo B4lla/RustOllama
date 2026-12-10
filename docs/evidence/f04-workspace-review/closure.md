@@ -16,3 +16,7 @@ Requiere lockfile vigente, toolchain y resolución. No ejecutado. Revisar ademá
 ## Incremento: revisión global vinculada
 
 Siete pruebas adicionales escritas (19 en review.rs, una Unix-only): búsqueda y truncación, aplicar/revertir, deriva de archivo ajeno, confirmación y approval distintos, altas/bajas/cambios, observación incompleta/raíz distinta, frontera de exclusión. Cinco comandos nuevos, sin dependencias ni migraciones. Mismos comandos de validación anteriores; no ejecutados. Sin watcher, snapshot durable ni atomicidad frente a terceros.
+
+## Incremento: estructura y undo
+
+Doce pruebas Rust escritas en structure.rs (una Unix-only), no ejecutadas: alta archivo/directorio y redo, persistencia de checkpoint al reabrir, carpeta vacía, movimiento de árbol/binario, destinos y rutas inválidos, borrado no recursivo, excluidos, deriva y aprobación, corrupción y cambios externos, límites/binarios, separación de raíz y enlaces. Validar en Windows/Linux y fallo de disco/rename; ninguna garantía de atomicidad externa.

@@ -1,4 +1,4 @@
-use ai_workspace::{Error, MAX_FILE, Workspace, Patch, MergeInput, Manifest, merge_preview, compare_manifests};
+use ai_workspace::{Error, MAX_FILE, Workspace, Patch, MergeInput, Manifest, StructureOp, merge_preview, compare_manifests};
 use serde::{Serialize, Deserialize};
 use std::{io::{self, Read}, path::Path, process::ExitCode};
 
@@ -19,7 +19,11 @@ workspace-probe <absolute-root> <absolute-control-dir> changes-since < manifest.
 workspace-probe <absolute-root> <absolute-control-dir> search-at <manifest-sha256> <literal> <max-matches>\n\
 workspace-probe <absolute-root> <absolute-control-dir> review-at <manifest-sha256> < patch.json\n\
 workspace-probe <absolute-root> <absolute-control-dir> apply-at <manifest-sha256> <approval-sha256> --confirm < patch.json\n\
-Existing UTF-8 edits only; one control directory per root; no hostile concurrent writers.\n\
+workspace-probe <absolute-root> <absolute-control-dir> structure\n\
+workspace-probe <absolute-root> <absolute-control-dir> review-structure <structure-sha256> < operation.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> apply-structure <structure-sha256> <approval> --confirm < operation.json\n\
+workspace-probe <absolute-root> <absolute-control-dir> undo-structure <checkpoint> --confirm\n\
+UTF-8 creation/deletion only, empty-directory deletion; one control directory per root; no hostile concurrent writers.\n\
 Checkpoints contain plaintext source. No sandbox, agent or daemon integration.";
 
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
@@ -51,7 +55,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         | ["replace", _, _] | ["rollback", _] | ["manifest"] | ["search-tree", _, _]
         | ["compare-manifests"] | ["review-patch"] | ["apply-patch", _, "--confirm"] | ["merge-preview"]
         | ["revision"] | ["changes-since"] | ["search-at", _, _, _] | ["review-at", _]
-        | ["apply-at", _, _, "--confirm"] => {},
+        | ["apply-at", _, _, "--confirm"] | ["structure"] | ["review-structure", _]
+        | ["apply-structure", _, _, "--confirm"] | ["undo-structure", _, "--confirm"] => {},
         _ => return Err("invalid command; use --help".into()),
     }
     let workspace = Workspace::open(Path::new(root), Path::new(control))?;
@@ -69,6 +74,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["rollback", checkpoint] => emit(&workspace.rollback(checkpoint)?),
         ["manifest"] => emit(&workspace.manifest()?),
         ["revision"] => emit(&workspace.revision()?),
+        ["structure"] => emit(&workspace.structure()?),
+        ["review-structure", expected] => {
+            let op: StructureOp = input_json()?;
+            emit(&workspace.review_structure(expected, &op)?)
+        }
+        ["apply-structure", expected, approval, "--confirm"] => {
+            let op: StructureOp = input_json()?;
+            emit(&workspace.apply_structure(expected, &op, approval, true)?)
+        }
+        ["undo-structure", checkpoint, "--confirm"] =>
+            emit(&workspace.undo_structure(checkpoint, true)?),
         ["changes-since"] => {
             let base: Manifest = input_json()?;
             emit(&workspace.changes_since(&base)?)
