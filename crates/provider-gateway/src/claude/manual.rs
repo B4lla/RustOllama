@@ -157,12 +157,13 @@ pub struct Gate {
     next_serial: u64,
     last_now: u64,
     phase: Phase,
+    previewed: Option<Review>,
     review: Option<Review>,
     process: Option<ProcessRef>,
 }
 impl Gate {
     pub fn new(epoch: EpochId, now: u64) -> Self {
-        Self { epoch, next_serial: 1, last_now: now, phase: Phase::Idle, review: None, process: None }
+        Self { epoch, next_serial: 1, last_now: now, phase: Phase::Idle, previewed: None, review: None, process: None }
     }
     pub fn presentation(&self) -> Presentation {
         Presentation { phase: self.phase, human_terminal_only: true, native_permissions_only: true,
@@ -172,6 +173,7 @@ impl Gate {
     pub fn phase(&self) -> Phase { self.phase }
     fn clock(&mut self, now: u64) -> Result<(), Error> {
         if now < self.last_now {
+            self.previewed = None;
             if self.phase != Phase::Idle { self.phase = Phase::Uncertain; }
             return Err(Error::Clock);
         }
@@ -184,7 +186,9 @@ impl Gate {
         if self.phase != Phase::Idle { return Err(Error::Busy); }
         verified.check(now)?;
         if expires_at_ms <= now || expires_at_ms > verified.valid_until_ms { return Err(Error::Expired); }
-        Ok(Review { epoch: self.epoch.clone(), attempt, serial: self.next_serial, verified, expires_at_ms })
+        let review = Review { epoch: self.epoch.clone(), attempt, serial: self.next_serial, verified, expires_at_ms };
+        self.previewed = Some(review.clone());
+        Ok(review)
     }
     pub fn confirm(&mut self, confirmation: Confirmation, live: &Verified, now: u64)
         -> Result<Handoff, Error> {
@@ -192,6 +196,7 @@ impl Gate {
         if self.phase != Phase::Idle { return Err(Error::Busy); }
         let review = confirmation.review;
         if review.epoch != self.epoch || review.serial != self.next_serial { return Err(Error::Sequence); }
+        if self.previewed.as_ref() != Some(&review) { return Err(Error::Correlation); }
         if &review.verified != live { return Err(Error::Identity); }
         live.check(now)?;
         if now >= review.expires_at_ms || review.expires_at_ms > live.valid_until_ms { return Err(Error::Expired); }
@@ -201,6 +206,7 @@ impl Gate {
             return Err(Error::MissingEvidence);
         }
         self.next_serial = self.next_serial.checked_add(1).ok_or(Error::Limit)?;
+        self.previewed = None;
         self.phase = Phase::Starting;
         self.review = Some(review.clone());
         Ok(Handoff { review })
@@ -236,6 +242,13 @@ impl Gate {
             self.phase = Phase::StopRequired;
             return Err(Error::Expired);
         }
+        Ok(())
+    }
+    /// Withdraw a preview without admitting a handoff. No process effect.
+    pub fn withdraw(&mut self, review: &Review) -> Result<(), Error> {
+        if self.phase != Phase::Idle || self.previewed.as_ref() != Some(review) { return Err(Error::Correlation); }
+        self.next_serial = self.next_serial.checked_add(1).ok_or(Error::Limit)?;
+        self.previewed = None;
         Ok(())
     }
     pub fn request_stop(&mut self, review: &Review) -> Result<(), Error> {

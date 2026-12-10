@@ -13,4 +13,4 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 
 ### F14 CLI humano
 
-10 pruebas de contrato `cargo test --locked -p ai-provider-gateway --test claude_manual` escritas, no ejecutadas. Sin cuenta real, CLI, PTY o evidencia de liberación física. Ver `docs/evidence/f14-claude-manual/closure.md`.
+12 pruebas de contrato `cargo test --locked -p ai-provider-gateway --test claude_manual` escritas, no ejecutadas. Sin cuenta real, CLI, PTY o evidencia de liberación física. Ver `docs/evidence/f14-claude-manual/closure.md`.

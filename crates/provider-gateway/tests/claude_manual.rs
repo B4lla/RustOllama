@@ -139,3 +139,22 @@ fn stop_before_spawn_needs_absence_evidence() {
         evidence: evidence("absence"), reconciliation: None };
     g.release(&p, 4).unwrap(); assert_eq!(g.phase(), Phase::Idle);
 }
+
+#[test]
+fn forged_replaced_and_withdrawn_previews_cannot_launch() {
+    let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+    let mut forged = r.clone(); forged.attempt = AttemptId::parse("forged").unwrap();
+    let c = |review: Review| Confirmation { review, evidence: evidence("confirm") };
+    assert_eq!(g.confirm(c(forged), &v, 3), Err(Error::Correlation));
+    let fresh = g.preview(AttemptId::parse("fresh").unwrap(), v.clone(), 20, 3).unwrap();
+    assert_eq!(g.confirm(c(r), &v, 3), Err(Error::Correlation));
+    g.withdraw(&fresh).unwrap();
+    assert_eq!(g.confirm(c(fresh), &v, 4), Err(Error::Sequence));
+}
+#[test]
+fn clock_regression_invalidates_preview_before_launch() {
+    let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+    let c = Confirmation { review: r, evidence: evidence("confirm") };
+    assert_eq!(g.confirm(c.clone(), &v, 1), Err(Error::Clock));
+    assert_eq!(g.confirm(c, &v, 3), Err(Error::Correlation));
+}
