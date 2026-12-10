@@ -126,3 +126,17 @@ Es un scheduler host-side, no un motor de tensores ni transporte. El executor up
 `campaign::trial` (sqlite-experiments) cubre el camino anterior a la aprobación D202: un ensayo no es activación del producto. Plan v1 vincula ámbito, boot, snapshot, manifest, paso/work/variant, revisión, aprobación y demandas por pool canónicas. Route distingue baseline estable de candidato experimental por Kind; Authority debe conectar el adaptador exacto, comprobar la autorización y reservas físicas, capturar raw auténtico y persistirlo en CAS. El supervisor usa Ledger F21 compartido, reserva antes de dispatch, guarda intent SQLite antes de start, verifica ticket y persiste Running. No avanza hasta que raw y cleanup estén confirmados y el resultado se haya registrado duraderamente; entonces libera contabilidad. Revisa flags/revisiones/deadline y recuperación global en cada poll, detiene ante drift y retiene reservas. La recuperación de boot previo requiere cleanup físico autorizado, no emite tickets nuevos ni libera IDs antiguos. Un resultado SQL incierto bloquea el supervisor y necesita recuperación global. La tabla candidata f24_trial_steps no es migración numerada ni está instalada. No se modifican UI, transporte, daemon compartido ni PR #1/#21. La conexión física sigue pendiente.
 
 4 pruebas adicionales escritas, no ejecutadas; fixtures SQLite in-memory y runtime simulado. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.
+
+## Integración con almacenamiento real y arranque del daemon
+
+`ai-persistence::f24` bajo feature f24-experiments reutiliza Instance, su pool SQLite y lease de directorio. La identidad SHA-256 v1 se deriva de owner/workspace/project verificados contra el catálogo local (UID suministrado por host confiable). No se acepta scope de un cliente como permiso. Project sólo permite proyectos vivos y presta Instance al coordinador/supervisor, sin exponer pool bruto. Los métodos de reconciliación permiten proyectos retirados del mismo propietario pero no nuevos trabajos.
+
+`recover_f24_metadata` valida presencia de las cuatro tablas, acota scopes y proyectos, comprueba todos los scopes registrados antes de mutar, incluidos retirados, rechaza scopes huérfanos y valida journal/snapshot. Journal de admisiones y trial quedan en Unknown al recuperar, sin liberar recursos físicos. `metadata_clear` sólo describe metadatos: no autoriza ejecución. Hook opcional en `ai-daemon serve` Linux genera boot mediante getrandom y obtiene UID del OS; si falta esquema, principal o recuperación, mantiene F24 deshabilitada. No se altera UI/IPC ni modo default. El hook no arranca ningún runtime ni integra todavía la barrera física. Windows queda sin hook hasta identidad local equivalente.
+
+PR #1 a52f0d827dd6b6b4ed804f57b246b896bb774e7e y PR #21 0c0386ce398ada7f65c9a3181be237fb211bbe41 continúan abiertas. La API física CAS de PR #1 (import_cas_bytes/read_cas_bytes de Artifact por PreferenceScope::Project) no existe en develop; se integrará después del merge, no mediante una segunda implementación. La migración F24 sigue candidata y requiere coordinación con numeración/inventario/backup de PR #1 y binding de ámbito. Los cuatro tests del puente aplican fixture sólo en bases efímeras; no se modifica inicialización real.
+
+```sh
+cargo test -p ai-persistence --features f24-experiments f24::tests
+cargo test -p ai-daemon --features f24-experiments
+cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry
+```

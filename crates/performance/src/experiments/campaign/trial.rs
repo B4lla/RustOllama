@@ -157,6 +157,20 @@ impl Journal {
         }
         Ok(out)
     }
+    /// Called only at startup while the daemon holds the exclusive instance
+    /// lease. Quarantine every unresolved durable record, retaining all
+    /// execution/reservation identities. Never release accounting here.
+    pub async fn quarantine_startup(&self)->Result<Vec<Record>,Error>{
+        let records=self.unresolved().await?;
+        let mut out=Vec::with_capacity(records.len());
+        for old in records{
+            if old.state==State::Unknown{out.push(old);continue;}
+            if old.plan.boot==self.boot{return Err(Error::Drift);}
+            let next=old.transition(State::Unknown,old.execution,None,None)?;
+            self.replace(&old,&next).await?;out.push(next);
+        }
+        Ok(out)
+    }
     /// Reconcile old boot only. Never reissue a launch or release an old job
     /// ID in a newly rebuilt ledger. A crash mid-reconciliation is fail closed.
     pub async fn reconcile_old(&self,old:&Record,receipt:Digest,authority:&mut impl Authority)->Result<(),Error>{

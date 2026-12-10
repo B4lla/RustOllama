@@ -16,6 +16,8 @@ mod catalog;
 mod preferences;
 mod supervisor;
 mod stop_signals;
+#[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+mod f24_startup;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
 use ai_persistence::{CheckJobState, CheckWindow, Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
@@ -273,9 +275,13 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         [cmd, dir] if cmd == "serve" => {
             let mut signals = stop_signals::StopSignals::register()?;
             let db = Instance::open(Path::new(dir)).await?;
+            #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+            let mut db = db;
             let result = async {
                 if signals.stop_pending().await { return Ok(()); }
                 let report = db.recover_interrupted(now_ms()?).await?;
+                #[cfg(all(target_os = "linux", feature = "f24-experiments"))]
+                f24_startup::recover(&mut db).await;
                 if signals.stop_pending().await { return Ok(()); }
                 println!("ready (no IPC); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
                 signals.wait().await;

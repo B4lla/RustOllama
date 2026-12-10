@@ -32,3 +32,5 @@ D198 scheduler de etapas densas: 5 pruebas adicionales escritas, no ejecutadas; 
 D199–D201: 8 pruebas adicionales escritas, no ejecutadas; coordinación KV, draft/target/resync y comparación MoE por token con fixtures, no prueba de ejecución upstream física. `cargo test -p ai-performance --test experiment_strategy_state`.
 
 Supervisor TrialOnly: 4 pruebas adicionales escritas, no ejecutadas. SQLite fixture y adaptador simulado, sin prueba de CAS/leases físicos, recuperación de proceso ni hardware. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.
+
+F24 puente Instance/daemon: 4 pruebas escritas, no ejecutadas; migración fixture sólo en test, sin autenticación Windows, supervisor físico ni CAS de PR #1/#21. `cargo test -p ai-persistence --features f24-experiments f24::tests`; `cargo test -p ai-daemon --features f24-experiments`.

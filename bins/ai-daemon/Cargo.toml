@@ -6,7 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+f24-experiments = ["ai-persistence/f24-experiments", "dep:getrandom"]
+
 [dependencies]
+getrandom = { workspace = true, optional = true }
 ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
