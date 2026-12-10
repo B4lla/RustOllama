@@ -10,6 +10,7 @@ pub mod history;
 pub mod compact;
 pub mod auth;
 pub mod logout;
+pub mod auth_events;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -37,6 +38,11 @@ pub struct Decoder { release: Digest }
 /// thread and connection; never create a new mapping on an unsolicited event.
 /// The host must additionally authorize any effect independently of decoding.
 pub trait Host {
+    /// Fresh principal-owned registry/broker, profile and native routing review.
+    /// No default authorization; legacy hosts must implement this before pinned polling.
+    fn review_active_authentication(&mut self, _review: &auth_events::ActiveReview<'_>) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
     fn thread(&mut self, raw: &str) -> Result<NativeThreadRef, Error>;
     fn turn(&mut self, raw: &str) -> Result<NativeTurnRef, Error>;
     fn delta(&mut self, method: Method, thread: &NativeThreadRef,
@@ -151,6 +157,7 @@ impl Decoder {
         binding: &ThreadBinding, run: &RunId, identity: Digest, now: u64,
         host: &mut impl Host) -> Result<Decoded, Error> {
         if super::classify_line(line.as_bytes()).ok() != Some(incoming) { return Err(Error::Decode); }
+        if let Some(interruption) = auth_events::decode(incoming, line, host)? { return Ok(interruption); }
         match incoming {
             Incoming::Notification(method @ (Method::ThreadStarted | Method::ThreadStatus |
                 Method::ItemStarted | Method::ItemCompleted | Method::ReasoningDelta |

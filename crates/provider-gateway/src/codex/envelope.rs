@@ -6,7 +6,7 @@ use serde_json::Value;
 
 const MAX_LINE_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method { TextDelta, ThreadStarted, ThreadStatus, PlanDelta, ReasoningDelta, ReasoningSummaryDelta, ReasoningPart, TurnStarted, TurnCompleted, ItemStarted, ItemCompleted, CommandOutput, FileOutput, CommandApproval, FileApproval, RequestResolved, TokenUsage, RateLimitsUpdated, ContextCompacted, Unknown }
+pub enum Method { TextDelta, ThreadStarted, ThreadStatus, PlanDelta, ReasoningDelta, ReasoningSummaryDelta, ReasoningPart, TurnStarted, TurnCompleted, ItemStarted, ItemCompleted, CommandOutput, FileOutput, CommandApproval, FileApproval, RequestResolved, TokenUsage, RateLimitsUpdated, ContextCompacted, AccountUpdated, ProviderError, Unknown }
 impl Method {
     fn classify(name: &str) -> Self {
         match name {
@@ -28,6 +28,8 @@ impl Method {
             "serverRequest/resolved" => Self::RequestResolved,
             "thread/tokenUsage/updated" => Self::TokenUsage,
             "account/rateLimits/updated" => Self::RateLimitsUpdated,
+            "account/updated" => Self::AccountUpdated,
+            "error" => Self::ProviderError,
             "thread/compacted" => Self::ContextCompacted,
             _ => Self::Unknown,
         }

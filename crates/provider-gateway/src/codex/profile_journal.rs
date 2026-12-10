@@ -354,6 +354,29 @@ impl Journal {
         }
         Ok(())
     }
+    /// Host implementation helper for pinned polling. A current journal
+    /// hold is necessary but does not replace the central broker/registry,
+    /// authenticated schema, OS isolation or entitlement review.
+    pub fn check_active_auth(&self, generation: u64,
+        review: &crate::codex::wire_v2::auth_events::ActiveReview<'_>) -> Result<(), Error> {
+        let account = &review.thread.binding().selection().account;
+        self.check_run(account, generation, &review.lease.run)?;
+        let p = self.state.profiles.get(&Key::from(account)).ok_or(Error::State)?;
+        if account.provider.as_str() != "codex" || review.now_ms < self.state.now
+            || review.now_ms >= review.lease.deadline_ms
+            || p.profile != review.profile || p.identity != Some(review.identity)
+            || p.release != review.release || p.policy != review.policy {
+            return Err(Error::Review);
+        }
+        Ok(())
+    }
+    /// Fail-closed durable fence for the exact run; stale run observations
+    /// cannot fence a newer hold at the same credential generation.
+    pub fn fence_run(&mut self, now: u64, account: &AccountKey, generation: u64,
+        run: &RunId, evidence: &EvidenceId) -> Result<(), Error> {
+        self.check_run(account, generation, run)?;
+        self.fence(now, account, generation, evidence)
+    }
     pub fn release(&mut self, now: u64, review: &ReleaseReview) -> Result<(), Error> {
         if !review.exit_verified || !review.effects_resolved || !review.checkpoint_verified { return Err(Error::Review); }
         self.append(now, &review.evidence, Change::Release { key: Key::from(&review.account),
@@ -451,6 +474,24 @@ mod tests {
         j.append(2, &ev("registry"), Change::Register { key: Key::from(k), generation: 1,
             claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
             identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+    }
+    #[test]
+    fn run_fence_does_not_target_a_different_hold_and_survives_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("profiles.log");
+        let k = key("a");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut j, &k);
+        let run = RunId::parse("run").unwrap();
+        j.append(3, &ev("acquire"), Change::Acquire { key: Key::from(&k), generation: 1, run: "run".into() }).unwrap();
+        assert!(j.fence_run(4, &k, 1, &RunId::parse("stale").unwrap(), &ev("wrong")).is_err());
+        assert!(j.check_run(&k, 1, &run).is_ok());
+        j.fence_run(4, &k, 1, &run, &ev("fence")).unwrap();
+        drop(j);
+        let j = Journal::open(&path, [9;32]).unwrap();
+        assert_eq!(j.view(&k).unwrap().unwrap().status, Status::Uncertain);
+        assert!(j.view(&k).unwrap().unwrap().held);
+        assert!(j.check_run(&k, 1, &run).is_err());
     }
     #[test]
     fn logout_claim_survives_restart_and_requires_exact_generation() {

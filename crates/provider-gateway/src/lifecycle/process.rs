@@ -235,14 +235,14 @@ impl Process {
 
     fn active(&mut self, pool: &mut Pool, now: u64, transport: &mut Transport) -> Result<(), Error> {
         if transport.lease().worker != self.start.worker { return Err(Error::State); }
-        transport.check_active(pool, now)?;
         if self.parked.is_some() || self.connection.as_ref() != Some(transport.connection()) {
             return Err(Error::State);
         }
+        if let Err(e) = transport.check_active(pool, now) {
+            return Err(self.reject_dispatch(pool, transport, e.into()));
+        }
         if self.closed || self.interrupted_io || !matches!(self.child.try_wait(), Ok(None)) {
-            transport.mark_io_failure(pool);
-            self.closed = true;
-            return Err(Error::Disconnected);
+            return Err(self.io_failed(pool, transport, Error::Disconnected));
         }
         Ok(())
     }
@@ -256,7 +256,30 @@ impl Process {
         self.closed = true;
         self.interrupted_io = false;
         transport.mark_io_failure(pool);
+        // Request direct-child termination; explicit stop/reap and independent
+        // reconciliation are still mandatory. Do not treat kill as proof of exit.
+        self.input.take();
+        self.output.take();
+        let _ = self.child.start_kill();
         error
+    }
+    fn reject_dispatch(&mut self, pool: &mut Pool, transport: &mut Transport, error: Error) -> Error {
+        // A stale caller for a previous lease must not kill a newer worker.
+        let quarantined = pool.worker(self.start.worker).is_ok_and(|w|
+            w.last_run == transport.lease().run && matches!(w.state, State::Quarantined(_)));
+        if quarantined { self.io_failed(pool, transport, error) } else { error }
+    }
+    /// Explicit principal review for the current lease before a new pinned effect.
+    /// The daemon must call this before dispatch/approval; pinned polling also
+    /// enforces it automatically on both sides of physical I/O.
+    pub fn revalidate_pinned_auth(&mut self, pool: &mut Pool, transport: &mut Transport,
+        now: u64, decoder: &codex::wire_v2::Decoder,
+        host: &mut impl codex::wire_v2::Host) -> Result<(), Error> {
+        self.active(pool, now, transport)?;
+        match transport.check_pinned_auth(pool, now, decoder, host) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.io_failed(pool, transport, e.into())),
+        }
     }
 
     async fn write_staged(&mut self, pool: &mut Pool, transport: &mut Transport,
@@ -292,7 +315,10 @@ impl Process {
         self.active(pool, now, transport)?;
         Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
         let mut bytes = Vec::new();
-        let ticket = transport.send(pool, now, operation, account, negotiated, policy, params, &mut bytes)?;
+        let ticket = match transport.send(pool, now, operation, account, negotiated, policy, params, &mut bytes) {
+            Ok(ticket) => ticket,
+            Err(e) => return Err(self.reject_dispatch(pool, transport, e.into())),
+        };
         let now = clock();
         if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
             return Err(self.io_failed(pool, transport, e.into()));
@@ -301,7 +327,7 @@ impl Process {
             Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
         };
         self.write_staged(pool, transport, &bytes, duration).await?;
-        transport.check_active(pool, clock())?;
+        self.active(pool, clock(), transport)?;
         Ok(ticket)
     }
     pub async fn initialized(&mut self, pool: &mut Pool, transport: &mut Transport,
@@ -311,7 +337,9 @@ impl Process {
         self.active(pool, now, transport)?;
         Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
         let mut bytes = Vec::new();
-        transport.initialized(pool, now, account, negotiated, policy, &mut bytes)?;
+        if let Err(e) = transport.initialized(pool, now, account, negotiated, policy, &mut bytes) {
+            return Err(self.reject_dispatch(pool, transport, e.into()));
+        }
         let now = clock();
         if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
             return Err(self.io_failed(pool, transport, e.into()));
@@ -320,7 +348,7 @@ impl Process {
             Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
         };
         self.write_staged(pool, transport, &bytes, duration).await?;
-        transport.check_active(pool, clock())?;
+        self.active(pool, clock(), transport)?;
         Ok(())
     }
 
@@ -400,7 +428,7 @@ impl Process {
         evidence: impl FnMut(EvidenceId) -> Result<(), WireError>,
     ) -> Result<ReadProgress, Error> {
         let now = clock();
-        self.active(pool, now, transport)?;
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         let duration = Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
         let mut bytes = [0; READ_BYTES];
         self.interrupted_io = true;
@@ -410,7 +438,7 @@ impl Process {
         };
         self.interrupted_io = false;
         let now = clock();
-        transport.check_active(pool, now)?;
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         match result {
             Err(_) => Ok(ReadProgress::Idle),
             Ok(Ok(0)) => {
@@ -441,8 +469,10 @@ impl Process {
         self.active(pool, now, transport)?;
         Self::budget(transport.lease().deadline_ms.min(challenge.expires_ms()), now, timeout_ms)?;
         let mut bytes = Vec::new();
-        transport.answer_approval(pool, now, challenge, decision, account, negotiated,
-            policy_revision, policy, grant, &mut bytes)?;
+        if let Err(e) = transport.answer_approval(pool, now, challenge, decision, account, negotiated,
+            policy_revision, policy, grant, &mut bytes) {
+            return Err(self.reject_dispatch(pool, transport, e.into()));
+        }
         let now = clock();
         if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy_revision) {
             return Err(self.io_failed(pool, transport, e.into()));
@@ -451,7 +481,7 @@ impl Process {
             Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
         };
         self.write_staged(pool, transport, &bytes, duration).await?;
-        transport.check_active(pool, clock())?;
+        self.active(pool, clock(), transport)?;
         Ok(())
     }
 
@@ -472,7 +502,7 @@ impl Process {
         };
         self.interrupted_io = false;
         let now = clock();
-        transport.check_active(pool, now)?;
+        self.active(pool, now, transport)?;
         match result {
             Err(_) => Ok(ReadProgress::Idle),
             Ok(Ok(0)) => {
@@ -484,7 +514,7 @@ impl Process {
                 let connection = transport.connection().clone();
                 match transport.receive(pool, now, &connection, &bytes[..n], decode, evidence) {
                     Ok(n) => Ok(ReadProgress::Frames(n)),
-                    Err(e) => { self.closed = true; Err(e.into()) },
+                    Err(e) => Err(self.io_failed(pool, transport, e.into())),
                 }
             },
             Ok(Err(_)) => Err(self.io_failed(pool, transport, Error::Io)),

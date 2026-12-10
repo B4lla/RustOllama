@@ -20,6 +20,7 @@ pub enum Error {
     Closed,
     Limit,
     Sink,
+    ProviderInterrupted(codex::wire_v2::auth_events::Fault),
 }
 impl From<DispatchError> for Error {
     fn from(e: DispatchError) -> Self { Self::Dispatch(e) }
@@ -33,6 +34,8 @@ impl From<framing::Error> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decoded {
     Reply(codex::Reply),
+    AccountFault(codex::wire_v2::auth_events::Fault),
+    TurnFault { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, fault: codex::wire_v2::auth_events::Fault },
     VerifiedThread(codex::wire_v2::threads::Verified),
     History(codex::wire_v2::history::Page),
     ThreadNotice(codex::wire_v2::events::Key),
@@ -64,6 +67,7 @@ pub struct Transport {
     decoder: framing::Decoder,
     frame_limit: usize,
     failed: bool,
+    auth_fault: Option<codex::wire_v2::auth_events::Fault>,
     approvals: Gate,
     telemetry: crate::telemetry::Ledger,
     thread_plan: Option<codex::wire_v2::threads::Plan>,
@@ -74,7 +78,7 @@ pub struct Transport {
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None, stream: Default::default(), history: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None, stream: Default::default(), history: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -84,12 +88,42 @@ impl Transport {
         Ok(())
     }
     pub(crate) fn mark_io_failure(&mut self, pool: &mut Pool) { self.poison(pool); }
+    fn interrupt_provider(&mut self, pool: &mut Pool, fault: codex::wire_v2::auth_events::Fault) -> Error {
+        if self.auth_fault.is_none() { self.auth_fault = Some(fault); }
+        self.poison(pool);
+        Error::ProviderInterrupted(fault)
+    }
+    /// Revalidate the exact active profile against a fresh external authority.
+    /// This is mandatory for pinned reads, not a new account/credential broker.
+    pub(crate) fn check_pinned_auth(&mut self, pool: &mut Pool, now: u64,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host) -> Result<(), Error> {
+        use codex::wire_v2::auth_events::{ActiveReview, Fault};
+        self.healthy()?;
+        if self.dispatch.active(pool, now).is_err() {
+            return Err(self.interrupt_provider(pool, Fault::LeaseInvalid));
+        }
+        let verified = {
+            let w = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
+            decoder.release() == w.review.release
+                && host.review_active_authentication(&ActiveReview {
+                    lease: &self.dispatch.lease, connection: self.connection(), thread: self.dispatch.session.thread(),
+                    identity: w.review.native_identity, profile: w.review.profile_root,
+                    release: w.review.release, policy: w.review.policy_revision, now_ms: now,
+                }).is_ok()
+        };
+        if !verified { return Err(self.interrupt_provider(pool, Fault::HostReviewLost)); }
+        Ok(())
+    }
     pub fn phase(&self) -> codex::Phase { self.dispatch.phase() }
     pub fn pending(&self) -> Option<&codex::Ticket> { self.dispatch.pending() }
     pub fn pending_bytes(&self) -> usize { self.decoder.pending_bytes() }
     pub fn terminal(&self) -> Option<codex::Outcome> { self.dispatch.terminal() }
     pub fn failed(&self) -> bool { self.failed }
-    pub fn approval(&self) -> Option<&Challenge> { self.approvals.pending() }
+    pub fn approval(&self) -> Option<&Challenge> {
+        if self.failed { None } else { self.approvals.pending() }
+    }
+    /// Redacted first failure; never a registry revocation or quota estimate.
+    pub fn authentication_fault(&self) -> Option<codex::wire_v2::auth_events::Fault> { self.auth_fault }
     pub fn approval_unresolved(&self) -> bool { self.approvals.unresolved() }
     pub fn telemetry(&self) -> &crate::telemetry::Ledger { &self.telemetry }
 
@@ -196,6 +230,15 @@ impl Transport {
                 }
                 let decoded = decode(envelope, line)?;
                 match (envelope, decoded) {
+                    (codex::Incoming::Notification(codex::Method::AccountUpdated), Decoded::AccountFault(fault)) => {
+                        return Err(Error::ProviderInterrupted(fault));
+                    },
+                    (codex::Incoming::Notification(codex::Method::ProviderError | codex::Method::TurnCompleted),
+                        Decoded::TurnFault { thread, turn, fault }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn)
+                            .map_err(|_| Error::Correlation)?;
+                        return Err(Error::ProviderInterrupted(fault));
+                    },
                     (codex::Incoming::Success(_), Decoded::History(page)) => {
                         let operation = dispatch.pending().map(codex::Ticket::operation).ok_or(Error::Correlation)?;
                         history.as_mut().ok_or(Error::Correlation)?.accept(operation, page)?;
@@ -328,6 +371,9 @@ impl Transport {
         match result {
             Ok(count) => Ok(count),
             Err(error) => {
+                if let Some(Error::ProviderInterrupted(fault)) = cause {
+                    return Err(self.interrupt_provider(pool, fault));
+                }
                 self.poison(pool);
                 Err(cause.unwrap_or(Error::Frame(error)))
             },
@@ -403,6 +449,8 @@ impl Transport {
         decoder: &mut codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
         evidence: impl FnMut(EvidenceId) -> Result<(), Error>,
     ) -> Result<usize, Error> {
+        if connection != self.connection() { return Err(Error::Correlation); }
+        self.check_pinned_auth(pool, now, decoder, host)?;
         let operation = self.pending().map(codex::Ticket::operation);
         let plan = self.thread_plan.clone();
         let thread = self.dispatch.session.thread().clone();
