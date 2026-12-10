@@ -121,6 +121,13 @@ pub struct CheckQueueMutation {
     pub changed: u64,
     pub snapshot: CheckQueueSnapshot,
 }
+/// Result of choosing and claiming the next fixed check within one transaction.
+/// Idle is observational, not a failed execution or a retryable claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckDispatchOutcome {
+    Idle(CheckQueueSnapshot),
+    Completed { id: JobId, state: CheckJobState },
+}
 /// A legacy snapshot records only the last state visible at migration, not an
 /// execution event. Recorded time is the durable projection time, not an audit clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,14 +483,47 @@ impl Instance {
     /// before claim rolls back; after claim it leaves the job running for
     /// conservative recovery as unknown. This is not a permission grant.
     pub async fn run_check_job_guarded(
-        &mut self, id: &JobId, mut observe: impl FnMut(u64) -> Result<()>,
+        &mut self, id: &JobId, observe: impl FnMut(u64) -> Result<()>,
     ) -> Result<CheckJobState> {
+        match self.dispatch_check_job(Some(id), observe).await? {
+            CheckDispatchOutcome::Completed { state, .. } => Ok(state),
+            CheckDispatchOutcome::Idle(_) => Err(StoreError::Integrity),
+        }
+    }
+
+    /// Select and claim using one SQLite transaction and the same real UTC
+    /// sample. A previously observed candidate is never used as authority.
+    /// No eligible candidate is a normal idle outcome; no job is replayed.
+    pub async fn run_next_check_job_guarded(
+        &mut self, observe: impl FnMut(u64) -> Result<()>,
+    ) -> Result<CheckDispatchOutcome> {
+        self.dispatch_check_job(None, observe).await
+    }
+
+    async fn dispatch_check_job(
+        &mut self, explicit: Option<&JobId>, mut observe: impl FnMut(u64) -> Result<()>,
+    ) -> Result<CheckDispatchOutcome> {
         let mut tx = self.pool.begin().await?;
         let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
             .fetch_one(&mut *tx).await?;
         let claim_ms = now_ms()?;
         observe(unsigned(claim_ms)?)?;
         if floor.is_some_and(|floor| floor > claim_ms) { return Err(StoreError::MaintenanceClock); }
+        let id = match explicit {
+            Some(id) => id.clone(),
+            None => {
+                let row: SnapshotRow = sqlx::query_as(include_str!("../queries/check_queue_snapshot.sql"))
+                    .bind(claim_ms).fetch_one(&mut *tx).await?;
+                let snapshot = decode_snapshot(row, unsigned(claim_ms)?)?;
+                match snapshot.next_job.as_ref() {
+                    Some(id) => id.clone(),
+                    None => {
+                        tx.commit().await?;
+                        return Ok(CheckDispatchOutcome::Idle(snapshot));
+                    }
+                }
+            }
+        };
         let result = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
             .bind(claim_ms).bind(id.as_str()).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
@@ -501,7 +541,7 @@ impl Instance {
             .bind(state.as_str()).bind(finish_ms).bind(id.as_str()).bind(started).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         tx.commit().await?;
-        Ok(state)
+        Ok(CheckDispatchOutcome::Completed { id, state })
     }
 }
 

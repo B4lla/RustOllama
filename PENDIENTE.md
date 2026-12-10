@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] PR-02: selección y claim en una sola transacción con guard real; Idle tipado, supervisor sin candidato obsoleto y recuperación sin replay. Tres pruebas Rust escritas, no ejecutadas. Se completan los seis objetivos de código de la cola fija local; integración definitiva y autorización siguen pendientes.
+
 - [x] PR-02: reconciliación del guard temporal de PR-04 (4edd864) con expiración/snapshot transaccional, claim y finish, suelo durable, parada y recuperación conservadora. Siete pruebas unitarias del guard, ocho pruebas Rust de persistencia y tres de daemon incorporadas/escritas; no ejecutadas. Integración v43 y autoridad de producto pendientes.
 
 - [x] PR-02: admisión/cancelación atómica de lotes explícitos, detalle e inventario con ventanas, compatibilidad de catálogo de PR-05, recibos transaccionales de expiración/recuperación y supervisor. Cinco pruebas Rust y una SQL adicionales escritas; integración v42/guard temporal pendiente, sin ejecución.

@@ -1,6 +1,6 @@
 //! Explicit, foreground laboratory supervisor for the daemon's own fixed
 //! maintenance worker. No shell, external adapters, automatic restart or IPC.
-use ai_persistence::{CheckJobState, Instance};
+use ai_persistence::{CheckDispatchOutcome, CheckJobState, Instance};
 use super::{maintenance_clock::ClockGuard, stop_signals::StopSignals};
 use std::{
     io::{self, Read, Write},
@@ -231,10 +231,29 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             let report = outcome?;
             expired += report.changed;
             if stop.load(Ordering::Acquire) { break; }
-            let queue = report.snapshot;
-            let id = match queue.next_job {
-                Some(id) => id,
-                None => {
+            // The expiry receipt is useful for bounded backlog draining, not
+            // permission to claim an ID observed at an earlier time.
+            if report.snapshot.expired != 0 && !report.snapshot.dispatch_pending() {
+                continue;
+            }
+            let mut first_sample = true;
+            let mut stopped_before_claim = false;
+            let outcome = db.run_next_check_job_guarded(|utc| {
+                clock.observe(utc)?;
+                if first_sample && stop.load(Ordering::Acquire) {
+                    stopped_before_claim = true;
+                    return Err(ai_persistence::StoreError::JobTransition);
+                }
+                first_sample = false;
+                Ok(())
+            }).await;
+            if stopped_before_claim { break; }
+            match outcome? {
+                CheckDispatchOutcome::Completed { state, .. } => {
+                    if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
+                    completed += 1;
+                }
+                CheckDispatchOutcome::Idle(queue) => {
                     if queue.expired != 0 { continue; }
                     if !wait_window || waited || queue.running != 0 { break; }
                     let Some(next) = queue.next_window_ms else { break; };
@@ -251,27 +270,8 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
                     }
                     clock.verify_wake(tokio::time::Instant::now().saturating_duration_since(deadline))?;
                     clock.sample()?;
-                    // Re-read UTC and enforce the window at claim after waking;
-                    // a backward clock jump cannot trigger repeated timer waits.
-                    continue;
                 }
-            };
-            if stop.load(Ordering::Acquire) { break; }
-            let mut first_sample = true;
-            let mut stopped_before_claim = false;
-            let outcome = db.run_check_job_guarded(&id, |utc| {
-                clock.observe(utc)?;
-                if first_sample && stop.load(Ordering::Acquire) {
-                    stopped_before_claim = true;
-                    return Err(ai_persistence::StoreError::JobTransition);
-                }
-                first_sample = false;
-                Ok(())
-            }).await;
-            if stopped_before_claim { break; }
-            let state = outcome?;
-            if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
-            completed += 1;
+            }
         }
         let queue = db.check_queue_snapshot(clock.sample()?).await?;
         let stopped = stop.load(Ordering::Acquire);

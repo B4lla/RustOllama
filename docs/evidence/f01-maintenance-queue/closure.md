@@ -53,3 +53,9 @@ ai-daemon recover-check-jobs <dir>
 - Verificar que el rechazo de reloj o parada anterior al claim no escribe estado/journal; que fallo posterior conserva unknown sin reintento.
 - Conservar test de lote solo expirado, espera acotada y handshake, y probar retroceso y suspensión en ambas plataformas. Pruebas escritas, no ejecutadas.
 - `cargo test --locked -p ai-daemon maintenance_clock` además de los comandos anteriores.
+
+## Selección y claim atómicos
+
+- Tres pruebas de persistencia adicionales escritas: orden estable y exclusión de expirados/terminales, Idle y veto antes del claim sin mutar, veto de finish y recuperación sin replay.
+- Comprobar límites UTC de la selección/claim, expiración entre recibo y siguiente transacción, bloqueo de running y parada.
+- Estado de checklist de PR-02: seis objetivos de código del componente fijo local implementados; integración definitiva, autoridad y validación abiertas. No acreditar ejecución física hasta ejecutar las pruebas.

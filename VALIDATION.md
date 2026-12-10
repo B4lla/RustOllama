@@ -10,6 +10,8 @@ PR-02 (lotes): cinco pruebas Rust y una SQL adicionales escritas, no ejecutadas.
 
 PR-02 (reconciliación temporal): 18 pruebas Rust incorporadas/escritas (7 unitarias, 8 persistencia, 3 daemon); no ejecutadas. Sin evidencia de suspensión real o integración v43.
 
+PR-02 (selección/claim): tres pruebas Rust adicionales escritas, no ejecutadas. Sin acreditación de concurrencia física, integración definitiva ni ejecución del scheduler de producto.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |
