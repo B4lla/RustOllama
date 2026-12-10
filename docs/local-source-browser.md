@@ -78,6 +78,10 @@ La prueba de Windows crea un lote sintético, construye controles nativos,
 comprueba que reciben código como texto y prueba búsqueda e historial con el
 CLI real. No abre la ventana interactiva en CI ni verifica diseño visual.
 
+Hay un [host WebView2 separado para una página de fuente](browser-webview2-lab.md).
+No sustituye la ventana del visor, no abre sitios y conserva el contenido
+como texto inerte.
+
 ## Límites y fronteras
 
 - Archivo regular y ruta de manifiesto exacta bajo la raíz; se rechazan

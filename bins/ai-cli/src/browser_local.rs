@@ -285,3 +285,42 @@ pub fn session(
     // A real UI renews the session with a fresh reviewed snapshot.
     Ok(())
 }
+
+/// Transfer one reviewed page to a separate presentation process. This
+/// is data only: no URL, CLI arguments, host handles or executable markup.
+pub fn preview_frame(
+    root: &OsStr,
+    manifest: &OsStr,
+    sha: &OsStr,
+    document: &OsStr,
+    start: &OsStr,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let path = document
+        .to_str()
+        .ok_or_else(|| failure("invalid preview document"))?;
+    let start = start
+        .to_str()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| failure("invalid preview line number"))?;
+    let mut panel = load(root, manifest, sha)?;
+    let id = panel.open(path).map_err(|e| failure(e.code()))?;
+    let page = panel.page(id, start, 32).map_err(|e| failure(e.code()))?;
+    let frame = json!({
+        "schema": 1,
+        "type": "inert_local_source",
+        "path": page.path,
+        "kind": page.kind.label(),
+        "total_lines": page.total_lines,
+        "lines": page.lines.into_iter().map(|line| json!({
+            "line": line.number, "text": line.text, "clipped": line.clipped,
+        })).collect::<Vec<_>>(),
+    });
+    let encoded = serde_json::to_vec(&frame)?;
+    if encoded.len() > 262_143 {
+        return Err(failure("preview frame exceeds its transport bound"));
+    }
+    out.write_all(&encoded)?;
+    writeln!(out)
+}

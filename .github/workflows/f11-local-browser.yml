@@ -10,6 +10,8 @@ on:
       - 'crates/tool-broker/**'
       - 'scripts/browser/**'
       - 'scripts/validation/f11_browser_gui_smoke.ps1'
+      - 'scripts/validation/f11_webview2_frame_smoke.ps1'
+      - 'native/browser-webview2/**'
 permissions:
   contents: read
 jobs:
@@ -34,3 +36,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/validation/f11_browser_gui_smoke.ps1
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build separate restricted WebView2 source host
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: dotnet build native/browser-webview2/BrowserPreview.csproj -c Release
+      - name: Check reviewed Rust frame and optional installed WebView2 runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f11_webview2_frame_smoke.ps1

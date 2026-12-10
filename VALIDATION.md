@@ -46,3 +46,14 @@ sintéticos y construye los controles para verificar lectura inerte, búsqueda
 y navegación hacia atrás sin abrir una ventana interactiva. Linux sólo
 verifica CLI/modelo; no se ha probado la ventana en el equipo del usuario.
 No hay host WebView2, navegador web ni integración del workbench definitiva.
+
+
+## F11 — host WebView2 de fuente verificada
+
+Rust 1.85.1 Linux: 79 pruebas de CLI/tool-broker; el nuevo frame JSON
+versionado contiene sólo una página de fuente revisada. No contiene rutas
+absolutas, URLs de navegación, credenciales ni IPC privilegiado. No se
+ejecutó WebView2 en Linux. El workflow Windows compila el host separado con
+el SDK fijado y prueba el frame del CLI; prueba el render con WebView2 sólo
+si el Runtime ya está instalado. No hay claims sobre acceso web, egress
+OS, ejecución de HTML activo ni aceptación del workbench.

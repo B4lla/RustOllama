@@ -126,3 +126,33 @@ fn symlink_is_rejected_even_when_target_bytes_match() -> io::Result<()> {
     assert!(String::from_utf8_lossy(&r.stderr).contains("ordinary file"));
     Ok(())
 }
+
+#[test]
+fn emits_one_inert_frame_without_filesystem_root_or_permissions() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_, sha) = fixture(tmp.path())?;
+    let preview = |document: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ai-cli"))
+            .args(["browser", "preview-frame"])
+            .arg(tmp.path())
+            .args(["bundle.json", &sha, document, "1"])
+            .output()
+    };
+    let succeeded = preview("page.html")?;
+    assert!(succeeded.status.success(), "{succeeded:?}");
+    let row: Value = serde_json::from_slice(&succeeded.stdout)?;
+    assert_eq!(row["schema"], 1);
+    assert_eq!(row["type"], "inert_local_source");
+    assert_eq!(row["path"], "page.html");
+    assert_eq!(row["kind"], "code_source");
+    assert_eq!(
+        row["lines"][0]["text"],
+        "<script>fetch('https://example.com')</script>"
+    );
+    for forbidden in ["root", "command", "url", "token", "permissions"] {
+        assert!(row.get(forbidden).is_none());
+    }
+    let failure = preview("unlisted.txt")?;
+    assert!(!failure.status.success() && failure.stdout.is_empty());
+    Ok(())
+}

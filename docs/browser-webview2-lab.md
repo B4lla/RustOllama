@@ -1,0 +1,51 @@
+# F11 — host WebView2 para fuente local inerte
+
+Este binario Windows opcional muestra un snapshot de fuente en otro proceso
+y con un perfil WebView2 privado propio. **No es un navegador web remoto ni
+un sandbox para ejecutar HTML/CSS/JS de terceros.** El CLI revisa el lote y
+envía una sola página de hasta 32 líneas; el host sólo acepta el esquema
+`inert_local_source` y no recibe rutas absolutas, URLs, permisos o APIs del
+daemon. El host crea su propia página; incluso HTML de la fuente se inserta
+escapado como texto.
+
+## Probarlo en Windows
+
+Hace falta el SDK .NET 8 y un WebView2 Runtime ya instalado. El proyecto
+separado restaura el [SDK WebView2 fijado](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3537.50),
+pero el binario nunca instala runtimes. No ejecutar con elevación y usar
+un lote de prueba no sensible. Para los valores `$root` y `$sha`, preparar
+y revisar el lote local según la [guía del visor](local-source-browser.md).
+
+```powershell
+cargo build --locked -p ai-cli
+dotnet build .\native\browser-webview2\BrowserPreview.csproj -c Release
+$hostExe = '.\native\browser-webview2\bin\Release\net8.0-windows\rustollama-browser-preview.exe'
+.\target\debug\ai-cli.exe browser preview-frame $root bundle.json $sha preview.html 1 |
+    & $hostExe
+```
+
+El último argumento del CLI es la primera línea de la página. Sustituir
+`preview.html` por una ruta del catálogo aprobado. Cerrar la ventana para
+terminar el proceso; el host comprueba que pudo eliminar su perfil temporal.
+Un código 4 indica que la limpieza no quedó confirmada. Un código 5 indica
+que el Runtime requerido no estaba instalado. No reutilizar el perfil del
+sistema ni habilitar variaciones `WEBVIEW2_*` para este prototipo.
+
+## Qué se bloquea y qué falta
+
+- Frame UTF-8 acotado y con propiedades exactas; markup creado por el host,
+  con CSP restrictiva, nada del documento entra como HTML ejecutable.
+- [`NavigateToString`](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.webview2.core.corewebview2.navigatetostring)
+  autoriza sólo una navegación iniciada por el host, a `about:blank`.
+  [Ajustes WebView2](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.webview2.core.corewebview2settings):
+  sin scripts, mensajes web, objetos del host, menús o herramientas de desarrollo.
+- Las peticiones de contenido se deniegan en el controlador; también se
+  deniegan permisos, ventanas nuevas, descargas, frames y esquemas externos.
+  **Esto no garantiza el egress de todo el proceso WebView2 a nivel de OS**,
+  la contención del árbol de procesos ni la ejecución segura de artefactos
+  activos. No abre localhost ni páginas externas. Esas capacidades siguen
+  condicionadas por F05/F09, controles OS, integración UI y evidencia real.
+- CI Windows compila y entrega un frame desde el CLI real; prueba la
+  transformación inerte y el rechazo de un campo inesperado. Con Runtime
+  preinstalado, también verifica carga y cierre de la vista. No sustituye una
+  revisión visual local ni prueba permisos de navegador de producción.
