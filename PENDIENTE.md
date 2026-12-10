@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F01 diagnóstico IPC compartido: PING/STATUS/OWNER_SUMMARY validados, proyecciones específicas en siete paneles, navegación y cancelación sin duplicar workers, origen en notificaciones y distinción entre cero, desconocido y no disponible. 7 tests escritos (uno Linux feature), dos adaptados, no ejecutados.
+- [ ] **Residual integración IPC de paneles:** Windows/identidad y autorización de producto, estados reales de agentes/jobs, auditoría/replay/ACK autorizado, telemetría, otros servicios y validación física. No se declaran F01 ni F00a aceptadas.
+
 - [x] F00a bandeja nativa de notificaciones por ventana: severidades, contador, 32 entradas, coalescencia, paginación/filtros, lectura y limpieza revisionadas; productores locales tipados, resultados inciertos y sin payload sensible. 6 tests escritos, no ejecutados.
 - [ ] **Residual notificaciones:** conexión a eventos reales de producto, persistencia/retención, bandeja OS y aceptación de ambos toolkits; no sustituye errores inline ni auditoría.
 

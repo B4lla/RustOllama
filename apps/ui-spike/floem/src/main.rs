@@ -1174,7 +1174,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move || model.with(Model::diagnostic_lines),
         |line| line.clone(),
         |line| label(move || line.clone()),
-    ).style(move |s| if model.with(|m| m.display().panel == Panel::Overview) {
+    ).style(move |s| if model.with(Model::diagnostic_visible) {
         s.row_gap(SPACE_SMALL as f64)
     } else { s.hide() });
     let diagnostic_controls = dyn_stack(

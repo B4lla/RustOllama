@@ -1,5 +1,5 @@
 //! Window-local single-flight diagnostic lifecycle. Only explicit controls issue work.
-use crate::{Action, ControlSpec, Locale, Text};
+use crate::{Action, ControlSpec, Locale, Panel, Text};
 use crate::diagnostic_view::DiagnosticSnapshot;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -30,11 +30,12 @@ pub(crate) struct DiagnosticQueue {
     pending: Option<DiagnosticRequest>,
     running: Option<(u64, Arc<AtomicBool>)>,
     snapshot: Option<DiagnosticSnapshot>,
+    origin: Option<Panel>,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None }
+            pending: None, running: None, snapshot: None, origin: None }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -72,11 +73,13 @@ impl DiagnosticQueue {
             ControlSpec { id: "diagnostic-cancel", label: Text::DiagnosticCancel, action: self.cancel_action(), selected: false },
         ]
     }
-    pub(crate) fn apply(&mut self, action: Action) -> bool {
+    pub(crate) fn apply_on(&mut self, panel:Panel, action:Action) -> bool {
+        if !crate::diagnostic_view::supports_panel(panel){return false;}
         if self.refresh_action() == Some(action) {
             let Some(directory) = self.directory.clone() else { return false; };
             if !self.advance() { return false; }
             self.snapshot = None; // never display a previous result as fresh
+            self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
                 cancelled: Arc::new(AtomicBool::new(false)) });
@@ -95,9 +98,18 @@ impl DiagnosticQueue {
         self.snapshot = None;
         let _ = self.advance();
     }
-    pub(crate) fn leave(&mut self) {
-        if self.phase == Phase::Working { self.cancel(); }
-        else { let _ = self.advance(); }
+    pub(crate) fn origin(&self)->Panel{self.origin.unwrap_or(Panel::Overview)}
+    pub(crate) fn navigate(&mut self, from:Panel, to:Panel) {
+        if from==to{return;}
+        let from_supported=crate::diagnostic_view::supports_panel(from);
+        let to_supported=crate::diagnostic_view::supports_panel(to);
+        if from_supported&&!to_supported&&self.phase==Phase::Working{
+            self.cancel();
+        }else if from_supported||to_supported{
+            // Invalidate controls on each transition; the already-started
+            // request retains its own separately checked identity.
+            let _=self.advance();
+        }
     }
     pub(crate) fn ready(&self) -> bool { self.pending.is_some() && self.running.is_none() }
     pub(crate) fn take(&mut self) -> Option<DiagnosticRequest> {
@@ -127,16 +139,14 @@ impl DiagnosticQueue {
         true
     }
     pub(crate) fn failed(&self)->bool{
-        use crate::diagnostic_view::{DiagnosticSnapshot,Observation};
-        self.phase==Phase::WorkerFailed||matches!(self.snapshot,
-            Some(DiagnosticSnapshot::Observed{storage:Observation::Failed(_),..})|
-            Some(DiagnosticSnapshot::Observed{owner:Observation::Failed(_),..}))
+        self.phase==Phase::WorkerFailed||self.snapshot.is_some_and(DiagnosticSnapshot::failed)
     }
-    pub(crate) fn lines(&self, locale: Locale) -> Vec<String> {
+    pub(crate) fn lines(&self, panel:Panel, locale: Locale) -> Vec<String> {
+        if !crate::diagnostic_view::supports_panel(panel){return Vec::new();}
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
-        if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines(locale); }
-        if !self.supported() { return DiagnosticSnapshot::Unsupported.lines(locale); }
-        if let Some(snapshot) = self.snapshot { return snapshot.lines(locale); }
+        if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines_for(panel,locale); }
+        if !self.supported() { return DiagnosticSnapshot::Unsupported.lines_for(panel,locale); }
+        if let Some(snapshot) = self.snapshot { return snapshot.lines_for(panel,locale); }
         let status = match self.phase {
             Phase::Ready | Phase::Idle => tr("Ready. No request sent.", "Preparado. No se ha enviado ninguna consulta."),
             Phase::Working => tr("Reading local diagnostics…", "Consultando diagnóstico local…"),
@@ -193,25 +203,79 @@ mod tests {
         stage(&mut q);
         let Some(req) = q.take() else { panic!("missing staged work"); };
         let cancel = q.cancel_action();
-        assert!(cancel.is_some_and(|action| q.apply(action)));
+        assert!(cancel.is_some_and(|action| q.apply_on(Panel::Overview,action)));
         assert!(req.cancelled.load(Ordering::Acquire));
         assert_eq!(q.phase, Phase::Cancelling);
         assert!(q.refresh_action().is_none());
         assert!(q.complete(DiagnosticCompletion { revision: req.revision(), result: Some(DiagnosticSnapshot::Unsupported) }));
         assert!(q.snapshot.is_none());
         assert_eq!(q.phase, Phase::Cancelled);
-        assert!(cancel.is_some_and(|action| !q.apply(action)));
+        assert!(cancel.is_some_and(|action| !q.apply_on(Panel::Overview,action)));
     }
     #[test]
     fn leave_cancels_pending_and_invalidates_previous_control() {
         let mut q = queue();
         stage(&mut q);
         let old = q.cancel_action();
-        q.leave();
+        q.navigate(Panel::Overview,Panel::Chat);
         assert!(!q.ready());
         assert!(q.take().is_none());
         assert_eq!(q.phase, Phase::Cancelled);
-        assert!(old.is_some_and(|action| !q.apply(action)));
+        assert!(old.is_some_and(|action| !q.apply_on(Panel::Overview,action)));
+    }
+    #[test]
+    fn switching_between_diagnostic_panels_preserves_worker_and_rejects_old_controls() {
+        let mut q=queue();stage(&mut q);q.origin=Some(Panel::Settings);
+        let old=q.cancel_action();
+        let Some(req)=q.take()else{panic!("missing work");};
+        q.navigate(Panel::Settings,Panel::Jobs);
+        assert!(old.is_some_and(|a|!q.apply_on(Panel::Jobs,a)));
+        assert!(!req.cancelled.load(Ordering::Acquire));
+        assert!(q.cancel_action().is_some());assert_eq!(q.origin(),Panel::Settings);
+        assert!(q.complete(DiagnosticCompletion{revision:req.revision(),result:Some(DiagnosticSnapshot::Unsupported)}));
+        assert!(q.snapshot.is_some());
+        q.navigate(Panel::Jobs,Panel::Chat);
+        assert!(q.snapshot.is_some());assert!(!q.ready());
+    }
+    #[test]
+    fn navigation_out_of_group_cancels_and_cannot_replay_old_completion() {
+        let mut q=queue();stage(&mut q);
+        let Some(req)=q.take()else{panic!("missing work");};
+        q.navigate(Panel::Audit,Panel::Source);
+        assert!(req.cancelled.load(Ordering::Acquire));assert!(q.cancel_action().is_none());
+        q.navigate(Panel::Source,Panel::Security);
+        assert!(!q.ready());
+        assert!(q.complete(DiagnosticCompletion{revision:req.revision(),result:Some(DiagnosticSnapshot::Unsupported)}));
+        assert!(q.snapshot.is_none());assert!(!q.failed());
+        assert!(!q.complete(DiagnosticCompletion{revision:req.revision(),result:Some(DiagnosticSnapshot::Unsupported)}));
+    }
+    #[test]
+    fn unsupported_panels_cannot_use_controls_and_unconfigured_is_passive() {
+        let mut q=queue();stage(&mut q);
+        let cancel=q.cancel_action();
+        assert!(cancel.is_some_and(|a|!q.apply_on(Panel::Chat,a)));
+        assert!(q.ready());
+        let q=DiagnosticQueue::default();
+        assert!(q.lines(Panel::Chat,Locale::En).is_empty());
+        assert!(q.lines(Panel::Settings,Locale::Es).join(" ").contains("No solicitado"));
+        assert!(q.controls().is_empty());assert!(!q.ready());
+    }
+    #[test]
+    fn model_projects_shared_diagnostics_without_implicit_io()->std::io::Result<()>{
+        let dir=tempfile::tempdir()?;
+        std::fs::write(dir.path().join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        let mut m=crate::Model::new(dir.path().to_path_buf())?;
+        m.diagnostic.configure(dir.path().join("unused-endpoint"));
+        for panel in [Panel::Settings,Panel::Security,Panel::Audit,Panel::Agents,Panel::Jobs,Panel::Performance]{
+            assert!(m.dispatch(Action::Select(panel)));
+            assert!(m.diagnostic_visible());
+            assert!(!m.diagnostic_lines().is_empty());
+            assert_eq!(m.diagnostic_controls().len(),2);
+            assert!(!m.diagnostic_ready());
+        }
+        assert!(m.dispatch(Action::Select(Panel::Providers)));
+        assert!(!m.diagnostic_visible());assert!(m.diagnostic_controls().is_empty());
+        assert!(m.diagnostic_lines().is_empty());assert!(!m.diagnostic_ready());Ok(())
     }
     #[test]
     fn failure_releases_only_matching_worker_and_drop_signals_cancel() {
@@ -233,9 +297,9 @@ mod tests {
         let mut q = queue();
         q.snapshot = Some(DiagnosticSnapshot::Unsupported);
         let Some(action) = q.refresh_action() else { panic!("missing refresh"); };
-        assert!(q.apply(action));
+        assert!(q.apply_on(Panel::Overview,action));
         assert!(q.snapshot.is_none());
-        assert!(!q.apply(action));
+        assert!(!q.apply_on(Panel::Overview,action));
         assert!(q.ready());
     }
 }

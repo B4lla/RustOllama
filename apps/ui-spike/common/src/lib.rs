@@ -481,12 +481,12 @@ impl Model {
 
     pub fn display(&self) -> &Display { &self.display }
     /// A manual observation, separate from the synthetic rows and never a live connection.
+    pub fn diagnostic_visible(&self)->bool { diagnostic_view::supports_panel(self.display.panel) }
     pub fn diagnostic_lines(&self) -> Vec<String> {
-        if self.display.panel != Panel::Overview { return Vec::new(); }
-        self.diagnostic.lines(self.locale())
+        self.diagnostic.lines(self.display.panel,self.locale())
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
-        if self.display.panel == Panel::Overview { self.diagnostic.controls() } else { Vec::new() }
+        if self.diagnostic_visible() { self.diagnostic.controls() } else { Vec::new() }
     }
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
@@ -559,12 +559,12 @@ impl Model {
     pub fn take_diagnostic(&mut self) -> Option<DiagnosticRequest> { self.diagnostic.take() }
     pub fn complete_diagnostic(&mut self, result: DiagnosticCompletion) -> bool {
         let accepted=self.diagnostic.complete(result);
-        if accepted&&self.diagnostic.failed(){self.notify(Panel::Overview,notifications::Kind::DiagnosticFailed);}
+        if accepted&&self.diagnostic.failed(){self.notify(self.diagnostic.origin(),notifications::Kind::DiagnosticFailed);}
         accepted
     }
     pub fn diagnostic_start_failed(&mut self, revision: u64) -> bool {
         let accepted=self.diagnostic.start_failed(revision);
-        if accepted&&self.diagnostic.failed(){self.notify(Panel::Overview,notifications::Kind::DiagnosticFailed);}
+        if accepted&&self.diagnostic.failed(){self.notify(self.diagnostic.origin(),notifications::Kind::DiagnosticFailed);}
         accepted
     }
     /// A derived page for native rendering only; original rows and page offsets remain authoritative.
@@ -619,7 +619,7 @@ impl Model {
                 return true;
             }
             Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) => {
-                return self.display.panel == Panel::Overview && self.diagnostic.apply(action);
+                return self.diagnostic.apply_on(self.display.panel,action);
             }
             Action::OpenNavigation=>{
                 // Explicit new search, preserving project/conversation favorites.
@@ -1000,7 +1000,7 @@ impl Model {
     }
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
-        if self.display.panel == Panel::Overview && panel != Panel::Overview { self.diagnostic.leave(); }
+        self.diagnostic.navigate(self.display.panel,panel);
         if self.display.panel == Panel::Changes && panel != Panel::Changes { self.git_capture.leave(); }
         if self.display.panel == Panel::Explorer && panel != Panel::Explorer { self.workspace_view.leave(); }
         // Any physical page change or refresh supersedes a pending search.

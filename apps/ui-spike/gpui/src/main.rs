@@ -977,8 +977,8 @@ impl Render for Shell {
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
-            .children(self.model.diagnostic_controls().into_iter().map(|spec|
-                optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx)))
+            .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.diagnostic_controls().into_iter().map(|spec|
+                optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
             .children((!self.model.git_capture_active() && !self.model.workspace_active()).then_some(toolbar))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.workspace_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
