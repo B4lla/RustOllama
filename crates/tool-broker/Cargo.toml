@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+connector-vault-lab = ["dep:keyring", "dep:zeroize"]
 signed-package-lab = ["dep:ed25519-dalek"]
 oauth-loopback-lab = ["dep:tokio"]
 mcp-http-lab = ["registry-http-lab"]
@@ -22,6 +23,16 @@ serde_json.workspace = true
 
 reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
 tokio = { workspace = true, optional = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "=3.6.3", optional = true, default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "=3.6.3", optional = true, default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[dependencies.zeroize]
+version = "=1.8.1"
+optional = true
 
 [dev-dependencies]
 tempfile.workspace = true

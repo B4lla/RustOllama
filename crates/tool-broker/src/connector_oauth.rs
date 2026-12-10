@@ -6,6 +6,8 @@ use sha2::{Digest,Sha256};
 use serde::Deserialize;
 use std::collections::{BTreeMap,BTreeSet};
 pub mod custody;
+#[cfg(feature="connector-vault-lab")]
+pub mod vault;
 pub mod revocation;
 pub type Hash=[u8;32];
 const TTL:u64=300_000;

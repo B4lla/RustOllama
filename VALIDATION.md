@@ -120,3 +120,7 @@ F17 renovación de review upstream: una prueba adicional escrita no ejecutada; A
 Seis pruebas Rust nuevas escritas, no ejecutadas. Sin fixtures HTTP reales ni validación de power-loss. Ver `docs/evidence/f17-download-retry/closure.md`.
 
 F17 inventario de descargas y generación durable: tres pruebas adicionales escritas, no ejecutadas; checkpoint v1 compatible, sin ejecución de recovery real.
+
+## F17 vault de conectores OAuth
+
+Cinco pruebas Rust escritas, no ejecutadas; sin Windows/Linux vault real, no lockfile ni auditoría. Ver `docs/evidence/f17-connector-vault/closure.md`.

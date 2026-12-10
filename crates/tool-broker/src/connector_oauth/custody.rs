@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 const MAX_ACCOUNTS: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State { Connected, Expired, Refreshing, Closing, Revoking, Disconnected, Uncertain }
+pub enum State { Connected, Expired, Refreshing, Closing, Revoking, Parked, Disconnected, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
     pub state: State,
@@ -20,6 +20,8 @@ enum SlotState {
     Refreshing { authorization: Hash, generation: u32 },
     Closing { id: Hash, token: Token },
     Revoking { batch: Hash },
+    #[cfg(feature="connector-vault-lab")]
+    Parked(super::vault::Reference),
     Disconnected,
     Uncertain,
 }
@@ -91,6 +93,8 @@ impl Book {
             SlotState::Refreshing { generation, .. } => (State::Refreshing, Some(*generation), None, None),
             SlotState::Closing { .. } => (State::Closing, None, None, None),
             SlotState::Revoking { .. } => (State::Revoking, None, None, None),
+            #[cfg(feature="connector-vault-lab")]
+            SlotState::Parked(r) => (State::Parked, Some(r.generation()), Some(r.expires_ms()), Some(r.authorization())),
             SlotState::Disconnected => (State::Disconnected, None, None, None),
             SlotState::Uncertain => (State::Uncertain, None, None, None),
         };
@@ -169,6 +173,8 @@ impl Book {
         let slot = self.slots.get_mut(&k).ok_or(Error::Stale)?;
         // Repeated disconnect must not release an outstanding remote fence.
         if matches!(&slot.state, SlotState::Revoking { .. }) { return Err(Error::Stale); }
+        #[cfg(feature="connector-vault-lab")]
+        if matches!(&slot.state, SlotState::Parked(_)) { return Err(Error::Denied); }
         match std::mem::replace(&mut slot.state, SlotState::Disconnected) {
             SlotState::Ready(t) if remote_requested => {
                 match revocation::Batch::new(t, now) {
@@ -292,5 +298,65 @@ impl Book {
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(feature="connector-vault-lab")]
+impl Book {
+    pub fn preview_park(&mut self,manager:&ConnectorManager,b:&Binding,now:u64,host_authorized:bool)
+        ->std::result::Result<super::vault::Plan,super::vault::Error>{
+        use super::vault::Error as V;
+        self.observe(now).map_err(|_|V::Stale)?;
+        self.installed(manager,b).map_err(|_|V::Denied)?;
+        let slot=self.slot(b).map_err(|_|V::Stale)?;
+        let SlotState::Ready(t)=&slot.state else{return Err(V::Denied);};
+        super::vault::Plan::park(t,b,now,host_authorized)
+    }
+    /// Withdraw discovery and move out the only resident token before
+    /// writing OS custody. Unknown outcome leaves slot fenced. Journal
+    /// must keep the prepared locator until positive reconciliation.
+    pub fn park(&mut self,manager:&mut ConnectorManager,b:&Binding,vault:&mut super::vault::Vault,
+        permit:super::vault::Permit,now:u64)->std::result::Result<super::vault::Reference,super::vault::Error>{
+        use super::vault::{Error as V,Operation};
+        self.observe(now).map_err(|_|V::Stale)?;self.installed(manager,b).map_err(|_|V::Denied)?;
+        permit.check(b,Operation::Park,now)?;
+        if !matches!(&self.slot(b).map_err(|_|V::Stale)?.state,SlotState::Ready(_)){return Err(V::Denied);}
+        let k=key(b);manager.disconnect(&k).map_err(|_|V::Denied)?;
+        let slot=self.slots.get_mut(&k).ok_or(V::Stale)?;
+        let SlotState::Ready(t)=std::mem::replace(&mut slot.state,SlotState::Uncertain)else{return Err(V::Stale);};
+        let r=vault.put(permit,t,b,now)?;slot.state=SlotState::Parked(r);Ok(r)
+    }
+    /// Restore only after authenticated journal has fenced the locator.
+    /// No implicit restore on startup, no tool exposure before discovery.
+    pub fn resume_parked(&mut self,manager:&mut ConnectorManager,b:&Binding,m:&super::Metadata,
+        vault:&mut super::vault::Vault,permit:super::vault::Permit,now:u64,host_authoritative_journal:bool)
+        ->std::result::Result<(),super::vault::Error>{
+        use super::vault::{Error as V,Operation};
+        self.observe(now).map_err(|_|V::Stale)?;self.installed(manager,b).map_err(|_|V::Denied)?;
+        if !host_authoritative_journal{return Err(V::Denied);}
+        permit.check(b,Operation::Take,now)?;
+        let k=key(b);
+        match self.slots.get(&k){
+            Some(s) if &s.binding==b&&matches!(&s.state,SlotState::Parked(r) if *r==permit.reference())=>{},
+            None if self.slots.len()<MAX_ACCOUNTS=>{},
+            _=>return Err(V::Stale),
+        }
+        manager.disconnect(&k).map_err(|_|V::Denied)?;
+        self.slots.insert(k.clone(),Slot{binding:b.clone(),state:SlotState::Uncertain});
+        let t=vault.take(permit,b,m,now)?;
+        self.slots.get_mut(&k).ok_or(V::Stale)?.state=SlotState::Ready(t);Ok(())
+    }
+    /// Local purge of an exactly parked slot; remote revocation is separate.
+    /// For an uncertain/orphaned locator, reconcile through durable host
+    /// journal and Vault::erase instead; do not assume absent means revoked.
+    pub fn erase_parked(&mut self,manager:&mut ConnectorManager,b:&Binding,vault:&mut super::vault::Vault,
+        permit:super::vault::Permit,now:u64)->std::result::Result<(),super::vault::Error>{
+        use super::vault::{Error as V,Operation};
+        self.observe(now).map_err(|_|V::Stale)?;self.manager(manager,b).map_err(|_|V::Denied)?;
+        permit.check(b,Operation::Erase,now)?;
+        if !matches!(&self.slot(b).map_err(|_|V::Stale)?.state,SlotState::Parked(r) if *r==permit.reference()){return Err(V::Stale);}
+        let k=key(b);manager.disconnect(&k).map_err(|_|V::Denied)?;
+        let slot=self.slots.get_mut(&k).ok_or(V::Stale)?;slot.state=SlotState::Uncertain;
+        vault.erase(permit,b,now)?;slot.state=SlotState::Disconnected;Ok(())
     }
 }

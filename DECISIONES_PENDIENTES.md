@@ -696,3 +696,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 recuperación D30
 
 - Tres retries aprobados; candidatos backoff 500/1000/2000 ms + jitter 0–249 ms, Retry-After delta hasta 120 s. Gate en memoria; scheduler durable y reconciliación host pendientes. Reinicio sólo revisado y sobre parcial exacto.
+
+### F17 vault conectores
+
+- Candidatos keyring 3.6.3/zeroize 1.8.1 opt-in, registro máximo 2560 B y review 60 s. Windows enterprise persistence requiere prueba de no roaming; Linux colección privada no sync. Journal autoritativo y worker bloqueante pendientes, sin fallback ni chunking de secretos.
