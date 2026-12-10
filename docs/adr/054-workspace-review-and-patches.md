@@ -34,3 +34,6 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 
 ## Incremento: código y LSP
 - Lexer local por hash/offsets UTF-8 y límites explícitos; el toolkit interpreta categorías. No parser completo ni incremental. Cliente LSP de mensajes JSON-RPC con framing acotado y UTF-16, full sync opt-in, requests de lectura correlacionadas con versión, diagnóstico con versión obligatoria, cancelación, shutdown; ningún server request se autoriza. Sin proceso, red, comandos, edits o instalación. Autoridad/URI, supervisión F05, timeouts, incremental y consumo UI pendientes. No cerrar integración LSP de producto.
+
+## Incremento: orquestación de checkpoint
+- CheckpointManifest v1 y CheckpointStore separan topología F04 de persistencia F03. Captura verifica hashes/bytes/clase, dedup por objeto y reobserva antes de publicación; el adaptador debe garantizar alcance, pin hasta publicación y referencias atómicas, no se borran objetos tras error. Dirty buffers bloquean captura de disco. Restore revisado a ruta nueva, staging local, verificación de cada objeto y sync antes de rename; no cutover ni metadata. Excluidos sólo cuentas. Resta integrar adaptador CAS de #5 y autoridad F01/F05, no introducir almacén paralelo.

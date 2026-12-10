@@ -38,3 +38,7 @@ Once pruebas escritas en binding.rs (una Unix-only), no ejecutadas: registro/rea
 Diez pruebas escritas en language.rs, no ejecutadas: spans UTF-8, idiomas y plain, límites, UTF-16/CRLF, framing múltiple y negativo, lifecycle y respuesta correlacionada, obsolescencia/cancel/diagnósticos, rechazo de server requests y negociación. No evidencia de language server real, transporte supervisado ni UI. Sin dependencias nuevas.
 
 Tres pruebas adicionales de regresión LSP escritas, no ejecutadas: reopen y versión antigua, orden de initialized, offsets LF/CRLF/CR. 76 acumuladas.
+
+## Incremento: checkpoints de workspace
+
+Nueve pruebas escritas en checkpoint.rs, no ejecutadas: captura deduplicada y restauración de árbol/texto/binarios, revisión/confirmación, publicación fallida, objetos corruptos/ausentes, manifiesto/aprobación, destino existente, buffer sucio e ID determinista. Adaptador de prueba sólo en memoria. F03 debe proporcionar adaptador exact-scope durable, pin/referencias, cuotas y cifrado; sin cutover ni prueba física.

@@ -14,6 +14,8 @@ pub use binding::{FolderBinding, FolderBindings, FolderOrigin, BindingReview, in
 mod diff;
 mod syntax;
 mod lsp;
+mod checkpoint;
+pub use checkpoint::{CheckpointStore, CheckpointManifest, RestoreReview, RestoreReceipt, restore_checkpoint, review_restore};
 pub use syntax::{highlight, language_for_path, Language, Highlight, HighlightSpan, TokenKind};
 pub use lsp::{LspClient, LspState, LspReply, LspPosition, read_lsp_frame, write_lsp_frame, byte_to_position, position_to_byte};
 pub use diff::{diff_text, DiffInput, TextVersion, TextDiff, DiffHunk, BufferSide};

@@ -342,6 +342,15 @@ impl ProjectSession {
         diff_text(&DiffInput { before: version(before)?, after: version(after)? })
     }
 
+    /// Checkpoint disk only; refuse unsaved buffers rather than silently omit edits.
+    pub fn create_checkpoint(&self, expected: &str, confirmed: bool, store: &mut impl super::CheckpointStore)
+        -> Result<super::CheckpointManifest> {
+        if self.buffers.values().any(Buffer::dirty) { return Err(Error::Conflict); }
+        self.workspace.create_checkpoint(expected, confirmed, store)
+    }
+
+    pub fn structure(&self) -> Result<Structure> { self.workspace.structure() }
+
     pub fn revision(&self) -> Result<Manifest> { self.workspace.revision() }
 
     pub fn review_closed_patch(&self, revision: &str, patch: &Patch) -> Result<RevisionPatchReview> {

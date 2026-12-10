@@ -8,14 +8,15 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Write}, path::PathBu
 
 const MAX_DEPTH: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StructureEntry {
     Directory { excluded: usize },
     File { sha256: String, bytes: u64, file_kind: FileKind },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Structure {
     pub root_sha256: String,
     pub root_excluded: usize,
@@ -79,7 +80,7 @@ fn validate_path(path: &str) -> Result<()> {
 }
 
 impl Structure {
-    fn refresh(&mut self) -> Result<()> {
+    pub(crate) fn refresh(&mut self) -> Result<()> {
         let mut count = self.root_excluded;
         let mut total = 0_u64;
         let mut folded = BTreeSet::new();
@@ -94,8 +95,10 @@ impl Structure {
             match entry {
                 StructureEntry::Directory { excluded } =>
                     count = count.checked_add(*excluded).ok_or(Error::Limit)?,
-                StructureEntry::File { bytes, .. } =>
-                    total = total.checked_add(*bytes).ok_or(Error::Limit)?,
+                StructureEntry::File { bytes, sha256, .. } => {
+                    if *bytes > MAX_FILE as u64 || !valid_hash(sha256) { return Err(Error::Conflict); }
+                    total = total.checked_add(*bytes).ok_or(Error::Limit)?;
+                }
             }
         }
         if count > MAX_ENTRIES || total > MAX_TREE_BYTES { return Err(Error::Limit); }
