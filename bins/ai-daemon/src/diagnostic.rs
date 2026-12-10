@@ -1,18 +1,32 @@
 //! Explicit Linux diagnostic process. No job execution or event contents; explicitly granted replay metadata only.
-use ai_ipc::{control::{ControlError, Operation, Reply, Request, ReplayMetadata, ReplayEvent, ResultCode}, linux};
-use ai_persistence::Instance;
-use ai_domain::lifecycle::{AdmissionGate, Decision, LeaseKind, Schedule, IDLE_GRACE};
 use super::operational_log::{Event, OperationalLog};
 use super::stop_signals::StopSignals;
-use std::{error::Error, path::Path, time::{Duration, Instant}};
+use ai_domain::lifecycle::{AdmissionGate, Decision, IDLE_GRACE, LeaseKind, Schedule};
+use ai_ipc::{
+    control::{ControlError, Operation, ReplayEvent, ReplayMetadata, Reply, Request, ResultCode},
+    linux,
+};
+use ai_persistence::Instance;
+use std::{
+    error::Error,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 // D18's idle target applies here only to the diagnostic listener. Product
 // leases/scheduled jobs are not exposed and must not use this idle policy yet.
 const IDLE: Duration = IDLE_GRACE;
 
 async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> Reply {
-    let mut reply = Reply { operation: op as i32, code: ResultCode::Unavailable as i32,
-        schema_version: 0, wal_enabled: false, owner_runs: 0, owner_interrupted: 0, replay: None };
+    let mut reply = Reply {
+        operation: op as i32,
+        code: ResultCode::Unavailable as i32,
+        schema_version: 0,
+        wal_enabled: false,
+        owner_runs: 0,
+        owner_interrupted: 0,
+        replay: None,
+    };
     match op {
         Operation::Ping => reply.code = ResultCode::Ok as i32,
         Operation::Status => {
@@ -34,11 +48,20 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
             }
         }
         Operation::ReplayNext => {
-            if let (Ok(run), Ok(client)) = (ai_domain::RunId::parse(&request.run_id), ai_domain::ClientId::parse(&request.client_id)) {
+            if let (Ok(run), Ok(client)) = (
+                ai_domain::RunId::parse(&request.run_id),
+                ai_domain::ClientId::parse(&request.client_id),
+            ) {
                 if let Ok(Some(metadata)) = db.replay_next_local(uid, &run, &client).await {
                     reply.code = ResultCode::Ok as i32;
-                    reply.replay = Some(ReplayMetadata { acknowledged: metadata.acknowledged,
-                        next: metadata.next.map(|event| ReplayEvent { sequence: event.sequence, timestamp_ms: event.timestamp_ms, state: event.state }) });
+                    reply.replay = Some(ReplayMetadata {
+                        acknowledged: metadata.acknowledged,
+                        next: metadata.next.map(|event| ReplayEvent {
+                            sequence: event.sequence,
+                            timestamp_ms: event.timestamp_ms,
+                            state: event.state,
+                        }),
+                    });
                 }
             }
         }
@@ -47,11 +70,17 @@ async fn dispatch(db: &Instance, uid: u32, op: Operation, request: Request) -> R
     reply
 }
 
-async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: &mut OperationalLog) -> Result<(), ControlError> {
+async fn listen(
+    db: &Instance,
+    listener: &linux::Listener,
+    idle: Duration,
+    log: &mut OperationalLog,
+) -> Result<(), ControlError> {
     let mut last_rejection: Option<Instant> = None;
     let epoch = tokio::time::Instant::now();
     let mut gate = AdmissionGate::new(idle);
-    gate.set_schedule(epoch.elapsed(), Schedule::Empty).map_err(|_| ControlError::Unavailable)?;
+    gate.set_schedule(epoch.elapsed(), Schedule::Empty)
+        .map_err(|_| ControlError::Unavailable)?;
     // Diagnostic listener has no admission of product jobs, chats or terminals.
     // Count only an admitted connection; do not claim inventory of other modes.
     loop {
@@ -71,18 +100,23 @@ async fn listen(db: &Instance, listener: &linux::Listener, idle: Duration, log: 
                 // Rejected peers never renew the idle grace.
                 record_rejection(log, &mut last_rejection, Event::PeerRejected);
                 continue;
-            },
+            }
             Ok(Err(error)) => return Err(error),
             Ok(Ok(peer)) => {
-                let lease = gate.admit(epoch.elapsed(), LeaseKind::Client)
+                let lease = gate
+                    .admit(epoch.elapsed(), LeaseKind::Client)
                     .map_err(|_| ControlError::Unavailable)?;
                 let uid = peer.uid();
                 // No unbounded tasks or queues. Malformed/slow clients have no
                 // effects; after the deadline the connection is dropped.
-                if linux::session(peer, |op, request| dispatch(db, uid, op, request)).await.is_err() {
+                if linux::session(peer, |op, request| dispatch(db, uid, op, request))
+                    .await
+                    .is_err()
+                {
                     record_rejection(log, &mut last_rejection, Event::SessionRejected);
                 }
-                gate.release(epoch.elapsed(), &lease).map_err(|_| ControlError::Unavailable)?;
+                gate.release(epoch.elapsed(), &lease)
+                    .map_err(|_| ControlError::Unavailable)?;
             }
         }
     }
@@ -116,7 +150,10 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
             log.record(Event::Stopped);
             return Ok(());
         }
-        println!("ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
+        println!(
+            "ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}",
+            report.interrupted, report.unknown_maintenance_jobs
+        );
         log.record(Event::Ready);
         let stop = tokio::select! {
             biased;
@@ -125,8 +162,11 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
         };
         log.record(stop);
         Ok(())
-    }.await;
-    if result.is_err() { log.record(Event::Failed); }
+    }
+    .await;
+    if result.is_err() {
+        log.record(Event::Failed);
+    }
     db.close().await;
     result?;
     println!("stopped");
@@ -135,24 +175,50 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
 
 pub async fn client(dir: &Path, op: Operation) -> Result<(), Box<dyn Error>> {
     let reply = linux::request(dir, op).await?;
-    if reply.code != ResultCode::Ok as i32 { return Err(ControlError::Unavailable.into()); }
+    if reply.code != ResultCode::Ok as i32 {
+        return Err(ControlError::Unavailable.into());
+    }
     match op {
         Operation::Ping => println!("pong (same-UID diagnostic IPC)"),
-        Operation::Status => println!("schema={} wal={} diagnostic_only=true", reply.schema_version, reply.wal_enabled),
-        Operation::OwnerSummary => println!("owner_runs={} owner_interrupted={} read_only=true", reply.owner_runs, reply.owner_interrupted),
-        Operation::ReplayNext | Operation::Unspecified => return Err(ControlError::Unsupported.into()),
+        Operation::Status => println!(
+            "schema={} wal={} diagnostic_only=true",
+            reply.schema_version, reply.wal_enabled
+        ),
+        Operation::OwnerSummary => println!(
+            "owner_runs={} owner_interrupted={} read_only=true",
+            reply.owner_runs, reply.owner_interrupted
+        ),
+        Operation::ReplayNext | Operation::Unspecified => {
+            return Err(ControlError::Unsupported.into());
+        }
     }
     Ok(())
 }
 
-pub async fn replay(dir: &Path, run: &ai_domain::RunId, client: &ai_domain::ClientId) -> Result<(), Box<dyn Error>> {
-    let reply = linux::request_message(dir, Request { operation: Operation::ReplayNext as i32,
-        run_id: run.as_str().to_owned(), client_id: client.as_str().to_owned() }).await?;
-    if reply.code != ResultCode::Ok as i32 { return Err(ControlError::Unavailable.into()); }
+pub async fn replay(
+    dir: &Path,
+    run: &ai_domain::RunId,
+    client: &ai_domain::ClientId,
+) -> Result<(), Box<dyn Error>> {
+    let reply = linux::request_message(
+        dir,
+        Request {
+            operation: Operation::ReplayNext as i32,
+            run_id: run.as_str().to_owned(),
+            client_id: client.as_str().to_owned(),
+        },
+    )
+    .await?;
+    if reply.code != ResultCode::Ok as i32 {
+        return Err(ControlError::Unavailable.into());
+    }
     let metadata = reply.replay.ok_or(ControlError::Invalid)?;
     println!("acknowledged={}", metadata.acknowledged);
     match metadata.next {
-        Some(event) => println!("sequence={} timestamp_ms={} state={}", event.sequence, event.timestamp_ms, event.state),
+        Some(event) => println!(
+            "sequence={} timestamp_ms={} state={}",
+            event.sequence, event.timestamp_ms, event.state
+        ),
         None => println!("no pending event"),
     }
     Ok(())
@@ -163,8 +229,8 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    #[test]
-    fn repeated_rejections_share_one_rate_limit() -> Result<(), Box<dyn Error>> {
+    #[tokio::test]
+    async fn repeated_rejections_share_one_rate_limit() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let mut log = OperationalLog::new(dir.path());
@@ -186,7 +252,11 @@ mod tests {
         let db = Instance::initialize(dir.path()).await?;
         let listener = linux::Listener::bind(dir.path())?;
         let mut log = OperationalLog::new(dir.path());
-        tokio::time::timeout(Duration::from_secs(2), listen(&db, &listener, Duration::from_millis(20), &mut log)).await??;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            listen(&db, &listener, Duration::from_millis(20), &mut log),
+        )
+        .await??;
         drop(listener);
         assert!(!dir.path().join(linux::SOCKET_NAME).exists());
         db.close().await;
@@ -200,9 +270,20 @@ mod tests {
         let db = Instance::initialize(dir.path()).await?;
         let uid = linux::local_uid()?;
         let other_uid = uid ^ 1;
-        assert_eq!(dispatch(&db, uid, Operation::OwnerSummary, Request::default()).await.code, ResultCode::Unavailable as i32);
-        db.bind_local_owner(uid, &ai_domain::OwnerId::parse("local-owner")?).await?;
-        assert_eq!(dispatch(&db, other_uid, Operation::OwnerSummary, Request::default()).await.code, ResultCode::Unavailable as i32);
+        assert_eq!(
+            dispatch(&db, uid, Operation::OwnerSummary, Request::default())
+                .await
+                .code,
+            ResultCode::Unavailable as i32
+        );
+        db.bind_local_owner(uid, &ai_domain::OwnerId::parse("local-owner")?)
+            .await?;
+        assert_eq!(
+            dispatch(&db, other_uid, Operation::OwnerSummary, Request::default())
+                .await
+                .code,
+            ResultCode::Unavailable as i32
+        );
         let reply = dispatch(&db, uid, Operation::OwnerSummary, Request::default()).await;
         assert_eq!(reply.code, ResultCode::Ok as i32);
         assert_eq!(reply.owner_runs, 0);
@@ -211,8 +292,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_through_authenticated_listener_requires_explicit_grant() -> Result<(), Box<dyn Error>> {
-        use ai_domain::{ClientId, CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    async fn replay_through_authenticated_listener_requires_explicit_grant()
+    -> Result<(), Box<dyn Error>> {
+        use ai_domain::{
+            ClientId, CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState,
+            Version,
+        };
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let db = Instance::initialize(dir.path()).await?;
@@ -221,23 +306,43 @@ mod tests {
         let run = RunId::parse("run")?;
         let client = ClientId::parse("ui")?;
         db.bind_local_owner(uid, &owner).await?;
-        db.append_event(&RunEvent::new(RunEventInput { run: run.clone(), owner, correlation: CorrelationId::parse("corr")?,
-            version: Version::V1, sequence: 1, created_ms: 100, timestamp_ms: 101, origin: Origin::Local, state: RunState::Queued })?).await?;
+        db.append_event(&RunEvent::new(RunEventInput {
+            run: run.clone(),
+            owner,
+            correlation: CorrelationId::parse("corr")?,
+            version: Version::V1,
+            sequence: 1,
+            created_ms: 100,
+            timestamp_ms: 101,
+            origin: Origin::Local,
+            state: RunState::Queued,
+        })?)
+        .await?;
         let listener = linux::Listener::bind(dir.path())?;
-        let request = Request { operation: Operation::ReplayNext as i32, run_id: "run".into(), client_id: "ui".into() };
+        let request = Request {
+            operation: Operation::ReplayNext as i32,
+            run_id: "run".into(),
+            client_id: "ui".into(),
+        };
         for granted in [false, true] {
-            if granted { db.grant_replay(uid, &run, &client).await?; }
+            if granted {
+                db.grant_replay(uid, &run, &client).await?;
+            }
             let server = async {
                 let peer = listener.accept().await?;
                 let peer_uid = peer.uid();
                 linux::session(peer, |op, request| dispatch(&db, peer_uid, op, request)).await
             };
-            let (served, result) = tokio::join!(server, linux::request_message(dir.path(), request.clone()));
+            let (served, result) =
+                tokio::join!(server, linux::request_message(dir.path(), request.clone()));
             served?;
             let reply = result?;
             if granted {
                 assert_eq!(reply.code, ResultCode::Ok as i32);
-                assert_eq!(reply.replay.and_then(|m| m.next).map(|e| e.sequence), Some(1));
+                assert_eq!(
+                    reply.replay.and_then(|m| m.next).map(|e| e.sequence),
+                    Some(1)
+                );
             } else {
                 assert_eq!(reply.code, ResultCode::Unavailable as i32);
                 assert!(reply.replay.is_none());
@@ -247,5 +352,4 @@ mod tests {
         db.close().await;
         Ok(())
     }
-
 }

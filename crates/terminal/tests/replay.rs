@@ -6,11 +6,21 @@ fn independent_cursors_and_eviction_report_exact_gaps() {
     let mut r = ReplayBuffer::new(5).unwrap();
     r.append(b"abc").unwrap();
     let a = r.page(0, 2).unwrap();
-    assert_eq!(a.bytes, b"ab"); assert_eq!(a.next, 2);
+    assert_eq!(a.bytes, b"ab");
+    assert_eq!(a.next, 2);
     r.append(b"defg").unwrap();
-    assert_eq!(r.bounds(), ReplayBounds { first: 2, next: 7, retained: 5 });
+    assert_eq!(
+        r.bounds(),
+        ReplayBounds {
+            first: 2,
+            next: 7,
+            retained: 5
+        }
+    );
     let b = r.page(0, 3).unwrap();
-    assert_eq!(b.gap_bytes, 2); assert_eq!(b.bytes, b"cde"); assert_eq!(b.next, 5);
+    assert_eq!(b.gap_bytes, 2);
+    assert_eq!(b.bytes, b"cde");
+    assert_eq!(b.next, 5);
     assert_eq!(r.page(a.next, 5).unwrap().bytes, b"cdefg");
     assert_eq!(r.page(b.next, 5).unwrap().bytes, b"fg");
 }
