@@ -2,6 +2,7 @@
 //! No authentication, credentials, subprocesses, network, or provider APIs.
 //! All observations and reviews must originate from a trusted host.
 pub mod sessions;
+pub mod dispatch;
 use crate::{AccountKey, AccountSnapshot, Billing, Binding, Mode, Negotiated, ThreadBinding};
 use ai_domain::{EvidenceId, RunId, Support};
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,6 +135,7 @@ struct Worker {
     last_evidence: Option<EvidenceId>,
     uncertain: bool,
     maintenance: Option<u64>,
+    dispatch_claimed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -338,7 +340,7 @@ impl Pool {
         self.threads.insert(thread.id().as_str().to_owned(), thread.clone());
         self.workers.insert(worker.id, Worker {
             thread, review, state: State::Starting(start.clone()), last_run: run.clone(),
-            last_sequence: 0, last_evidence: None, uncertain: false, maintenance: None,
+            last_sequence: 0, last_evidence: None, uncertain: false, maintenance: None, dispatch_claimed: false,
         });
         self.seen_runs.insert(run.as_str().to_owned());
         Ok(Admission::Start(start))
@@ -403,7 +405,7 @@ impl Pool {
             Self::quarantine(w, Uncertain::Ambiguous);
             return Ok(());
         }
-        if w.maintenance.is_some() { return Err(Error::State); }
+        if w.maintenance.is_some() || w.dispatch_claimed { return Err(Error::State); }
         let Some(obs) = obs.filter(|o| o.worker == lease.worker && Self::check_observation(w, o)) else {
             Self::quarantine(w, Uncertain::IdentityMismatch);
             return Err(Error::Evidence);
@@ -421,7 +423,7 @@ impl Pool {
         negotiated: &Negotiated) -> Result<(), Error> {
         self.check_maintenance_identity(now, lease, session, account, negotiated)?;
         let w = self.worker_mut(lease.worker)?;
-        if w.maintenance.is_some() { return Err(Error::State); }
+        if w.maintenance.is_some() || w.dispatch_claimed { return Err(Error::State); }
         w.maintenance = Some(instance);
         Ok(())
     }

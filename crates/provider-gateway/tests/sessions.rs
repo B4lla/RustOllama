@@ -202,3 +202,106 @@ fn fork_requires_explicit_cross_project_review(){
     r.cross_project_confirmed=true;b.handoff(&mut p,1,r).unwrap();
     assert!(b.view(&f.2.scope).is_some());assert!(b.view(&g.2.scope).is_some());
 }
+
+use l::dispatch::{CodexDispatch, NativeLink};
+use ai_provider_gateway::codex as c;
+fn dispatch_fixture() -> (l::Pool,s::Book,l::Lease,(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated)) {
+    let f=fixture();let mut p=pool();let (mut b,seg)=book(&mut p,&f);
+    let l::Admission::Start(st)=b.admit(&mut p,1,&seg,run("dispatch-run"),f.1.clone(),&f.2,&f.3,None,true).unwrap()
+        else { panic!("start"); };
+    let lease=ready(&mut p,2,&st,&f);(p,b,lease,f)
+}
+fn connection()->c::ConnectionId{c::ConnectionId::parse("connection").unwrap()}
+fn native_thread()->c::NativeThreadRef{c::NativeThreadRef::parse("native-thread").unwrap()}
+fn native_turn()->c::NativeTurnRef{c::NativeTurnRef::parse("native-turn").unwrap()}
+fn open_dispatch(p:&mut l::Pool,b:&s::Book,lease:&l::Lease,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated))->CodexDispatch{
+    CodexDispatch::open(p,b,2,lease.clone(),c::Session::new(connection(),f.0.clone(),None).unwrap(),None,&f.2,&f.3,f.1.policy_revision).unwrap()
+}
+fn send(d:&mut CodexDispatch,p:&mut l::Pool,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated),op:c::Operation)->c::Ticket{
+    d.send(p,3,op,&f.2,&f.3,f.1.policy_revision,|_|Ok(())).unwrap()
+}
+fn reply(d:&mut CodexDispatch,p:&mut l::Pool,t:&c::Ticket,r:c::Reply){
+    d.reply(p,3,&connection(),c::Incoming::Success(t.id()),r).unwrap();
+}
+fn initialized_dispatch(d:&mut CodexDispatch,p:&mut l::Pool,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated)){
+    let t=send(d,p,f,c::Operation::Initialize);reply(d,p,&t,c::Reply::Initialized);
+    d.initialized(p,3,&f.2,&f.3,f.1.policy_revision,|_|Ok(())).unwrap();
+    let t=send(d,p,f,c::Operation::StartThread);reply(d,p,&t,c::Reply::Thread(native_thread()));
+}
+fn native_link(f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated))->NativeLink{
+    NativeLink{protocol:native_thread(),mapping:s::NativeRef{thread:f.0.id().clone(),native:[21;32],profile:f.1.profile_root,
+        identity:f.1.native_identity,checkpoint:[22;32],history:segment(f).history,evidence:ev("dispatch-native")}}
+}
+fn start_dispatch_turn(d:&mut CodexDispatch,p:&mut l::Pool,b:&mut s::Book,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated)){
+    initialized_dispatch(d,p,f);
+    d.bind_native(p,b,3,native_link(f),&f.2,&f.3,f.1.policy_revision).unwrap();
+    let t=send(d,p,f,c::Operation::StartTurn);reply(d,p,&t,c::Reply::Turn(native_turn()));
+}
+#[test]
+fn dispatch_requires_book_admission_and_exclusive_claim(){
+    let f=fixture();let mut p=pool();let (b,_)=book(&mut p,&f);
+    let st=start(&mut p,1,"other",&f);let lease=ready(&mut p,2,&st,&f);
+    let session=c::Session::new(connection(),f.0.clone(),None).unwrap();
+    assert!(CodexDispatch::open(&mut p,&b,2,lease,session,None,&f.2,&f.3,f.1.policy_revision).is_err());
+    let (mut p,b,lease,f)=dispatch_fixture();let _d=open_dispatch(&mut p,&b,&lease,&f);
+    let session=c::Session::new(connection(),f.0.clone(),None).unwrap();
+    assert!(CodexDispatch::open(&mut p,&b,2,lease.clone(),session,None,&f.2,&f.3,f.1.policy_revision).is_err());
+    assert_eq!(p.finish(2,&lease,l::Outcome::Completed,Some(obs(lease.worker,2,&f.1))),Err(l::Error::State));
+}
+#[test]
+fn dispatch_requires_native_mapping_and_one_turn(){
+    let (mut p,mut b,lease,f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);
+    initialized_dispatch(&mut d,&mut p,&f);
+    assert!(d.send(&mut p,3,c::Operation::StartTurn,&f.2,&f.3,f.1.policy_revision,|_|panic!("unbound send")).is_err());
+    let mut bad=native_link(&f);bad.mapping.profile=[99;32];
+    assert!(d.bind_native(&mut p,&mut b,3,bad,&f.2,&f.3,f.1.policy_revision).is_err());
+    d.bind_native(&mut p,&mut b,3,native_link(&f),&f.2,&f.3,f.1.policy_revision).unwrap();
+    let t=send(&mut d,&mut p,&f,c::Operation::StartTurn);reply(&mut d,&mut p,&t,c::Reply::Turn(native_turn()));
+    d.finish_turn(&mut p,4,&connection(),&native_thread(),&native_turn(),c::Outcome::Completed).unwrap();
+    assert!(d.send(&mut p,4,c::Operation::StartTurn,&f.2,&f.3,f.1.policy_revision,|_|panic!("second turn")).is_err());
+    assert!(d.finish(&mut p,5,obs(lease.worker,2,&f.1)).is_ok());
+    assert!(b.view(&f.2.scope).unwrap().awaiting_checkpoint);
+}
+#[test]
+fn dispatch_failed_write_and_revocation_block_replay(){
+    let (mut p,b,lease,f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);
+    assert!(d.send(&mut p,3,c::Operation::Initialize,&f.2,&f.3,f.1.policy_revision,|_|Err(())).is_err());
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+    assert!(d.send(&mut p,3,c::Operation::Initialize,&f.2,&f.3,f.1.policy_revision,|_|panic!("replay")).is_err());
+    let (mut p,b,lease,mut f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);f.2.state=AccountState::Revoked;
+    assert!(d.send(&mut p,3,c::Operation::Initialize,&f.2,&f.3,f.1.policy_revision,|_|panic!("revoked")).is_err());
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+}
+#[test]
+fn dispatch_wrong_reply_and_unknown_terminal_quarantine(){
+    let (mut p,b,lease,f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);
+    let t=send(&mut d,&mut p,&f,c::Operation::Initialize);
+    assert!(d.reply(&mut p,3,&connection(),c::Incoming::Success(t.id()+1),c::Reply::Initialized).is_err());
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+    let (mut p,mut b,lease,f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);
+    start_dispatch_turn(&mut d,&mut p,&mut b,&f);
+    assert!(d.finish_turn(&mut p,4,&connection(),&native_thread(),&native_turn(),c::Outcome::Unknown).is_err());
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+}
+#[test]
+fn dispatch_interrupt_ack_may_follow_terminal_but_never_replace_it(){
+    let (mut p,mut b,lease,f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);
+    start_dispatch_turn(&mut d,&mut p,&mut b,&f);
+    let t=send(&mut d,&mut p,&f,c::Operation::Interrupt);
+    d.finish_turn(&mut p,3,&connection(),&native_thread(),&native_turn(),c::Outcome::Interrupted).unwrap();
+    assert_eq!(p.views()[0].phase,l::Phase::Running);
+    reply(&mut d,&mut p,&t,c::Reply::InterruptAck);
+    assert!(d.finish(&mut p,4,obs(lease.worker,2,&f.1)).is_ok());
+    let (mut p,mut b,lease,f)=dispatch_fixture();let mut d=open_dispatch(&mut p,&b,&lease,&f);
+    start_dispatch_turn(&mut d,&mut p,&mut b,&f);
+    let t=send(&mut d,&mut p,&f,c::Operation::Interrupt);reply(&mut d,&mut p,&t,c::Reply::InterruptAck);
+    assert!(d.finish(&mut p,4,obs(lease.worker,2,&f.1)).is_err());
+    assert_eq!(p.views()[0].phase,l::Phase::Quarantined);
+}
+#[test]
+fn dispatch_claude_sdk_remains_denied_by_approved_budget(){
+    let mut p=pool();let mut f=inputs("claude","chat","thread",Billing::Api,4,5);f.1.surface=l::Surface::ClaudeSdk;
+    let (mut b,seg)=book(&mut p,&f);
+    assert_eq!(b.admit(&mut p,1,&seg,run("claude-run"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::Budget));
+    assert!(p.views().is_empty());
+}

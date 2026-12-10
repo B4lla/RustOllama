@@ -237,6 +237,7 @@ impl Book{
         Ok(admission)
     }
     pub fn pending_run(&self,thread:&ThreadId)->Option<&PendingRun>{self.runs.get(thread.as_str())}
+    pub(super) fn native_ref(&self, thread: &ThreadId) -> Option<&NativeRef> { self.native.get(thread.as_str()) }
     fn update_history(&mut self,pending:&PendingRun,history:Digest,revision:Digest)->Result<Segment,Error>{
         let mut next=pending.segment.clone();next.history=history;next.workspace_revision=revision;
         self.chats.get_mut(&key(Self::scope(&next))).ok_or(Error::State)?.current=next.clone();

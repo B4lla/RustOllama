@@ -91,6 +91,8 @@ impl Session {
             interrupt_requested: false, last_outcome: None, last_failure: None })
     }
     pub fn phase(&self) -> Phase { self.phase }
+    pub fn thread(&self) -> &ThreadBinding { &self.thread }
+    pub fn connection(&self) -> &ConnectionId { &self.connection }
     pub fn binding(&self) -> &Binding { self.thread.binding() }
     pub fn native_thread(&self) -> Option<&NativeThreadRef> { self.native_thread.as_ref() }
     pub fn native_turn(&self) -> Option<&NativeTurnRef> { self.native_turn.as_ref() }
