@@ -72,3 +72,43 @@ cargo test --locked -p ai-runtime-llamacpp --test distributed
 ## F20 — canal TLS de datos
 
 `rpc_mtls` conecta el relay existente a TLS1.3 mutuo sobre sockets ya autorizados, verifica pins SPKI y ALPN, intercambia digest de scope del worker fence y grant, deriva evidencia por exporter y conserva deadline/revocación. No abre listener ni realiza pairing/PKI/ACL durable. 12 pruebas escritas, no ejecutadas. Ver `docs/rpc-mtls-lab.md`.
+
+## F20 — Coordinador durable e inspección offline
+
+Con `--features rpc-journal`, `Journal::begin` recibe un Spec revisado y
+persiste el estado antes de poder despachar; `Journal::drive` usa el supervisor
+existente y un adaptador de host autorizado. Orden: workers listos, coordinador
+listo, placement observado, generación informada, cleanup por cada nodo.
+`Journal::event` recibe observaciones del host (no directamente de un peer):
+ready, heartbeat, renovación, placement, resultado/calidad, cancelación,
+pérdida/revocación y recibos de ausencia.
+
+- La entrega del adaptador no equivale a readiness ni a liberación. Un Start
+  que falla o queda incierto aborta el lote y solicita stop a todos, sin poner
+  en marcha el siguiente worker. Stop es idempotente y se vuelve a pedir
+  hasta obtener recibos positivos. Una escritura fallida pone el objeto en
+  cuarentena; el propio host debe cercar efectos en vuelo antes de reconciliar.
+- `Journal::recover` nunca reenvía arranques; la ejecución no terminal pasa
+  a cleanup. Usa como base de tiempo al menos `journal.view()?.now` al
+  rearmar el reloj monotónico del host. Un resultado terminal durable se
+  conserva. No usar copias del journal para restaurar autoridad o repetir
+  comandos. Usar un directorio dedicado por ejecución y no quitar su lock.
+- `rpc-journal-inspect` consulta una ejecución detenida sin cambiarla. El
+  coordinador activo devuelve busy. La salida contiene sólo IDs, fase,
+  revisión, estado y presencia de recibos, sin sus digests ni permisos.
+- Unix con directorio privado y almacenamiento local fiable. Límite del
+  archivo: 256 KiB. No hay compatibilidad con ACL Windows ni garantía frente
+  a alteraciones por el propio dueño. No hay proceso, red ni modelo conectado
+  a este adaptador todavía.
+
+```sh
+cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-journal --test rpc_supervisor
+cargo +1.85.1 run --locked -p ai-runtime-llamacpp --features rpc-journal --bin rpc-journal-inspect -- /ruta/al/journal-privado
+```
+
+Nueve pruebas Rust escritas, no ejecutadas; incluye flujo completo con fixtures,
+abandono de lanzamientos tras error, journal bloqueado, inspección inocua,
+corrupción, crash/reopen sin Start y ausencia exacta. La comparación física
+contra baseline local, el arranque supervisado de llama.cpp, enlace seguro
+e identidad/recursos reales siguen pendientes. Ver
+[decisión F20](adr/f20-durable-rpc-coordination.md).

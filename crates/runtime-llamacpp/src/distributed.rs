@@ -11,6 +11,7 @@ pub type Link = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Invalid, Limit, Duplicate, Revision, Placement, Counters, Phase, Incomplete, NotComparable }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum Backend { Cpu, Cuda, Vulkan, Sycl }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cache { Cold, Warm }
@@ -19,10 +20,12 @@ pub enum Outcome { Completed, Interrupted, Failed }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cleanup { Unconfirmed, ConfirmedByHost }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Limits { pub devices: usize, pub ranges: usize, pub links: usize }
 
 /// Digests refer to external evidence, not an asserted upstream version string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Workload {
     pub model: Digest,
     pub runtime_revision: Digest,
@@ -33,6 +36,7 @@ pub struct Workload {
     pub layer_count: u32,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeviceReceipt {
     pub id: Device,
     pub node: Node,
@@ -42,13 +46,16 @@ pub struct DeviceReceipt {
     pub build_evidence: Digest,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct LayerRange { pub start: u32, pub end: u32, pub device: Device }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinkReceipt { pub id: Link, pub remote: Node, pub route_evidence: Digest }
 
 /// Requested split ratios are intentionally absent: this is observed placement.
 /// Ranges are half-open, in effective order, and cover transformer layers only.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Placement {
     pub coordinator: Node,
     pub devices: Vec<DeviceReceipt>,

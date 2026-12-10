@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F20 coordinador durable opt-in: journal Unix con lease y guardas de publicación, driver workers→coordinador→placement→generación informada→cleanup, stop ante lanzamiento incierto, reapertura sin replay y CLI de inspección offline. Ver ADR F20 y documentación de inferencia distribuida.
+- [ ] F20 residual de producto: adaptar lanzamiento/terminación reales, fijar upstream, bind de mTLS y leases/identidad reales; ACL Windows y sincronización durable, paridad de generación, bytes/token y pruebas de fallo sobre dos nodos físicos. No habilitar producto.
+
 - [x] F22 Arc Vulkan/SYCL diagnóstico nativo: build CMake desde checkout limpio/revisión explícita, inventario GGML de backend/type/ID y memoria reportada, matmul F32 single-backend sin scheduler, warmup + 5 repeticiones con inputs distintos, AGP1 estricto, referencia CPU y correlación Intel OS/PCI revisada, lanzador Rust opt-in con hash, límites stdout/stderr, deadline/cancel y reap directo. 11 pruebas Rust escritas, no ejecutadas; sha2 existente.
 - [ ] F22 residual Arc: upstream/API concreta fijada y compilada, drivers/Vulkan SDK/oneAPI, identidad física/OS real y picos compartidos, inferencia GGUF/placement completo, control de árbol y reservas, comparación física, adaptador de producto. Grafo sintético no acredita generación ni compatibilidad Intel.
 

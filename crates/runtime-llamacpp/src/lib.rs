@@ -13,3 +13,6 @@ pub mod rpc_relay;
 pub mod rpc_mtls;
 
 pub mod arc_probe;
+
+#[cfg(feature = "rpc-journal")]
+pub mod rpc_journal;

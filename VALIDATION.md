@@ -38,3 +38,7 @@ Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12
 ## F22 — GGML Arc Vulkan/SYCL diagnóstico
 
 CMake/C++17 y parser Rust AGP1, launcher opt-in arc-lab con SHA-256 y límites. 11 pruebas Rust escritas, no ejecutadas. Consultada API GGML upstream, no checkout/version elegidos ni compilación nativa, drivers, hardware, modelo o ejecución. No se declaran fases aceptadas.
+
+## F20 — Coordinador durable opt-in
+
+Nueve pruebas Rust escritas, no ejecutadas. Sin toolchain Cargo/Rust en el entorno y sin lockfile de producto validado. Cambios revisados estáticamente, manifiesto actualizado para los archivos afectados. Nuevas aristas opcionales a serde y fs2 del workspace y reutilización de sha2. No se inicia llama.cpp ni se valida hardware, red física, Windows o aptitud de producto. Ver `docs/distributed-inference-lab.md`.

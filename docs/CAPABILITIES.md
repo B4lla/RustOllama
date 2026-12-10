@@ -90,6 +90,13 @@ Enumeración de placements estimados contiguos con costes por capa, pools físic
 
 Fuente C++17 opt-in de enumeración CPU/GPU/NPU e inferencia grafo sintético/IR estático f32, medición por repetición y comprobación de dispositivo efectivo, lector OVP1 y CLI Rust: escritos, no compilados ni ejecutados. Sin SDK fijado, identidad física, adapter de producto, calidad o reserva/limpieza real.
 
+## F20 — Coordinación durable experimental
+
+`rpc-journal` integra lifecycle conjunto, commit previo al despacho, stop en
+fallo, recuperación sin replay e inspección offline. Implementación de
+laboratorio Unix; Rust, lanzamiento físico y validación LAN pendientes.
+No confundir con inferencia distribuida habilitada.
+
 ## F20/F20a — lifecycle conjunto
 
 Coordinador offline con arranque por dependencias, identidad de reserva/grant/ruta, fencing, verificación de placement y calidad, expiración, desconexión y recuperación sin replay; requiere cierre positivo de todos los participantes. Código y 16 pruebas escritas, no ejecutadas. Sin adaptador físico, persistencia o autorización de red.

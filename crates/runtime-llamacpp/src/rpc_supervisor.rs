@@ -11,26 +11,32 @@ pub enum Error {Invalid,Limit,Duplicate,Placement,Binding,Stale,Clock,State,Expi
 impl From<distributed::Error> for Error{fn from(e:distributed::Error)->Self{Self::Receipt(e)}}
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct RunId{pub incarnation:u64,pub job:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fence{pub run:RunId,pub node:Node,pub peer_epoch:u64,pub generation:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct DataGrant{
     pub link:Link,pub route_evidence:Digest,pub grant:Digest,
     /// Host must actually enforce a separate authenticated restricted data plane.
     pub isolation_review:Digest,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Participant{
     pub fence:Fence,pub reservation:Digest,pub expires_at:u64,
     pub data:Option<DataGrant>,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Policy{
     pub start_deadline:u64,pub run_deadline:u64,pub heartbeat_ttl:u64,
     pub placement_limits:Limits,pub quality_policy:Digest,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Spec{
     pub id:RunId,pub workload:Workload,
     /// Reviewed requested topology, not an observation of runtime placement.
@@ -70,10 +76,13 @@ impl Spec{
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum Phase{Preparing,StartingWorkers,StartingCoordinator,VerifyingPlacement,Running,Stopping,Terminal}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum NodeState{Reserved,Starting,Ready,Stopping,Uncertain,Absent}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub enum End{Completed,Cancelled,Deadline,LeaseExpired,HeartbeatLost,Disconnected,Revoked,LaunchFailed,PlacementMismatch,Failed,RecoveredUnknown}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Role{Worker,Coordinator}
@@ -95,6 +104,7 @@ pub struct Pulse{pub fence:Fence,pub sequence:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Renewal{pub fence:Fence,pub reservation:Digest,pub data:Option<DataGrant>,pub new_expiry:u64,pub evidence:Digest}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Absence{
     pub fence:Fence,pub reservation:Digest,pub data:Option<DataGrant>,
     /// Positive host observations of no process tree or pending launch, closed
@@ -104,6 +114,7 @@ pub struct Absence{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Quality{pub policy:Digest,pub evidence:Digest,pub accepted:bool}
 #[derive(Debug,Clone,PartialEq,Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct NodeView{
     pub participant:Participant,pub state:NodeState,pub last_pulse:u64,pub sequence:u64,
     pub ready_evidence:Option<Digest>,pub absence:Option<Absence>,
@@ -114,14 +125,21 @@ pub struct View{
     pub placement_evidence:Option<Digest>,pub completion_evidence:Option<Digest>,
 }
 #[derive(Debug,Clone)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Supervisor{
     spec:Spec,phase:Phase,end:Option<End>,now:u64,nodes:BTreeMap<Node,NodeView>,
     placement:Option<Placement>,completion:Option<Digest>,
 }
-/// In-memory checkpoint. Persistence, authenticated encoding and atomic
-/// intent/checkpoint dispatch are host responsibilities and not implemented.
+/// Opaque coordinator state. The independent durable host adapter is behind
+/// the rpc-journal feature; this state by itself does not authorize dispatch.
 #[derive(Debug,Clone)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Checkpoint{inner:Supervisor}
+#[cfg(feature = "rpc-journal")]
+impl Checkpoint {
+    pub(crate) fn saved_now(&self) -> u64 { self.inner.now }
+    pub(crate) fn saved_view(&self) -> View { self.inner.view() }
+}
 impl Supervisor{
     pub fn new(spec:Spec,now:u64)->Result<Self,Error>{
         spec.validate(now)?;
