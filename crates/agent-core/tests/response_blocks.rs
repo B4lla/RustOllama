@@ -99,10 +99,10 @@ fn local_checklist_state_is_not_completion_and_resets_on_revision(){
 fn question_is_broker_owned_and_answered_state_is_not_interactive(){
     let mut h=harness("chat");let q=form(&mut h);let mut s=store();let k=key("q",1);
     assert_eq!(s.attach_question(k.clone(),"q1",&h).unwrap(),b::Receipt::Accepted(k.clone()));
-    assert!(s.question_active(&k,&h).unwrap());
+    assert!(s.question_active(&k,&h,4).unwrap());
     assert_eq!(s.attach_question(key("duplicate",1),"q2",&h),Err(b::Error::Conflict));
     assert_eq!(s.ingest(key("q",2),"overwrite",METRIC,&[],3).unwrap(),b::Receipt::Rejected(b::Error::Question));
-    answer(&mut h,&q);assert!(!s.question_active(&k,&h).unwrap());
+    answer(&mut h,&q);assert!(!s.question_active(&k,&h,4).unwrap());
 }
 #[test]
 fn typed_table_sort_filter_and_missing_values(){
@@ -156,4 +156,71 @@ fn markup_is_inert_plain_fallback_and_never_action(){
     s.ingest(key("text",1),"text",raw,&[],1).unwrap();
     assert!(s.blocks().next().unwrap().fallback.contains("<script>alert(1)</script>"));
     assert_eq!(s.check(&key("text",1),"script",true),Err(b::Error::Schema));
+}
+
+#[test]
+fn stream_assembles_split_utf8_before_publication(){
+    use b::stream::Frame;
+    let mut s=store();let k=key("stream",1);
+    let raw=METRIC.replace("Files","Fichéros");
+    let bytes=raw.as_bytes();let i=bytes.iter().position(|b|*b==0xc3).unwrap()+1;
+    let mut f=Frame::new(k.clone(),"stream-event".into(),1,10).unwrap();
+    f.push(2,0,&bytes[..i]).unwrap();assert_eq!(s.blocks().count(),0);
+    f.push(3,1,&bytes[i..]).unwrap();
+    assert_eq!(f.finish(4,&mut s,&[]).unwrap(),b::Receipt::Accepted(k));
+    assert!(s.blocks().next().unwrap().fallback.contains("Fichéros"));
+}
+#[test]
+fn stream_poison_and_timeout_never_publish_prefix(){
+    use b::stream::Frame;
+    let mut s=store();let mut f=Frame::new(key("bad",1),"bad".into(),1,10).unwrap();
+    f.push(2,0,b"{").unwrap();assert_eq!(f.push(3,2,b"}"),Err(b::Error::Conflict));
+    assert_eq!(f.finish(4,&mut s,&[]).unwrap(),b::Receipt::Rejected(b::Error::Conflict));
+    assert!(s.rejection_text("bad").is_some());
+    let mut f=Frame::new(key("late",1),"late".into(),1,5).unwrap();
+    f.push(2,0,METRIC.as_bytes()).unwrap();
+    assert_eq!(f.finish(5,&mut s,&[]).unwrap(),b::Receipt::Rejected(b::Error::Stale));
+    assert_eq!(s.blocks().count(),0);
+}
+#[test]
+fn block_order_is_creation_order_even_after_update(){
+    let mut s=store();
+    s.ingest(key("z",1),"first",METRIC,&[],1).unwrap();
+    s.ingest(key("a",1),"second",METRIC,&[],1).unwrap();
+    s.ingest(key("z",2),"update",METRIC,&[],2).unwrap();
+    assert_eq!(s.blocks().map(|b|b.key.block.as_str()).collect::<Vec<_>>(),vec!["z","a"]);
+}
+fn insert_graph(s:&mut b::Store,d:b::diagram::Spec)->b::Key{
+    let p=b::Proposal{schema_version:1,provenance:b::Provenance::Proposal,evidence:vec![],body:b::Body::Diagram(d)};
+    let k=key("graph",1);s.ingest(k.clone(),"graph",&serde_json::to_string(&p).unwrap(),&[],1).unwrap();k
+}
+#[test]
+fn static_svg_escapes_all_markup_and_keeps_provenance(){
+    let mut s=store();let mut d=diagram();
+    d.nodes[0].label="<script> & \"text\"".into();
+    d.edges[0].label=Some("</text><image href='remote'>".into());
+    let k=insert_graph(&mut s,d);let svg=s.diagram_svg(&k).unwrap();
+    assert!(svg.starts_with("<svg xmlns="));assert!(svg.contains("proposal diagram"));
+    assert!(svg.contains("&lt;script&gt;"));assert!(svg.contains("&amp;"));
+    assert!(!svg.contains("<script"));assert!(!svg.contains("<image"));assert!(!svg.contains("<foreignObject"));
+    assert_eq!(s.diagram_svg(&key("graph",2)),Err(b::Error::Stale));
+}
+#[test]
+fn diagram_source_is_revision_bound_not_a_filesystem_grant(){
+    use b::diagram::{SourceRef,SourceState};
+    let mut s=store();let k=insert_graph(&mut s,diagram());
+    let mut link=SourceRef{key:k.clone(),body:s.blocks().next().unwrap().fingerprint,node:"a".into(),
+        root:"root".into(),relative:"src/main.rs".into(),file_sha256:[7;32],start_line:1,end_line:4,evidence:EvidenceId::parse("src-review").unwrap()};
+    assert_eq!(s.source(&k,&link,R,Some([7;32]),false),Err(b::Error::Scope));
+    assert_eq!(s.source(&k,&link,R,Some([7;32]),true),Ok(SourceState::Current));
+    assert_eq!(s.source(&k,&link,[9;32],Some([7;32]),true),Ok(SourceState::Stale));
+    assert_eq!(s.source(&k,&link,R,None,true),Ok(SourceState::Unknown));
+    link.relative="../outside".into();assert_eq!(s.source(&k,&link,R,Some([7;32]),true),Err(b::Error::Reference));
+}
+#[test]
+fn question_projection_expires_without_displaying_an_active_form(){
+    let mut h=harness("chat");form(&mut h);let mut s=store();let k=key("q",1);
+    s.attach_question(k.clone(),"q",&h).unwrap();
+    assert!(s.question_active(&k,&h,4).unwrap());
+    assert!(!s.question_active(&k,&h,33).unwrap());
 }

@@ -2,6 +2,7 @@
 //! Host assigns identity, reviews evidence and resolves question state.
 //! No HTML renderer, network, filesystem, grant, or executable action.
 pub mod diagram;
+pub mod stream;
 use crate::{questions,Harness,Revision,tools::digest};
 use ai_domain::{EvidenceId,RunId};
 use ai_tool_broker::Scope;
@@ -232,13 +233,14 @@ struct Seen{key:Key,input:Revision,receipt:Receipt}
 pub struct Store{
     context:Context,blocks:BTreeMap<String,Block>,seen:BTreeMap<String,Seen>,
     events:Vec<Event>,bytes:usize,checks:BTreeMap<String,BTreeSet<String>>,
+    order:Vec<String>,
 }
 impl Store{
     pub fn new(context:Context)->Result<Self,Error>{
         if context.scope.conversation.is_none()||context.turn==0||!valid(context.workspace_revision){return Err(Error::Scope);}
-        Ok(Self{context,blocks:BTreeMap::new(),seen:BTreeMap::new(),events:Vec::new(),bytes:0,checks:BTreeMap::new()})
+        Ok(Self{context,blocks:BTreeMap::new(),seen:BTreeMap::new(),events:Vec::new(),bytes:0,checks:BTreeMap::new(),order:Vec::new()})
     }
-    pub fn blocks(&self)->impl Iterator<Item=&Block>{self.blocks.values()}
+    pub fn blocks(&self)->impl Iterator<Item=&Block>{self.order.iter().filter_map(|id|self.blocks.get(id))}
     pub fn events(&self)->&[Event]{&self.events}
     fn check_key(&self,k:&Key)->Result<(),Error>{
         if k.context!=self.context||!id(&k.block)||k.revision==0{return Err(Error::Scope);}Ok(())
@@ -274,6 +276,7 @@ impl Store{
                     self.push(EventKind::Rejected,&key,Some(Error::Capacity));Receipt::Rejected(Error::Capacity)
                 }else{
                     let update=self.blocks.contains_key(&key.block);
+                    if !update{self.order.push(key.block.clone());}
                     self.push(if update{EventKind::Updated}else{EventKind::Created},&key,None);
                     self.push(EventKind::Validated,&key,None);
                     self.checks.remove(&key.block);self.bytes=next;self.blocks.insert(key.block.clone(),b);
@@ -307,6 +310,38 @@ impl Store{
         })();
         Ok(self.record(event,key,input,result))
     }
+    /// Transport failures carry only a constant reason, never raw bytes.
+    pub(crate) fn reject_frame(&mut self,key:Key,event:&str,input:Revision,error:Error)->Result<Receipt,Error>{
+        if let Some(r)=self.preflight(&key,event,input)?{return Ok(r);}
+        Ok(self.record(event,key,input,Err(error)))
+    }
+    pub fn rejection_text(&self,event:&str)->Option<&'static str>{
+        match &self.seen.get(event)?.receipt{
+            Receipt::Rejected(_)=>Some("Structured response unavailable; the previous valid content, if any, is unchanged."),
+            _=>None,
+        }
+    }
+    pub fn diagram_svg(&self,key:&Key)->Result<String,Error>{
+        self.check_key(key)?;
+        let b=self.blocks.get(&key.block).filter(|b|b.key==*key).ok_or(Error::Stale)?;
+        let Content::Visual(Body::Diagram(d))=&b.content else{return Err(Error::Schema);};
+        d.svg(b.provenance.label())
+    }
+    /// Trusted host supplies the exact reviewed source binding and live
+    /// authorization; this function never opens a file.
+    pub fn source(&self,key:&Key,link:&diagram::SourceRef,current:Revision,observed_file:Option<Revision>,
+        authorized:bool)->Result<diagram::SourceState,Error>{
+        self.check_key(key)?;
+        let b=self.blocks.get(&key.block).filter(|b|b.key==*key).ok_or(Error::Stale)?;
+        let Content::Visual(Body::Diagram(d))=&b.content else{return Err(Error::Schema);};
+        if !authorized{return Err(Error::Scope);}
+        if link.key!=*key||link.body!=b.fingerprint||!d.nodes.iter().any(|n|n.id==link.node){return Err(Error::Reference);}
+        link.validate()?;
+        Ok(if current!=key.context.workspace_revision||observed_file.is_some_and(|h|h!=link.file_sha256){
+            diagram::SourceState::Stale
+        }else if observed_file.is_none(){diagram::SourceState::Unknown}
+        else{diagram::SourceState::Current})
+    }
     /// Questions originate exclusively from the existing broker. Model
     /// JSON cannot create a question block or invoke an answer callback.
     pub fn attach_question(&mut self,key:Key,event:&str,harness:&Harness)->Result<Receipt,Error>{
@@ -328,11 +363,12 @@ impl Store{
     }
     /// A native view resolves the live broker state, never cached answers.
     /// An expired/answered/stale question is not an interactive request.
-    pub fn question_active(&self,key:&Key,h:&Harness)->Result<bool,Error>{
+    pub fn question_active(&self,key:&Key,h:&Harness,elapsed_ms:u64)->Result<bool,Error>{
         self.check_key(key)?;
         let block=self.blocks.get(&key.block).filter(|b|b.key==*key).ok_or(Error::Stale)?;
         let Content::Question{key:q,..}=&block.content else{return Err(Error::Question);};
-        Ok(h.question().is_some_and(|(r,status,_,_)|&r.key==q&&status==questions::Status::Pending))
+        Ok(h.question().is_some_and(|(r,status,_,_)|&r.key==q&&status==questions::Status::Pending
+            &&elapsed_ms>=r.created_ms&&elapsed_ms<r.expires_ms))
     }
     /// Local presentation state only. It never certifies completion of a
     /// task, modifies a tool policy or inserts a user/model message.
