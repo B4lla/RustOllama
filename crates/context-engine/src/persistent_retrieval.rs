@@ -7,7 +7,7 @@ use sha2::{Digest,Sha256};
 use sqlx::{Connection,SqliteConnection,Transaction,Sqlite};
 use std::{collections::{BTreeMap,BTreeSet},ops::Range};
 
-pub const CONTRACT_VERSION:u16=1;
+pub const CONTRACT_VERSION:u16=2;
 const SCHEMA:&str=include_str!("fts_schema.sql");
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Invalid,Denied,Stale,Capacity,Cancelled,Sql,Integrity,Unsupported,Retrieval(retrieval::Error) }
@@ -57,10 +57,46 @@ impl Selection{
     pub fn revision(&self)->u64{self.revision}
     pub fn ordering(&self)->Ordering{self.ordering}
 }
+/// Private, parser-produced metadata. SQL-only builds can reopen and read it
+/// without loading the grammars. Grammar IDs record candidate versions.
+struct SyntaxData{grammar:&'static str,partial:bool,symbols:Vec<StoredSymbol>}
+struct StoredSymbol{name:String,kind:&'static str,bytes:Range<usize>,lines:(usize,usize),columns:(usize,usize),hash:Hash}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct SymbolHit{hit:Hit,name:String,kind:String,grammar:String,partial:bool}
+impl SymbolHit{
+    pub fn hit(&self)->&Hit{&self.hit}
+    pub fn name(&self)->&str{&self.name}
+    pub fn kind(&self)->&str{&self.kind}
+    pub fn grammar(&self)->&str{&self.grammar}
+    pub fn partial(&self)->bool{self.partial}
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum SymbolMatch{Exact,Prefix}
+#[derive(Debug)]
+pub struct SymbolSelection{scope:Scope,binding:Hash,revision:u64,hits:Vec<SymbolHit>,bytes:usize,omitted:usize}
+impl SymbolSelection{
+    pub fn hits(&self)->&[SymbolHit]{&self.hits}
+    pub fn revision(&self)->u64{self.revision}
+    pub fn bytes(&self)->usize{self.bytes}
+    pub fn omitted(&self)->usize{self.omitted}
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum CombinedHit{Symbol(usize),Text(usize)}
+#[derive(Debug)]
+pub struct CombinedSelection{symbols:SymbolSelection,text:Selection,order:Vec<CombinedHit>,bytes:usize,omitted:usize,redundant:usize}
+impl CombinedSelection{
+    pub fn order(&self)->&[CombinedHit]{&self.order}
+    pub fn symbol(&self,i:usize)->Option<&SymbolHit>{if self.order.contains(&CombinedHit::Symbol(i)){self.symbols.hits.get(i)}else{None}}
+    pub fn text(&self,i:usize)->Option<&Hit>{if self.order.contains(&CombinedHit::Text(i)){self.text.hits.get(i)}else{None}}
+    pub fn bytes(&self)->usize{self.bytes}
+    pub fn omitted(&self)->usize{self.omitted}
+    pub fn redundant(&self)->usize{self.redundant}
+    pub fn revision(&self)->u64{self.text.revision}
+}
 pub struct IndexDb{conn:SqliteConnection,scope:Scope,limits:Limits,binding:Hash}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
 fn binding(scope:&Scope,l:Limits)->Hash{
-    let mut h=Sha256::new();field(&mut h,b"f09-fts5-v1");
+    let mut h=Sha256::new();field(&mut h,b"f09-fts5-v2");
     for id in [scope.owner.as_str(),scope.workspace.as_str(),scope.project.as_ref().map_or("",|p|p.as_str()),scope.conversation.as_str()]{field(&mut h,id.as_bytes());}
     for n in [l.source_bytes,l.index_bytes,l.chunk_bytes,l.chunk_lines,l.sources,l.chunks]{h.update((n as u64).to_le_bytes());}
     h.finalize().into()
@@ -76,7 +112,7 @@ fn grant(scope:&Scope,g:&Grant<'_>)->Result<()>{
 async fn revision(tx:&mut Tx<'_>,binding:Hash)->Result<u64>{
     let row:Option<(i64,Vec<u8>,i64)>=sqlx::query_as("SELECT version,binding,revision FROM f09_meta WHERE id=1").fetch_optional(&mut **tx).await?;
     let (version,b,r)=row.ok_or(Error::Integrity)?;
-    if version!=1{return Err(Error::Unsupported);}
+    if version!=2{return Err(Error::Unsupported);}
     if hash(b)?!=binding{return Err(Error::Denied);}
     u64::try_from(r).map_err(|_|Error::Integrity)
 }
@@ -102,6 +138,8 @@ async fn get(tx:&mut Tx<'_>,label:&Label)->Result<Option<(Reference,usize,i64)>>
         .bind(label.as_str()).fetch_optional(&mut **tx).await?.map(decode).transpose()
 }
 async fn erase(tx:&mut Tx<'_>,label:&Label)->Result<()>{
+    sqlx::query("DELETE FROM f09_symbol WHERE label=?").bind(label.as_str()).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM f09_syntax WHERE label=?").bind(label.as_str()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM f09_fts WHERE rowid IN (SELECT id FROM f09_chunk WHERE label=?)").bind(label.as_str()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM f09_chunk WHERE label=?").bind(label.as_str()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM f09_source WHERE label=?").bind(label.as_str()).execute(&mut **tx).await?;Ok(())
@@ -123,7 +161,7 @@ impl IndexDb{
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").fetch_one(&mut *tx).await?;
         if n!=0{return Err(Error::Invalid);}
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO f09_meta(id,version,binding,revision) VALUES(1,1,?,0)").bind(b.as_slice()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO f09_meta(id,version,binding,revision) VALUES(1,2,?,0)").bind(b.as_slice()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(Self{conn,scope,limits,binding:b})
     }
@@ -145,7 +183,45 @@ impl IndexDb{
     /// Source, chunks, FTS postings and revision commit together. No automatic
     /// retry on an uncertain SQL error. Cancellation before commit rolls back.
     pub async fn replace(&mut self,g:&Grant<'_>,expected:u64,previous:Option<&Reference>,text:&str,
-        chunking:Chunking,mut cancelled:impl FnMut()->bool)->Result<u64>{
+        chunking:Chunking,cancelled:impl FnMut()->bool)->Result<u64>{
+        self.replace_inner(g,expected,previous,text,chunking,None,cancelled).await
+    }
+    /// Parse and persist lexical chunks and syntactic declarations together.
+    /// Full file reparse, no LSP or semantic inference. Partial trees are
+    /// explicitly labelled. No parsing for document/OCR derivatives.
+    #[cfg(feature="syntax-lab")]
+    pub async fn replace_structured(&mut self,g:&Grant<'_>,expected:u64,previous:Option<&Reference>,text:&str,
+        chunking:Chunking,limits:crate::structural_retrieval::Limits,mut cancelled:impl FnMut()->bool)->Result<u64>{
+        use crate::structural_retrieval as s;
+        grant(&self.scope,g)?;
+        if g.reference.original!=g.reference.indexed||g.reference.provenance!=[0;32]{return Err(Error::Unsupported);}
+        if text.len()>self.limits.source_bytes{return Err(Error::Capacity);}
+        let sg=s::Grant{scope:&self.scope,source:&g.reference.indexed,admission:g.admission};
+        let convert=|e|match e{
+            s::Error::Denied=>Error::Denied,s::Error::Stale=>Error::Stale,s::Error::Capacity=>Error::Capacity,
+            s::Error::Cancelled=>Error::Cancelled,s::Error::Unsupported=>Error::Unsupported,_=>Error::Invalid,
+        };
+        let analysis=s::analyze(&self.scope,&g.reference.indexed,&sg,text,limits,&mut cancelled).map_err(convert)?;
+        let grammar=match analysis.language(){
+            s::Language::Rust=>"rust@0.24.2",s::Language::Python=>"python@0.25.0",
+            s::Language::JavaScript=>"javascript@0.25.0",s::Language::TypeScript=>"typescript@0.23.2",s::Language::Tsx=>"tsx@0.23.2",
+        };
+        let mut symbols=Vec::new();
+        for sym in analysis.symbols(&sg).map_err(convert)?{
+            let kind=match sym.kind(){
+                s::Kind::Function=>"function",s::Kind::Method=>"method",s::Kind::Class=>"class",s::Kind::Struct=>"struct",
+                s::Kind::Enum=>"enum",s::Kind::Trait=>"trait",s::Kind::Interface=>"interface",s::Kind::Type=>"type",
+                s::Kind::Module=>"module",s::Kind::Constant=>"constant",s::Kind::Variable=>"variable",
+            };
+            let bytes=sym.bytes();
+            let body=text.get(bytes.clone()).ok_or(Error::Integrity)?;
+            symbols.push(StoredSymbol{name:sym.name().to_owned(),kind,bytes,lines:sym.lines(),columns:sym.columns(),hash:content_hash(body.as_bytes())});
+        }
+        let data=SyntaxData{grammar,partial:analysis.partial(),symbols};
+        self.replace_inner(g,expected,previous,text,chunking,Some(data),cancelled).await
+    }
+    async fn replace_inner(&mut self,g:&Grant<'_>,expected:u64,previous:Option<&Reference>,text:&str,
+        chunking:Chunking,syntax:Option<SyntaxData>,mut cancelled:impl FnMut()->bool)->Result<u64>{
         grant(&self.scope,g)?;
         let r=g.reference;
         if text.len()>self.limits.source_bytes{return Err(Error::Capacity);}
@@ -157,13 +233,17 @@ impl IndexDb{
         expect_revision(&mut tx,self.binding,expected).await?;
         let old=get(&mut tx,&r.indexed.label).await?;
         if old.as_ref().map(|(r,_,_)|r)!=previous{return Err(Error::Stale);}
-        if old.as_ref().is_some_and(|(o,b,m)|o==r&&*b==text.len()&&*m==mode(chunking)){tx.commit().await?;return Ok(expected);}
+        if syntax.is_none()&&old.as_ref().is_some_and(|(o,b,m)|o==r&&*b==text.len()&&*m==mode(chunking)){tx.commit().await?;return Ok(expected);}
         let (sources,bytes):(i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(bytes),0) FROM f09_source WHERE label<>?")
             .bind(r.indexed.label.as_str()).fetch_one(&mut *tx).await?;
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM f09_chunk WHERE label<>?").bind(r.indexed.label.as_str()).fetch_one(&mut *tx).await?;
         if size(sources)? >= self.limits.sources
             || size(bytes)?.checked_add(text.len()).is_none_or(|n|n>self.limits.index_bytes)
             || size(count)?.checked_add(chunks.len()).is_none_or(|n|n>self.limits.chunks){return Err(Error::Capacity);}
+        if let Some(data)=&syntax{
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM f09_symbol WHERE label<>?").bind(r.indexed.label.as_str()).fetch_one(&mut *tx).await?;
+            if size(count)?.checked_add(data.symbols.len()).is_none_or(|n|n>self.limits.chunks){return Err(Error::Capacity);}
+        }
         erase(&mut tx,&r.indexed.label).await?;
         sqlx::query("INSERT INTO f09_source(label,hash,original_label,original_hash,provenance,bytes,chunking) VALUES(?,?,?,?,?,?,?)")
             .bind(r.indexed.label.as_str()).bind(r.indexed.hash.as_slice()).bind(r.original.label.as_str())
@@ -176,6 +256,17 @@ impl IndexDb{
                 .bind(r.indexed.label.as_str()).bind(num(b.start)?).bind(num(b.end)?).bind(num(l)?).bind(num(h)?)
                 .bind(num(c1)?).bind(num(c2)?).bind(digest.as_slice()).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO f09_fts(rowid,body) VALUES(?,?)").bind(row.last_insert_rowid()).bind(part).execute(&mut *tx).await?;
+        }
+        if let Some(data)=syntax{
+            sqlx::query("INSERT INTO f09_syntax(label,grammar,partial) VALUES(?,?,?)")
+                .bind(r.indexed.label.as_str()).bind(data.grammar).bind(i64::from(data.partial)).execute(&mut *tx).await?;
+            for sym in data.symbols{
+                if cancelled(){return Err(Error::Cancelled);}
+                sqlx::query("INSERT INTO f09_symbol(label,name,kind,start_byte,end_byte,first_line,last_line,first_column,end_column,hash) VALUES(?,?,?,?,?,?,?,?,?,?)")
+                    .bind(r.indexed.label.as_str()).bind(sym.name).bind(sym.kind).bind(num(sym.bytes.start)?).bind(num(sym.bytes.end)?)
+                    .bind(num(sym.lines.0)?).bind(num(sym.lines.1)?).bind(num(sym.columns.0)?).bind(num(sym.columns.1)?)
+                    .bind(sym.hash.as_slice()).execute(&mut *tx).await?;
+            }
         }
         if cancelled(){return Err(Error::Cancelled);}
         let next=bump(&mut tx,expected).await?;tx.commit().await?;Ok(next)
@@ -193,6 +284,106 @@ impl IndexDb{
         }
         for r in refs{erase(&mut tx,&r.indexed.label).await?;}
         let next=bump(&mut tx,expected).await?;tx.commit().await?;Ok(next)
+    }
+    /// Withdraw every indexed derivative of an exact original snapshot in one
+    /// transaction. A newer hash at the same original label is not removed.
+    /// Trusted host operation, not a permission from the reference itself.
+    pub async fn withdraw_original(&mut self,scope:&Scope,expected:u64,original:&SourceRef)->Result<(u64,usize)>{
+        if scope!=&self.scope{return Err(Error::Denied);}
+        let mut tx=self.conn.begin().await?;expect_revision(&mut tx,self.binding,expected).await?;
+        let rows:Vec<String>=sqlx::query_scalar("SELECT label FROM f09_source WHERE original_label=? AND original_hash=? ORDER BY label LIMIT ?")
+            .bind(original.label.as_str()).bind(original.hash.as_slice()).bind(num(self.limits.sources+1)?).fetch_all(&mut *tx).await?;
+        if rows.len()>self.limits.sources{return Err(Error::Integrity);}
+        if rows.is_empty(){tx.commit().await?;return Ok((expected,0));}
+        for label in &rows{erase(&mut tx,&Label::parse(label).map_err(|_|Error::Integrity)?).await?;}
+        let next=bump(&mut tx,expected).await?;tx.commit().await?;Ok((next,rows.len()))
+    }
+    /// Exact or prefix symbol search. No SQL wildcard syntax, no semantic
+    /// ranking. Every returned declaration is bound to the granted source.
+    pub async fn search_symbols(&mut self,scope:&Scope,expected:u64,allowed:&[Grant<'_>],folder:Option<&Label>,
+        query:&str,mode:SymbolMatch,budget:QueryBudget,mut cancelled:impl FnMut()->bool)->Result<SymbolSelection>{
+        if scope!=&self.scope{return Err(Error::Denied);}
+        budget.validate(self.limits).map_err(Error::Retrieval)?;
+        if query.is_empty()||query.len()>256||query.chars().any(char::is_control){return Err(Error::Invalid);}
+        if allowed.len()>self.limits.sources{return Err(Error::Capacity);}
+        let mut tx=self.conn.begin().await?;expect_revision(&mut tx,self.binding,expected).await?;
+        let mut refs=BTreeMap::new();
+        for g in allowed{
+            if cancelled(){return Err(Error::Cancelled);}
+            grant(scope,g)?;
+            if refs.insert(&g.reference.indexed.label,g.reference).is_some(){return Err(Error::Invalid);}
+            if get(&mut tx,&g.reference.indexed.label).await?.as_ref().map(|(r,_,_)|r)!=Some(g.reference){return Err(Error::Stale);}
+        }
+        let total:i64=sqlx::query_scalar("SELECT count(*) FROM f09_symbol").fetch_one(&mut *tx).await?;
+        if size(total)?>self.limits.chunks{return Err(Error::Integrity);}
+        let mut result=SymbolSelection{scope:scope.clone(),binding:self.binding,revision:expected,hits:Vec::new(),bytes:0,omitted:0};
+        type Row=(String,String,i64,i64,i64,i64,i64,i64,Vec<u8>,String,i64);
+        let sql="SELECT y.name,y.kind,y.start_byte,y.end_byte,y.first_line,y.last_line,y.first_column,y.end_column,y.hash,s.grammar,s.partial FROM f09_symbol y JOIN f09_syntax s ON s.label=y.label WHERE y.label=? AND ((?=0 AND y.name=? COLLATE BINARY) OR (?=1 AND substr(y.name,1,length(?))=? COLLATE BINARY)) ORDER BY y.start_byte,y.end_byte,y.name,y.kind LIMIT ?";
+        let prefix=match mode{SymbolMatch::Exact=>0_i64,SymbolMatch::Prefix=>1_i64};
+        for(label,r)in refs{
+            if cancelled(){return Err(Error::Cancelled);}
+            if folder.is_some_and(|f|!label.as_str().strip_prefix(f.as_str()).is_some_and(|s|s.starts_with('/'))){continue;}
+            let rows:Vec<Row>=sqlx::query_as(sql).bind(label.as_str()).bind(prefix).bind(query).bind(prefix).bind(query).bind(query)
+                .bind(num(self.limits.chunks+1)?).fetch_all(&mut *tx).await?;
+            for(name,kind,start,end,first,last,c1,c2,digest,grammar,partial)in rows{
+                if cancelled(){return Err(Error::Cancelled);}
+                let bytes=size(start)?..size(end)?;
+                if bytes.is_empty()||bytes.end>self.limits.source_bytes||first<1||last<first||c1<1||c2<1||!matches!(partial,0|1){return Err(Error::Integrity);}
+                if result.hits.len()>=budget.chunks||bytes.len()>budget.bytes-result.bytes{result.omitted+=1;continue;}
+                result.bytes+=bytes.len();
+                result.hits.push(SymbolHit{hit:Hit{reference:r.clone(),bytes,lines:(size(first)?,size(last)?),columns:(size(c1)?,size(c2)?),hash:hash(digest)?},name,kind,grammar,partial:partial==1});
+            }
+        }
+        if cancelled(){return Err(Error::Cancelled);}
+        tx.commit().await?;Ok(result)
+    }
+    pub async fn materialize_symbol<'a>(&mut self,scope:&Scope,g:&Grant<'_>,selection:&SymbolSelection,hit_index:usize,
+        current:&'a str,max_bytes:usize)->Result<&'a str>{
+        if scope!=&self.scope||&selection.scope!=scope{return Err(Error::Denied);}
+        grant(scope,g)?;
+        if selection.binding!=self.binding{return Err(Error::Stale);}
+        let symbol=selection.hits.get(hit_index).ok_or(Error::Invalid)?;let hit=&symbol.hit;
+        if g.reference!=&hit.reference{return Err(Error::Denied);}
+        if max_bytes==0||hit.bytes.len()>max_bytes||current.len()>self.limits.source_bytes{return Err(Error::Capacity);}
+        if content_hash(current.as_bytes())!=hit.reference.indexed.hash{return Err(Error::Stale);}
+        let mut tx=self.conn.begin().await?;expect_revision(&mut tx,self.binding,selection.revision).await?;
+        if get(&mut tx,&hit.reference.indexed.label).await?.as_ref().map(|(r,_,_)|r)!=Some(&hit.reference){return Err(Error::Stale);}
+        let row:Option<(i64,i64,i64,i64,Vec<u8>,String,i64)>=sqlx::query_as("SELECT y.first_line,y.last_line,y.first_column,y.end_column,y.hash,s.grammar,s.partial FROM f09_symbol y JOIN f09_syntax s ON s.label=y.label WHERE y.label=? AND y.start_byte=? AND y.end_byte=? AND y.name=? AND y.kind=?")
+            .bind(hit.reference.indexed.label.as_str()).bind(num(hit.bytes.start)?).bind(num(hit.bytes.end)?).bind(&symbol.name).bind(&symbol.kind).fetch_optional(&mut *tx).await?;
+        let(l,h,c1,c2,d,grammar,partial)=row.ok_or(Error::Stale)?;
+        if(size(l)?,size(h)?)!=hit.lines||(size(c1)?,size(c2)?)!=hit.columns||hash(d)?!=hit.hash||grammar!=symbol.grammar||partial!=i64::from(symbol.partial){return Err(Error::Stale);}
+        let part=current.get(hit.bytes.clone()).ok_or(Error::Integrity)?;
+        if content_hash(part.as_bytes())!=hit.hash{return Err(Error::Integrity);}
+        tx.commit().await?;Ok(part)
+    }
+    /// Combine syntactic declarations and lexical FTS matches at the same
+    /// revision. Symbols first; suppress lexical chunks fully contained in
+    /// selected symbols, retaining partial overlaps. No embedding claim.
+    pub async fn search_combined(&mut self,scope:&Scope,expected:u64,allowed:&[Grant<'_>],folder:Option<&Label>,
+        symbol_query:&str,symbol_mode:SymbolMatch,text_query:&str,budget:QueryBudget,mut cancelled:impl FnMut()->bool)->Result<CombinedSelection>{
+        budget.validate(self.limits).map_err(Error::Retrieval)?;
+        let symbols=self.search_symbols(scope,expected,allowed,folder,symbol_query,symbol_mode,budget,&mut cancelled).await?;
+        let text=self.search(scope,expected,allowed,folder,text_query,budget,&mut cancelled).await?;
+        let mut order=Vec::new();let mut bytes=0;let mut omitted=symbols.omitted+text.omitted;let mut redundant=0;
+        for(i,s)in symbols.hits.iter().enumerate(){
+            if cancelled(){return Err(Error::Cancelled);}
+            bytes+=s.hit.bytes.len();order.push(CombinedHit::Symbol(i));
+        }
+        for(i,h)in text.hits.iter().enumerate(){
+            if cancelled(){return Err(Error::Cancelled);}
+            if symbols.hits.iter().any(|s|s.hit.reference==h.reference&&s.hit.bytes.start<=h.bytes.start&&s.hit.bytes.end>=h.bytes.end){redundant+=1;continue;}
+            if order.len()>=budget.chunks||h.bytes.len()>budget.bytes-bytes{omitted+=1;continue;}
+            bytes+=h.bytes.len();order.push(CombinedHit::Text(i));
+        }
+        if cancelled(){return Err(Error::Cancelled);}
+        if self.revision(scope).await?!=expected{return Err(Error::Stale);}
+        Ok(CombinedSelection{symbols,text,order,bytes,omitted,redundant})
+    }
+    pub async fn materialize_combined<'a>(&mut self,scope:&Scope,g:&Grant<'_>,selection:&CombinedSelection,index:usize,current:&'a str,max_bytes:usize)->Result<&'a str>{
+        match selection.order.get(index).ok_or(Error::Invalid)?{
+            CombinedHit::Symbol(i)=>self.materialize_symbol(scope,g,&selection.symbols,*i,current,max_bytes).await,
+            CombinedHit::Text(i)=>self.materialize(scope,g,&selection.text,*i,current,max_bytes).await,
+        }
     }
     /// Recheck every supplied grant and scope. BM25 is used only if the
     /// query covers the entire authorized indexed corpus without a folder
@@ -272,7 +463,8 @@ impl IndexDb{
         if scope!=&self.scope{return Err(Error::Denied);}
         let mut tx=self.conn.begin().await?;expect_revision(&mut tx,self.binding,expected).await?;
         let bad:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM f09_chunk c LEFT JOIN f09_fts f ON f.rowid=c.id WHERE f.rowid IS NULL)+(SELECT count(*) FROM f09_fts f LEFT JOIN f09_chunk c ON c.id=f.rowid WHERE c.id IS NULL)+(SELECT count(*) FROM f09_chunk c LEFT JOIN f09_source s ON s.label=c.label WHERE s.label IS NULL OR c.end_byte>s.bytes)").fetch_one(&mut *tx).await?;
-        if bad!=0{return Err(Error::Integrity);}
+        let syntax_bad:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM f09_syntax y LEFT JOIN f09_source s ON s.label=y.label WHERE s.label IS NULL)+(SELECT count(*) FROM f09_symbol y LEFT JOIN f09_syntax t ON t.label=y.label LEFT JOIN f09_source s ON s.label=y.label WHERE t.label IS NULL OR s.label IS NULL OR y.end_byte>s.bytes)").fetch_one(&mut *tx).await?;
+        if bad!=0||syntax_bad!=0{return Err(Error::Integrity);}
         sqlx::query("INSERT INTO f09_fts(f09_fts) VALUES('integrity-check')").execute(&mut *tx).await?;
         tx.commit().await?;Ok(())
     }

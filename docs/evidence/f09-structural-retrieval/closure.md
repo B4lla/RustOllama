@@ -15,3 +15,5 @@ cargo test --locked -p ai-context-engine --all-features
 cargo clippy --locked -p ai-context-engine --all-targets --all-features -- -D warnings
 ```
 Once pruebas escritas, no ejecutadas; corpus de lenguajes y errores, MSRV/ABI, compilador C, CPU/memoria, watcher real y 10k ficheros pendientes. No declarar fase cerrada.
+
+La persistencia de símbolos y la selección combinada se amplían en `docs/evidence/f09-combined-retrieval/closure.md`. No se ha implementado fragmentación FTS por AST ni watcher OS.

@@ -16,3 +16,5 @@ cargo clippy --locked -p ai-context-engine --all-targets --features image-lab,do
 Siete pruebas escritas, no ejecutadas; incluye reapertura de fichero temporal, rollback, permisos, lineage, presupuesto y revisión. Revisar SQLx/SQLite, corpus, límites físicos y errores de commit antes de integración. No declarar F09 cerrada.
 
 El catálogo Tree-sitter y plan de reconciliación se desarrollan en `docs/evidence/f09-structural-retrieval/closure.md`; no hay aún escritura coordinada del catálogo y FTS5.
+
+La caché dedicada evoluciona al esquema 2 en `docs/evidence/f09-combined-retrieval/closure.md`; requiere reconstrucción explícita de v1, no migración de la DB autoritativa.
