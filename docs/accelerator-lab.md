@@ -53,3 +53,7 @@ cargo test --locked -p ai-runtime --test accelerator
 ## F22 — artefactos compilados
 
 `ai-runtime::artifact_cache` permite importar y leer blobs opacos con clave compilador/opciones/dispositivo/runtime/driver/config/fuente/conversión/precisión, hash, scope/nodo, cuota y staging. No usa APIs export/import de OpenVINO, no certifica que un blob sea ejecutable ni lo carga en el SDK. Ver `docs/runtime-artifact-cache-lab.md`. Sin ejecución o integración con CAS/supervisor.
+
+## F22 — GGML Arc Vulkan/SYCL
+
+`native/ggml-arc-probe` compila una variante CPU/Vulkan/SYCL desde checkout local revisado; inventario estático, selección exacta por backend/name/runtime ID, matmul F32 de un único backend sin scheduler, y 6 ejecuciones con input distinto. `ai-runtime-llamacpp::arc_probe` lee AGP1 y comprueba referencia analítica y CPU; `arc-probe` opt-in verifica hash del helper, controla proceso directo, timeout/cancelación y output. No prueba dispositivo Intel por nombre; requiere correlación OS/PCI revisada. Sin generación GGUF, SDK/driver/upstream elegido, integración F21 o prueba física. Ver `native/ggml-arc-probe/README.md`.

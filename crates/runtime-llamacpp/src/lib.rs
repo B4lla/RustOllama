@@ -11,3 +11,5 @@ pub mod rpc_relay;
 
 #[cfg(feature = "rpc-mtls")]
 pub mod rpc_mtls;
+
+pub mod arc_probe;

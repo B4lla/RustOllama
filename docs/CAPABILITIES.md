@@ -105,3 +105,7 @@ Puente async binario acotado y conexiones loopback con stream externo autenticad
 ## F19a/F20 — mTLS de datos
 
 Implementación opt-in TLS1.3 mutuo, CA privada, pin SPKI, ALPN, binding de grant/fence, exporter, issuer en memoria, revocación/deadline y relay exacto. 12 pruebas escritas no ejecutadas. Sin pairing/PKI durable, apertura listener, firewall, identidad proceso ni validación física.
+
+## F22 — Arc Vulkan/SYCL diagnóstico
+
+Helper GGML direct backend inventario/matmul F32, AGP1, verificación numérica/CPU, correlación externa de identidad Intel y launcher de un solo uso con límites. 11 pruebas escritas no ejecutadas. Sin generación GGUF, identidad física, mediciones, SDK validado ni supervisor de producto.

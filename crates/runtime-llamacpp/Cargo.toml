@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = []
 rpc-mtls = ["dep:rustls", "dep:tokio-rustls", "dep:sha2"]
+arc-lab = ["dep:sha2"]
 
 [dependencies]
 ai-gguf-format = { path = "../gguf-format" }
@@ -29,6 +30,11 @@ rcgen = { version = "=0.13.3", default-features = false, features = ["ring", "cr
 [[bin]]
 name = "llama-probe"
 path = "src/main.rs"
+
+[[bin]]
+name = "arc-probe"
+path = "src/bin/arc-probe.rs"
+required-features = ["arc-lab"]
 
 [lints]
 workspace = true

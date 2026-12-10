@@ -620,3 +620,7 @@ D157/D161/D164/D165 avanzan parcialmente con data pump async, conexión loopback
 ## F19a/F20 — TLS dedicado
 
 D151/D157/D161/D165 avanzan parcialmente con TLS1.3, rustls 0.23.48 (candidato estable consultado 2026-12-10), tokio-rustls 0.26.6, provider ring explícito, rcgen 0.13.3 dev-only compatible candidato con MSRV workspace. Versiones fijadas para laboratorio opt-in, no auditadas ni resueltas; revisar transitivas/MSRV/advisories/licencias antes de ejecución. SPKI SHA-256, CA privada, nombre, ALPN y pin exacto, binding digest y exporter, issuer acotado en memoria. No CA/vault/pairing/CRL durable, ni autenticación de ruta/NIC o autorización durable; caps 4096 admissions, 30s handshake, 8 certs/64KiB son defensivos. TLS no certifica seguridad de RPC upstream ni ausencia física. D151/D157/D161/D165 abiertas, A1–A5 sin cambio.
+
+## F22 — Arc direct backend
+
+D178/D179/D182/D184 parcialmente avanzados: helper GGML C++17 y CMake con variante CPU/Vulkan/SYCL y revisión explícita; no fijar commit sin inspección/validación. Matmul F32 sintética y repetida (1 warmup/5 medidas), parser y correlación externa Intel PCI, lanzamiento Rust aislado. Caps defensivos 32 devices, 256KiB stdout, 1MiB stderr, 600s, 1GiB binario, tolerancia analítica 0 por launcher. No implica compatibilidad de modelo, rendimiento real o memoria reservable. SDK/build, licencia, hash de dependencias, identidad OS/driver, control de árbol y reserva física, modelo/placement y métricas pendientes. D178–D186 siguen abiertos.

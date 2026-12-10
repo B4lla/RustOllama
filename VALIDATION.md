@@ -34,3 +34,7 @@ Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12
 ## F19a/F20 — túnel mTLS opt-in
 
 12 pruebas nuevas escritas, no ejecutadas, incluyendo handshake TLS real sobre duplex, certificados efímeros y roundtrip con sockets loopback y relay. Fuente Rustls TLS1.3/ALPN/SPKI/exporter y anti-replay en memoria; no compilación, resolución lockfile, CI, auditoría de dependencias, certificados reales, mTLS físico, firewall ni aceptación. Opt-in rpc-mtls.
+
+## F22 — GGML Arc Vulkan/SYCL diagnóstico
+
+CMake/C++17 y parser Rust AGP1, launcher opt-in arc-lab con SHA-256 y límites. 11 pruebas Rust escritas, no ejecutadas. Consultada API GGML upstream, no checkout/version elegidos ni compilación nativa, drivers, hardware, modelo o ejecución. No se declaran fases aceptadas.
