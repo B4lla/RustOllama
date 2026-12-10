@@ -3,6 +3,8 @@
 //! approvals. No listener, discovery, CA issuance, gRPC or runtime activation.
 //! Call on a dedicated worker: TLS and CAS file IO are blocking.
 mod ledger;
+#[cfg(feature="cas-replication-cli")]
+pub mod operator;
 mod tls;
 pub use ledger::{GrantLedger,Grant,GrantSpec,Role,TransferState,DestinationObservation,DestinationReview,UncertainGrant,UncertainPage};
 pub use tls::TlsIdentity;

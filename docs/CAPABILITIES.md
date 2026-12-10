@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Operador LAN CAS (lab opt-in) | CLI de grant/approve/send/receive/review; modelos/manifiestos, mTLS existente | 3 Rust escritas, no ejecutadas; sin pairing, adjuntos, servicio ni prueba física |
 | Consumidores GC y restore F03 (lab) | CLI de cuarentena/purga explícita y restore cifrado full/delta con revisión y broker OS | 4 Rust escritas, no ejecutadas; sin cutover, ACL validada, autoridad distribuida ni secure erase |
 | Operaciones CAS de archivos (lab) | Preview/import/export verificado, CLI y cuota de pico local | 4 Rust escritas, no ejecutadas; sin reserva física, auth o producto |
 | Binding local F16 (lab Linux) | UID/dev/inode de ambos DB, sidecar durable y rechazo de sustitución | 2 Rust escritas, no ejecutadas; no autenticidad ni rebind |

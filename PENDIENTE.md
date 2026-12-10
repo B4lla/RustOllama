@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03/F19 (ADR-095): operador LAN one-shot de modelos/manifiestos, identidad, grant, aprobación independiente, preflight, listener/dial exactos, mTLS y reconciliación local. Tres pruebas escritas, no ejecutadas.
+- [ ] Transferencia general: política específica de namespaces no-modelo, provisión/identidad y lease autenticado de producto, autoridad distribuida y validación física; sin ampliar permisos de ADR-086.
+
 - [x] F03 (ADR-094): CLI de retiro/mark/prepare/review/quarantine/restore/purge/cancel de GC local; consumidor daemon de restore cifrado full/delta con broker OS, digest y guard de tombstones. Cuatro pruebas escritas, no ejecutadas. Configuración de backups diarios ya disponible ADR-082–084. Sin integración producto, autostart ni reserva física.
 
 - [x] F03 (ADR-093): preview/import/export de archivos generales, comprobación de hash y revisión, no overwrite, cuota de pico, CLI opt-in y cuatro pruebas escritas (una Unix-only), no ejecutadas. Objetivos locales de hash/dedup/cuota implementados; F03 producto sigue abierto.
