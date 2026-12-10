@@ -24,12 +24,10 @@ pub struct Reference {
 impl Reference {
     pub fn direct(source:SourceRef)->Self{Self{original:source.clone(),indexed:source,provenance:[0;32]}}
     pub fn document(d:&crate::document_attachments::Derivative)->Self{
-        use crate::document_attachments::{Location,Method};
-        let mut h=Sha256::new();h.update(b"f09-document-provenance-v1");
-        match d.location{Location::Page(n)=>{h.update([1]);h.update(n.to_le_bytes());},Location::Image=>h.update([2])}
-        h.update([match d.extractor.method{Method::PdfText=>1,Method::Ocr=>2,Method::Caption=>3}]);
-        h.update(d.extractor.executable_hash);h.update(d.extractor.configuration_hash);
-        Self{indexed:d.reference.clone(),original:d.original.clone(),provenance:h.finalize().into()}
+        Self{indexed:d.reference.clone(),original:d.original.clone(),provenance:crate::attachment_context::document_provenance(d)}
+    }
+    pub fn text(l:&crate::text_attachments::Lineage)->Self{
+        Self{indexed:l.derivative.clone(),original:l.original.clone(),provenance:crate::attachment_context::text_provenance(l)}
     }
     fn valid(&self)->bool{self.provenance!=[0;32]||self.original==self.indexed}
 }
@@ -98,6 +96,8 @@ mod embeddings;
 #[cfg(feature="embedding-lab")]
 pub use embeddings::{Candidate,Missing,Write,SemanticSelection,HybridSelection,HybridHit};
 mod reconcile;
+mod attachments;
+pub use attachments::AttachmentError;
 pub use reconcile::{Snapshot,Scan,IndexMode,Applied};
 pub struct IndexDb{conn:SqliteConnection,scope:Scope,limits:Limits,binding:Hash}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}

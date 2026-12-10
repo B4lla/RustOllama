@@ -621,3 +621,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F09 ciclo de indexación
 
 - D69/D71: namespace reservado, escaneo completo por cobertura y fence cooperativo del host para aplicar caché en una transacción. Resolver mapping PreferenceScope/WorkspaceSnapshot/uid y autoridad efectiva CAS/daemon tras integración PR #1; no interpretar ausencia en lectura fallida como retirada. Ver `docs/evidence/f09-index-cycle/closure.md`.
+
+### F09 OCR local y contexto
+
+- D68–D74: candidatos manuales pdftocairo/Tesseract, eng/spa LSTM fijado por hash, staging de host y approvals separados. Resolver versiones, licencias, aislamiento OS/dependencias dinámicas, ACL y cuota/retención antes de uso no confiable. Item de contexto LocalOnly con tokens Unknown; renderer, captioning y autorización efectiva pendientes. Ver `docs/evidence/f09-ocr-context/closure.md`.

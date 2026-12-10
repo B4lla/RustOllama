@@ -9,6 +9,9 @@ pub mod policy;
 pub mod retrieval;
 pub mod text_attachments;
 pub mod document_attachments;
+pub mod attachment_context;
+#[cfg(feature = "ocr-lab")]
+pub mod ocr_extractor;
 pub mod index_reconcile;
 #[cfg(feature = "embedding-lab")]
 pub mod embedding_vectors;

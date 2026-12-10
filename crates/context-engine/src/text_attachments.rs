@@ -68,6 +68,13 @@ impl TextAttachment {
         authorize(g, &self.scope, self.revision, &self.lineage.original)?;
         Ok(&self.lineage)
     }
+    /// Full exact decoded UTF-8 bytes, under explicit cap and live grant.
+    pub fn verified_text(&self,g:&Grant<'_>,max_bytes:usize)->Result<&str,Error>{
+        self.lineage(g)?;
+        if max_bytes==0||max_bytes>MAX_OUTPUT{return Err(Error::Invalid);}
+        if self.text.len()>max_bytes{return Err(Error::Capacity);}
+        Ok(&self.text)
+    }
     /// Index only after the host revalidates the original grant. The caller
     /// must keep the original->derivative mapping and revoke/remove on changes.
     /// index_revision is independent of the external workspace revision.
