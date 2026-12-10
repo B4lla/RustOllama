@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-091): ejecutable Linux opt-in separado, init/status/receipts/drain/resolve, lease cooperante y rutas privadas, lectura scheduler read-only y sink local notify-send acotado. Tres pruebas escritas, no ejecutadas.
+- [ ] F16 host: Windows nativo, autoridad/IPC de producto, retención, autenticidad, exclusión de child huérfano y validación física D-Bus/ACL/crash; integración del daemon principal sigue gated.
+
 - [x] F16 (ADR-090): inspección de cursor, recibos finalizados paginados y drenado por evento acotado a prefijo fijo, parada ante cancelación/ausencia de efecto/incertidumbre. Dos pruebas escritas, no ejecutadas.
 
 - [x] F16 (ADR-089): journal SQLite separado de notificaciones, anclas de generación, cursor durable, intent previo al sink, recuperación sin replay, estados aceptado/no efecto/revisión y límite de 4096 lotes. Cuatro pruebas escritas, no ejecutadas.
