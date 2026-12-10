@@ -25,7 +25,7 @@ const MAX_TTL_MS: u64 = 60_000;
 pub enum Error { Io, Busy, Path, Integrity, Limit, Stale, State, Review, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Status { Enrolling, Ready, InUse, Revoked, Uncertain, LoggingOut, LoggedOut }
+pub enum Status { Enrolling, Ready, InUse, Parked, Revoked, Uncertain, LoggingOut, LoggedOut }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key { owner: String, provider: String, account: String }
@@ -62,6 +62,24 @@ impl From<&Profile> for View {
             identity: p.identity, generation: p.generation, status: p.status, held: p.hold.is_some() }
     }
 }
+/// Opaque identity of a retained child, not an OS handle or a grant.
+/// The connection digest is derived from the host's internal connection ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParkIdentity {
+    pub worker_epoch: Digest,
+    pub worker_id: u64,
+    pub connection: Digest,
+}
+impl ParkIdentity {
+    pub fn from_connection(worker: crate::lifecycle::WorkerId, connection: &ConnectionId) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"rust-ai/codex-retained-connection/v1");
+        h.update(connection.as_str().as_bytes());
+        Self { worker_epoch: worker.epoch, worker_id: worker.id, connection: h.finalize().into() }
+    }
+    fn valid(self) -> bool { nonzero(self.worker_epoch) && self.worker_id != 0 && nonzero(self.connection) }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
@@ -73,6 +91,9 @@ enum Change {
     Release { key: Key, generation: u64, run: String },
     AcquireScoped { key: Key, generation: u64, run: String, claim: Claim },
     ReleaseCheckpoint { key: Key, generation: u64, run: String, saved: Saved },
+    ParkCheckpoint { key: Key, generation: u64, run: String, saved: Saved, child: ParkIdentity },
+    ReacquireParked { key: Key, generation: u64, previous_run: String, run: String, claim: Claim, child: ParkIdentity },
+    ReleaseParked { key: Key, generation: u64, run: String, child: ParkIdentity },
     Revoke { key: Key, generation: u64 },
     Fence { key: Key, generation: u64 },
     Reconcile { key: Key, generation: u64, logged_out: bool },
@@ -95,6 +116,7 @@ struct State {
     runs: BTreeSet<String>,
     scoped: BTreeMap<Key, Claim>,
     checkpoints: BTreeMap<(Key,String), Saved>,
+    parked: BTreeMap<Key, ParkIdentity>,
     sequence: u64,
     now: u64,
 }
@@ -109,7 +131,8 @@ impl State {
             | Change::Release { key, .. } | Change::Revoke { key, .. } | Change::Fence { key, .. }
             | Change::Reconcile { key, .. } | Change::BeginLogout { key, .. }
             | Change::FinishLogout { key, .. } | Change::AcquireScoped { key, .. }
-            | Change::ReleaseCheckpoint { key, .. } => key,
+            | Change::ReleaseCheckpoint { key, .. } | Change::ParkCheckpoint { key, .. }
+            | Change::ReacquireParked { key, .. } | Change::ReleaseParked { key, .. } => key,
         };
         if !key.valid() { return Err(Error::Integrity); }
         match &e.change {
@@ -173,7 +196,14 @@ impl State {
                 p.status=Status::InUse;p.hold=Some(run.clone());self.runs.insert(run.clone());
                 self.scoped.insert(key.clone(),claim.clone());
             },
-            Change::ReleaseCheckpoint { generation, run, saved, .. } => {
+            Change::ReleaseCheckpoint { generation, run, saved, .. }
+            | Change::ParkCheckpoint { generation, run, saved, .. } => {
+                let child = match &e.change {
+                    Change::ParkCheckpoint { child, .. } => Some(*child),
+                    _ => None,
+                };
+                if child.is_some_and(|c| !c.valid() || self.parked.values().any(|old| *old == c))
+                    || self.parked.contains_key(key) { return Err(Error::Review); }
                 let p=self.profiles.get_mut(key).ok_or(Error::State)?;
                 let claim=self.scoped.get(key).ok_or(Error::State)?;
                 if p.generation!=*generation||p.status!=Status::InUse||p.hold.as_ref()!=Some(run)
@@ -194,7 +224,39 @@ impl State {
                 self.evidence.insert(saved.terminal_evidence.clone());
                 self.evidence.insert(saved.checkpoint_evidence.clone());
                 self.checkpoints.insert(index,saved.clone());self.scoped.remove(key);
-                p.status=Status::Ready;p.hold=None;
+                if let Some(child) = child {
+                    self.parked.insert(key.clone(), child);
+                    p.status = Status::Parked; // keep the previous run's exclusive hold
+                } else {
+                    p.status=Status::Ready;p.hold=None;
+                }
+            },
+            Change::ReacquireParked { generation, previous_run, run, claim, child, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                let saved = self.checkpoints.get(&(key.clone(), claim.stamp.thread.clone())).ok_or(Error::Stale)?;
+                if p.generation != *generation || p.status != Status::Parked
+                    || p.hold.as_ref() != Some(previous_run) || self.parked.get(key) != Some(child)
+                    || self.scoped.contains_key(key) || !valid_id(run) || self.runs.contains(run)
+                    || saved.run != *previous_run || saved.stamp != claim.stamp
+                    || claim.previous != Some(saved.checkpoint) || saved.profile_generation != *generation
+                    || saved.profile != p.profile || Some(saved.identity) != p.identity
+                    || saved.release != p.release || saved.stamp.policy != p.policy {
+                    return Err(Error::Stale);
+                }
+                self.parked.remove(key);
+                self.scoped.insert(key.clone(), claim.clone());
+                self.runs.insert(run.clone());
+                p.status = Status::InUse;
+                p.hold = Some(run.clone());
+            },
+            Change::ReleaseParked { generation, run, child, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                if p.generation != *generation || p.status != Status::Parked
+                    || p.hold.as_ref() != Some(run) || self.parked.get(key) != Some(child)
+                    || self.scoped.contains_key(key) { return Err(Error::Stale); }
+                self.parked.remove(key);
+                p.status = Status::Ready;
+                p.hold = None;
             },
             Change::Revoke { generation, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
@@ -207,7 +269,7 @@ impl State {
             Change::Fence { generation, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
                 if p.generation != *generation || p.hold.is_none()
-                    || !matches!(p.status, Status::Enrolling | Status::InUse) {
+                    || !matches!(p.status, Status::Enrolling | Status::InUse | Status::Parked) {
                     return Err(Error::State);
                 }
                 p.status = Status::Uncertain;
@@ -242,6 +304,7 @@ impl State {
                 p.status = if *logged_out { Status::LoggedOut } else { Status::Revoked };
                 p.hold = None;
                 self.scoped.remove(key);
+                self.parked.remove(key);
             },
         }
         self.evidence.insert(e.evidence.clone());
@@ -269,6 +332,8 @@ pub struct Journal {
     tail: Digest,
     length: u64,
     poisoned: bool,
+    // Never reconstruct live process ownership from disk after restart.
+    live_parks: BTreeMap<Key, ParkIdentity>,
 }
 impl Journal {
     /// Explicit initialization only, never overwrite. The host must persist
@@ -285,7 +350,7 @@ impl Journal {
         let tail = hash(&header);
         file.write_all(&header).and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.sync_all()).map_err(|_| Error::Uncertain)?;
-        Ok(Self { file, state: State::default(), tail, length: header.len() as u64 + 1, poisoned: false })
+        Ok(Self { file, state: State::default(), tail, length: header.len() as u64 + 1, poisoned: false, live_parks: BTreeMap::new() })
     }
     pub fn open(path: &Path, expected_journal: Digest) -> Result<Self, Error> {
         verify_path(path)?;
@@ -314,7 +379,7 @@ impl Journal {
             tail = r.checksum;
         }
         file.seek(SeekFrom::End(0)).map_err(|_| Error::Io)?;
-        Ok(Self { file, state, tail, length: bytes.len() as u64, poisoned: false })
+        Ok(Self { file, state, tail, length: bytes.len() as u64, poisoned: false, live_parks: BTreeMap::new() })
     }
     fn healthy(&self) -> Result<(), Error> { if self.poisoned { Err(Error::Uncertain) } else { Ok(()) } }
     fn append(&mut self, now: u64, evidence: &EvidenceId, change: Change) -> Result<(), Error> {
@@ -453,18 +518,78 @@ impl Journal {
     pub fn release_checkpointed(&mut self,now:u64,anchor:Anchor,review:&ReleaseReview,book:&Book,thread:&ThreadId)->Result<Anchor,Error>{
         if self.anchor()?!=anchor{return Err(Error::Stale);}
         if !review.exit_verified||!review.effects_resolved||!review.checkpoint_verified{return Err(Error::Review);}
-        self.check_run(&review.account,review.generation,&review.run)?;
-        let c=book.completed_checkpoint(thread,&review.run).ok_or(Error::Review)?;
-        let key=Key::from(&review.account);
+        let (key, saved) = self.saved_checkpoint(&review.account, review.generation, &review.run, book, thread)?;
+        self.append(now,&review.evidence,Change::ReleaseCheckpoint{key,generation:review.generation,run:review.run.as_str().into(),saved})?;
+        self.anchor()
+    }
+
+    fn saved_checkpoint(&self, account: &AccountKey, generation: u64, run: &RunId,
+        book: &Book, thread: &ThreadId) -> Result<(Key, Saved), Error> {
+        self.check_run(account, generation, run)?;
+        let c=book.completed_checkpoint(thread,run).ok_or(Error::Review)?;
+        let key=Key::from(account);
         let p=self.state.profiles.get(&key).ok_or(Error::State)?;
         let claim=self.state.scoped.get(&key).ok_or(Error::State)?;
-        if c.segment.thread.binding().selection().account!=review.account
+        if &c.segment.thread.binding().selection().account!=account
             ||Stamp::from_segment(&c.pending.segment).as_ref()!=Some(&claim.stamp)
             ||c.native.thread!=*thread||c.native.history!=c.segment.history{return Err(Error::Review);}
-        let saved=Saved{stamp:Stamp::from_segment(&c.segment).ok_or(Error::Review)?,profile_generation:review.generation,
+        let saved=Saved{stamp:Stamp::from_segment(&c.segment).ok_or(Error::Review)?,profile_generation:generation,
             profile:c.native.profile,identity:c.native.identity,release:p.release,native:c.native.native,checkpoint:c.native.checkpoint,
-            run:review.run.as_str().into(),mapping_evidence:c.native.evidence.as_str().into(),terminal_evidence:c.terminal.as_str().into(),checkpoint_evidence:c.evidence.as_str().into()};
-        self.append(now,&review.evidence,Change::ReleaseCheckpoint{key,generation:review.generation,run:review.run.as_str().into(),saved})?;
+            run:run.as_str().into(),mapping_evidence:c.native.evidence.as_str().into(),terminal_evidence:c.terminal.as_str().into(),checkpoint_evidence:c.evidence.as_str().into()};
+        Ok((key, saved))
+    }
+
+    /// Save a completed checkpoint without releasing physical ownership.
+    /// The caller must verify the live child and publish the returned anchor
+    /// before admitting any subsequent provider effect.
+    pub fn park_checkpointed(&mut self, now: u64, anchor: Anchor, review: &ParkReview,
+        book: &Book, thread: &ThreadId) -> Result<Anchor, Error> {
+        if self.anchor()? != anchor || !review.current(now) { return Err(Error::Review); }
+        let (key, saved) = self.saved_checkpoint(&review.account, review.generation, &review.run, book, thread)?;
+        self.append(now, &review.evidence, Change::ParkCheckpoint {
+            key: key.clone(), generation: review.generation, run: review.run.as_str().into(),
+            saved, child: review.child,
+        })?;
+        self.live_parks.insert(key, review.child);
+        self.anchor()
+    }
+
+    /// Reacquire only a child parked by this live journal instance. Reopen
+    /// restores the hold but never permits reattachment to an orphan.
+    pub fn reacquire_parked(&mut self, now: u64, anchor: Anchor, selection: &SelectionReview,
+        review: &ParkReview, segment: &Segment, checkpoint: Digest,
+    ) -> Result<Anchor, Error> {
+        if self.anchor()? != anchor || !review.current(now)
+            || selection.snapshot.key != review.account || selection.generation != review.generation
+            || selection.evidence == review.evidence { return Err(Error::Review); }
+        let key = self.check_selection(now, selection)?;
+        let stamp = Stamp::from_segment(segment).ok_or(Error::Review)?;
+        let selected = segment.thread.binding().selection();
+        if selected.account != selection.snapshot.key || selected.scope != selection.scope
+            || stamp.policy != selection.policy || self.live_parks.get(&key) != Some(&review.child)
+            || self.state.evidence.contains(review.evidence.as_str()) { return Err(Error::Review); }
+        self.append(now, &selection.evidence, Change::ReacquireParked {
+            key: key.clone(), generation: selection.generation, previous_run: review.run.as_str().into(),
+            run: selection.run.as_str().into(), claim: Claim { stamp, previous: Some(checkpoint) },
+            child: review.child,
+        })?;
+        self.live_parks.remove(&key);
+        self.anchor()
+    }
+
+    /// Explicit recovery after actual exit. Works after restart, but only
+    /// with independent cleanup and registry evidence; never a timer.
+    pub fn release_parked(&mut self, now: u64, anchor: Anchor, review: &ParkExitReview) -> Result<Anchor, Error> {
+        if self.anchor()? != anchor || review.observed_ms > now || now >= review.expires_ms
+            || review.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS
+            || !review.exit_verified || !review.effects_resolved || !review.registry_verified
+            || !review.checkpoint_verified || !review.confirmed { return Err(Error::Review); }
+        let key = Key::from(&review.account);
+        self.append(now, &review.evidence, Change::ReleaseParked {
+            key: key.clone(), generation: review.generation, run: review.run.as_str().into(),
+            child: review.child,
+        })?;
+        self.live_parks.remove(&key);
         self.anchor()
     }
     /// Caller stores this head in an independently protected monotonic
@@ -626,6 +751,29 @@ impl ActiveScope {
     }
 }
 
+/// Independent review of the still-live retained child and its idle state.
+pub struct ParkReview {
+    pub account: AccountKey, pub generation: u64, pub run: RunId,
+    pub child: ParkIdentity, pub evidence: EvidenceId,
+    pub observed_ms: u64, pub expires_ms: u64,
+    pub idle_verified: bool, pub exclusive_child_verified: bool,
+    pub effects_resolved: bool, pub checkpoint_verified: bool, pub registry_verified: bool,
+}
+impl ParkReview {
+    fn current(&self, now: u64) -> bool {
+        self.child.valid() && self.observed_ms <= now && now < self.expires_ms
+            && self.expires_ms.saturating_sub(self.observed_ms) <= MAX_TTL_MS
+            && self.idle_verified && self.exclusive_child_verified && self.effects_resolved
+            && self.checkpoint_verified && self.registry_verified
+    }
+}
+pub struct ParkExitReview {
+    pub account: AccountKey, pub generation: u64, pub run: RunId,
+    pub child: ParkIdentity, pub evidence: EvidenceId,
+    pub observed_ms: u64, pub expires_ms: u64,
+    pub confirmed: bool, pub exit_verified: bool, pub effects_resolved: bool,
+    pub registry_verified: bool, pub checkpoint_verified: bool,
+}
 pub struct SelectionReview {
     pub snapshot: AccountSnapshot, pub scope: Scope, pub generation: u64,
     pub profile: Digest, pub identity: Digest, pub release: Digest, pub policy: Digest,
@@ -872,6 +1020,65 @@ mod tests {
         assert_eq!(journal.anchor().unwrap(), next);
         assert_eq!(journal.view(&account).unwrap().unwrap().status, Status::Uncertain);
         assert!(journal.check_run(&account, 1, &lease.run).is_err());
+    }
+    #[test]
+    fn parked_checkpoint_retains_hold_and_cannot_reattach_after_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("profiles.log");
+        let account = key("a");
+        let k = Key::from(&account);
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut j, &account);
+        let claim = Claim { stamp: stamp(), previous: None };
+        let child = ParkIdentity { worker_epoch: [1;32], worker_id: 1, connection: [2;32] };
+        j.append(3, &ev("acquire"), Change::AcquireScoped { key: k.clone(), generation: 1,
+            run: "run".into(), claim }).unwrap();
+        j.append(4, &ev("park"), Change::ParkCheckpoint { key: k.clone(), generation: 1,
+            run: "run".into(), saved: saved(), child }).unwrap();
+        assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Parked);
+        assert!(j.view(&account).unwrap().unwrap().held);
+        assert!(j.check_run(&account, 1, &RunId::parse("run").unwrap()).is_err());
+        let next = Claim { stamp: stamp(), previous: Some([11;32]) };
+        assert!(j.append(5, &ev("other"), Change::AcquireScoped { key: k.clone(), generation: 1,
+            run: "next".into(), claim: next.clone() }).is_err());
+        j.live_parks.insert(k.clone(), child);
+        let anchor = j.anchor().unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        assert_eq!(j.anchor().unwrap(), anchor);
+        assert!(j.live_parks.is_empty());
+        assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Parked);
+        let mut review = ParkExitReview { account: account.clone(), generation: 1,
+            run: RunId::parse("run").unwrap(), child, evidence: ev("cleanup"), observed_ms: 5,
+            expires_ms: 20, confirmed: true, exit_verified: false, effects_resolved: true,
+            registry_verified: true, checkpoint_verified: true };
+        assert!(j.release_parked(5, anchor, &review).is_err());
+        review.exit_verified = true;
+        let new_anchor = j.release_parked(5, anchor, &review).unwrap();
+        assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Ready);
+        assert!(j.checkpoint_view(new_anchor, &account, &ThreadId::parse("thread").unwrap()).unwrap().is_some());
+        assert!(j.release_parked(6, new_anchor, &review).is_err());
+    }
+    #[test]
+    fn parked_transition_requires_exact_child_checkpoint_and_new_run() {
+        let d = tempfile::tempdir().unwrap();
+        let mut j = Journal::create(&d.path().join("profiles.log"), [9;32]).unwrap();
+        let account = key("a"); let k = Key::from(&account);
+        registered(&mut j, &account);
+        let child = ParkIdentity { worker_epoch: [1;32], worker_id: 1, connection: [2;32] };
+        j.append(3, &ev("acquire"), Change::AcquireScoped { key: k.clone(), generation: 1,
+            run: "run".into(), claim: Claim { stamp: stamp(), previous: None } }).unwrap();
+        j.append(4, &ev("park"), Change::ParkCheckpoint { key: k.clone(), generation: 1,
+            run: "run".into(), saved: saved(), child }).unwrap();
+        let transition = |run: &str, child, previous| Change::ReacquireParked { key: k.clone(), generation: 1,
+            previous_run: "run".into(), run: run.into(), claim: Claim { stamp: stamp(), previous }, child };
+        assert!(j.append(5, &ev("bad"), transition("run", child, Some([11;32]))).is_err());
+        assert!(j.append(5, &ev("bad"), transition("next", child, Some([99;32]))).is_err());
+        let mut other = child; other.worker_id += 1;
+        assert!(j.append(5, &ev("bad"), transition("next", other, Some([11;32]))).is_err());
+        j.append(5, &ev("next"), transition("next", child, Some([11;32]))).unwrap();
+        assert!(j.check_run(&account, 1, &RunId::parse("next").unwrap()).is_ok());
+        assert!(j.check_run(&account, 1, &RunId::parse("run").unwrap()).is_err());
     }
     #[test]
     fn no_replay_of_released_run_or_evidence() {

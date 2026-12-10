@@ -108,6 +108,16 @@ impl Process {
 
     pub fn is_parked(&self) -> bool { self.parked.is_some() && !self.closed }
 
+    /// In-process identity for the durable journal transition. Not proof
+    /// of idle state or containment; the host must verify both separately.
+    pub fn parked_identity(&mut self) -> Result<crate::codex::profile_journal::ParkIdentity, Error> {
+        let parked = self.parked.as_ref().ok_or(Error::State)?;
+        if self.closed || self.interrupted_io || self.connection.as_ref() != Some(parked.session.connection())
+            || !matches!(self.child.try_wait(), Ok(None)) { return Err(Error::Disconnected); }
+        Ok(crate::codex::profile_journal::ParkIdentity::from_connection(
+            parked.previous.worker, parked.session.connection()))
+    }
+
     /// The caller supplies independent terminal/idle and checkpoint evidence.
     /// No session is retained until BOTH Pool::finish and Book::checkpoint
     /// succeed. If checkpoint fails after the worker became idle, fence it.
