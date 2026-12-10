@@ -36,3 +36,15 @@ cierre antes de abrir y espera del arranque. El workflow F05 repite
 los contratos y smokes con Windows y Ubuntu.
 Sin UI, hardware del usuario, cancelación de I/O en curso, aislamiento
 ni terminación de árboles. Comandos en [terminal-lab](docs/terminal-lab.md).
+
+## F05 — Celdas ANSI de sólo lectura
+
+Rust 1.85.1 / Linux: modo base, `pty-lab`, `vt-lab`, Clippy estricto y
+build del crate. Cinco contratos nuevos de visualización: continuidad
+de UTF-8/SGR, pausa oculta y pérdida, scrollback y pantalla alternativa,
+controles de host inertes y geometría. El smoke opt-in usa una PTY
+real y verifica un token rojo y la salida final del hijo. El árbol
+Cargo de `vt-lab` usa vte sin `std`, con almacenamiento OSC acotado.
+Cargo.lock sólo añade vt100, vte, unicode-width y arrayvec, sin
+actualizar dependencias existentes. Véase [terminal-lab](docs/terminal-lab.md)
+para los comandos; no se certifica el panel ni el aislamiento.

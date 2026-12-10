@@ -602,3 +602,9 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 D40–D46: candidato portable-pty =0.9.0 opt-in, revisar dependencias y Windows/Linux. PTY manual con ejecución absoluta confirmada por review, argv/CWD/hash/tamaño/capacidad, env_clear y TERM=dumb Unix; no shell por defecto, no autoridad de agente. Lector dedicado, view raw con ring máximo 1 MiB, página 64 KiB, input 16 KiB, tamaños 1..512, sin persistencia ni emulador; gaps explícitos. Métodos nativos y drop bloqueantes en worker host, no deadline físico, ETX no garantiza señal, stop directo y poll de exit separados, reader EOF/fallo/reap separados, cierre/huérfanos abiertos. Streaming estructurado existente notifica sólo prefijo retenido, offset por pipe, secuencia de observación y callback no bloqueante; cancelación ya lista antes de spawn tras preflight, no hay interrupción de hash ni spool/IPC. Sin cambio de política ni sandbox. A1–A5 intactos.
 
 D40–D46, incremento del controlador: la cola local y los recibos son de laboratorio. Sigue pendiente decidir contención de árbol/OS, límite global, recuperación de I/O nativa bloqueada, renderer, integración gráfica y política del executor. No se convierte la revisión humana en identidad o permiso de agente.
+
+D40–D46, incremento de visualización: vt100 sólo como candidato reversible
+del laboratorio. No se elige stack gráfico ni se habilitan callbacks de
+la terminal sobre el host. Siguen pendientes perfiles reales de shell,
+rendimiento en varios terminales, orden de resize/bytes, accesibilidad,
+renderer e IME, y contención de procesos.

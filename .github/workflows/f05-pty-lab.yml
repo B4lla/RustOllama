@@ -28,10 +28,20 @@ jobs:
         run: cargo +1.85.1 test --locked -p ai-terminal -p ai-tool-broker
       - name: Verify opt-in PTY contracts
         run: cargo +1.85.1 test --locked -p ai-terminal -p ai-tool-broker --features ai-terminal/pty-lab
+      - name: Verify the read-only ANSI grid and bounded parser graph
+        shell: bash
+        run: |
+          cargo +1.85.1 test --locked -p ai-terminal --features vt-lab
+          graph=$(cargo +1.85.1 tree --locked -p ai-terminal --features vt-lab -e features -i vte)
+          printf '%s\n' "$graph"
+          if grep -F 'vte feature "std"' <<< "$graph"; then
+            echo "vte/std would remove the parser's OSC storage cap"
+            exit 1
+          fi
       - name: Open real PTYs and verify interactive worker and native close paths
         timeout-minutes: 2
         env:
           RUSTOLLAMA_PTY_CANARY: inherited-by-test-runner-only
-        run: cargo +1.85.1 test --locked -p ai-terminal --features pty-lab --test pty native_pty_ -- --ignored --nocapture --test-threads=1
+        run: cargo +1.85.1 test --locked -p ai-terminal --features vt-lab --test pty native_pty_ -- --ignored --nocapture --test-threads=1
       - name: Lint scoped terminal changes
-        run: cargo +1.85.1 clippy --locked -p ai-terminal --features pty-lab --all-targets -- -D warnings
+        run: cargo +1.85.1 clippy --locked -p ai-terminal --features vt-lab --all-targets -- -D warnings

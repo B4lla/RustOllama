@@ -128,3 +128,45 @@ controlador (dos sesiones, input, resize, fin natural y cierre al soltar):
 ~~~sh
 cargo test --locked -p ai-terminal --features pty-lab --test pty native_pty_worker -- --ignored --nocapture --test-threads=1
 ~~~
+
+## Celdas ANSI de solo lectura
+
+`vt-lab` (opt-in, encima de `pty-lab`) añade
+`pty::display::Viewport`. Toma el `OutputView` de una única PTY manual y
+la geometría con la que se abrió. No acepta entrada, no ejecuta texto y
+no está conectado al workbench. La interfaz puede leer celdas, ancho
+Unicode, atributos, color, cursor, scrollback y pantalla alternativa
+mediante un `Frame` prestado, sin copiar una imagen ni regenerar ANSI.
+
+Llama a `tick` sólo al ritmo que necesite el consumidor. Procesa hasta
+4 KiB por llamada, indica si quedan bytes y no analiza ni dibuja nada
+cuando el viewport está oculto. Los límites de laboratorio son 128 filas,
+256 columnas y 256 líneas de historial por viewport. Ante un gap de
+replay descarta el estado VT anterior, reconstruye lo posible con los
+bytes restantes e informa de la cantidad perdida de forma persistente.
+No es una recuperación exacta: el primer byte retenido puede estar a
+mitad de una secuencia. Muestra esa limitación junto al grid. Para
+cambiar el tamaño del grid, espera primero el recibo de resize de la PTY;
+el flujo de bytes no está ordenado atómicamente con los cambios de
+tamaño. Las líneas no se redistribuyen al cambiar el ancho.
+
+El candidato es [vt100 0.18.1](https://docs.rs/vt100/0.18.1/vt100/),
+fijado en Cargo.lock y compilado con sus features por defecto
+deshabilitadas. Así se conserva el búfer OSC fijo de
+[vte 0.15](https://docs.rs/vte/0.15.0/vte/struct.Parser.html). No se
+registran callbacks de portapapeles, título, resize, sonidos ni
+respuestas al proceso. El único saludo automático sigue siendo el del
+backend ConPTY. Pintar el contenido como texto de salida, nunca como
+markup, URL clicable o bytes enviados a otra terminal.
+
+~~~sh
+cargo test --locked -p ai-terminal --features vt-lab
+cargo test --locked -p ai-terminal --features vt-lab --test pty native_pty_viewport -- --ignored --nocapture --test-threads=1
+cargo tree --locked -p ai-terminal --features vt-lab -e features -i vte
+~~~
+
+El smoke usa una PTY real: la fixture emite un token rojo, espera input
+manual de prueba y deja una línea final. El viewport reanuda desde
+oculto y verifica el color y los glifos del proceso. Esto no valida
+todo xterm/VTE, apps de pantalla completa, perfiles de shell, IME,
+rendimiento en los equipos del usuario ni aislamiento de procesos.

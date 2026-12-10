@@ -376,3 +376,94 @@ fn native_pty_workers_keep_sessions_independent() {
     b.close().unwrap();
     assert!(wait_worker_close(&second, worker::CloseReason::Requested).stop_requested);
 }
+
+#[cfg(feature = "vt-lab")]
+#[test]
+#[ignore = "fixture only: selected by the real PTY viewport smoke"]
+fn viewport_fixture() {
+    if !std::path::Path::new(".pty-fixture").is_file() {
+        return;
+    }
+    use std::io::Write;
+    let mut out = io::stdout().lock();
+    writeln!(out, "\x1b[31mVT_CELL\x1b[0m").unwrap();
+    out.flush().unwrap();
+    drop(out);
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "finish");
+    println!("VT_END");
+}
+
+#[cfg(feature = "vt-lab")]
+#[test]
+#[ignore = "requires a Windows/Linux native PTY and a disposable fixture"]
+fn native_pty_viewport_renders_styled_cells_and_final_output() {
+    use ai_terminal::pty::display::{Color, Frame, Geometry, Update, Viewport};
+
+    fn find_token(frame: &Frame<'_>, token: &str) -> Option<(u16, u16)> {
+        let size = frame.geometry().size();
+        let token = token.as_bytes();
+        for row in 0..size.rows {
+            for col in 0..=size.cols.checked_sub(u16::try_from(token.len()).ok()?)? {
+                if token.iter().enumerate().all(|(i, byte)| {
+                    frame
+                        .cell(row, col + i as u16)
+                        .is_some_and(|cell| cell.text.as_bytes() == [*byte])
+                }) {
+                    return Some((row, col));
+                }
+            }
+        }
+        None
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".pty-fixture"), b"fixture").unwrap();
+    let size = Size { rows: 24, cols: 80 };
+    let spec = fixture_spec(&dir, size, "viewport_fixture");
+    let review = spec.review_sha256();
+    let budget = CloseBudget::new(Duration::from_secs(6)).unwrap();
+    let handle = worker::Worker::launch(spec, review, true, budget).unwrap();
+    let monitor = handle.monitor();
+    let view = wait_worker_output(&monitor, "VT_CELL");
+    let mut display = Viewport::new(view, Geometry::new(size).unwrap(), 10).unwrap();
+    display.set_visible(false);
+    assert_eq!(display.tick().unwrap(), Update::Hidden);
+    assert!(display.frame().is_none());
+    display.set_visible(true);
+    assert_eq!(display.frame().unwrap().byte_cursor, 0);
+    wait_worker(|| {
+        display.tick().unwrap();
+        let frame = display.frame().unwrap();
+        let (row, col) = find_token(&frame, "VT_CELL")?;
+        assert_eq!(frame.cell(row, col).unwrap().foreground, Color::Indexed(1));
+        assert_eq!(frame.lost_bytes, 0);
+        Some(())
+    });
+
+    let mut receipt = handle.input(b"finish\r\n").unwrap();
+    assert_eq!(
+        wait_worker(|| receipt.poll().unwrap()),
+        worker::ControlResult::Applied
+    );
+    assert!(
+        wait_worker_close(&monitor, worker::CloseReason::ChildExited)
+            .exit
+            .unwrap()
+            .success
+    );
+    wait_worker(|| {
+        matches!(
+            display.tick().unwrap(),
+            Update::Sample {
+                remaining_bytes: 0,
+                ..
+            }
+        )
+        .then_some(())
+    });
+    let frame = display.frame().unwrap();
+    assert!(find_token(&frame, "VT_END").is_some());
+    assert_eq!(frame.lost_bytes, 0);
+}

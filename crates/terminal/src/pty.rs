@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "vt-lab")]
+pub mod display;
 pub mod worker;
 
 const MAX_INPUT: usize = 16 * 1024;
