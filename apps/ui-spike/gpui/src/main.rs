@@ -1,4 +1,4 @@
-//! Native GPUI candidate; optional explicit startup diagnostic observation, no product session or background services.
+//! Native GPUI candidate; optional manual diagnostics, no product session or resident service.
 use ai_ui_spike_common::{VisualLine,VisualMark,Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
@@ -71,8 +71,18 @@ impl Shell {
             return true;
         }
         let changed = self.model.dispatch(action);
-        if changed { self.pump_read(cx); cx.notify(); }
+        if changed { self.pump_read(cx); self.pump_diagnostic(cx); cx.notify(); }
         changed
+    }
+    fn pump_diagnostic(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.model.take_diagnostic() else { return; };
+        let work = cx.background_executor().spawn(async move { request.run() });
+        cx.spawn(async move |entity, cx| {
+            let completion = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.model.complete_diagnostic(completion) { cx.notify(); }
+            });
+        }).detach();
     }
     fn pump_read(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.model.take_read() else { return; };
@@ -889,6 +899,8 @@ impl Render for Shell {
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
+            .children(self.model.diagnostic_controls().into_iter().map(|spec|
+                optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx)))
             .child(toolbar)
             .child(explorer_toolbar)
             .child(chat_toolbar)

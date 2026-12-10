@@ -53,6 +53,7 @@ impl ReadUi {
         }
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
+        self.pump_diagnostic();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
             if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
         }
@@ -110,6 +111,23 @@ impl ReadUi {
     }
     fn pointer_end(self) {
         if self.model.with(Model::pointer_active) { self.model.update(|m| { m.pointer_end(); }); }
+    }
+    fn pump_diagnostic(self) {
+        if !self.model.with(Model::diagnostic_ready) { return; }
+        let mut request = None;
+        self.model.update(|m| request = m.take_diagnostic());
+        let Some(request) = request else { return; };
+        let revision = request.revision();
+        let delivery_scope = self.scope.create_child();
+        let notify = create_ext_action(delivery_scope, move |completion| {
+            self.model.update(|m| { let _ = m.complete_diagnostic(completion); });
+            delivery_scope.dispose();
+        });
+        if std::thread::Builder::new().name("diagnostic-read".into())
+            .spawn(move || notify(request.run())).is_err() {
+            delivery_scope.dispose();
+            self.model.update(|m| { let _ = m.diagnostic_start_failed(revision); });
+        }
     }
     fn pump(self) {
         if !self.model.with(|m| m.read_ready()) { return; }
@@ -1101,9 +1119,14 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(move |s| if model.with(|m| m.display().panel == Panel::Overview) {
         s.row_gap(SPACE_SMALL as f64)
     } else { s.hide() });
+    let diagnostic_controls = dyn_stack(
+        move || model.with(Model::diagnostic_controls), |spec| *spec,
+        move |spec| optional_control(spec, ui),
+    ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         diagnostic,
+        diagnostic_controls,
         toolbar,
         explorer_toolbar,
         chat_toolbar,

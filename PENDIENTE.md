@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F00 integración diagnóstica: sustituir consulta de arranque por worker explícito nativo, cola single-flight por ventana, cancelación cooperativa y descarte al salir de Overview, revisión de controles/completion, retry tras liberación y fallo de spawn Floem. Sin tráfico al arrancar, polling ni herencia. 6 tests escritos (uno Linux+feature), anteriores adaptados, no ejecutados.
+- [ ] **Residual diagnóstico nativo:** validar ambos toolkits, disposición de ventana, entrega tardía, fallo de worker y latencia; cancelación no preemptiva, Windows IPC y acciones/suscripciones de producto pendientes. Ver README; ADR-001 abierto.
+
 - [x] F00a/F00 integración nativa: proyección EN/ES de Status y OwnerSummary del IPC diagnóstico Linux existente, feature opcional y argumento final explícito; estado independiente observado/no disponible/fallo, cero real distinto de desconocido, sin polling, replay, daemon startup, mutación o herencia a nuevas ventanas/checkpoints. 8 pruebas escritas (una condicionada a build/plataforma sin transporte, tres sólo Linux+feature), no ejecutadas.
 - [ ] **Residual de integración nativa:** ejecutar los comandos del README, comprobar ambos toolkits, identidad, ausencia de tráfico por defecto, tiempos/recursos de arranque, y aceptar ADR-001; Windows named pipes, producto autenticado, suscripciones y comandos autorizados siguen pendientes. No declarar cierre F00a ni IPC de producto.
 

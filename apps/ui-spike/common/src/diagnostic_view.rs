@@ -1,6 +1,6 @@
 //! Optional F00a diagnostic bridge. Never a source of authority or a live product session.
-//! The default fixture run does not open a socket. Only an explicit startup argument
-//! and the Linux feature enable two existing read-only same-UID IPC operations.
+//! The explicit startup argument enables a window-local, user-triggered read-only probe.
+//! No socket is opened on startup; cancellation is cooperative between operations.
 use crate::Locale;
 use std::{ffi::OsString, io, path::{Path, PathBuf}};
 
@@ -63,15 +63,16 @@ fn describe<T>(locale: Locale, observation: Observation<T>, value: impl FnOnce(T
     }
 }
 impl DiagnosticSnapshot {
-    pub(crate) fn capture(dir: &Path) -> Self {
+    pub(crate) fn capture(dir: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Option<Self> {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) { return None; }
         #[cfg(all(feature = "diagnostic-ipc", target_os = "linux"))]
-        { linux::capture(dir) }
+        { linux::capture(dir, cancelled) }
         #[cfg(not(all(feature = "diagnostic-ipc", target_os = "linux")))]
-        { let _ = dir; Self::Unsupported }
+        { let _ = dir; Some(Self::Unsupported) }
     }
 
     pub(crate) fn lines(self, locale: Locale) -> Vec<String> {
-        let header = phrase(locale, "Local diagnostics · startup observation", "Diagnóstico local · observación de arranque");
+        let header = phrase(locale, "Local diagnostics · manual observation", "Diagnóstico local · observación manual");
         match self {
             Self::NotRequested => vec![header.into(), phrase(locale,
                 "Not requested. No diagnostic connection opened.",
@@ -89,8 +90,8 @@ impl DiagnosticSnapshot {
                 vec![header.into(),
                     format!("{}: {storage}", phrase(locale, "Storage", "Almacenamiento")),
                     format!("{}: {owner}", phrase(locale, "Local owner", "Propietario local")),
-                    phrase(locale, "Independent read-only startup observations; not atomic or live. Restart to observe again.",
-                        "Observaciones de arranque independientes y de solo lectura; no son atómicas ni en vivo. Reinicia para observar de nuevo.").into()]
+                    phrase(locale, "Independent read-only observations; not atomic or live. Refresh explicitly.",
+                        "Observaciones independientes y de solo lectura; no son atómicas ni en vivo. Actualiza explícitamente.").into()]
             }
         }
     }
@@ -127,20 +128,24 @@ mod linux {
         else { Observation::Value(project(reply)) }
     }
 
-    pub(super) fn capture(dir: &Path) -> DiagnosticSnapshot {
-        // Startup only, before either native toolkit starts its event loop.
+    pub(super) fn capture(dir: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Option<DiagnosticSnapshot> {
+        use std::sync::atomic::Ordering;
+        // Executed on a transient worker, never on a native event loop.
         // Each existing request has its own five-second async session deadline.
         // No resident worker, daemon startup, retries, mutation, replay or fallback.
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return DiagnosticSnapshot::Observed { storage: Observation::Failed(Failure::Runtime),
-                owner: Observation::Failed(Failure::Runtime) };
+            return Some(DiagnosticSnapshot::Observed { storage: Observation::Failed(Failure::Runtime),
+                owner: Observation::Failed(Failure::Runtime) });
         };
         runtime.block_on(async {
+            if cancelled.load(Ordering::Acquire) { return None; }
             let storage = observe(Operation::Status, transport::request(dir, Operation::Status).await,
                 |r| Storage { schema: r.schema_version, wal: r.wal_enabled });
+            if cancelled.load(Ordering::Acquire) { return None; }
             let owner = observe(Operation::OwnerSummary, transport::request(dir, Operation::OwnerSummary).await,
                 |r| Owner { runs: r.owner_runs, interrupted: r.owner_interrupted });
-            DiagnosticSnapshot::Observed { storage, owner }
+            if cancelled.load(Ordering::Acquire) { None }
+            else { Some(DiagnosticSnapshot::Observed { storage, owner }) }
         })
     }
 
@@ -222,6 +227,6 @@ mod tests {
     #[cfg(not(all(feature = "diagnostic-ipc", target_os = "linux")))]
     #[test]
     fn unsupported_build_does_not_inspect_path() {
-        assert_eq!(DiagnosticSnapshot::capture(Path::new("/nonexistent/diagnostic")), DiagnosticSnapshot::Unsupported);
+        assert_eq!(DiagnosticSnapshot::capture(Path::new("/nonexistent/diagnostic"), &std::sync::atomic::AtomicBool::new(false)), Some(DiagnosticSnapshot::Unsupported));
     }
 }
