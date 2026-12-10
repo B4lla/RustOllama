@@ -81,3 +81,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+## F18/F19/F21 — recursos y series
+
+Diagnóstico Linux adicional de límites CPU/RAM, cpuset y contadores CPU/red, delta monotónico y series de benchmark repetido con fallos y picos: código escrito, 20 pruebas no ejecutadas. Sin telemetría remota, inventario Windows adicional, aceleradores, reserva real ni benchmark físico.

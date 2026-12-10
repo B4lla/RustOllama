@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+## F18/F19/F21 independiente
+
+20 pruebas nuevas escritas (10 recursos, 10 series). Sin ejecución, compilación, medición física o CI. Diagnóstico Linux one-shot escrito; Windows recursos nuevos N/D. No se declaran fases cerradas. Ver docs/node-agent-lab.md y docs/benchmark-planning-lab.md.
