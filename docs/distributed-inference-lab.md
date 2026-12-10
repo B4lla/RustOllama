@@ -64,3 +64,7 @@ cargo test --locked -p ai-runtime-llamacpp --test distributed
 ## F20 — artefactos de caché RPC
 
 `ai-runtime::artifact_cache` añade almacén físico opt-in para artefactos inmutables opacos, separado del GGUF y del compilado OpenVINO. Identidad exact-scope/nodo, model/runtime/protocol/backend/device/driver/tensor/layout/config, hash, cuota, publicación, TTL preview y recovery de stage. No consume caché upstream, no define su formato ni incluye KV/activaciones. Ver `docs/runtime-artifact-cache-lab.md`. 13 pruebas compartidas escritas, no ejecutadas.
+
+## F20/F23 — puente de datos
+
+`rpc_relay` implementa transferencia binaria bidireccional de streams, conexiones worker loopback y socket local coordinador, cuotas, deadlines, revocación y contadores de payload aceptado. Requiere canal previamente autenticado/cifrado por host, no verifica TLS ni abre listener ni habilita RPC. Ver `docs/rpc-data-relay-lab.md`. 15 pruebas escritas, no ejecutadas. Los contadores no son wire bytes ni evidencia de cleanup.

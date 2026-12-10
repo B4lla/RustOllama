@@ -97,3 +97,7 @@ Coordinador offline con arranque por dependencias, identidad de reserva/grant/ru
 ## F20/F22 — caché física de laboratorio
 
 Almacén aislado por scope/nodo/namespace, identidad canónica, verificación de payload, cuota lógica, staging/publicación, TTL preview, revisión de limpieza y lector con lock. Código y 13 pruebas escritas, no ejecutadas. No consumidor SDK/RPC, CAS de producto, leases durables o validación física.
+
+## F19a/F20/F23 — relay de datos
+
+Puente async binario acotado y conexiones loopback con stream externo autenticado por host, permit/fencing, cuotas, backpressure, cancelación y contadores de payload. Código y 15 pruebas escritas, no ejecutadas. No TLS, listener, autenticación, firewall, ejecución física ni integración de supervisor.

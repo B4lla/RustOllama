@@ -612,3 +612,7 @@ D161/D162/D165 avanzan parcialmente. Coordinación de 2–3 nodos con intents ex
 ## F20/F22 — caché física aislada
 
 D163/D181 avanzan parcialmente con codificación canónica v1 de digests y archivos de runtime opacos, scope/nodo/namespace, cuotas de longitud lógica y revisión explícita de stage/remoción. No elegir flags ni formatos SDK/RPC sin upstream fijado; límites 1 TiB/4096/64 defensivos, TTL y cuotas de producto sin fijar, autoridad externa de provenance y leases durables, CAS F03/PR #5, ACL Windows y crash real pendientes. No se presupone que una entrada válida sea un hit de runtime. Sin cambio A1–A5.
+
+## F19a/F20/F23 — puente binario
+
+D157/D161/D164/D165 avanzan parcialmente con data pump async, conexión loopback exacta, binding externo a grant/canal, revocación y límites. No se selecciona implementación TLS/certificados ni se prueba autenticación, firewall o identidad de proceso. Los caps buffer 64 KiB, cuota 1 TiB, idle 10 min y duración 24 h son defensivos, no defaults de producto. El emisor debe proveer reloj ms, unicidad durable y canal cifrado, reservar y reconciliar. Wire bytes, threat model y pruebas negativas físicas pendientes. Sin cambio A1–A5.

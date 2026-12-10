@@ -23,3 +23,7 @@ cargo clippy --locked -p ai-node-agent --all-targets -- -D warnings
 ## Gates físicos (pendientes)
 
 Aplicar PLAN.md F19 y §17: comprobar identidades Windows/Linux, código/huella, revocación y reinicio; registrar interfaces reales y rutas permitidas en cada nodo; comparar RTT y throughput ida/vuelta (iperf3 sólo en ventana autorizada, sin generación y con firewall/binding verificados); caída del enlace directo, recuperación LAN sin migrar KV, retirar nodo durante job y marcar degradado; comprobar que acceso al plano datos directo sin grant/túnel queda bloqueado. Medir UI 1 Hz al visualizar, idle menor frecuencia, retención/downsampling y privacidad. Inventario modelos y ejecución independiente F19b; sync F19c, tests F19d, credenciales F19e según plan. No realizar estas pruebas sobre una red no autorizada.
+
+## F19a — frontera de relay F20
+
+El laboratorio `ai-runtime-llamacpp::rpc_relay` consume Participant/DataGrant/Fence revisados y un stream de datos ya autenticado/cifrado por host; no integra Coordinator F19 ni genera/valida certificados. Revocación fail-closed si emisor cierra oneshot, lease máximo y loopback; el host debe asegurar unicidad durable, ACL y cierre físico. Ver `docs/rpc-data-relay-lab.md`.

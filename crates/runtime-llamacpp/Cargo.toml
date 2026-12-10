@@ -11,7 +11,7 @@ ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
 serde_json.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 tempfile.workspace = true
 getrandom.workspace = true
 

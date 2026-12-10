@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F19a/F20/F23 puente binario rpc_relay: worker dial loopback exacto, coordinator socket local, stream de datos externo preautenticado por host, permit de un solo uso, fence/grant/peer/ruta, revocación oneshot, deadline/idle, backpressure bidireccional, cuotas, half-close y contadores de payload. 15 pruebas escritas (2 loopback), no ejecutadas; tokio net feature existente.
+- [ ] F19a/F20 residual transporte: mTLS dedicado, ACL/certificados/pairing, vínculo criptográfico al stream y grant durable, listener autorizado y firewall/identidad proceso, integración supervisor/OS y mediciones wire/seguridad. Relay no es TLS ni autorización de datos y no prueba cleanup; no habilitar RPC de producto.
+
 - [x] F20/F22 caché física de laboratorio: namespaces RPC tensor/compilado OpenVINO, clave canónica SHA-256 exact-scope/nodo/driver/runtime, header+payload verificados, streaming cancelable, cuota lógica, publicación sin sobrescritura, lock y lector prestado, TTL preview, eliminación exacta y revisión de staging crash. 13 pruebas Rust escritas (1 Unix), no ejecutadas. Reutiliza sha2/fs2/tempfile del workspace, nuevas aristas Cargo.
 - [ ] F20/F22 residual caché: adaptadores reales upstream/SDK, verificación de procedencia, identidad/pool, ACL y durabilidad Windows, leases durables externos, crash/GC/CAS F03 e integración con supervisor; sin caché real de runtime habilitada. D163/D181 abiertas.
 

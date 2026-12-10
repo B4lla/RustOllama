@@ -6,3 +6,5 @@ pub mod sse;
 pub mod placement_search;
 
 pub mod rpc_supervisor;
+
+pub mod rpc_relay;

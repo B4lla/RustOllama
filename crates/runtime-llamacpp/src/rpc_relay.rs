@@ -1,0 +1,363 @@
+//! F20 binary data pump over an independently authenticated and encrypted
+//! stream supplied by a trusted host. NOT TLS, authentication, firewall,
+//! general proxy or proof upstream RPC is safe. No listener or remote dial.
+use crate::{distributed::Digest, rpc_supervisor::{DataGrant,Fence,Participant}};
+use std::{io,net::SocketAddr,time::Duration,sync::Mutex};
+use tokio::{
+    io::{self as aio,AsyncRead,AsyncReadExt,AsyncWrite,AsyncWriteExt},
+    net::TcpStream,sync::oneshot,time::{self,Instant},
+};
+const MAX_BUFFER:usize=64*1024;
+const MAX_BYTES:u64=1<<40;
+const MAX_DURATION_MS:u64=24*60*60*1000;
+const MAX_IDLE_MS:u64=10*60*1000;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error {Binding,Invalid,Expired,Endpoint}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Side {Coordinator,Worker}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Limits {
+    pub local_to_tunnel:u64,pub tunnel_to_local:u64,
+    pub buffer_bytes:usize,pub idle_ms:u64,pub duration_ms:u64,
+}
+impl Limits {
+    fn validate(self)->Result<(),Error>{
+        if self.local_to_tunnel==0||self.local_to_tunnel>MAX_BYTES||
+            self.tunnel_to_local==0||self.tunnel_to_local>MAX_BYTES||
+            self.buffer_bytes==0||self.buffer_bytes>MAX_BUFFER||
+            self.idle_ms==0||self.idle_ms>MAX_IDLE_MS||
+            self.duration_ms==0||self.duration_ms>MAX_DURATION_MS||self.idle_ms>self.duration_ms{
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Binding {
+    pub fence:Fence,pub reservation:Digest,pub data:DataGrant,
+    /// Expected authenticated remote certificate identity from data ACL.
+    pub peer:Digest,pub side:Side,pub local:SocketAddr,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ReviewedChannel {
+    pub fence:Fence,pub reservation:Digest,pub data:DataGrant,pub peer:Digest,
+    /// External host-reviewed references, NOT cryptographic proof here.
+    pub channel_evidence:Digest,pub isolation_evidence:Digest,pub side:Side,
+}
+fn valid(d:Digest)->bool{d!=[0;32]}
+fn loopback(addr:SocketAddr)->bool{addr.ip().is_loopback()&&addr.port()>=1024}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Default)]
+pub struct Direction {
+    /// Includes one-byte over-limit probe, which is never forwarded.
+    pub read:u64,
+    /// Accepted by destination AsyncWrite; not necessarily delivered.
+    pub written:u64,pub eof:bool,pub shutdown:bool,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum End {
+    Complete,Revoked,Deadline,Idle,QuotaLocalToTunnel,QuotaTunnelToLocal,
+    LocalConnect(io::ErrorKind),LocalRead(io::ErrorKind),LocalWrite(io::ErrorKind),
+    TunnelRead(io::ErrorKind),TunnelWrite(io::ErrorKind),
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Report {
+    pub fence:Fence,pub link:u64,pub channel_evidence:Digest,pub side:Side,
+    pub local_to_tunnel:Direction,pub tunnel_to_local:Direction,
+    pub elapsed_ms:u64,pub end:End,
+}
+impl Report {
+    /// Plaintext payload at relay boundaries, not wire bytes or cleanup.
+    pub fn coordinator_payload(&self)->Option<(u64,u64)>{
+        (self.side==Side::Coordinator).then_some((self.local_to_tunnel.written,self.tunnel_to_local.written))
+    }
+}
+/// Single-use instance. Durable uniqueness/replay protection and live ACL,
+/// TLS identity, grant revocation and exact stream binding belong to issuer.
+/// No Clone, resume, renewal or migration. Sender drop fails closed.
+/// All participant-clock inputs use host monotonic milliseconds.
+pub struct Permit {
+    binding:Binding,channel:ReviewedChannel,limits:Limits,
+    deadline:Instant,issued:Instant,revocation:oneshot::Receiver<()>,
+}
+impl Permit {
+    pub fn review(participant:Participant,binding:Binding,channel:ReviewedChannel,
+        limits:Limits,now_ms:u64,revocation:oneshot::Receiver<()>)->Result<Self,Error>{
+        limits.validate()?;
+        let f=binding.fence;
+        if f.run.incarnation==0||f.run.job==0||f.node==0||f.peer_epoch==0||f.generation==0||
+            participant.fence!=f||participant.reservation!=binding.reservation||participant.data!=Some(binding.data)||
+            channel.fence!=f||channel.reservation!=binding.reservation||channel.data!=binding.data||
+            channel.peer!=binding.peer||channel.side!=binding.side||binding.data.link==0||
+            ![binding.reservation,binding.data.grant,binding.data.route_evidence,binding.data.isolation_review,
+                binding.peer,channel.channel_evidence,channel.isolation_evidence].into_iter().all(valid){
+            return Err(Error::Binding);
+        }
+        if !loopback(binding.local){return Err(Error::Endpoint);}
+        let remaining=participant.expires_at.checked_sub(now_ms).filter(|n|*n>0).ok_or(Error::Expired)?;
+        let issued=Instant::now();
+        let deadline=issued+Duration::from_millis(remaining.min(limits.duration_ms));
+        Ok(Self{binding,channel,limits,deadline,issued,revocation})
+    }
+    fn report(&self,end:End,local_to_tunnel:Direction,tunnel_to_local:Direction)->Report{
+        Report{fence:self.binding.fence,link:self.binding.data.link,
+            channel_evidence:self.channel.channel_evidence,side:self.binding.side,
+            local_to_tunnel,tunnel_to_local,elapsed_ms:u64::try_from(self.issued.elapsed().as_millis()).unwrap_or(u64::MAX),end}
+    }
+    /// Exact reviewed local RPC address only. The host must independently
+    /// prove process ownership, isolate RPC and authenticate the tunnel.
+    pub async fn worker<T:AsyncRead+AsyncWrite+Unpin>(mut self,tunnel:T)->Result<Report,Error>{
+        if self.binding.side!=Side::Worker{return Err(Error::Binding);}
+        let result=tokio::select!{
+            biased;
+            _=&mut self.revocation=>Err(End::Revoked),
+            _=time::sleep_until(self.deadline)=>Err(End::Deadline),
+            r=TcpStream::connect(self.binding.local)=>r.map_err(|e|End::LocalConnect(e.kind())),
+        };
+        match result{
+            Ok(local)=>{
+                if local.peer_addr().ok()!=Some(self.binding.local)||
+                    !local.local_addr().is_ok_and(|a|a.ip().is_loopback()){return Err(Error::Endpoint);}
+                Ok(self.pump(local,tunnel).await)
+            }
+            Err(end)=>Ok(self.report(end,Direction::default(),Direction::default())),
+        }
+    }
+    /// Socket from external authorized loopback-only listener.
+    /// This module never opens a listener or validates a TLS certificate.
+    pub async fn coordinator<T:AsyncRead+AsyncWrite+Unpin>(self,local:TcpStream,tunnel:T)->Result<Report,Error>{
+        if self.binding.side!=Side::Coordinator{return Err(Error::Binding);}
+        if local.local_addr().ok()!=Some(self.binding.local)||
+            !local.peer_addr().is_ok_and(|a|a.ip().is_loopback()){return Err(Error::Endpoint);}
+        Ok(self.pump(local,tunnel).await)
+    }
+    async fn pump<L:AsyncRead+AsyncWrite+Unpin,T:AsyncRead+AsyncWrite+Unpin>(
+        mut self,local:L,tunnel:T)->Report{
+        let forward=Mutex::new(Direction::default());
+        let reverse=Mutex::new(Direction::default());
+        let activity=Mutex::new(Instant::now());
+        let limits=self.limits;
+        let idle=Duration::from_millis(limits.idle_ms);
+        let (lr,lw)=aio::split(local);
+        let (tr,tw)=aio::split(tunnel);
+        let end=tokio::select!{
+            biased;
+            _=&mut self.revocation=>End::Revoked,
+            _=time::sleep_until(self.deadline)=>End::Deadline,
+            _=idle_watch(&activity,idle)=>End::Idle,
+            result=async{
+                tokio::try_join!(
+                    transfer(lr,tw,limits.local_to_tunnel,limits.buffer_bytes,&forward,&activity,true),
+                    transfer(tr,lw,limits.tunnel_to_local,limits.buffer_bytes,&reverse,&activity,false),
+                ).map(|_|())
+            }=>match result{Ok(())=>End::Complete,Err(e)=>e}
+        };
+        // Owned stream halves are dropped on return. No proof of close-notify,
+        // peer/process death or reservation release.
+        self.report(end,read_state(&forward),read_state(&reverse))
+    }
+}
+fn read_state<T:Copy>(m:&Mutex<T>)->T{*m.lock().unwrap_or_else(|e|e.into_inner())}
+fn set_state<T>(m:&Mutex<T>,value:T){*m.lock().unwrap_or_else(|e|e.into_inner())=value;}
+async fn idle_watch(activity:&Mutex<Instant>,idle:Duration){
+    loop {
+        time::sleep_until(read_state(activity)+idle).await;
+        if Instant::now()>=read_state(activity)+idle{return;}
+    }
+}
+fn read_error(forward:bool,e:io::Error)->End{
+    if forward{End::LocalRead(e.kind())}else{End::TunnelRead(e.kind())}
+}
+fn write_error(forward:bool,e:io::Error)->End{
+    if forward{End::TunnelWrite(e.kind())}else{End::LocalWrite(e.kind())}
+}
+fn quota(forward:bool)->End{if forward{End::QuotaLocalToTunnel}else{End::QuotaTunnelToLocal}}
+/// Bounded buffer, backpressure, no payload logging/interpretation/replay.
+/// EOF half-closes destination; opposite direction continues. At exact
+/// limit probe one extra byte (never forwarded), then reject if not EOF.
+async fn transfer<R:AsyncRead+Unpin,W:AsyncWrite+Unpin>(mut reader:R,mut writer:W,
+    limit:u64,buffer_bytes:usize,stats:&Mutex<Direction>,activity:&Mutex<Instant>,forward:bool)->Result<(),End>{
+    let mut buffer=vec![0u8;buffer_bytes];
+    loop{
+        let mut s=read_state(stats);
+        let remaining=limit-s.read;
+        let size=if remaining==0{1}else{remaining.min(buffer.len() as u64) as usize};
+        let n=reader.read(&mut buffer[..size]).await.map_err(|e|read_error(forward,e))?;
+        if n==0{
+            s.eof=true;set_state(stats,s);
+            writer.shutdown().await.map_err(|e|write_error(forward,e))?;
+            s.shutdown=true;set_state(stats,s);return Ok(());
+        }
+        s.read+=n as u64;set_state(stats,s);
+        if s.read>limit{return Err(quota(forward));}
+        let mut offset=0;
+        while offset<n{
+            let written=writer.write(&buffer[offset..n]).await.map_err(|e|write_error(forward,e))?;
+            if written==0{return Err(write_error(forward,io::Error::from(io::ErrorKind::WriteZero)));}
+            offset+=written;s.written+=written as u64;set_state(stats,s);
+            set_state(activity,Instant::now());
+            // Give expiry/revocation a chance even with ready in-memory I/O.
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::rpc_supervisor::RunId;
+    use tokio::io::duplex;
+    fn setup()->(Participant,Binding,ReviewedChannel,Limits){
+        let fence=Fence{run:RunId{incarnation:1,job:2},node:3,peer_epoch:4,generation:5};
+        let data=DataGrant{link:6,route_evidence:[1;32],grant:[2;32],isolation_review:[3;32]};
+        let p=Participant{fence,reservation:[4;32],expires_at:10_000,data:Some(data)};
+        let b=Binding{fence,reservation:p.reservation,data,peer:[5;32],side:Side::Coordinator,local:"127.0.0.1:23456".parse().unwrap()};
+        let c=ReviewedChannel{fence,reservation:p.reservation,data,peer:b.peer,channel_evidence:[6;32],isolation_evidence:[7;32],side:b.side};
+        let l=Limits{local_to_tunnel:32,tunnel_to_local:32,buffer_bytes:4,idle_ms:1000,duration_ms:2000};
+        (p,b,c,l)
+    }
+    fn permit(limits:Limits)->(Permit,oneshot::Sender<()>){
+        let (p,b,c,_)=setup();let (tx,rx)=oneshot::channel();
+        (Permit::review(p,b,c,limits,1,rx).unwrap(),tx)
+    }
+    #[test]
+    fn exact_fence_and_peer_required(){
+        let (p,b,c,l)=setup();let (_,rx)=oneshot::channel();let mut bad=c;bad.peer=[99;32];
+        assert!(matches!(Permit::review(p,b,bad,l,1,rx),Err(Error::Binding)));
+        let (_,rx)=oneshot::channel();let mut bad=c;bad.fence.generation+=1;
+        assert!(matches!(Permit::review(p,b,bad,l,1,rx),Err(Error::Binding)));
+    }
+    #[test]
+    fn wrong_grant_or_scope_rejected(){
+        let (p,b,c,l)=setup();let (_,rx)=oneshot::channel();let mut bad=c;bad.data.grant=[99;32];
+        assert!(matches!(Permit::review(p,b,bad,l,1,rx),Err(Error::Binding)));
+        let (_,rx)=oneshot::channel();let mut bad=c;bad.side=Side::Worker;
+        assert!(matches!(Permit::review(p,b,bad,l,1,rx),Err(Error::Binding)));
+    }
+    #[test]
+    fn endpoint_loopback_and_nonprivileged_only(){
+        let (p,b,c,l)=setup();
+        for addr in ["0.0.0.0:23456","192.168.1.2:23456","127.0.0.1:80","[::]:23456"]{
+            let (_,rx)=oneshot::channel();let mut bad=b;bad.local=addr.parse().unwrap();
+            assert!(matches!(Permit::review(p,bad,c,l,1,rx),Err(Error::Endpoint)));
+        }
+    }
+    #[test]
+    fn expiry_and_limits(){
+        let (p,b,c,l)=setup();let (_,rx)=oneshot::channel();
+        assert!(matches!(Permit::review(p,b,c,l,p.expires_at,rx),Err(Error::Expired)));
+        let (_,rx)=oneshot::channel();let mut bad=l;bad.buffer_bytes=MAX_BUFFER+1;
+        assert!(matches!(Permit::review(p,b,c,bad,1,rx),Err(Error::Invalid)));
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_duplex_and_half_close(){
+        let (_,_,_,l)=setup();let (p,_revocation)=permit(l);
+        let (client,local)=duplex(8);let (tunnel,remote)=duplex(8);
+        let exchange=async{
+            let (mut cr,mut cw)=aio::split(client);let (mut rr,mut rw)=aio::split(remote);
+            let (a,b,_,_)=tokio::join!(
+                async{let mut b=Vec::new();cr.read_to_end(&mut b).await.unwrap();b},
+                async{let mut b=Vec::new();rr.read_to_end(&mut b).await.unwrap();b},
+                async{cw.write_all(b"request payload").await.unwrap();cw.shutdown().await.unwrap();},
+                async{rw.write_all(b"response payload").await.unwrap();rw.shutdown().await.unwrap();}
+            );
+            assert_eq!(a,b"response payload");assert_eq!(b,b"request payload");
+        };
+        let (r,())=tokio::join!(p.pump(local,tunnel),exchange);
+        assert_eq!(r.end,End::Complete);assert_eq!(r.coordinator_payload(),Some((15,16)));
+        assert!(r.local_to_tunnel.eof&&r.local_to_tunnel.shutdown&&r.tunnel_to_local.eof&&r.tunnel_to_local.shutdown);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn exact_quota_allows_eof(){
+        let (_,_,_,mut l)=setup();l.local_to_tunnel=4;
+        let (p,_revocation)=permit(l);let (mut client,local)=duplex(16);let (tunnel,mut remote)=duplex(16);
+        client.write_all(b"1234").await.unwrap();client.shutdown().await.unwrap();remote.shutdown().await.unwrap();
+        let r=p.pump(local,tunnel).await;assert_eq!(r.end,End::Complete);
+        assert_eq!(r.local_to_tunnel.written,4);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn excess_not_forwarded(){
+        let (_,_,_,mut l)=setup();l.local_to_tunnel=4;
+        let (p,_revocation)=permit(l);let (mut client,local)=duplex(16);let (tunnel,mut remote)=duplex(16);
+        client.write_all(b"12345").await.unwrap();
+        let r=p.pump(local,tunnel).await;let mut data=Vec::new();remote.read_to_end(&mut data).await.unwrap();
+        assert_eq!(r.end,End::QuotaLocalToTunnel);assert_eq!(r.local_to_tunnel.read,5);
+        assert_eq!(r.local_to_tunnel.written,4);assert_eq!(data,b"1234");
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn reverse_quota_independent(){
+        let (_,_,_,mut l)=setup();l.tunnel_to_local=2;
+        let (p,_revocation)=permit(l);let (mut client,local)=duplex(16);let (tunnel,mut remote)=duplex(16);
+        remote.write_all(b"xyz").await.unwrap();
+        let r=p.pump(local,tunnel).await;let mut data=Vec::new();client.read_to_end(&mut data).await.unwrap();
+        assert_eq!(r.end,End::QuotaTunnelToLocal);assert_eq!(r.tunnel_to_local.read,3);
+        assert_eq!(data,b"xy");
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn revoke_before_any_transfer(){
+        let (_,_,_,l)=setup();let (p,tx)=permit(l);let (mut client,local)=duplex(16);let (tunnel,_remote)=duplex(16);
+        client.write_all(b"payload").await.unwrap();tx.send(()).unwrap();
+        let r=p.pump(local,tunnel).await;assert_eq!(r.end,End::Revoked);assert_eq!(r.local_to_tunnel.read,0);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn issuer_drop_fails_closed(){
+        let (_,_,_,l)=setup();let (p,tx)=permit(l);let (_client,local)=duplex(16);let (tunnel,_remote)=duplex(16);
+        drop(tx);assert_eq!(p.pump(local,tunnel).await.end,End::Revoked);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn backpressure_can_be_cancelled(){
+        let (_,_,_,l)=setup();let (p,tx)=permit(l);let (mut client,local)=duplex(32);let (tunnel,_remote)=duplex(1);
+        client.write_all(b"abcdefgh").await.unwrap();
+        let cancel=async{tokio::task::yield_now().await;tx.send(()).unwrap();};
+        let (r,())=tokio::join!(p.pump(local,tunnel),cancel);
+        assert_eq!(r.end,End::Revoked);assert!(r.local_to_tunnel.written<=1);
+        assert!(r.local_to_tunnel.written<=r.local_to_tunnel.read);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_stops_both_directions(){
+        let (_,_,_,mut l)=setup();l.idle_ms=10;l.duration_ms=500;
+        let (p,_revocation)=permit(l);let (_client,local)=duplex(16);let (tunnel,_remote)=duplex(16);
+        assert_eq!(p.pump(local,tunnel).await.end,End::Idle);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_before_pump(){
+        let (_,_,_,mut l)=setup();l.idle_ms=1;l.duration_ms=1;
+        let (p,_revocation)=permit(l);let (_client,local)=duplex(16);let (tunnel,_remote)=duplex(16);
+        time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(p.pump(local,tunnel).await.end,End::Deadline);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_checks_actual_socket_endpoint(){
+        let (p,mut b,c,l)=setup();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let actual=listener.local_addr().unwrap();
+        b.local=SocketAddr::new(actual.ip(),if actual.port()==23456{23457}else{23456});
+        let (_tx,rx)=oneshot::channel();let permit=Permit::review(p,b,c,l,1,rx).unwrap();
+        let _client=TcpStream::connect(actual).await.unwrap();
+        let (local,_)=listener.accept().await.unwrap();let (tunnel,_remote)=duplex(16);
+        assert_eq!(permit.coordinator(local,tunnel).await,Err(Error::Endpoint));
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_loopback_connect_and_roundtrip(){
+        let (p,mut b,mut c,l)=setup();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        b.local=listener.local_addr().unwrap();b.side=Side::Worker;c.side=Side::Worker;
+        let (_tx,rx)=oneshot::channel();let permit=Permit::review(p,b,c,l,1,rx).unwrap();
+        let (tunnel,mut remote)=duplex(32);
+        let server=async{
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut input=Vec::new();socket.read_to_end(&mut input).await.unwrap();
+            assert_eq!(input,b"rpc");socket.write_all(b"result").await.unwrap();socket.shutdown().await.unwrap();
+        };
+        let peer=async{
+            remote.write_all(b"rpc").await.unwrap();remote.shutdown().await.unwrap();
+            let mut result=Vec::new();remote.read_to_end(&mut result).await.unwrap();assert_eq!(result,b"result");
+        };
+        let (r,(),())=tokio::join!(permit.worker(tunnel),server,peer);
+        let r=r.unwrap();assert_eq!(r.end,End::Complete);
+        assert_eq!(r.tunnel_to_local.written,3);assert_eq!(r.local_to_tunnel.written,6);
+        assert_eq!(r.coordinator_payload(),None);
+    }
+}

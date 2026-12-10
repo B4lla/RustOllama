@@ -26,3 +26,7 @@ Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12
 ## F20/F22 — caché física de artefactos
 
 13 pruebas Rust escritas (una Unix), no ejecutadas. Código de caché local aislada con SHA-256, cuotas, publicación, lookup y recovery stage; no import/export de SDK/RPC, ejecución, mediciones, crash real ni lockfile resuelto. Nuevas aristas Cargo ai-runtime a versiones workspace sha2/fs2/tempfile. No gates aceptados.
+
+## F19a/F20/F23 — puente binario RPC
+
+15 pruebas Rust escritas (dos sockets loopback), no ejecutadas. Relay async real de streams con límites y cancelación, no TLS ni autenticación comprobada, ni red física/RPC probado. Nueva feature tokio net, lockfile pendiente. Sin listener de producto, ACL/firewall ni gates aceptados.
