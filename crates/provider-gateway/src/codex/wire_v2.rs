@@ -12,6 +12,7 @@ pub mod auth;
 pub mod logout;
 pub mod auth_events;
 pub mod quota;
+pub mod approvals;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -52,6 +53,13 @@ pub trait Host {
     /// Explicit validation of backend account/routing outside wire payload.
     fn quota_identity_verified(&mut self, identity: Digest, wire_account: Option<&str>) -> bool;
     fn quota_read_evidence(&mut self) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
+    /// Independently review canonical effects, not provider commandActions/reason.
+    /// Only stage redacted previews; this callback is not user authorization.
+    fn review_approval(&mut self, _view: approvals::View<'_>) -> Result<approvals::EffectReview, Error> { Err(Error::Unsupported) }
+    /// Recheck live containment, exact item/effect and policy before one-shot response.
+    fn revalidate_approval(&mut self, _challenge: &crate::lifecycle::dispatch::transport::approval::Challenge, _now: u64) -> Result<(), Error> { Err(Error::Unsupported) }
+    /// Stage redacted turn-wide diff evidence; never apply or authorize a patch.
+    fn turn_diff(&mut self, _thread: &NativeThreadRef, _turn: &NativeTurnRef, _diff: &str) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Independent effective configuration/ownership review, not a wire assertion.
     fn verify_thread(&mut self, _review: &threads::Review, _view: threads::View<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Reverse mapping is checked again by the forward mapper before dispatch.
@@ -161,6 +169,10 @@ impl Decoder {
         if super::classify_line(line.as_bytes()).ok() != Some(incoming) { return Err(Error::Decode); }
         if let Some(interruption) = auth_events::decode(incoming, line, host)? { return Ok(interruption); }
         match incoming {
+            Incoming::ServerRequest(method @ (Method::CommandApproval | Method::FileApproval)) => {
+                approvals::decode(method, line, now, host).map(Decoded::PinnedApproval)
+            },
+            Incoming::Notification(Method::TurnDiff) => approvals::diff(line, host),
             Incoming::Notification(method @ (Method::ThreadStarted | Method::ThreadStatus |
                 Method::ItemStarted | Method::ItemCompleted | Method::ReasoningDelta |
                 Method::ReasoningSummaryDelta | Method::ReasoningPart)) => {

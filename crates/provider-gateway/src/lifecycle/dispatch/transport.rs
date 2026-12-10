@@ -49,6 +49,8 @@ pub enum Decoded {
     },
     Item { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, evidence: EvidenceId },
     Approval(Proposal),
+    PinnedApproval(codex::wire_v2::approvals::Checked),
+    TurnDiff { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, evidence: EvidenceId },
     Resolved { thread: codex::NativeThreadRef, request: RequestId },
     TokenUsage { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, snapshot: crate::telemetry::TokenSnapshot },
     RateLimits(crate::telemetry::QuotaSnapshot),
@@ -114,6 +116,7 @@ impl Transport {
                 }).is_ok()
         };
         if !verified { return Err(self.interrupt_provider(pool, Fault::HostReviewLost)); }
+        if self.approvals.expired(now) { self.poison(pool); return Err(Error::Correlation); }
         Ok(())
     }
     pub fn phase(&self) -> codex::Phase { self.dispatch.phase() }
@@ -223,6 +226,7 @@ impl Transport {
             // A stale connection cannot poison a new worker's lease.
             return Err(Error::Correlation);
         }
+        if self.approvals.expired(now) { self.poison(pool); return Err(Error::Correlation); }
         let dispatch = &mut self.dispatch;
         let approvals = &mut self.approvals;
         let telemetry = &mut self.telemetry;
@@ -335,6 +339,21 @@ impl Transport {
                         Decoded::Item { thread, turn, evidence: reference }) => {
                         dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
                         evidence(reference).map_err(|_| Error::Sink)?;
+                    },
+                    (codex::Incoming::Notification(codex::Method::TurnDiff), Decoded::TurnDiff { thread, turn, evidence: reference }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                        evidence(reference).map_err(|_| Error::Sink)?;
+                    },
+                    (codex::Incoming::ServerRequest(method), Decoded::PinnedApproval(checked)) => {
+                        let proposal = checked.proposal();
+                        dispatch.session.check_turn(connection, &proposal.thread, &proposal.turn).map_err(|_| Error::Correlation)?;
+                        if dispatch.session.binding().capabilities().permissions != ai_domain::Support::Supported {
+                            return Err(Error::Unsupported);
+                        }
+                        let id = RequestId::from_frame(line)?;
+                        let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
+                        approvals.register_pinned(now, &dispatch.lease, connection, dispatch.session.thread(),
+                            w.review.policy_revision, method, id, checked)?;
                     },
                     (codex::Incoming::ServerRequest(method), Decoded::Approval(proposal)) => {
                         dispatch.session.check_turn(connection, &proposal.thread, &proposal.turn)
@@ -508,6 +527,24 @@ impl Transport {
         self.healthy()?;
         self.dispatch.check(pool, now, account, negotiated, policy_revision)?;
         let bytes = self.approvals.answer(now, challenge, policy_revision, decision, policy, grant, self.frame_limit)?;
+        if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+            self.poison(pool);
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+
+    /// Pinned path; legacy answer cannot accept a checked native proposal.
+    pub(crate) fn answer_approval_pinned(&mut self, pool: &mut Pool, now: u64, challenge: &Challenge,
+        decision: Decision, account: &AccountSnapshot, negotiated: &Negotiated, policy_revision: Digest,
+        policy: &ai_tool_broker::Policy, grant: Option<ai_tool_broker::Approval>,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        writer: &mut impl Write) -> Result<(), Error> {
+        self.check_pinned_auth(pool, now, decoder, host)?;
+        self.dispatch.check(pool, now, account, negotiated, policy_revision)?;
+        if challenge.pinned().is_none() || self.approvals.pending() != Some(challenge) { return Err(Error::Correlation); }
+        if decision == Decision::AcceptOnce { host.revalidate_approval(challenge, now)?; }
+        let bytes = self.approvals.answer_reviewed(now, challenge, policy_revision, decision, policy, grant, self.frame_limit, true)?;
         if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
             self.poison(pool);
             return Err(Error::Closed);

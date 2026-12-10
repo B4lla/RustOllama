@@ -66,16 +66,18 @@ pub struct Challenge {
     proposal: Proposal,
     policy_revision: Digest,
     request: Request,
+    pinned: Option<codex::wire_v2::approvals::Checked>,
 }
 impl Challenge {
     pub fn request(&self) -> &Request { &self.request }
     pub fn preview(&self) -> &EvidenceId { &self.proposal.preview }
     pub fn expires_ms(&self) -> u64 { self.proposal.expires_ms }
+    pub fn pinned(&self) -> Option<&codex::wire_v2::approvals::Checked> { self.pinned.as_ref() }
 }
 #[derive(Default)]
 pub(super) struct Gate {
     pending: Option<Challenge>,
-    awaiting_resolution: Option<RequestId>,
+    awaiting_resolution: Option<(RequestId, u64)>,
     seen: HashSet<RequestId>,
 }
 fn field(h: &mut Sha256, data: &[u8]) {
@@ -85,6 +87,10 @@ fn field(h: &mut Sha256, data: &[u8]) {
 impl Gate {
     pub(super) fn pending(&self) -> Option<&Challenge> { self.pending.as_ref() }
     pub(super) fn unresolved(&self) -> bool { self.pending.is_some() || self.awaiting_resolution.is_some() }
+    pub(super) fn expired(&self, now: u64) -> bool {
+        self.pending.as_ref().is_some_and(|p| now >= p.expires_ms())
+            || self.awaiting_resolution.as_ref().is_some_and(|(_, deadline)| now >= *deadline)
+    }
 
     pub(super) fn register(&mut self, now: u64, lease: &Lease, connection: &codex::ConnectionId,
         binding: &ThreadBinding, policy_revision: Digest, method: codex::Method,
@@ -116,12 +122,27 @@ impl Gate {
         let request = Request { scope, action, fingerprint: h.finalize().into() };
         self.seen.insert(id.clone());
         self.pending = Some(Challenge { id, connection: connection.clone(), lease: lease.clone(),
-            proposal, policy_revision, request });
+            proposal, policy_revision, request, pinned: None });
         Ok(())
     }
 
+    pub(super) fn register_pinned(&mut self, now: u64, lease: &Lease, connection: &codex::ConnectionId,
+        binding: &ThreadBinding, policy_revision: Digest, method: codex::Method,
+        id: RequestId, checked: codex::wire_v2::approvals::Checked) -> Result<(), Error> {
+        if checked.method() != method { return Err(Error::Correlation); }
+        self.register(now, lease, connection, binding, policy_revision, method, id, checked.proposal().clone())?;
+        self.pending.as_mut().ok_or(Error::Correlation)?.pinned = Some(checked);
+        Ok(())
+    }
     pub(super) fn answer(&mut self, now: u64, challenge: &Challenge, revision: Digest,
         decision: Decision, policy: &Policy, grant: Option<Approval>, limit: usize) -> Result<Vec<u8>, Error> {
+        self.answer_reviewed(now, challenge, revision, decision, policy, grant, limit, false)
+    }
+    pub(super) fn answer_reviewed(&mut self, now: u64, challenge: &Challenge, revision: Digest,
+        decision: Decision, policy: &Policy, grant: Option<Approval>, limit: usize, reviewed: bool) -> Result<Vec<u8>, Error> {
+        if challenge.pinned.is_some() && decision == Decision::AcceptOnce && !reviewed {
+            return Err(Error::Unsupported);
+        }
         if self.pending.as_ref() != Some(challenge) || challenge.policy_revision != revision
             || now >= challenge.proposal.expires_ms { return Err(Error::Correlation); }
         let wire = match decision {
@@ -149,7 +170,7 @@ impl Gate {
         serde_json::to_writer(&mut buffer, &object).map_err(|_| Error::Limit)?;
         buffer.write_all(b"\n").map_err(|_| Error::Limit)?;
         self.pending = None;
-        self.awaiting_resolution = Some(challenge.id.clone());
+        self.awaiting_resolution = Some((challenge.id.clone(), challenge.expires_ms()));
         Ok(buffer.data)
     }
     pub(super) fn resolve(&mut self, id: &RequestId) -> Result<(), Error> {
@@ -159,7 +180,7 @@ impl Gate {
             self.pending = None;
             return Ok(());
         }
-        if self.awaiting_resolution.as_ref() != Some(id) { return Err(Error::Correlation); }
+        if self.awaiting_resolution.as_ref().map(|(request, _)| request) != Some(id) { return Err(Error::Correlation); }
         self.awaiting_resolution = None;
         Ok(())
     }
@@ -249,6 +270,17 @@ mod tests {
         assert!(RequestId::from_value(&Value::Null).is_err());
         assert!(RequestId::from_value(&Value::from(1.5)).is_err());
         assert!(RequestId::from_value(&Value::from("x".repeat(257))).is_err());
+    }
+    #[test]
+    fn pending_and_answered_approval_have_bounded_resolution_deadline() {
+        let (mut g, c) = setup();
+        assert!(!g.expired(49));
+        assert!(g.expired(50));
+        g.answer(2, &c, [9;32], Decision::Cancel, &Policy::default(), None, 4096).unwrap();
+        assert!(!g.expired(49));
+        assert!(g.expired(50));
+        g.resolve(&c.id).unwrap();
+        assert!(!g.expired(50));
     }
     #[test]
     fn oversized_response_never_consumes_pending_as_sent() {

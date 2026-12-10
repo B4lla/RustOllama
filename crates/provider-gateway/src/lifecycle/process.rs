@@ -499,6 +499,41 @@ impl Process {
         Ok(())
     }
 
+    /// Pinned one-shot response: fresh authentication and independent effect
+    /// review before staging and immediately before physical write.
+    pub async fn answer_approval_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        challenge: &super::dispatch::transport::approval::Challenge,
+        decision: super::dispatch::transport::approval::Decision,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy_revision: Digest,
+        policy: &ai_tool_broker::Policy, grant: Option<ai_tool_broker::Approval>,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64) -> Result<(), Error> {
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let deadline = transport.lease().deadline_ms.min(challenge.expires_ms());
+        Self::budget(deadline, now, timeout_ms)?;
+        let mut bytes = Vec::new();
+        if let Err(e) = transport.answer_approval_pinned(pool, now, challenge, decision, account, negotiated,
+            policy_revision, policy, grant, decoder, host, &mut bytes) {
+            return Err(self.reject_dispatch(pool, transport, e.into()));
+        }
+        let now = clock();
+        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy_revision) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        if let Err(e) = transport.check_pinned_auth(pool, now, decoder, host) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        if decision == super::dispatch::transport::approval::Decision::AcceptOnce {
+            if let Err(e) = host.revalidate_approval(challenge, now) { return Err(self.io_failed(pool, transport, e.into())); }
+        }
+        let duration = match Self::budget(deadline, now, timeout_ms) {
+            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
+        };
+        self.write_staged(pool, transport, &bytes, duration).await?;
+        self.revalidate_pinned_auth(pool, transport, clock(), decoder, host)
+    }
+
     /// Read at most one fixed-size chunk; idle poll does not invent a
     /// terminal or reset the lifecycle deadline. Decoder/sink remain trusted.
     pub async fn poll(&mut self, pool: &mut Pool, transport: &mut Transport,
