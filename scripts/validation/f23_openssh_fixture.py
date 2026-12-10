@@ -13,11 +13,13 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 from f20_real_two_process_fixture import COMMIT, artifact, free_ports, private_file, run_case, synthetic_model
 from f23_openssh_fault_fixture import verify_interruption
+from f23_openssh_worker_stall_fixture import verify_worker_stall
 
 
 def executable(name):
@@ -176,10 +178,14 @@ def main():
             verify_interruption(root, args, peer, host)
             verify_interruption(root, args, peer, host, silent=True)
             verify_interruption(root, args, peer, host, silent=True, liveness="quick")
+            if sys.platform == "linux":
+                verify_worker_stall(root, args, peer, host)
+            else:
+                print("SKIP: freezing the reviewed worker requires a Linux pidfd")
             recovered = run_case(root, args, blocker=False, ssh={**peer, "liveness": "quick"},
-                                 measured=True)
+                                 measured=True, generation_idle_seconds=2)
             if (recovered["ssh_liveness_profile"], recovered["ssh_server_alive_interval_s"],
-                recovered["ssh_server_alive_count_max"]) != ("quick", 1, 2):
+                recovered["ssh_server_alive_count_max"], recovered["generation_idle_seconds"]) != ("quick", 1, 2, 2):
                 raise RuntimeError("fresh quick invocation did not apply the reviewed keepalive")
             print("PASS: fresh reviewed invocation can run after fixture cleanup with quick liveness")
             print(json.dumps({

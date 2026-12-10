@@ -258,7 +258,7 @@ async fn sample(
             let load_ms = start.elapsed().as_millis();
             let generating = Instant::now();
             let (phases, visible) = timeout(config.profile.generation_deadline, generate(client, &base, &key, config, prompt,
-                GenerationOptions { load_ms, deterministic: true, require_phase_timings: true, report_buffered_rpc_progress: false }, &mut output
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: true, visible_idle_timeout: None, report_buffered_rpc_progress: false }, &mut output
             )).await.map_err(|_| failure("Arc generation deadline exceeded"))??
                 .ok_or_else(|| failure("missing native Arc phase timings"))?;
             Ok((load_ms,generating.elapsed().as_millis(),phases,visible))

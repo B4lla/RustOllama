@@ -283,3 +283,23 @@ Usa `quick` para comparar una red estable. En enlaces congestionados o
 Wi-Fi puede cortar antes una conexión recuperable; elimina el campo para
 volver al perfil normal. En dos pruebas locales: 8,37–8,83 s frente a 2,25–2,48 s.
 No se extrapola ese tiempo a una LAN física.
+
+### Worker atascado con SSH todavía conectado
+
+La opción `generation_idle_seconds` fija un plazo sin texto **después** del
+primer fragmento de una generación distribuida. Por omisión está
+deshabilitada; admite de 1 a 120 segundos y debe ser menor que el límite
+global de generación. Cada fragmento no vacío renueva el reloj. Comentarios
+SSE, metadatos de uso y señales de cierre no lo renuevan. El límite global
+sigue aplicándose al prefill y a toda la solicitud. Una tarea lenta puede
+agotar este límite sin que haya caído la conexión: selecciona un margen
+realista, especialmente con CPU o redes lentas.
+
+El fixture Linux congela exclusivamente el proceso nativo propio, ligado
+a un [descriptor pidfd](https://docs.python.org/3/library/os.html#os.pidfd_open),
+tras observar el primer texto bufferizado. No corta el canal SSH. Con un
+límite de 2 s aborta sin publicar resultado; conserva la sesión de control
+para recibir el recibo autenticado de espera del hijo directo. El fixture
+verifica además la salida del proceso mediante su descriptor y los puertos
+cerrados. No intenta migrar ni reanudar el trabajo. No acredita limpieza
+de un árbol remoto completo ni reemplaza la prueba sobre enlaces físicos.

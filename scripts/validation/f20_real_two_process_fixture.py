@@ -98,7 +98,8 @@ def free_ports(count=3):
             sock.close()
 
 
-def prepare_case(root, args, blocker, profile="baseline", measured=False, ssh=None, max_output=4):
+def prepare_case(root, args, blocker, profile="baseline", measured=False, ssh=None, max_output=4,
+                 worker_executable=None, generation_idle_seconds=None):
     if ssh is None:
         server, forward, worker = free_ports()
     else:
@@ -110,7 +111,7 @@ def prepare_case(root, args, blocker, profile="baseline", measured=False, ssh=No
     native = args.native_bin
     worker_config, coordinator_config = root / "worker.json", root / "coordinator.json"
     private_file(worker_config, json.dumps({
-        "source_commit": COMMIT, "rpc_server": artifact(native / "ggml-rpc-server"),
+        "source_commit": COMMIT, "rpc_server": artifact(worker_executable or (native / "ggml-rpc-server")),
         "private_dir": str(root), "worker_port": worker, "device": "CPU", "threads": 2,
         "startup_seconds": 15, "lifetime_seconds": 90,
     }))
@@ -130,7 +131,7 @@ def prepare_case(root, args, blocker, profile="baseline", measured=False, ssh=No
         "relay_profile": profile, "measure_native_phases": measured,
         "local_layers": 2 if blocker else 1, "context": 256, "max_output": max_output,
         "threads": 2, "startup_seconds": 25, "generation_seconds": 15,
-        "ssh": transport,
+        "generation_idle_seconds": generation_idle_seconds, "ssh": transport,
     }))
     return coordinator_config, ports
 
@@ -148,8 +149,11 @@ def confirm_ports_closed(ports, wait_seconds=0):
             time.sleep(.05)
 
 
-def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, rejected=False):
-    coordinator_config, ports = prepare_case(root, args, blocker, profile, measured, ssh)
+def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, rejected=False,
+             generation_idle_seconds=None):
+    coordinator_config, ports = prepare_case(
+        root, args, blocker, profile, measured, ssh, generation_idle_seconds=generation_idle_seconds
+    )
     action = "rpc-chat" if blocker or rejected else "rpc-compare"
     before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
     result = subprocess.run(

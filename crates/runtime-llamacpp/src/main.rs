@@ -233,8 +233,33 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
 struct GenerationOptions {
     load_ms: u128,
     deterministic: bool,
+    visible_idle_timeout: Option<Duration>,
     report_buffered_rpc_progress: bool,
     require_phase_timings: bool,
+}
+
+struct TextProgress {
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl TextProgress {
+    fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            timeout,
+            deadline: None,
+        }
+    }
+
+    fn observe(&mut self, event: &StreamEvent, now: impl FnOnce() -> tokio::time::Instant) -> bool {
+        if !matches!(event, StreamEvent::Text { content } if !content.is_empty()) {
+            return false;
+        }
+        if let Some(timeout) = self.timeout {
+            self.deadline = Some(now() + timeout);
+        }
+        true
+    }
 }
 
 async fn generate(
@@ -285,23 +310,34 @@ async fn generate(
     };
     let mut first_text_ms = None;
     let mut usage: Option<ReportedUsage> = None;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| failure("stream transport interrupted"))?
-    {
-        decoder.push(&chunk, |event| {
-            match &event {
-                StreamEvent::Text { .. } if first_text_ms.is_none() => {
-                    first_text_ms = Some(started.elapsed().as_millis());
-                    if options.report_buffered_rpc_progress {
-                        // Metadata only: stdout remains uncommitted until the
-                        // stream and transport both pass their cleanup gates.
-                        eprintln!("rpc_first_text_buffered_v1");
-                    }
+    let mut progress = TextProgress::new(options.visible_idle_timeout);
+    loop {
+        let part = if let Some(deadline) = progress.deadline {
+            // Poll the deadline first, so transport chatter cannot defer it.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(failure("distributed generation stopped making text progress"));
                 }
-                StreamEvent::Usage { usage: reported } => usage = Some(*reported),
-                _ => {}
+                next = response.chunk() => next,
+            }
+        } else {
+            response.chunk().await
+        };
+        let Some(chunk) = part.map_err(|_| failure("stream transport interrupted"))? else {
+            break;
+        };
+        decoder.push(&chunk, |event| {
+            if progress.observe(&event, tokio::time::Instant::now) && first_text_ms.is_none() {
+                first_text_ms = Some(started.elapsed().as_millis());
+                if options.report_buffered_rpc_progress {
+                    // Metadata only: stdout remains uncommitted until the
+                    // stream and transport both pass their cleanup gates.
+                    eprintln!("rpc_first_text_buffered_v1");
+                }
+            }
+            if let StreamEvent::Usage { usage: reported } = &event {
+                usage = Some(*reported);
             }
             // JSONL escapes terminal control characters; no untrusted raw ANSI output.
             serde_json::to_writer(&mut *output, &event).map_err(io::Error::other)?;
@@ -383,7 +419,7 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
             timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms, deterministic: false, require_phase_timings: false, report_buffered_rpc_progress: false }, &mut io::stdout())).await
+                GenerationOptions { load_ms, deterministic: false, require_phase_timings: false, visible_idle_timeout: None, report_buffered_rpc_progress: false }, &mut io::stdout())).await
                 .map_err(|_| failure("generation deadline exceeded"))?
         } => result,
     };
@@ -443,5 +479,53 @@ async fn main() -> ExitCode {
             eprintln!("llama-probe: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod text_progress_tests {
+    use super::*;
+
+    #[test]
+    fn only_nonempty_text_arms_or_renews_a_reviewed_idle_deadline() {
+        let now = tokio::time::Instant::now();
+        let limit = Duration::from_secs(2);
+        let mut clock = TextProgress::new(Some(limit));
+        assert_eq!(clock.deadline, None);
+        assert!(!clock.observe(&StreamEvent::Done, || now));
+        assert!(!clock.observe(
+            &StreamEvent::Text {
+                content: String::new()
+            },
+            || now
+        ));
+        assert_eq!(clock.deadline, None);
+        let text = StreamEvent::Text {
+            content: "x".to_owned(),
+        };
+        assert!(clock.observe(&text, || now));
+        let next = now + Duration::from_secs(1);
+        assert!(!clock.observe(
+            &StreamEvent::Finish {
+                reason: "stop".to_owned()
+            },
+            || next
+        ));
+        assert!(!clock.observe(
+            &StreamEvent::Usage {
+                usage: ReportedUsage {
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                    total_tokens: Some(2)
+                },
+            },
+            || next
+        ));
+        assert_eq!(clock.deadline, Some(now + limit));
+        assert!(clock.observe(&text, || next));
+        assert_eq!(clock.deadline, Some(next + limit));
+        let mut disabled = TextProgress::new(None);
+        assert!(disabled.observe(&text, || now));
+        assert_eq!(disabled.deadline, None);
     }
 }

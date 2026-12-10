@@ -195,7 +195,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F23 laboratorio: variantes de relay TCP acotadas, dirección de origen SSH opt-in y matriz de fases nativas/costes con paridad y cleanup. Baseline sigue por defecto; no equivale a rendimiento LAN ni a activar RDMA.
 - [x] F23 laboratorio: OpenSSH real en loopback con claves desechables, pin de host y forwarding exacto. Prueba negativa de identidades y destino no autorizado; comparación nativa y cierre. LAN física pendiente.
 - [x] F23 laboratorio: corte real del túnel OpenSSH durante generación bufferizada, sin publicación ni reintento, cleanup remoto desconocido sin recibo, y recuperación sólo con invocación nueva tras verificar el fixture. Queda LAN física.
-- [x] F23 laboratorio: caída silenciosa del túnel OpenSSH con sockets retenidos, comparación de keepalive normal/rápido, worker aún vivo tras timeout y limpieza observada sólo al liberar el fixture. Quedan pérdidas físicas y atasco del worker con SSH vivo.
+- [x] F23 laboratorio: caída silenciosa del túnel OpenSSH con sockets retenidos, comparación de keepalive normal/rápido, worker aún vivo tras timeout y limpieza observada sólo al liberar el fixture. Quedan pérdidas físicas.
+- [x] F23 laboratorio: timeout de progreso de texto opt-in; worker congelado con SSH vivo, sin salida ni reintento y recibo de cierre del hijo directo comprobado. Quedan calibración y pruebas en hosts físicos.
 - [ ] F23 producto/F23a: F21/F22 abiertas. Medir rutas y optimizaciones reales, perfilar runtime existente, seleccionar transporte autorizado, verificar aislamiento, estabilidad y consumo, evaluar pipeline sólo si falla RPC; feature flags y rollback reales pendientes. D187–D194.
 
 - [x] F24 laboratorio: evaluación separada de nueve estrategias con evidencia de compatibilidad, métricas y gates específicos, política explícita; 15 tests Rust escritos, no ejecutados.

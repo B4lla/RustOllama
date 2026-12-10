@@ -205,3 +205,13 @@ fixture. Un intento nuevo y revisado con el perfil rápido vuelve a producir
 el texto de referencia. OpenSSH 10.0p2 loopback: 8,37–8,83 s estándar y
 2,25–2,48 s rápido en dos pruebas. No mide SLA, pérdida sobre LAN ni progreso del
 worker cuando SSH sigue respondiendo.
+
+
+## F23 — falta de progreso con SSH todavía activo
+
+El fixture Linux suspende el worker CPU real tras el primer fragmento y
+conserva OpenSSH. Un plazo opcional de 2 s de texto sin progreso abortó el
+intento en 2,05 s en la muestra local, sin salida parcial. Se verifican una sola conexión SSH, recibo
+autenticado de espera del hijo directo, salida mediante pidfd, retirada de
+la clave HTTP efímera y puertos de prueba cerrados. No acredita reintento,
+migración, recolección de descendientes ni comportamiento en LAN.

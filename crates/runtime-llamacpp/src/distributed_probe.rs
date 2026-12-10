@@ -75,6 +75,8 @@ struct Chat {
     startup_seconds: u16,
     generation_seconds: u16,
     #[serde(default)]
+    generation_idle_seconds: Option<u16>,
+    #[serde(default)]
     relay_profile: RelayProfile,
     #[serde(default)]
     measure_native_phases: bool,
@@ -235,6 +237,20 @@ fn seconds(value: u16, max: u16) -> io::Result<Duration> {
         return Err(failure("invalid lifecycle duration"));
     }
     Ok(Duration::from_secs(u64::from(value)))
+}
+
+fn generation_idle_limit(reviewed: Option<u16>, total: Duration) -> io::Result<Option<Duration>> {
+    reviewed
+        .map(|value| {
+            let idle = seconds(value, 120)?;
+            if idle >= total {
+                return Err(failure(
+                    "text progress timeout must be shorter than the generation deadline",
+                ));
+            }
+            Ok(idle)
+        })
+        .transpose()
 }
 
 fn free_local(port: u16) -> io::Result<()> {
@@ -637,7 +653,7 @@ async fn baseline(
             let load_ms = load_start.elapsed().as_millis();
             let gen_start = Instant::now();
             let phases = timeout(local.profile.generation_deadline, generate(client, &base, &key, &local, prompt,
-                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases, report_buffered_rpc_progress: false }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases, visible_idle_timeout: None, report_buffered_rpc_progress: false }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
             Ok((gen_start.elapsed().as_millis(), phases))
         } => result,
     };
@@ -708,6 +724,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
     port(review.server_port)?;
     let start = seconds(review.startup_seconds, 300)?;
     let generation_limit = seconds(review.generation_seconds, 600)?;
+    let idle_limit = generation_idle_limit(review.generation_idle_seconds, generation_limit)?;
     let directory = private_dir(&review.private_dir)?;
     let binary = artifact(&review.llama_server, MAX_BINARY)?;
     let model = artifact(&review.model, MAX_MODEL)?;
@@ -858,7 +875,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             let gen_start = Instant::now();
             let load_ms = started.elapsed().as_millis();
             let phases = timeout(generation_limit, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases, report_buffered_rpc_progress: true },
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases, visible_idle_timeout: idle_limit, report_buffered_rpc_progress: true },
                 &mut output))
                 .await.map_err(|_| failure("generation timed out"))??;
             Ok(RunObservation {
@@ -888,6 +905,10 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
     let removed = api_key.close();
     closed_model?;
     removed?;
+    if run.is_err() && matches!(closed_forward, Ok(true)) {
+        // Only finish_forward authenticates the exact remote reaping receipt.
+        eprintln!("rpc_failed_attempt_remote_child_reaped_v1");
+    }
     let (run, worker_reaped) = after_remote_cleanup(run, closed_forward)?;
     let mut log_task = log_task;
     let logged = match timeout(Duration::from_secs(3), &mut log_task).await {
@@ -941,6 +962,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             "ssh_source_binding_requested": review.ssh.source_ipv4.is_some(),
             "ssh_loopback_fixture_requested": review.ssh.loopback_fixture,
             "ssh_liveness_profile": review.ssh.liveness.label(),
+            "generation_idle_seconds": review.generation_idle_seconds,
             "ssh_server_alive_interval_s": review.ssh.liveness.interval(),
             "ssh_server_alive_count_max": SshLiveness::MISSES,
             "connections_through_generation": complete.connections,
@@ -1092,6 +1114,20 @@ mod tests {
         peer.managed_worker.as_mut().unwrap().launcher = "/opt/w;id".to_owned();
         assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
         assert!(!safe_remote_path("/opt/../launcher"));
+    }
+
+    #[test]
+    fn idle_limit_is_opt_in_bounded_and_shorter_than_the_overall_deadline() {
+        let total = Duration::from_secs(15);
+        assert_eq!(generation_idle_limit(None, total).unwrap(), None);
+        assert_eq!(
+            generation_idle_limit(Some(2), total).unwrap(),
+            Some(Duration::from_secs(2))
+        );
+        for value in [0, 15, 16, 121] {
+            assert!(generation_idle_limit(Some(value), total).is_err());
+        }
+        assert!(generation_idle_limit(Some(121), Duration::from_secs(600)).is_err());
     }
 
     #[test]
