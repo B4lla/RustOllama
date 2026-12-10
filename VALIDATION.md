@@ -108,3 +108,7 @@ Tres pruebas Rust escritas no ejecutadas, SQL staged sin instalar. Ver `docs/evi
 Cinco pruebas Rust escritas, no ejecutadas. Ninguna consulta real de Rust a proveedores. Ver `docs/evidence/f17-upstream-models/closure.md`.
 
 F17 cache/merge upstream: dos pruebas adicionales escritas, no ejecutadas. Sin persistencia host ni promoción offline.
+
+## F17 descarga upstream/CDN
+
+Tres pruebas Rust escritas, no ejecutadas; sin red real. Ver `docs/evidence/f17-upstream-download/closure.md`.

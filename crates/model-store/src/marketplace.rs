@@ -240,6 +240,18 @@ impl Catalog{
         }
         let rev=self.bump(now)?;self.marks=marks;Ok((rev,ignored))
     }
+    /// Product candidate for reviewed provider origin. Catalog revision,
+    /// exact entry, license approval and provider review must all match.
+    pub fn upstream_download_spec(&self,owner:Hash,expected:u64,review:crate::upstream::DownloadReview,
+        confirmed:Hash,now:u64,host_authorized:bool)->Result<crate::download::Spec,Error>{
+        self.check(owner,expected,now)?;
+        if !host_authorized{return Err(Error::Denied);}
+        if now>=self.expires{return Err(Error::Expired);}
+        let(entry,origin,provenance,expires)=review.consume(owner,confirmed,now).map_err(|_|Error::Denied)?;
+        let(e,d)=self.entries.get(&entry.key).ok_or(Error::Missing)?;
+        if e!=&entry{return Err(Error::Stale);}
+        crate::download::Spec::new_upstream(owner,entry,*d,&origin,provenance,expires.min(self.expires)).map_err(|_|Error::Denied)
+    }
     /// An exact fresh catalog record and separately reviewed artifact URL.
     /// No default source inference, publisher proof or permission by hash.
     pub fn download_spec(&self,owner:Hash,expected:u64,key:&Key,digest:Hash,url:&str,provenance:Hash,now:u64,confirmed:bool)->Result<crate::download::Spec,Error>{

@@ -232,7 +232,7 @@ fn parse(q:&Query,raw:&[u8])->Result<Payload>{
 /// quantization or license from name. Evidence is not cryptographic proof.
 pub struct Review{pub snapshot:Hash,pub artifact:String,pub publisher:String,pub license:String,
     pub architecture:String,pub quantization:String,pub provenance:Hash,pub standalone_verified:bool}
-pub struct Candidate{entry:Entry,source:Hash,provenance:Hash,owner:Hash,expires:u64,issued:u64}
+pub struct Candidate{entry:Entry,source:Hash,provenance:Hash,owner:Hash,expires:u64,issued:u64,origin:String}
 impl Candidate{
     pub fn entry(&self)->&Entry{&self.entry}
     pub fn source_digest(&self)->Hash{self.source}
@@ -265,15 +265,45 @@ impl Snapshot{
             _=>return Err(Error::Unsupported),
         };
         let a=artifact.ok_or(Error::Invalid)?;
-        // Namespaced collision-resistant identifiers, immutable revision and
-        // exact file identity. No URL derived for download: CDNs/redirect
-        // policy and license consent are independent.
+        let origin=match &self.payload{
+            Payload::Hf{repo,revision,..}=>format!("https://huggingface.co/{repo}/resolve/{revision}/{}",a.name),
+            Payload::Ollama{namespace,model,..}=>format!("https://registry.ollama.ai/v2/{namespace}/{model}/blobs/sha256:{}",a.digest),
+            _=>return Err(Error::Unsupported),
+        };
+        // Namespaced immutable artifact identity. No CDN URL persisted or inferred.
         let entry=Entry{key:Key{model:format!("model-{}",hex(hash(source_id.as_bytes()))),version:revision.clone(),
             variant:format!("file-{}",hex(hash(a.name.as_bytes())))},publisher:r.publisher,license:r.license,
             architecture:r.architecture,quantization:r.quantization,file_type:None,parameters:None,
             bytes:a.bytes,context:None,vision:Capability::Unknown,tools:Capability::Unknown,blob_sha256:a.digest.clone(),
             source_revision:revision,homepage:None};
         marketplace::encode(vec![entry.clone()]).map_err(|_|Error::Invalid)?;
-        Ok(Candidate{entry,source:self.source,provenance:r.provenance,owner,expires:self.expires,issued:now})
+        Ok(Candidate{entry,source:self.source,provenance:r.provenance,owner,expires:self.expires,issued:now,origin})
+    }
+}
+
+pub struct DownloadReview{owner:Hash,entry:Entry,origin:String,provenance:Hash,issued:u64,expires:u64,fingerprint:Hash}
+impl DownloadReview{
+    pub fn fingerprint(&self)->Hash{self.fingerprint}
+    pub fn entry(&self)->&Entry{&self.entry}
+    pub fn origin(&self)->&str{&self.origin}
+    pub(crate) fn consume(self,owner:Hash,confirmed:Hash,now:u64)->Result<(Entry,String,Hash,u64)>{
+        if owner!=self.owner||confirmed!=self.fingerprint{return Err(Error::Denied);}
+        if now<self.issued||now>=self.expires{return Err(Error::Expired);}
+        Ok((self.entry,self.origin,self.provenance,self.expires))
+    }
+}
+impl Candidate{
+    /// Separate exact license/artifact consent, not inherited from review
+    /// or catalog merge. Binds the first-party immutable origin.
+    pub fn preview_download(&self,owner:Hash,now:u64,host_authorized:bool)->Result<DownloadReview>{
+        self.checked_entry(owner,now)?;
+        if !host_authorized{return Err(Error::Denied);}
+        let expires=self.expires.min(now.checked_add(300_000).ok_or(Error::Capacity)?);
+        let mut h=Sha256::new();h.update(b"f17-upstream-download-review-v1");h.update(owner);
+        h.update(self.source);h.update(self.provenance);field(&mut h,self.origin.as_bytes());
+        h.update(hash(&serde_json::to_vec(&self.entry).map_err(|_|Error::Parse)?));
+        h.update(now.to_le_bytes());h.update(expires.to_le_bytes());
+        Ok(DownloadReview{owner,entry:self.entry.clone(),origin:self.origin.clone(),provenance:self.provenance,
+            issued:now,expires,fingerprint:h.finalize().into()})
     }
 }

@@ -688,3 +688,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 fuentes de modelos
 
 - Candidato TTL <=24 h, metadata cap 512 KiB, 50 resultados HF primera página, Ollama Registry v2 legado explícito. Promoción single-file sólo tras review host; no inferir licencias, no redirect/auth/descarga automática. Compatibilidad real y política CDN pendientes.
+
+### F17 redirecciones CDN
+
+- Candidatos tres saltos, 120 s por cadena, review 5 min, URLs HTTPS absolutas canónicas y allowlist exacta host por destino. Auth, Xet nativo, redirects relativos y retries pendientes; no persistir URLs firmadas.

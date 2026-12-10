@@ -87,3 +87,28 @@ fn merge_keeps_existing_entries_and_rejects_conflicting_version(){
     let page=cat.page([1;32],rev,&Filter::default(),None,10,100).unwrap();
     assert!(page.cards.iter().all(|c|c.expired));
 }
+
+#[test]
+fn provider_download_review_binds_catalog_license_and_origin(){
+    use ai_model_store::marketplace::Catalog;
+    let s=Plan::new([1;32],hf(),1,100,None,true).unwrap().accept(200,None,&body(false),None,2,true).unwrap();
+    let candidate=s.review([1;32],review(&s,"model.gguf"),3,true).unwrap();
+    let mut cat=Catalog::new([1;32],[2;32]).unwrap();
+    let a=candidate.preview_download([1;32],4,true).unwrap();
+    assert_eq!(a.origin(),format!("https://huggingface.co/org/model/resolve/{SHA}/model.gguf"));
+    let b=candidate.preview_download([1;32],4,true).unwrap();let h=b.fingerprint();
+    let rev=cat.merge_upstream([1;32],0,&[candidate],4,true).unwrap();
+    assert!(cat.upstream_download_spec([1;32],rev,a,[0;32],5,true).is_err());
+    let spec=cat.upstream_download_spec([1;32],rev,b,h,5,true).unwrap();
+    assert_eq!(spec.bytes(),100);
+}
+#[test]
+fn ollama_blob_origin_is_digest_not_tag(){
+    use ai_model_store::marketplace::Catalog;
+    let s=Plan::new([1;32],oq(),1,100,None,true).unwrap().accept(200,None,&ollama(false),None,2,true).unwrap();
+    let c=s.review([1;32],review(&s,BLOB),3,true).unwrap();
+    let a=c.preview_download([1;32],4,true).unwrap();let h=a.fingerprint();
+    assert_eq!(a.origin(),format!("https://registry.ollama.ai/v2/library/fixture/blobs/sha256:{BLOB}"));
+    let mut cat=Catalog::new([1;32],[2;32]).unwrap();let rev=cat.merge_upstream([1;32],0,&[c],4,true).unwrap();
+    assert!(cat.upstream_download_spec([1;32],rev,a,h,100,true).is_err());
+}

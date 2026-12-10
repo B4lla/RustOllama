@@ -11,6 +11,8 @@ pub mod upstream;
 #[cfg(feature="download-http-lab")]
 pub mod upstream_http;
 #[cfg(feature="download-http-lab")]
+pub mod redirect_download;
+#[cfg(feature="download-http-lab")]
 pub mod download_http;
 
 use ai_gguf_format::Metadata;

@@ -22,13 +22,26 @@ fn etag_valid(s:&str)->bool{
 /// Exact fresh catalog entry, direct HTTPS artifact and reviewed provenance.
 /// No credentials, query strings, redirect endpoints or mutable URL aliases
 /// are inferred from the catalog homepage.
-pub struct Spec{owner:Hash,entry:Entry,entry_digest:Hash,url:String,id:String}
+pub struct Spec{owner:Hash,entry:Entry,entry_digest:Hash,url:String,id:String,upstream_expires:Option<u64>}
 impl Spec{
     pub(crate) fn new(owner:Hash,entry:Entry,entry_digest:Hash,url:&str,provenance:Hash,confirmed:bool)->Result<Self>{
         if !confirmed||owner==[0;32]||provenance==[0;32]||entry_digest==[0;32]{return Err(Error::Denied);}
         if !super::marketplace::url(url)||!url.strip_prefix("https://").is_some_and(|s|s.split_once('/').is_some_and(|(_,p)|!p.is_empty())){return Err(Error::Invalid);}
         let mut h=Sha256::new();h.update(b"f17-model-download-v1");h.update(owner);h.update(entry_digest);h.update(provenance);field(&mut h,url.as_bytes());
-        Ok(Self{owner,entry,entry_digest,url:url.to_owned(),id:hex(h.finalize().into())})
+        Ok(Self{owner,entry,entry_digest,url:url.to_owned(),id:hex(h.finalize().into()),upstream_expires:None})
+    }
+    pub(crate) fn new_upstream(owner:Hash,entry:Entry,entry_digest:Hash,url:&str,provenance:Hash,expires:u64)->Result<Self>{
+        // Only the internally derived Ollama digest path admits a colon.
+        // Never allow arbitrary colon, query or mutable alias.
+        let normalized=if let Some((prefix,digest))=url.rsplit_once("/blobs/sha256:"){
+            if !prefix.starts_with("https://registry.ollama.ai/v2/")||digest!=entry.blob_sha256{return Err(Error::Invalid);}
+            format!("{prefix}/blobs/sha256-{digest}")
+        }else{
+            if !url.starts_with("https://huggingface.co/"){return Err(Error::Invalid);}url.to_owned()
+        };
+        let mut spec=Self::new(owner,entry,entry_digest,&normalized,provenance,true)?;
+        let mut h=Sha256::new();h.update(b"f17-upstream-job-v1");field(&mut h,spec.id.as_bytes());field(&mut h,url.as_bytes());
+        spec.id=hex(h.finalize().into());spec.url=url.to_owned();spec.upstream_expires=Some(expires);Ok(spec)
     }
     pub fn id(&self)->&str{&self.id}
     pub fn bytes(&self)->u64{self.entry.bytes}
@@ -78,16 +91,20 @@ fn reserve(root:&Path,owner:Hash,spec:&Spec,b:Budget)->Result<()>{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Progress{pub received:u64,pub total:u64,pub checkpoint:Hash}
 /// Exact range request; ETag is private to the adapter and never logged.
-pub struct Range{job:String,url:String,owner:Hash,start:u64,end:u64,total:u64,etag:Option<String>,checkpoint:Hash}
+pub struct Range{job:String,url:String,owner:Hash,start:u64,end:u64,total:u64,etag:Option<String>,checkpoint:Hash,upstream_expires:Option<u64>}
 impl Range{
     pub fn url(&self)->&str{&self.url}
     pub fn start(&self)->u64{self.start}
     pub fn end(&self)->u64{self.end}
     pub fn bytes(&self)->u64{self.end-self.start+1}
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn is_upstream(&self)->bool{self.upstream_expires.is_some()}
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn upstream_live(&self,now:u64)->bool{self.upstream_expires.is_some_and(|e|now<e)}
     pub fn fingerprint(&self)->Hash{
         let mut h=Sha256::new();h.update(b"f17-model-range-v1");field(&mut h,self.job.as_bytes());h.update(self.owner);
         field(&mut h,self.url.as_bytes());h.update(self.start.to_le_bytes());h.update(self.end.to_le_bytes());h.update(self.total.to_le_bytes());
-        h.update(self.checkpoint);if let Some(e)=&self.etag{h.update(hash(e.as_bytes()));}h.finalize().into()
+        h.update(self.checkpoint);if let Some(e)=self.upstream_expires{h.update([1]);h.update(e.to_le_bytes());}else{h.update([0]);}if let Some(e)=&self.etag{h.update(hash(e.as_bytes()));}h.finalize().into()
     }
     pub(crate) fn etag(&self)->Option<&str>{self.etag.as_deref()}
 }
@@ -160,12 +177,18 @@ impl<'a> Session<'a>{
         }Ok(())
     }
     pub fn owner(&self)->Hash{self.spec.owner}
+    #[cfg(feature="download-http-lab")]
+    pub(crate) fn preflight_upstream(&self,r:&Range,now:u64)->Result<()>{
+        self.validate_range(r)?;
+        if !r.upstream_live(now)||self.quota.is_none(){return Err(Error::Denied);}
+        self.check_quota()
+    }
     pub fn progress(&self)->Progress{Progress{received:self.c.received,total:self.c.total,checkpoint:self.c.prefix}}
     pub fn next(&self)->Result<Range>{
         if self.failed||self.c.received==self.c.total{return Err(Error::Incomplete);}
         let n=(self.c.total-self.c.received).min(self.budget.chunk_bytes);
         Ok(Range{job:self.spec.id.clone(),url:self.spec.url.clone(),owner:self.spec.owner,start:self.c.received,end:self.c.received+n-1,total:self.c.total,
-            etag:self.c.etag.clone(),checkpoint:self.c.prefix})
+            etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_expires:self.spec.upstream_expires})
     }
     pub fn validate_range(&self,r:&Range)->Result<()>{if r.fingerprint()!=self.next()?.fingerprint(){return Err(Error::Stale);}Ok(())}
     /// Strict single-part 206 response with exact Content-Range and strong

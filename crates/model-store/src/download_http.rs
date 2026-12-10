@@ -9,7 +9,7 @@ pub enum Error{Denied,Stale,Transport,Capacity,Cancelled,Integrity,Store}
 pub struct Dns{request:Request,domain:String}
 impl Dns{pub fn request(&self)->&Request{&self.request}}
 pub fn dns(policy:&RemotePolicy,scope:&Scope,r:&Range,owner_verified:bool)->Result<Dns,Error>{
-    if !owner_verified{return Err(Error::Denied);}
+    if !owner_verified||r.is_upstream(){return Err(Error::Denied);}
     let target=policy.check_target(scope,r.url(),0).map_err(|_|Error::Denied)?;
     let request=policy.dns_request(scope,r.url(),0).map_err(|_|Error::Denied)?;
     Ok(Dns{request,domain:target.domain().to_owned()})
@@ -22,7 +22,7 @@ pub async fn resolve<C:Future<Output=()>>(d:Dns,a:Authorized,now:u64,cancel:C)->
     if ips.is_empty(){return Err(Error::Transport);}Ok(ips)
 }
 pub fn request(remote:&RemotePolicy,scope:&Scope,r:&Range,answers:&[IpAddr],selected:Ipv4Addr,owner_verified:bool)->Result<Request,Error>{
-    if !owner_verified||r.bytes()>MAX_RANGE{return Err(Error::Denied);}
+    if !owner_verified||r.is_upstream()||r.bytes()>MAX_RANGE{return Err(Error::Denied);}
     let hop=remote.plan_hop(scope,r.url(),0,answers,selected).map_err(|_|Error::Denied)?;
     let mut h=Sha256::new();h.update(b"f17-download-range-get-v1");h.update(hop.request().fingerprint);h.update(r.fingerprint());
     Ok(Request{scope:scope.clone(),action:Action::Network,fingerprint:h.finalize().into()})
