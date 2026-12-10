@@ -81,3 +81,10 @@ físicos ni a Arc, SYCL, Vulkan o NPU.
 
 - Rust 1.85.1 Linux: 171 tests de `ai-runtime` y `ai-runtime-llamacpp` con todas las features; Clippy estricto y build de binarios aprobados. Pruebas nuevas: resultados IR dispares/dispositivo distinto/hash incorrecto, y comparación Arc con backend/revisión/ID exactos sobre capturas sintéticas.
 - OpenVINO 2025.4.0 CPU real: el IR sintético XML/BIN salió `-1.109375` exactamente en seis ensayos. `f22_openvino_ir_fixture.py check-cpu` verificó la captura. `ir-compare NPU` sin NPU disponible no publicó resumen. No se validó ejecución Arc/NPU, comparación física ni utilidad de un modelo auxiliar real.
+
+
+## F22 — exportación/reimportación OpenVINO en memoria
+
+- Linux CPU, build OpenVINO 2025.4.0, CMake 3.31.6, binario nativo local. La fixture de puntuación exportó un blob de 3.502 bytes. Otro `ov::Core` en el mismo proceso lo importó; las seis salidas originales y seis importadas fueron exactamente `-1.109375`. El lanzador comparó 36 pares sin error en tres invocaciones; la solicitud NPU sin dispositivo no emitió resumen.
+- Rust 1.85.1: 172 tests aptos de ambos paquetes con todas las features, Clippy estricto y build de binarios aprobados. Pruebas de rechazo para segunda captura ausente/extra, cambio de build o ID, blob por encima del límite y discrepancia de resultados.
+- No se importó un blob de disco, no se midió cold-start entre procesos y no se ejecutó el SDK en Windows ni en Arc/NPU físicos. No se infiere velocidad de producción.

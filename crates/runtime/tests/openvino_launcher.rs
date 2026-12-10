@@ -263,3 +263,65 @@ fn ir_uses_two_reviewed_files_and_rejects_bad_hash_or_uncertain_device() {
     );
     assert!(!dir.path().join("ran-with-bad-tolerance").exists());
 }
+
+#[test]
+fn roundtrip_reports_only_matching_import_for_reviewed_device() {
+    let dir = scratch();
+    let xml = dir.path().join("model.xml");
+    let bin = dir.path().join("model.bin");
+    fs::write(&xml, b"reviewed graph fixture").unwrap();
+    fs::write(&bin, []).unwrap();
+    for path in [&xml, &bin] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let x = format!("{:x}", Sha256::digest(fs::read(&xml).unwrap()));
+    let b = format!("{:x}", Sha256::digest([]));
+    let mode = [
+        "ir-roundtrip",
+        "NPU",
+        xml.to_str().unwrap(),
+        &x,
+        bin.to_str().unwrap(),
+        &b,
+        "0",
+        "0",
+    ];
+    let fresh = ir_capture("NPU", -1.0);
+    let response = |imported: &str| format!("OVR1\t70\t3\n{fresh}{imported}");
+    let test = |payload: &str| {
+        let command = format!("test \"$1\" = ir-roundtrip || exit 9\n{}", report(payload));
+        fixture(&dir, &command, "4", &mode)
+    };
+
+    let valid = response(&ir_capture("NPU", -1.0));
+    let output = test(&valid);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("OVC1\tNPU\tmodel_sha256="));
+    assert!(text.contains("\tcompiled_bytes=70\tcompile_ns=1\texport_ns=3\timport_ns=1\t"));
+    assert!(text.ends_with("\tvalues=36\tmax_abs_error=0\n"));
+    rejected(
+        test(&response(&ir_capture("CPU", -1.0))),
+        "invalid compiled IR roundtrip",
+    );
+    rejected(
+        test(&response(&ir_capture("NPU", -0.5))),
+        "exceeded reviewed tolerance",
+    );
+    rejected(
+        test(&valid.replace("OVR1\t70", "OVR1\t67108865")),
+        "invalid compiled IR roundtrip",
+    );
+    rejected(
+        test(&format!("OVR1\t70\t3\n{fresh}")),
+        "invalid compiled IR roundtrip",
+    );
+    rejected(
+        test(&format!("OVR1\t70\t3\n{fresh}{fresh}{fresh}")),
+        "invalid compiled IR roundtrip",
+    );
+    rejected(
+        test(&valid.replace("7265766965776564", "7374616c65")),
+        "reviewed device, build or tolerance",
+    );
+}

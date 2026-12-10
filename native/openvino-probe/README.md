@@ -128,6 +128,32 @@ revisado, cargas de usuario o modelos dinámicos; este alcance no usa GenAI.
 Ni la conversión, ni la identidad OS/PnP ni el rendimiento de NPU quedan
 validados por la fixture de CPU.
 
+## Exportación y reimportación de un IR compilado
+
+```powershell
+# Usar el mismo modelo revisado y variables de la sección anterior.
+& $runner $probe $hash $lab $build 60 ir-roundtrip CPU $xml $x $bin $b 0 0
+# Sólo si el inventario contiene el ID exacto y el plugin admite export/import:
+& $runner $probe $hash $lab $build 60 ir-roundtrip NPU $xml $x $bin $b 0 0
+```
+
+El helper compila e infiere, exporta hasta 64 MiB a memoria y destruye los
+objetos de compilación. Un `ov::Core` nuevo importa ese stream para el mismo
+ID; no usa otro dispositivo ni acepta blobs externos. Se repiten los seis
+ensayos y el lanzador exige el build, ID, dimensiones y tolerancias revisados
+antes de entregar `OVC1`. El tamaño es el límite del blob serializado, no
+de los buffers del SDK o del driver. El timeout abarca el proceso completo;
+no se informa liberación física.
+
+`OVC1` separa los tiempos de compilación, exportación e importación y las
+medianas de inferencia sin warmup. No es una prueba de hit persistente, de
+arranque en otro proceso ni de portabilidad entre drivers. El auxiliar
+emite `OVR1` seguido de dos capturas OVP1 IR; en la captura importada el
+campo de lectura mide la preparación del stream y el de compilación mide
+la importación. No se publica el blob ni se activa la caché del producto.
+Si falla el plugin o la comparación numérica, se devuelve código distinto
+de cero y no se emite resumen.
+
 ## Referencias oficiales consultadas
 
 - https://docs.openvino.ai/2025/api/c_cpp_api/classov_1_1_core.html

@@ -62,3 +62,15 @@ ai-runtime. Revisar/regenerar lockfile según README antes de --locked.
 Faltan SDK/upstream fijados y adaptadores de import/export de caché reales,
 identidad física/ACL, supervisor, leases de ejecución durables, crash/power
 loss, GC, catálogo CAS y pruebas CPU/GPU/NPU/RPC. D163/D181 siguen abiertos.
+
+
+## Ensayo de OpenVINO antes de persistir
+
+`ov-probe ir-roundtrip` verifica en laboratorio el productor y consumidor
+del formato compilado mediante las APIs de OpenVINO, sin conectar los blobs
+al almacén de arriba. Lo exporta a un stream acotado y lo reimporta con otro
+Core en el mismo proceso, dispositivo y build; conserva sólo métricas y
+resultados. Ver [instrucciones](../native/openvino-probe/README.md#exportación-y-reimportación-de-un-ir-compilado).
+La frontera de persistencia sigue cerrada: faltan identidad física y del
+driver, confianza de procedencia, política de actualización, ejecución de
+importación en otro proceso, leases y decisión de producto.

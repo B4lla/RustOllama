@@ -70,6 +70,50 @@ impl Model {
         publish(&data)
     }
 
+    pub async fn roundtrip(
+        &self,
+        helper: &Helper,
+        build: &str,
+        device: &str,
+        policy: Tolerance,
+    ) -> io::Result<()> {
+        let data = helper
+            .capture(
+                &[
+                    "ir-roundtrip",
+                    device,
+                    path_arg(&self.xml, "xml")?,
+                    path_arg(&self.bin, "bin")?,
+                ],
+                openvino_probe::MAX_ROUNDTRIP_BYTES,
+            )
+            .await?;
+        let observed = openvino_probe::parse_roundtrip(&data)
+            .map_err(|_| err("invalid compiled IR roundtrip"))?;
+        let result = observed
+            .compare(device, build, policy)
+            .map_err(|_| err("roundtrip does not match reviewed device, build or tolerance"))?;
+        if result.mismatches != 0 {
+            return Err(err("roundtrip exceeded reviewed tolerance"));
+        }
+        let summary = format!(
+            "OVC1\t{device}\tmodel_sha256={:x}\thelper_sha256={:x}\tcompiled_bytes={}\tcompile_ns={}\texport_ns={}\timport_ns={}\tfresh_median_ns={}\timported_median_ns={}\tabs={}\trel={}\tvalues={}\tmax_abs_error={}\n",
+            sha2::digest::Output::<Sha256>::from(self.digest),
+            sha2::digest::Output::<Sha256>::from(helper.digest()),
+            observed.blob_bytes(),
+            observed.fresh().compile_ns(),
+            observed.export_ns(),
+            observed.imported().compile_ns(),
+            result.baseline_median_ns,
+            result.candidate_median_ns,
+            policy.absolute,
+            policy.relative,
+            result.compared_values,
+            result.max_absolute_error,
+        );
+        publish(summary.as_bytes())
+    }
+
     pub async fn compare(
         &self,
         helper: &Helper,

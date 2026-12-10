@@ -4,6 +4,8 @@ use crate::accelerator::Digest;
 use std::collections::BTreeSet;
 
 pub const MAX_CAPTURE_BYTES:usize=256*1024;
+pub const MAX_COMPILED_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ROUNDTRIP_BYTES: usize = MAX_CAPTURE_BYTES * 2 + 128;
 pub const MAX_DEVICES:usize=32;
 pub const MAX_ELEMENTS:usize=4096;
 pub const TRIALS:usize=6;
@@ -182,6 +184,10 @@ pub fn compare_cpu(baseline:&Run,a:Binding,candidate:&Run,b:Binding,tolerance:To
         baseline.runtime_build!=candidate.runtime_build||baseline.kind!=candidate.kind||
         baseline.family!=Family::Cpu||candidate.family==Family::Cpu||
         baseline.input_shape!=candidate.input_shape||baseline.output_shape!=candidate.output_shape{return Err(Error::Incomparable);}
+    Ok(compare_trials(baseline, candidate, tolerance))
+}
+
+fn compare_trials(baseline: &Run, candidate: &Run, tolerance: Tolerance) -> Comparison {
     let mut result=Comparison{compared_values:0,mismatches:0,max_absolute_error:0.0,
         baseline_median_ns:baseline.median_ns(),candidate_median_ns:candidate.median_ns()};
     for reference in &baseline.trials{
@@ -194,5 +200,97 @@ pub fn compare_cpu(baseline:&Run,a:Binding,candidate:&Run,b:Binding,tolerance:To
             }
         }
     }
-    Ok(result)
+    result
+}
+
+/// Checked observations from a same-process export/import of a private compiled
+/// blob. The native helper owns the blob; the protocol never transports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roundtrip {
+    blob_bytes: u64,
+    export_ns: u64,
+    fresh: Run,
+    imported: Run,
+}
+
+impl Roundtrip {
+    pub fn blob_bytes(&self) -> u64 {
+        self.blob_bytes
+    }
+    pub fn export_ns(&self) -> u64 {
+        self.export_ns
+    }
+    pub fn fresh(&self) -> &Run {
+        &self.fresh
+    }
+    pub fn imported(&self) -> &Run {
+        &self.imported
+    }
+
+    /// Check all fresh/imported sample pairs using the reviewed tolerance.
+    /// This does not authenticate device identity or certify a cache hit.
+    pub fn compare(
+        &self,
+        device: &str,
+        build: &str,
+        tolerance: Tolerance,
+    ) -> Result<Comparison, Error> {
+        tolerance.validate()?;
+        if self.fresh.device != device || self.fresh.runtime_build != build {
+            return Err(Error::Incomparable);
+        }
+        Ok(compare_trials(&self.fresh, &self.imported, tolerance))
+    }
+}
+
+/// OVR1 wraps two complete OVP1 IR frames. The imported frame's read/build
+/// fields record stream preparation and import, not a second model compile.
+pub fn parse_roundtrip(raw: &[u8]) -> Result<Roundtrip, Error> {
+    if raw.len() > MAX_ROUNDTRIP_BYTES {
+        return Err(Error::Limit);
+    }
+    let Some(header_end) = raw.iter().position(|&b| b == b'\n') else {
+        return Err(Error::Framing);
+    };
+    if header_end > 128 {
+        return Err(Error::Limit);
+    }
+    let header = std::str::from_utf8(&raw[..header_end]).map_err(|_| Error::Framing)?;
+    let f = fields(header.strip_suffix('\r').unwrap_or(header), 3)?;
+    if f[0] != "OVR1" {
+        return Err(Error::Version);
+    }
+    let blob_bytes = positive(f[1])?;
+    if blob_bytes > MAX_COMPILED_BLOB_BYTES {
+        return Err(Error::Limit);
+    }
+    let export_ns = positive(f[2])?;
+    let body = &raw[header_end + 1..];
+    let end = body
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(TRIALS + 2)
+        .ok_or(Error::Framing)?
+        .0
+        + 1;
+    let (fresh, imported) = body.split_at(end);
+    let (Capture::Run(fresh), Capture::Run(imported)) = (parse(fresh)?, parse(imported)?) else {
+        return Err(Error::Incomparable);
+    };
+    if fresh.kind != Kind::Ir
+        || imported.kind != Kind::Ir
+        || fresh.runtime_build != imported.runtime_build
+        || fresh.device != imported.device
+        || fresh.input_shape != imported.input_shape
+        || fresh.output_shape != imported.output_shape
+    {
+        return Err(Error::Incomparable);
+    }
+    Ok(Roundtrip {
+        blob_bytes,
+        export_ns,
+        fresh,
+        imported,
+    })
 }
