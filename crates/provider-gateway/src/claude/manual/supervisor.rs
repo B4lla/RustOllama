@@ -380,8 +380,19 @@ impl<H: Host> Supervisor<H> {
             self.storage_fault = true;
             return Err(self.fail_stage(e.into()));
         }
-        // Require an exact, sealed native surface before publishing readiness.
+        // The native child identity is already durable. Recheck the
+        // live authorization/configuration after creation and journal I/O,
+        // before reporting a suspended process ready for human interaction.
+        // On drift retain custody and request stop, not another launch.
         if self.terminal_required {
+            let post = match self.host.inspect(&proof.review.verified) {
+                Ok(i) if i.valid() && i == *live => i,
+                _ => return Err(self.fail_stage(Error::Isolation)),
+            };
+            let now = self.staged_clock(now).map_err(|e| self.fail_stage(e))?;
+            if let Err(e) = self.gate.revalidate(&post.verified, now) {
+                return Err(self.fail_stage(e.into()));
+            }
             let binding = match self.host.terminal_status(&proof.review) {
                 Ok(terminal::Observation::Bound { binding, access: Access::Sealed })
                     if binding.valid(&proof.review, &proof.process) &&

@@ -1,0 +1,178 @@
+#![allow(clippy::unwrap_used,clippy::expect_used)]
+use super::*;
+use super::super::authorization::{AccountObservation,Charge,NativeLogin};
+use super::super::supervisor::{BackendError,Isolation,Launch,Observation};
+use super::super::terminal_access::{self as t,Access,Binding,Privacy};
+use super::super::{End,Handoff,ProcessRef,ReleaseProof,Review,SpawnProof,Target};
+use ai_domain::{ConversationId,OwnerId,WorkspaceId};
+use crate::{AccountId,AccountSnapshot,AccountState,Billing,ProviderId};
+use std::{cell::{Cell,RefCell},rc::Rc,path::PathBuf};
+fn ev(s:&str)->EvidenceId{EvidenceId::parse(s).unwrap()}
+fn attempt(s:&str)->AttemptId{AttemptId::parse(s).unwrap()}
+fn account()->AccountObservation{
+    let root=if cfg!(windows){"C:\\fixture"}else{"/fixture"};
+    let owner=OwnerId::parse("owner").unwrap();
+    let v=Verified{target:Target::new(PathBuf::from(root).join("claude"),PathBuf::from(root).join("project"),
+        "fixture".into(),[1;32],[2;32]).unwrap(),account:AccountSnapshot{
+        key:AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").unwrap(),account:AccountId::parse("account").unwrap()},
+        scope:Scope{owner,workspace:WorkspaceId::parse("workspace").unwrap(),project:None,conversation:ConversationId::parse("chat").unwrap()},
+        state:AccountState::Active,billing:Billing::Subscription,valid_until_ms:100},
+        official_binary:ev("binary"),permitted_interactive_use:ev("terms"),subscription_no_extra_charge:ev("billing"),
+        effective_config_review:ev("config"),workspace_review:ev("workspace"),observed_at_ms:1,valid_until_ms:80};
+    AccountObservation{verified:v,generation:1,login_binding:ev("login"),isolation_evidence:ev("account-isolated"),
+        login:NativeLogin::OfficialIsolated,charge:Charge::VerifiedNoExtraCharge,observed_at_ms:1,valid_until_ms:80}
+}
+fn request(e:&str)->Request{
+    let v=account().verified;
+    Request{route:Route::OfficialInteractiveCli,origin:Origin::LocalHuman,account:v.account.key,
+        scope:v.account.scope,evidence:ev(e)}
+}
+fn process()->ProcessRef{ProcessRef{pid:42,start_identity:99}}
+#[derive(Default)]
+struct State{
+    prepare:usize,resume:usize,stop:usize,revoke:usize,grant:usize,inspects:usize,
+    revoke_on_prepare:bool,release:Option<ReleaseProof>,surface:Option<t::Observation>,
+}
+struct Mock{now:Rc<Cell<u64>>,state:Rc<RefCell<State>>,live:Rc<RefCell<AccountObservation>>}
+impl Host for Mock{
+    fn inspect(&mut self,v:&Verified)->Result<Isolation,BackendError>{
+        self.state.borrow_mut().inspects+=1;
+        Ok(Isolation{verified:v.clone(),native_login_only:true,no_transcript_retention:true,no_model_input:true,
+            no_shell_or_headless:true,isolated_account_config:true,process_tree_contained:true,evidence:ev("platform")})
+    }
+    fn launch(&mut self,_:&Handoff,_:&Isolation)->Result<Launch,BackendError>{panic!("no legacy launch")}
+    fn staged_now_ms(&self)->Result<u64,BackendError>{Ok(self.now.get())}
+    fn prepare_suspended(&mut self,h:&Handoff,_:&Isolation)->Result<Launch,BackendError>{
+        let mut s=self.state.borrow_mut();s.prepare+=1;
+        let b=Binding{review:h.review().clone(),process:process(),surface:ev("surface"),
+            privacy:Privacy{human_surface_only:true,no_raw_replay:true,no_capture_or_export:true,
+                no_model_input_or_output:true,no_clipboard_bridge:true,no_automatic_input:true}};
+        s.surface=Some(t::Observation::Bound{binding:b,access:Access::Sealed});
+        if s.revoke_on_prepare{self.live.borrow_mut().login=NativeLogin::Revoked;}
+        Ok(Launch::Spawned(SpawnProof{review:h.review().clone(),process:process(),
+            observed_target:h.target().clone(),evidence:ev("spawn")}))
+    }
+    fn resume_suspended(&mut self,p:&SpawnProof,_:&Isolation)->Result<SpawnProof,BackendError>{
+        self.state.borrow_mut().resume+=1;let mut p=p.clone();p.evidence=ev("resume");Ok(p)
+    }
+    fn terminal_status(&mut self,_:&Review)->Result<t::Observation,BackendError>{
+        Ok(self.state.borrow().surface.clone().unwrap_or(t::Observation::Unknown))
+    }
+    fn terminal_grant(&mut self,b:&Binding,until_ms:u64)->Result<t::Observation,BackendError>{
+        let mut s=self.state.borrow_mut();s.grant+=1;
+        let o=t::Observation::Bound{binding:b.clone(),access:Access::HumanOnly{until_ms}};s.surface=Some(o.clone());Ok(o)
+    }
+    fn terminal_revoke(&mut self,_:&Review)->Result<(),BackendError>{self.state.borrow_mut().revoke+=1;Ok(())}
+    fn stop(&mut self,_:&Review,_:Option<&ProcessRef>)->Result<(),BackendError>{self.state.borrow_mut().stop+=1;Ok(())}
+    fn observe(&mut self,_:&Review)->Result<Observation,BackendError>{
+        Ok(self.state.borrow().release.clone().map_or_else(||Observation::Alive(process()),Observation::Released))
+    }
+}
+struct Source(Rc<RefCell<AccountObservation>>);
+impl Authority for Source{
+    fn current(&mut self,_:&AccountKey,_:&Scope)->Result<AccountObservation,authorization::Error>{Ok(self.0.borrow().clone())}
+}
+type D=Dispatcher<AuthorizedHost<Mock,Source>>;
+struct Fixture{_d:tempfile::TempDir,dispatcher:D,now:Rc<Cell<u64>>,state:Rc<RefCell<State>>,live:Rc<RefCell<AccountObservation>>}
+fn setup()->Fixture{
+    let d=tempfile::tempdir().unwrap();let root=std::fs::canonicalize(d.path()).unwrap();
+    let now=Rc::new(Cell::new(1));let state=Rc::new(RefCell::new(State::default()));let live=Rc::new(RefCell::new(account()));
+    let pin=Pin::new(account(),1).unwrap();
+    let mock=Mock{now:now.clone(),state:state.clone(),live:live.clone()};
+    let auth=AuthorizedHost::new(mock,Source(live.clone()),pin.clone(),1).unwrap();
+    let supervisor=Supervisor::durable_terminal(auth,EpochId::parse("epoch").unwrap(),1,Journal::open(&root).unwrap()).unwrap();
+    Fixture{_d:d,dispatcher:Dispatcher::from_supervisor(supervisor,pin).unwrap(),now,state,live}
+}
+fn preview(f:&mut Fixture,e:&str)->Ticket{
+    f.now.set(2);f.dispatcher.preview(request(e),attempt("attempt"),20,2).unwrap()
+}
+fn release(f:&mut Fixture,ticket:&Ticket){
+    let r=ticket.preview.review.clone();let mut s=f.state.borrow_mut();
+    s.release=Some(ReleaseProof{review:r.clone(),process:Some(process()),end:End::ProcessTreeReleased,
+        evidence:ev("released"),reconciliation:Some(ev("reconciled"))});
+    s.surface=Some(t::Observation::Absent{review:r,evidence:ev("terminal-absent")});
+}
+#[test]
+fn rejects_disallowed_routes_and_origins_before_inspection(){
+    let mut f=setup();
+    for route in [Route::AgentSdk,Route::HeadlessCli,Route::BillableApi]{
+        let mut r=request("request");r.route=route;
+        assert!(matches!(f.dispatcher.preview(r,attempt("a"),20,2),Err(Error::Policy)));
+    }
+    for origin in [Origin::Model,Origin::Scheduled,Origin::Remote]{
+        let mut r=request("request");r.origin=origin;
+        assert!(matches!(f.dispatcher.preview(r,attempt("a"),20,2),Err(Error::Policy)));
+    }
+    assert_eq!(f.state.borrow().inspects,0);assert!(f.dispatcher.can_reselect());
+}
+#[test]
+fn rejects_foreign_account_scope_and_source_evidence(){
+    let mut f=setup();let mut r=request("request");r.account.account=AccountId::parse("foreign").unwrap();
+    assert!(matches!(f.dispatcher.preview(r,attempt("a"),20,2),Err(Error::Scope)));
+    let mut r=request("request");r.scope.conversation=ConversationId::parse("foreign").unwrap();
+    assert!(matches!(f.dispatcher.preview(r,attempt("a"),20,2),Err(Error::Scope)));
+    assert!(matches!(f.dispatcher.preview(request("login"),attempt("a"),20,2),Err(Error::Evidence)));
+    assert_eq!(f.state.borrow().inspects,0);
+}
+#[test]
+fn single_ticket_and_distinct_confirmation_before_any_effect(){
+    let mut f=setup();let t=preview(&mut f,"request");
+    assert!(!f.dispatcher.can_reselect());
+    assert!(matches!(f.dispatcher.preview(request("second"),attempt("a2"),20,2),Err(Error::Busy)));
+    assert_eq!(f.dispatcher.confirm(&t,ev("request"),2),Err(Error::Evidence));
+    let mut wrong=t.clone();wrong.preview.review.serial+=1;
+    assert_eq!(f.dispatcher.confirm(&wrong,ev("confirm"),2),Err(Error::Correlation));
+    assert_eq!(f.state.borrow().prepare,0);
+    f.now.set(3);f.dispatcher.confirm(&t,ev("confirm"),3).unwrap();
+    assert_eq!(f.dispatcher.confirm(&t,ev("confirm"),3),Err(Error::Correlation));
+    assert_eq!(f.state.borrow().prepare,1);
+    assert!(!f.dispatcher.status().can_accept_human_input);
+}
+#[test]
+fn full_staged_lifecycle_requires_release_before_reselection(){
+    let mut f=setup();let t=preview(&mut f,"request");
+    f.now.set(3);f.dispatcher.confirm(&t,ev("confirm"),3).unwrap();
+    assert!(f.dispatcher.status().awaiting_resume);
+    f.now.set(4);f.dispatcher.resume_prepared(&t,4).unwrap();
+    assert!(f.dispatcher.status().can_accept_human_input);
+    assert_eq!(f.state.borrow().grant,1);assert!(!f.dispatcher.can_reselect());
+    f.now.set(5);f.dispatcher.stop(&t,5).unwrap();
+    assert!(!f.dispatcher.can_reselect());
+    release(&mut f,&t);f.now.set(6);assert_eq!(f.dispatcher.tick(6).unwrap().phase,Phase::Idle);
+    assert!(f.dispatcher.can_reselect());assert_eq!(f.state.borrow().stop,1);
+    assert_eq!(f.dispatcher.stop(&t,6),Err(Error::Correlation));
+}
+#[test]
+fn withdrawn_request_evidence_cannot_be_reused(){
+    let mut f=setup();let t=preview(&mut f,"request");f.dispatcher.withdraw(&t).unwrap();
+    assert!(f.dispatcher.can_reselect());
+    assert!(matches!(f.dispatcher.preview(request("request"),attempt("next"),20,2),Err(Error::Evidence)));
+    assert_eq!(f.dispatcher.confirm(&t,ev("confirm"),2),Err(Error::Correlation));
+    assert_eq!(f.state.borrow().prepare,0);
+}
+#[test]
+fn failed_confirmation_after_revocation_is_not_replayed(){
+    let mut f=setup();let t=preview(&mut f,"request");f.live.borrow_mut().login=NativeLogin::Revoked;
+    f.now.set(3);assert!(f.dispatcher.confirm(&t,ev("confirm"),3).is_err());
+    assert_eq!(f.dispatcher.confirm(&t,ev("confirm"),3),Err(Error::Correlation));
+    assert_eq!(f.state.borrow().prepare,0);
+}
+#[test]
+fn revoke_during_prepare_retains_receipt_and_immediately_stops(){
+    let mut f=setup();let t=preview(&mut f,"request");f.state.borrow_mut().revoke_on_prepare=true;
+    f.now.set(3);assert!(f.dispatcher.confirm(&t,ev("confirm"),3).is_err());
+    assert_eq!(f.dispatcher.status().phase,Phase::Uncertain);
+    assert!(!f.dispatcher.status().awaiting_resume);
+    assert!(!f.dispatcher.status().can_accept_human_input);
+    assert!(!f.dispatcher.can_reselect());
+    let s=f.state.borrow();assert_eq!((s.prepare,s.resume,s.stop,s.revoke),(1,0,1,1));
+    let raw=std::fs::read_to_string(f._d.path().join("claude-manual.lifecycle")).unwrap();
+    assert!(raw.contains(" spawn "));assert!(raw.contains(" stop "));assert!(!raw.contains(" resume "));
+}
+#[test]
+fn replay_history_is_bounded_and_fails_closed(){
+    let mut f=setup();
+    for i in 0..1024{f.dispatcher.consume(&ev(&format!("receipt-{i}"))).unwrap();}
+    assert!(matches!(f.dispatcher.preview(request("new"),attempt("a"),20,2),Err(Error::Limit)));
+    assert_eq!(f.state.borrow().inspects,0);
+}

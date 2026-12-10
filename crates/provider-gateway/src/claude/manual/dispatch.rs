@@ -22,7 +22,7 @@ pub struct Request {
     pub evidence:EvidenceId,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error { Policy,Scope,Busy,Correlation,Evidence,Account(authorization::Error),Supervisor(supervisor::Error) }
+pub enum Error { Policy,Scope,Busy,Correlation,Evidence,Limit,Account(authorization::Error),Supervisor(supervisor::Error) }
 impl From<supervisor::Error> for Error{fn from(e:supervisor::Error)->Self{Self::Supervisor(e)}}
 impl From<authorization::Error> for Error{fn from(e:authorization::Error)->Self{Self::Account(e)}}
 /// Trusted host only. Do not serialize the internal preview to model/remote
@@ -37,6 +37,7 @@ impl Ticket {
 }
 pub struct Dispatcher<H:Host>{
     supervisor:Supervisor<H>,pin:Pin,pending:Option<Ticket>,active:Option<Ticket>,
+    consumed:Vec<EvidenceId>,
 }
 pub type NativeDispatcher<P,A> = Dispatcher<AuthorizedHost<ObservedHost<PreparedHost<P>>,A>>;
 impl<P:Platform,A:Authority> NativeDispatcher<P,A>{
@@ -57,7 +58,7 @@ impl<H:Host> Dispatcher<H>{
     fn from_supervisor(supervisor:Supervisor<H>,pin:Pin)->Result<Self,Error>{
         let status=supervisor.status();
         if !status.durable||!status.terminal_required{return Err(Error::Policy);}
-        Ok(Self{supervisor,pin,pending:None,active:None})
+        Ok(Self{supervisor,pin,pending:None,active:None,consumed:Vec::new()})
     }
     pub fn status(&self)->Status{self.supervisor.status()}
     pub fn selected(&self)->&AccountKey{&self.pin.verified().account.key}
@@ -70,11 +71,22 @@ impl<H:Host> Dispatcher<H>{
         if !self.pin.separate(&request.evidence){return Err(Error::Evidence);}
         Ok(())
     }
+    // Bounded incarnation-local replay protection. The authenticated broker
+    // must independently prevent reuse across process restarts.
+    fn consume(&mut self,evidence:&EvidenceId)->Result<(),Error>{
+        if self.consumed.contains(evidence){return Err(Error::Evidence);}
+        if self.consumed.len()>=1024{return Err(Error::Limit);}
+        self.consumed.push(evidence.clone());Ok(())
+    }
     pub fn preview(&mut self,request:Request,attempt:AttemptId,expires:u64,now:u64)->Result<Ticket,Error>{
         self.check_request(&request)?;
         if !self.can_reselect(){return Err(Error::Busy);}
+        self.consume(&request.evidence)?;
         let v:Verified=self.pin.verified().clone();
         let preview=self.supervisor.preview(attempt,v,expires,now)?;
+        if request.evidence==preview.isolation.evidence{
+            self.supervisor.withdraw(&preview)?;return Err(Error::Evidence);
+        }
         let ticket=Ticket{request,preview};
         self.pending=Some(ticket.clone());Ok(ticket)
     }
@@ -86,6 +98,7 @@ impl<H:Host> Dispatcher<H>{
     pub fn confirm(&mut self,ticket:&Ticket,confirmation:EvidenceId,now:u64)->Result<(),Error>{
         if self.pending.as_ref()!=Some(ticket){return Err(Error::Correlation);}
         if confirmation==ticket.request.evidence||!self.pin.separate(&confirmation){return Err(Error::Evidence);}
+        self.consume(&confirmation)?;
         // Consume controller preview before the supervisor call. If anything
         // fails, never reuse the same confirmation/preview on this boundary.
         self.pending=None;
@@ -128,3 +141,6 @@ impl<H:Host> Dispatcher<H>{
         s.phase==Phase::Idle&&!s.recovery_required&&self.pending.is_none()&&self.active.is_none()
     }
 }
+
+#[cfg(test)]
+mod tests;

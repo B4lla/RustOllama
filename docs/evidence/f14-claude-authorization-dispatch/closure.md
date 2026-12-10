@@ -9,3 +9,7 @@
 cargo test -p ai-provider-gateway --test claude_authorization
 cargo test -p ai-provider-gateway --test claude_manual
 No tests executed. Account observer, native physical terminal, authenticated UI, persistent global broker grants/revocation, no-cost proof, dependency/build validation and F01/F05/F06/F07/F10b/F12/A2 gates remain open. No account switch or headless fallback.
+
+## Follow-up hardening
+- Dispatcher now consumes bounded request and confirmation evidence once per worker incarnation (1024 entries); no silent eviction/replay. Authenticating and persisting cross-incarnation grants remains F12a responsibility. Strict supervisor rechecks live authorization/configuration after persisted suspended identity and before publishing readiness; revocation during creation stops retained child. Catalog invalidation is latched and old superseded evidence cannot be reused (256 historical observations cap).
+- Eight dispatcher unit tests + two catalogue unit tests written, not executed. Total new tests across the two commits: 18. Commands: cargo test -p ai-provider-gateway --lib claude::manual::dispatch; cargo test -p ai-provider-gateway --lib claude::manual::capability_policy; cargo test -p ai-provider-gateway --test claude_authorization. No new dependencies/SQL. The strict dispatcher is host-side only; daemon IPC authentication and actual broker/terminal remain pending.

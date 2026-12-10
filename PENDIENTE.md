@@ -365,8 +365,10 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 ### F14 autorización/dispatcher — desarrollo
 
 - [x] Pin de cuenta/login/entitlement, adaptador Authority, AuthorizedHost y dispatcher estricto con config review obligatoria.
-- [ ] Fuente nativa autenticada y broker F12a, daemon/UI y backend físico. Pruebas del dispatcher.
+- [ ] Fuente nativa autenticada y broker F12a, daemon/UI y backend físico.
 
 ### F14 autorización/dispatcher — validación
 
-- [ ] Ocho pruebas de autorización escritas, no ejecutadas; login, coste, aislamiento y revocación real pendientes.
+- [ ] Dieciocho pruebas de autorización/dispatcher/catálogo escritas, no ejecutadas; login, coste, aislamiento y revocación real pendientes.
+
+F14: replay acotado del dispatcher, revocación durante creación suspendida y catálogo invalidado de forma irreversible por worker; diez pruebas adicionales escritas, no ejecutadas.
