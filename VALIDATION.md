@@ -28,3 +28,5 @@ F04c resaltado/LSP: diez pruebas adicionales escritas (73 acumuladas), no ejecut
 F04c regresión LSP: tres pruebas adicionales, 76 acumuladas, no ejecutadas.
 
 F04 checkpoint: nueve pruebas adicionales escritas (85 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test checkpoint`. Falta adaptador real CAS, autoridad y validación física.
+
+F04c transporte LSP: cinco pruebas adicionales escritas (90 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test lsp_transport`. Pendiente servidor físico supervisado, Windows/Linux y UI.

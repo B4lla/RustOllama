@@ -15,6 +15,8 @@ mod diff;
 mod syntax;
 mod lsp;
 mod checkpoint;
+mod lsp_transport;
+pub use lsp_transport::{LspTransport, ChildLspTransport, EditorLsp};
 pub use checkpoint::{CheckpointStore, CheckpointManifest, RestoreReview, RestoreReceipt, restore_checkpoint, review_restore};
 pub use syntax::{highlight, language_for_path, Language, Highlight, HighlightSpan, TokenKind};
 pub use lsp::{LspClient, LspState, LspReply, LspPosition, read_lsp_frame, write_lsp_frame, byte_to_position, position_to_byte};

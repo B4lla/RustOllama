@@ -351,6 +351,13 @@ impl ProjectSession {
 
     pub fn structure(&self) -> Result<Structure> { self.workspace.structure() }
 
+    pub(crate) fn lsp_root(&self) -> &Path { &self.workspace.root }
+
+    pub(crate) fn lsp_file(&self, path: &str) -> Result<std::path::PathBuf> {
+        self.buffer(path)?;
+        self.workspace.resolve(path)
+    }
+
     pub fn revision(&self) -> Result<Manifest> { self.workspace.revision() }
 
     pub fn review_closed_patch(&self, revision: &str, patch: &Patch) -> Result<RevisionPatchReview> {

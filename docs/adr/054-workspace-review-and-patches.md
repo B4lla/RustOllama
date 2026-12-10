@@ -37,3 +37,6 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 
 ## Incremento: orquestación de checkpoint
 - CheckpointManifest v1 y CheckpointStore separan topología F04 de persistencia F03. Captura verifica hashes/bytes/clase, dedup por objeto y reobserva antes de publicación; el adaptador debe garantizar alcance, pin hasta publicación y referencias atómicas, no se borran objetos tras error. Dirty buffers bloquean captura de disco. Restore revisado a ruta nueva, staging local, verificación de cada objeto y sync antes de rename; no cutover ni metadata. Excluidos sólo cuentas. Resta integrar adaptador CAS de #5 y autoridad F01/F05, no introducir almacén paralelo.
+
+## Incremento: transporte de LSP
+- EditorLsp liga proyecto local, buffer abierto, URI canónica codificada y hash sincronizado; rechaza consultas/diagnósticos obsoletos y server requests. Transporte inyectado; ChildLspTransport consume hijo autorizado, colas/hilos acotados, plazos de I/O y abort directo, sin selección/ejecución de binario ni control del árbol. Host F05 conserva autoridad, stderr, job objects, deadlines totales, reintento y permisos. Sin servidor real validado ni UI.

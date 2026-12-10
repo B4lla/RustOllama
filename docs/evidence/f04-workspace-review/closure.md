@@ -42,3 +42,7 @@ Tres pruebas adicionales de regresión LSP escritas, no ejecutadas: reopen y ver
 ## Incremento: checkpoints de workspace
 
 Nueve pruebas escritas en checkpoint.rs, no ejecutadas: captura deduplicada y restauración de árbol/texto/binarios, revisión/confirmación, publicación fallida, objetos corruptos/ausentes, manifiesto/aprobación, destino existente, buffer sucio e ID determinista. Adaptador de prueba sólo en memoria. F03 debe proporcionar adaptador exact-scope durable, pin/referencias, cuotas y cifrado; sin cutover ni prueba física.
+
+## Incremento: transporte LSP conectado a buffers
+
+Cinco pruebas nuevas escritas en lsp_transport.rs, no ejecutadas: URI/UTF-16/lifecycle, deriva de buffer, aislamiento raíz, rechazo server edits, timeout vs fallo. Implementado adaptador de pipes de Child ya autorizado, sin lanzamiento, sin job object/árbol de procesos y sin prueba real. Pendiente supervisor F05, deadlines totales y UI.
