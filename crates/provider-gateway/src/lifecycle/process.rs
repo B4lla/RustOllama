@@ -3,6 +3,7 @@
 //! No authentication, account discovery, secret access or automatic launch.
 //! The caller owns the trusted clock, lifecycle serialization and process tree.
 pub mod bootstrap;
+pub mod reuse;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated};
@@ -178,6 +179,7 @@ pub struct Process {
     output: Option<ChildStdout>,
     connection: Option<codex::ConnectionId>,
     bootstrap_attempted: bool,
+    parked: Option<reuse::Parked>,
     interrupted_io: bool,
     closed: bool,
 }
@@ -211,7 +213,7 @@ impl Process {
             return Err(Error::Io);
         };
         Ok(Self { start: prepared.start, child, input: Some(input), output: Some(output),
-            connection: None, bootstrap_attempted: false, interrupted_io: false, closed: false })
+            connection: None, bootstrap_attempted: false, parked: None, interrupted_io: false, closed: false })
     }
     pub fn worker(&self) -> WorkerId { self.start.worker }
 
@@ -231,7 +233,7 @@ impl Process {
     fn active(&mut self, pool: &mut Pool, now: u64, transport: &mut Transport) -> Result<(), Error> {
         if transport.lease().worker != self.start.worker { return Err(Error::State); }
         transport.check_active(pool, now)?;
-        if self.connection.as_ref().is_some_and(|c| c != transport.connection()) {
+        if self.parked.is_some() || self.connection.as_ref() != Some(transport.connection()) {
             return Err(Error::State);
         }
         if self.closed || self.interrupted_io || !matches!(self.child.try_wait(), Ok(None)) {
@@ -239,7 +241,6 @@ impl Process {
             self.closed = true;
             return Err(Error::Disconnected);
         }
-        self.connection = Some(transport.connection().clone());
         Ok(())
     }
 
@@ -497,6 +498,7 @@ impl Process {
         }
         let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
         self.closed = true;
+        self.parked.take();
         self.input.take();
         self.output.take();
         let status = match self.child.try_wait().map_err(|_| Error::Io)? {

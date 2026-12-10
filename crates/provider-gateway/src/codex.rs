@@ -205,6 +205,20 @@ impl Session {
         if outcome == Outcome::Unknown { self.disconnect(); } else { self.phase = Phase::ThreadReady; }
         Ok(())
     }
+    /// Re-enter verified resume on the same connection. Never reset RPC IDs
+    /// or previously seen turn IDs. Only the supervised reuse path calls this.
+    pub(crate) fn prepare_resume(&mut self) -> Result<(), Error> {
+        if self.phase != Phase::ThreadReady || self.pending.is_some() || self.native_turn.is_some()
+            || self.native_thread.is_none() || self.interrupt_requested
+            || !matches!(self.last_outcome, Some(Outcome::Completed | Outcome::Interrupted | Outcome::Failed))
+            || self.binding().capabilities().resume != Support::Supported {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Ready;
+        self.last_outcome = None;
+        self.last_failure = None;
+        Ok(())
+    }
     pub fn disconnect(&mut self) {
         if self.phase == Phase::Running || self.pending.as_ref().is_some_and(|p| p.operation == Operation::StartTurn) {
             self.last_outcome = Some(Outcome::Unknown);

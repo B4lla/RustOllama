@@ -457,6 +457,26 @@ impl Transport {
 
     /// Return the reusable protocol session only with no buffered bytes and
     /// independently verified terminal/idle evidence. No implicit checkpoint.
+    /// A pinned transport must have completed its exact turn, proof and
+    /// any resumed history hydration before it may be parked. Checkpoint
+    /// commit is separate and still required by Book.
+    pub(crate) fn parkable(&self, now: u64, checkpoint: &crate::lifecycle::sessions::Checkpoint,
+        observation: &Observation) -> Result<(), Error> {
+        self.healthy()?;
+        let proof = self.verified_thread.as_ref().ok_or(Error::Unsupported)?;
+        if self.thread_plan.is_some() || !self.history_ready() || self.approvals.unresolved()
+            || self.decoder.pending_bytes() != 0 || self.pending().is_some()
+            || self.phase() != codex::Phase::ThreadReady || self.terminal().is_none()
+            || checkpoint.pending != self.dispatch.pending
+            || checkpoint.terminal_evidence != observation.evidence
+            || observation.worker != self.dispatch.lease.worker
+            || !proof.current(&self.dispatch.lease, self.connection(), self.dispatch.session.thread(),
+                self.dispatch.session.native_thread(), checkpoint.pending.segment.policy_revision, now) {
+            return Err(Error::Correlation);
+        }
+        Ok(())
+    }
+
     pub fn finish(mut self, pool: &mut Pool, now: u64, observation: Observation)
         -> Result<codex::Session, Error> {
         self.healthy()?;
