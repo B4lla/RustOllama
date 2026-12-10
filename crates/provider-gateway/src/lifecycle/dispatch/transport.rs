@@ -43,6 +43,7 @@ pub enum Decoded {
     Resolved { thread: codex::NativeThreadRef, request: RequestId },
     TokenUsage { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, snapshot: crate::telemetry::TokenSnapshot },
     RateLimits(crate::telemetry::QuotaSnapshot),
+    TurnStarted { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef },
     Terminal {
         thread: codex::NativeThreadRef,
         turn: codex::NativeTurnRef,
@@ -228,6 +229,10 @@ impl Transport {
                         let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
                         telemetry.accept_quota(now, w.review.native_identity, snapshot).map_err(|_| Error::Correlation)?;
                     },
+                    (codex::Incoming::Notification(codex::Method::TurnStarted),
+                        Decoded::TurnStarted { thread, turn }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                    },
                     (codex::Incoming::Notification(codex::Method::TurnCompleted),
                         Decoded::Terminal { thread, turn, outcome }) => {
                         if approvals.unresolved() { return Err(Error::Correlation); }
@@ -250,6 +255,25 @@ impl Transport {
                 Err(cause.unwrap_or(Error::Frame(error)))
             },
         }
+    }
+
+    /// Pinned projection for a deliberately narrow set of v2 messages.
+    /// No fallback to a permissive decoder for unimplemented messages.
+    /// Host must have verified the running release against the source pin.
+    pub fn receive_pinned(&mut self, pool: &mut Pool, now: u64,
+        connection: &codex::ConnectionId, chunk: &[u8],
+        decoder: &mut codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        evidence: impl FnMut(EvidenceId) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let operation = self.pending().map(codex::Ticket::operation);
+        let thread = self.dispatch.session.thread().clone();
+        let run = self.dispatch.lease.run.clone();
+        let worker = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
+        if decoder.release() != worker.review.release { return Err(Error::Unsupported); }
+        let identity = worker.review.native_identity;
+        self.receive(pool, now, connection, chunk, |incoming, line| {
+            decoder.decode(incoming, line, operation, &thread, &run, identity, now, host)
+        }, evidence)
     }
 
     /// One exact response; the broker approval is consumed even on error.
