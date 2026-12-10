@@ -133,9 +133,10 @@ $args = @('-NoLogo','-NoProfile','-STA','-File','.\scripts\browser\workspace-pre
 pwsh @args
 ~~~
 
-El supervisor fija el directorio, arranca el proceso suspendido, lo
-asigna a un [Job Object de Windows](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
-y sólo entonces lo reanuda. No pasa el entorno completo ni la entrada
+El supervisor fija el directorio y crea el proceso suspendido, ya dentro
+de un [Job Object de Windows](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects).
+Sólo lo reanuda si la creación con el job tuvo éxito; no intenta un
+arranque sin esa protección. No pasa el entorno completo ni la entrada
 del visor al servidor. Espera hasta 12 s por el listener exacto y registra
 PID y hora sin intervención manual. Rust vuelve a verificar el propietario
 de la conexión antes de capturar los bytes revisados. El límite de sesión
