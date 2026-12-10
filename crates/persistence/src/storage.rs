@@ -736,6 +736,10 @@ fn trusted_fixture_source_lease(source: &Path) -> Result<Lease> {
 /// altering its SQLite content or creating a restore destination.
 pub async fn review_fixture_snapshot(source: &Path) -> Result<FixtureSnapshotReceipt> {
     let _source_lease = trusted_fixture_source_lease(source)?;
+    review_fixture_snapshot_leased(source).await
+}
+
+async fn review_fixture_snapshot_leased(source: &Path) -> Result<FixtureSnapshotReceipt> {
     let seal = seal_source(source)?;
     let pool = connect(source, true).await?;
     let result = async {
@@ -747,6 +751,73 @@ pub async fn review_fixture_snapshot(source: &Path) -> Result<FixtureSnapshotRec
     let schema = result?;
     verify_source(source, &seal)?;
     Ok(receipt_from_seal(schema, &seal))
+}
+
+fn read_standalone_lab_file(source: &Path, max: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    require_no_companions(source)?;
+    let before = source_stamp(&fs::symlink_metadata(source)?)?;
+    let len = usize::try_from(before.len).ok().filter(|n| *n <= max)
+        .ok_or(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Limit))?;
+    let mut file = File::open(source)?;
+    if source_stamp(&file.metadata()?)? != before { return Err(StoreError::SourceChanged); }
+    let mut bytes = zeroize::Zeroizing::new(vec![0; len]);
+    file.read_exact(&mut bytes[..])?;
+    if file.read(&mut [0])? != 0 || source_stamp(&file.metadata()?)? != before
+        || source_stamp(&fs::symlink_metadata(source)?)? != before
+    {
+        return Err(StoreError::SourceChanged);
+    }
+    require_no_companions(source)?;
+    Ok(bytes)
+}
+
+/// Encrypt an already existing, reviewed non-sensitive fixture. No plaintext
+/// file is created by this operation. Real instance storage stays blocked.
+pub async fn seal_reviewed_fixture_file(
+    source: &Path, destination: &Path, expected: FixtureSnapshotReceipt, key: &crate::BackupLabKey,
+) -> Result<()> {
+    use std::io::Write;
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let source_dir = source.parent().ok_or(StoreError::UnsafePath)?;
+    let destination_dir = destination.parent().ok_or(StoreError::UnsafePath)?;
+    if fs::canonicalize(source_dir)? == fs::canonicalize(destination_dir)? {
+        return Err(StoreError::UnsafePath);
+    }
+    let _destination_lease = lease(destination_dir)?;
+    if crate::physical_cas::cas_layout_present(destination_dir)? {
+        return Err(StoreError::HistorySnapshotBlocked);
+    }
+    if regular_if_exists(destination)? { return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()); }
+    require_no_companions(destination)?;
+    // Bound the file before the SQLite review and compare exactly what will
+    // be encrypted to the same receipt, not a separately opened copy.
+    let bytes = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES)?;
+    let actual_digest: [u8; 32] = Sha256::digest(&bytes[..]).into();
+    if actual_digest != expected.sha256 || bytes.len() as u64 != expected.bytes
+        || review_fixture_snapshot_leased(source).await? != expected
+    {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+    let sealed = crate::seal_lab_backup(key, &bytes, &[]).map_err(StoreError::BackupEnvelope)?;
+    let mut pending = tempfile::NamedTempFile::new_in(destination_dir)?;
+    pending.write_all(&sealed)?;
+    pending.as_file().sync_all()?;
+    require_no_companions(destination)?;
+    pending.persist_noclobber(destination).map_err(|error| error.error)?;
+    sync_published_parent(destination_dir)
+}
+
+/// Authenticate a sealed SQLite-only fixture and return the receipt without
+/// writing or opening its plaintext as a database. Not a restore command.
+pub fn review_sealed_fixture_file(source: &Path, key: &crate::BackupLabKey) -> Result<FixtureSnapshotReceipt> {
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let bytes = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let opened = crate::open_lab_backup(key, &bytes).map_err(StoreError::BackupEnvelope)?;
+    if opened.blobs().len() != 0 { return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload)); }
+    Ok(FixtureSnapshotReceipt {
+        schema: i64::from(opened.schema()), bytes: opened.sqlite_bytes().len() as u64,
+        sha256: Sha256::digest(opened.sqlite_bytes()).into(),
+    })
 }
 
 struct PreparedSnapshot {

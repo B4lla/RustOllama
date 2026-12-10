@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: sobre cifrado autenticado
+
+Pruebas con SQLite sintético y blobs en memoria: ida y vuelta exacta, claves incorrectas, cabecera o ciphertext manipulados, truncado, bytes extra, límites, publicación sin sobrescritura y rechazo de historial. [Comandos y límites](docs/adr/098-authenticated-backup-envelope.md).
+
 ## PR-01: preflight físico de SQLite/CAS
 
 Pruebas con blobs sintéticos: deduplicación, presupuesto, lease ocupado, adjuntos revocados y derivados, ausencia, corrupción a igual longitud, staging pendiente y CLI de contadores. [Comandos y alcance](docs/adr/097-backup-content-preflight.md).
