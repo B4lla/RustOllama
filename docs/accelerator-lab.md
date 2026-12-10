@@ -49,3 +49,7 @@ cargo test --locked -p ai-runtime --test accelerator
 ## F22 — probe nativo OpenVINO
 
 `native/openvino-probe` contiene helper C++17 opt-in y protocolo OVP1. Usa APIs oficiales documentadas de enumeración, compilación e inferencia; grafo ReLU sintético o IR local f32 estático y acotado, sin AUTO, sin fallback silencioso, sin descarga. `ai-runtime::openvino_probe` y `ov-capture` validan capturas completas, tiempos, salidas y comparación numérica explícita. No es OpenVINO GenAI, no ejecuta tareas reales de lenguaje ni se integra con supervisor; no hay detección física ejecutada ni SDK/driver certificado. Ver `native/openvino-probe/README.md`. Doce pruebas Rust escritas, no ejecutadas.
+
+## F22 — artefactos compilados
+
+`ai-runtime::artifact_cache` permite importar y leer blobs opacos con clave compilador/opciones/dispositivo/runtime/driver/config/fuente/conversión/precisión, hash, scope/nodo, cuota y staging. No usa APIs export/import de OpenVINO, no certifica que un blob sea ejecutable ni lo carga en el SDK. Ver `docs/runtime-artifact-cache-lab.md`. Sin ejecución o integración con CAS/supervisor.

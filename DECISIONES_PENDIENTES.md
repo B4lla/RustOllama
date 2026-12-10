@@ -608,3 +608,7 @@ D178–D184: API pública 2025 revisada, SDK exacto y hashes/licencias aún por 
 ## F20 — lifecycle conjunto offline
 
 D161/D162/D165 avanzan parcialmente. Coordinación de 2–3 nodos con intents exactos y stop repetible; separación grants datos, fence, lease, heartbeat y placement real, resultado provisional hasta cierre confirmado. Los límites de nodos/dispositivos/rangos son defensivos del laboratorio. Checkpoint en memoria no acredita durabilidad o recuperación OS; resolver almacenamiento autenticado, reloj reboot, autoridad de reserva/release, dispatch atómico, revocación efectiva, integración de supervisor y túnel antes de producto. Sin fijar flags/upstream, certificados o firewall; no ejecutar RPC. D160–D168 siguen abiertos.
+
+## F20/F22 — caché física aislada
+
+D163/D181 avanzan parcialmente con codificación canónica v1 de digests y archivos de runtime opacos, scope/nodo/namespace, cuotas de longitud lógica y revisión explícita de stage/remoción. No elegir flags ni formatos SDK/RPC sin upstream fijado; límites 1 TiB/4096/64 defensivos, TTL y cuotas de producto sin fijar, autoridad externa de provenance y leases durables, CAS F03/PR #5, ACL Windows y crash real pendientes. No se presupone que una entrada válida sea un hit de runtime. Sin cambio A1–A5.

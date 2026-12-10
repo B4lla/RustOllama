@@ -2,6 +2,7 @@
 pub mod accelerator;
 pub mod accelerator_session;
 pub mod openvino_probe;
+pub mod artifact_cache;
 use serde::Serialize;
 use std::{fmt, time::Duration};
 

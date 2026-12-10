@@ -22,3 +22,7 @@ Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12
 ## F20/F20a — supervisor conjunto
 
 16 pruebas Rust escritas, no ejecutadas. Coordinador offline de 2–3 nodos, intents de arranque/parada, fencing, TTL, placement, recibos de cierre y checkpoint en memoria. No persistencia, compilación, RPC real, red, OS, reservas físicas ni ejecución. Sin fases aceptadas.
+
+## F20/F22 — caché física de artefactos
+
+13 pruebas Rust escritas (una Unix), no ejecutadas. Código de caché local aislada con SHA-256, cuotas, publicación, lookup y recovery stage; no import/export de SDK/RPC, ejecución, mediciones, crash real ni lockfile resuelto. Nuevas aristas Cargo ai-runtime a versiones workspace sha2/fs2/tempfile. No gates aceptados.

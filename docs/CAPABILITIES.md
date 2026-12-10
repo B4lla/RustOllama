@@ -93,3 +93,7 @@ Fuente C++17 opt-in de enumeración CPU/GPU/NPU e inferencia grafo sintético/IR
 ## F20/F20a — lifecycle conjunto
 
 Coordinador offline con arranque por dependencias, identidad de reserva/grant/ruta, fencing, verificación de placement y calidad, expiración, desconexión y recuperación sin replay; requiere cierre positivo de todos los participantes. Código y 16 pruebas escritas, no ejecutadas. Sin adaptador físico, persistencia o autorización de red.
+
+## F20/F22 — caché física de laboratorio
+
+Almacén aislado por scope/nodo/namespace, identidad canónica, verificación de payload, cuota lógica, staging/publicación, TTL preview, revisión de limpieza y lector con lock. Código y 13 pruebas escritas, no ejecutadas. No consumidor SDK/RPC, CAS de producto, leases durables o validación física.

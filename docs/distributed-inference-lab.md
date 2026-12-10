@@ -60,3 +60,7 @@ cargo test --locked -p ai-runtime-llamacpp --test distributed
 ```
 
 16 pruebas nuevas escritas, no ejecutadas. No se inicia llama-server/ggml-rpc-server ni se abre puerto. F02/F19/F19a, upstream y protocolo, túnel, reservas atómicas, host supervisor y mediciones físicas permanecen bloqueantes.
+
+## F20 — artefactos de caché RPC
+
+`ai-runtime::artifact_cache` añade almacén físico opt-in para artefactos inmutables opacos, separado del GGUF y del compilado OpenVINO. Identidad exact-scope/nodo, model/runtime/protocol/backend/device/driver/tensor/layout/config, hash, cuota, publicación, TTL preview y recovery de stage. No consume caché upstream, no define su formato ni incluye KV/activaciones. Ver `docs/runtime-artifact-cache-lab.md`. 13 pruebas compartidas escritas, no ejecutadas.

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F20/F22 caché física de laboratorio: namespaces RPC tensor/compilado OpenVINO, clave canónica SHA-256 exact-scope/nodo/driver/runtime, header+payload verificados, streaming cancelable, cuota lógica, publicación sin sobrescritura, lock y lector prestado, TTL preview, eliminación exacta y revisión de staging crash. 13 pruebas Rust escritas (1 Unix), no ejecutadas. Reutiliza sha2/fs2/tempfile del workspace, nuevas aristas Cargo.
+- [ ] F20/F22 residual caché: adaptadores reales upstream/SDK, verificación de procedencia, identidad/pool, ACL y durabilidad Windows, leases durables externos, crash/GC/CAS F03 e integración con supervisor; sin caché real de runtime habilitada. D163/D181 abiertas.
+
 - [x] F20/F20a supervisor conjunto offline: spec exacta por nodo/workload/revisión/ruta/grant/reserva, arranque workers antes de coordinador, readiness y placement observado, fencing, heartbeat/lease/deadlines, cancelación, revocación, desconexión y cierre con recibos positivos de todos los nodos; checkpoint en memoria y recuperación sin replay. 16 pruebas Rust escritas, no ejecutadas.
 - [ ] F20 residual supervisor: persistencia autenticada y dispatch atómico de intents, integración F19 y F21 con reservas físicas, credenciales/data-plane y túnel real, supervisor OS/árbol, upstream/flags fijados, colector real y calidad, UI y gates físicos. Sin apertura de RPC ni ejecución real.
 
