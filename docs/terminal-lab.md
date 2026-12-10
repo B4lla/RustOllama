@@ -54,8 +54,8 @@ PTY humana, feature `pty-lab`: `ManualPtySpec`, `Session::open`, `output_view`,
 `start_close`. La sesión no se abre desde tools, IPC, modelos ni pestañas
 vacías. La vista ofrece páginas de bytes con cursor y gaps, no un renderer
 ANSI. ETX es entrada, no un recibo de señal. El backend usa un lector
-dedicado; en Unix portable-pty añade `SHELL` y el laboratorio fija
-`TERM=dumb`. No se hereda el entorno general; las pruebas inyectan un canario
+dedicado; en Unix portable-pty añade `SHELL`. En ambos sistemas se fija
+`TERM=dumb` sin tomarlo del entorno. No se hereda el entorno general; las pruebas inyectan un canario
 sintético en el proceso padre y comprueban que no llega al hijo.
 
 Valida `CloseBudget` y llama a `start_close` desde el dueño de la sesión.
@@ -68,7 +68,9 @@ sustitución como si estuviera cerrada. `Confirmed` exige exit del hijo
 directo, liberación del master/writer y unión del reader. Una desconexión
 normal del peer se distingue de un error de lectura. El recibo no demuestra
 retención completa de bytes ni cierre del árbol. Una operación nativa puede
-seguir bloqueada, sin que eso bloquee un poll del recibo. No habilitar producto.
+seguir bloqueada, sin que eso bloquee un poll del recibo. En Windows la ruta de arranque se normaliza al formato de unidad clásico
+sin cambiar la ubicación canónica revisada. Rutas UNC y rutas largas
+no están admitidas en este lab. No habilitar producto.
 
 ~~~sh
 cargo test --locked -p ai-terminal -p ai-tool-broker

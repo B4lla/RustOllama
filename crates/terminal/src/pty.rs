@@ -20,11 +20,19 @@ const MAX_CLOSE_BUDGET: Duration = Duration::from_secs(15);
 const CLOSE_POLL: Duration = Duration::from_millis(10);
 const FINAL_OUTPUT_GRACE: Duration = Duration::from_millis(120);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeStage {
+    Open,
+    Reader,
+    Writer,
+    Launch,
+    Resize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Invalid,
     Changed,
     Denied,
-    Native,
+    Native(NativeStage),
     Io,
     Busy,
     Closed,
@@ -36,7 +44,11 @@ impl fmt::Display for Error {
             Self::Invalid => "invalid PTY specification",
             Self::Changed => "PTY review changed",
             Self::Denied => "explicit PTY confirmation required",
-            Self::Native => "native PTY failed",
+            Self::Native(NativeStage::Open) => "native PTY could not open",
+            Self::Native(NativeStage::Reader) => "native PTY reader unavailable",
+            Self::Native(NativeStage::Writer) => "native PTY writer unavailable",
+            Self::Native(NativeStage::Launch) => "native PTY child launch failed",
+            Self::Native(NativeStage::Resize) => "native PTY resize failed",
             Self::Io => "PTY I/O failed",
             Self::Busy => "PTY view unavailable",
             Self::Closed => "PTY session closed",
@@ -116,7 +128,7 @@ impl ManualPtySpec {
             return Err(Error::Changed);
         }
         let mut h = Sha256::new();
-        field(&mut h, b"rust-ai-human-pty-v1;env-clear;term-dumb");
+        field(&mut h, b"rust-ai-human-pty-v2;env-clear;term-dumb");
         field(
             &mut h,
             executable.to_str().ok_or(Error::Invalid)?.as_bytes(),
@@ -299,6 +311,32 @@ impl ClosingSession {
     }
 }
 
+#[cfg(windows)]
+fn native_launch_path(verified: &Path, file: bool) -> Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let text = verified.to_str().ok_or(Error::Invalid)?;
+    let path = match verified.components().next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => verified,
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)) => {
+            // Keep the canonical path for the review. Some Win32 APIs
+            // reject the extended-length spelling for a working directory.
+            Path::new(text.strip_prefix(r"\\?\").ok_or(Error::Invalid)?)
+        }
+        _ => return Err(Error::Invalid),
+    };
+    if path.as_os_str().to_string_lossy().encode_utf16().count() >= 260
+        || canonical(path, file).map_err(|_| Error::Invalid)? != verified
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(path.to_owned())
+}
+
+#[cfg(not(windows))]
+fn native_launch_path(verified: &Path, _file: bool) -> Result<PathBuf> {
+    Ok(verified.to_owned())
+}
+
 /// Sole owner of native handles and human input. Read-only OutputView has
 /// no process/input authority. One reader thread per explicitly opened PTY.
 /// Do not create sessions for hidden or blank tabs.
@@ -315,24 +353,31 @@ pub struct Session {
 impl Session {
     pub fn open(spec: ManualPtySpec, reviewed: [u8; 32], confirmed: bool) -> Result<Self> {
         spec.check(reviewed, confirmed)?;
+        let executable = native_launch_path(&spec.executable, true)?;
+        let cwd = native_launch_path(&spec.cwd, false)?;
         let pair = native_pty_system()
             .openpty(spec.size.native()?)
-            .map_err(|_| Error::Native)?;
-        let reader = pair.master.try_clone_reader().map_err(|_| Error::Native)?;
-        let writer = pair.master.take_writer().map_err(|_| Error::Native)?;
+            .map_err(|_| Error::Native(NativeStage::Open))?;
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|_| Error::Native(NativeStage::Reader))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|_| Error::Native(NativeStage::Writer))?;
         let view = OutputView {
             inner: Arc::new(Mutex::new(Shared {
                 replay: ReplayBuffer::new(spec.capacity)?,
                 state: ReaderState::Reading,
             })),
         };
-        let mut cmd = CommandBuilder::new(&spec.executable);
+        let mut cmd = CommandBuilder::new(executable);
         cmd.args(&spec.argv);
-        cmd.cwd(&spec.cwd);
+        cmd.cwd(cwd);
         cmd.env_clear();
-        // No claim of full terminal emulation; environment semantics of
-        // the platform backend require real validation.
-        #[cfg(unix)]
+        // A fixed nonsecret entry also avoids an empty Unicode environment
+        // block on portable-pty 0.9's Windows launcher. No inherited values.
         cmd.env("TERM", "dumb");
         // Start the reader before spawn. A thread creation failure cannot
         // leave a child behind. If spawn fails, handles drop; the reader may
@@ -342,7 +387,10 @@ impl Session {
             .name("rust-ai-pty-read".into())
             .spawn(move || read_loop(reader, inner))
             .map_err(|_| Error::Io)?;
-        let child = pair.slave.spawn_command(cmd).map_err(|_| Error::Native)?;
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|_| Error::Native(NativeStage::Launch))?;
         drop(pair.slave);
         Ok(Self {
             child,
@@ -424,7 +472,7 @@ impl Session {
             .as_ref()
             .ok_or(Error::Closed)?
             .resize(native)
-            .map_err(|_| Error::Native)?;
+            .map_err(|_| Error::Native(NativeStage::Resize))?;
         self.size = size;
         Ok(())
     }

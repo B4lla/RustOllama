@@ -79,6 +79,7 @@ fn human_fixture() {
         return;
     }
     assert!(std::env::var_os("RUSTOLLAMA_PTY_CANARY").is_none());
+    assert_eq!(std::env::var("TERM").as_deref(), Ok("dumb"));
     println!("fixture-ready");
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line).is_ok() && line.trim() == "hello" {
