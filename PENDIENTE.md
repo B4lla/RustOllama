@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03/F19 (ADR-096): grant v2 general de proyecto, dominio separado, aprobación explícita por rol/ID, APIs específicas para adjuntos/revisiones/artefactos y consumidores LAN/reconciliación. Tres pruebas escritas, no ejecutadas; sin ampliación de permisos de Model DataLease.
+- [ ] F03/F19 producto: pairing/CA, autorización real de proyecto, lease de archivos autenticado, autoridad distribuida, scopes sin proyecto y validación física.
+
 - [x] F03/F19 (ADR-095): operador LAN one-shot de modelos/manifiestos, identidad, grant, aprobación independiente, preflight, listener/dial exactos, mTLS y reconciliación local. Tres pruebas escritas, no ejecutadas.
 - [ ] Transferencia general: política específica de namespaces no-modelo, provisión/identidad y lease autenticado de producto, autoridad distribuida y validación física; sin ampliar permisos de ADR-086.
 

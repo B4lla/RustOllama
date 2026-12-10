@@ -94,3 +94,5 @@ F03 archivos generales (ADR-093): cuatro pruebas escritas (una Unix-only), no ej
 F03 consumidores GC/restore (ADR-094): cuatro pruebas escritas, no ejecutadas. Ver comandos en ADR-094. Sin nueva dependencia/migración, no se borraron ni restauraron datos reales.
 
 F03 operador LAN (ADR-095): tres pruebas escritas, no ejecutadas (una Unix-only). `cargo test --locked -p ai-node-agent --features cas-replication-cli --lib`; no sockets reales, no CA/keys generadas, no prueba de hardware/ACL.
+
+F03 grant de archivos de proyecto (ADR-096): tres pruebas escritas, no ejecutadas. `cargo test --locked -p ai-model-store --features shared-cas-lab --test shared_general_replication`; `cargo test --locked -p ai-node-agent --features cas-replication-cli --lib`. Sin prueba de red, pairing ni autorización de producto.

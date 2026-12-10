@@ -1,7 +1,7 @@
 //! One-shot, trusted-operator CLI for pre-provisioned LAN peers. No pairing,
 //! CA issuance, remote grant approval, credential export or product service.
 use super::{Error,Result,Grant,GrantSpec,GrantLedger,Role,TlsIdentity,hash_id,now_ms,
-    deadline,destination_preflight,serve_once,receive_once};
+    deadline,destination_preflight,source_reader,serve_once,receive_once};
 use ai_model_store::shared::{SharedCas,Limits,ReplicaDestination};
 use rustls::pki_types::{CertificateDer,PrivatePkcs8KeyDer,PrivateKeyDer};
 use serde::Serialize;
@@ -12,17 +12,19 @@ use tempfile::NamedTempFile;
 const HELP:&str="Explicit CAS model/manifest replication laboratory. Existing private roots, provisioned DER certificates and PKCS#8 private key.
 cas-replication-probe identity CAS CA.der CERT.der KEY.der
 cas-replication-probe issue SPEC.json NEW_GRANT.json --confirm
+cas-replication-probe issue-file SPEC.json NEW_GRANT.json --confirm-file
 cas-replication-probe inspect GRANT.json
 cas-replication-probe state LEDGER GRANT_ID
 cas-replication-probe uncertain LEDGER AFTER|- LIMIT
 cas-replication-probe approve CAS LEDGER CA.der CERT.der KEY.der GRANT.json source|destination --confirm
+cas-replication-probe approve-file CAS LEDGER CA.der CERT.der KEY.der GRANT.json source|destination GRANT_ID --confirm-file
 cas-replication-probe revoke LEDGER GRANT.json source|destination --confirm
 cas-replication-probe preflight CAS LEDGER CA.der CERT.der KEY.der GRANT.json
 cas-replication-probe send CAS LEDGER CA.der CERT.der KEY.der GRANT.json --confirm-send
 cas-replication-probe receive CAS LEDGER CA.der CERT.der KEY.der GRANT.json MAX_BLOB MAX_LIBRARY FREE_MARGIN --confirm-receive
 cas-replication-probe review CAS LEDGER CA.der CERT.der KEY.der GRANT.json
 cas-replication-probe reconcile CAS LEDGER CA.der CERT.der KEY.der GRANT.json REVIEW_SHA --confirm
-Each machine independently approves the identical grant. Start send, then receive. Only private LAN IPs, model/manifest refs.
+Each machine independently approves the identical grant. Start send, then receive. Only private LAN IPs. Legacy model/manifest grants or explicit project-bound file grants.
 Private key is read locally, never printed, copied, or passed as bytes on the command line.
 Manual approval does not attest a coordinator lease. No background service or automatic retry.
 ";
@@ -52,9 +54,9 @@ fn grant(path:&str)->Result<Grant>{
     let g:Grant=serde_json::from_slice(&bounded(Path::new(path),8192,true)?).map_err(|_|Error::Integrity)?;
     g.validate()?;Ok(g)
 }
-fn issue(spec:&str,out:&str)->Result<Grant>{
+fn issue(spec:&str,out:&str,general:bool)->Result<Grant>{
     let s:GrantSpec=serde_json::from_slice(&bounded(Path::new(spec),8192,true)?).map_err(|_|Error::Integrity)?;
-    let g=Grant::issue(s,true)?;g.check_time(now_ms()?)?;
+    let g=if general{Grant::issue_general(s,true)?}else{Grant::issue(s,true)?};g.check_time(now_ms()?)?;
     let out=Path::new(out);
     let parent=directory(out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")),true)?;
     let path=parent.join(out.file_name().ok_or(Error::Denied)?);
@@ -126,7 +128,10 @@ async fn run(a:&[String])->Result<()>{
             print(&serde_json::json!({"root_sha256":cas.replica_root_sha256(),"spki_sha256":identity.spki_sha256()}))?;
             cas.close().await?;
         },
-        ("issue",[spec,out,c]) if c=="--confirm"=>{let g=issue(spec,out)?;print(&serde_json::json!({"grant_id":g.id(),"approved":false}))?;},
+        ("issue",[spec,out,c]) if c=="--confirm"=>{let g=issue(spec,out,false)?;print(&serde_json::json!({"grant_id":g.id(),"approved":false}))?;},
+        ("issue-file",[spec,out,c]) if c=="--confirm-file"=>{
+            let g=issue(spec,out,true)?;print(&serde_json::json!({"grant_id":g.id(),"class":"project-file","approved":false}))?;
+        },
         ("inspect",[path])=>print(&grant(path)?)?,
         ("state",[root,id])=>print(&GrantLedger::open(&directory(Path::new(root),true)?)?.state(id)?)?,
         ("uncertain",[root,after,limit])=>{
@@ -142,6 +147,12 @@ async fn run(a:&[String])->Result<()>{
             let (cas,l,i,g)=context(&args[..6]).await?;
             l.approve(&cas,&i,&g,r,true)?;println!("approved");cas.close().await?;
         },
+        ("approve-file",args) if args.len()==9&&args[8]=="--confirm-file"=>{
+            let r=role(&args[6])?;
+            if !hash_id(&args[7]){return Err(Error::Denied);}
+            let (cas,l,i,g)=context(&args[..6]).await?;
+            l.approve_general(&cas,&i,&g,r,&args[7],true)?;println!("file-approved");cas.close().await?;
+        },
         ("preflight",args) if args.len()==6=>{
             let (mut cas,l,i,g)=context(args).await?;
             l.check(&cas,&i,&g,Role::Destination,now_ms()?)?;
@@ -152,7 +163,7 @@ async fn run(a:&[String])->Result<()>{
             let (mut cas,l,i,g)=context(&args[..6]).await?;
             l.check(&cas,&i,&g,Role::Source,now_ms()?)?;
             // Refuse to listen before local content is verified.
-            let s=g.spec();drop(cas.replica_source(&s.scope,&s.key,&s.payload,s.created_ms).await?);
+            drop(source_reader(&mut cas,&g).await?);
             let socket=accept(&g)?;
             let receipt=serve_once(&mut cas,&l,&i,&g,socket,|_|true).await?;
             print(&serde_json::json!({"grant_id":receipt.grant_id,"bytes":receipt.bytes,"peer_acknowledged":receipt.peer_acknowledged}))?;
@@ -198,6 +209,8 @@ mod tests{
             vec!["send","cas","ledger","ca","cert","key","grant"],
             vec!["receive","cas","ledger","ca","cert","key","grant","1","2","0"],
             vec!["issue","spec","out"],
+            vec!["issue-file","spec","out","--confirm"],
+            vec!["approve-file","cas","ledger","ca","cert","key","grant","source","bad","--confirm-file"],
             vec!["approve","cas","ledger","ca","cert","key","grant","wrong","--confirm"],
         ]{
             let a=a.into_iter().map(str::to_owned).collect::<Vec<_>>();

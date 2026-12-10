@@ -182,6 +182,17 @@ fn replica_key(key:&RefKey)->Result<()>{
         _=>Err(Error::Scope),
     }
 }
+/// Separate local policy for explicit general-file grants. A project
+/// is mandatory. Manifests keep the original model grant class.
+fn general_replica_key(scope:&Scope,key:&RefKey)->Result<()>{
+    scope.key()?;key.validate()?;
+    if scope.project.is_none(){return Err(Error::Scope);}
+    match key.namespace{
+        super::Namespace::Attachment|super::Namespace::Revision=>Ok(()),
+        super::Namespace::Artifact if !key.id.starts_with("manifest-")=>Ok(()),
+        _=>Err(Error::Scope),
+    }
+}
 impl SharedCas{
     /// Platform-local path binding for an explicitly authorized data-plane
     /// grant. Not a portable node identity or a secret.
@@ -192,7 +203,17 @@ impl SharedCas{
     /// Exact model/manifest ref only. Never grant a hash-only read, revive
     /// a retired reference or clear a physical purge tombstone.
     pub async fn replica_destination(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<ReplicaDestination>{
-        replica_key(key)?;scope.key()?;payload.validate()?;number(created_ms)?;
+        replica_key(key)?;
+        self.replica_destination_inner(scope,key,payload,created_ms).await
+    }
+    /// Exact project-bound file observation; caller must separately approve
+    /// egress/ingress. Does not extend the legacy model-specific API.
+    pub async fn general_replica_destination(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<ReplicaDestination>{
+        general_replica_key(scope,key)?;
+        self.replica_destination_inner(scope,key,payload,created_ms).await
+    }
+    async fn replica_destination_inner(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<ReplicaDestination>{
+        scope.key()?;payload.validate()?;number(created_ms)?;
         self.require_recovery_idle(&payload.sha256).await?;
         if self.active_reservation(scope,key).await?.is_some(){return Err(Error::Busy);}
         if let Some(r)=self.lookup(scope,key).await?{
@@ -203,7 +224,15 @@ impl SharedCas{
         Ok(ReplicaDestination::Missing)
     }
     pub async fn replica_source(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<super::Verified<'_>>{
-        replica_key(key)?;payload.validate()?;
+        replica_key(key)?;
+        self.replica_source_inner(scope,key,payload,created_ms).await
+    }
+    pub async fn general_replica_source(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<super::Verified<'_>>{
+        general_replica_key(scope,key)?;
+        self.replica_source_inner(scope,key,payload,created_ms).await
+    }
+    async fn replica_source_inner(&mut self,scope:&Scope,key:&RefKey,payload:&Payload,created_ms:u64)->Result<super::Verified<'_>>{
+        payload.validate()?;
         let r=self.live(scope,key).await?;
         if r.payload!=*payload||r.created_ms!=created_ms{return Err(Error::Stale);}
         self.read_verified(scope,key).await

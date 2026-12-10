@@ -73,7 +73,16 @@ pub async fn destination_preflight(cas:&mut SharedCas,grant:&Grant)->Result<Repl
     grant.validate()?;
     if cas.replica_root_sha256()!=grant.spec().destination_root_sha256{return Err(Error::Denied);}
     let s=grant.spec();
-    Ok(cas.replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?)
+    Ok(if grant.is_general(){
+        cas.general_replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?
+    }else{cas.replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?})
+}
+async fn source_reader<'a>(cas:&'a mut SharedCas,g:&Grant)->Result<ai_model_store::shared::Verified<'a>>{
+    g.validate()?;
+    if cas.replica_root_sha256()!=g.spec().source_root_sha256{return Err(Error::Denied);}
+    let s=g.spec();
+    Ok(if g.is_general(){cas.general_replica_source(&s.scope,&s.key,&s.payload,s.created_ms).await?}
+    else{cas.replica_source(&s.scope,&s.key,&s.payload,s.created_ms).await?})
 }
 fn deadline(grant:&Grant)->Result<Instant>{
     let now=now_ms()?;grant.check_time(now)?;
@@ -89,7 +98,7 @@ pub async fn serve_once(cas:&mut SharedCas,ledger:&GrantLedger,identity:&TlsIden
     let mut channel=identity.accept(socket,s,end)?;
     read_frame(&mut channel,REQUEST,grant.id())?;
     alive(end,&mut progress,0)?;
-    let mut reader=cas.replica_source(&s.scope,&s.key,&s.payload,s.created_ms).await?;
+    let mut reader=source_reader(cas,grant).await?;
     alive(end,&mut progress,0)?;
     ledger.consume(grant,Role::Source,now_ms()?)?;
     let mut buf=[0_u8;CHUNK];let mut bytes=0_u64;

@@ -27,7 +27,8 @@ pub struct GrantSpec{
 pub struct Grant{version:u32,nonce:String,spec:GrantSpec,id:String}
 fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=128&&id.bytes().all(|c|c.is_ascii_alphanumeric()||b"-_".contains(&c))}
 fn hash(g:&Grant)->Result<String>{
-    Ok(sha(&serde_json::to_vec(&("rust-ai-cas-replication-grant-v1",g.version,&g.nonce,&g.spec)).map_err(|_|Error::Integrity)?))
+    let domain=match g.version{1=>"rust-ai-cas-replication-grant-v1",2=>"rust-ai-cas-replication-file-grant-v2",_=>return Err(Error::Denied)};
+    Ok(sha(&serde_json::to_vec(&(domain,g.version,&g.nonce,&g.spec)).map_err(|_|Error::Integrity)?))
 }
 fn valid_ip(ip:IpAddr)->bool{
     !ip.is_unspecified()&&!ip.is_multicast()&&!ip.is_loopback()&&match ip{
@@ -37,13 +38,21 @@ fn valid_ip(ip:IpAddr)->bool{
 }
 impl Grant{
     pub fn issue(spec:GrantSpec,confirmed:bool)->Result<Self>{
+        Self::issue_version(1,spec,confirmed)
+    }
+    /// A separate grant class and domain; never accepted by the model lease.
+    pub fn issue_general(spec:GrantSpec,confirmed:bool)->Result<Self>{
+        Self::issue_version(2,spec,confirmed)
+    }
+    fn issue_version(version:u32,spec:GrantSpec,confirmed:bool)->Result<Self>{
         if !confirmed{return Err(Error::Denied);}
         let mut nonce=[0_u8;32];getrandom::fill(&mut nonce).map_err(|_|Error::Integrity)?;
-        let mut g=Self{version:1,nonce:sha(&nonce),spec,id:String::new()};
+        let mut g=Self{version,nonce:sha(&nonce),spec,id:String::new()};
         g.id=hash(&g)?;g.validate()?;Ok(g)
     }
     pub fn id(&self)->&str{&self.id}
     pub fn spec(&self)->&GrantSpec{&self.spec}
+    pub fn is_general(&self)->bool{self.version==2}
     pub fn validate(&self)->Result<()>{
         let s=&self.spec;
         let model=match s.key.namespace{
@@ -52,13 +61,19 @@ impl Grant{
             _=>false,
         };
         let scope=&s.scope;
-        if self.version!=1||!hash_id(&self.nonce)||!hash_id(&self.id)||self.id!=hash(self)?||
+        let general=scope.project.is_some()&&valid_id(&s.key.id)&&match s.key.namespace{
+            Namespace::Attachment|Namespace::Revision=>true,
+            Namespace::Artifact=>!s.key.id.starts_with("manifest-"),
+            _=>false,
+        };
+        let allowed=match self.version{1=>model,2=>general,_=>false};
+        if !allowed||!hash_id(&self.nonce)||!hash_id(&self.id)||self.id!=hash(self)?||
             [&s.source_spki,&s.destination_spki,&s.source_root_sha256,&s.destination_root_sha256,&s.payload.sha256].iter().any(|h|!hash_id(h))||
-            s.source_spki==s.destination_spki||!model||!valid_id(&scope.owner)||!valid_id(&scope.workspace)||
+            s.source_spki==s.destination_spki||!valid_id(&scope.owner)||!valid_id(&scope.workspace)||
             scope.project.as_ref().is_some_and(|x|!valid_id(x))||scope.conversation.as_ref().is_some_and(|x|!valid_id(x))||
             !valid_ip(s.source_ip)||!valid_ip(s.destination_ip)||s.source_ip==s.destination_ip||
             s.source_ip.is_ipv4()!=s.destination_ip.is_ipv4()||s.source_port==0||
-            s.payload.bytes==0||s.payload.bytes>i64::MAX as u64||s.created_ms>s.issued_ms||
+            (self.version==1&&s.payload.bytes==0)||s.payload.bytes>i64::MAX as u64||s.created_ms>s.issued_ms||
             s.session_epoch==0||s.route==0||s.lease_generation==0||
             s.expires_ms<=s.issued_ms||s.expires_ms-s.issued_ms>MAX_LIFETIME{return Err(Error::Denied);}
         Ok(())
@@ -185,7 +200,16 @@ impl GrantLedger{
     /// Explicit local approval, independent of any wire request. Caller
     /// must establish pairing, epoch, route and project permission first.
     pub fn approve(&self,cas:&SharedCas,identity:&TlsIdentity,g:&Grant,role:Role,confirmed:bool)->Result<()>{
-        if !confirmed{return Err(Error::Denied);}
+        if !confirmed||g.is_general(){return Err(Error::Denied);}
+        let now=now_ms()?;g.check_time(now)?;self.binding(cas,identity,g,role)?;
+        self.approve_at(g,role,now)
+    }
+    /// Explicit local approval of general-file egress/ingress. The grant
+    /// binds exact project/reference/payload, both pins and both routes.
+    /// Operator still establishes permission and verifies peer out of band.
+    pub fn approve_general(&self,cas:&SharedCas,identity:&TlsIdentity,g:&Grant,role:Role,
+        expected_grant_id:&str,confirmed:bool)->Result<()>{
+        if !confirmed||!g.is_general()||expected_grant_id!=g.id(){return Err(Error::Denied);}
         let now=now_ms()?;g.check_time(now)?;self.binding(cas,identity,g,role)?;
         self.approve_at(g,role,now)
     }
@@ -194,7 +218,7 @@ impl GrantLedger{
     /// The other node still needs its separate local approval.
     pub fn approve_coordinator(&self,cas:&SharedCas,identity:&TlsIdentity,g:&Grant,role:Role,
         coordinator:&crate::control::Coordinator,lease:crate::control::DataLease,confirmed:bool)->Result<()>{
-        if !confirmed{return Err(Error::Denied);}
+        if !confirmed||g.is_general(){return Err(Error::Denied);}
         let endpoint=coordinator.model_data_endpoint(lease).map_err(|_|Error::Denied)?;
         let s=g.spec();
         let remote=match role{Role::Source=>&s.destination_spki,Role::Destination=>&s.source_spki};
@@ -258,7 +282,10 @@ impl GrantLedger{
         cas.check_replica_ledger_root(&self.root)?;
         let s=g.spec();
         if cas.replica_root_sha256()!=s.destination_root_sha256{return Err(Error::Denied);}
-        let observation=match cas.replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?{
+        let state=if g.is_general(){
+            cas.general_replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?
+        }else{cas.replica_destination(&s.scope,&s.key,&s.payload,s.created_ms).await?};
+        let observation=match state{
             ReplicaDestination::Missing=>DestinationObservation::Missing,
             ReplicaDestination::AlreadyPresent=>DestinationObservation::VerifiedLive,
         };
@@ -324,6 +351,28 @@ mod tests{
         let mut changed=g.clone();changed.spec.scope.project=Some("other".into());assert!(changed.validate().is_err());
         let mut spec=g.spec.clone();spec.source_ip=IpAddr::from([8,8,8,8]);assert!(Grant::issue(spec,true).is_err());
         let mut spec=g.spec.clone();spec.key.namespace=Namespace::Attachment;assert!(Grant::issue(spec,true).is_err());Ok(())
+    }
+
+    #[test]
+    fn file_grant_is_separate_project_bound_and_single_use()->Result<()>{
+        let mut spec=grant()?.spec.clone();
+        spec.key=RefKey{namespace:Namespace::Attachment,id:"file".into()};
+        assert!(Grant::issue(spec.clone(),true).is_err());
+        assert!(Grant::issue_general(spec.clone(),false).is_err());
+        let g=Grant::issue_general(spec.clone(),true)?;
+        assert!(g.is_general());
+        let mut tampered=g.clone();tampered.version=1;assert!(tampered.validate().is_err());
+        let mut tampered=g.clone();tampered.spec.key.id="other".into();assert!(tampered.validate().is_err());
+        spec.scope.project=None;assert!(Grant::issue_general(spec.clone(),true).is_err());
+        spec.scope.project=Some("p".into());spec.key.namespace=Namespace::Artifact;
+        spec.key.id=format!("manifest-{}","e".repeat(64));assert!(Grant::issue_general(spec.clone(),true).is_err());
+        spec.key.namespace=Namespace::Revision;spec.key.id="r".into();spec.payload.bytes=0;
+        assert!(Grant::issue_general(spec,true).is_ok());
+        let dir=private_temp()?;let l=GrantLedger::open(dir.path())?;
+        l.approve_at(&g,Role::Destination,3)?;l.consume(&g,Role::Destination,4)?;
+        drop(l);let l=GrantLedger::open(dir.path())?;
+        assert!(l.consume(&g,Role::Destination,5).is_err());
+        assert_eq!(l.state(g.id())?,Some(TransferState::Spent));Ok(())
     }
 
     fn private_temp()->Result<tempfile::TempDir>{
