@@ -61,3 +61,11 @@ crate (13 de revisión más 12 del lector base), build, Clippy estricto y
 fmt del workspace. También se decodificó un índice y un hunk generados
 por Git en un fixture temporal. No se habilita ejecución de Git,
 mutación, PR, worktrees, captura autenticada ni UI.
+
+## F18/F19/F21: recursos y benchmarks de laboratorio
+
+Rust 1.85.1 en Linux: 94 pruebas de ai-performance/ai-node-agent,
+incluidas 20 de series y recursos, Clippy estricto, build y fmt.
+Los dos subcomandos one-shot emitieron JSON válido. No se validan
+hardware, medidas físicas, datos adicionales de Windows,
+telemetría ni capacidad reservable.

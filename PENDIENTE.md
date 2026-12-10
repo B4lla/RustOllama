@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F18/F19/F21 de laboratorio: recursos CPU/RAM/red de Linux one-shot y series comparables de benchmarks.
+- [ ] F18/F19/F21 residual: Windows, GPU/NPU, LXC y medidas físicas, identidad, telemetría y reserva efectiva.
+
 - [x] F08a de laboratorio: correlación name-status/numstat, índice por etapas y hunks textuales, con CLI offline. Sin mutaciones.
 - [ ] F08a de producto: captura autenticada y no atómica, correlación por revisión, worktrees, rollback, PR y UI; gates F04/F06/F05/F01 abiertos.
 

@@ -85,3 +85,7 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 ## F08a — revisión offline
 
 Correlación exacta de capturas name-status/numstat, proyección staged/working, índice por etapas y hunks textuales. Sin captura autenticada, mutación Git, worktrees, PR o integración UI. Ver `docs/git-inspect-lab.md`.
+
+## F18/F19/F21 — recursos y series
+
+Diagnóstico Linux de CPU/RAM/red y deltas; series de benchmark con repetición, calidad y picos. Sin reserva efectiva, proceso residente, métricas Windows adicionales ni benchmark físico.
