@@ -5,7 +5,7 @@
 //! A crash retains every reservation. Never clear a hold from timeout alone.
 use crate::{AccountKey, AccountSnapshot, AccountState, Billing, Scope, Negotiated, ThreadId};
 use crate::codex::{ConnectionId, wire_v2::auth_events::ActiveReview};
-use crate::lifecycle::Lease;
+use crate::lifecycle::{Lease, process::reuse::Retention};
 use crate::codex::checkpoint::{Anchor, Stamp, Claim, Saved, RestoreReview, CheckpointView};
 use crate::lifecycle::{Pool, sessions::{Book, Segment}};
 use crate::lifecycle::{Digest, process::onboarding::{Prepared, Registration}};
@@ -117,6 +117,7 @@ struct State {
     scoped: BTreeMap<Key, Claim>,
     checkpoints: BTreeMap<(Key,String), Saved>,
     parked: BTreeMap<Key, ParkIdentity>,
+    retained_active: BTreeMap<Key, ParkIdentity>,
     sequence: u64,
     now: u64,
 }
@@ -202,7 +203,9 @@ impl State {
                     Change::ParkCheckpoint { child, .. } => Some(*child),
                     _ => None,
                 };
-                if child.is_some_and(|c| !c.valid() || self.parked.values().any(|old| *old == c))
+                if child.is_some_and(|c| !c.valid() || self.parked.values().any(|old| *old == c)
+                    || self.retained_active.get(key).is_some_and(|old| *old != c)
+                    || self.retained_active.iter().any(|(k, old)| k != key && *old == c))
                     || self.parked.contains_key(key) { return Err(Error::Review); }
                 let p=self.profiles.get_mut(key).ok_or(Error::State)?;
                 let claim=self.scoped.get(key).ok_or(Error::State)?;
@@ -224,6 +227,7 @@ impl State {
                 self.evidence.insert(saved.terminal_evidence.clone());
                 self.evidence.insert(saved.checkpoint_evidence.clone());
                 self.checkpoints.insert(index,saved.clone());self.scoped.remove(key);
+                self.retained_active.remove(key);
                 if let Some(child) = child {
                     self.parked.insert(key.clone(), child);
                     p.status = Status::Parked; // keep the previous run's exclusive hold
@@ -244,6 +248,7 @@ impl State {
                     return Err(Error::Stale);
                 }
                 self.parked.remove(key);
+                self.retained_active.insert(key.clone(), *child);
                 self.scoped.insert(key.clone(), claim.clone());
                 self.runs.insert(run.clone());
                 p.status = Status::InUse;
@@ -305,6 +310,7 @@ impl State {
                 p.hold = None;
                 self.scoped.remove(key);
                 self.parked.remove(key);
+                self.retained_active.remove(key);
             },
         }
         self.evidence.insert(e.evidence.clone());
@@ -592,6 +598,45 @@ impl Journal {
         self.live_parks.remove(&key);
         self.anchor()
     }
+    /// Host adapter for a supervisor-issued retention transition. The
+    /// anchor store must be independent of the journal and monotonic.
+    pub fn commit_retention(&mut self, now: u64, store: &mut impl AnchorStore,
+        retention: &Retention, review: &ParkReview, book: &Book,
+    ) -> Result<Anchor, Error> {
+        if !retention.matches_review(review) { return Err(Error::Review); }
+        let completed = book.completed_checkpoint(retention.segment.thread.id(), &retention.previous.run)
+            .ok_or(Error::Review)?;
+        if completed.segment != retention.segment || completed.pending.worker != retention.previous.worker
+            || completed.native.checkpoint != retention.checkpoint
+            || completed.terminal != retention.terminal || completed.evidence != retention.checkpoint_evidence {
+            return Err(Error::Review);
+        }
+        let previous = store.current()?;
+        let next = self.park_checkpointed(now, previous, review, book, retention.segment.thread.id())?;
+        publish_anchor(store, previous, next)?;
+        Ok(next)
+    }
+
+    /// Host adapter for the exact successor of a supervisor-issued retained
+    /// session. Return a new anchor only after independent CAS and readback.
+    /// If either fails, the new journal hold remains in place; no I/O may
+    /// proceed until a trusted recovery resolves the uncertain publication.
+    pub fn commit_reacquire(&mut self, now: u64, store: &mut impl AnchorStore,
+        retention: &Retention, next_lease: &Lease, selection: &SelectionReview,
+        review: &ParkReview,
+    ) -> Result<Anchor, Error> {
+        if !retention.matches_review(review) || !retention.matches_successor(next_lease)
+            || selection.run != next_lease.run || now >= next_lease.deadline_ms
+            || selection.expires_ms > next_lease.deadline_ms || review.expires_ms > next_lease.deadline_ms {
+            return Err(Error::Review);
+        }
+        let previous = store.current()?;
+        let next = self.reacquire_parked(now, previous, selection, review,
+            &retention.segment, retention.checkpoint)?;
+        publish_anchor(store, previous, next)?;
+        Ok(next)
+    }
+
     /// Caller stores this head in an independently protected monotonic
     /// registry. It is not a signature or proof against same-file rollback.
     pub fn anchor(&self)->Result<Anchor,Error>{self.healthy()?;Ok(Anchor{sequence:self.state.sequence,tail:self.tail})}
@@ -683,6 +728,22 @@ impl Journal {
     }
 }
 /// Trusted host review, not IPC input or a provider assertion.
+/// Independent protected anchor storage. Implementations must compare and
+/// swap the exact old head and persist the new head before returning.
+/// This contract is not itself a vault or a durable storage implementation.
+pub trait AnchorStore {
+    fn current(&mut self) -> Result<Anchor, Error>;
+    fn compare_and_swap(&mut self, previous: Anchor, next: Anchor) -> Result<(), Error>;
+}
+fn publish_anchor(store: &mut impl AnchorStore, previous: Anchor, next: Anchor) -> Result<(), Error> {
+    if previous.sequence.checked_add(1) != Some(next.sequence) || previous.tail == next.tail {
+        return Err(Error::Integrity);
+    }
+    store.compare_and_swap(previous, next).map_err(|_| Error::Uncertain)?;
+    if store.current().map_err(|_| Error::Uncertain)? != next { return Err(Error::Uncertain); }
+    Ok(())
+}
+
 /// A principal-owned binding for a single scoped journal claim. The
 /// trusted anchor must be obtained independently; a matching local file is
 /// not proof that the registry, broker or native identity is still current.
@@ -710,7 +771,12 @@ impl ActiveScope {
         if journal.anchor()? != self.anchor { return Err(Error::Stale); }
         let account = &self.segment.thread.binding().selection().account;
         journal.check_run(account, self.generation, &self.lease.run)?;
-        let claim = journal.state.scoped.get(&Key::from(account)).ok_or(Error::Review)?;
+        let key = Key::from(account);
+        let claim = journal.state.scoped.get(&key).ok_or(Error::Review)?;
+        if journal.state.retained_active.get(&key).is_some_and(|child|
+            *child != ParkIdentity::from_connection(self.lease.worker, &self.connection)) {
+            return Err(Error::Review);
+        }
         if Stamp::from_segment(&self.segment).as_ref() != Some(&claim.stamp) {
             return Err(Error::Review);
         }
@@ -1060,6 +1126,28 @@ mod tests {
         assert!(j.release_parked(6, new_anchor, &review).is_err());
     }
     #[test]
+    fn anchor_publication_requires_exact_cas_and_readback() {
+        struct Store { head: Anchor, refuse: bool, forget: bool }
+        impl AnchorStore for Store {
+            fn current(&mut self) -> Result<Anchor, Error> { Ok(self.head) }
+            fn compare_and_swap(&mut self, previous: Anchor, next: Anchor) -> Result<(), Error> {
+                if self.refuse || self.head != previous { return Err(Error::Stale); }
+                if !self.forget { self.head = next; }
+                Ok(())
+            }
+        }
+        let a = Anchor { sequence: 3, tail: [1;32] };
+        let b = Anchor { sequence: 4, tail: [2;32] };
+        let mut store = Store { head: a, refuse: false, forget: true };
+        assert_eq!(publish_anchor(&mut store, a, b), Err(Error::Uncertain));
+        store.forget = false; store.refuse = true;
+        assert_eq!(publish_anchor(&mut store, a, b), Err(Error::Uncertain));
+        store.refuse = false;
+        assert_eq!(publish_anchor(&mut store, a, a), Err(Error::Integrity));
+        assert!(publish_anchor(&mut store, a, b).is_ok());
+        assert_eq!(publish_anchor(&mut store, a, b), Err(Error::Uncertain));
+    }
+    #[test]
     fn parked_transition_requires_exact_child_checkpoint_and_new_run() {
         let d = tempfile::tempdir().unwrap();
         let mut j = Journal::create(&d.path().join("profiles.log"), [9;32]).unwrap();
@@ -1078,6 +1166,7 @@ mod tests {
         assert!(j.append(5, &ev("bad"), transition("next", other, Some([11;32]))).is_err());
         j.append(5, &ev("next"), transition("next", child, Some([11;32]))).unwrap();
         assert!(j.check_run(&account, 1, &RunId::parse("next").unwrap()).is_ok());
+        assert_eq!(j.state.retained_active.get(&k), Some(&child));
         assert!(j.check_run(&account, 1, &RunId::parse("run").unwrap()).is_err());
     }
     #[test]

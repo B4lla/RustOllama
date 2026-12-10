@@ -5,6 +5,7 @@
 use super::{Error, Process, Transport};
 use crate::{codex, AccountSnapshot, Negotiated};
 use crate::codex::wire_v2::{self, auth_events::{ActiveReview, Fault}};
+use crate::codex::profile_journal::ParkIdentity;
 use crate::lifecycle::{Digest, Lease, Observation, Pool, State, Surface, Uncertain};
 use crate::lifecycle::dispatch::{CodexDispatch, NativeLink};
 use crate::lifecycle::sessions::{Book, Checkpoint, NativeRef, Segment};
@@ -28,6 +29,27 @@ pub struct Review {
     pub no_unresolved_effects: bool,
     pub effective_configuration_verified: bool,
 }
+/// Exact transition supplied by the supervisor, never by provider IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retention {
+    pub previous: Lease,
+    pub child: ParkIdentity,
+    pub segment: Segment,
+    pub checkpoint: Digest,
+    pub terminal: EvidenceId,
+    pub checkpoint_evidence: EvidenceId,
+}
+impl Retention {
+    pub fn matches_review(&self, review: &crate::codex::profile_journal::ParkReview) -> bool {
+        review.run == self.previous.run && review.child == self.child
+            && review.account == self.segment.thread.binding().selection().account
+            && review.evidence != self.terminal && review.evidence != self.checkpoint_evidence
+    }
+    pub fn matches_successor(&self, next: &Lease) -> bool {
+        next.worker == self.previous.worker && next.run != self.previous.run
+    }
+}
+
 pub(super) struct Parked {
     pub(super) previous: Lease,
     pub(super) session: codex::Session,
@@ -37,6 +59,12 @@ pub(super) struct Parked {
     pub(super) checkpoint_evidence: EvidenceId,
 }
 impl Parked {
+    pub(super) fn retention(&self) -> Retention {
+        Retention { previous: self.previous.clone(),
+            child: ParkIdentity::from_connection(self.previous.worker, self.session.connection()),
+            segment: self.segment.clone(), checkpoint: self.mapping.checkpoint,
+            terminal: self.terminal.evidence.clone(), checkpoint_evidence: self.checkpoint_evidence.clone() }
+    }
     pub(super) fn check(&self, now: u64, lease: &Lease, review: &Review) -> Result<(), Error> {
         if review.previous != self.previous || &review.next != lease
             || lease.worker != self.previous.worker || lease.run == self.previous.run
@@ -106,6 +134,13 @@ impl Process {
         let _ = self.child.start_kill();
     }
 
+    pub(super) fn persist_retention(&mut self, book: &Book, now: u64,
+        host: &mut impl wire_v2::Host) -> Result<(), Error> {
+        let retention = self.parked.as_ref().ok_or(Error::State)?.retention();
+        if self.parked_identity()? != retention.child { return Err(Error::Review); }
+        host.persist_retained_checkpoint(&retention, book, now).map_err(|_| Error::Review)
+    }
+
     pub fn is_parked(&self) -> bool { self.parked.is_some() && !self.closed }
 
     /// In-process identity for the durable journal transition. Not proof
@@ -146,6 +181,7 @@ impl Process {
             }
             self.parked = Some(Parked { previous: previous.clone(), session, segment: segment.clone(),
                 mapping, terminal: observation, checkpoint_evidence });
+            self.persist_retention(book, now, host)?;
             Ok(segment)
         })();
         if result.is_err() {
@@ -195,6 +231,7 @@ impl Process {
                 || book.native_ref(w.thread.id()) != Some(&parked.mapping) {
                 return Err(Error::Review);
             }
+            host.reacquire_retained_checkpoint(&parked.retention(), &lease, now).map_err(|_| Error::Review)?;
             review_parked_auth(pool, &lease, parked, now, decoder, host)?;
             let mut parked = self.parked.take().ok_or(Error::State)?;
             let protocol = parked.session.native_thread().ok_or(Error::State)?.clone();
@@ -266,6 +303,25 @@ mod tests {
             no_unresolved_effects: true, effective_configuration_verified: true };
         (Parked { previous, session, segment, mapping, terminal, checkpoint_evidence: ev("checkpoint") },
             lease, review, account, negotiated)
+    }
+    #[test]
+    fn retention_is_bound_to_child_account_and_successor() {
+        let (p, next, _, account, _) = fixture();
+        let transition = p.retention();
+        let mut review = crate::codex::profile_journal::ParkReview {
+            account: account.key, generation: 1, run: p.previous.run.clone(),
+            child: transition.child, evidence: ev("park-review"), observed_ms: 21, expires_ms: 40,
+            idle_verified: true, exclusive_child_verified: true, effects_resolved: true,
+            checkpoint_verified: true, registry_verified: true,
+        };
+        assert!(transition.matches_review(&review));
+        assert!(transition.matches_successor(&next));
+        assert!(!transition.matches_successor(&p.previous));
+        review.child.worker_id += 1;
+        assert!(!transition.matches_review(&review));
+        review.child = transition.child;
+        review.evidence = transition.terminal.clone();
+        assert!(!transition.matches_review(&review));
     }
     #[test]
     fn exact_checkpoint_and_fresh_observation_required() {

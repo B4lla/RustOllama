@@ -55,6 +55,22 @@ pub trait Host {
         _fault: auth_events::Fault) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
+    /// Persist the exact retained checkpoint and exclusive child hold.
+    /// Success requires independent anchor publication and readback.
+    /// A failed or unsupported callback prevents parking from succeeding.
+    fn persist_retained_checkpoint(&mut self,
+        _retention: &crate::lifecycle::process::reuse::Retention,
+        _book: &crate::lifecycle::sessions::Book, _now: u64) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    /// Atomically replace the retained hold with the exact successor run.
+    /// No permission is inherited. Implementations must publish the new
+    /// anchor and prepare the active authority for the successor.
+    fn reacquire_retained_checkpoint(&mut self,
+        _retention: &crate::lifecycle::process::reuse::Retention,
+        _next: &crate::lifecycle::Lease, _now: u64) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
     fn thread(&mut self, raw: &str) -> Result<NativeThreadRef, Error>;
     fn turn(&mut self, raw: &str) -> Result<NativeTurnRef, Error>;
     fn delta(&mut self, method: Method, thread: &NativeThreadRef,

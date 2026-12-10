@@ -85,6 +85,7 @@ impl Process {
             || pending.segment != parked.segment || book.native_ref(w.thread.id()) != Some(&parked.mapping) {
             return Err(Error::Review);
         }
+        host.reacquire_retained_checkpoint(&parked.retention(), lease, now).map_err(|_| Error::Review)?;
         reuse::review_parked_auth(pool, lease, parked, now, decoder, host)?;
         let native = parked.session.native_thread().ok_or(Error::State)?.clone();
         let raw = host.wire_thread(&native)?;
@@ -184,6 +185,7 @@ impl Process {
         self.parked = Some(Parked { previous: lease.clone(), session: parked.session,
             segment: segment.clone(), mapping, terminal: observation, checkpoint_evidence });
         self.interrupted_io = false;
+        self.persist_retention(book, now, host)?;
         *active = None;
         Ok((segment, event))
     }
