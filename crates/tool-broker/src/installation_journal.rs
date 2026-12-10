@@ -18,7 +18,7 @@ pub struct JournalStep{
     pub previous:Option<Version>,pub next:Option<Installed>,pub target_revision:Option<u64>,
     pub manifest_ref:String,pub permissions:Hash,pub review_ref:String,pub fingerprint:Hash,
 }
-pub struct Plan{scope:Scope,step:JournalStep,prior:Option<Head>,entry:Option<Entry>}
+pub struct Plan{scope:Scope,step:JournalStep,prior:Option<Head>,entry:Option<Entry>,change_fingerprint:Hash,signed_evidence:Option<Hash>}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Committed{pub step:Hash,pub head:Head,pub evidence:Hash,pub accounts_revoked:bool}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
@@ -56,7 +56,7 @@ impl Plan{
         let step=JournalStep{installation:id,operation:change.operation(),expected_revision:revision,expected_activation:activation,
             previous:head.as_ref().and_then(|h|h.active.clone()),next:change.next().cloned(),target_revision,
             manifest_ref:manifest_ref.into(),permissions,review_ref:review_ref.into(),fingerprint:h.finalize().into()};
-        Ok(Self{scope:scope.clone(),step,prior:head,entry})
+        Ok(Self{scope:scope.clone(),step,prior:head,entry,change_fingerprint:change.request().fingerprint,signed_evidence:None})
     }
     /// Stronger own-package path: revalidate signature trust revision and
     /// staged bytes, bind signed permissions and evidence into journal intent.
@@ -70,7 +70,7 @@ impl Plan{
         artifact.verify(trust,scope,entry,now,cancelled).map_err(|_|Error::Denied)?;
         let mut plan=Self::prepare(scope,change,head,rollback,manifest_ref,permissions,review_ref,true)?;
         let mut h=Sha256::new();h.update(b"f17-signed-install-journal-v1");h.update(plan.step.fingerprint);h.update(artifact.evidence());
-        plan.step.fingerprint=h.finalize().into();Ok(plan)
+        plan.step.fingerprint=h.finalize().into();plan.signed_evidence=Some(artifact.evidence());Ok(plan)
     }
     pub fn step(&self)->&JournalStep{&self.step}
     pub fn entry(&self)->Option<&Entry>{self.entry.as_ref()}
@@ -85,15 +85,20 @@ impl Plan{
             ||h.activation!=s.expected_activation.checked_add(1).ok_or(Error::Invalid)?
             ||h.active.as_ref().map(|v|v.revision)!=s.target_revision||h.active.as_ref().map(|v|&v.installed)!=s.next.as_ref()
             ||h.retired!=(s.operation==Operation::Remove){return Err(Error::Stale);}
-        Ok(Receipt{scope:self.scope,step:self.step,head:committed.head,evidence:committed.evidence})
+        Ok(Receipt{scope:self.scope,step:self.step,head:committed.head,evidence:committed.evidence,
+            change_fingerprint:self.change_fingerprint,signed_evidence:self.signed_evidence})
     }
 }
-pub struct Receipt{scope:Scope,step:JournalStep,head:Head,evidence:Hash}
+pub struct Receipt{scope:Scope,step:JournalStep,head:Head,evidence:Hash,change_fingerprint:Hash,#[cfg_attr(not(feature="signed-package-lab"),allow(dead_code))] signed_evidence:Option<Hash>}
 impl Receipt{
     pub fn head(&self)->&Head{&self.head}
     pub fn evidence(&self)->Hash{self.evidence}
+    #[cfg(feature="signed-package-lab")]
+    pub fn validates_signed(&self,scope:&Scope,change:&Change,evidence:Hash,permissions:Hash)->bool{
+        self.validates(scope,change)&&self.signed_evidence==Some(evidence)&&self.step.permissions==permissions
+    }
     pub fn validates(&self,scope:&Scope,change:&Change)->bool{
-        &self.scope==scope&&self.step.operation==change.operation()&&self.step.next.as_ref()==change.next()
+        &self.scope==scope&&self.change_fingerprint==change.request().fingerprint&&self.step.operation==change.operation()&&self.step.next.as_ref()==change.next()
             &&self.step.previous.as_ref().map(|v|&v.installed)==change.previous()
     }
 }

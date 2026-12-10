@@ -9,7 +9,7 @@ fn hash(b:&[u8])->[u8;32]{Sha256::digest(b).into()}
 fn ask(r:&Request)->Policy{Policy::new(vec![Rule{scope:r.scope.clone(),action:r.action,decision:Decision::Ask,fingerprint:Some(r.fingerprint)}])}
 fn manifest()->s::Manifest{s::Manifest{version:1,connector:"fixture".into(),release:"1".into(),publisher:"Publisher".into(),
     license:"Apache-2.0".into(),artifact_sha256:hash(b"fixture"),bytes:7,platform:s::Platform::LinuxX86_64,
-    permissions:[3;32],format:s::Format::RawStdio,not_before_ms:1,expires_ms:1000}}
+    permissions:[3;32],protocol:"mcp".into(),capabilities:vec![],format:s::Format::RawStdio,not_before_ms:1,expires_ms:1000}}
 fn entry(m:&s::Manifest)->c::Entry{c::Entry{key:c::Key{id:m.connector.clone(),version:m.release.clone()},publisher:m.publisher.clone(),
     license:m.license.clone(),source:c::Origin::Curated,homepage:None,endpoint:None,channel:c::Channel::LocalStdio,risk:c::Risk::Unknown,
     protocol:"mcp".into(),artifact_sha256:Some(m.artifact_sha256),manifest_sha256:hash(&m.encode().unwrap()),capabilities:vec![]}}
@@ -36,6 +36,8 @@ fn real_signature_exact_manifest_and_platform(){
     assert_eq!(trust.verify(&scope,&e,&m.encode().unwrap(),key(&sign).id(),&sig,m.platform,4).err(),Some(s::Error::Signature));
     let sig=sign.sign(&m.signing_bytes().unwrap()).to_bytes();
     assert_eq!(trust.verify(&scope,&e,&m.encode().unwrap(),key(&sign).id(),&sig,s::Platform::WindowsX86_64,4).err(),Some(s::Error::Unsupported));
+    let mut changed=e.clone();changed.capabilities.push("write".into());
+    assert!(trust.verify(&scope,&changed,&m.encode().unwrap(),key(&sign).id(),&sig,m.platform,4).is_err());
     let mut changed=e.clone();changed.publisher="Imposter".into();
     assert!(trust.verify(&scope,&changed,&m.encode().unwrap(),key(&sign).id(),&sig,m.platform,4).is_err());
     let mut changed=m.clone();changed.permissions=[9;32];let e2=entry(&changed);
@@ -100,4 +102,57 @@ fn signature_does_not_transfer_to_another_scope_or_incarnation(){
     update(&mut next,&scope,vec![key(&sign)],vec![],4);
     assert!(p.check(&next,&scope,&e,5).is_err());
     assert!(p.check(&trust,&scope,&e,1000).is_err());
+}
+
+#[test]
+fn signed_projection_requires_correlated_journal_and_never_activates_tools(){
+    use ai_tool_broker::connectors::ConnectorManager;
+    let(scope,mut trust,sign,m,e)=fixture();let proof=verify(&mut trust,&scope,&sign,&m,&e,3);
+    let raw=c::encode(vec![e.clone()]).unwrap();let mut cat=c::Catalog::new(scope.clone(),[8;32]).unwrap();
+    let ev=proof.catalog_evidence(&trust,&scope,&e,4).unwrap();let rev=cat.load(&scope,0,&raw,hash(&raw),&[ev],4,900).unwrap();
+    let d=tempfile::tempdir().unwrap();let root=d.path().join("store");std::fs::create_dir(&root).unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&root,std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let file=d.path().join("pkg");std::fs::write(&file,b"fixture").unwrap();
+    let plan=proof.prepare_stage(&trust,&scope,&e,&file,&root,[5;32],5,true).unwrap();
+    let p=ask(plan.request());let review=plan.approve(&p,5,100,true).unwrap();
+    let installed=plan.execute(&trust,&scope,&e,review,&p,6,||Some(7),||false).unwrap();
+    let change=cat.prepare(&scope,rev,c::Operation::Install,&e.key,[9;32],8).unwrap();
+    let other=cat.prepare(&scope,rev,c::Operation::Install,&e.key,[10;32],8).unwrap();
+    let mut manager=ConnectorManager::new(scope.clone(),[7;32]).unwrap();
+    let plan=j::Plan::prepare_signed(&scope,&change,None,None,"manifest",m.permissions,"review",&installed,&trust,8,||false).unwrap();
+    let step=plan.step().fingerprint;
+    let head=j::Head{installation:e.key.id.clone(),revision:1,activation:1,
+        active:Some(j::Version{revision:1,installed:change.next().unwrap().clone()}),retired:false};
+    let committed=j::Committed{step,head:head.clone(),evidence:[11;32],accounts_revoked:true};
+    let receipt=plan.confirm(&scope,committed,true).unwrap();
+    assert!(!receipt.validates(&scope,&other));
+    let p=ask(other.request());let review=other.approve(&p,8,100,true).unwrap();
+    assert!(cat.apply_signed(&scope,other,review,&mut manager,&p,9,true,receipt,&installed,&trust,||false).is_err());
+    assert_eq!(manager.installed().count(),0);
+    // A boolean-attested legacy journal receipt is not a signature receipt.
+    let old=j::Plan::prepare(&scope,&change,None,None,"manifest",m.permissions,"review",true).unwrap();
+    let committed=j::Committed{step:old.step().fingerprint,head:head.clone(),evidence:[11;32],accounts_revoked:true};
+    let receipt=old.confirm(&scope,committed,true).unwrap();
+    assert!(!receipt.validates_signed(&scope,&change,installed.evidence(),m.permissions));
+    let plan=j::Plan::prepare_signed(&scope,&change,None,None,"manifest",m.permissions,"review",&installed,&trust,9,||false).unwrap();
+    let committed=j::Committed{step:plan.step().fingerprint,head,evidence:[12;32],accounts_revoked:true};
+    let receipt=plan.confirm(&scope,committed,true).unwrap();
+    let p=ask(change.request());let review=change.approve(&p,9,100,true).unwrap();
+    cat.apply_signed(&scope,change,review,&mut manager,&p,10,true,receipt,&installed,&trust,||false).unwrap();
+    assert_eq!(manager.installed().count(),1);
+    assert_eq!(cat.installed(&scope).unwrap().len(),1);
+    // Metadata only: no account or exposure.
+    let account=ai_tool_broker::connectors::AccountKey{connector:e.key.id,account:"a".into()};
+    assert_eq!(manager.health(&account,11).unwrap(),ai_tool_broker::connectors::Health::Installed);
+}
+#[test]
+fn expired_staging_review_does_not_publish(){
+    let(scope,mut trust,sign,m,e)=fixture();let proof=verify(&mut trust,&scope,&sign,&m,&e,3);
+    let d=tempfile::tempdir().unwrap();let root=d.path().join("store");std::fs::create_dir(&root).unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&root,std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let file=d.path().join("pkg");std::fs::write(&file,b"fixture").unwrap();
+    let plan=proof.prepare_stage(&trust,&scope,&e,&file,&root,[5;32],5,true).unwrap();
+    let p=ask(plan.request());let review=plan.approve(&p,5,10,true).unwrap();
+    assert!(plan.execute(&trust,&scope,&e,review,&p,6,||Some(10),||false).is_err());
+    assert_eq!(std::fs::read_dir(root).unwrap().count(),0);
 }

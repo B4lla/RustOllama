@@ -84,3 +84,5 @@ Cinco pruebas Rust escritas, no ejecutadas. Ningún DELETE remoto realizado. Ver
 ## F17 firma paquetes propios
 
 Seis pruebas Rust escritas, no ejecutadas. ed25519-dalek 2.2.0 opcional pendiente de lockfile/MSRV/auditoría. Ver `docs/evidence/f17-signed-packages/closure.md`.
+
+F17 proyección de instalación firmada: dos pruebas adicionales escritas, no ejecutadas; sin journal de producto ni ejecución.

@@ -38,6 +38,8 @@ pub struct Manifest {
     pub bytes:u64,
     pub platform:Platform,
     pub permissions:Hash,
+    pub protocol:String,
+    pub capabilities:Vec<String>,
     // v1 supports a single inert raw artifact with no dependency resolver.
     // Unknown formats, scripts, command lines or archive entries fail closed.
     pub format:Format,
@@ -49,7 +51,9 @@ pub struct Manifest {
 pub enum Format{RawStdio}
 impl Manifest{
     fn validate(&self)->Result<(),Error>{
-        if self.version!=1{return Err(Error::Unsupported);}
+        if self.version!=1||self.protocol!="mcp"{return Err(Error::Unsupported);}
+        if self.capabilities.len()>32||!self.capabilities.iter().all(|c|catalog::part(c))
+            ||self.capabilities.iter().collect::<BTreeSet<_>>().len()!=self.capabilities.len(){return Err(Error::Invalid);}
         if !catalog::part(&self.connector)||!catalog::part(&self.release)||!text(&self.publisher,128)||!text(&self.license,128)
             ||self.artifact_sha256==[0;32]||self.permissions==[0;32]||!(1..=MAX_BYTES).contains(&self.bytes)
             ||self.not_before_ms==0||self.expires_ms<=self.not_before_ms{return Err(Error::Invalid);}
@@ -159,6 +163,7 @@ impl TrustBook{
         let entry_digest=catalog::entry_digest(entry).map_err(|_|Error::Invalid)?;
         if entry.channel!=Channel::LocalStdio||entry.key.id!=manifest.connector||entry.key.version!=manifest.release
             ||entry.publisher!=manifest.publisher||entry.license!=manifest.license
+            ||entry.protocol!=manifest.protocol||entry.capabilities!=manifest.capabilities
             ||entry.artifact_sha256!=Some(manifest.artifact_sha256)||entry.manifest_sha256!=digest(raw){return Err(Error::Stale);}
         if manifest.platform!=platform{return Err(Error::Unsupported);}
         if now<manifest.not_before_ms||now>=manifest.expires_ms{return Err(Error::Expired);}
@@ -173,13 +178,13 @@ impl TrustBook{
         let evidence=h.finalize().into();
         let expires=self.expires.min(k.expires_ms).min(manifest.expires_ms);
         Ok(Verified{scope:scope.clone(),epoch:self.epoch,revision:self.revision,key:key_id,entry:entry_digest,
-            manifest,manifest_hash:digest(raw),evidence,expires})
+            manifest,manifest_hash:digest(raw),evidence,issued:now,expires})
     }
 }
 /// Non-constructible by an untrusted caller. Revalidate against live trust
 /// book before staging and journal handoff; invalid on any trust revision.
 pub struct Verified{scope:Scope,epoch:Hash,revision:u64,key:Hash,entry:Hash,manifest:Manifest,
-    manifest_hash:Hash,evidence:Hash,expires:u64}
+    manifest_hash:Hash,evidence:Hash,issued:u64,expires:u64}
 impl Verified{
     pub fn manifest(&self)->&Manifest{&self.manifest}
     pub fn evidence(&self)->Hash{self.evidence}
@@ -189,7 +194,7 @@ impl Verified{
             ||!trust.keys.contains_key(&self.key)||trust.revoked.contains(&self.key)
             ||catalog::entry_digest(entry).map_err(|_|Error::Invalid)?!=self.entry
             ||entry.manifest_sha256!=self.manifest_hash{return Err(Error::Stale);}
-        if now>=self.expires{return Err(Error::Expired);}Ok(())
+        if now<self.issued||now>=self.expires{return Err(Error::Expired);}Ok(())
     }
     pub fn catalog_evidence(&self,trust:&TrustBook,scope:&Scope,entry:&Entry,now:u64)->Result<Evidence,Error>{
         self.check(trust,scope,entry,now)?;
@@ -206,19 +211,21 @@ impl Verified{
     }
 }
 pub struct Stage{verified:Verified,plan:artifact::Plan}
+pub struct StageReview{inner:artifact::Review,expires:u64}
 impl Stage{
     pub fn request(&self)->&Request{self.plan.request()}
-    pub fn approve(&self,policy:&Policy,now:u64,expires:u64,confirmed:bool)->Result<artifact::Review,Error>{
-        if expires>self.verified.expires{return Err(Error::Expired);}
-        Ok(self.plan.approve(policy,now,expires,confirmed)?)
+    pub fn approve(&self,policy:&Policy,now:u64,expires:u64,confirmed:bool)->Result<StageReview,Error>{
+        if now<self.verified.issued||expires>self.verified.expires{return Err(Error::Expired);}
+        Ok(StageReview{inner:self.plan.approve(policy,now,expires,confirmed)?,expires})
     }
-    pub fn execute(self,trust:&TrustBook,scope:&Scope,entry:&Entry,review:artifact::Review,policy:&Policy,
+    pub fn execute(self,trust:&TrustBook,scope:&Scope,entry:&Entry,review:StageReview,policy:&Policy,
         now:u64,mut current:impl FnMut()->Option<u64>,mut cancelled:impl FnMut()->bool)->Result<InstalledArtifact,Error>{
         self.verified.check(trust,scope,entry,now)?;
         let mut last=now;
-        let receipt=self.plan.execute(review,policy,now,||{
+        let expires=review.expires;
+        let receipt=self.plan.execute(review.inner,policy,now,||{
             let Some(t)=current()else{return false;};
-            if t<last{return false;}last=t;
+            if t<last||t>=expires{return false;}last=t;
             self.verified.check(trust,scope,entry,t).is_ok()
         },&mut cancelled)?;
         if receipt.bytes()!=self.verified.manifest.bytes||receipt.evidence()!=self.verified.evidence{return Err(Error::Stale);}

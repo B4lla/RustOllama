@@ -15,3 +15,7 @@ cargo test --locked -p ai-tool-broker --features signed-package-lab --test signe
 cargo test --locked -p ai-tool-broker --test connector_artifact
 cargo clippy --locked -p ai-tool-broker --all-targets --features signed-package-lab -- -D warnings
 ```
+
+## Proyección de instalación firmada
+
+El manifiesto liga también protocolo MCP y lista exacta de capabilities (declaraciones, no permisos). Verified registra instante de verificación, impide retroceso anterior a ese instante; StageReview liga expiración a cada comprobación de staging. Receipt journal incluye fingerprint exacto de Change y evidencia firmada; la vía Catalog::apply_signed revalida bytes/trust, permisos y journal antes de proyección metadata-only, y rechaza el receipt legacy booleano. Persistencia real sigue pendiente de PR #1; no rollback automático si falla proyección. Dos pruebas más escritas (ocho acumuladas), no ejecutadas; receipts de prueba no son evidencia de journal real. APIs lab legacy siguen disponibles para fixtures; no usar como ruta de producto.

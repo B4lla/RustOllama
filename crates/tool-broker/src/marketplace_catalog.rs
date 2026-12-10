@@ -277,6 +277,23 @@ impl Catalog{
         let request=Request{scope:scope.clone(),action:if op==Operation::Remove{Action::Delete}else{Action::Install},fingerprint:h.finalize().into()};
         self.observed=now;Ok(Change{scope:scope.clone(),epoch:self.epoch,revision:expected,op,previous,next,entry,request})
     }
+    /// Product candidate for own signed local packages. Persistence is
+    /// authoritative: verify exact journal receipt and current signed bytes
+    /// before projecting the metadata. Failure requires host reconciliation,
+    /// never replay or roll back the committed journal automatically.
+    #[cfg(feature="signed-package-lab")]
+    pub fn apply_signed(&mut self,scope:&Scope,change:Change,review:Review,
+        manager:&mut ConnectorManager,policy:&Policy,now:u64,host_authorized:bool,
+        journal:crate::installation_journal::Receipt,artifact:&crate::signed_package::InstalledArtifact,
+        trust:&crate::signed_package::TrustBook,cancelled:impl FnMut()->bool)->Result<u64,Error>{
+        if !host_authorized{return Err(Error::Denied);}
+        let entry=change.entry().ok_or(Error::Invalid)?;
+        if entry.channel!=Channel::LocalStdio||!journal.validates_signed(scope,&change,artifact.evidence(),artifact.manifest().permissions){
+            return Err(Error::Denied);
+        }
+        artifact.verify(trust,scope,entry,now,cancelled).map_err(|_|Error::Denied)?;
+        self.apply(scope,change,review,manager,policy,now,host_authorized)
+    }
     /// Apply reviewed metadata to the existing connector manager. Existing
     /// accounts/exposure for that connector are revoked by install/uninstall.
     /// Host must hold both managers exclusively and persist authoritative
