@@ -46,11 +46,11 @@ impl CodexDispatch {
             return Err(Error::Identity);
         }
         if w.dispatch_claimed || w.maintenance.is_some() || session.pending().is_some()
-            || !matches!(session.phase(), codex::Phase::Cold | codex::Phase::ThreadReady) {
+            || !matches!(session.phase(), codex::Phase::Cold | codex::Phase::Ready | codex::Phase::ThreadReady) {
             return Err(Error::State);
         }
         let native_bound = match (book.native_ref(w.thread.id()), session.native_thread(), link) {
-            (None, None, None) if session.phase() == codex::Phase::Cold => false,
+            (None, None, None) if matches!(session.phase(), codex::Phase::Cold | codex::Phase::Ready) => false,
             (Some(mapping), Some(protocol), Some(link)) if mapping == &link.mapping && protocol == &link.protocol => true,
             _ => return Err(Error::Identity),
         };

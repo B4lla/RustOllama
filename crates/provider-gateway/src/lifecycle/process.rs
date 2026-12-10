@@ -2,6 +2,7 @@
 //! A reviewed executable and dedicated profile are not an OS sandbox.
 //! No authentication, account discovery, secret access or automatic launch.
 //! The caller owns the trusted clock, lifecycle serialization and process tree.
+pub mod bootstrap;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated};
@@ -176,6 +177,7 @@ pub struct Process {
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
     connection: Option<codex::ConnectionId>,
+    bootstrap_attempted: bool,
     interrupted_io: bool,
     closed: bool,
 }
@@ -209,13 +211,13 @@ impl Process {
             return Err(Error::Io);
         };
         Ok(Self { start: prepared.start, child, input: Some(input), output: Some(output),
-            connection: None, interrupted_io: false, closed: false })
+            connection: None, bootstrap_attempted: false, interrupted_io: false, closed: false })
     }
     pub fn worker(&self) -> WorkerId { self.start.worker }
 
     /// This does not discover identity: host must independently observe it
     /// and supply exact evidence. Pre-ready account handshake is not included.
-    pub fn ready(&mut self, pool: &mut Pool, now: u64, observation: Observation,
+    fn ready(&mut self, pool: &mut Pool, now: u64, observation: Observation,
         account: &AccountSnapshot, negotiated: &Negotiated) -> Result<Lease, Error> {
         if self.closed || self.interrupted_io { return Err(Error::State); }
         if !matches!(self.child.try_wait(), Ok(None)) {
