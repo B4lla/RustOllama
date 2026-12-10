@@ -1,6 +1,7 @@
 //! Window-local single-flight diagnostic lifecycle. Only explicit controls issue work.
 use crate::{Action, ControlSpec, Locale, Panel, Text};
 use crate::diagnostic_view::{DiagnosticSnapshot, ReplayScope};
+use crate::catalog_capture::{self, CatalogCapture, CatalogRequest, Snapshot as CatalogSnapshot, Failure as CatalogFailure};
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,20 +11,26 @@ pub struct DiagnosticRequest {
     revision: u64,
     directory: PathBuf,
     replay: Option<ReplayScope>,
+    catalog: Option<CatalogRequest>,
     cancelled: Arc<AtomicBool>,
 }
 pub struct DiagnosticCompletion {
     revision: u64,
     result: Option<DiagnosticSnapshot>,
+    catalog: Option<Result<CatalogSnapshot, CatalogFailure>>,
 }
 impl DiagnosticRequest {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn run(self) -> DiagnosticCompletion {
+        if let Some(request) = self.catalog {
+            let catalog = request.run(&self.cancelled);
+            return DiagnosticCompletion { revision: self.revision, result: None, catalog: Some(catalog) };
+        }
         let result = match self.replay.as_ref() {
             Some(scope) => DiagnosticSnapshot::capture_scoped(&self.directory, &self.cancelled, Some(scope)),
             None => DiagnosticSnapshot::capture(&self.directory, &self.cancelled),
         };
-        DiagnosticCompletion { revision: self.revision, result }
+        DiagnosticCompletion { revision: self.revision, result, catalog: None }
     }
 }
 
@@ -36,11 +43,14 @@ pub(crate) struct DiagnosticQueue {
     snapshot: Option<DiagnosticSnapshot>,
     origin: Option<Panel>,
     replay: Option<ReplayScope>,
+    catalog: Option<CatalogCapture>,
+    catalog_result: Option<Result<CatalogSnapshot, CatalogFailure>>,
+    catalog_start: usize,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None, origin: None, replay: None }
+            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, catalog_result: None, catalog_start: 0 }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -58,6 +68,20 @@ impl DiagnosticQueue {
         // Startup only; no request is queued and no grant is inferred.
         if self.directory.is_some() { self.replay = Some(scope); }
     }
+    pub(crate) fn configure_catalog(&mut self, capture: CatalogCapture) {
+        self.catalog = Some(capture);
+        if self.phase == Phase::Idle { self.phase = Phase::Ready; }
+    }
+    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog.is_some() && catalog_capture::supports(panel) }
+    pub(crate) fn visible(&self, panel: Panel) -> bool {
+        self.catalog_panel(panel) || crate::diagnostic_view::supports_panel(panel)
+    }
+    fn available(&self, panel: Panel) -> bool {
+        if self.catalog_panel(panel) { true } else { crate::diagnostic_view::supports_panel(panel) && self.supported() }
+    }
+    fn clear_observation(&mut self) {
+        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0;
+    }
     fn replay_for(&self, panel: Panel) -> Option<ReplayScope> {
         if panel == Panel::Audit { self.replay.clone() } else { None }
     }
@@ -69,8 +93,8 @@ impl DiagnosticQueue {
     fn supported(&self) -> bool {
         self.directory.is_some() && cfg!(all(feature = "diagnostic-ipc", target_os = "linux"))
     }
-    fn refresh_action(&self) -> Option<Action> {
-        (self.supported() && self.pending.is_none() && self.running.is_none()
+    fn refresh_action_for(&self, panel: Panel) -> Option<Action> {
+        (self.available(panel) && self.pending.is_none() && self.running.is_none()
             && self.revision < u64::MAX)
             .then_some(Action::DiagnosticRefresh(self.revision))
     }
@@ -78,23 +102,52 @@ impl DiagnosticQueue {
         (self.phase == Phase::Working && (self.pending.is_some() || self.running.is_some()))
             .then_some(Action::DiagnosticCancel(self.revision))
     }
-    pub(crate) fn controls(&self) -> Vec<ControlSpec> {
-        if self.directory.is_none() { return Vec::new(); }
-        vec![
-            ControlSpec { id: "diagnostic-refresh", label: Text::DiagnosticRefresh, action: self.refresh_action(), selected: false },
-            ControlSpec { id: "diagnostic-cancel", label: Text::DiagnosticCancel, action: self.cancel_action(), selected: false },
-        ]
+    #[cfg(test)]
+    fn refresh_action(&self) -> Option<Action> { self.refresh_action_for(Panel::Overview) }
+    #[cfg(test)]
+    fn controls(&self) -> Vec<ControlSpec> { self.controls_for(Panel::Overview) }
+    pub(crate) fn controls_for(&self, panel: Panel) -> Vec<ControlSpec> {
+        let capture = self.catalog_panel(panel);
+        if !self.visible(panel) || (!capture && self.directory.is_none()) { return Vec::new(); }
+        let mut controls = vec![
+            ControlSpec { id: "diagnostic-refresh", label: if capture { Text::GitCaptureLoad } else { Text::DiagnosticRefresh }, action: self.refresh_action_for(panel), selected: false },
+            ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_action(), selected: false },
+        ];
+        if capture {
+            for (id, label, next) in [("catalog-previous", Text::Previous, false), ("catalog-next", Text::Next, true)] {
+                controls.push(ControlSpec { id, label, action: self.catalog_page_action(panel, next), selected: false });
+            }
+        }
+        controls
+    }
+    fn catalog_target(&self, panel: Panel, next: bool) -> Option<usize> {
+        if !self.catalog_panel(panel) || self.origin != Some(panel) || self.phase != Phase::Observed { return None; }
+        let snapshot = self.catalog_result.as_ref()?.as_ref().ok()?;
+        if next { snapshot.next(self.catalog_start) } else { snapshot.previous(self.catalog_start) }
+    }
+    fn catalog_page_action(&self, panel: Panel, next: bool) -> Option<Action> {
+        if self.revision == u64::MAX { return None; }
+        self.catalog_target(panel, next).map(|_| Action::CatalogPage { revision: self.revision, next })
     }
     pub(crate) fn apply_on(&mut self, panel:Panel, action:Action) -> bool {
-        if !crate::diagnostic_view::supports_panel(panel){return false;}
-        if self.refresh_action() == Some(action) {
-            let Some(directory) = self.directory.clone() else { return false; };
+        if !self.visible(panel) { return false; }
+        if let Action::CatalogPage { next, .. } = action {
+            if self.catalog_page_action(panel, next) != Some(action) { return false; }
+            let Some(target) = self.catalog_target(panel, next) else { return false; };
             if !self.advance() { return false; }
-            self.snapshot = None; // never display a previous result as fresh
+            self.catalog_start = target;
+            return true;
+        }
+        if self.refresh_action_for(panel) == Some(action) {
+            let catalog = self.catalog.as_ref().and_then(|capture| capture.request(panel));
+            let directory = if catalog.is_some() { PathBuf::new() }
+                else { let Some(directory) = self.directory.clone() else { return false; }; directory };
+            if !self.advance() { return false; }
+            self.clear_observation(); // never display a previous result as fresh
             self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
-                replay: self.replay_for(panel), cancelled: Arc::new(AtomicBool::new(false)) });
+                replay: self.replay_for(panel), catalog, cancelled: Arc::new(AtomicBool::new(false)) });
             return true;
         }
         if self.cancel_action() == Some(action) { self.cancel(); return true; }
@@ -107,12 +160,23 @@ impl DiagnosticQueue {
             flag.store(true, Ordering::Release);
             self.phase = Phase::Cancelling;
         } else { return; }
-        self.snapshot = None;
+        self.clear_observation();
         let _ = self.advance();
     }
     pub(crate) fn origin(&self)->Panel{self.origin.unwrap_or(Panel::Overview)}
     pub(crate) fn navigate(&mut self, from:Panel, to:Panel) {
         if from==to{return;}
+        if self.catalog_panel(from) || self.catalog_panel(to) {
+            // Different catalog sources and the IPC group are separate. Never
+            // let a completion or its actions follow navigation to another panel.
+            if self.phase == Phase::Working { self.cancel(); }
+            else {
+                self.clear_observation();
+                if self.phase != Phase::Cancelling { self.phase = Phase::Ready; }
+                let _ = self.advance();
+            }
+            return;
+        }
         let from_supported=crate::diagnostic_view::supports_panel(from);
         let to_supported=crate::diagnostic_view::supports_panel(to);
         if from_supported&&!to_supported&&self.phase==Phase::Working{
@@ -136,7 +200,9 @@ impl DiagnosticQueue {
         let cancelled = flag.load(Ordering::Acquire) || self.phase == Phase::Cancelling;
         self.running = None;
         self.snapshot = if cancelled { None } else { completion.result };
-        self.phase = if self.snapshot.is_some() { Phase::Observed } else { Phase::Cancelled };
+        self.catalog_result = if cancelled { None } else { completion.catalog };
+        self.catalog_start = 0;
+        self.phase = if self.snapshot.is_some() || self.catalog_result.is_some() { Phase::Observed } else { Phase::Cancelled };
         let _ = self.advance();
         true
     }
@@ -145,15 +211,17 @@ impl DiagnosticQueue {
         if *running != revision { return false; }
         let cancelled = flag.load(Ordering::Acquire);
         self.running = None;
-        self.snapshot = None;
+        self.clear_observation();
         self.phase = if cancelled { Phase::Cancelled } else { Phase::WorkerFailed };
         let _ = self.advance();
         true
     }
     pub(crate) fn failed(&self)->bool{
         self.phase==Phase::WorkerFailed||self.snapshot.is_some_and(DiagnosticSnapshot::failed)
+            || self.catalog_result.as_ref().is_some_and(Result::is_err)
     }
     pub(crate) fn lines(&self, panel:Panel, locale: Locale) -> Vec<String> {
+        if self.catalog_panel(panel) { return self.catalog_lines(panel, locale); }
         if !crate::diagnostic_view::supports_panel(panel){return Vec::new();}
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines_for(panel,locale); }
@@ -174,6 +242,26 @@ impl DiagnosticQueue {
         let mut lines = vec![tr("Local diagnostics · manual observation", "Diagnóstico local · observación manual").into(), status.into()];
         self.append_replay_hint(panel, locale, &mut lines);
         lines
+    }
+    fn catalog_lines(&self, panel: Panel, locale: Locale) -> Vec<String> {
+        let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
+        if self.origin == Some(panel) {
+            if let Some(result) = &self.catalog_result {
+                return match result {
+                    Ok(snapshot) => snapshot.lines(locale, self.catalog_start),
+                    Err(error) => vec![catalog_capture::header(locale).into(), catalog_capture::failure_text(locale, *error).into(),
+                        tr("No records retained. Read explicitly again.", "Sin registros conservados. Repite la lectura explícitamente.").into()],
+                };
+            }
+        }
+        let status = match self.phase {
+            Phase::Working => tr("Reading capture…", "Leyendo captura…"),
+            Phase::Cancelling => tr("Cancelling previous read…", "Cancelando lectura anterior…"),
+            Phase::Cancelled => tr("Cancelled. No capture retained.", "Cancelada. No se conserva la captura."),
+            Phase::WorkerFailed => tr("Worker unavailable. Retry explicitly.", "Worker no disponible. Reintenta explícitamente."),
+            _ => tr("Ready for explicit capture read; no database connection.", "Preparado para leer captura explícita; sin conexión a la base de datos."),
+        };
+        vec![catalog_capture::header(locale).into(), status.into()]
     }
     fn append_replay_hint(&self, panel: Panel, locale: Locale, lines: &mut Vec<String>) {
         if panel != Panel::Audit { return; }
@@ -201,7 +289,53 @@ mod tests {
         assert!(q.advance());
         q.phase = Phase::Working;
         q.pending = Some(DiagnosticRequest { revision: q.revision,
-            directory: PathBuf::from("unused"), replay: None, cancelled: Arc::new(AtomicBool::new(false)) });
+            directory: PathBuf::from("unused"), replay: None, catalog: None, cancelled: Arc::new(AtomicBool::new(false)) });
+    }
+    #[test]
+    fn catalog_uses_same_worker_without_ipc_and_rejects_stale_pages() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chats");
+        std::fs::write(&path, (0..6).map(|n| format!("chat=c{n} created_ms=0\n")).collect::<String>())?;
+        let args = vec![std::ffi::OsString::from("fixtures"), "--catalog-capture".into(), path.into_os_string(),
+            "unused-w".into(), "unused-p".into(), "w".into()];
+        let (_, Some(capture)) = catalog_capture::split_startup_args(args)? else { panic!("missing capture"); };
+        let mut q = DiagnosticQueue::default();
+        q.configure_catalog(capture);
+        assert!(!q.ready());
+        assert!(q.refresh_action_for(Panel::Overview).is_none());
+        let Some(refresh) = q.refresh_action_for(Panel::Chat) else { panic!("missing capture action"); };
+        assert!(q.apply_on(Panel::Chat, refresh));
+        assert!(!q.apply_on(Panel::Chat, refresh));
+        let Some(request) = q.take() else { panic!("missing request"); };
+        assert!(q.take().is_none());
+        assert!(q.complete(request.run()));
+        let Some(next) = q.catalog_page_action(Panel::Chat, true) else { panic!("missing next page"); };
+        assert!(q.apply_on(Panel::Chat, next));
+        assert!(!q.apply_on(Panel::Chat, next));
+        assert!(q.lines(Panel::Chat, Locale::En).join(" ").contains("c5"));
+        q.navigate(Panel::Chat, Panel::Library);
+        assert!(!q.lines(Panel::Library, Locale::En).join(" ").contains("c5"));
+        assert!(!q.apply_on(Panel::Library, next));
+        Ok(())
+    }
+    #[test]
+    fn catalog_cancel_on_navigation_drops_late_completion() -> std::io::Result<()> {
+        let args = ["fixtures", "--catalog-capture", "unused-c", "unused-w", "unused-p", "w"]
+            .into_iter().map(std::ffi::OsString::from).collect();
+        let (_, Some(capture)) = catalog_capture::split_startup_args(args)? else { panic!("missing capture"); };
+        let mut q = DiagnosticQueue::default();
+        q.configure_catalog(capture);
+        let Some(refresh) = q.refresh_action_for(Panel::Chat) else { panic!("missing refresh"); };
+        assert!(q.apply_on(Panel::Chat, refresh));
+        let Some(request) = q.take() else { panic!("missing request"); };
+        q.navigate(Panel::Chat, Panel::Library);
+        assert!(request.cancelled.load(Ordering::Acquire));
+        assert!(q.refresh_action_for(Panel::Library).is_none());
+        assert!(q.complete(request.run()));
+        assert!(q.catalog_result.is_none());
+        assert!(!q.failed());
+        assert!(q.refresh_action_for(Panel::Library).is_some());
+        Ok(())
     }
     #[test]
     fn default_never_queues_and_configuration_is_passive() {
@@ -255,9 +389,9 @@ mod tests {
         let Some(req) = q.take() else { panic!("missing staged work"); };
         assert!(q.take().is_none());
         assert!(q.refresh_action().is_none());
-        assert!(!q.complete(DiagnosticCompletion { revision: req.revision()+1, result: Some(DiagnosticSnapshot::Unsupported) }));
-        assert!(q.complete(DiagnosticCompletion { revision: req.revision(), result: Some(DiagnosticSnapshot::Unsupported) }));
-        assert!(!q.complete(DiagnosticCompletion { revision: req.revision(), result: None }));
+        assert!(!q.complete(DiagnosticCompletion { revision: req.revision()+1, result: Some(DiagnosticSnapshot::Unsupported), catalog: None }));
+        assert!(q.complete(DiagnosticCompletion { revision: req.revision(), result: Some(DiagnosticSnapshot::Unsupported), catalog: None }));
+        assert!(!q.complete(DiagnosticCompletion { revision: req.revision(), result: None, catalog: None }));
         assert_eq!(q.phase, Phase::Observed);
     }
     #[test]
@@ -270,7 +404,7 @@ mod tests {
         assert!(req.cancelled.load(Ordering::Acquire));
         assert_eq!(q.phase, Phase::Cancelling);
         assert!(q.refresh_action().is_none());
-        assert!(q.complete(DiagnosticCompletion { revision: req.revision(), result: Some(DiagnosticSnapshot::Unsupported) }));
+        assert!(q.complete(DiagnosticCompletion { revision: req.revision(), result: Some(DiagnosticSnapshot::Unsupported), catalog: None }));
         assert!(q.snapshot.is_none());
         assert_eq!(q.phase, Phase::Cancelled);
         assert!(cancel.is_some_and(|action| !q.apply_on(Panel::Overview,action)));
@@ -295,7 +429,7 @@ mod tests {
         assert!(old.is_some_and(|a|!q.apply_on(Panel::Jobs,a)));
         assert!(!req.cancelled.load(Ordering::Acquire));
         assert!(q.cancel_action().is_some());assert_eq!(q.origin(),Panel::Settings);
-        assert!(q.complete(DiagnosticCompletion{revision:req.revision(),result:Some(DiagnosticSnapshot::Unsupported)}));
+        assert!(q.complete(DiagnosticCompletion{revision:req.revision(),result: Some(DiagnosticSnapshot::Unsupported), catalog: None}));
         assert!(q.snapshot.is_some());
         q.navigate(Panel::Jobs,Panel::Chat);
         assert!(q.snapshot.is_some());assert!(!q.ready());
@@ -308,9 +442,9 @@ mod tests {
         assert!(req.cancelled.load(Ordering::Acquire));assert!(q.cancel_action().is_none());
         q.navigate(Panel::Source,Panel::Security);
         assert!(!q.ready());
-        assert!(q.complete(DiagnosticCompletion{revision:req.revision(),result:Some(DiagnosticSnapshot::Unsupported)}));
+        assert!(q.complete(DiagnosticCompletion{revision:req.revision(),result: Some(DiagnosticSnapshot::Unsupported), catalog: None}));
         assert!(q.snapshot.is_none());assert!(!q.failed());
-        assert!(!q.complete(DiagnosticCompletion{revision:req.revision(),result:Some(DiagnosticSnapshot::Unsupported)}));
+        assert!(!q.complete(DiagnosticCompletion{revision:req.revision(),result: Some(DiagnosticSnapshot::Unsupported), catalog: None}));
     }
     #[test]
     fn unsupported_panels_cannot_use_controls_and_unconfigured_is_passive() {

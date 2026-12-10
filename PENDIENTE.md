@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F01 catálogo offline de conversaciones, espacios y proyectos: capturas explícitas de los comandos lab-list existentes, lectura portable y acotada en worker compartido, validación de IDs, orden, ámbito, bytes y registros, paginación revisionada, cancelación y separación de fixtures. 9 pruebas escritas (una Unix-only), no ejecutadas.
+- [ ] **Residual catálogo de producto:** IPC autorizado de catálogo/historial, descubrimiento y selección efectivos, paginación remota, identidad, apertura y edición reales; no se certifica origen, completitud ni permisos de las capturas offline.
+
 - [x] F00a/F01 Auditoría: consulta opt-in de metadatos REPLAY_NEXT en el daemon Linux existente, selectores explícitos run/client, solo desde refresco de Auditoría, validación de respuesta, cursor y siguiente evento tipados, estados ausente/no disponible/fallo diferenciados, sin payload/ACK/grants ni worker adicional. 6 pruebas escritas (2 Linux feature), no ejecutadas.
 - [ ] **Residual auditoría de producto:** descubrimiento autorizado de ejecuciones/clientes, suscripción, ACK y replay de producto, identidad Windows, persistencia y aceptación nativa.
 

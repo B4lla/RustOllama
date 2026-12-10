@@ -10,6 +10,7 @@ use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMIN
 
 mod diagnostic_view;
 mod diagnostic_queue;
+mod catalog_capture;
 mod git_capture;
 mod workspace_view;
 mod workspace_draft;
@@ -245,7 +246,7 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
-    DiagnosticRefresh(u64), DiagnosticCancel(u64),
+    DiagnosticRefresh(u64), DiagnosticCancel(u64), CatalogPage { revision: u64, next: bool },
     GitCapture { revision: u64, command: GitCaptureCommand },
     WorkspaceView { revision: u64, command: WorkspaceCommand },
     ToggleFolder(usize),
@@ -481,12 +482,12 @@ impl Model {
 
     pub fn display(&self) -> &Display { &self.display }
     /// A manual observation, separate from the synthetic rows and never a live connection.
-    pub fn diagnostic_visible(&self)->bool { diagnostic_view::supports_panel(self.display.panel) }
+    pub fn diagnostic_visible(&self)->bool { self.diagnostic.visible(self.display.panel) }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         self.diagnostic.lines(self.display.panel,self.locale())
     }
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
-        if self.diagnostic_visible() { self.diagnostic.controls() } else { Vec::new() }
+        self.diagnostic.controls_for(self.display.panel)
     }
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
@@ -618,7 +619,7 @@ impl Model {
                 if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
                 return true;
             }
-            Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) => {
+            Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) | Action::CatalogPage { .. } => {
                 return self.diagnostic.apply_on(self.display.panel,action);
             }
             Action::OpenNavigation=>{
@@ -1231,7 +1232,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1254,6 +1255,7 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
 pub fn model_from_args() -> io::Result<Model> {
     let (args, replay_scope) = diagnostic_view::split_replay_args(std::env::args_os().skip(1).collect())?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
+    let (args, catalog) = catalog_capture::split_startup_args(args)?;
     let (args, git_capture_file) = git_capture::split_startup_args(args)?;
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
@@ -1262,6 +1264,7 @@ pub fn model_from_args() -> io::Result<Model> {
         model.enable_background_reads();
         model.attach_session_slot(&dir,slot)?;
     }
+    if let Some(capture) = catalog { model.diagnostic.configure_catalog(capture); }
     if let Some(dir) = diagnostic_dir {
         model.diagnostic.configure(dir);
         if let Some(scope) = replay_scope { model.diagnostic.configure_replay(scope); }
