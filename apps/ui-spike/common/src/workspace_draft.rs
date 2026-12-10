@@ -2,7 +2,7 @@
 //! The baseline is the captured hash, not an authorization or live filesystem claim.
 use crate::{Key, Locale, Selection, EditCommand, InputMode, Motion, Text, editor::{self, Buffer, Loaded},
     input::{self, Input, ReplacementReview}, search::Search,
-    git_capture::escaped, unicode, workspace_view::Preview};
+    git_capture::escaped, unicode, workspace_view::Preview, code_view::{CodeLine,Syntax}};
 use ai_workspace::{digest, FileView};
 use std::sync::atomic::AtomicBool;
 
@@ -17,6 +17,8 @@ pub(crate) struct Draft {
     input:Input,
     query_selection:Selection,
     search:Option<Search>,
+    code:Option<Syntax>,
+    collapsed:Vec<usize>,
     pub(crate) baseline_hash:String,
     pub(crate) preview:Preview,
     pub(crate) show_original:bool,
@@ -41,7 +43,7 @@ impl Draft {
         let Loaded::Text(text)=editor::classify(original.file.text.as_bytes().to_vec())else{return None;};
         let buffer=Buffer::new(text);
         let preview=preview(&buffer)?;
-        Some(Self{buffer,selection:Selection::default(),preferred_column:None,input:Input::default(),query_selection:Selection::default(),search:None,baseline_hash:original.file.sha256.clone(),
+        Some(Self{buffer,selection:Selection::default(),preferred_column:None,input:Input::default(),query_selection:Selection::default(),search:None,code:None,collapsed:Vec::new(),baseline_hash:original.file.sha256.clone(),
             preview,show_original:false,discard_review:false,external:External::Unknown,rejected:false})
     }
     pub(crate) fn rebased(base:&Preview,text:&str)->Option<Self>{
@@ -64,9 +66,94 @@ impl Draft {
     pub(crate) fn install_batch(&mut self,prepared:PreparedBatch){
         self.buffer=prepared.buffer;self.preview=prepared.preview;
         self.selection=Selection::default();self.preferred_column=None;self.show_original=false;
-        self.clear_search();
+        self.clear_search();self.refresh_code();
     }
     pub(crate) fn head(&self)->usize{self.selection.head}
+    // The raw byte preview is always available. Only opt-in Rust drafts
+    // use lexical rendering; bare carriage returns and other controls
+    // cannot enter a native code row.
+    fn code_safe(text:&str)->bool{
+        text.bytes().enumerate().all(|(i,b)|b!=b'\r'||text.as_bytes().get(i+1)==Some(&b'\n'))
+            &&!text.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\r'|'\n'))
+    }
+    pub(crate) fn code_enabled(&self)->bool{self.code.is_some()}
+    pub(crate) fn can_toggle_code(&self)->bool{
+        self.code_enabled()||Self::code_safe(self.buffer.text())
+    }
+    pub(crate) fn toggle_code(&mut self)->bool{
+        if self.input_active()||!self.can_toggle_code(){return false;}
+        self.collapsed.clear();
+        self.code=if self.code.is_some(){None}else{Some(Syntax::build(self.buffer.text()))};
+        true
+    }
+    fn refresh_code(&mut self){
+        self.collapsed.clear();
+        if self.code.is_some(){
+            self.code=Self::code_safe(self.buffer.text()).then(||Syntax::build(self.buffer.text()));
+        }
+    }
+    pub(crate) fn code_count(&self)->usize{self.buffer.line_count()}
+    pub(crate) fn code_caret(&self)->usize{self.buffer.line_number(self.head()).saturating_sub(1)}
+    pub(crate) fn code_hidden(&self,index:usize)->bool{
+        self.code.as_ref().is_some_and(|s|s.hiding(&self.collapsed,index+1))
+    }
+    pub(crate) fn code_adjacent_page(&self,start:usize,forward:bool,size:usize)->Option<usize>{
+        self.code.as_ref()?.adjacent_page_with_size(&self.collapsed,start,self.code_count(),forward,size)
+    }
+    pub(crate) fn reveal_code_selection(&mut self){
+        let Some(syntax)=&self.code else{return;};
+        let range=self.selection.range();
+        let first=self.buffer.line_number(range.start);
+        let last=self.buffer.line_number(range.end);
+        self.collapsed.retain(|&line|!syntax.fold(line).is_some_and(|f|first<=f.end&&last>f.start));
+    }
+    fn can_collapse(&self,start:usize,end:usize)->bool{
+        let r=self.selection.range();
+        !(self.buffer.line_number(r.start)<=end&&self.buffer.line_number(r.end)>start)
+    }
+    pub(crate) fn can_toggle_fold(&self,line:usize)->bool{
+        self.code.as_ref().and_then(|s|s.fold(line)).is_some_and(|f|
+            self.collapsed.contains(&line)||self.can_collapse(f.start,f.end))
+    }
+    pub(crate) fn toggle_fold(&mut self,line:usize)->bool{
+        if !self.can_toggle_fold(line){return false;}
+        if self.collapsed.contains(&line){self.collapsed.retain(|&v|v!=line);}
+        else{self.collapsed.push(line);self.collapsed.sort_unstable();}
+        true
+    }
+    fn planned_folds(&self,collapse:bool)->Option<Vec<usize>>{
+        let syntax=self.code.as_ref()?;
+        let next=if collapse{syntax.folds().iter().filter(|f|self.can_collapse(f.start,f.end))
+            .map(|f|f.start).collect()}else{Vec::new()};
+        (next!=self.collapsed).then_some(next)
+    }
+    pub(crate) fn can_set_folds(&self,collapse:bool)->bool{self.planned_folds(collapse).is_some()}
+    pub(crate) fn set_folds(&mut self,collapse:bool)->bool{
+        let Some(next)=self.planned_folds(collapse)else{return false;};
+        self.collapsed=next;true
+    }
+    pub(crate) fn focus_code_line(&mut self,index:usize)->bool{
+        if self.code_hidden(index){return false;}
+        let Some(at)=self.buffer.line_start(index+1)else{return false;};
+        self.focus_at(at)
+    }
+    pub(crate) fn code_line(&self,index:usize,show_selection:bool)->Option<CodeLine>{
+        let syntax=self.code.as_ref()?;
+        if self.code_hidden(index){return None;}
+        let line=index+1;let (start,value)=self.buffer.visible_line(line)?;
+        let mut matches=Vec::new();
+        if let Some(search)=&self.search{
+            let first=search.matches.partition_point(|m|m.line<line);
+            matches.extend(search.matches[first..].iter().take_while(|m|m.line==line)
+                .map(|m|start+m.start..start+m.end));
+        }
+        let selection=show_selection.then_some(self.selection);
+        let mut code=syntax.line(line,start,value,selection,&matches,&self.collapsed);
+        // A caret between CR and LF is never legal for grapheme movement,
+        // but the physical line index remains authoritative for focus.
+        code.active=show_selection&&self.code_caret()==index;
+        Some(code)
+    }
     pub(crate) fn selected_text(&self)->Option<String>{
         let (text,selection)=if self.input_active(){(self.input.draft.as_str(),self.query_selection)}else{(self.buffer.text(),self.selection)};
         let range=selection.range();
@@ -234,7 +321,7 @@ impl Draft {
         // All Buffer mutations already enforce the 64 KiB, UTF-8 and line limits.
         // Preview additionally caps its rows, without rejecting valid text.
         let Some(next)=preview(&self.buffer)else{self.rejected=true;return false;};
-        self.preview=next;self.preferred_column=None;self.clear_search();true
+        self.preview=next;self.preferred_column=None;self.clear_search();self.refresh_code();true
     }
     pub(crate) fn can_history(&self,undo:bool)->bool{
         self.buffer.can(if undo{EditCommand::Undo}else{EditCommand::Redo})

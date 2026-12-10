@@ -208,8 +208,11 @@ impl Syntax {
             .filter(|f|f.start<line&&line<=f.end).map(|f|f.end).max()
     }
     pub(crate) fn page_has_visible(&self,collapsed:&[usize],start:usize,count:usize)->bool{
-        if start>=count{return false;}
-        let end=start.saturating_add(PAGE_SIZE).min(count);
+        self.page_has_visible_with_size(collapsed,start,count,PAGE_SIZE)
+    }
+    pub(crate) fn page_has_visible_with_size(&self,collapsed:&[usize],start:usize,count:usize,size:usize)->bool{
+        if start>=count||size==0{return false;}
+        let end=start.saturating_add(size).min(count);
         let mut line=start+1;
         while line<=end{
             match self.covered_end(collapsed,line){
@@ -220,11 +223,15 @@ impl Syntax {
         false
     }
     pub(crate) fn adjacent_page(&self,collapsed:&[usize],start:usize,count:usize,forward:bool)->Option<usize>{
+        self.adjacent_page_with_size(collapsed,start,count,forward,PAGE_SIZE)
+    }
+    pub(crate) fn adjacent_page_with_size(&self,collapsed:&[usize],start:usize,count:usize,forward:bool,size:usize)->Option<usize>{
+        if size==0{return None;}
         let mut page=start;
         loop {
-            page=if forward{page.checked_add(PAGE_SIZE)?}else{page.checked_sub(PAGE_SIZE)?};
+            page=if forward{page.checked_add(size)?}else{page.checked_sub(size)?};
             if page>=count{return None;}
-            if self.page_has_visible(collapsed,page,count){return Some(page);}
+            if self.page_has_visible_with_size(collapsed,page,count,size){return Some(page);}
         }
     }
     pub(crate) fn hiding(&self, collapsed: &[usize], line: usize) -> bool {

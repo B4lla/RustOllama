@@ -355,7 +355,7 @@ impl Display {
         }
         if self.panel == Panel::Overview { return locale.text(Text::Idle).into(); }
         if self.rows.is_empty() { return locale.text(Text::Empty).into(); }
-        let end = if self.panel == Panel::Source {
+        let end = if self.panel == Panel::Source || self.rows.first().is_some_and(|r|r.code.is_some()) {
             self.rows.last().map_or(self.start, |row| row.index+1+row.code.as_ref().map_or(0, CodeLine::folded_count))
         } else { self.start + self.rows.len() };
         format!("{} {}–{} · {}", locale.text(Text::Rows), self.start + 1,

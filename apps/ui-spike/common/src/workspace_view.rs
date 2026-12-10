@@ -45,10 +45,11 @@ pub enum WorkspaceCommand {
     FindDraft, GotoDraft, ReplaceDraft, SubmitInput, CancelInput, SearchNext, SearchPrevious, ClearSearch, ReplaceOne, ReplaceAll, FocusSpan(usize),
     BeginGlobalSearch, SubmitGlobalSearch, CancelGlobalSearch, ToggleGlobalAsciiCase, ToggleGlobalWholeWord, ToggleGlobalDrafts, OpenSearchHit(usize), BackToSearch,
     BeginBatch, ToggleBatchFile(usize), PrepareBatch, EditBatch, ConfirmBatch, CancelBatch,
+    ToggleCodeView, ToggleCodeFold(usize), SetCodeFolds(bool),
 }
 impl WorkspaceCommand{
     pub fn focuses_editor(self)->bool{
-        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord|Self::ToggleGlobalDrafts|Self::BeginBatch|Self::EditBatch)
+        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord|Self::ToggleGlobalDrafts|Self::BeginBatch|Self::EditBatch|Self::ToggleCodeView|Self::ToggleCodeFold(_)|Self::SetCodeFolds(_))
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -268,7 +269,15 @@ impl WorkspaceView{
         }
         match &self.payload{Some(Payload::File(p))=>Some(p),_=>None}
     }
+    fn code_draft(&self)->Option<&Draft>{
+        if self.extra.is_some()||self.draft_list{return None;}
+        self.draft.as_ref().filter(|d|d.code_enabled()&&!d.show_original)
+    }
+    fn code_path(&self)->bool{
+        matches!(&self.location,Location::File(path) if path.rsplit_once('.').is_some_and(|(_,ext)|ext.eq_ignore_ascii_case("rs")))
+    }
     fn total(&self)->usize{
+        if let Some(draft)=self.code_draft(){return draft.code_count();}
         if self.batch.is_some(){
             return self.search_results().map_or(0,|r|r.captures.len());
         }
@@ -510,6 +519,7 @@ impl WorkspaceView{
         if self.batch.is_some(){Text::WorkspaceBatchHint}else if self.global_input.is_some(){Text::WorkspaceGlobalHint}else{self.draft.as_ref().map_or(Text::WorkspaceInput,Draft::input_hint)}
     }
     fn caret_span(&self)->Option<usize>{
+        if let Some(draft)=self.code_draft(){return Some(draft.code_caret());}
         let draft=self.draft.as_ref()?;
         let spans=&draft.preview.spans;
         let last=spans.last()?;
@@ -517,7 +527,13 @@ impl WorkspaceView{
         Some(spans.partition_point(|span|span.end<=draft.head()).min(spans.len()-1))
     }
     fn reveal_caret(&mut self){
+        if let Some(draft)=self.draft.as_mut(){draft.reveal_code_selection();}
         self.start=self.caret_span().map_or_else(||self.last(),|i|i/PAGE*PAGE);
+    }
+    fn adjacent_page(&self,forward:bool)->Option<usize>{
+        if let Some(draft)=self.code_draft(){return draft.code_adjacent_page(self.start,forward,PAGE);}
+        if forward{(self.start<self.last()).then(||self.start+PAGE)}
+        else{self.start.checked_sub(PAGE)}
     }
     pub(crate) fn focus_row(&self)->Option<usize>{
         if !self.active||self.busy()||self.global_input.is_some()||self.batch.is_some(){return None;}
@@ -527,6 +543,7 @@ impl WorkspaceView{
             if self.draft_token().is_none(){return None;}
             self.caret_span()?
         };
+        if self.code_draft().is_some(){return self.view.rows.iter().position(|r|r.index==row);}
         (row>=self.start&&row<self.start.saturating_add(PAGE)).then(||row-self.start)
     }
     pub(crate) fn draft_input(&self)->String{
@@ -650,8 +667,10 @@ impl WorkspaceView{
             Load=>self.active&&!self.busy()&&!drafting,
             Cancel=>self.active&&self.busy()&&!self.cancelling(),
             Parent|Root=>self.active&&!self.busy()&&!drafting&&self.location!=Location::Root,
-            Previous|First=>self.active&&!self.busy()&&self.start>0,
-            Next|Last=>self.active&&!self.busy()&&self.start<self.last(),
+            Previous=>self.active&&!self.busy()&&self.adjacent_page(false).is_some(),
+            Next=>self.active&&!self.busy()&&self.adjacent_page(true).is_some(),
+            First=>self.active&&!self.busy()&&self.start>0,
+            Last=>self.active&&!self.busy()&&self.start<self.last(),
             Entry(index)=>self.active&&!self.busy()&&!drafting&&index>=self.start&&index<self.start.saturating_add(PAGE)
                 &&matches!(&self.payload,Some(Payload::Directory(d)) if index<d.entries.len()),
             BeginDraft=>self.active&&!self.busy()&&!drafting&&self.open_count()<MAX_OPEN_DRAFTS
@@ -681,7 +700,13 @@ impl WorkspaceView{
             SearchNext|SearchPrevious=>self.draft_token().is_some()&&self.draft.as_ref().is_some_and(Draft::can_step),
             ClearSearch=>self.draft_token().is_some()&&self.draft.as_ref().is_some_and(Draft::search_has_results),
             FocusSpan(index)=>self.draft_token().is_some()&&index>=self.start&&index<self.start.saturating_add(PAGE)
-                &&self.draft.as_ref().is_some_and(|d|index<d.preview.spans.len()),
+                &&if let Some(d)=self.code_draft(){index<d.code_count()&&!d.code_hidden(index)}
+                else{self.draft.as_ref().is_some_and(|d|index<d.preview.spans.len())},
+            ToggleCodeView=>self.code_path()&&self.draft_token().is_some()
+                &&self.draft.as_ref().is_some_and(Draft::can_toggle_code),
+            ToggleCodeFold(line)=>self.draft_token().is_some()&&line>self.start&&line<=self.start.saturating_add(PAGE)
+                &&self.code_draft().is_some_and(|d|line<=d.code_count()&&!d.code_hidden(line-1)&&d.can_toggle_fold(line)),
+            SetCodeFolds(collapse)=>self.draft_token().is_some()&&self.code_draft().is_some_and(|d|d.can_set_folds(collapse)),
             SubmitInput|CancelInput|ReplaceOne|ReplaceAll=>false,
             BeginBatch=>self.active&&!self.busy()&&!drafting&&self.search_results().is_some_and(|r|
                 r.captures.iter().any(|c|self.batch_available(c))),
@@ -745,6 +770,15 @@ impl WorkspaceView{
         }
         if self.draft.is_some(){
             result.push(spec("workspace-browse",Text::WorkspaceBrowse,BrowseFiles));
+            if self.code_path(){
+                let mut code=spec("workspace-code-view",Text::WorkspaceCodeView,ToggleCodeView);
+                code.selected=self.code_draft().is_some();
+                result.push(code);
+                if self.code_draft().is_some(){
+                    result.extend([spec("workspace-code-fold-all",Text::FoldAll,SetCodeFolds(true)),
+                        spec("workspace-code-unfold-all",Text::UnfoldAll,SetCodeFolds(false))]);
+                }
+            }
             result.extend([
                 spec("workspace-original",Text::WorkspaceOriginal,ShowOriginal),
                 spec("workspace-draft",Text::WorkspaceDraft,ShowDraft),
@@ -981,9 +1015,30 @@ impl WorkspaceView{
                 if !draft.input_active(){self.reveal_caret();}
             }
             FocusSpan(index)=>{
+                let code=self.code_draft().is_some();
                 let Some(draft)=self.draft.as_mut()else{return false;};
-                let Some(span)=draft.preview.spans.get(index)else{return false;};
-                if !draft.focus_at(span.start){return false;}self.reveal_caret();
+                if code{
+                    if !draft.focus_code_line(index){return false;}
+                }else{
+                    let Some(span)=draft.preview.spans.get(index)else{return false;};
+                    if !draft.focus_at(span.start){return false;}
+                }
+                self.reveal_caret();
+            }
+            ToggleCodeView=>{
+                let Some(draft)=self.draft.as_mut()else{return false;};
+                if !draft.toggle_code(){return false;}self.reveal_caret();
+            }
+            ToggleCodeFold(line)=>{
+                let Some(draft)=self.draft.as_mut()else{return false;};
+                if !draft.toggle_fold(line){return false;}
+            }
+            SetCodeFolds(collapse)=>{
+                let Some(draft)=self.draft.as_mut()else{return false;};
+                if !draft.set_folds(collapse){return false;}
+                // Collapsing all can hide the browsed page even when the
+                // caret is protected elsewhere. Land at the caret's page.
+                self.reveal_caret();
             }
             BrowseFiles=>{
                 let Some(location)=destination else{return false;};
@@ -993,8 +1048,8 @@ impl WorkspaceView{
                 let Some(location)=destination else{return false;};
                 if !self.enqueue(location){return false;}
             }
-            Previous=>self.start=self.start.saturating_sub(PAGE),
-            Next=>self.start+=PAGE,
+            Previous=>{let Some(page)=self.adjacent_page(false)else{return false;};self.start=page;}
+            Next=>{let Some(page)=self.adjacent_page(true)else{return false;};self.start=page;}
             First=>self.start=0,
             Last=>self.start=self.last(),
             BeginDraft=>{
@@ -1168,6 +1223,15 @@ impl WorkspaceView{
                     let recovery=if d.recovery.is_some(){tr(locale," · recovery copy"," · copia de recuperación")}else{""};
                     row(i,format!("{} · {state}{recovery}",escaped(d.path.as_bytes(),256)),self.action(WorkspaceCommand::ActivateDraft(i)))
                 }).collect()
+            }else if let Some(draft)=self.code_draft(){
+                let editing=self.global_input.is_none()&&self.draft_token().is_some()&&!draft.input_active();
+                (self.start..end).filter_map(|i|{
+                    let code=draft.code_line(i,editing)?;
+                    let mut out=row(i,code.spans.iter().filter(|s|!s.caret).map(|s|s.text.as_str()).collect::<String>(),
+                        self.action(WorkspaceCommand::FocusSpan(i)));
+                    out.fold_action=self.action(WorkspaceCommand::ToggleCodeFold(i+1));
+                    out.code=Some(code);Some(out)
+                }).collect()
             }else if let Some(p)=self.current_preview(){
                 (self.start..end).filter_map(|i|{
                     let span=p.spans.get(i)?;
@@ -1267,7 +1331,12 @@ impl WorkspaceView{
         if let Some(draft)=&self.draft{
             lines.extend(draft.summary(locale));
             if self.back_results.is_some(){lines.push(tr(locale,"Back to search preserves this draft; results remain earlier disk or buffer observations.","Volver a resultados conserva este borrador; los resultados siguen siendo observaciones anteriores de disco o buffer.").into());}
-            if self.draft_token().is_some(){
+            if self.code_draft().is_some(){
+                lines.push(tr(locale,"Rust lexical code view · physical lines · selection and search highlights · fold body only. Edits reset fold ranges.",
+                    "Vista léxica Rust · líneas físicas · selección y búsqueda resaltadas · pliega solo el cuerpo. Editar reinicia los pliegues.").into());
+                lines.push(tr(locale,"Gutter selects line start; no pixel-precise caret or language server. Escaped preview remains available.",
+                    "El margen selecciona el inicio de línea; sin cursor por píxel ni servidor de lenguaje. La vista escapada sigue disponible.").into());
+            }else if self.draft_token().is_some(){
                 lines.push(tr(locale,"Select a visible row to move the caret to its grapheme-safe start; > caret, * matching line.","Selecciona una fila visible para mover el cursor a su inicio seguro Unicode; > cursor, * línea coincidente.").into());
             }
             if draft.preview.limited{lines.push(tr(locale,"Draft preview row limit reached; search and line input still address the whole bounded buffer.","Límite de filas de vista previa alcanzado; búsqueda e ir a línea siguen abarcando todo el buffer acotado.").into());}
@@ -2183,6 +2252,91 @@ mod global_search_view_tests{
         assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));
         assert!(apply(&mut v,WorkspaceCommand::Recheck));finish(&mut v)?;
         assert!(v.draft.as_ref().is_some_and(|d|matches!(d.external,External::Changed(_))));Ok(())
+    }
+    fn rust_draft(v:&mut WorkspaceView,root:&std::path::Path,text:&str)->io::Result<()>{
+        std::fs::write(root.join("z.rs"),text)?;
+        assert!(apply(v,WorkspaceCommand::Load));finish(v)?;
+        let index=v.display().rows.iter().position(|r|r.text.contains("z.rs")).ok_or_else(||io::Error::other("rust file"))?;
+        assert!(apply(v,WorkspaceCommand::Entry(index)));finish(v)?;
+        assert!(apply(v,WorkspaceCommand::BeginDraft));Ok(())
+    }
+    #[test]
+    fn real_rust_code_view_preserves_text_and_localizes_toggle()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        let text="fn main() {\r\n let 日本 = 42; // comment\r\n}\r\n";
+        rust_draft(&mut v,&root,text)?;
+        assert!(v.display().rows.iter().all(|r|r.code.is_none()));
+        let hash=v.draft.as_ref().map(|d|d.preview.file.sha256.clone());
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert_eq!(v.display().rows.len(),4);
+        let first=v.display().rows[0].code.as_ref().ok_or_else(||io::Error::other("code"))?;
+        assert!(first.spans.iter().any(|s|s.kind==crate::CodeKind::Keyword&&s.text=="fn"));
+        let second=v.display().rows[1].code.as_ref().ok_or_else(||io::Error::other("code"))?;
+        assert!(second.spans.iter().any(|s|s.kind==crate::CodeKind::Number&&s.text=="42"));
+        assert!(second.spans.iter().any(|s|s.kind==crate::CodeKind::Comment));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert_eq!(v.draft.as_ref().map(|d|d.preview.file.sha256.clone()),hash);
+        assert!(!v.dirty_state().1);assert_eq!(std::fs::read_to_string(root.join("z.rs"))?,text);Ok(())
+    }
+    #[test]
+    fn real_rust_folding_skips_hidden_pages_and_rejects_stale_actions()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        let text=format!("fn f() {{\n{}}}\nend\n"," let x = 1;\n".repeat(150));
+        rust_draft(&mut v,&root,&text)?;assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        let old=v.revision;
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeFold(1)));
+        assert!(!v.apply(old,WorkspaceCommand::ToggleCodeFold(1),Locale::En));
+        assert_eq!(v.display().rows.len(),1);assert!(!apply(&mut v,WorkspaceCommand::FocusSpan(1)));
+        assert!(apply(&mut v,WorkspaceCommand::Next));assert_eq!(v.start,150);
+        assert!(apply(&mut v,WorkspaceCommand::Previous));assert_eq!(v.start,0);
+        assert!(apply(&mut v,WorkspaceCommand::GotoDraft));
+        assert!(key(&mut v,Key::Paste("75")));assert!(key(&mut v,Key::Enter));
+        assert_eq!(v.start,PAGE);assert_eq!(v.focus_row(),Some(24));
+        assert!(!v.code_draft().is_some_and(|d|d.code_hidden(74)));
+        assert!(!v.can(WorkspaceCommand::SetCodeFolds(true)));Ok(())
+    }
+    #[test]
+    fn real_rust_search_highlight_and_selection_reveal_survive_mode_changes()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        rust_draft(&mut v,&root,"fn f() {\n let café = 42;\n}\n")?;
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeFold(1)));
+        assert!(apply(&mut v,WorkspaceCommand::FindDraft));assert!(key(&mut v,Key::Paste("café")));
+        assert!(key(&mut v,Key::Enter));
+        let code=v.display().rows[1].code.as_ref().ok_or_else(||io::Error::other("code"))?;
+        assert!(code.spans.iter().any(|s|s.selected&&s.matched&&s.text=="café"));
+        assert!(!apply(&mut v,WorkspaceCommand::ToggleCodeFold(1)));
+        assert!(apply(&mut v,WorkspaceCommand::ShowOriginal));assert!(v.display().rows.iter().all(|r|r.code.is_none()));
+        assert!(apply(&mut v,WorkspaceCommand::ShowDraft));assert!(v.display().rows.iter().any(|r|r.code.is_some()));
+        assert!(key(&mut v,Key::Insert("value")));
+        assert!(v.display().rows.iter().filter_map(|r|r.code.as_ref()).all(|c|!c.collapsed));Ok(())
+    }
+    #[test]
+    fn real_rust_unsafe_control_falls_back_to_escaped_rows()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        rust_draft(&mut v,&root,"let a = 1;\rlet b = 2;")?;
+        assert!(!apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(v.display().rows.iter().all(|r|r.code.is_none()));
+        assert!(key(&mut v,Key::SelectAll));assert!(key(&mut v,Key::Paste("let a = 1;\r\n")));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(v.display().rows.iter().any(|r|r.code.is_some()));
+        assert!(key(&mut v,Key::Paste("\r")));
+        assert!(v.display().rows.iter().all(|r|r.code.is_none()));Ok(())
+    }
+    #[test]
+    fn real_rust_mode_is_retained_per_draft_and_non_rust_stays_raw()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        rust_draft(&mut v,&root,"fn f() {\n x();\n}\n")?;
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeFold(1)));
+        assert!(apply(&mut v,WorkspaceCommand::BrowseFiles));finish(&mut v)?;
+        let outside=v.display().rows.iter().position(|r|r.text.contains("outside.txt")).ok_or_else(||io::Error::other("file"))?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(outside)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));assert!(!apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(v.display().rows[0].code.as_ref().is_some_and(|c|c.collapsed));
+        assert!(apply(&mut v,WorkspaceCommand::SetCodeFolds(false)));
+        assert_eq!(v.display().rows.len(),4);Ok(())
     }
     #[test]
     fn results_pagination_rejects_nonvisible_indices_and_uses_same_scope()->io::Result<()>{

@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 vista de código real .rs opt-in: léxico Rust, spans de selección/búsqueda, pliegues revisionados y por lote, navegación física con salto de páginas ocultas, revelado del cursor y fallback escapado. 5 tests escritos, no ejecutados.
+- [ ] **Residual vista de código:** otros lenguajes, LSP/diagnósticos, puntero/IME, edición secundaria real, validación de ambos toolkits.
+
 - [x] F00a/F04 reemplazo multifichero revisado en memoria: capturas editables acotadas, selección explícita, recálculo de coincidencias según política, recuentos/hash/extractos, preflight conjunto, commit de borradores por movimientos tras staging, undo individual y sin escritura de disco. 9 tests escritos, no ejecutados.
 - [ ] **Residual reemplazo multifichero:** reobservación de disco al revisar, diff completo, regex/índice, undo global y transacción durable autorizada, seguridad y aceptación nativa.
 
@@ -16,7 +19,7 @@
 - [ ] **Residual búsqueda real:** regex/índice persistente, evidencia toolkits/Windows, permisos y seguridad de producción. La búsqueda de disco no representa una captura atómica ni cubre archivos excluidos.
 
 - [x] F00a/F04 búsqueda/reemplazo real y navegación: búsqueda literal por borrador, offsets acotados/recuento completo, selección consulta, revisión current/all y undo, invalidación por cambios, salto a línea, foco inicio de fila Unicode, sangría y columna vertical, ambos candidatos. 10 tests escritos, no ejecutados.
-- [ ] **Residual editor real:** selección pixel/IME y resaltado de sintaxis real, edición secundaria, recuperación durable y autorización de producto; evidencia de ambos toolkits. ADR-001 abierto.
+- [ ] **Residual editor real:** selección pixel/IME y resaltado de lenguajes adicionales, edición secundaria, recuperación durable y autorización de producto; evidencia de ambos toolkits. ADR-001 abierto.
 
 - [x] F00a/F04 pestañas nativas de borradores reales con selección directa revisionada y panel secundario fijado de solo lectura (paginación independiente, sin duplicar buffer, GPUI/Floem). 4 tests escritos, no ejecutados.
 - [ ] **Residual split real:** segundo editor activo/IME/puntero, identidad durable, permisos y recuperación; validación layout/DPI/teclado de ambos candidatos. ADR-001 abierto.
