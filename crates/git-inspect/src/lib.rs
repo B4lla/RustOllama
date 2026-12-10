@@ -251,3 +251,6 @@ pub fn parse_numstat(raw: &[u8]) -> Result<Vec<Numstat>, ParseError> {
     }
     Ok(result)
 }
+
+/// F08a read-only review and conflict projections.
+pub mod review;

@@ -81,3 +81,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+## F08a — revisión offline adicional
+
+Correlación exacta de capturas name-status/numstat, proyección staged/working con detección de drift observable, índice por etapas y hunks textuales con side-by-side ordinal: código escrito, validación pendiente. Sin captura autenticada, mutación Git, worktrees, PR o integración UI. Ver `docs/git-inspect-lab.md`.

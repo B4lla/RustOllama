@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+## Incremento F08/F08a independiente
+
+13 pruebas Rust de correlación, índice, hunks y proyección escritas, no ejecutadas. Sin compilación ni CLI; no se ha probado captura real, autorización, worktrees, mutaciones ni UI. Ver `docs/git-inspect-lab.md`. No se modifica la versión del workspace ni se declara cierre de fase.
