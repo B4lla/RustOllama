@@ -82,3 +82,5 @@ F03/F19 recuperación local de transferencias (ADR-087): 3 pruebas Rust escritas
 F16 notificaciones (ADR-088): tres pruebas Rust escritas, no ejecutadas. `cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_notices`. Proyección de historial; sin entrega OS ni migración/dependencia nueva.
 
 F16 consumidor durable (ADR-089): cuatro pruebas Rust escritas, no ejecutadas. `cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_notice_delivery --test scheduler_notices`. SQLite separado v1, no migración F01; sin OS ni crash físico.
+
+F16 inspección/drenado (ADR-090): dos pruebas Rust escritas, no ejecutadas. Mismos comandos ADR-089; sin timer, daemon, IPC, OS ni migración adicional.

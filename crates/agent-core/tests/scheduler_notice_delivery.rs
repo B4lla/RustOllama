@@ -105,3 +105,66 @@ async fn installation_does_not_send_old_history_and_no_effect_is_terminal() {
     assert!(matches!(j.step(&mut store,&s,&mut sink).await.unwrap(),StepResult::Idle{..}));
     assert_eq!(sink.calls,1);
 }
+
+#[tokio::test]
+async fn inspection_exposes_only_committed_cursor_and_pinned_receipts() {
+    let s=scope();let mut source=SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let mut journal=SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let store=SqliteCheckpointStore::install(&mut source).await.unwrap();
+    let q=DurableScheduler::initialize(store,s.clone(),0,1).await.unwrap();
+    let mut store=q.into_store();
+    let mut j=DeliveryJournal::install(&mut journal,&mut store,&s).await.unwrap();
+    let mut sink=Sink{calls:0,result:SinkResult::Accepted};
+    let mut q=DurableScheduler::restore(store,s.clone(),1).await.unwrap();
+    q.register(&s,job()).await.unwrap();let mut store=q.into_store();
+    j.step(&mut store,&s,&mut sink).await.unwrap();
+    let mut q=DurableScheduler::restore(store,s.clone(),2).await.unwrap();
+    q.cancel(&s,"a",100).await.unwrap();let mut store=q.into_store();
+    j.step(&mut store,&s,&mut sink).await.unwrap();
+    let pinned=j.inspect(&mut store,&s).await.unwrap().committed_cursor;
+    let first=j.receipt_page(&mut store,&s,None,pinned,1).await.unwrap();
+    assert_eq!(first.records[0].status,DeliveryStatus::Empty);
+    assert_eq!(first.records[0].transitions,0);
+    let next=first.next.unwrap();
+    let mut q=DurableScheduler::restore(store,s.clone(),3).await.unwrap();
+    let mut b=job();b.id="b".into();q.register(&s,b).await.unwrap();q.cancel(&s,"b",100).await.unwrap();
+    let mut store=q.into_store();sink.result=SinkResult::Unknown;
+    j.step(&mut store,&s,&mut sink).await.unwrap();
+    let report=j.inspect(&mut store,&s).await.unwrap();
+    assert_eq!(report.committed_cursor,pinned);
+    assert!(report.source_generation>pinned);
+    assert!(report.pending.is_some());
+    let last=j.receipt_page(&mut store,&s,Some(next),pinned,1).await.unwrap();
+    assert_eq!(last.records[0].status,DeliveryStatus::Accepted);
+    assert_eq!(last.records[0].transitions,1);
+    assert!(last.next.is_none());
+    assert_eq!(j.receipt_page(&mut store,&s,None,report.source_generation,1).await,Err(StoreFailure::Invalid));
+    assert_eq!(j.receipt_page(&mut store,&s,None,pinned,0).await,Err(StoreFailure::Invalid));
+    assert_eq!(j.receipt_page(&mut store,&s,Some(2),pinned,1).await,Err(StoreFailure::Invalid));
+}
+#[tokio::test]
+async fn bounded_drain_stops_on_cancel_limit_and_uncertainty() {
+    let s=scope();let mut source=SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let mut journal=SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let store=SqliteCheckpointStore::install(&mut source).await.unwrap();
+    let q=DurableScheduler::initialize(store,s.clone(),0,1).await.unwrap();
+    let mut store=q.into_store();let mut j=DeliveryJournal::install(&mut journal,&mut store,&s).await.unwrap();
+    let mut q=DurableScheduler::restore(store,s.clone(),1).await.unwrap();
+    for now in 2..=40 {q.advance(now).await.unwrap();}
+    q.register(&s,job()).await.unwrap();q.cancel(&s,"a",100).await.unwrap();
+    let mut store=q.into_store();let mut sink=Sink{calls:0,result:SinkResult::Unknown};
+    assert_eq!(j.drain(&mut store,&s,&mut sink,9,||false).await,Err(StoreFailure::Invalid));
+    let report=j.drain(&mut store,&s,&mut sink,1,||true).await.unwrap();
+    assert_eq!(report.stop,DrainStop::Cancelled);
+    assert_eq!(report.advanced_batches,0);
+    let report=j.drain(&mut store,&s,&mut sink,1,||false).await.unwrap();
+    assert_eq!(report.stop,DrainStop::Limit);
+    assert_eq!(report.advanced_batches,1);
+    assert_eq!(sink.calls,0);
+    let report=j.drain(&mut store,&s,&mut sink,8,||false).await.unwrap();
+    assert!(matches!(report.stop,DrainStop::NeedsReview(_)));
+    assert_eq!(sink.calls,1);
+    let report=j.drain(&mut store,&s,&mut sink,8,||false).await.unwrap();
+    assert!(matches!(report.stop,DrainStop::NeedsReview(_)));
+    assert_eq!(sink.calls,1);
+}

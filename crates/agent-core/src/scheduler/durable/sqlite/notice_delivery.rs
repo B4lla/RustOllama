@@ -9,6 +9,8 @@ const SCHEMA: &str = include_str!("../../../../../persistence/labs/f16/notice_de
 const APP: i64 = 1381191244;
 const MAX_BATCH_BYTES: usize = 65536;
 pub const MAX_DELIVERY_BATCHES: u64 = 4096;
+pub const MAX_DRAIN_STEPS: u32 = 8;
+const MAX_RECEIPT_PAGE: u32 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryStatus { Pending, Accepted, NoEffect, ReviewedAccepted, ReviewedDiscarded, Empty }
@@ -47,6 +49,36 @@ pub enum StepResult {
     Idle { cursor: u64 },
     Advanced { cursor: u64, status: DeliveryStatus },
     NeedsReview(DeliveryReview),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryInspection {
+    pub origin_generation: u64,
+    pub committed_cursor: u64,
+    pub source_generation: u64,
+    pub pending: Option<DeliveryReview>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryReceipt {
+    pub start_generation: u64,
+    pub end_generation: u64,
+    pub status: DeliveryStatus,
+    pub groups: usize,
+    pub transitions: u64,
+    pub batch_digest: [u8; 32],
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptPage {
+    pub through_generation: u64,
+    pub records: Vec<DeliveryReceipt>,
+    pub next: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainStop { CaughtUp, Limit, Cancelled, NoEffect, NeedsReview(DeliveryReview) }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainReport {
+    pub through_generation: u64,
+    pub advanced_batches: u32,
+    pub stop: DrainStop,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -178,13 +210,17 @@ impl<'a> DeliveryJournal<'a> {
     /// commits must reopen and inspect; pending intents are never replayed.
     pub async fn step<S: NoticeSink>(&mut self, source: &mut SqliteCheckpointStore<'_>, scope: &Scope, sink: &mut S)
         -> Result<StepResult, StoreFailure> {
+        let (through, _) = source.notice_anchor(scope, None).await?;
+        self.step_until(source, scope, sink, through).await
+    }
+    async fn step_until<S: NoticeSink>(&mut self, source: &mut SqliteCheckpointStore<'_>, scope: &Scope,
+        sink: &mut S, through: u64) -> Result<StepResult, StoreFailure> {
         let (origin, previous) = self.observed(source, scope).await?;
         if let Some(r) = &previous {
             if r.status == DeliveryStatus::Pending { return Ok(StepResult::NeedsReview(r.review()?)); }
         }
         let cursor = previous.as_ref().map_or(origin, |r| r.end);
-        let (through, _) = source.notice_anchor(scope, None).await?;
-        if through == cursor { return Ok(StepResult::Idle { cursor }); }
+        if through <= cursor { return Ok(StepResult::Idle { cursor }); }
         let batch = source.notice_batch(scope, cursor, through).await?;
         let (end, anchor) = source.notice_anchor(scope, Some(batch.scanned_through)).await?;
         let bytes = serde_json::to_vec(&batch).map_err(|_| StoreFailure::Invalid)?;
@@ -217,5 +253,95 @@ impl<'a> DeliveryJournal<'a> {
         };
         self.finish(&row, code).await?;
         Ok(status)
+    }
+}
+
+impl DeliveryJournal<'_> {
+    /// Read-only inspection; a pending batch does not advance the committed
+    /// cursor. Source and journal are checked before exposing the review.
+    pub async fn inspect(&mut self, source: &mut SqliteCheckpointStore<'_>, scope: &Scope)
+        -> Result<DeliveryInspection, StoreFailure> {
+        let (origin_generation, row) = self.observed(source, scope).await?;
+        let (source_generation, _) = source.notice_anchor(scope, None).await?;
+        let (committed_cursor, pending) = match row {
+            Some(r) if r.status == DeliveryStatus::Pending => (r.start, Some(r.review()?)),
+            Some(r) => (r.end, None),
+            None => (origin_generation, None),
+        };
+        if committed_cursor > source_generation { return Err(StoreFailure::Invalid); }
+        Ok(DeliveryInspection { origin_generation, committed_cursor, source_generation, pending })
+    }
+
+    /// Finalized receipt metadata only. The caller pins through_generation to
+    /// an inspected committed cursor; pending rows never enter a pinned page.
+    /// The latest journal row is revalidated against the source; older rows
+    /// are retained local receipts, not proof of OS submission or authenticity.
+    pub async fn receipt_page(&mut self, source: &mut SqliteCheckpointStore<'_>, scope: &Scope,
+        after: Option<u64>, through: u64, limit: u32) -> Result<ReceiptPage, StoreFailure> {
+        if !(1..=MAX_RECEIPT_PAGE).contains(&limit) { return Err(StoreFailure::Invalid); }
+        let (initial, observed) = self.observed(source, scope).await?;
+        let committed = observed.as_ref().map_or(initial, |r|
+            if r.status == DeliveryStatus::Pending { r.start } else { r.end });
+        let after = after.unwrap_or(initial);
+        if after < initial || through < after || through > committed { return Err(StoreFailure::Invalid); }
+        let mut tx = self.conn.begin().await.map_err(unavailable)?;
+        journal_check(&mut tx).await?;
+        if latest(&mut tx).await? != observed { return Err(StoreFailure::Conflict); }
+        for g in [after, through] {
+            if g != initial {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM notice_delivery WHERE end_generation=? AND status<>0)")
+                    .bind(signed(g)?).fetch_one(&mut *tx).await.map_err(unavailable)?;
+                if exists != 1 { return Err(StoreFailure::Invalid); }
+            }
+        }
+        let raw: Vec<RawRow> = sqlx::query_as(
+            "SELECT start_generation,end_generation,end_digest,batch,status FROM notice_delivery
+             WHERE end_generation>? AND end_generation<=? AND status<>0 ORDER BY start_generation LIMIT ?")
+            .bind(signed(after)?).bind(signed(through)?).bind(i64::from(limit)+1)
+            .fetch_all(&mut *tx).await.map_err(unavailable)?;
+        let more = raw.len() > limit as usize;
+        let mut records = Vec::new();
+        let mut previous = after;
+        for (start,end,hash,bytes,status) in raw.into_iter().take(limit as usize) {
+            let r = Row { start: unsigned(start)?, end: unsigned(end)?,
+                anchor: hash.try_into().map_err(|_| StoreFailure::Invalid)?, bytes, status: DeliveryStatus::decode(status)? };
+            if r.start != previous { return Err(StoreFailure::Invalid); }
+            let batch = r.batch()?;
+            let transitions = batch.records.iter().try_fold(0u64, |sum, n| sum.checked_add(n.count).ok_or(StoreFailure::Invalid))?;
+            records.push(DeliveryReceipt { start_generation: r.start, end_generation: r.end,
+                status: r.status, groups: batch.records.len(), transitions, batch_digest: r.review()?.review_digest });
+            previous = r.end;
+        }
+        if (!more && previous != through) || (more && previous >= through) { return Err(StoreFailure::Invalid); }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(ReceiptPage { through_generation: through, records, next: if more { Some(previous) } else { None } })
+    }
+
+    /// Event-driven host helper: capture a finite source prefix and do at
+    /// most eight steps. No timer, polling, task creation, or auto-retry.
+    /// Cancellation is cooperative between batches, never an assertion
+    /// that an in-flight host submission did not happen.
+    pub async fn drain<S: NoticeSink, C: FnMut() -> bool>(
+        &mut self, source: &mut SqliteCheckpointStore<'_>, scope: &Scope,
+        sink: &mut S, max_steps: u32, mut cancelled: C,
+    ) -> Result<DrainReport, StoreFailure> {
+        if !(1..=MAX_DRAIN_STEPS).contains(&max_steps) { return Err(StoreFailure::Invalid); }
+        let (through_generation, _) = source.notice_anchor(scope, None).await?;
+        let mut advanced_batches = 0;
+        let stop = loop {
+            if cancelled() { break DrainStop::Cancelled; }
+            if advanced_batches == max_steps { break DrainStop::Limit; }
+            match self.step_until(source, scope, sink, through_generation).await? {
+                StepResult::Idle { .. } => break DrainStop::CaughtUp,
+                StepResult::NeedsReview(review) => break DrainStop::NeedsReview(review),
+                StepResult::Advanced { cursor, status } => {
+                    advanced_batches += 1;
+                    if status == DeliveryStatus::NoEffect { break DrainStop::NoEffect; }
+                    if cursor >= through_generation { break DrainStop::CaughtUp; }
+                }
+            }
+        };
+        Ok(DrainReport { through_generation, advanced_batches, stop })
     }
 }
