@@ -21,9 +21,16 @@ pub fn read_header(mut reader: impl Read) -> io::Result<Header> {
     let version = u32::from_le_bytes(version);
     let tensors = u64::from_le_bytes(tensors);
     if &magic != b"GGUF" || !matches!(version, 2 | 3) || tensors == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported GGUF header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported GGUF header",
+        ));
     }
-    Ok(Header { version, tensors, metadata: u64::from_le_bytes(metadata) })
+    Ok(Header {
+        version,
+        tensors,
+        metadata: u64::from_le_bytes(metadata),
+    })
 }
 
 #[cfg(test)]
@@ -36,7 +43,14 @@ mod tests {
         data.extend_from_slice(&3_u32.to_le_bytes());
         data.extend_from_slice(&1_u64.to_le_bytes());
         data.extend_from_slice(&2_u64.to_le_bytes());
-        assert_eq!(read_header(data.as_slice())?, Header { version: 3, tensors: 1, metadata: 2 });
+        assert_eq!(
+            read_header(data.as_slice())?,
+            Header {
+                version: 3,
+                tensors: 1,
+                metadata: 2
+            }
+        );
         assert!(read_header(&data[..23]).is_err());
         data[0] = b'X';
         assert!(read_header(data.as_slice()).is_err());
@@ -59,7 +73,10 @@ pub struct Metadata {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "unsupported or malformed GGUF metadata")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unsupported or malformed GGUF metadata",
+    )
 }
 fn u32le(r: &mut impl Read) -> io::Result<u32> {
     let mut b = [0; 4];
@@ -74,23 +91,40 @@ fn u64le(r: &mut impl Read) -> io::Result<u64> {
 // Candidate defensive cap for selected strings and keys, not a GGUF format limit.
 fn string(r: &mut impl Read) -> io::Result<String> {
     let len = u64le(r)?;
-    if len > 4096 { return Err(invalid()); }
+    if len > 4096 {
+        return Err(invalid());
+    }
     let mut bytes = vec![0; usize::try_from(len).map_err(|_| invalid())?];
     r.read_exact(&mut bytes)?;
     String::from_utf8(bytes).map_err(|_| invalid())
 }
 fn skip(r: &mut io::Take<impl Read>, n: u64) -> io::Result<()> {
-    if n > r.limit() { return Err(invalid()); }
-    if io::copy(&mut r.take(n), &mut io::sink())? != n { return Err(invalid()); }
+    if n > r.limit() {
+        return Err(invalid());
+    }
+    if io::copy(&mut r.take(n), &mut io::sink())? != n {
+        return Err(invalid());
+    }
     Ok(())
 }
 fn width(kind: u32) -> Option<u64> {
-    match kind { 0 | 1 | 7 => Some(1), 2 | 3 => Some(2), 4..=6 => Some(4), 10..=12 => Some(8), _ => None }
+    match kind {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
 }
 fn skip_value(r: &mut io::Take<impl Read>, kind: u32) -> io::Result<()> {
-    if let Some(n) = width(kind) { return skip(r, n); }
+    if let Some(n) = width(kind) {
+        return skip(r, n);
+    }
     match kind {
-        8 => { let len = u64le(r)?; skip(r, len) }
+        8 => {
+            let len = u64le(r)?;
+            skip(r, len)
+        }
         9 => {
             let item = u32le(r)?;
             let count = u64le(r)?;
@@ -98,7 +132,9 @@ fn skip_value(r: &mut io::Take<impl Read>, kind: u32) -> io::Result<()> {
                 return skip(r, n.checked_mul(count).ok_or_else(invalid)?);
             }
             // Nested arrays deliberately unsupported in this initial reader.
-            if item != 8 || count > r.limit() / 8 { return Err(invalid()); }
+            if item != 8 || count > r.limit() / 8 {
+                return Err(invalid());
+            }
             for _ in 0..count {
                 let len = u64le(r)?;
                 skip(r, len)?;
@@ -115,9 +151,19 @@ fn skip_value(r: &mut io::Take<impl Read>, kind: u32) -> io::Result<()> {
 pub fn read_metadata(reader: impl Read, budget: u64) -> io::Result<Metadata> {
     let mut r = reader.take(budget);
     let h = read_header(&mut r)?;
-    if h.metadata > r.limit() / 13 { return Err(invalid()); }
-    let mut out = Metadata { version: h.version, tensors: h.tensors, entries: h.metadata,
-        name: None, architecture: None, license: None, file_type: None, context_length: None };
+    if h.metadata > r.limit() / 13 {
+        return Err(invalid());
+    }
+    let mut out = Metadata {
+        version: h.version,
+        tensors: h.tensors,
+        entries: h.metadata,
+        name: None,
+        architecture: None,
+        license: None,
+        file_type: None,
+        context_length: None,
+    };
     let mut contexts = std::collections::BTreeMap::new();
     // Bound the number of retained architecture context candidates independently.
     for _ in 0..h.metadata {
@@ -130,14 +176,24 @@ pub fn read_metadata(reader: impl Read, budget: u64) -> io::Result<Metadata> {
             _ => None,
         };
         if let Some(target) = target {
-            if kind != 8 || target.is_some() { return Err(invalid()); }
+            if kind != 8 || target.is_some() {
+                return Err(invalid());
+            }
             *target = Some(string(&mut r)?);
         } else if key == "general.file_type" {
-            if kind != 4 || out.file_type.is_some() { return Err(invalid()); }
+            if kind != 4 || out.file_type.is_some() {
+                return Err(invalid());
+            }
             out.file_type = Some(u32le(&mut r)?);
         } else if key.ends_with(".context_length") && matches!(kind, 4 | 10) {
-            let n = if kind == 4 { u64::from(u32le(&mut r)?) } else { u64le(&mut r)? };
-            if contexts.len() >= 128 || contexts.insert(key, n).is_some() { return Err(invalid()); }
+            let n = if kind == 4 {
+                u64::from(u32le(&mut r)?)
+            } else {
+                u64le(&mut r)?
+            };
+            if contexts.len() >= 128 || contexts.insert(key, n).is_some() {
+                return Err(invalid());
+            }
         } else {
             skip_value(&mut r, kind)?;
         }

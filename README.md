@@ -4,15 +4,7 @@
 
 ## Qué se ha hecho
 
-- **PR-02 (selección/claim), sin ejecución:** el supervisor selecciona y reclama el trabajo con una sola transacción y muestra UTC validada. Devuelve Idle sin mutar si no hay candidato; conserva la recuperación unknown sin replay. Seis objetivos de desarrollo del componente fijo local implementados, no equivalen a integración de producto.
-
-- **PR-02 (reconciliación temporal), sin ejecución:** guard UTC/monotónico de PR-04 integrado con recibos de expiración y supervisor, suelo durable de claim/finish y recuperación unknown ante error del worker. La CLI directa utiliza el mismo guard. No se ha modificado PR-04 ni añadido una migración.
-
-- **PR-02 (lotes), sin ejecución:** alta y cancelación atómica de 1–16 checks, `lab-check-details`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`; informes transaccionales de expiración y recuperación. Solo checks fijos offline, no scheduler F16. Integración con v42 de PR-01 y reloj de PR-04 pendiente.
-
-- **PR-02, sin ejecución:** candidato observado en el snapshot UTC, selección y supervisor coherentes, CLI `lab-list-pending-check-jobs <dir> [after-job]`. Los expirados permanecen pendientes hasta cancelación; recuperar running produce unknown, sin replay. Sin cambio de esquema ni autorización de producto.
-
-- **Complemento 0.0.51, sin ejecución:** `lab-check-queue <dir>` ofrece un snapshot UTC de cola fija, separa no programados, elegibles, futuros y expirados sin alterar registros; el supervisor usa ese snapshot para su resumen y sigue drenando expirados en lotes acotados aunque no haya jobs ejecutables. Mantiene handshake, límites y prohibiciones existentes. ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
+- **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
 
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.
 
@@ -38,7 +30,7 @@
 
 ## Cómo probar
 
-Requiere Rust/rustup, linker C (MSVC Build Tools y Windows SDK en Windows) y dependencias de compilación de SQLite incluidas por SQLx según resolución. El pin es candidato. No hay Cargo.lock vigente: generar con Cargo y revisar versiones, features, licencias y MSRV antes de versionarlo. El anterior se conserva como referencia en `docs/evidence/f00/Cargo.lock.reference`.
+Requiere Rust 1.85.1, compilador C y enlazador. En Windows x64 se necesitan MSVC Build Tools con el componente C++ x64 y Windows SDK. Usar el `Cargo.lock` del repositorio con `--locked`. La revisión inicial de la resolución figura en ADR-044 y el estado de compilación en `VALIDATION.md`. El lockfile histórico se conserva en `docs/evidence/f00/Cargo.lock.reference`.
 
 ```sh
 rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy

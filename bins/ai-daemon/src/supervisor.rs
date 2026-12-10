@@ -1,15 +1,22 @@
 //! Explicit, foreground laboratory supervisor for the daemon's own fixed
 //! maintenance worker. No shell, external adapters, automatic restart or IPC.
-use ai_persistence::{CheckDispatchOutcome, CheckJobState, Instance};
 use super::{maintenance_clock::ClockGuard, stop_signals::StopSignals};
+use ai_persistence::{CheckDispatchOutcome, CheckJobState, Instance};
 use std::{
     io::{self, Read, Write},
     path::Path,
     process::Stdio,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, Command}, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    time::timeout,
+};
 
 // Defensive laboratory limits, not product SLAs or configuration defaults.
 const BATCH_LIMIT: usize = 128;
@@ -32,7 +39,9 @@ fn acknowledge(message: &[u8]) -> io::Result<()> {
 async fn expect_ack(reader: &mut tokio::process::ChildStdout, expected: &[u8]) -> io::Result<()> {
     let mut bytes = vec![0; expected.len()];
     reader.read_exact(&mut bytes).await?;
-    if bytes.as_slice() != expected { return Err(io::Error::other("invalid worker acknowledgement")); }
+    if bytes.as_slice() != expected {
+        return Err(io::Error::other("invalid worker acknowledgement"));
+    }
     Ok(())
 }
 
@@ -42,11 +51,14 @@ async fn stop_and_reap(child: &mut Child) -> io::Result<()> {
         Ok(Err(_)) | Err(_) => {
             // The child may have exited between the timeout and start_kill.
             if let Err(error) = child.start_kill() {
-                if child.try_wait()?.is_none() { return Err(error); }
+                if child.try_wait()?.is_none() {
+                    return Err(error);
+                }
             }
         }
     }
-    timeout(REAP_LIMIT, child.wait()).await
+    timeout(REAP_LIMIT, child.wait())
+        .await
         .map_err(|_| io::Error::other("worker reap timed out; outcome unknown"))??;
     Ok(())
 }
@@ -59,9 +71,15 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     command.arg("lab-maintenance-worker").arg(dir);
-    if wait_window { command.arg("--wait-window"); }
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-        .kill_on_drop(true).spawn()?;
+    if wait_window {
+        command.arg("--wait-window");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
     let Some(mut control) = child.stdin.take() else {
         stop_and_reap(&mut child).await?;
         return Err(io::Error::other("missing worker control pipe"));
@@ -97,7 +115,10 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     // Drain concurrently with wait and cap output even if the child misbehaves.
     let drain = tokio::spawn(async move {
         let mut bytes = Vec::new();
-        output.take(MAX_WORKER_OUTPUT + 1).read_to_end(&mut bytes).await?;
+        output
+            .take(MAX_WORKER_OUTPUT + 1)
+            .read_to_end(&mut bytes)
+            .await?;
         if bytes.len() as u64 > MAX_WORKER_OUTPUT {
             return Err(io::Error::other("worker output limit exceeded"));
         }
@@ -116,21 +137,26 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     drop(control);
     match outcome {
         Some(Ok(status)) if status.success() => {
-            let bytes = timeout(REAP_LIMIT, drain).await
+            let bytes = timeout(REAP_LIMIT, drain)
+                .await
                 .map_err(|_| io::Error::other("worker output drain timed out"))?
                 .map_err(|_| io::Error::other("worker output drain failed"))??;
             acknowledge(WAITING)?;
             acknowledge(PREPARED)?;
             acknowledge(&bytes)
-        },
-        Some(Ok(_)) => Err(io::Error::other("maintenance worker failed; inspect durable job status")),
+        }
+        Some(Ok(_)) => Err(io::Error::other(
+            "maintenance worker failed; inspect durable job status",
+        )),
         Some(Err(error)) => {
             stop_and_reap(&mut child).await?;
             Err(error)
         }
         None => {
             stop_and_reap(&mut child).await?;
-            Err(io::Error::other("maintenance supervisor timed out; inspect durable job status"))
+            Err(io::Error::other(
+                "maintenance supervisor timed out; inspect durable job status",
+            ))
         }
     }
 }
@@ -150,24 +176,38 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     let (send_run, receive_run) = tokio::sync::oneshot::channel();
     // One blocking reader, no Tokio stdin task preventing shutdown. Start is
     // bounded by the async receiver even if the control pipe stays open.
-    let _control_reader = std::thread::Builder::new().name("maintenance-control".into()).spawn(move || {
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
-        let mut byte = [0; 1];
-        let start = input.read_exact(&mut byte).and_then(|()| {
-            if byte == [START] { Ok(()) } else { Err(io::Error::other("invalid worker start")) }
-        });
-        let valid = start.is_ok();
-        if send_start.send(start).is_err() || !valid { return; }
-        let run = input.read_exact(&mut byte).and_then(|()| {
-            if byte == [RUN] { Ok(()) } else { Err(io::Error::other("invalid worker run")) }
-        });
-        let valid = run.is_ok();
-        if send_run.send(run).is_err() || !valid { return; }
-        let _ = input.read(&mut byte);
-        stop_reader.store(true, Ordering::Release);
-        reader_notice.notify_one();
-    })?;
+    let _control_reader = std::thread::Builder::new()
+        .name("maintenance-control".into())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut input = stdin.lock();
+            let mut byte = [0; 1];
+            let start = input.read_exact(&mut byte).and_then(|()| {
+                if byte == [START] {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("invalid worker start"))
+                }
+            });
+            let valid = start.is_ok();
+            if send_start.send(start).is_err() || !valid {
+                return;
+            }
+            let run = input.read_exact(&mut byte).and_then(|()| {
+                if byte == [RUN] {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("invalid worker run"))
+                }
+            });
+            let valid = run.is_ok();
+            if send_run.send(run).is_err() || !valid {
+                return;
+            }
+            let _ = input.read(&mut byte);
+            stop_reader.store(true, Ordering::Release);
+            reader_notice.notify_one();
+        })?;
     acknowledge(WAITING)?;
     tokio::select! {
         biased;
