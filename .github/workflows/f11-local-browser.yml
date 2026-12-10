@@ -59,4 +59,4 @@ jobs:
         shell: pwsh
         run: |
           $env:RUSTOLLAMA_F11_LOOPBACK_HOST = (Resolve-Path -LiteralPath ./native/browser-webview2/bin/Release/net8.0-windows/rustollama-browser-preview.exe).Path
-          cargo +1.85.1 test --locked -p ai-cli --test browser_loopback windows_hosted_loopback_source_preview -- --ignored --nocapture
+          cargo +1.85.1 test --locked -p ai-cli --test browser_loopback windows_hosted_loopback_ -- --ignored --nocapture --test-threads=1

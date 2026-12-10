@@ -49,8 +49,27 @@ impl Review {
     }
 
     pub(crate) fn capture(&self) -> io::Result<Panel> {
+        self.capture_with(DEADLINE, |_, _, _| Ok(()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn capture_owned(
+        &self,
+        owner: &crate::browser_owner::OwnerCheck,
+    ) -> io::Result<Panel> {
+        self.capture_with(Duration::from_secs(6), |phase, client, end| {
+            owner.check(phase, self.port, client, end)
+        })
+    }
+
+    fn capture_with(
+        &self,
+        deadline: Duration,
+        mut verify: impl FnMut(&'static str, u16, Instant) -> io::Result<()>,
+    ) -> io::Result<Panel> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        let end = Instant::now() + DEADLINE;
+        let end = Instant::now() + deadline;
+        verify("listen", 0, end)?;
         let mut connection = TcpStream::connect_timeout(&address, remaining(end)?)
             .map_err(|_| failure("could not connect to reviewed local endpoint"))?;
         if connection.peer_addr().ok() != Some(address) {
@@ -58,6 +77,11 @@ impl Review {
                 "preview peer differs from reviewed loopback endpoint",
             ));
         }
+        let client = connection.local_addr()?;
+        if client.ip() != Ipv4Addr::LOCALHOST {
+            return Err(failure("preview client address is not loopback"));
+        }
+        verify("connected", client.port(), end)?;
         let request = format!(
             "GET /{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: text/plain, text/html, text/css, text/markdown, text/javascript, application/javascript, application/json\r\nAccept-Encoding: identity\r\n\r\n",
             self.path, self.port,
@@ -104,6 +128,7 @@ impl Review {
 
         let doc = Document::reviewed(self.path.clone(), kind, body, self.sha)
             .map_err(|e| failure(e.code()))?;
+        verify("alive", 0, end)?;
         Panel::load(vec![doc]).map_err(|e| failure(e.code()))
     }
 
@@ -218,4 +243,60 @@ fn head(bytes: &[u8]) -> io::Result<Option<(usize, usize, RenderKind)>> {
         length.ok_or_else(|| failure("local preview content length was absent"))?,
         kind.ok_or_else(|| failure("local preview media type was absent"))?,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn denial_of_connected_identity_sends_no_http_request() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let server = thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut first = [0];
+            socket.read(&mut first)
+        });
+        let review = Review {
+            port,
+            path: "review.html".into(),
+            sha: [1; 32],
+        };
+        let mut phases = Vec::new();
+        let result = review.capture_with(DEADLINE, |phase, client, _| {
+            phases.push(phase);
+            match phase {
+                "listen" if client == 0 => Ok(()),
+                "connected" if client != 0 => Err(failure("simulated owner mismatch")),
+                _ => Err(failure("unexpected verification phase")),
+            }
+        });
+        let fault = result
+            .err()
+            .ok_or_else(|| failure("capture unexpectedly succeeded"))?;
+        assert_eq!(fault.to_string(), "simulated owner mismatch");
+        assert_eq!(phases, ["listen", "connected"]);
+        assert_eq!(
+            server
+                .join()
+                .map_err(|_| failure("fixture server panicked"))??,
+            0
+        );
+        Ok(())
+    }
 }

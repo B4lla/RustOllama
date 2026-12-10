@@ -10,14 +10,18 @@ function Start-LocalBrowserSession {
         [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Root,
         [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Manifest,
         [Parameter(Mandatory, ParameterSetName='Bundle')][string]$ManifestSha256,
-        [Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
-        [Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
-        [Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256,
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][int]$ServerPid,
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][long]$ServerStartedUtcTicks,
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][string]$Verifier,
+        [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][string]$VerifierSha256
     )
     if (-not $IsWindows -or $PSVersionTable.PSVersion.Major -lt 7) {
         throw 'El visor gráfico de laboratorio requiere Windows y PowerShell 7.'
     }
-    $reviewedHash = if ($PSCmdlet.ParameterSetName -eq 'Localhost') { $SourceSha256 } else { $ManifestSha256 }
+    $reviewedHash = if ($PSCmdlet.ParameterSetName -ne 'Bundle') { $SourceSha256 } else { $ManifestSha256 }
     if ($Cli -cnotmatch '^[A-Za-z]:[\\/]' -or $CliSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         $reviewedHash -cnotmatch '^[a-f0-9]{64}$') {
         throw 'Indica la ruta local absoluta del CLI y los dos hashes SHA-256 revisados.'
@@ -45,7 +49,11 @@ function Start-LocalBrowserSession {
         $value = [Environment]::GetEnvironmentVariable($name)
         if ($value) { $info.Environment[$name] = $value }
     }
-    $browserArgs = if ($PSCmdlet.ParameterSetName -eq 'Localhost') {
+    $browserArgs = if ($PSCmdlet.ParameterSetName -eq 'OwnedLocalhost') {
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        @('browser','localhost-owned-session',$LocalPort.ToString($culture),$Route,$SourceSha256,
+            $ServerPid.ToString($culture),$ServerStartedUtcTicks.ToString($culture),$Verifier,$VerifierSha256)
+    } elseif ($PSCmdlet.ParameterSetName -eq 'Localhost') {
         @('browser','localhost-session',$LocalPort.ToString([Globalization.CultureInfo]::InvariantCulture),$Route,$SourceSha256)
     } else {
         @('browser','session',$Root,$Manifest,$ManifestSha256)
@@ -55,7 +63,8 @@ function Start-LocalBrowserSession {
     $child = [Diagnostics.Process]::Start($info)
     if ($null -eq $child) { throw 'No se pudo iniciar el visor local de Rust.' }
     $child.StandardInput.AutoFlush = $true
-    [pscustomobject]@{ Child = $child; NextSeq = [long]1; Closed = $false }
+    $firstReadMs = if ($PSCmdlet.ParameterSetName -eq 'OwnedLocalhost') { 8000 } else { 5000 }
+    [pscustomobject]@{ Child = $child; NextSeq = [long]1; Closed = $false; FirstReadMs = $firstReadMs }
 }
 
 function Stop-LocalBrowserSession {
@@ -84,7 +93,7 @@ function Invoke-LocalBrowserRequest {
         $write = $Session.Child.StandardInput.WriteLineAsync($line)
         if (-not $write.Wait(3000)) { throw 'Tiempo de espera al enviar la petición.' }
         $read = $Session.Child.StandardOutput.ReadLineAsync()
-        if (-not $read.Wait(5000)) { throw 'Tiempo de espera al abrir el lote o leer la respuesta.' }
+        if (-not $read.Wait($(if ($Session.NextSeq -eq 1) { $Session.FirstReadMs } else { 5000 }))) { throw 'Tiempo de espera al abrir el lote o leer la respuesta.' }
         $wire = $read.GetAwaiter().GetResult()
         if ([string]::IsNullOrEmpty($wire) -or $wire.Length -gt 262144) {
             throw 'Respuesta ausente o fuera del límite.'

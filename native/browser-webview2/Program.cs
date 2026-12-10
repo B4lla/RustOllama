@@ -13,6 +13,8 @@ internal static class Program
     {
         try
         {
+            if (args.Length > 0 && args[0] is ("--loopback-review" or "--loopback-check"))
+                return LoopbackOwner.Run(args);
             if (args is ["--runtime-available"])
             {
                 return RuntimeAvailable() ? 0 : 5;

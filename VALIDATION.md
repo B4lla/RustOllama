@@ -81,3 +81,11 @@ sintético de loopback y ejercita captura exacta, reutilización en sesión y
 rechazo de digest, destinos y respuestas fuera del contrato. CI Windows
 ejecuta además el flujo localhost a WinForms y WebView2 con runtime real.
 No hay prueba de HTML activo, navegador remoto ni autoridad de procesos.
+
+## F11 — propietario localhost en Windows
+
+El fixture de CI usa el proceso de prueba y su socket TCP reales. Verifica
+el acceso desde WinForms/WebView2 con propietario ligado al arranque y
+rechaza antes del GET una identidad distinta, un listener comodín y un
+extremo TCP inexistente. Ubuntu valida el modo básico, no la tabla TCP
+de Windows. No acredita registro automático del workspace ni egress OS.

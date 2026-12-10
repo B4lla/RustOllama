@@ -6,9 +6,11 @@ param(
     [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Root,
     [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Manifest,
     [Parameter(Mandatory, ParameterSetName='Bundle')][string]$ManifestSha256,
-    [Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
-    [Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
-    [Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256,
+    [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
+    [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
+    [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256,
+    [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][ValidateRange(1,2147483647)][int]$ServerPid,
+    [Parameter(Mandatory, ParameterSetName='OwnedLocalhost')][long]$ServerStartedUtcTicks,
     [string]$PreviewHost,
     [string]$PreviewHostSha256,
     [switch]$SmokeTest
@@ -27,12 +29,22 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$fromLocalhost = $PSCmdlet.ParameterSetName -eq 'Localhost'
+$fromLocalhost = $PSCmdlet.ParameterSetName -ne 'Bundle'
+$verifyLocalOwner = $PSCmdlet.ParameterSetName -eq 'OwnedLocalhost'
+if ($verifyLocalOwner -and (-not $PreviewHost -or $ServerStartedUtcTicks -le 0)) {
+    throw 'La verificación del propietario requiere un host revisado y una hora de inicio válida.'
+}
 $sessionArgs = @{ Cli = $Cli; CliSha256 = $CliSha256 }
 if ($fromLocalhost) {
     $sessionArgs.LocalPort = $LocalPort
     $sessionArgs.Route = $Route
     $sessionArgs.SourceSha256 = $SourceSha256
+    if ($verifyLocalOwner) {
+        $sessionArgs.ServerPid = $ServerPid
+        $sessionArgs.ServerStartedUtcTicks = $ServerStartedUtcTicks
+        $sessionArgs.Verifier = $PreviewHost
+        $sessionArgs.VerifierSha256 = $PreviewHostSha256
+    }
 } else {
     $sessionArgs.Root = $Root
     $sessionArgs.Manifest = $Manifest
@@ -176,7 +188,8 @@ try {
     $split.Panel1.Controls.Add($left)
 
     $label = Control Label
-    $label.Text = if ($fromLocalhost) { 'Fuente revisada · localhost' } else { 'Archivos revisados · offline' }
+    $label.Text = if ($verifyLocalOwner) { 'Localhost · proceso verificado' }
+        elseif ($fromLocalhost) { 'Fuente revisada · localhost' } else { 'Archivos revisados · offline' }
     $label.TextAlign = 'MiddleLeft'
     $left.Controls.Add($label, 0, 0)
     $script:catalog = Control ListBox
@@ -324,7 +337,8 @@ try {
         }
         $script:hits.SelectedIndex = 0
         TestOwnedPreview
-        Write-Output 'PASS: reviewed localhost source through WinForms and WebView2'
+        if ($verifyLocalOwner) { Write-Output 'PASS: owner-verified localhost source through WinForms and WebView2' }
+        else { Write-Output 'PASS: reviewed localhost source through WinForms and WebView2' }
     } elseif ($SmokeTest) {
         if ($script:catalog.Items.Count -lt 2) { throw 'El fixture necesita dos archivos.' }
         $script:catalog.SelectedIndex = 0

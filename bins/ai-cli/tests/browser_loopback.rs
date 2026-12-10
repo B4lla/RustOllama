@@ -42,10 +42,11 @@ fn serve_with_hold(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
+    let acceptor = listener.try_clone()?;
     let server = thread::spawn(move || {
         let start = Instant::now();
         let mut connection = loop {
-            match listener.accept() {
+            match acceptor.accept() {
                 Ok((socket, from)) if from.ip() == Ipv4Addr::LOCALHOST => break socket,
                 Ok(_) => return Err(io::Error::other("non-loopback client")),
                 Err(e)
@@ -86,6 +87,7 @@ fn serve_with_hold(
         String::from_utf8(request).map_err(io::Error::other)
     });
     let outcome = run(port);
+    drop(listener);
     let request = server
         .join()
         .map_err(|_| io::Error::other("fixture listener panicked"))??;
@@ -248,18 +250,56 @@ fn rejects_a_connection_that_does_not_finish_within_the_capture_deadline() -> io
 #[test]
 #[ignore = "requires installed WebView2 Runtime and the explicitly built Windows host"]
 fn windows_hosted_loopback_source_preview() -> io::Result<()> {
-    use std::{env, fs, path::Path};
+    windows_view(false)
+}
 
-    let host = env::var_os("RUSTOLLAMA_F11_LOOPBACK_HOST")
+#[cfg(windows)]
+#[test]
+#[ignore = "requires installed WebView2 Runtime and the explicitly built Windows host"]
+fn windows_hosted_loopback_owner_preview() -> io::Result<()> {
+    windows_view(true)
+}
+
+#[cfg(windows)]
+fn windows_host() -> io::Result<std::path::PathBuf> {
+    let host = std::env::var_os("RUSTOLLAMA_F11_LOOPBACK_HOST")
+        .map(std::path::PathBuf::from)
         .ok_or_else(|| io::Error::other("set RUSTOLLAMA_F11_LOOPBACK_HOST to the lab EXE"))?;
-    let host = Path::new(&host);
     assert!(host.is_absolute());
-    let host_sha = hash(&fs::read(host)?);
+    Ok(host)
+}
+
+#[cfg(windows)]
+fn windows_identity(host: &std::path::Path, port: u16) -> io::Result<u64> {
+    let result = Command::new(host)
+        .args([
+            "--loopback-review",
+            &std::process::id().to_string(),
+            &port.to_string(),
+        ])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let review: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(review["schema"], 1);
+    assert_eq!(review["pid"], std::process::id());
+    assert_eq!(review["port"], port);
+    review["started_utc_ticks"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("no exact start time"))
+}
+
+#[cfg(windows)]
+fn windows_view(owned: bool) -> io::Result<()> {
+    use std::{fs, path::Path};
+
+    let host = windows_host()?;
+    let host_sha = hash(&fs::read(&host)?);
     let cli = env!("CARGO_BIN_EXE_ai-cli");
     let cli_sha = hash(&fs::read(cli)?);
     let gui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/browser/local-viewer.ps1");
     let (result, wire) = serve(reply(SOURCE), |port| {
-        Command::new("pwsh")
+        let mut command = Command::new("pwsh");
+        command
             .args(["-NoLogo", "-NoProfile", "-STA", "-File"])
             .arg(gui)
             .args([
@@ -275,9 +315,17 @@ fn windows_hosted_loopback_source_preview() -> io::Result<()> {
                 &hash(SOURCE),
                 "-PreviewHost",
             ])
-            .arg(host)
-            .args(["-PreviewHostSha256", &host_sha, "-SmokeTest"])
-            .output()
+            .arg(&host)
+            .args(["-PreviewHostSha256", &host_sha, "-SmokeTest"]);
+        if owned {
+            command.args([
+                "-ServerPid",
+                &std::process::id().to_string(),
+                "-ServerStartedUtcTicks",
+                &windows_identity(&host, port)?.to_string(),
+            ]);
+        }
+        command.output()
     })?;
     assert!(
         result.status.success(),
@@ -287,7 +335,75 @@ fn windows_hosted_loopback_source_preview() -> io::Result<()> {
     );
     assert!(wire.starts_with("GET /public/source.html HTTP/1.1\r\n"));
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("PASS: reviewed localhost source through WinForms and WebView2"));
+    let pass = if owned {
+        "PASS: owner-verified localhost source through WinForms and WebView2"
+    } else {
+        "PASS: reviewed localhost source through WinForms and WebView2"
+    };
+    assert!(stdout.contains(pass), "{stdout}");
     println!("{stdout}");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the explicitly built Windows ownership verifier"]
+fn windows_hosted_loopback_owner_rejects_mismatch_before_request() -> io::Result<()> {
+    let host = windows_host()?;
+    let host_sha = hash(&std::fs::read(&host)?);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let start = windows_identity(&host, port)?;
+    let result = Command::new(env!("CARGO_BIN_EXE_ai-cli"))
+        .args([
+            "browser",
+            "localhost-owned-session",
+            &port.to_string(),
+            "public/source.html",
+            &hash(SOURCE),
+            &std::process::id().to_string(),
+            &(start + 1).to_string(),
+        ])
+        .arg(&host)
+        .arg(&host_sha)
+        .output()?;
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("process or socket did not match"),
+        "{result:?}"
+    );
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    let any = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let any_port = any.local_addr()?.port();
+    let result = Command::new(&host)
+        .args([
+            "--loopback-review",
+            &std::process::id().to_string(),
+            &any_port.to_string(),
+        ])
+        .output()?;
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    let result = Command::new(&host)
+        .args([
+            "--loopback-check",
+            &std::process::id().to_string(),
+            &port.to_string(),
+            &start.to_string(),
+            "connected",
+            &(if port == 55000 { 55001 } else { 55000 }).to_string(),
+        ])
+        .output()?;
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    println!("PASS: owner mismatch, wildcard listener and absent connected tuple rejected");
     Ok(())
 }
