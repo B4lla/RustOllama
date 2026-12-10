@@ -34,6 +34,7 @@ pub struct Cycle{
     config:core::Configuration,core:core::Coordinator,reservation:Digest,history:Digest,
     output_limit:u64,deadline:u64,next:u64,state:State,pending:Option<Request>,
     verified:Option<(core::Verified,Digest,bool)>,seen:BTreeSet<Digest>,
+    last_clock:u64,delivered:u64,
 }
 impl Cycle{
     pub fn new(config:core::Configuration,history:Digest,reservation:Digest,output_limit:u64,now:u64,deadline:u64)
@@ -42,30 +43,35 @@ impl Cycle{
             return Err(Error::Invalid);
         }
         Ok(Self{config,core:core::Coordinator::new(config,history)?,reservation,history,
-            output_limit,deadline,next:1,state:State::Ready,pending:None,verified:None,seen:BTreeSet::new()})
+            output_limit,deadline,next:1,state:State::Ready,pending:None,verified:None,seen:BTreeSet::new(),
+            last_clock:now,delivered:0})
     }
     pub fn state(&self)->State{self.state}
+    /// Target-committed counters can precede successful draft resync.
     pub fn counters(&self)->core::Counters{self.core.counters()}
+    /// Tokens actually released by resynced(), not merely target-committed.
+    pub fn delivered_tokens(&self)->u64{self.delivered}
     pub fn begin(&mut self,now:u64)->Result<Request,Error>{
         if self.state!=State::Ready{return Err(Error::Busy);}
-        if now>=self.deadline{return Err(Error::WrongState);}
+        if now<self.last_clock||now>=self.deadline{return Err(Error::WrongState);}
         let remaining=self.output_limit.checked_sub(self.core.counters().committed).ok_or(Error::Overflow)?;
         if remaining==0{self.state=State::Complete;return Err(Error::WrongState);}
         // Reserve room for target correction/bonus; a target may omit bonus.
         let max_proposal=self.config.max_proposal.min(remaining.saturating_sub(1).max(1) as usize);
         let r=Request{session:self.config.session,reservation:self.reservation,step:self.next,
             history:self.history,max_proposal,remaining,deadline:self.deadline};
-        self.pending=Some(r);self.state=State::Drafting;Ok(r)
+        self.pending=Some(r);self.last_clock=now;self.state=State::Drafting;Ok(r)
     }
     pub fn drafted(&mut self,d:Draft,authority:&mut impl Authority,now:u64)->Result<core::Proposal,Error>{
         if self.state!=State::Drafting{return Err(Error::WrongState);}
-        if self.pending!=Some(d.request)||now>=self.deadline||d.proposal.tokens.len()>d.request.max_proposal
-            ||!present(d.receipt)||self.seen.contains(&d.receipt)||!authority.draft(&d){
+        if self.pending!=Some(d.request)||now<self.last_clock||now>=self.deadline||d.proposal.tokens.len()>d.request.max_proposal
+            ||!present(d.receipt)||!present(d.proposal.evidence)||self.seen.contains(&d.receipt)
+            ||self.seen.contains(&d.proposal.evidence)||!authority.draft(&d){
             self.state=State::Unknown;return Err(Error::Unconfirmed);
         }
         let p=d.proposal;
         if let Err(e)=self.core.propose(p.clone()){self.state=State::Unknown;return Err(e);}
-        self.seen.insert(d.receipt);self.state=State::Verifying;Ok(p)
+        self.seen.insert(d.receipt);self.seen.insert(p.evidence);self.last_clock=now;self.state=State::Verifying;Ok(p)
     }
     /// Target result is retained internally until both target commit and
     /// upstream draft resync are acknowledged. No unverified user output.
@@ -73,13 +79,14 @@ impl Cycle{
         if self.state!=State::Verifying{return Err(Error::WrongState);}
         let count=(t.verification.accepted_prefix as u64).checked_add(u64::from(t.verification.target_token.is_some()))
             .ok_or(Error::Overflow)?;
-        if self.pending!=Some(t.request)||now>=self.deadline||count==0||count>t.request.remaining
-            ||!present(t.target_receipt)||self.seen.contains(&t.target_receipt)||!authority.target(&t){
+        if self.pending!=Some(t.request)||now<self.last_clock||now>=self.deadline||count==0||count>t.request.remaining
+            ||!present(t.target_receipt)||!present(t.verification.receipt)||self.seen.contains(&t.target_receipt)
+            ||self.seen.contains(&t.verification.receipt)||!authority.target(&t){
             self.state=State::Unknown;return Err(Error::Unconfirmed);
         }
         let next_history=t.verification.next_history;
         let v=match self.core.verify(t.verification){Ok(v)=>v,Err(e)=>{self.state=State::Unknown;return Err(e);}};
-        self.seen.insert(t.target_receipt);self.history=next_history;
+        self.seen.insert(t.target_receipt);self.seen.insert(v.receipt);self.last_clock=now;self.history=next_history;
         self.verified=Some((v,t.target_receipt,t.terminal||count==t.request.remaining));
         self.state=State::Resyncing;Ok(())
     }
@@ -87,12 +94,14 @@ impl Cycle{
         if self.state!=State::Resyncing{return Err(Error::WrongState);}
         let (_,receipt,_)=self.verified.as_ref().ok_or(Error::Unknown)?;
         if self.pending!=Some(r.request)||r.target_receipt!=*receipt||r.history!=self.history
-            ||now>=self.deadline||!present(r.receipt)||self.seen.contains(&r.receipt)||!authority.resync(&r){
+            ||now<self.last_clock||now>=self.deadline||!present(r.receipt)||self.seen.contains(&r.receipt)||!authority.resync(&r){
             self.state=State::Unknown;return Err(Error::Unconfirmed);
         }
         let next=self.next.checked_add(1).ok_or(Error::Overflow)?;
+        let delivered=self.delivered.checked_add(self.verified.as_ref().ok_or(Error::Unknown)?.0.tokens.len() as u64)
+            .ok_or(Error::Overflow)?;
         let (v,_,terminal)=self.verified.take().ok_or(Error::Unknown)?;
-        self.seen.insert(r.receipt);self.pending=None;self.next=next;
+        self.seen.insert(r.receipt);self.pending=None;self.next=next;self.last_clock=now;self.delivered=delivered;
         self.state=if terminal{State::Complete}else{State::Ready};Ok(v)
     }
     pub fn stop(&mut self)->Result<(),Error>{

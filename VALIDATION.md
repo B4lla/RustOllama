@@ -42,3 +42,5 @@ F24 coherencia D190 y recuperación: 4 pruebas Rust adicionales escritas, 2 exis
 F24 lifecycle: 3 pruebas nuevas escritas, no ejecutadas; Unknown durable y cleanup, duplicación de tickets, bloqueo de sellado incompleto. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
 
 F24 historial offline: 2 pruebas Rust escritas, no ejecutadas; ciclo completo capacity, auditoría de blobs por hash y rechazo de replay completo/parcial antes de reserva. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.
+
+F24 límites operativos: 6 tests Rust adicionales escritos, no ejecutados; crédito de entrada/commit, exclusión por nodo, KV no-effect/reserva histórica y speculative reloj/entrega/replay. `cargo test -p ai-performance --test experiment_strategy_state`.

@@ -395,3 +395,87 @@ fn moe_token_routes_require_original_gate_values_and_authentication()->Result<()
     assert_eq!(mr::compare(&p,route_context(),10,&r,&c,&observations(),&mut RouterAuthority(true)),Err(Error::Routing));
     assert_eq!(mr::compare(&p,route_context(),10,&r,&r,&observations(),&mut RouterAuthority(false)),Err(Error::Unconfirmed));Ok(())
 }
+
+#[test]
+fn pipeline_retains_inputs_and_final_credit_when_commit_is_invalid()->Result<(),Error>{
+    let mut p=pipe::Scheduler::new(pipeline_config(),&stages())?;
+    p.submit(1,input(90,91))?;p.submit(2,input(92,93))?;
+    assert_eq!(p.input_credit(),(32,128));assert_eq!(p.planned_receipts(),6);
+    let a=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!(p.input_credit(),(32,128));
+    p.complete(stage_receipt(a,100))?;
+    assert_eq!(p.input_credit(),(16,128));
+    let b=p.dispatch()?.ok_or(Error::Unknown)?;
+    let out=p.complete(stage_receipt(b,101))?.ok_or(Error::Unknown)?;
+    assert_eq!(p.commit(pipe::Commit{output:out,target_receipt:d(130),next_history:d(131),
+        output_released:false,finished:true}),Err(Error::Unconfirmed));
+    assert_eq!(p.state(),pipe::State::Unknown);
+    assert_eq!(p.credit(1),Some((1,32)));assert_eq!(p.input_credit(),(16,128));
+    p.release(d(64),d(150),true)?;
+    assert_eq!(p.input_credit(),(0,128));Ok(())
+}
+#[test]
+fn pipeline_does_not_dispatch_two_stages_on_same_node()->Result<(),Error>{
+    let mut c=pipeline_config();c.total_layers=6;
+    let mut s=stages().to_vec();
+    s[0].output_slots=2;s[0].output_budget_bytes=128;
+    s[1].node=s[0].node;s.push(pipe::Stage{node:d(73),first_layer:4,end_layer:6,
+        weights:d(74),resident_weights_receipt:d(75),resident_kv_receipt:d(76),
+        max_output_bytes:64,output_slots:1,output_budget_bytes:64});
+    let mut p=pipe::Scheduler::new(c,&s)?;
+    p.submit(1,input(90,91))?;p.submit(2,input(92,93))?;
+    let a=p.dispatch()?.ok_or(Error::Unknown)?;p.complete(stage_receipt(a,100))?;
+    let b=p.dispatch()?.ok_or(Error::Unknown)?;assert_eq!(b.stage,1);
+    assert_eq!(p.dispatch()?,None);
+    p.complete(stage_receipt(b,101))?;
+    let c=p.dispatch()?.ok_or(Error::Unknown)?;assert_eq!(c.stage,2);
+    let d=p.dispatch()?.ok_or(Error::Unknown)?;assert_eq!(d.stage,0);assert_eq!(d.batch,2);
+    Ok(())
+}
+#[test]
+fn kv_no_effect_mismatch_fences_pending_bytes()->Result<(),Error>{
+    let mut c=ke::Controller::new(layout(),d(100))?;
+    let a=c.allocate(0,64)?;let mut wrong=a;wrong.serial+=1;
+    assert_eq!(c.allocation_absent(wrong,d(101)),Err(Error::Drift));
+    assert_eq!(c.state(),ke::State::Unknown);assert_eq!(c.reserved_bytes()?,64);
+    c.release(layout().session,d(100),d(102),true)?;
+    assert_eq!(c.reserved_bytes()?,0);Ok(())
+}
+#[test]
+fn kv_rebuild_rejects_reuse_of_any_previous_reservation()->Result<(),Error>{
+    let l=layout();let mut c=ke::Controller::new(l,d(100))?;
+    c.stop()?;c.release(l.session,d(100),d(101),true)?;
+    let mut next=l;next.session.generation+=1;
+    let r=c.rebuild(next,d(105),d(106),10,100,120)?;
+    let a=c.allocate(0,64)?;c.allocated(ke::Allocated{request:a,page:page(0),receipt:d(107)})?;
+    c.rebuilt(ke::Rebuilt{request:r,history:next.history,replayed_tokens:10,elapsed_micros:50,
+        receipt:d(108),quality_receipt:d(109)},110)?;
+    c.stop()?;c.release(next.session,d(105),d(110),true)?;
+    next.session.generation+=1;
+    assert_eq!(c.rebuild(next,d(100),d(111),10,120,140),Err(Error::Duplicate));
+    assert_eq!(c.state(),ke::State::Released);Ok(())
+}
+#[test]
+fn speculative_cycle_distinguishes_target_commit_from_released_tokens()->Result<(),Error>{
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),4,100,120)?;
+    let mut auth=SpecAuthority(true);let r=c.begin(100)?;
+    c.drafted(se::Draft{request:r,proposal:proposal(),receipt:d(101)},&mut auth,102)?;
+    c.target(se::Target{request:r,verification:verification(),terminal:false,target_receipt:d(102)},&mut auth,103)?;
+    assert_eq!(c.counters().committed,3);assert_eq!(c.delivered_tokens(),0);
+    assert_eq!(c.resynced(se::Resync{request:r,target_receipt:d(102),history:d(30),receipt:d(103)},&mut auth,102),Err(Error::Unconfirmed));
+    assert_eq!(c.state(),se::State::Unknown);assert_eq!(c.delivered_tokens(),0);Ok(())
+}
+#[test]
+fn speculative_cycle_rejects_reused_core_receipt_across_steps()->Result<(),Error>{
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),8,100,120)?;
+    let mut auth=SpecAuthority(true);let r=c.begin(100)?;
+    c.drafted(se::Draft{request:r,proposal:proposal(),receipt:d(101)},&mut auth,101)?;
+    c.target(se::Target{request:r,verification:verification(),terminal:false,target_receipt:d(102)},&mut auth,102)?;
+    c.resynced(se::Resync{request:r,target_receipt:d(102),history:d(30),receipt:d(103)},&mut auth,103)?;
+    assert_eq!(c.delivered_tokens(),3);
+    let r=c.begin(104)?;let mut p=proposal();p.step=2;p.history=d(30);p.evidence=d(104);
+    c.drafted(se::Draft{request:r,proposal:p,receipt:d(105)},&mut auth,105)?;
+    let mut v=verification();v.step=2;v.proposal=d(104);v.next_history=d(106);
+    assert_eq!(c.target(se::Target{request:r,verification:v,terminal:false,target_receipt:d(107)},&mut auth,106),Err(Error::Unconfirmed));
+    assert_eq!(c.delivered_tokens(),3);assert_eq!(c.state(),se::State::Unknown);Ok(())
+}

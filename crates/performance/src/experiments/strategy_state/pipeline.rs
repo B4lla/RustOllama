@@ -8,6 +8,9 @@ use std::collections::{BTreeMap,BTreeSet};
 pub const MAX_STAGES:usize=64;
 pub const MAX_BATCHES:usize=128;
 pub const MAX_ROUNDS:u32=8192;
+/// Bound retained receipt identities for the whole reservation, independent
+/// of the maximum theoretical number of batches x rounds x stages.
+pub const MAX_RECEIPTS:usize=262_144;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Stage {
@@ -127,6 +130,9 @@ pub struct Scheduler {
     seen:BTreeSet<Digest>,
     cursors:Vec<u32>,
     counters:Counters,
+    input_bytes:u64,
+    input_budget:u64,
+    planned_receipts:usize,
     state:State,
 }
 impl Scheduler {
@@ -142,6 +148,7 @@ impl Scheduler {
         // never infer support from model size, advertised bandwidth or a flag.
         if !config.opt_in||![config.upstream_stage_support,config.f23a_failure,config.route_evidence]
             .into_iter().all(present){return Err(Error::Unsupported);}
+        let input_budget=config.max_input_bytes.checked_mul(config.max_batches as u64).ok_or(Error::Overflow)?;
         let mut end=0;
         for s in stages{
             if ![s.node,s.weights,s.resident_weights_receipt,s.resident_kv_receipt].into_iter().all(present)
@@ -154,12 +161,24 @@ impl Scheduler {
         if stages.iter().map(|s|s.node).collect::<BTreeSet<_>>().len()<2{return Err(Error::Unsupported);}
         Ok(Self{config,stages:stages.to_vec(),credits:vec![Credit::default();stages.len()],
             busy:vec![None;stages.len()],batches:BTreeMap::new(),serial:0,
-            seen:BTreeSet::new(),cursors:vec![0;stages.len()],counters:Counters::default(),state:State::Open})
+            seen:BTreeSet::new(),cursors:vec![0;stages.len()],counters:Counters::default(),
+            input_bytes:0,input_budget,planned_receipts:0,state:State::Open})
     }
     pub fn state(&self)->State{self.state}
     pub fn counters(&self)->Counters{self.counters}
     pub fn credit(&self,stage:usize)->Option<(u16,u64)>{
         self.credits.get(stage).map(|c|(c.slots,c.bytes))
+    }
+    /// Stage-zero inputs retained until their physical consumption is
+    /// confirmed. Budget is a conservative host accounting bound, not an
+    /// allocator; actual input storage must be reserved by the host.
+    pub fn input_credit(&self)->(u64,u64){(self.input_bytes,self.input_budget)}
+    pub fn planned_receipts(&self)->usize{self.planned_receipts}
+    fn round_credit(&self,input:Payload)->Result<(u64,usize),Error>{
+        let bytes=self.input_bytes.checked_add(input.bytes).ok_or(Error::Overflow)?;
+        let receipts=self.planned_receipts.checked_add(self.stages.len()+1).ok_or(Error::Overflow)?;
+        if bytes>self.input_budget||receipts>MAX_RECEIPTS{return Err(Error::Budget);}
+        Ok((bytes,receipts))
     }
     fn check_input(&self,i:Input)->Result<(),Error>{
         if !i.session.valid()||i.session.scope!=self.config.scope||i.session.model!=self.config.model
@@ -175,6 +194,8 @@ impl Scheduler {
             return Err(Error::Duplicate);
         }
         if self.batches.len()>=self.config.max_batches{return Err(Error::Budget);}
+        let (bytes,receipts)=self.round_credit(input.payload)?;
+        self.input_bytes=bytes;self.planned_receipts=receipts;
         self.batches.insert(batch,Batch{session:input.session,round:0,history:input.history,
             position:Position::Ready{stage:0,input:input.payload}});
         Ok(())
@@ -184,12 +205,15 @@ impl Scheduler {
     pub fn decode(&mut self,batch:u32,input:Input)->Result<(),Error>{
         if self.state!=State::Open{return Err(Error::WrongState);}
         self.check_input(input)?;
-        let b=self.batches.get_mut(&batch).ok_or(Error::Unknown)?;
+        let b=self.batches.get(&batch).ok_or(Error::Unknown)?;
         if b.position!=Position::AwaitingDecode{return Err(Error::Busy);}
         if b.session!=input.session||b.history!=input.history{return Err(Error::Drift);}
         let next=b.round.checked_add(1).ok_or(Error::Overflow)?;
         if next>=self.config.max_rounds{return Err(Error::Budget);}
-        b.round=next;b.position=Position::Ready{stage:0,input:input.payload};Ok(())
+        let (bytes,receipts)=self.round_credit(input.payload)?;
+        let b=self.batches.get_mut(&batch).ok_or(Error::Unknown)?;
+        b.round=next;b.position=Position::Ready{stage:0,input:input.payload};
+        self.input_bytes=bytes;self.planned_receipts=receipts;Ok(())
     }
     /// Downstream-first avoids withholding available consumers behind new
     /// producers. Round-robin within each stage prevents one batch monopolizing.
@@ -199,6 +223,9 @@ impl Scheduler {
         for stage in (0..self.stages.len()).rev(){
             if self.busy[stage].is_some(){continue;}
             let s=self.stages[stage];let c=self.credits[stage];
+            // Until the host provides a reviewed independent lane budget,
+            // two logical stages on one node are not two physical executors.
+            if self.busy.iter().enumerate().any(|(i,b)|b.is_some()&&self.stages[i].node==s.node){continue;}
             let Some(bytes)=c.bytes.checked_add(s.max_output_bytes) else{continue;};
             if c.slots>=s.output_slots||bytes>s.output_budget_bytes{continue;}
             let ready=|b:&Batch|matches!(b.position,Position::Ready{stage:j,..} if j==stage);
@@ -243,6 +270,8 @@ impl Scheduler {
         let current=self.credits[stage];
         let out_bytes=current.bytes.checked_sub(t.max_output_bytes).and_then(|b|b.checked_add(r.output.bytes))
             .ok_or(Error::Overflow)?;
+        let input_bytes=if stage==0{self.input_bytes.checked_sub(t.input.bytes).ok_or(Error::Overflow)?}
+            else{self.input_bytes};
         let previous=if stage>0{
             let c=self.credits[stage-1];
             Some(Credit{slots:c.slots.checked_sub(1).ok_or(Error::Overflow)?,
@@ -253,6 +282,7 @@ impl Scheduler {
                 history:t.history,payload:r.output,evidence:r.evidence})
         }else{Position::Ready{stage:stage+1,input:r.output}};
         if let Some(c)=previous{self.credits[stage-1]=c;}
+        self.input_bytes=input_bytes;
         self.credits[stage].bytes=out_bytes;
         self.busy[stage]=None;self.seen.insert(r.evidence);self.counters=counters;
         self.batches.get_mut(&t.batch).ok_or(Error::Unknown)?.position=position;
@@ -262,6 +292,11 @@ impl Scheduler {
     /// commit releases final buffer credit. No logits or draft exposed as text.
     pub fn commit(&mut self,c:Commit)->Result<(),Error>{
         if !matches!(self.state,State::Open|State::Draining){return Err(Error::WrongState);}
+        let result=self.commit_inner(c);
+        if result.is_err(){self.state=State::Unknown;}
+        result
+    }
+    fn commit_inner(&mut self,c:Commit)->Result<(),Error>{
         let o=c.output;
         let b=self.batches.get(&o.batch).ok_or(Error::Unknown)?;
         if b.position!=Position::Output(o){return Err(Error::Drift);}
@@ -292,6 +327,6 @@ impl Scheduler {
         if reservation!=self.config.reservation{return Err(Error::Drift);}
         if !confirmed||!present(cleanup)||self.seen.contains(&cleanup){return Err(Error::Unconfirmed);}
         self.credits.fill(Credit::default());self.busy.fill(None);
-        self.batches.clear();self.state=State::Released;Ok(())
+        self.batches.clear();self.input_bytes=0;self.state=State::Released;Ok(())
     }
 }
