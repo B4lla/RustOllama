@@ -60,3 +60,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Respuestas SSE
 
 `mcp_sse` procesa un POST tools/list moderno con respuesta SSE incremental y respuesta final exacta; sin reanudación. Ver `docs/evidence/f17-mcp-sse/closure.md`.
+
+## Discovery OAuth
+
+`oauth_discovery` y `connector_http::fetch_metadata` preparan y adquieren los dos documentos well-known sin enviar credenciales. Ver `docs/evidence/f17-oauth-discovery/closure.md`.

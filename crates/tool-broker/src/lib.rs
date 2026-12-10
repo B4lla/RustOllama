@@ -5,6 +5,7 @@ pub mod marketplace_catalog;
 pub mod registry_sync;
 pub mod connector_artifact;
 pub mod connector_oauth;
+pub mod oauth_discovery;
 #[cfg(feature="oauth-loopback-lab")]
 pub mod oauth_loopback;
 pub mod mcp_discovery;

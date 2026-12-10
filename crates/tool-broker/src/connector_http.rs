@@ -180,3 +180,49 @@ pub async fn fetch_tools<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut 
     if let Err(e)=bearer(&page,live,token,now){session.abort_transport();return Err(e);}
     match session.accept(page,&raw,live,now,true){Ok(done)=>Ok(done),Err(e)=>{session.abort_transport();Err(Error::Mcp(e))}}
 }
+
+/// Public metadata discovery. GET is bound to the exact discovery stage
+/// and peer, distinct from DNS and from any general browsing approval.
+pub fn metadata_dns(policy:&RemotePolicy,fetch:&crate::oauth_discovery::Fetch)->Result<Dns,Error>{
+    dns(policy,fetch.scope(),fetch.url())
+}
+pub fn metadata_get(policy:&RemotePolicy,fetch:&crate::oauth_discovery::Fetch,answers:&[IpAddr],selected:Ipv4Addr)->Result<Request,Error>{
+    let hop=policy.plan_hop(fetch.scope(),fetch.url(),0,answers,selected).map_err(|_|Error::Denied)?;
+    let mut h=Sha256::new();h.update(b"f17-oauth-discovery-https-get-v1");h.update(fetch.request().fingerprint);h.update(hop.request().fingerprint);h.update((TOKEN_CAP as u64).to_le_bytes());
+    Ok(Request{scope:fetch.scope().clone(),action:Action::Network,fingerprint:h.finalize().into()})
+}
+pub async fn fetch_metadata<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut crate::oauth_discovery::Session,
+    fetch:crate::oauth_discovery::Fetch,scope:&Scope,answers:&[IpAddr],selected:Ipv4Addr,policy:&Policy,stage_approval:Approval,
+    get_approval:Approval,mut current:impl FnMut()->Option<u64>,cancel:C)->Result<(),Error>{
+    let now=current().ok_or(Error::Denied)?;
+    session.validate_fetch(&fetch,scope,now).map_err(|_|Error::Stale)?;
+    let request=metadata_get(remote,&fetch,answers,selected)?;
+    authorize(fetch.request(),policy,stage_approval,now)?;
+    authorize(&request,policy,get_approval,now)?;
+    let hop=remote.plan_hop(scope,fetch.url(),0,answers,selected).map_err(|_|Error::Denied)?;
+    let get=async{
+        let client=reqwest::Client::builder().use_rustls_tls().https_only(true).no_proxy()
+            .redirect(reqwest::redirect::Policy::none()).referer(false).http1_only()
+            .no_gzip().no_brotli().no_deflate().no_zstd()
+            .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
+            .resolve(hop.target().domain(),hop.peer()).build().map_err(|_|Error::Transport)?;
+        let mut response=client.get(fetch.url()).header("Accept","application/json").header("Accept-Encoding","identity").send().await.map_err(|_|Error::Transport)?;
+        hop.check_peer(response.remote_addr().ok_or(Error::Transport)?).map_err(|_|Error::Denied)?;
+        if response.url().as_str()!=fetch.url()||response.status()!=reqwest::StatusCode::OK{return Err(Error::Transport);}
+        if response.headers().get("content-encoding").is_some_and(|v|v.as_bytes()!=b"identity"){return Err(Error::Unsupported);}
+        let media=response.headers().get("content-type").and_then(|v|v.to_str().ok()).and_then(|v|v.split(';').next()).map(str::trim);
+        if media!=Some("application/json"){return Err(Error::Unsupported);}
+        if response.content_length().is_some_and(|n|n>TOKEN_CAP as u64){return Err(Error::Capacity);}
+        let mut bytes=Vec::new();let mut budget=remote.body_budget();
+        while let Some(chunk)=response.chunk().await.map_err(|_|Error::Transport)?{
+            let n=chunk.len();budget.charge(n as u64,n as u64).map_err(|_|Error::Capacity)?;
+            if bytes.len().checked_add(n).is_none_or(|n|n>TOKEN_CAP){return Err(Error::Capacity);}
+            bytes.extend_from_slice(&chunk);
+        }Ok(bytes)
+    };
+    let raw=tokio::select!{biased; _=cancel=>Err(Error::Cancelled),r=get=>r};
+    let raw=match raw{Ok(b)=>b,Err(e)=>{session.abort_transport();return Err(e);}};
+    drop(hop);
+    let Some(now)=current()else{session.abort_transport();return Err(Error::Denied);};
+    match session.accept(fetch,&raw,scope,now,true){Ok(())=>Ok(()),Err(_)=>{session.abort_transport();Err(Error::Invalid)}}
+}

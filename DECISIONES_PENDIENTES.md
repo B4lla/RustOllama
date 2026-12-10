@@ -636,3 +636,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 SSE moderno
 
 - D133/D136/D139: subconjunto SSE message para POST tools/list moderno, cap 256 KiB/128 eventos, sin reconnect o server requests. Pendiente legacy, MRTR e integración real. Ver `docs/evidence/f17-mcp-sse/closure.md`.
+
+### F17 discovery OAuth
+
+- D133/D136/D139: rutas well-known RFC 9728/8414, selección explícita de issuer, GET con autorizaciones separadas y cap 64 KiB. No fallback OIDC ni discovery por header, no vault. Ver `docs/evidence/f17-oauth-discovery/closure.md`.

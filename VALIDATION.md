@@ -50,3 +50,7 @@ Cinco pruebas nuevas escritas, no ejecutadas. Listener local opt-in y rotación 
 ## F17 SSE moderno
 
 Cuatro pruebas unitarias escritas, no ejecutadas. Decoder incremental y transporte tools/list JSON/SSE; sin legacy/reanudación ni invocación. Ver `docs/evidence/f17-mcp-sse/closure.md`.
+
+## F17 discovery OAuth
+
+Cuatro pruebas escritas, no ejecutadas. Well-known resource/issuer y GET HTTPS opt-in sin credenciales. Ver `docs/evidence/f17-oauth-discovery/closure.md`.
