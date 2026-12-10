@@ -39,6 +39,8 @@ pub enum Execution{Completed,Uncertain,CancelledUncertain}
 /// persist) returns Uncertain. No replay. This trait is NOT authentication.
 #[allow(async_fn_in_trait)]
 pub trait Executor{
+    /// A host can reject before Claim (no prompt exposure). Not a grant.
+    fn preflight(&mut self,_binding:&JobBinding,_runtime_ms:u64)->Result<()>{Ok(())}
     async fn execute(&mut self, message:ResolvedMessage, max_tokens:u64, runtime_ms:u64)->Execution;
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -82,6 +84,8 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         let Some((_,due))=self.ready(scope)?.into_iter().find(|(id,_)|id==&grant.job) else{
             return Ok(Step::Idle{next_ms:self.next_wakeup(scope)?});
         };
+        // Host preflight may reject without consuming an attempt or exposing text.
+        executor.preflight(&b,runtime)?;
         // Verify material BEFORE claiming, then verify again at durable Start.
         messages.verify(scope,&job)?;
         let auth=Authorization{scope:scope.clone(),job:job.id.clone(),revision:job.revision,policy:job.policy,

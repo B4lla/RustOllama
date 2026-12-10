@@ -89,3 +89,27 @@ async fn read_only_binding_does_not_restore_or_advance_checkpoint(){
     let mut store=SqliteCheckpointStore::open(&mut conn).await.unwrap();
     assert_eq!(store.history(&s,0,64).await.unwrap().records.last().unwrap().generation,before);
 }
+
+struct RejectHost{calls:usize}
+impl Executor for RejectHost{
+    fn preflight(&mut self,_:&ai_agent_core::scheduler::durable::dispatch::JobBinding,_:u64)->ai_agent_core::scheduler::durable::dispatch::Result<()>{
+        Err(ai_agent_core::scheduler::durable::dispatch::DispatchError::Denied)
+    }
+    async fn execute(&mut self,_:ResolvedMessage,_:u64,_:u64)->Execution{
+        self.calls+=1;Execution::Uncertain
+    }
+}
+#[tokio::test]
+async fn host_preflight_rejects_before_claim(){
+    let s=scope();let j=job();let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let m=MessageStore::open(d.path()).unwrap();m.publish(&s,&j,"message",true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    let g=Grant{job:j.id.clone(),binding_sha256:job_binding(&s,&j).unwrap().sha256,valid_until_ms:90,worker:"w".into()};
+    let mut f=RejectHost{calls:0};
+    assert!(q.dispatch_step(&s,&g,&m,&mut f,10).await.is_err());
+    assert_eq!(q.state(&s,"j",10).unwrap(),State::Pending);
+    assert_eq!(f.calls,0);assert!(q.uncertain_leases(&s).unwrap().is_empty());
+}

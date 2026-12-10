@@ -2,6 +2,9 @@
 //! Use disposable private directories and cooperating writers.
 #[path="bin/scheduler_probe/local_dispatch.rs"]
 mod local_dispatch;
+#[cfg(target_os="linux")]
+#[path="bin/scheduler_probe/linux_fence.rs"]
+mod linux_fence;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]

@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-108): preflight del host antes de Claim y adaptador Linux cgroup v2 delegado por intento, attach antes de prompt, kill/wait/empty, rechazo de descendientes. Tres tests escritos no ejecutados.
+- [ ] F16 producto: Windows Job Objects, fencing probado en host delegado, reconciliación de crash, broker/worker autenticado, proveedores, gestión claves, IPC y compilación/lockfile.
+
 - [x] F16 (ADR-107): vault de prompts, claves separadas para resultados, soporte opcional de keyring Windows/Linux y CLI de inicialización/verificación. Dos pruebas escritas no ejecutadas.
 - [ ] F16 producto: broker/worker autenticado, proveedores, fencing físico, IPC, política de rotación/retención y validación keyring/ACL/compilación/lockfile.
 

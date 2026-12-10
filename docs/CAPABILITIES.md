@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Fencing Linux F16 (lab) | cgroup delegado por intento, attach antes de prompt, kill/empty y preflight de host | 3 Rust escritas, no ejecutadas; sin prueba física, Windows Job Object, broker ni protección hostil |
 | Vault prompts F16 (lab) | AEAD por revisión/scope, material antes de CAS, claves separadas, keyring OS opt-in | 2 Rust escritas, no ejecutadas; sin prueba keyring, ACL ni integración producto |
 | Vault resultados F16 (lab) | XChaCha20-Poly1305, AAD intento, clave explícita, export/recovery verificado | 2 Rust escritas, no ejecutadas; sin keyring, cifrado prompt ni identidad de producto |
 | Host daemon scheduler F16 (lab) | Módulo común, entrada explícita daemon, config-review y binding modelo | 2 Rust escritas, no ejecutadas; no producto/IPC/autostart/validación física |

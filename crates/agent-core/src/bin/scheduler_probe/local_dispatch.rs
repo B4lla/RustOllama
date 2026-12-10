@@ -28,6 +28,9 @@ struct Config{
     result_key:Option<KeySpec>,
     #[serde(default)]
     message_key:Option<KeySpec>,
+    #[cfg(target_os="linux")]
+    #[serde(default)]
+    cgroup_parent:Option<PathBuf>,
     #[cfg(windows)]
     #[serde(default)]
     windows_notice:Option<super::windows_notice::NoticeConfig>,
@@ -125,7 +128,10 @@ fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<
     Ok(ResultRecord{lease:message.lease.clone(),revision:message.revision,text,prompt_tokens:p,completion_tokens:c,total_tokens:t,finish})
 }
 struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf,
-    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Vault}
+    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Vault,
+    #[cfg(target_os="linux")]
+    fence:Option<super::linux_fence::Parent>,
+}
 impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
         let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
@@ -144,6 +150,10 @@ impl Local{
         Ok(())
     }
     async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<()>{
+        // Rehash the two executable inputs before each attempt. The model
+        // hash remains the preflight pin; no claim of hostile writer safety.
+        if verify_file(&self.c.probe,&self.c.probe_sha256)?!=self.probe||
+            verify_file(&self.c.server,&self.c.server_sha256)?!=self.server{return Err("runtime executable pin changed".into());}
         let c=&self.c;
         if !matches!(&m.target,crate::scheduler::Target::Local{model} if model==&c.model_ref){return Err("model reference mismatch".into());}
         // The scheduler's wall observation preceded the durable Claim/Start.
@@ -166,10 +176,46 @@ impl Local{
         for name in ["PATH","SystemRoot","WINDIR","TEMP","TMP","TMPDIR","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES"]{
             if let Some(value)=std::env::var_os(name){cmd.env(name,value);}
         }
+        #[cfg(target_os="linux")]
+        let fence=match &self.fence{
+            Some(parent)=>{
+                let id=result_id(&c.binding_sha256,&m.lease,m.revision)?;
+                let f=parent.create(&id)?;
+                // Paths/attempt identity only. The group is never adopted
+                // automatically after a crash.
+                output(&serde_json::json!({"state":"fence_prepared","lease":m.lease,"cgroup":f.path()}))?;
+                Some(f)
+            },
+            None=>None,
+        };
         if let Some(s)=self.control.as_ref(){s.stage(Stage::Running,Some(&m.lease))?;}
-        let mut child=cmd.spawn()?;
+        let mut child=match cmd.spawn(){
+            Ok(c)=>c,
+            Err(e)=>{
+                #[cfg(target_os="linux")]
+                if let Some(f)=&fence{f.remove_empty()?;}
+                return Err(e.into());
+            }
+        };
+        // Trusted pinned llama-probe reads stdin to EOF before spawning its
+        // server. Attach while the pipe remains open, before any prompt byte.
+        #[cfg(target_os="linux")]
+        if let Some(f)=&fence{
+            let attached=child.id().ok_or_else(||"probe exited before attach".into())
+                .and_then(|pid|f.attach(pid));
+            if attached.is_err(){
+                let _=f.kill();
+                let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
+                let _=f.wait_empty().await;let _=f.remove_empty();
+                return Err("cgroup attach failed; execution quarantined".into());
+            }
+        }
         let (Some(mut input),Some(output))=(child.stdin.take(),child.stdout.take()) else{
+            #[cfg(target_os="linux")]
+            if let Some(f)=&fence{let _=f.kill();}
             let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
+            #[cfg(target_os="linux")]
+            if let Some(f)=&fence{let _=f.wait_empty().await;let _=f.remove_empty();}
             return Err("runtime pipes unavailable".into());
         };
         let mut out=output.take(MAX_OUTPUT+1);
@@ -189,10 +235,24 @@ impl Local{
         let status=match result{
             Some(Ok(Ok(s)))=>s,
             _=>{
+                #[cfg(target_os="linux")]
+                if let Some(f)=&fence{let _=f.kill();}
                 let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
+                #[cfg(target_os="linux")]
+                if let Some(f)=&fence{let _=f.wait_empty().await;let _=f.remove_empty();}
                 return Err("runtime completion uncertain".into());
             },
         };
+        #[cfg(target_os="linux")]
+        if let Some(f)=&fence{
+            if !f.empty()?{
+                // A surviving descendant is an ambiguous outcome even if
+                // the probe returned success. Kill only this created group.
+                f.kill()?;f.wait_empty().await?;f.remove_empty()?;
+                return Err("unexpected descendants after probe exit".into());
+            }
+            f.remove_empty()?;
+        }
         // Existing llama-probe success means its own stop/reap and key cleanup
         // succeeded. Not proof against arbitrary descendants or hostile binary.
         if !status.success(){return Err("runtime completion uncertain".into());}
@@ -201,6 +261,20 @@ impl Local{
     }
 }
 impl Executor for Local{
+    fn preflight(&mut self,b:&JobBinding,runtime_ms:u64)->crate::scheduler::durable::dispatch::Result<()>{
+        use crate::scheduler::durable::dispatch::DispatchError;
+        let at=now().map_err(|_|DispatchError::Unavailable)?;
+        validate_binding(&self.c,b,at).map_err(|_|DispatchError::Denied)?;
+        let required=(self.c.startup_seconds+self.c.generation_seconds+5)*1000;
+        if runtime_ms<required||!matches!(service_control::stop(self.control.as_deref(),&self.signal),Ok(Stop::None)){
+            return Err(DispatchError::Denied);
+        }
+        #[cfg(target_os="linux")]
+        if let Some(path)=&self.c.cgroup_parent{
+            super::linux_fence::Parent::prepare(path).map_err(|_|DispatchError::Unavailable)?;
+        }
+        Ok(())
+    }
     async fn execute(&mut self,message:ResolvedMessage,max_tokens:u64,runtime_ms:u64)->Execution{
         match self.run(&message,max_tokens,runtime_ms).await{
             Ok(())=>Execution::Completed,
@@ -233,6 +307,8 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         if let Some(ctl)=&control_path{key_roots.push(ctl.as_path());}
         super::sealed_result::validate_key_location(spec,&key_roots)?;
     }
+    #[cfg(target_os="linux")]
+    let fence=c.cgroup_parent.as_ref().map(|p|super::linux_fence::Parent::prepare(p)).transpose()?;
     let vault=Vault::open(&root,&result_root,&scope,c.result_key.as_ref())?;
     let control=if let Some(path)=&c.control_dir{
         let ctl=directory(path)?;
@@ -260,7 +336,10 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     #[cfg(any(windows,target_os="linux"))]
     if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone(),
-        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault};
+        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault,
+        #[cfg(target_os="linux")]
+        fence,
+    };
     {
         let mut conn=root.connect(false,true).await?;
         let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;

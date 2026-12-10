@@ -118,3 +118,5 @@ F16 host daemon local (ADR-105): dos pruebas escritas no ejecutadas. Tests del h
 F16 vault resultados (ADR-106): dos pruebas escritas, no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib sealed_result`; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib local_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery`. No clave generada, prueba física, compilación ni lockfile acreditados.
 
 F16 vault prompts y keyring (ADR-107): dos pruebas escritas no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages`; `cargo test -p ai-agent-core --features scheduler-lab-os-keyring --lib`. No acceso real a keyring, generación de claves, ejecución física ni compilación acreditada.
+
+F16 cgroup Linux (ADR-108): tres pruebas escritas no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib linux_fence`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch`. No cgroup creado, proceso ejecutado, prueba física, compilación ni lockfile acreditados.
