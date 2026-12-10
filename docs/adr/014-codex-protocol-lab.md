@@ -15,3 +15,5 @@ F12 de producto y controles de F01/F05/F06/F07 necesarios; verificar release ofi
 Ampliación F13: logout oficial en child exclusivo separado tras revocación durable, sin parámetros ni refresh; ACK vacío no terminal, readback sin cuenta/identidad y evidencia de salida independiente antes de cerrar claim LoggingOut. No se afirma revocación global ni integración de registry/daemon. Ver `docs/evidence/f13-codex-native-logout/closure.md`.
 
 Ampliación F13: revisión fresca externa obligatoria para pinned polling; señales de auth/limit tipadas y correlacionadas cercan lease e invalidan cuota sin convertir snapshots en revocación. Process solicita terminación del hijo directo; reap, journal fence y revisión de efectos quedan bajo host. Ver `docs/evidence/f13-codex-active-auth/closure.md`.
+
+Ampliación F13: lectura de cuotas oficial ligada al hilo revisado, snapshot completo sin sumar vista histórica y multi-bucket; sparse invalida, ordinaryUsageAllowed/credits/spend son observaciones no autorización. Sin reset credit redemption ni reserve fallback.

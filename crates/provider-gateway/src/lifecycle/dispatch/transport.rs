@@ -52,6 +52,7 @@ pub enum Decoded {
     Resolved { thread: codex::NativeThreadRef, request: RequestId },
     TokenUsage { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, snapshot: crate::telemetry::TokenSnapshot },
     RateLimits(crate::telemetry::QuotaSnapshot),
+    CodexQuota(codex::wire_v2::quota::Snapshot),
     TurnStarted { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef },
     Terminal {
         thread: codex::NativeThreadRef,
@@ -70,6 +71,7 @@ pub struct Transport {
     auth_fault: Option<codex::wire_v2::auth_events::Fault>,
     approvals: Gate,
     telemetry: crate::telemetry::Ledger,
+    codex_quota: Option<codex::wire_v2::quota::Snapshot>,
     thread_plan: Option<codex::wire_v2::threads::Plan>,
     verified_thread: Option<codex::wire_v2::threads::Verified>,
     stream: codex::wire_v2::events::Tracker,
@@ -78,7 +80,7 @@ pub struct Transport {
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None, stream: Default::default(), history: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -126,6 +128,10 @@ impl Transport {
     pub fn authentication_fault(&self) -> Option<codex::wire_v2::auth_events::Fault> { self.auth_fault }
     pub fn approval_unresolved(&self) -> bool { self.approvals.unresolved() }
     pub fn telemetry(&self) -> &crate::telemetry::Ledger { &self.telemetry }
+    pub fn codex_quota(&self, now: u64) -> Option<&codex::wire_v2::quota::Snapshot> {
+        if self.failed { return None; }
+        self.codex_quota.as_ref().filter(|q| q.fresh(now))
+    }
 
     fn healthy(&self) -> Result<(), Error> {
         if self.failed { Err(Error::Closed) } else { Ok(()) }
@@ -133,6 +139,7 @@ impl Transport {
     fn poison(&mut self, pool: &mut Pool) {
         self.failed = true;
         self.telemetry.invalidate_quota();
+        self.codex_quota = None;
         self.thread_plan = None;
         self.verified_thread = None;
         self.history = None;
@@ -167,6 +174,13 @@ impl Transport {
     ) -> Result<codex::Ticket, Error> {
         self.healthy()?;
         if self.approvals.unresolved() || operation == codex::Operation::CompactContext { return Err(Error::Unsupported); }
+        if operation == codex::Operation::RateLimits {
+            let proof = self.verified_native(pool, now, account, negotiated, policy)?;
+            let expected = codex::wire_v2::requests::rate_limits(proof.wire_id())?;
+            if params.as_ref() != Some(&expected) { return Err(Error::Unsupported); }
+            self.telemetry.invalidate_quota();
+            self.codex_quota = None;
+        }
         let limit = self.frame_limit;
         let result = self.dispatch.send(pool, now, operation, account, negotiated, policy,
             |ticket| Self::write_frame(writer, limit, ticket.operation().method(), Some(ticket.id()), params));
@@ -212,6 +226,7 @@ impl Transport {
         let dispatch = &mut self.dispatch;
         let approvals = &mut self.approvals;
         let telemetry = &mut self.telemetry;
+        let codex_quota = &mut self.codex_quota;
         let thread_plan = &mut self.thread_plan;
         let verified_thread = &mut self.verified_thread;
         let stream = &mut self.stream;
@@ -255,16 +270,26 @@ impl Transport {
                         *verified_thread = Some(proof);
                         *thread_plan = None;
                     },
+                    (codex::Incoming::Success(_), Decoded::CodexQuota(snapshot))
+                        if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::RateLimits) => {
+                        let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
+                        telemetry.accept_quota(now, w.review.native_identity, snapshot.projection().clone())
+                            .map_err(|_| Error::Correlation)?;
+                        dispatch.reply(pool, now, connection, envelope, codex::Reply::Read)?;
+                        *codex_quota = Some(snapshot);
+                    },
                     (codex::Incoming::Success(_), Decoded::RateLimits(snapshot))
                         if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::RateLimits) => {
                         let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
                         telemetry.accept_quota(now, w.review.native_identity, snapshot).map_err(|_| Error::Correlation)?;
+                        *codex_quota = None;
                         dispatch.reply(pool, now, connection, envelope, codex::Reply::Read)?;
                     },
                     (codex::Incoming::Success(_) | codex::Incoming::ErrorReply(_), Decoded::Reply(reply)) => {
                         if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::RateLimits) {
                             if !matches!(&reply, codex::Reply::Error(_)) { return Err(Error::Decode); }
                             telemetry.invalidate_quota();
+                            *codex_quota = None;
                         }
                         if dispatch.pending().is_some_and(|t| matches!(t.operation(), codex::Operation::HistoryTurns | codex::Operation::HistoryItems)) {
                             return Err(Error::Correlation);
@@ -335,6 +360,7 @@ impl Transport {
                     (codex::Incoming::Notification(codex::Method::RateLimitsUpdated), Decoded::RateLimits(snapshot)) => {
                         let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
                         telemetry.accept_quota(now, w.review.native_identity, snapshot).map_err(|_| Error::Correlation)?;
+                        *codex_quota = None;
                     },
                     (codex::Incoming::Notification(codex::Method::TurnStarted),
                         Decoded::TurnStarted { thread, turn }) => {

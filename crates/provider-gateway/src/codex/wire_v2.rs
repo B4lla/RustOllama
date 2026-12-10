@@ -11,6 +11,7 @@ pub mod compact;
 pub mod auth;
 pub mod logout;
 pub mod auth_events;
+pub mod quota;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -50,6 +51,7 @@ pub trait Host {
     fn telemetry_evidence(&mut self, method: Method) -> Result<EvidenceId, Error>;
     /// Explicit validation of backend account/routing outside wire payload.
     fn quota_identity_verified(&mut self, identity: Digest, wire_account: Option<&str>) -> bool;
+    fn quota_read_evidence(&mut self) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Independent effective configuration/ownership review, not a wire assertion.
     fn verify_thread(&mut self, _review: &threads::Review, _view: threads::View<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Reverse mapping is checked again by the forward mapper before dispatch.
@@ -231,6 +233,9 @@ impl Decoder {
                     scope: b.selection().scope.clone(), revision: b.revision().clone(),
                     native_identity: identity, billing: b.billing(), observed_ms: now, expires_ms,
                     evidence: e, complete: false, windows: vec![] }))
+            },
+            Incoming::Success(_) if operation == Some(Operation::RateLimits) => {
+                quota::decode(line, binding, identity, now, host).map(Decoded::CodexQuota)
             },
             Incoming::Success(_) if operation == Some(Operation::StartTurn) => {
                 let v: TurnResponse = body(line, false)?;

@@ -384,6 +384,20 @@ impl Process {
             Some(params), timeout_ms, clock).await
     }
 
+    /// One explicit usage read for the loaded thread; no automatic polling.
+    pub async fn read_quota_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
+        let params = codex::wire_v2::requests::rate_limits(proof.wire_id())?;
+        self.send(pool, transport, codex::Operation::RateLimits, account, negotiated, policy,
+            Some(params), timeout_ms, clock).await
+    }
+
     /// Send the next history page request; callers poll_pinned for the reply.
     /// No background pagination, replay, or implicit user message.
     pub async fn read_history_page_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,

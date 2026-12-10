@@ -41,6 +41,18 @@ struct AccountRead { refresh_token: bool }
 pub fn account_read() -> Result<Map<String, Value>, Error> {
     map(AccountRead { refresh_token: false })
 }
+/// Read only the reviewed loaded thread's provider. No reserve fallback.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimits<'a> {
+    thread_id: &'a str,
+    exclude_reset_credit_details: bool,
+    supports_luna_reserve: bool,
+}
+pub fn rate_limits(thread_id: &str) -> Result<Map<String, Value>, Error> {
+    checked_id(thread_id)?;
+    map(RateLimits { thread_id, exclude_reset_credit_details: true, supports_luna_reserve: false })
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelList { limit: u16, include_hidden: bool }
@@ -91,6 +103,15 @@ mod tests {
         assert_eq!(m["includeHidden"], false);
         assert!(!m.contains_key("modelProvider"));
         assert!(!m.contains_key("cursor"));
+    }
+    #[test]
+    fn quota_read_has_no_reserve_fallback() {
+        let v = rate_limits("native-thread").unwrap();
+        assert_eq!(v["threadId"], "native-thread");
+        assert_eq!(v["excludeResetCreditDetails"], true);
+        assert_eq!(v["supportsLunaReserve"], false);
+        assert_eq!(v.len(), 3);
+        assert!(rate_limits("").is_err());
     }
     #[test]
     fn literal_text_is_escaped_without_granting_extra_parameters() {
