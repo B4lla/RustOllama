@@ -601,3 +601,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 
 - Selección y fijación de release Poppler/pdftotext, licencia/distribución por OS, aislamiento de proceso real, staging y pruebas adversarias; el adaptador manual candidato no autoriza entradas no confiables. No se resuelve por suposición D68/D73.
 - D71/D72: política de búsqueda a través de fronteras de fragmentos, visualización de columna Unicode, namespace reservado y mapeo durable por página/derivado; preservar columnas de byte hasta integrar editor. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+### F09 FTS5 — implementación candidata
+
+- D69–D71: DB dedicada por scope, caché reconstruible opt-in con contenido textual. No aprobar almacenamiento sensible hasta resolver cifrado/ACL, cuotas físicas, retención y eliminación de remanentes FTS/WAL. Integrar CAS y revisiones de PR #1 sin duplicar esquema autoritativo. Ranking de subconjunto estable hasta disponer de BM25 aislado por corpus autorizado. Ver `docs/evidence/f09-fts-index/closure.md`.

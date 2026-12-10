@@ -37,7 +37,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn valid(self) -> bool {
+    pub(super) fn valid(self) -> bool {
         self.chunk_bytes > 0
             && self.chunk_bytes <= self.source_bytes
             && self.source_bytes <= self.index_bytes
@@ -141,7 +141,7 @@ pub struct QueryBudget {
 }
 
 impl QueryBudget {
-    fn validate(self, limits: Limits) -> Result<(), Error> {
+    pub(super) fn validate(self, limits: Limits) -> Result<(), Error> {
         if self.bytes == 0
             || self.bytes > limits.index_bytes
             || self.chunks == 0
@@ -547,7 +547,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> + '_ {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty())
 }
 
-fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize, mode: Chunking) -> Result<Vec<ChunkRef>, Error> {
+pub(super) fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize, mode: Chunking) -> Result<Vec<ChunkRef>, Error> {
     let mut chunks = Vec::new();
     let (mut start, mut end, mut first, mut count, mut last_len) = (0, 0, 1, 0, 0);
     for line in text.split_inclusive('\n') {

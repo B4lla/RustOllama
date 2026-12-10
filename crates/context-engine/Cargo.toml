@@ -7,15 +7,21 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+fts-lab = ["dep:sqlx"]
 image-lab = ["dep:image"]
 document-lab = ["dep:ai-terminal", "dep:ai-tool-broker"]
 
 [dependencies]
 ai-domain = { path = "../domain" }
 sha2.workspace = true
+sqlx = { workspace = true, optional = true }
 ai-terminal = { path = "../terminal", optional = true }
 ai-tool-broker = { path = "../tool-broker", optional = true }
 image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

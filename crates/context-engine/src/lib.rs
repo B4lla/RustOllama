@@ -9,6 +9,8 @@ pub mod policy;
 pub mod retrieval;
 pub mod text_attachments;
 pub mod document_attachments;
+#[cfg(feature = "fts-lab")]
+pub mod persistent_retrieval;
 #[cfg(feature = "document-lab")]
 pub mod pdf_extractor;
 #[cfg(feature = "image-lab")]
