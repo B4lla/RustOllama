@@ -112,3 +112,12 @@ corrupción, crash/reopen sin Start y ausencia exacta. La comparación física
 contra baseline local, el arranque supervisado de llama.cpp, enlace seguro
 e identidad/recursos reales siguen pendientes. Ver
 [decisión F20](adr/f20-durable-rpc-coordination.md).
+
+## F20/F20a — ruta de ejecución de dos hosts
+
+El perfil opt-in [rpc-lab-runner](rpc-two-host-lab.md) ejecuta un worker
+GGML y un llama-server revisados, con transporte SSH de host fijado, gate
+de capas observadas, generación acotada y comparación local. Puede gestionar
+el worker desde la sesión autenticada y exigir su recibo de cierre. No
+habilita el runtime en producto ni sustituye los gates de identidad, reservas,
+durabilidad, telemetría y hardware descritos arriba.

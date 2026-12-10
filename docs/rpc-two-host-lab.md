@@ -1,0 +1,148 @@
+# F20/F20a: ejecución de inferencia por capas en dos hosts
+
+**Perfil de laboratorio Unix, desactivado por defecto.** El runner usa el
+cliente OpenSSH instalado y revisado, no abre un listener de red propio.
+GGML RPC en claro permanece en loopback en ambos hosts. El upstream considera
+el protocolo experimental y no apto para redes abiertas ni entornos sensibles.
+Usar máquinas o namespaces de laboratorio aislados, no un host multiusuario
+con clientes locales no confiables. No usa el emisor mTLS de un solo stream:
+el runtime fijado puede abrir más de una conexión TCP durante inicialización.
+
+## Entradas del operador, no generadas por la aplicación
+
+- Construir y revisar ambos binarios a partir de llama.cpp
+  [v1.1.1, commit 1579b02545274244eb159d204218d8dfab37baf0](https://github.com/ggml-org/llama.cpp/commit/1579b02545274244eb159d204218d8dfab37baf0),
+  con `GGML_RPC=ON` en ambos equipos. Para la primera prueba CPU+CPU, no
+  habilitar aceleradores. Para CUDA en el coordinador, revisar build y drivers.
+  Los hashes se generan tras cada build bajo control del operador; un hash comprueba
+  bytes, no demuestra procedencia. No descarga binarios, modelos ni claves.
+- Instalar `llama-probe` con `rpc-lab-runner` en ambos hosts y provisionar un
+  archivo `known_hosts` revisado y una identidad SSH dedicada. No se acepta
+  una clave de host nueva, agente ni contraseña interactiva. El usuario SSH no
+  debe ser root. Restringirlo a la orden de este worker y el reenvío al único
+  destino loopback autorizado. Revisar firewall y aislamiento de loopback,
+  incluyendo que el puerto GGML no sea accesible desde LAN. El programa no
+  crea cuentas, claves, reglas de red ni permisos.
+- Directorios privados Unix 0700 y manifiestos 0600; rutas absolutas y
+  bajo control del operador. Los directorios padre, los archivos, la aislación
+  de la cuenta y la disposición de puertos son responsabilidad del operador.
+  No usar directorios mutables por otros usuarios. No se certifica contención
+  de procesos descendientes ni Windows.
+- Modelos GGUF de prueba locales sin datos sensibles: un hash idéntico
+  para la referencia y el flujo distribuido. Revisar el número de capas
+  repetidas y escoger un corte intermedio. El runner no interpreta porcentajes
+  de offload como colocación observada.
+
+## Manifiesto del worker
+
+```json
+{
+  "source_commit": "1579b02545274244eb159d204218d8dfab37baf0",
+  "rpc_server": {"path": "/opt/llama/bin/ggml-rpc-server", "sha256": "<sha256-del-binario-worker>"},
+  "private_dir": "/srv/rust-ai/rpc-worker",
+  "worker_port": 50052,
+  "device": "CPU",
+  "threads": 4,
+  "startup_seconds": 30,
+  "lifetime_seconds": 900
+}
+```
+
+Por defecto, el ejemplo siguiente usa worker gestionado: el reenvío SSH lleva
+una orden fija con dos rutas de configuración, sin argumentos libres. El worker
+anuncia readiness por stdout de esa sesión y al recibir EOF detiene y espera
+su hijo directo. Para administrar el worker manualmente, omitir
+`managed_worker` y lanzarlo en el remoto:
+
+```sh
+llama-probe rpc-worker /srv/rust-ai/worker.json --confirm-isolated-lab
+```
+
+## Manifiesto del coordinador
+
+```json
+{
+  "source_commit": "1579b02545274244eb159d204218d8dfab37baf0",
+  "llama_server": {"path": "/opt/llama/bin/llama-server", "sha256": "<sha256-del-binario-coordinador>"},
+  "model": {"path": "/srv/models/probe.gguf", "sha256": "<sha256-del-gguf>"},
+  "private_dir": "/srv/rust-ai/rpc-coordinator",
+  "ssh": {
+    "client": {"path": "/usr/bin/ssh", "sha256": "<sha256-de-openssh>"},
+    "known_hosts": "/srv/rust-ai/known_hosts",
+    "identity": "/srv/rust-ai/id_worker",
+    "host": "192.168.10.20",
+    "user": "rpc_worker",
+    "ssh_port": 22,
+    "forward_port": 15052,
+    "worker_port": 50052,
+    "managed_worker": {
+      "launcher": "/opt/rust-ai/llama-probe",
+      "manifest": "/srv/rust-ai/worker.json"
+    }
+  },
+  "server_port": 18080,
+  "local_device": "CPU",
+  "repeating_layers": 24,
+  "local_layers": 12,
+  "context": 2048,
+  "max_output": 128,
+  "threads": 4,
+  "startup_seconds": 120,
+  "generation_seconds": 120
+}
+```
+
+Sustituir los hashes de ejemplo por SHA-256 Hex válidos y las rutas, IP y
+número de capas por valores revisados. El coordinador acepta perfil CPU o
+`CUDA<n>`; el worker ofrece exactamente un dispositivo por nombre.
+No se añade caché RPC ni RDMA. No se envían credenciales en argumentos de
+generación; se usa una clave efímera local para el servidor HTTP.
+
+## Ejecución y diagnóstico
+
+Primero conciliar `Cargo.lock` con el workspace. Después:
+
+```sh
+cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-lab-runner --bin llama-probe
+cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-lab-runner --test rpc_layer_trace
+cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-lab-runner --lib rpc_payload_proxy
+cargo +1.85.1 build --locked -p ai-runtime-llamacpp --features rpc-lab-runner --bin llama-probe
+llama-probe rpc-chat /srv/rust-ai/coordinator.json --confirm-isolated-lab < prompt.txt
+llama-probe rpc-compare /srv/rust-ai/coordinator.json --confirm-isolated-lab < prompt.txt
+```
+
+`rpc-chat` inicia primero el forward exacto y el worker si es gestionado.
+Luego inicia el servidor local con `--rpc`, comprueba el rechazo sin clave
+y exige la traza real de todas las capas repetidas y de la salida. Si el
+placement no coincide, no envía el prompt. La aplicación no publica la respuesta
+en stdout hasta recibir SSE completa y limpiar ambos hijos locales. En modo
+gestionado, exige además el recibo remoto de espera del hijo directo. Si
+ese recibo no llega, informa limpieza no confirmada; no reintenta ni afirma
+liberación física. En modo manual, detener el worker por separado. Los mensajes
+de runtime en bruto se descartan; los diagnósticos son acotados.
+
+El coordinador registra el payload que atraviesa su proxy loopback en ambas
+direcciones, en carga y en la ventana conjunta de generación. La salida se
+retiene si falta tráfico en una dirección. Hay límite de conexiones, buffers y
+bytes; la razón exacta bytes/token usa tokens de completado reportados o N/D
+si el runtime no los suministra. No son bytes de cable ni excluyen overhead de
+GGML; no separan prefill/decode ni atribuyen tráfico a tensores específicos.
+
+`rpc-compare` corre primero una referencia local sin RPC (puede fallar si el
+modelo no cabe localmente). Reutiliza el mismo GGUF, prompt, presupuesto,
+semilla y temperatura 0. Compara texto exacto con independencia de cómo se
+partieron los chunks SSE; muestra tiempos de generación y tokens reportados
+si existen. **No acredita paridad numérica, latencia por fase, hardware ni
+seguridad de producción.** La traza de asignación tampoco demuestra por sí
+sola que se ejecutaron todos los operadores en el dispositivo anunciado.
+
+## Separación de capas
+
+La entrada requiere aprobación explícita. No se llama desde daemon, agente ni
+UI, ni publica un servicio accesible en la red. Este camino usa la identidad
+SSH del operador, no sustituye el plano de control F19 ni genera recibos del
+journal F20. Restan cablear esa autoridad duradera y reservas, medición física
+de bytes/token, casos de caída bajo carga y ACL/contención Windows. Para cerrar
+la aceptación de producto: dos equipos físicos aislados, evidencias de
+placement y transferencia real, contraste local/cliente, cleanup y matriz
+CPU+CPU, CUDA+CPU y Arc sólo con soporte medido.

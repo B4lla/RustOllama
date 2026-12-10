@@ -90,6 +90,12 @@ Enumeración de placements estimados contiguos con costes por capa, pools físic
 
 Fuente C++17 opt-in de enumeración CPU/GPU/NPU e inferencia grafo sintético/IR estático f32, medición por repetición y comprobación de dispositivo efectivo, lector OVP1 y CLI Rust: escritos, no compilados ni ejecutados. Sin SDK fijado, identidad física, adapter de producto, calidad o reserva/limpieza real.
 
+## F20/F20a — Ejecución de dos hosts (laboratorio)
+
+Perfil Unix opt-in con worker loopback, reenvío OpenSSH autenticado, gate de capas,
+decodificación SSE acotada, medición de payload, cierre y comparación local. Código escrito;
+compilación, ejecución física y conexión al producto no verificadas.
+
 ## F20 — Coordinación durable experimental
 
 `rpc-journal` integra lifecycle conjunto, commit previo al despacho, stop en

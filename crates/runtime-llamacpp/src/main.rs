@@ -16,6 +16,9 @@ use std::{
 };
 use tokio::{process::{Child, Command}, time::{sleep, timeout}};
 
+#[cfg(feature = "rpc-lab-runner")]
+mod distributed_probe;
+
 const ALIAS: &str = "lab-local";
 const HELP: &str = "llama-probe chat <trusted-llama-server> <trusted-gguf> <private-dir> <cpu|cuda> <port> <context> <max-output> <threads> <gpu-layers> <startup-seconds> <generation-seconds> < prompt.txt\n\nLaboratory only. Inspect the pinned runtime and model first. Backend requested is not proof of actual placement. No daemon or production API. JSONL events on stdout. Timings on stderr.\n";
 
@@ -148,12 +151,20 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
     }
 }
 
-async fn generate(client: &Client, base: &str, key: &str, config: &Config, prompt: &str, load_ms: u128) -> io::Result<()> {
+async fn generate(
+    client: &Client, base: &str, key: &str, config: &Config, prompt: &str,
+    load_ms: u128, deterministic: bool, output: &mut impl Write,
+) -> io::Result<()> {
     let started = Instant::now();
+    let mut request = json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
+        "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output});
+    if deterministic {
+        request["temperature"] = json!(0);
+        request["seed"] = json!(0);
+    }
     let mut response = client.post(format!("{base}/v1/chat/completions"))
         .bearer_auth(key)
-        .json(&json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
-            "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output}))
+        .json(&request)
         .send().await.map_err(|_| failure("chat transport failed"))?;
     if !response.status().is_success() {
         return Err(failure("runtime rejected chat request"));
@@ -165,7 +176,6 @@ async fn generate(client: &Client, base: &str, key: &str, config: &Config, promp
     let mut decoder = Decoder::default();
     let mut first_text_ms = None;
     let mut usage: Option<ReportedUsage> = None;
-    let mut output = io::stdout();
     while let Some(chunk) = response.chunk().await.map_err(|_| failure("stream transport interrupted"))? {
         decoder.push(&chunk, |event| {
             match &event {
@@ -174,7 +184,7 @@ async fn generate(client: &Client, base: &str, key: &str, config: &Config, promp
                 _ => {}
             }
             // JSONL escapes terminal control characters; no untrusted raw ANSI output.
-            serde_json::to_writer(&mut output, &event).map_err(io::Error::other)?;
+            serde_json::to_writer(&mut *output, &event).map_err(io::Error::other)?;
             writeln!(output)?;
             output.flush()
         })?;
@@ -215,7 +225,7 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
             timeout(config.profile.startup_deadline, ready(&mut child, &client, &base, &key)).await
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
-            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt, load_ms)).await
+            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt, load_ms, false, &mut io::stdout())).await
                 .map_err(|_| failure("generation deadline exceeded"))?
         } => result,
     };
@@ -230,8 +240,20 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(feature = "rpc-lab-runner")]
+    if let Some(result) = distributed_probe::entry(&args).await {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("llama-probe distributed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
         print!("{HELP}");
+        #[cfg(feature = "rpc-lab-runner")]
+        println!("{}", distributed_probe::HELP);
         return ExitCode::SUCCESS;
     }
     let result = async {

@@ -10,6 +10,7 @@ license.workspace = true
 default = []
 rpc-mtls = ["dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 arc-lab = ["dep:sha2"]
+rpc-lab-runner = ["dep:serde", "dep:sha2"]
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 
 [dependencies]

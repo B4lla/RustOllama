@@ -16,3 +16,9 @@ pub mod arc_probe;
 
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;
+
+#[cfg(feature = "rpc-lab-runner")]
+pub mod rpc_layer_trace;
+
+#[cfg(feature = "rpc-lab-runner")]
+pub mod rpc_payload_proxy;

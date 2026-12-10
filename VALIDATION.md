@@ -42,3 +42,7 @@ CMake/C++17 y parser Rust AGP1, launcher opt-in arc-lab con SHA-256 y límites. 
 ## F20 — Coordinador durable opt-in
 
 Nueve pruebas Rust escritas, no ejecutadas. Sin toolchain Cargo/Rust en el entorno y sin lockfile de producto validado. Cambios revisados estáticamente, manifiesto actualizado para los archivos afectados. Nuevas aristas opcionales a serde y fs2 del workspace y reutilización de sha2. No se inicia llama.cpp ni se valida hardware, red física, Windows o aptitud de producto. Ver `docs/distributed-inference-lab.md`.
+
+## F20/F20a — ejecución de dos hosts
+
+Perfil opt-in `rpc-lab-runner`. Doce pruebas Rust escritas, no ejecutadas; checkout no compilado, toolchain y lockfile aún pendientes. Contrato de CLI/trazas contrastado con el código fuente del commit upstream fijado y revisión estática del diff. No se descargaron binarios/modelos ni se iniciaron procesos de inferencia/SSH. Gates físicos y de producto abiertos. Ver `docs/rpc-two-host-lab.md`.
