@@ -47,6 +47,7 @@ struct Session {
     last_sequence:u64,
     confirmed:bool,
     disconnected:bool,
+    disconnect_failed:bool,
 }
 pub struct Control<H:Host>{
     dispatcher:Dispatcher<H>,
@@ -61,7 +62,8 @@ impl<H:Host> Control<H>{
     /// is mandatory for each daemon worker; old keys cannot adopt a session.
     pub fn new(dispatcher:Dispatcher<H>,epoch:EpochId,now:u64)->Result<Self,Error>{
         let s=dispatcher.status();
-        if !s.durable||!s.terminal_required||(!dispatcher.can_reselect()&&!s.recovery_required){
+        if !s.durable||!s.terminal_required||dispatcher.active.is_some()||dispatcher.pending.is_some()||
+            (!dispatcher.can_reselect()&&!s.recovery_required){
             return Err(Error::Busy);
         }
         Ok(Self{dispatcher,epoch,next_serial:1,last_now:now,session:None,fault:false})
@@ -109,7 +111,7 @@ impl<H:Host> Control<H>{
         let key=SessionKey{epoch:self.epoch.clone(),serial:self.next_serial};
         self.next_serial=next;
         self.session=Some(Session{key:key.clone(),principal:p,ticket,last_sequence:0,
-            confirmed:false,disconnected:false});
+            confirmed:false,disconnected:false,disconnect_failed:false});
         Ok(key)
     }
     pub fn confirm(&mut self,p:&Principal,key:&SessionKey,sequence:u64,evidence:EvidenceId,now:u64)
@@ -125,9 +127,12 @@ impl<H:Host> Control<H>{
         let result=self.dispatcher.confirm(&ticket,evidence,now);
         // If dispatcher rejected a duplicate/foreign evidence before effect,
         // keep the review; otherwise retain an active ticket until release.
-        if self.dispatcher.can_reselect(){self.session=None;}
-        else if self.dispatcher.status().phase!=Phase::Idle||self.dispatcher.status().recovery_required{
+        if self.dispatcher.active.as_ref()==Some(&ticket){
             if let Some(s)=self.session.as_mut(){s.confirmed=true;}
+        }else if self.dispatcher.pending.as_ref()!=Some(&ticket){
+            // Recovery-only state is not an owned child. Do not retain a
+            // fabricated active session that would block privileged recovery.
+            self.session=None;
         }
         result.map_err(Error::from)
     }
@@ -155,12 +160,13 @@ impl<H:Host> Control<H>{
     }
     fn disconnect_internal(&mut self,now:u64)->Result<(),Error>{
         let Some(s)=self.session.as_mut() else{return Ok(());};
-        if s.disconnected{return Ok(());}
+        if s.disconnected{return if s.disconnect_failed{Err(Error::Dispatch(DispatchError::Supervisor(super::super::supervisor::Error::Uncertain)))}else{Ok(())};}
         s.disconnected=true;
-        let ticket=s.ticket.clone();
-        if s.confirmed{self.dispatcher.stop(&ticket,now)?;}
-        else{self.dispatcher.withdraw(&ticket)?;self.session=None;}
-        Ok(())
+        let ticket=s.ticket.clone();let confirmed=s.confirmed;
+        let result=if confirmed{self.dispatcher.stop(&ticket,now)}else{self.dispatcher.withdraw(&ticket)};
+        if result.is_err(){if let Some(s)=self.session.as_mut(){s.disconnect_failed=true;}}
+        else if !confirmed{self.session=None;}
+        result.map_err(Error::from)
     }
     /// Trusted IPC owner calls once when the authenticated connection drops.
     /// No reconnect/adoption; the daemon continues polling cleanup privately.
