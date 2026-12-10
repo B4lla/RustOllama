@@ -7,6 +7,7 @@ pub mod requests;
 pub mod threads;
 pub mod events;
 pub mod history;
+pub mod compact;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};

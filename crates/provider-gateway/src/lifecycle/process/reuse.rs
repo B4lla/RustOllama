@@ -28,15 +28,15 @@ pub struct Review {
     pub effective_configuration_verified: bool,
 }
 pub(super) struct Parked {
-    previous: Lease,
-    session: codex::Session,
-    segment: Segment,
-    mapping: NativeRef,
-    terminal: Observation,
-    checkpoint_evidence: EvidenceId,
+    pub(super) previous: Lease,
+    pub(super) session: codex::Session,
+    pub(super) segment: Segment,
+    pub(super) mapping: NativeRef,
+    pub(super) terminal: Observation,
+    pub(super) checkpoint_evidence: EvidenceId,
 }
 impl Parked {
-    fn check(&self, now: u64, lease: &Lease, review: &Review) -> Result<(), Error> {
+    pub(super) fn check(&self, now: u64, lease: &Lease, review: &Review) -> Result<(), Error> {
         if review.previous != self.previous || &review.next != lease
             || lease.worker != self.previous.worker || lease.run == self.previous.run
             || &review.connection != self.session.connection()
@@ -62,7 +62,7 @@ impl Parked {
 }
 /// Quarantine only the exact old idle worker or exact new admitted lease.
 /// Never touch another worker or a successor run after a stale call.
-fn quarantine_exact(pool: &mut Pool, lease: &Lease) {
+pub(super) fn quarantine_exact(pool: &mut Pool, lease: &Lease) {
     if let Ok(w) = pool.worker_mut(lease.worker) {
         if (matches!(&w.state, State::Running(current) if current == lease)
             || matches!(&w.state, State::Idle { .. }) && w.last_run == lease.run)

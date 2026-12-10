@@ -4,6 +4,7 @@
 //! The caller owns the trusted clock, lifecycle serialization and process tree.
 pub mod bootstrap;
 pub mod reuse;
+pub mod compact;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated};

@@ -132,7 +132,7 @@ impl Transport {
         params: Option<Map<String, Value>>, writer: &mut impl Write,
     ) -> Result<codex::Ticket, Error> {
         self.healthy()?;
-        if self.approvals.unresolved() { return Err(Error::Unsupported); }
+        if self.approvals.unresolved() || operation == codex::Operation::CompactContext { return Err(Error::Unsupported); }
         let limit = self.frame_limit;
         let result = self.dispatch.send(pool, now, operation, account, negotiated, policy,
             |ticket| Self::write_frame(writer, limit, ticket.operation().method(), Some(ticket.id()), params));
