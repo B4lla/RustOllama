@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
+
 - **F00a UI, auditoría sin ejecución:** decimotercer panel, timeline sintético de 12 eventos/2 runs, filtros/búsqueda/paginación, detalle y copia de metadatos acotada. 7 tests escritos, 207 acumulados sin ejecutar; sin registro persistente ni telemetría real. Ver `apps/ui-spike/README.md`.
 
 - **F00a UI, componentes compartidos sin ejecución:** 13 barras de panel consolidadas en una proyección activa con estado/estilo común y acciones exactas opcionales, conservando editores especializados. 5 tests escritos, 283 acumulados no ejecutados. Sin nuevo panel ni dependencias. Ver `apps/ui-spike/README.md`.
@@ -76,7 +78,7 @@
 
 ## Cómo probar
 
-Requiere Rust/rustup, linker C (MSVC Build Tools y Windows SDK en Windows) y dependencias de compilación de SQLite incluidas por SQLx según resolución. El pin es candidato. No hay Cargo.lock vigente: generar con Cargo y revisar versiones, features, licencias y MSRV antes de versionarlo. El anterior se conserva como referencia en `docs/evidence/f00/Cargo.lock.reference`.
+Requiere Rust 1.85.1, compilador C y enlazador. En Windows x64 se necesitan MSVC Build Tools con el componente C++ x64 y Windows SDK. Usar el `Cargo.lock` del repositorio con `--locked`. La revisión inicial de la resolución figura en ADR-044 y el estado de compilación en `VALIDATION.md`. El lockfile histórico se conserva en `docs/evidence/f00/Cargo.lock.reference`.
 
 ```sh
 rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy
