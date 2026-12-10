@@ -53,7 +53,7 @@ pub struct Catalog{
 fn hash(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn label(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s!="."&&s!=".."&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))}
 fn text(s:&str,n:usize)->bool{!s.trim().is_empty()&&s.len()<=n&&!s.chars().any(char::is_control)}
-fn url(s:&str)->bool{
+pub(super) fn url(s:&str)->bool{
     if s.len()>512{return false;}
     let Some(rest)=s.strip_prefix("https://")else{return false;};
     let (host,path)=rest.split_once('/').unwrap_or((rest,""));
@@ -218,6 +218,15 @@ impl Catalog{
             if m.favorite||!m.tags.is_empty(){marks.insert(m.key,Mark{digest:m.digest,favorite:m.favorite,tags:m.tags});}
         }
         let rev=self.bump(now)?;self.marks=marks;Ok((rev,ignored))
+    }
+    /// An exact fresh catalog record and separately reviewed artifact URL.
+    /// No default source inference, publisher proof or permission by hash.
+    pub fn download_spec(&self,owner:Hash,expected:u64,key:&Key,digest:Hash,url:&str,provenance:Hash,now:u64,confirmed:bool)->Result<crate::download::Spec,Error>{
+        self.check(owner,expected,now)?;
+        if now>=self.expires{return Err(Error::Expired);}
+        let(e,d)=self.entries.get(key).ok_or(Error::Missing)?;
+        if *d!=digest{return Err(Error::Stale);}
+        crate::download::Spec::new(owner,e.clone(),*d,url,provenance,confirmed).map_err(|_|Error::Denied)
     }
     /// Explicit local verification of exact candidate manifest+blob. Full
     /// hashing is expensive and never invoked by browse. Caller must hold

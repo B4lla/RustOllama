@@ -2,6 +2,9 @@
 //! writer, no runtime consumers, no downloads or destructive garbage collection.
 pub mod compatibility;
 pub mod marketplace;
+pub mod download;
+#[cfg(feature="download-http-lab")]
+pub mod download_http;
 
 use ai_gguf_format::Metadata;
 use fs2::FileExt;

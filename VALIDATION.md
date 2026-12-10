@@ -58,3 +58,7 @@ Cuatro pruebas escritas, no ejecutadas. Well-known resource/issuer y GET HTTPS o
 ## F17 MCP legacy
 
 Cinco pruebas escritas, no ejecutadas. Handshake explícito 2025 y transporte restringido tools/list JSON/SSE; sin invocación, cierre remoto ni GET SSE histórico. Ver `docs/evidence/f17-mcp-legacy/closure.md`.
+
+## F03/F17 descarga reanudable
+
+Cuatro pruebas escritas, no ejecutadas. Ranges/checkpoint/CAS y HTTPS opt-in; sin descarga real ni GC de blobs. Ver `docs/evidence/f17-model-download/closure.md`.

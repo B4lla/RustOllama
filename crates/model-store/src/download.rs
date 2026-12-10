@@ -1,0 +1,185 @@
+//! F03/F17 bounded resumable model acquisition in the existing private CAS.
+//! One cooperating Store writer; no runtime activation or destructive blob GC.
+//! Trusted host authenticates the owner, catalog provenance and approvals.
+use super::{Store,Limits,Imported,marketplace::{Entry,Hash},Error as StoreError};
+use serde::{Deserialize,Serialize};
+use sha2::{Sha256,Digest};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom,BufReader},path::{Path,PathBuf}};
+use tempfile::NamedTempFile;
+pub const MAX_RANGE:u64=8*1024*1024;
+const MAX_JOBS:usize=64;
+#[derive(Debug)]
+pub enum Error{Invalid,Denied,Stale,Integrity,Capacity,Incomplete,Cancelled,Io(std::io::Error),Store(StoreError)}
+impl From<std::io::Error> for Error{fn from(e:std::io::Error)->Self{Self::Io(e)}}
+impl From<StoreError> for Error{fn from(e:StoreError)->Self{Self::Store(e)}}
+type Result<T>=std::result::Result<T,Error>;
+fn hex(h:Hash)->String{h.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+fn hash(b:&[u8])->Hash{Sha256::digest(b).into()}
+fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
+fn etag_valid(s:&str)->bool{
+    s.len()>=2&&s.len()<=256&&s.starts_with('"')&&s.ends_with('"')&&s[1..s.len()-1].bytes().all(|b|b==0x21||(0x23..=0x7e).contains(&b))
+}
+/// Exact fresh catalog entry, direct HTTPS artifact and reviewed provenance.
+/// No credentials, query strings, redirect endpoints or mutable URL aliases
+/// are inferred from the catalog homepage.
+pub struct Spec{owner:Hash,entry:Entry,entry_digest:Hash,url:String,id:String}
+impl Spec{
+    pub(crate) fn new(owner:Hash,entry:Entry,entry_digest:Hash,url:&str,provenance:Hash,confirmed:bool)->Result<Self>{
+        if !confirmed||owner==[0;32]||provenance==[0;32]||entry_digest==[0;32]{return Err(Error::Denied);}
+        if !super::marketplace::url(url)||!url.strip_prefix("https://").is_some_and(|s|s.split_once('/').is_some_and(|(_,p)|!p.is_empty())){return Err(Error::Invalid);}
+        let mut h=Sha256::new();h.update(b"f17-model-download-v1");h.update(owner);h.update(entry_digest);h.update(provenance);field(&mut h,url.as_bytes());
+        Ok(Self{owner,entry,entry_digest,url:url.to_owned(),id:hex(h.finalize().into())})
+    }
+    pub fn id(&self)->&str{&self.id}
+    pub fn bytes(&self)->u64{self.entry.bytes}
+    pub fn owner(&self)->Hash{self.owner}
+    pub fn entry_digest(&self)->Hash{self.entry_digest}
+}
+#[derive(Debug,Clone,Copy)]
+pub struct Budget{pub reserved_bytes:u64,pub jobs:usize,pub chunk_bytes:u64}
+impl Budget{fn valid(self)->bool{self.reserved_bytes>0&&(1..=MAX_JOBS).contains(&self.jobs)&&(1..=MAX_RANGE).contains(&self.chunk_bytes)}}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint{version:u32,id:String,owner:Hash,total:u64,received:u64,prefix:Hash,etag:Option<String>}
+impl Checkpoint{
+    fn valid(&self)->bool{self.version==1&&super::id_valid(&self.id)&&self.owner!=[0;32]&&self.total>0&&self.received<=self.total
+        &&if self.received==0{self.etag.is_none()&&self.prefix==hash(b"")}else{self.etag.as_deref().is_some_and(etag_valid)}}
+}
+fn read_checkpoint(dir:&Path)->Result<Checkpoint>{
+    let c:Checkpoint=serde_json::from_slice(&super::read_record(&dir.join("checkpoint"))?).map_err(|_|Error::Integrity)?;
+    if !c.valid()||dir.file_name().and_then(|s|s.to_str())!=Some(c.id.as_str()){return Err(Error::Integrity);}Ok(c)
+}
+fn save(dir:&Path,c:&Checkpoint,create:bool)->Result<()>{
+    let mut f=NamedTempFile::new_in(dir)?;
+    f.write_all(&serde_json::to_vec(c).map_err(|_|Error::Integrity)?)?;
+    f.as_file().sync_all()?;
+    if create{super::publish(f,&dir.join("checkpoint"))?;}else{
+        let _=super::existing(&dir.join("checkpoint"))?;
+        f.persist(dir.join("checkpoint")).map_err(|e|Error::Io(e.error))?;
+        #[cfg(unix)]{File::open(dir)?.sync_all()?;}
+    }Ok(())
+}
+fn reserve(root:&Path,owner:Hash,spec:&Spec,b:Budget)->Result<()>{
+    let mut total=0u64;let mut jobs=0usize;let mut exists=false;
+    for item in fs::read_dir(root)?{
+        let item=item?;jobs+=1;if jobs>b.jobs{return Err(Error::Capacity);}
+        super::private_dir(&item.path())?;
+        let c=read_checkpoint(&item.path())?;
+        if c.owner!=owner{return Err(Error::Denied);}
+        if c.id==spec.id{exists=true;if c.total!=spec.bytes(){return Err(Error::Stale);}}
+        if let Some(m)=super::regular(&item.path().join("part"))?{
+            if m.len()>c.total||m.len()<c.received{return Err(Error::Integrity);}
+        }else if c.received!=0{return Err(Error::Integrity);}
+        total=total.checked_add(c.total).ok_or(Error::Capacity)?;
+    }
+    if !exists{jobs+=1;total=total.checked_add(spec.bytes()).ok_or(Error::Capacity)?;}
+    if jobs>b.jobs||total>b.reserved_bytes{return Err(Error::Capacity);}Ok(())
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Progress{pub received:u64,pub total:u64,pub checkpoint:Hash}
+/// Exact range request; ETag is private to the adapter and never logged.
+pub struct Range{job:String,url:String,owner:Hash,start:u64,end:u64,total:u64,etag:Option<String>,checkpoint:Hash}
+impl Range{
+    pub fn url(&self)->&str{&self.url}
+    pub fn start(&self)->u64{self.start}
+    pub fn end(&self)->u64{self.end}
+    pub fn bytes(&self)->u64{self.end-self.start+1}
+    pub fn fingerprint(&self)->Hash{
+        let mut h=Sha256::new();h.update(b"f17-model-range-v1");field(&mut h,self.job.as_bytes());h.update(self.owner);
+        field(&mut h,self.url.as_bytes());h.update(self.start.to_le_bytes());h.update(self.end.to_le_bytes());h.update(self.total.to_le_bytes());
+        h.update(self.checkpoint);if let Some(e)=&self.etag{h.update(hash(e.as_bytes()));}h.finalize().into()
+    }
+    pub(crate) fn etag(&self)->Option<&str>{self.etag.as_deref()}
+}
+pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool}
+impl<'a> Session<'a>{
+    /// Explicit resume under the existing exclusive Store lock. Rehash
+    /// checkpointed prefix once; truncate only uncommitted crash tail.
+    pub fn open(store:&'a mut Store,spec:Spec,budget:Budget,confirmed:bool,mut progress:impl FnMut(u64)->bool)->Result<Self>{
+        if !confirmed{return Err(Error::Denied);}
+        if !budget.valid()||spec.bytes()>budget.reserved_bytes{return Err(Error::Capacity);}
+        let root=store.root.join("downloads");super::ensure_dir(&root)?;
+        reserve(&root,spec.owner,&spec,budget)?;
+        let dir=root.join(&spec.id);
+        let c=if dir.exists(){super::private_dir(&dir)?;read_checkpoint(&dir)?}else{
+            super::ensure_dir(&dir)?;
+            let c=Checkpoint{version:1,id:spec.id.clone(),owner:spec.owner,total:spec.bytes(),received:0,prefix:hash(b""),etag:None};
+            save(&dir,&c,true)?;c
+        };
+        if c.owner!=spec.owner||c.total!=spec.bytes(){return Err(Error::Denied);}
+        let path=dir.join("part");
+        let mut options=OpenOptions::new();options.read(true).write(true);
+        if super::regular(&path)?.is_none(){if c.received!=0{return Err(Error::Integrity);}options.create_new(true);}
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+        let mut file=options.open(&path)?;
+        let size=file.metadata()?.len();
+        if size<c.received||size>c.total{return Err(Error::Integrity);}
+        let mut hasher=Sha256::new();let mut left=c.received;let mut buffer=[0;65536];
+        if !progress(0){return Err(Error::Cancelled);}
+        while left>0{
+            let n=left.min(buffer.len() as u64) as usize;file.read_exact(&mut buffer[..n])?;
+            hasher.update(&buffer[..n]);left-=n as u64;if !progress(c.received-left){return Err(Error::Cancelled);}
+        }
+        let prefix:Hash=hasher.clone().finalize().into();
+        if prefix!=c.prefix{return Err(Error::Integrity);}
+        if size>c.received{file.set_len(c.received)?;file.sync_all()?;}
+        #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
+        Ok(Self{store,spec,dir,c,hasher,budget,failed:false})
+    }
+    pub fn owner(&self)->Hash{self.spec.owner}
+    pub fn progress(&self)->Progress{Progress{received:self.c.received,total:self.c.total,checkpoint:self.c.prefix}}
+    pub fn next(&self)->Result<Range>{
+        if self.failed||self.c.received==self.c.total{return Err(Error::Incomplete);}
+        let n=(self.c.total-self.c.received).min(self.budget.chunk_bytes);
+        Ok(Range{job:self.spec.id.clone(),url:self.spec.url.clone(),owner:self.spec.owner,start:self.c.received,end:self.c.received+n-1,total:self.c.total,
+            etag:self.c.etag.clone(),checkpoint:self.c.prefix})
+    }
+    pub fn validate_range(&self,r:&Range)->Result<()>{if r.fingerprint()!=self.next()?.fingerprint(){return Err(Error::Stale);}Ok(())}
+    /// Strict single-part 206 response with exact Content-Range and strong
+    /// ETag. No append on 200, changed representation, truncation or replay.
+    pub fn append(&mut self,r:Range,status:u16,content_range:&str,etag:&str,body:&[u8],transport_verified:bool,confirmed:bool)->Result<Progress>{
+        if !transport_verified||!confirmed{return Err(Error::Denied);}
+        self.validate_range(&r)?;
+        if status!=206||content_range!=format!("bytes {}-{}/{}",r.start,r.end,r.total)||!etag_valid(etag)
+            ||r.etag.as_deref().is_some_and(|e|e!=etag)||body.len() as u64!=r.bytes(){return Err(Error::Integrity);}
+        if fs2::available_space(&self.dir)?<r.bytes(){return Err(Error::Capacity);}
+        let result=(||{
+            let path=self.dir.join("part");if super::existing(&path)?.len()!=self.c.received{return Err(Error::Integrity);}
+            let mut f=OpenOptions::new().append(true).open(path)?;f.write_all(body)?;f.sync_all()?;
+            let mut h=self.hasher.clone();h.update(body);let prefix=h.clone().finalize().into();
+            let next=Checkpoint{received:r.end+1,prefix,etag:Some(etag.into()),..self.c.clone()};
+            save(&self.dir,&next,false)?;self.c=next;self.hasher=h;Ok(self.progress())
+        })();
+        if result.is_err(){self.failed=true;}result
+    }
+    /// Validate the complete hash and declared metadata, then reuse the
+    /// existing CAS importer. Needs room for a second staging copy; leave
+    /// the completed partial until explicit discard, even after success.
+    pub fn install(&self,limits:Limits,confirmed:bool,mut progress:impl FnMut(u64)->bool)->Result<Imported>{
+        if !confirmed{return Err(Error::Denied);}
+        if self.failed||self.c.received!=self.c.total{return Err(Error::Incomplete);}
+        if hex(self.c.prefix)!=self.spec.entry.blob_sha256{return Err(Error::Integrity);}
+        let path=self.dir.join("part");
+        if super::existing(&path)?.len()!=self.c.total{return Err(Error::Integrity);}
+        let e=&self.spec.entry;
+        let m=ai_gguf_format::read_metadata(BufReader::new(File::open(&path)?),limits.metadata_bytes)?;
+        if m.architecture.as_deref()!=Some(e.architecture.as_str())||e.context.is_some_and(|n|m.context_length!=Some(n))
+            ||e.file_type.is_some_and(|n|m.file_type!=Some(n))||m.license.as_deref().is_some_and(|s|s!=e.license){return Err(Error::Integrity);}
+        if fs2::available_space(&self.dir)?<self.c.total{return Err(Error::Capacity);}
+        let source=format!("{}/{}/{}@{}",e.key.model,e.key.version,e.key.variant,e.source_revision);
+        let imported=self.store.import(&path,Some(&source),Some(&e.blob_sha256),limits,&mut progress)?;
+        if imported.manifest.bytes!=self.c.total{return Err(Error::Integrity);}Ok(imported)
+    }
+    /// Only this job's private partial/checkpoint; never a CAS blob, tag or
+    /// manifest. No recursive deletion, unknown files abort.
+    pub fn discard(self,expected:Progress,confirmed:bool)->Result<()>{
+        if !confirmed{return Err(Error::Denied);}
+        if self.failed||expected!=self.progress()||read_checkpoint(&self.dir)?!=self.c{return Err(Error::Stale);}
+        let path=self.dir.join("part");
+        if super::existing(&path)?.len()!=self.c.received{return Err(Error::Integrity);}
+        for item in fs::read_dir(&self.dir)?{let item=item?;if !matches!(item.file_name().to_str(),Some("part"|"checkpoint")){return Err(Error::Integrity);}}
+        fs::remove_file(path)?;fs::remove_file(self.dir.join("checkpoint"))?;fs::remove_dir(&self.dir)?;
+        #[cfg(unix)]{File::open(self.store.root.join("downloads"))?.sync_all()?;}
+        Ok(())
+    }
+}

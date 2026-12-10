@@ -644,3 +644,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 MCP legacy
 
 - D133/D136/D139: selección explícita de 2025-06-18/2025-11-25; handshake, sesión y descubrimiento sin fallback ni reconexión. TTL local candidato 5 min, falta cierre remoto, invocación e integración. Ver `docs/evidence/f17-mcp-legacy/closure.md`.
+
+### F03/F17 descarga de modelos
+
+- Descarga directa HTTPS por rangos acotados, ETag fuerte y SHA-256, reserva lógica, checkpoint reanudable bajo lock CAS. Cap candidato 8 MiB/rango y 64 jobs. Sin redirects/credenciales/GC de blobs; integrar host, leases y catálogos. Ver `docs/evidence/f17-model-download/closure.md`.

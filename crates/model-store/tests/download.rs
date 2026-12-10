@@ -1,0 +1,71 @@
+#![allow(clippy::unwrap_used,clippy::expect_used)]
+use ai_model_store::{Store,Limits,download::{Session,Budget,Spec,Error},marketplace as m};
+use sha2::{Sha256,Digest};
+use std::{fs,path::Path};
+fn fixture()->Vec<u8>{
+    fn text(out:&mut Vec<u8>,s:&str){out.extend_from_slice(&(s.len() as u64).to_le_bytes());out.extend_from_slice(s.as_bytes());}
+    let mut v=b"GGUF".to_vec();v.extend(3u32.to_le_bytes());v.extend(1u64.to_le_bytes());v.extend(1u64.to_le_bytes());
+    text(&mut v,"general.architecture");v.extend(8u32.to_le_bytes());text(&mut v,"llama");v.extend([0;256]);v
+}
+fn dir()->tempfile::TempDir{
+    let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700)).unwrap();}d
+}
+fn spec(bytes:&[u8])->Spec{
+    let e=m::Entry{key:m::Key{model:"fixture".into(),version:"1".into(),variant:"q4".into()},publisher:"Fixture".into(),license:"Apache-2.0".into(),
+        architecture:"llama".into(),quantization:"q4".into(),file_type:None,parameters:None,bytes:bytes.len() as u64,context:None,
+        vision:m::Capability::Unknown,tools:m::Capability::Unknown,blob_sha256:format!("{:x}",Sha256::digest(bytes)),source_revision:"rev1".into(),homepage:None};
+    let raw=m::encode(vec![e.clone()]).unwrap();let mut c=m::Catalog::new([1;32],[2;32]).unwrap();
+    let rev=c.load([1;32],0,&raw,Sha256::digest(&raw).into(),1,1000).unwrap();
+    let p=c.page([1;32],rev,&Default::default(),None,1,2).unwrap();
+    c.download_spec([1;32],rev,&e.key,p.cards[0].digest,"https://example.com/model.gguf",[3;32],3,true).unwrap()
+}
+fn budget()->Budget{Budget{reserved_bytes:8192,jobs:2,chunk_bytes:64}}
+fn limits()->Limits{Limits{max_import_bytes:8192,max_committed_blob_bytes:8192,metadata_bytes:4096}}
+fn append(s:&mut Session<'_>,bytes:&[u8]){
+    let r=s.next().unwrap();let cr=format!("bytes {}-{}/{}",r.start(),r.end(),bytes.len());let data=&bytes[r.start() as usize..=r.end() as usize];
+    s.append(r,206,&cr,"\"v1\"",data,true,true).unwrap();
+}
+fn path(d:&Path,id:&str)->std::path::PathBuf{d.join("downloads").join(id).join("part")}
+#[test]
+fn resume_verify_and_install_then_discard_partial(){
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();append(&mut s,&bytes);
+    assert_eq!(s.progress().received,64);drop(s);drop(store);
+    let mut store=Store::open(d.path()).unwrap();let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    assert_eq!(s.progress().received,64);
+    while s.progress().received<s.progress().total{append(&mut s,&bytes);}
+    let m=s.install(limits(),true,|_|true).unwrap();let p=s.progress();s.discard(p,true).unwrap();
+    assert_eq!(store.verify(&m.manifest_sha256).unwrap().bytes,bytes.len() as u64);
+}
+#[test]
+fn rejects_changed_etag_wrong_range_and_replay(){
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    let stale=s.next().unwrap();append(&mut s,&bytes);assert!(s.validate_range(&stale).is_err());
+    let r=s.next().unwrap();let cr=format!("bytes {}-{}/{}",r.start(),r.end(),bytes.len());
+    assert!(matches!(s.append(r,206,&cr,"\"v2\"",&bytes[64..128],true,true),Err(Error::Integrity)));
+    let r=s.next().unwrap();assert!(s.append(r,200,&cr,"\"v1\"",&bytes[64..128],true,true).is_err());
+    assert_eq!(s.progress().received,64);
+}
+#[test]
+fn resume_truncates_only_uncommitted_tail_and_detects_corruption(){
+    use std::io::Write;
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();append(&mut s,&bytes);drop(s);
+    fs::OpenOptions::new().append(true).open(path(d.path(),&id)).unwrap().write_all(b"tail").unwrap();
+    let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();assert_eq!(s.progress().received,64);drop(s);
+    assert_eq!(fs::metadata(path(d.path(),&id)).unwrap().len(),64);fs::write(path(d.path(),&id),vec![0;64]).unwrap();
+    assert!(matches!(Session::open(&mut store,spec(&bytes),budget(),true,|_|true),Err(Error::Integrity)));
+}
+#[test]
+fn full_hash_mismatch_never_publishes_and_quota_is_checked(){
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let mut b=budget();b.reserved_bytes=10;
+    assert!(matches!(Session::open(&mut store,spec(&bytes),b,true,|_|true),Err(Error::Capacity)));
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    let mut bad=bytes.clone();let last=bad.len()-1;bad[last]=1;
+    while s.progress().received<s.progress().total{append(&mut s,&bad);}
+    assert!(matches!(s.install(limits(),true,|_|true),Err(Error::Integrity)));drop(s);
+    assert_eq!(store.committed_bytes().unwrap(),0);
+}

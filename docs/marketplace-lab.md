@@ -68,3 +68,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Compatibilidad MCP 2025
 
 `mcp_legacy` y `connector_http::fetch_legacy` implementan handshake y descubrimiento explícitos Streamable HTTP 2025, sin downgrade. Ver `docs/evidence/f17-mcp-legacy/closure.md`.
+
+## Descarga de modelos
+
+`ai-model-store::download` reanuda tramos persistidos y publica a CAS; `download-http-lab` trae rangos HTTPS autorizados. Ver `docs/evidence/f17-model-download/closure.md`.

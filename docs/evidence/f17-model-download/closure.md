@@ -1,0 +1,15 @@
+# F03/F17 — descarga de modelos por rangos y recuperación
+
+RFC 9110 https://www.rfc-editor.org/rfc/rfc9110.html (Range, Content-Range, ETag fuerte, If-Range). DownloadSpec exige catálogo fresco, digest exacto, URL HTTPS directa elegida por host, evidencia de procedencia y confirmación; no inferir URL de homepage ni autenticar publisher por hash. Scope/owner host autenticado; no credenciales ni redirect. Job ID estable sobre owner/entry/procedencia/URL, para reabrir tras reinicio con nueva revisión de catálogo y mismo spec. Download directory dentro de CAS existente, lock exclusivo de Store; checkpoint JSON acotado y hash de prefijo, sync de datos antes de reemplazo de checkpoint, al reabrir rehash del prefijo y truncar sólo cola no confirmada. Reserva lógica de tamaños por job y owner, cap 64 jobs/8 MiB por rango y espacio libre antes de escribir. 206 single range exacto, strong ETag constante, rechazo 200/weak/changed/truncated/duplicate; no auto retry. Progreso confirmado por bytes, no estimar velocidad. Cancelación en rehash y transporte, escritura de rango sin cancelación intermedia. 
+
+Feature download-http-lab: reqwest/tokio existentes y ai-tool-broker interno, DNS autorizado separado y GET con huella de rango/peer, RemotePolicy, TLS, no redirect/proxy/decompresión/credenciales, If-Range, cap streaming en memoria y timeout, host fence antes y después. No conexión ejecutada. Host debe verificar owner de sesión respecto scope de broker (current callback); no garantía ACL/TOCTOU ni cuota física frente a escritores no cooperantes. No soporta URLs firmadas, CDN redirects, proveedores privados, multipart ni descarga paralela. 
+
+Install verifica hash completo y GGUF metadata contra catálogo y reutiliza Store.import con checksum (segunda copia de staging, verifica de nuevo); no activación runtime ni prueba tensor completa. Partial completo conservado para reintento; discard explícito exacto sólo elimina job local, no blobs/manifests/tags. Errores de I/O durante checkpoint o discard pueden dejar directorio incompleto: fail closed y mantenimiento manual; no recovery de directorio huérfano sin checkpoint. No GC destructivo hasta leases/refcounts autoritativos, no descarga de modelo real. 
+
+Cuatro pruebas escritas, no ejecutadas.
+```sh
+cargo generate-lockfile
+cargo test --locked -p ai-model-store --test download
+cargo test --locked -p ai-model-store --features download-http-lab
+```
+Pendiente integración con daemon/scheduler/UI, catálogo proveedores/redirects revisados, leases, GC y validación TLS/disk crash/Windows.
