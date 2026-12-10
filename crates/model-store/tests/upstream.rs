@@ -1,0 +1,58 @@
+#![allow(clippy::unwrap_used,clippy::expect_used)]
+use ai_model_store::upstream::{Plan,Query,Payload,Review,Error};
+const SHA:&str="0123456789012345678901234567890123456789";
+const BLOB:&str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+fn hf()->Query{Query::HfRevision{repo:"org/model".into(),revision:SHA.into()}}
+fn body(gated:bool)->Vec<u8>{serde_json::to_vec(&serde_json::json!({"id":"org/model","sha":SHA,"private":false,"gated":gated,"cardData":{"license":"apache-2.0"},"siblings":[{"rfilename":"model.gguf","size":100,"lfs":{"sha256":BLOB,"size":100}}]})).unwrap()}
+fn review(s:&ai_model_store::upstream::Snapshot,name:&str)->Review{Review{snapshot:s.fingerprint(),artifact:name.into(),publisher:"Publisher".into(),license:"apache-2.0".into(),architecture:"llama".into(),quantization:"q4".into(),provenance:[2;32],standalone_verified:true}}
+#[test]
+fn hf_exact_revision_artifact_review_and_no_download_authority(){
+    let p=Plan::new([1;32],hf(),1,100,None,true).unwrap();
+    assert!(p.url().contains(SHA));let s=p.accept(200,Some("\"v1\""),&body(false),None,2,true).unwrap();
+    let Payload::Hf{artifacts,..}=s.payload()else{panic!("wrong payload")};assert_eq!(artifacts[0].digest,BLOB);
+    let candidate=s.review([1;32],review(&s,"model.gguf"),3,true).unwrap();
+    assert_eq!(candidate.entry().bytes,100);assert!(candidate.catalog_bytes([1;32],4).is_ok());
+    assert!(candidate.catalog_bytes([9;32],4).is_err());assert!(candidate.catalog_bytes([1;32],100).is_err());
+    let mut bad=review(&s,"model.gguf");bad.license="mit".into();assert!(s.review([1;32],bad,4,true).is_err());
+}
+#[test]
+fn conditional_metadata_bound_to_exact_prior(){
+    let s=Plan::new([1;32],hf(),1,100,None,true).unwrap().accept(200,Some("W/\"v1\""),&body(false),None,2,true).unwrap();
+    let p=Plan::new([1;32],hf(),110,200,Some(&s),true).unwrap();
+    let next=p.accept(304,None,b"",Some(&s),111,true).unwrap();
+    assert_eq!(next.source_digest(),s.source_digest());assert!(!next.expired(111));assert_ne!(next.fingerprint(),s.fingerprint());
+    let p=Plan::new([1;32],hf(),110,200,Some(&s),true).unwrap();
+    assert!(p.accept(304,Some("\"wrong\""),b"",Some(&s),111,true).is_err());
+    assert!(Plan::new([9;32],hf(),110,200,Some(&s),true).is_err());
+}
+#[test]
+fn gated_invalid_revision_and_unapproved_transport_fail(){
+    let p=Plan::new([1;32],hf(),1,100,None,true).unwrap();
+    assert_eq!(p.accept(200,None,&body(true),None,2,true).err(),Some(Error::Denied));
+    let p=Plan::new([1;32],hf(),1,100,None,true).unwrap();
+    assert!(p.accept(200,None,&body(false),None,2,false).is_err());
+    assert!(Plan::new([1;32],Query::HfRevision{repo:"org/model".into(),revision:"main".into()},1,100,None,true).is_err());
+    assert!(Plan::new([1;32],Query::HfSearch("a&token=x".into()),1,100,None,true).is_err());
+}
+#[test]
+fn hf_search_is_bounded_and_unknown_access_not_public(){
+    let p=Plan::new([1;32],Query::HfSearch("llama".into()),1,100,None,true).unwrap();
+    let s=p.accept(200,None,br#"[{"id":"org/model","private":false,"gated":false},{"id":"org/unknown"}]"#,None,2,true).unwrap();
+    let Payload::Search(rows)=s.payload()else{panic!("wrong payload")};
+    assert!(!rows[0].gated);assert!(rows[1].gated);
+    assert!(s.review([1;32],review(&s,"x"),3,true).is_err());
+}
+fn ollama(extra:bool)->Vec<u8>{
+    let mut layers=vec![serde_json::json!({"mediaType":"application/vnd.ollama.image.model","digest":format!("sha256:{BLOB}"),"size":100})];
+    if extra{layers.push(serde_json::json!({"mediaType":"application/vnd.ollama.image.projector","digest":format!("sha256:{}","b".repeat(64)),"size":20}));}
+    serde_json::to_vec(&serde_json::json!({"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","digest":format!("sha256:{}","c".repeat(64)),"size":10},"layers":layers})).unwrap()
+}
+fn oq()->Query{Query::OllamaManifest{namespace:"library".into(),model:"fixture".into(),tag:"q4".into()}}
+#[test]
+fn ollama_manifest_digest_pins_revision_and_complex_layers_block(){
+    let s=Plan::new([1;32],oq(),1,100,None,true).unwrap().accept(200,None,&ollama(false),None,2,true).unwrap();
+    let c=s.review([1;32],review(&s,BLOB),3,true).unwrap();
+    assert_eq!(c.entry().source_revision.len(),64);assert_eq!(c.entry().blob_sha256,BLOB);
+    let s=Plan::new([1;32],oq(),1,100,None,true).unwrap().accept(200,None,&ollama(true),None,2,true).unwrap();
+    assert!(s.review([1;32],review(&s,BLOB),3,true).is_err());
+}

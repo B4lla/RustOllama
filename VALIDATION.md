@@ -102,3 +102,7 @@ Cuatro pruebas Rust escritas, no ejecutadas. Sin GC destructivo ni integración 
 ## F03/F17 settings de bibliotecas
 
 Tres pruebas Rust escritas no ejecutadas, SQL staged sin instalar. Ver `docs/evidence/f17-library-settings/closure.md`.
+
+## F17 fuentes de modelos
+
+Cinco pruebas Rust escritas, no ejecutadas. Ninguna consulta real de Rust a proveedores. Ver `docs/evidence/f17-upstream-models/closure.md`.

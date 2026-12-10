@@ -7,6 +7,9 @@ pub mod storage;
 pub mod gc_marks;
 pub mod volume_quota;
 pub mod versioned_tags;
+pub mod upstream;
+#[cfg(feature="download-http-lab")]
+pub mod upstream_http;
 #[cfg(feature="download-http-lab")]
 pub mod download_http;
 

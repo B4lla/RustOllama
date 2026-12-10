@@ -684,3 +684,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F03/F17 configuración de bibliotecas
 
 - Candidatos 64 bibliotecas por owner y una por volumen/locator hasta reserva compartida; sin default de cuota ni path. Binding estable y verificación privada OS pendientes; coordinar SQL staged con PR #1.
+
+### F17 fuentes de modelos
+
+- Candidato TTL <=24 h, metadata cap 512 KiB, 50 resultados HF primera página, Ollama Registry v2 legado explícito. Promoción single-file sólo tras review host; no inferir licencias, no redirect/auth/descarga automática. Compatibilidad real y política CDN pendientes.
