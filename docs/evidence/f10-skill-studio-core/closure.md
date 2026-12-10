@@ -73,3 +73,11 @@ Intérprete real en Rust de scripts declarativos versionados scripts/*.skill.jso
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-storage --test skill_restricted --test skill_script_journal
 ```
+
+## Transporte local real de contexto
+
+Adaptador opt-in de llama-server HTTP IPv4 loopback con identidad Binding local/inference, lease/epoch de instancia y plantilla/tokenizador del host, histórico alternado y JSON con fragmentos AGENTS/skills/recursos como datos de usuario, sistema fijo separado, presupuesto por tokenizer del host, aprobación del payload exacto y revalidación antes de POST. Reutiliza SSE Decoder existente; streaming acotado, cancelación, timeout, detección de revocación y rechazo de EOF incompleto. Sin proxy, redirecciones ni credenciales en prompt. Cinco pruebas escritas, no ejecutadas; dos usan servidor HTTP fixture real, no modelo. Se completa el núcleo de aplicación de AGENTS y contexto con transporte local; daemon/UI, tokenizer real/lease/arranque, cancelación efectiva del servidor, transporte Codex/Claude y validación de modelo permanecen pendientes. No se toca el runtime ni los proveedores concurrentes.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-local --test skill_local_transport
+```

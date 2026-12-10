@@ -20,6 +20,8 @@ pub mod script_journal;
 pub mod restricted;
 #[cfg(feature = "skill-studio-provider")]
 pub mod provider;
+#[cfg(feature = "skill-studio-local")]
+pub mod local;
 
 const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ASSIGNMENTS: usize = 4096;

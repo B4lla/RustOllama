@@ -19,11 +19,15 @@ sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 ai-provider-gateway = { path = "../provider-gateway", optional = true }
+ai-runtime = { path = "../runtime", optional = true }
+ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
+reqwest = { workspace = true, optional = true }
 
 [features]
 skill-studio-lab = ["dep:yaml-rust2"]
 skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile", "dep:tokio"]
 skill-studio-provider = ["skill-studio-lab", "dep:ai-provider-gateway"]
+skill-studio-local = ["skill-studio-provider", "dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]
 
 [dev-dependencies]
 tempfile.workspace = true
