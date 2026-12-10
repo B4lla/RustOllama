@@ -54,7 +54,7 @@ pub struct Budget{pub reserved_bytes:u64,pub jobs:usize,pub chunk_bytes:u64}
 impl Budget{fn valid(self)->bool{self.reserved_bytes>0&&(1..=MAX_JOBS).contains(&self.jobs)&&(1..=MAX_RANGE).contains(&self.chunk_bytes)}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checkpoint{version:u32,id:String,owner:Hash,total:u64,received:u64,prefix:Hash,etag:Option<String>}
+struct Checkpoint{version:u32,id:String,owner:Hash,total:u64,received:u64,prefix:Hash,etag:Option<String>,#[serde(default)] generation:u64}
 impl Checkpoint{
     fn valid(&self)->bool{self.version==1&&super::id_valid(&self.id)&&self.owner!=[0;32]&&self.total>0&&self.received<=self.total
         &&if self.received==0{self.etag.is_none()&&self.prefix==hash(b"")}else{self.etag.as_deref().is_some_and(etag_valid)}}
@@ -109,7 +109,7 @@ impl Range{
     }
     pub(crate) fn etag(&self)->Option<&str>{self.etag.as_deref()}
 }
-pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool,quota:Option<super::volume_quota::Policy>,retry:super::download_retry::Gate,generation:u64}
+pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool,quota:Option<super::volume_quota::Policy>,retry:super::download_retry::Gate}
 impl<'a> Session<'a>{
     /// Explicit resume under the existing exclusive Store lock. Rehash
     /// checkpointed prefix once; truncate only uncommitted crash tail.
@@ -123,12 +123,14 @@ impl<'a> Session<'a>{
         let root=store.root.join("downloads");super::ensure_dir(&root)?;
         reserve(&root,spec.owner,&spec,budget)?;
         let dir=root.join(&spec.id);
-        let c=if dir.exists(){super::private_dir(&dir)?;read_checkpoint(&dir)?}else{
+        let present=match fs::symlink_metadata(&dir){Ok(_)=>{super::private_dir(&dir)?;true},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into())};
+        let c=if present{read_checkpoint(&dir)?}else{
             super::ensure_dir(&dir)?;
-            let c=Checkpoint{version:1,id:spec.id.clone(),owner:spec.owner,total:spec.bytes(),received:0,prefix:hash(b""),etag:None};
+            let c=Checkpoint{version:1,id:spec.id.clone(),owner:spec.owner,total:spec.bytes(),received:0,prefix:hash(b""),etag:None,generation:0};
             save(&dir,&c,true)?;c
         };
         if c.owner!=spec.owner||c.total!=spec.bytes(){return Err(Error::Denied);}
+        for item in fs::read_dir(&dir)?{let item=item?;if !matches!(item.file_name().to_str(),Some("part"|"checkpoint")){return Err(Error::Integrity);}super::existing(&item.path())?;}
         let path=dir.join("part");
         let mut options=OpenOptions::new();options.read(true).write(true);
         if super::regular(&path)?.is_none(){if c.received!=0{return Err(Error::Integrity);}options.create_new(true);}
@@ -146,7 +148,7 @@ impl<'a> Session<'a>{
         if prefix!=c.prefix{return Err(Error::Integrity);}
         if size>c.received{file.set_len(c.received)?;file.sync_all()?;}
         #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
-        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None,retry:super::download_retry::Gate::default(),generation:0})
+        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None,retry:super::download_retry::Gate::default()})
     }
     /// Product candidate: reserve the outstanding partial and second
     /// staging copy before any checkpoint or payload write. Revalidate
@@ -195,7 +197,7 @@ impl<'a> Session<'a>{
     /// Replace the review only for this exact stable job, never its
     /// checkpoint or origin. Outstanding ranges become stale by window.
     pub fn renew_upstream(&mut self,spec:Spec,now:u64,confirmed:bool)->Result<()>{
-        if !confirmed||self.failed||self.quota.is_none(){return Err(Error::Denied);}
+        if !confirmed||self.failed||self.quota.is_none()||matches!(self.retry.state(),super::download_retry::State::InFlight{..}){return Err(Error::Denied);}
         let(i,e)=spec.upstream_window.ok_or(Error::Denied)?;
         let(old_i,old_e)=self.spec.upstream_window.ok_or(Error::Denied)?;
         if i<old_i||e<=old_e||now<i||now>=e||spec.id!=self.spec.id||spec.owner!=self.spec.owner
@@ -229,12 +231,13 @@ impl<'a> Session<'a>{
         if !r.upstream_live(now)||self.quota.is_none(){return Err(Error::Denied);}
         self.check_quota()
     }
+    pub fn checkpoint_generation(&self)->u64{self.c.generation}
     pub fn progress(&self)->Progress{Progress{received:self.c.received,total:self.c.total,checkpoint:self.c.prefix}}
     pub fn next(&self)->Result<Range>{
         if self.failed||self.c.received==self.c.total{return Err(Error::Incomplete);}
         let n=(self.c.total-self.c.received).min(self.budget.chunk_bytes);
         Ok(Range{job:self.spec.id.clone(),url:self.spec.url.clone(),owner:self.spec.owner,start:self.c.received,end:self.c.received+n-1,total:self.c.total,
-            etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_window:self.spec.upstream_window,generation:self.generation})
+            etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_window:self.spec.upstream_window,generation:self.c.generation})
     }
     pub fn validate_range(&self,r:&Range)->Result<()>{if r.fingerprint()!=self.next()?.fingerprint(){return Err(Error::Stale);}Ok(())}
     /// Strict single-part 206 response with exact Content-Range and strong
@@ -311,26 +314,26 @@ impl<'a> Session<'a>{
         let expires=now.checked_add(300_000).ok_or(Error::Capacity)?;
         let mut h=Sha256::new();h.update(b"f17-download-restart-v1");h.update(self.spec.owner);field(&mut h,self.spec.id.as_bytes());
         h.update(hash(&serde_json::to_vec(&current).map_err(|_|Error::Integrity)?));h.update(nonce);
-        h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(self.generation.to_le_bytes());
-        Ok(RestartReview{owner:self.spec.owner,job:self.spec.id.clone(),checkpoint:current,issued:now,expires,generation:self.generation,fingerprint:h.finalize().into()})
+        h.update(now.to_le_bytes());h.update(expires.to_le_bytes());h.update(self.c.generation.to_le_bytes());
+        Ok(RestartReview{owner:self.spec.owner,job:self.spec.id.clone(),checkpoint:current,issued:now,expires,generation:self.c.generation,fingerprint:h.finalize().into()})
     }
     /// Publish zero checkpoint before truncating the partial. If interrupted
     /// after the checkpoint write, reopen verifies empty prefix and trims
     /// only the uncommitted tail. Any error fences this session until reopen.
     pub fn restart(&mut self,review:RestartReview,confirmed:Hash,now:u64,authorized:bool)->Result<Progress>{
         if !authorized||self.failed||confirmed!=review.fingerprint||review.owner!=self.spec.owner
-            ||review.job!=self.spec.id||review.generation!=self.generation||review.checkpoint!=self.c||now<review.issued||now>=review.expires
+            ||review.job!=self.spec.id||review.generation!=self.c.generation||review.checkpoint!=self.c||now<review.issued||now>=review.expires
             ||self.spec.upstream_window.is_some_and(|(i,e)|now<i||now>=e)
             ||matches!(self.retry.state(),super::download_retry::State::InFlight{..}){return Err(Error::Denied);}
         self.check_quota()?;
         if read_checkpoint(&self.dir)?!=self.c||super::existing(&self.dir.join("part"))?.len()!=self.c.received{return Err(Error::Stale);}
-        let generation=self.generation.checked_add(1).ok_or(Error::Capacity)?;
+        let generation=self.c.generation.checked_add(1).ok_or(Error::Capacity)?;
         let result=(||{
-            let next=Checkpoint{received:0,prefix:hash(b""),etag:None,..self.c.clone()};
+            let next=Checkpoint{received:0,prefix:hash(b""),etag:None,generation,..self.c.clone()};
             save(&self.dir,&next,false)?;
             let f=OpenOptions::new().write(true).open(self.dir.join("part"))?;
             f.set_len(0)?;f.sync_all()?;
-            self.c=next;self.hasher=Sha256::new();self.retry.reset(now);self.generation=generation;Ok(self.progress())
+            self.c=next;self.hasher=Sha256::new();self.retry.reset(now);Ok(self.progress())
         })();
         if result.is_err(){self.failed=true;}result
     }
@@ -338,7 +341,7 @@ impl<'a> Session<'a>{
     /// manifest. No recursive deletion, unknown files abort.
     pub fn discard(self,expected:Progress,confirmed:bool)->Result<()>{
         if !confirmed{return Err(Error::Denied);}
-        if self.failed||expected!=self.progress()||read_checkpoint(&self.dir)?!=self.c{return Err(Error::Stale);}
+        if self.failed||matches!(self.retry.state(),super::download_retry::State::InFlight{..})||expected!=self.progress()||read_checkpoint(&self.dir)?!=self.c{return Err(Error::Stale);}
         let path=self.dir.join("part");
         if super::existing(&path)?.len()!=self.c.received{return Err(Error::Integrity);}
         for item in fs::read_dir(&self.dir)?{let item=item?;if !matches!(item.file_name().to_str(),Some("part"|"checkpoint")){return Err(Error::Integrity);}}
@@ -350,6 +353,71 @@ impl<'a> Session<'a>{
 
 pub struct RestartReview{owner:Hash,job:String,checkpoint:Checkpoint,issued:u64,expires:u64,generation:u64,fingerprint:Hash}
 impl RestartReview{pub fn fingerprint(&self)->Hash{self.fingerprint}pub fn discarded_bytes(&self)->u64{self.checkpoint.received}}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum PartialState{Empty,Incomplete,CompleteUnverified,CrashTail,MissingEmptyPart}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct JobSummary{
+    pub id:String,pub generation:u64,pub progress:Progress,pub on_disk_bytes:u64,pub state:PartialState,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct JobInventory{
+    pub jobs:Vec<JobSummary>,pub reserved_bytes:u64,pub on_disk_bytes:u64,pub fingerprint:Hash,
+}
+impl Store{
+    /// Owner-bound, read-only discovery of partials for Settings. Never
+    /// return URL, ETag, credentials or filesystem path. A full checkpoint
+    /// is not proof of final content verification or installation.
+    pub fn pending_downloads(&self,owner:Hash,max:usize,authorized:bool,
+        mut cancelled:impl FnMut()->bool)->Result<JobInventory>{
+        if !authorized||owner==[0;32]{return Err(Error::Denied);}
+        if !(1..=MAX_JOBS).contains(&max){return Err(Error::Capacity);}
+        let root=self.root.join("downloads");let mut jobs=Vec::new();
+        let mut reserved=0u64;let mut on_disk=0u64;
+        match fs::symlink_metadata(&root){
+            Ok(_)=>{
+                super::private_dir(&root)?;
+                for item in fs::read_dir(&root)?{
+                    if cancelled(){return Err(Error::Cancelled);}
+                    if jobs.len()>=max{return Err(Error::Capacity);}
+                    let item=item?;let dir=item.path();super::private_dir(&dir)?;
+                    let c=read_checkpoint(&dir)?;
+                    if c.owner!=owner{return Err(Error::Denied);}
+                    for file in fs::read_dir(&dir)?{
+                        if cancelled(){return Err(Error::Cancelled);}
+                        let file=file?;
+                        if !matches!(file.file_name().to_str(),Some("part"|"checkpoint")){return Err(Error::Integrity);}
+                        super::existing(&file.path())?;
+                    }
+                    let actual=super::regular(&dir.join("part"))?.map(|m|m.len());
+                    let n=actual.unwrap_or(0);
+                    if n<c.received||n>c.total{return Err(Error::Integrity);}
+                    let state=if actual.is_none(){PartialState::MissingEmptyPart}
+                        else if n>c.received{PartialState::CrashTail}
+                        else if c.received==c.total{PartialState::CompleteUnverified}
+                        else if c.received==0{PartialState::Empty}
+                        else{PartialState::Incomplete};
+                    reserved=reserved.checked_add(c.total).ok_or(Error::Capacity)?;
+                    on_disk=on_disk.checked_add(n).ok_or(Error::Capacity)?;
+                    // Include private checkpoint digest in inventory fingerprint,
+                    // but do not expose checkpoint JSON/ETag in summaries.
+                    let digest=hash(&serde_json::to_vec(&c).map_err(|_|Error::Integrity)?);
+                    jobs.push((JobSummary{id:c.id,generation:c.generation,progress:Progress{received:c.received,total:c.total,checkpoint:c.prefix},
+                        on_disk_bytes:n,state},digest));
+                }
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        if cancelled(){return Err(Error::Cancelled);}
+        jobs.sort_by(|a,b|a.0.id.cmp(&b.0.id));
+        let mut h=Sha256::new();h.update(b"f17-download-inventory-v1");h.update(owner);
+        h.update(reserved.to_le_bytes());h.update(on_disk.to_le_bytes());
+        for(j,d)in &jobs{field(&mut h,j.id.as_bytes());h.update(d);h.update(j.on_disk_bytes.to_le_bytes());
+            h.update([match j.state{PartialState::Empty=>0,PartialState::Incomplete=>1,PartialState::CompleteUnverified=>2,PartialState::CrashTail=>3,PartialState::MissingEmptyPart=>4}]);}
+        Ok(JobInventory{jobs:jobs.into_iter().map(|(j,_)|j).collect(),reserved_bytes:reserved,on_disk_bytes:on_disk,fingerprint:h.finalize().into()})
+    }
+}
 
 /// Internal read-only storage accounting, validates checkpoint and actual
 /// length. A crash tail counts toward physical usage, not progress.

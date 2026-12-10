@@ -4,7 +4,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
-- [x] F17 D30 gate retry por checkpoint con tres reintentos transitorios, backoff/jitter, intentos nuevos DNS/Ask y restart explícito de parcial con recovery; seis pruebas escritas no ejecutadas. Sin scheduler/daemon, retry durable ni pruebas red. Ver `docs/evidence/f17-download-retry/closure.md`.
+- [x] F17 D30 gate retry por checkpoint con tres reintentos transitorios, backoff/jitter, intentos nuevos DNS/Ask y restart explícito de parcial con recovery, generación durable e inventario de descargas; nueve pruebas escritas no ejecutadas. Sin scheduler/daemon, retry durable ni pruebas red. Ver `docs/evidence/f17-download-retry/closure.md`.
 
 - [x] F17 D29/D30 review de descarga por origen HF/Ollama exacto, rango ligado a licencia/review, redirecciones HTTPS explícitas por salto con DNS/Ask/peer y cuota previa, renovación exacta de ventana y separación de APIs legacy; cuatro pruebas escritas no ejecutadas. Sin red real, auth, Xet nativo o retry. Ver `docs/evidence/f17-upstream-download/closure.md`.
 

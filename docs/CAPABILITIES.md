@@ -98,7 +98,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | F03/F17 mark/sweep modelos | Journal de marcas, gracia 24 h, preview y revalidación | Cinco pruebas escritas; sin unlink ni autoridad runtime |
 | F03/F17 etiquetas versionadas | Adopción legacy, actualización, rollback y retirada con refs históricas | Cuatro pruebas escritas; sin GC destructivo ni autoridad durable |
 | F03/F17 configuración bibliotecas | Cuota y binding por biblioteca/volumen, revisión CAS, SQL staged | Tres pruebas escritas; sin paths OS ni daemon |
-| F17 recuperación de descargas | Retry acotado por checkpoint, backoff y restart revisado | Seis pruebas escritas; sin scheduler ni red real |
+| F17 recuperación de descargas | Retry acotado, backoff, restart revisado, generación durable e inventario | Nueve pruebas escritas; sin scheduler ni red real |
 | F17 descarga upstream/CDN | Origen inmutable revisado, GET Range por salto, cuota, ETag y renovación de review | Cuatro pruebas escritas; sin red real, auth ni Xet |
 | F17 fuentes de modelos | HF búsqueda/revisión, Ollama manifiesto, GET opt-in, cache offline y merge | Siete pruebas escritas; sin red real ni descarga de proveedores |
 | F03/F17 cuota de modelos | Admisión lógica por volumen, margen libre real y revalidación descarga | Seis pruebas escritas; sin cuota física ni daemon |

@@ -124,3 +124,59 @@ fn restart_requires_confirmation_and_fresh_checkpoint(){
     append(&mut s,&bytes);assert!(s.restart(a,h,3,true).is_err());
     assert_eq!(s.progress().received,128);
 }
+
+#[test]
+fn restart_generation_persists_and_inventory_reports_crash_tail(){
+    use ai_model_store::download::PartialState;
+    use std::io::Write;
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();
+    let original=s.next().unwrap();append(&mut s,&bytes);
+    let review=s.preview_restart(10,[1;32],true).unwrap();let h=review.fingerprint();
+    s.restart(review,h,11,true).unwrap();assert_eq!(s.checkpoint_generation(),1);
+    drop(s);drop(store);
+    fs::OpenOptions::new().append(true).open(path(d.path(),&id)).unwrap().write_all(b"tail").unwrap();
+    let mut store=Store::open(d.path()).unwrap();
+    let jobs=store.pending_downloads([1;32],10,true,||false).unwrap();
+    assert_eq!(jobs.jobs[0].state,PartialState::CrashTail);assert_eq!(jobs.jobs[0].on_disk_bytes,4);
+    assert_eq!(jobs.jobs[0].generation,1);assert_eq!(jobs.on_disk_bytes,4);
+    assert_eq!(jobs.reserved_bytes,bytes.len() as u64);
+    assert!(store.pending_downloads([9;32],10,true,||false).is_err());
+    let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    assert_eq!(s.checkpoint_generation(),1);assert!(s.validate_range(&original).is_err());
+    drop(s);
+    let fresh=store.pending_downloads([1;32],10,true,||false).unwrap();
+    assert_eq!(fresh.jobs[0].state,PartialState::Empty);assert_eq!(fresh.on_disk_bytes,0);
+    assert_ne!(fresh.fingerprint,jobs.fingerprint);
+}
+#[test]
+fn inventory_is_bounded_and_never_treats_complete_partial_as_installed(){
+    use ai_model_store::download::PartialState;
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    assert!(store.pending_downloads([1;32],0,true,||false).is_err());
+    assert!(store.pending_downloads([1;32],10,false,||false).is_err());
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();
+    while s.progress().received<s.progress().total{append(&mut s,&bytes);}
+    drop(s);
+    let jobs=store.pending_downloads([1;32],10,true,||false).unwrap();
+    assert_eq!(jobs.jobs[0].state,PartialState::CompleteUnverified);
+    assert_eq!(store.committed_bytes().unwrap(),0);
+    assert!(store.pending_downloads([1;32],10,true,||true).is_err());
+    fs::write(d.path().join("downloads").join(id).join("unexpected"),b"x").unwrap();
+    assert!(store.pending_downloads([1;32],10,true,||false).is_err());
+    assert!(Session::open(&mut store,spec(&bytes),budget(),true,|_|true).is_err());
+}
+#[test]
+fn older_checkpoint_without_generation_remains_readable(){
+    let d=dir();let bytes=fixture();let sp=spec(&bytes);let id=sp.id().to_owned();
+    let mut store=Store::open(d.path()).unwrap();
+    let mut s=Session::open(&mut store,sp,budget(),true,|_|true).unwrap();append(&mut s,&bytes);drop(s);
+    let checkpoint=d.path().join("downloads").join(id).join("checkpoint");
+    let mut v:serde_json::Value=serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("generation");
+    fs::write(checkpoint,serde_json::to_vec(&v).unwrap()).unwrap();
+    let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    assert_eq!(s.checkpoint_generation(),0);assert_eq!(s.progress().received,64);
+}
