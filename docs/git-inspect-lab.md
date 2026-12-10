@@ -68,4 +68,4 @@ cargo run --locked -p ai-git-inspect -- index --show-output < /ruta/privada/inde
 cargo run --locked -p ai-git-inspect -- hunks --show-output < /ruta/privada/single-file-hunks.txt
 ```
 
-13 pruebas Rust escritas, no ejecutadas. Sin nuevas dependencias, cambios SQL, acceso a archivos del repo ni ejecución Git por la app. F08/F08a siguen abiertas.
+13 pruebas Rust de revisión y smoke de índice y hunk ejecutados en Linux con Rust 1.85.1. Sin nuevas dependencias, cambios SQL, acceso a archivos del repo ni ejecución Git por la app. F08/F08a siguen abiertas.

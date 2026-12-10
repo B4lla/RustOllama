@@ -31,14 +31,39 @@ pub enum Fit {
 }
 /// Inputs from the trusted host only. Manifest context limit and benchmark must
 /// be established separately. No assumption that file size equals memory use.
-pub fn assess(profile: Profile, manifest_context: Option<u64>, measurement: Option<Measurement>, capacity: Option<Capacity>) -> Fit {
-    if profile.manifest_sha256 == [0; 32] || profile.runtime_sha256 == [0; 32] || profile.context_tokens == 0 { return Fit::Unknown; }
-    let Some(context) = manifest_context.filter(|n| *n > 0) else { return Fit::Unknown; };
-    if profile.context_tokens > context { return Fit::ContextExceedsManifest; }
-    let (Some(m), Some(c)) = (measurement, capacity) else { return Fit::Unknown; };
-    if m.profile != profile || m.evidence_sha256 == [0; 32] || c.runtime_sha256 != profile.runtime_sha256
-        || (m.peak_host_bytes == 0 && m.peak_device_bytes == 0) { return Fit::Unknown; }
-    if m.peak_host_bytes > c.host_bytes { return Fit::HostMemoryInsufficient; }
-    if m.peak_device_bytes > c.device_bytes { return Fit::DeviceMemoryInsufficient; }
+pub fn assess(
+    profile: Profile,
+    manifest_context: Option<u64>,
+    measurement: Option<Measurement>,
+    capacity: Option<Capacity>,
+) -> Fit {
+    if profile.manifest_sha256 == [0; 32]
+        || profile.runtime_sha256 == [0; 32]
+        || profile.context_tokens == 0
+    {
+        return Fit::Unknown;
+    }
+    let Some(context) = manifest_context.filter(|n| *n > 0) else {
+        return Fit::Unknown;
+    };
+    if profile.context_tokens > context {
+        return Fit::ContextExceedsManifest;
+    }
+    let (Some(m), Some(c)) = (measurement, capacity) else {
+        return Fit::Unknown;
+    };
+    if m.profile != profile
+        || m.evidence_sha256 == [0; 32]
+        || c.runtime_sha256 != profile.runtime_sha256
+        || (m.peak_host_bytes == 0 && m.peak_device_bytes == 0)
+    {
+        return Fit::Unknown;
+    }
+    if m.peak_host_bytes > c.host_bytes {
+        return Fit::HostMemoryInsufficient;
+    }
+    if m.peak_device_bytes > c.device_bytes {
+        return Fit::DeviceMemoryInsufficient;
+    }
     Fit::MeasuredFit
 }

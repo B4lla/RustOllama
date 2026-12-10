@@ -1,7 +1,10 @@
 //! F12 laboratory: identity-pinned routing and normalized event metadata.
 //! No adapter is launched, no credentials are accepted, and no effect is authorized.
 //! Inputs must come from an authenticated host, not from model/provider payloads.
-use ai_domain::{ConversationId, EvidenceId, Id, Observation, OwnerId, ProjectId, RunId, Support, Version, WorkspaceId};
+use ai_domain::{
+    ConversationId, EvidenceId, Id, Observation, OwnerId, ProjectId, RunId, Support, Version,
+    WorkspaceId,
+};
 
 macro_rules! id_kind {
     ($kind:ident, $alias:ident) => {
@@ -36,13 +39,29 @@ pub struct AccountKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Billing { Api, Subscription, Local, Unknown }
+pub enum Billing {
+    Api,
+    Subscription,
+    Local,
+    Unknown,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountState { Unknown, Active, Expired, Revoked }
+pub enum AccountState {
+    Unknown,
+    Active,
+    Expired,
+    Revoked,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode { Inference, NativeAgent }
+pub enum Mode {
+    Inference,
+    NativeAgent,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Harness { Host, Provider }
+pub enum Harness {
+    Host,
+    Provider,
+}
 
 /// Scope is exact; this is a host observation, not an authentication grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,12 +95,21 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            chat: Support::Unknown, agent: Support::Unknown, image: Support::Unknown,
-            reasoning_levels: Support::Unknown, tool_toggles: Support::Unknown,
-            native_subagents: Support::Unknown, context: Support::Unknown,
-            compaction: Support::Unknown, resume: Support::Unknown, fork: Support::Unknown,
-            token_usage: Support::Unknown, rate_windows: Support::Unknown,
-            reset_time: Support::Unknown, cost: Support::Unknown, permissions: Support::Unknown,
+            chat: Support::Unknown,
+            agent: Support::Unknown,
+            image: Support::Unknown,
+            reasoning_levels: Support::Unknown,
+            tool_toggles: Support::Unknown,
+            native_subagents: Support::Unknown,
+            context: Support::Unknown,
+            compaction: Support::Unknown,
+            resume: Support::Unknown,
+            fork: Support::Unknown,
+            token_usage: Support::Unknown,
+            rate_windows: Support::Unknown,
+            reset_time: Support::Unknown,
+            cost: Support::Unknown,
+            permissions: Support::Unknown,
             cancellation: Support::Unknown,
         }
     }
@@ -110,8 +138,19 @@ pub struct Selection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    Scope, Account, AccountUnavailable, Negotiation, Expired, Unsupported,
-    Effort, Thread, Correlation, Sequence, State, EventLimit, Usage,
+    Scope,
+    Account,
+    AccountUnavailable,
+    Negotiation,
+    Expired,
+    Unsupported,
+    Effort,
+    Thread,
+    Correlation,
+    Sequence,
+    State,
+    EventLimit,
+    Usage,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -137,22 +176,42 @@ pub struct Binding {
     efforts: Vec<EffortId>,
 }
 impl Binding {
-    pub fn admit(selection: Selection, profile: &AccountSnapshot, negotiated: &Negotiated, now_ms: u64) -> Result<Self, Error> {
+    pub fn admit(
+        selection: Selection,
+        profile: &AccountSnapshot,
+        negotiated: &Negotiated,
+        now_ms: u64,
+    ) -> Result<Self, Error> {
         if selection.scope != profile.scope || selection.scope.owner != selection.account.owner {
             return Err(Error::Scope);
         }
         if selection.account != profile.key || selection.account != negotiated.account {
             return Err(Error::Account);
         }
-        if profile.state != AccountState::Active { return Err(Error::AccountUnavailable); }
-        if now_ms >= profile.valid_until_ms || now_ms >= negotiated.valid_until_ms { return Err(Error::Expired); }
+        if profile.state != AccountState::Active {
+            return Err(Error::AccountUnavailable);
+        }
+        if now_ms >= profile.valid_until_ms || now_ms >= negotiated.valid_until_ms {
+            return Err(Error::Expired);
+        }
         if selection.model != negotiated.model || negotiated.contract != Version::V1 {
             return Err(Error::Negotiation);
         }
         let c = &negotiated.capabilities;
-        let mode_supported = match selection.mode { Mode::Inference => c.chat, Mode::NativeAgent => c.agent };
-        if mode_supported != Support::Supported { return Err(Error::Unsupported); }
-        if negotiated.efforts.len() > MAX_EFFORTS || negotiated.efforts.iter().enumerate().any(|(i, e)| negotiated.efforts[..i].contains(e)) {
+        let mode_supported = match selection.mode {
+            Mode::Inference => c.chat,
+            Mode::NativeAgent => c.agent,
+        };
+        if mode_supported != Support::Supported {
+            return Err(Error::Unsupported);
+        }
+        if negotiated.efforts.len() > MAX_EFFORTS
+            || negotiated
+                .efforts
+                .iter()
+                .enumerate()
+                .any(|(i, e)| negotiated.efforts[..i].contains(e))
+        {
             return Err(Error::Effort);
         }
         if c.reasoning_levels != Support::Supported && !negotiated.efforts.is_empty() {
@@ -163,43 +222,97 @@ impl Binding {
                 return Err(Error::Effort);
             }
         }
-        Ok(Self { selection, revision: negotiated.revision.clone(), contract: negotiated.contract,
-            billing: profile.billing, capabilities: c.clone(), valid_until_ms: profile.valid_until_ms.min(negotiated.valid_until_ms),
-            account_expiry_ms: profile.valid_until_ms, negotiation_expiry_ms: negotiated.valid_until_ms, efforts: negotiated.efforts.clone() })
+        Ok(Self {
+            selection,
+            revision: negotiated.revision.clone(),
+            contract: negotiated.contract,
+            billing: profile.billing,
+            capabilities: c.clone(),
+            valid_until_ms: profile.valid_until_ms.min(negotiated.valid_until_ms),
+            account_expiry_ms: profile.valid_until_ms,
+            negotiation_expiry_ms: negotiated.valid_until_ms,
+            efforts: negotiated.efforts.clone(),
+        })
     }
-    pub fn selection(&self) -> &Selection { &self.selection }
-    pub fn revision(&self) -> &NegotiationId { &self.revision }
-    pub fn capabilities(&self) -> &Capabilities { &self.capabilities }
-    pub fn billing(&self) -> Billing { self.billing }
-    pub fn efforts(&self) -> &[EffortId] { &self.efforts }
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+    pub fn revision(&self) -> &NegotiationId {
+        &self.revision
+    }
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+    pub fn billing(&self) -> Billing {
+        self.billing
+    }
+    pub fn efforts(&self) -> &[EffortId] {
+        &self.efforts
+    }
     pub fn harness(&self) -> Harness {
-        match self.selection.mode { Mode::Inference => Harness::Host, Mode::NativeAgent => Harness::Provider }
+        match self.selection.mode {
+            Mode::Inference => Harness::Host,
+            Mode::NativeAgent => Harness::Provider,
+        }
     }
     /// Recheck current snapshots before a new effect; never silently reroute.
-    pub fn revalidate(&self, profile: &AccountSnapshot, negotiated: &Negotiated, now_ms: u64) -> Result<(), Error> {
-        if now_ms >= self.valid_until_ms { return Err(Error::Expired); }
+    pub fn revalidate(
+        &self,
+        profile: &AccountSnapshot,
+        negotiated: &Negotiated,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        if now_ms >= self.valid_until_ms {
+            return Err(Error::Expired);
+        }
         let current = Self::admit(self.selection.clone(), profile, negotiated, now_ms)?;
-        if current != *self { return Err(Error::Negotiation); }
+        if current != *self {
+            return Err(Error::Negotiation);
+        }
         Ok(())
     }
 }
 
 /// No payload is copied by a handoff. Evidence only references a host review.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThreadOrigin { New, Handoff { previous: ThreadId, review: EvidenceId } }
+pub enum ThreadOrigin {
+    New,
+    Handoff {
+        previous: ThreadId,
+        review: EvidenceId,
+    },
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadBinding { id: ThreadId, binding: Binding, origin: ThreadOrigin }
+pub struct ThreadBinding {
+    id: ThreadId,
+    binding: Binding,
+    origin: ThreadOrigin,
+}
 impl ThreadBinding {
     pub fn new(id: ThreadId, binding: Binding, origin: ThreadOrigin) -> Result<Self, Error> {
-        if matches!(&origin, ThreadOrigin::Handoff { previous, .. } if previous == &id) { return Err(Error::Thread); }
-        Ok(Self { id, binding, origin })
+        if matches!(&origin, ThreadOrigin::Handoff { previous, .. } if previous == &id) {
+            return Err(Error::Thread);
+        }
+        Ok(Self {
+            id,
+            binding,
+            origin,
+        })
     }
-    pub fn id(&self) -> &ThreadId { &self.id }
-    pub fn binding(&self) -> &Binding { &self.binding }
-    pub fn origin(&self) -> &ThreadOrigin { &self.origin }
+    pub fn id(&self) -> &ThreadId {
+        &self.id
+    }
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+    pub fn origin(&self) -> &ThreadOrigin {
+        &self.origin
+    }
     /// Lab accepts only the exact existing binding for reuse. No native resume call.
     pub fn check_reuse(&self, candidate: &Binding) -> Result<(), Error> {
-        if &self.binding != candidate { return Err(Error::Thread); }
+        if &self.binding != candidate {
+            return Err(Error::Thread);
+        }
         Ok(())
     }
 }
@@ -243,9 +356,15 @@ impl Binding {
         if window.billing != self.billing || window.revision != self.revision {
             return Err(Error::Usage);
         }
-        if self.capabilities.rate_windows != Support::Supported { return Err(Error::Unsupported); }
+        if self.capabilities.rate_windows != Support::Supported {
+            return Err(Error::Unsupported);
+        }
         if self.capabilities.reset_time != Support::Supported
-            && !matches!(&window.reset_unix_ms, Observation::Unknown | Observation::NotApplicable) {
+            && !matches!(
+                &window.reset_unix_ms,
+                Observation::Unknown | Observation::NotApplicable
+            )
+        {
             return Err(Error::Unsupported);
         }
         Ok(())
@@ -253,14 +372,33 @@ impl Binding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Failure { Unauthorized, RateLimited, Transport, Provider, Unknown }
+pub enum Failure {
+    Unauthorized,
+    RateLimited,
+    Transport,
+    Provider,
+    Unknown,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State { Running, CancelRequested, Completed, Cancelled, Failed(Failure) }
+pub enum State {
+    Running,
+    CancelRequested,
+    Completed,
+    Cancelled,
+    Failed(Failure),
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventKind {
-    Text(EvidenceId), Tool(EvidenceId), Diff(EvidenceId), Approval(EvidenceId),
-    PublicSummary(EvidenceId), NativeMetadata(EvidenceId), Usage(UsageReport),
-    Completed, Cancelled, Failed(Failure),
+    Text(EvidenceId),
+    Tool(EvidenceId),
+    Diff(EvidenceId),
+    Approval(EvidenceId),
+    PublicSummary(EvidenceId),
+    NativeMetadata(EvidenceId),
+    Usage(UsageReport),
+    Completed,
+    Cancelled,
+    Failed(Failure),
 }
 
 /// Only redacted evidence references; raw provider events and private reasoning are absent.
@@ -287,33 +425,78 @@ pub struct Run {
     last_usage: Option<UsageReport>,
 }
 impl Run {
-    pub fn new(id: RunId, thread: ThreadBinding, profile: &AccountSnapshot, negotiated: &Negotiated, now_ms: u64) -> Result<Self, Error> {
+    pub fn new(
+        id: RunId,
+        thread: ThreadBinding,
+        profile: &AccountSnapshot,
+        negotiated: &Negotiated,
+        now_ms: u64,
+    ) -> Result<Self, Error> {
         thread.binding.revalidate(profile, negotiated, now_ms)?;
-        Ok(Self { id, thread, state: State::Running, last_sequence: 0, last_usage: None })
+        Ok(Self {
+            id,
+            thread,
+            state: State::Running,
+            last_sequence: 0,
+            last_usage: None,
+        })
     }
-    pub fn thread(&self) -> &ThreadBinding { &self.thread }
-    pub fn state(&self) -> State { self.state }
-    pub fn last_sequence(&self) -> u64 { self.last_sequence }
-    pub fn last_usage(&self) -> Option<&UsageReport> { self.last_usage.as_ref() }
+    pub fn thread(&self) -> &ThreadBinding {
+        &self.thread
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn last_sequence(&self) -> u64 {
+        self.last_sequence
+    }
+    pub fn last_usage(&self) -> Option<&UsageReport> {
+        self.last_usage.as_ref()
+    }
     pub fn request_cancel(&mut self) -> Result<(), Error> {
-        if self.state != State::Running { return Err(Error::State); }
-        if self.thread.binding.capabilities.cancellation != Support::Supported { return Err(Error::Unsupported); }
+        if self.state != State::Running {
+            return Err(Error::State);
+        }
+        if self.thread.binding.capabilities.cancellation != Support::Supported {
+            return Err(Error::Unsupported);
+        }
         self.state = State::CancelRequested;
         Ok(())
     }
     pub fn accept(&mut self, event: Event) -> Result<(), Error> {
         let b = &self.thread.binding;
-        if event.run != self.id || event.thread != self.thread.id || event.scope != b.selection.scope
-            || event.account != b.selection.account || event.model != b.selection.model
-            || event.revision != b.revision || event.contract != b.contract { return Err(Error::Correlation); }
-        if !matches!(self.state, State::Running | State::CancelRequested) { return Err(Error::State); }
-        if event.sequence != self.last_sequence + 1 { return Err(Error::Sequence); }
-        if event.sequence > MAX_EVENTS { return Err(Error::EventLimit); }
+        if event.run != self.id
+            || event.thread != self.thread.id
+            || event.scope != b.selection.scope
+            || event.account != b.selection.account
+            || event.model != b.selection.model
+            || event.revision != b.revision
+            || event.contract != b.contract
+        {
+            return Err(Error::Correlation);
+        }
+        if !matches!(self.state, State::Running | State::CancelRequested) {
+            return Err(Error::State);
+        }
+        if event.sequence != self.last_sequence + 1 {
+            return Err(Error::Sequence);
+        }
+        if event.sequence > MAX_EVENTS {
+            return Err(Error::EventLimit);
+        }
         match event.kind {
-            EventKind::Tool(_) | EventKind::Diff(_) | EventKind::Approval(_) if b.harness() != Harness::Provider => return Err(Error::Unsupported),
+            EventKind::Tool(_) | EventKind::Diff(_) | EventKind::Approval(_)
+                if b.harness() != Harness::Provider =>
+            {
+                return Err(Error::Unsupported);
+            }
             EventKind::Usage(report) => {
-                if report.billing != b.billing { return Err(Error::Usage); }
-                if b.capabilities.token_usage != Support::Supported { return Err(Error::Unsupported); }
+                if report.billing != b.billing {
+                    return Err(Error::Usage);
+                }
+                if b.capabilities.token_usage != Support::Supported {
+                    return Err(Error::Unsupported);
+                }
                 // Latest independent observation, not necessarily cumulative or final.
                 self.last_usage = Some(report);
             }
