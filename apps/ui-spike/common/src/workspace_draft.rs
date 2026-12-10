@@ -112,6 +112,18 @@ impl Draft {
     pub(crate) fn matching_line(&self,line:usize)->bool{
         self.search.as_ref().is_some_and(|s|s.contains_line(line))
     }
+    /// Select only complete graphemes from a previously verified search hit.
+    /// If either boundary splits a cluster, land at a safe caret instead.
+    pub(crate) fn focus_search_range(&mut self,start:usize,len:usize)->bool{
+        if self.input_active(){return false;}
+        let text=self.buffer.text();
+        let Some(end)=start.checked_add(len)else{return false;};
+        if len==0||text.get(start..end).is_none(){return false;}
+        self.selection=if unicode::boundary(text,start)&&unicode::boundary(text,end){
+            Selection{anchor:start,head:end}
+        }else{Selection::collapsed(unicode::floor(text,start))};
+        self.preferred_column=None;self.rejected=false;true
+    }
     pub(crate) fn focus_at(&mut self,mut at:usize)->bool{
         if self.input_active(){return false;}
         let text=self.buffer.text();

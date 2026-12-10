@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 overlay explícito de borradores retenidos en búsqueda global: captura acotada, sustitución de versión disco por buffer en rutas aceptadas, origen y recuentos separados, política compartida, activación sin E/S con selección segura, retorno conservando estado, resultados obsoletos no accionables y repetición explícita. 10 tests escritos, no ejecutados.
+- [ ] **Residual búsqueda con borradores:** rutas no listadas no se buscan; índice/regex/casefold completo, búsqueda global fuera de los límites existentes, prueba de foco/layout/selección y seguridad de producto pendientes.
+
 - [x] F00a/F04 búsqueda de directorio: opciones independientes de mayúsculas ASCII y límites Unicode de palabra, offsets originales, misma política en relectura, controles EN/ES por revisión y edición/repetición explícita con cancelación sin perder resultados previos. 5 tests escritos, no ejecutados.
 - [ ] **Residual opciones de búsqueda:** overlay de borradores, equivalencia Unicode completa, regex/índice persistente, evidencia de foco y controles de ambos toolkits, seguridad de producto. ADR-001 sigue abierta.
 

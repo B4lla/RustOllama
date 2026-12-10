@@ -1,4 +1,4 @@
-//! Explicit, bounded, disk-only search of an accepted F04 directory.
+//! Explicit, bounded search of an accepted F04 directory with an optional retained-draft overlay.
 //! No filesystem watcher, arbitrary paths, persistent index, or write authority.
 use ai_workspace::{Workspace, FileView, MAX_FILE};
 use crate::{Key, Locale, Selection, InputMode, input::Input, search::Search, unicode, git_capture::escaped,
@@ -21,9 +21,10 @@ pub(crate) struct Query{
     text:String,
     pub(crate) ignore_ascii_case:bool,
     pub(crate) whole_word:bool,
+    pub(crate) include_drafts:bool,
 }
 impl From<&str> for Query{
-    fn from(text:&str)->Self{Self{text:text.to_owned(),ignore_ascii_case:false,whole_word:false}}
+    fn from(text:&str)->Self{Self{text:text.to_owned(),ignore_ascii_case:false,whole_word:false,include_drafts:false}}
 }
 impl Query{
     fn normalized<'a>(&self,text:&'a str)->Cow<'a,str>{
@@ -42,6 +43,7 @@ impl Query{
         let exact=if self.ignore_ascii_case{value.eq_ignore_ascii_case(&self.text)}else{value==self.text};
         exact&&Self::accepts(self.boundaries(line).as_deref(),start,end)
     }
+    pub(crate) fn bytes(&self)->usize{self.text.len()}
     pub(crate) fn mode_label(&self,locale:Locale)->String{
         format!("{} · {}",if self.ignore_ascii_case{tr(locale,"Ignore ASCII case","Ignorar mayúsculas ASCII")}
             else{tr(locale,"Case sensitive","Distinguir mayúsculas")},
@@ -49,6 +51,13 @@ impl Query{
             else{tr(locale,"Any substring","Cualquier subcadena")})
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Origin{Disk,Draft}
+
+/// A bounded copy of an already retained in-memory document, not a permission grant.
+pub(crate) struct DraftSnapshot{pub(crate) path:String,pub(crate) file:FileView}
+pub(crate) struct ScanRequest{pub(crate) query:Query,pub(crate) drafts:Vec<DraftSnapshot>}
+
 #[derive(Clone,Debug)]
 pub(crate) struct Hit{
     pub(crate) path:String,
@@ -56,6 +65,7 @@ pub(crate) struct Hit{
     pub(crate) line:usize,
     pub(crate) offset:usize,
     pub(crate) excerpt:String,
+    pub(crate) origin:Origin,
 }
 impl Hit{
     pub(crate) fn matches(&self,file:&FileView,query:&Query)->bool{
@@ -82,13 +92,18 @@ pub(crate) struct Results{
     bytes:usize,
     skipped:usize,
     limited:bool,
+    draft_captures:usize,
+    draft_files:usize,
+    draft_bytes:usize,
 }
 fn tr(locale:Locale,en:&'static str,es:&'static str)->&'static str{match locale{Locale::En=>en,Locale::Es=>es}}
 fn check(flag:&AtomicBool)->Result<(),Failure>{if flag.load(Ordering::Acquire){Err(Failure::Cancelled)}else{Ok(())}}
 impl Results{
     pub(crate) fn summary(&self,locale:Locale)->Vec<String>{
         vec![
-            format!("{}: {} · {} {}",tr(locale,"Disk-only literal search","Búsqueda literal solo en disco"),escaped(self.query.text.as_bytes(),256),
+            format!("{}: {} · {} {}",if self.query.include_drafts{
+                tr(locale,"Literal search with retained drafts","Búsqueda literal con borradores retenidos")
+            }else{tr(locale,"Disk-only literal search","Búsqueda literal solo en disco")},escaped(self.query.text.as_bytes(),256),
                 self.hits.len(),tr(locale,"retained matches","coincidencias retenidas")),
             self.query.mode_label(locale),
             format!("{}: {} · {}: {} · {}: {} / {} · {}: {}",
@@ -98,16 +113,72 @@ impl Results{
             format!("{}: {} · {}",tr(locale,"Excluded / unreadable / skipped entries","Entradas excluidas / ilegibles / omitidas"),
                 self.skipped,if self.limited{tr(locale,"Partial: scan budget reached","Parcial: límite de búsqueda alcanzado")}
                     else{tr(locale,"Within bounded traversal; not a live snapshot","Dentro del recorrido acotado; no es una captura en vivo")}),
-            tr(locale,"Open results reread the file and verify its hash and exact match. Retained drafts are not searched or overwritten; resume their tabs separately.",
-                "Abrir un resultado relee el archivo y verifica su hash y coincidencia exacta. Los borradores retenidos no se buscan ni sobrescriben; continúa desde sus pestañas.").into(),
+            if self.query.include_drafts{
+                format!("{}: {} / {} · {}: {} · {}: {}",
+                    tr(locale,"Drafts visited / captured in scope","Borradores visitados / capturados en ámbito"),self.draft_files,self.draft_captures,
+                    tr(locale,"Draft text bytes","Bytes de borradores"),self.draft_bytes,
+                    tr(locale,"Unvisited draft captures","Capturas de borrador no visitadas"),self.draft_captures.saturating_sub(self.draft_files))
+            }else{
+                tr(locale,"Retained drafts are not searched; resume their tabs separately.",
+                    "Los borradores retenidos no se buscan; continúa desde sus pestañas.").into()
+            },
+            tr(locale,"Disk hits reread the file; draft hits verify the retained buffer. Neither authorizes writes. Changed draft hits require a fresh search.",
+                "Las coincidencias de disco releen el archivo; las de borrador verifican el buffer retenido. Ninguna autoriza escrituras. Los borradores cambiados requieren repetir la búsqueda.").into(),
         ]
     }
 }
-pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:Query,flag:&AtomicBool)->Result<Results,Failure>{
+fn in_scope(path:&str,scope:Option<&str>)->bool{
+    scope.is_none_or(|parent|path.strip_prefix(parent).is_some_and(|rest|rest.starts_with('/')))
+}
+
+/// Keep the same matching and output budget for disk and draft observations.
+fn collect_hits(result:&mut Results,path:&str,file:&FileView,origin:Origin,needle:&str,flag:&AtomicBool)->Result<bool,Failure>{
+    let mut offset=0usize;
+    for (index,line) in file.text.split_inclusive('\n').enumerate(){
+        check(flag)?;
+        let normalized=result.query.normalized(line);
+        let mut candidates=normalized.match_indices(needle).peekable();
+        if candidates.peek().is_none(){offset+=line.len();continue;}
+        let boundaries=result.query.boundaries(line);
+        check(flag)?;
+        for (relative,matched) in candidates{
+            check(flag)?;
+            if !Query::accepts(boundaries.as_deref(),relative,relative+matched.len()){continue;}
+            if result.hits.len()>=MAX_HITS{result.limited=true;return Ok(false);}
+            let start=relative.saturating_sub(40);
+            let end=(relative+matched.len()).saturating_add(40).min(line.len()).min(start+SNIPPET);
+            let excerpt=escaped(&line.as_bytes()[start..end],SNIPPET);
+            result.hits.push(Hit{path:path.to_owned(),hash:file.sha256.clone(),line:index+1,offset:offset+relative,excerpt,origin});
+        }
+        offset+=line.len();
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+fn scan(workspace:&Workspace,scope:Option<&str>,query:Query,flag:&AtomicBool)->Result<Results,Failure>{
+    scan_with_drafts(workspace,scope,&ScanRequest{query,drafts:Vec::new()},flag)
+}
+pub(crate) fn scan_with_drafts(workspace:&Workspace,scope:Option<&str>,request:&ScanRequest,flag:&AtomicBool)->Result<Results,Failure>{
+    let query=request.query.clone();
     Search::validate_query(&query.text).map_err(|_|Failure::Invalid)?;
     check(flag)?;
+    // Validate the bounded handoff before any traversal. Paths are identities from
+    // retained drafts; only a subsequently accepted F04 file listing may select them.
+    if request.drafts.len()>crate::MAX_TABS||(!query.include_drafts&&!request.drafts.is_empty()){
+        return Err(Failure::Invalid);
+    }
+    for (index,draft) in request.drafts.iter().enumerate(){
+        check(flag)?;
+        let file=&draft.file;
+        if draft.path.is_empty()||request.drafts[..index].iter().any(|d|d.path==draft.path)
+            ||file.offset!=0||file.total_bytes!=file.text.len()||file.total_bytes>crate::editor::MAX_BUFFER_BYTES
+            ||ai_workspace::digest(file.text.as_bytes())!=file.sha256{return Err(Failure::Invalid);}
+    }
     let needle=query.normalized(&query.text).into_owned();
-    let mut result=Results{query,hits:Vec::new(),directories:0,entries:0,attempted:0,files:0,bytes:0,skipped:0,limited:false};
+    let draft_captures=request.drafts.iter().filter(|d|in_scope(&d.path,scope)).count();
+    let mut result=Results{query,hits:Vec::new(),directories:0,entries:0,attempted:0,files:0,bytes:0,skipped:0,limited:false,
+        draft_captures,draft_files:0,draft_bytes:0};
     let mut queue=VecDeque::from([(scope.map(str::to_owned),0usize)]);
     'scan:while let Some((directory,depth))=queue.pop_front(){
         check(flag)?;
@@ -140,6 +211,14 @@ pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:Query,flag:&Ato
                 }else{queue.push_back((Some(path),depth+1));}
                 continue;
             }
+            // Prefer a captured draft to the disk contents of the same accepted
+            // logical path, even when the file's disk size has since changed.
+            if let Some(draft)=request.drafts.iter().find(|d|d.path==path){
+                result.draft_files+=1;
+                result.draft_bytes+=draft.file.total_bytes;
+                if !collect_hits(&mut result,&path,&draft.file,Origin::Draft,&needle,flag)?{break 'scan;}
+                continue;
+            }
             if entry.bytes.map_or(true,|bytes|bytes>MAX_FILE as u64){result.skipped+=1;continue;}
             if result.attempted>=MAX_READ_BUDGET/MAX_FILE{
                 result.limited=true;break 'scan;
@@ -150,25 +229,7 @@ pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:Query,flag:&Ato
             };
             check(flag)?;
             result.files+=1;result.bytes+=file.total_bytes;
-            let mut offset=0usize;
-            for (index,line) in file.text.split_inclusive('\n').enumerate(){
-                check(flag)?;
-                let normalized=result.query.normalized(line);
-                let mut candidates=normalized.match_indices(needle.as_str()).peekable();
-                if candidates.peek().is_none(){offset+=line.len();continue;}
-                let boundaries=result.query.boundaries(line);
-                check(flag)?;
-                for (relative,matched) in candidates{
-                    check(flag)?;
-                    if !Query::accepts(boundaries.as_deref(),relative,relative+matched.len()){continue;}
-                    if result.hits.len()>=MAX_HITS{result.limited=true;break 'scan;}
-                    let start=relative.saturating_sub(40);
-                    let end=(relative+matched.len()).saturating_add(40).min(line.len()).min(start+SNIPPET);
-                    let excerpt=escaped(&line.as_bytes()[start..end],SNIPPET);
-                    result.hits.push(Hit{path:path.clone(),hash:file.sha256.clone(),line:index+1,offset:offset+relative,excerpt});
-                }
-                offset+=line.len();
-            }
+            if !collect_hits(&mut result,&path,&file,Origin::Disk,&needle,flag)?{break 'scan;}
         }
         if result.entries>=MAX_ENTRIES&&!queue.is_empty(){result.limited=true;break;}
     }
@@ -177,11 +238,11 @@ pub(crate) fn scan(workspace:&Workspace,scope:Option<&str>,query:Query,flag:&Ato
 }
 
 /// Reuse the bounded literal-query input while keeping the document caret separate.
-pub(crate) struct QueryInput{input:Input,selection:Selection,rejected:bool,ignore_ascii_case:bool,whole_word:bool}
+pub(crate) struct QueryInput{input:Input,selection:Selection,rejected:bool,ignore_ascii_case:bool,whole_word:bool,include_drafts:bool}
 impl Default for QueryInput{
     fn default()->Self{
         let mut input=Input::default();input.open(InputMode::Find);
-        Self{input,selection:Selection::default(),rejected:false,ignore_ascii_case:false,whole_word:false}
+        Self{input,selection:Selection::default(),rejected:false,ignore_ascii_case:false,whole_word:false,include_drafts:false}
     }
 }
 impl QueryInput{
@@ -193,13 +254,16 @@ impl QueryInput{
         input.selection=Selection::collapsed(query.text.len());
         input.ignore_ascii_case=query.ignore_ascii_case;
         input.whole_word=query.whole_word;
+        input.include_drafts=query.include_drafts;
         input
     }
-    pub(crate) fn request(&self)->Query{Query{text:self.query(),ignore_ascii_case:self.ignore_ascii_case,whole_word:self.whole_word}}
+    pub(crate) fn request(&self)->Query{Query{text:self.query(),ignore_ascii_case:self.ignore_ascii_case,whole_word:self.whole_word,include_drafts:self.include_drafts}}
     pub(crate) fn ignore_ascii_case(&self)->bool{self.ignore_ascii_case}
     pub(crate) fn whole_word(&self)->bool{self.whole_word}
     pub(crate) fn toggle_ascii_case(&mut self){self.ignore_ascii_case=!self.ignore_ascii_case;}
     pub(crate) fn toggle_whole_word(&mut self){self.whole_word=!self.whole_word;}
+    pub(crate) fn include_drafts(&self)->bool{self.include_drafts}
+    pub(crate) fn toggle_drafts(&mut self){self.include_drafts=!self.include_drafts;}
     pub(crate) fn selected(&self)->Option<String>{
         let range=self.selection.range();
         if range.is_empty(){return None;}
@@ -305,19 +369,19 @@ mod matching_tests{
         std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
         std::fs::write(root.join("a"),"é NEEDLE needle\r\nÉ needle")?;
         let w=Workspace::open(&root,&control)?;
-        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:false};
+        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:false,include_drafts:false};
         let r=scan(&w,None,q.clone(),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
         assert_eq!(r.hits.iter().map(|h|(h.line,h.offset)).collect::<Vec<_>>(),vec![(1,3),(1,10),(2,21)]);
         let file=w.read("a",0,MAX_FILE)?;
         assert!(r.hits.iter().all(|h|h.matches(&file,&q)));
         assert!(!r.hits[0].matches(&file,&Query::from("needle")));
-        let accented=Query{text:"é".into(),ignore_ascii_case:true,whole_word:false};
+        let accented=Query{text:"é".into(),ignore_ascii_case:true,whole_word:false,include_drafts:false};
         let r=scan(&w,None,accented,&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
         assert_eq!(r.hits.len(),1);Ok(())
     }
     #[test]
     fn word_boundaries_reject_embedded_and_combining_matches(){
-        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:true};
+        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:true,include_drafts:false};
         for (line,at,expected) in [("NEEDLE!",0,true),("xneedle",1,false),("needle_x",0,false),
             ("needle\u{301}",0,false),("é needle",3,true),("needle\r\n",0,true),("x needle y",2,true)]{
             assert_eq!(q.matches_at(line,at),expected,"{line:?}");
@@ -331,12 +395,12 @@ mod matching_tests{
         std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
         std::fs::write(root.join("a"),"needle needle_x NEEDLE\nneedle\u{301} needle.")?;
         let w=Workspace::open(&root,&control)?;
-        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:true};
+        let q=Query{text:"needle".into(),ignore_ascii_case:true,whole_word:true,include_drafts:false};
         let r=scan(&w,None,q.clone(),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
         assert_eq!(r.hits.len(),3);
         let file=w.read("a",0,MAX_FILE)?;
         assert!(r.hits.iter().all(|h|h.matches(&file,&q)));
-        let forged=Hit{path:"a".into(),hash:file.sha256.clone(),line:1,offset:7,excerpt:String::new()};
+        let forged=Hit{path:"a".into(),hash:file.sha256.clone(),line:1,offset:7,excerpt:String::new(),origin:Origin::Disk};
         assert!(!forged.matches(&file,&q));Ok(())
     }
     #[test]
@@ -350,5 +414,76 @@ mod matching_tests{
         reopened.toggle_whole_word();
         assert_eq!(input.request(),q);assert!(!reopened.whole_word());
         assert!(reopened.ignore_ascii_case());
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests{
+    use super::*;
+    fn snapshot(path:&str,text:&str)->DraftSnapshot{
+        DraftSnapshot{path:path.into(),file:FileView{offset:0,total_bytes:text.len(),text:text.into(),
+            sha256:ai_workspace::digest(text.as_bytes())}}
+    }
+    fn setup()->Result<(tempfile::TempDir,Workspace),Box<dyn std::error::Error>>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        std::fs::create_dir(root.join("src"))?;std::fs::create_dir(root.join("src2"))?;
+        std::fs::write(root.join("src/a"),"needle disk")?;
+        std::fs::write(root.join("src/b"),"needle untouched")?;
+        std::fs::write(root.join("src2/c"),"needle outside")?;
+        let w=Workspace::open(&root,&control)?;Ok((t,w))
+    }
+    fn request(drafts:Vec<DraftSnapshot>)->ScanRequest{
+        let mut query=Query::from("needle");query.include_drafts=true;
+        ScanRequest{query,drafts}
+    }
+    #[test]
+    fn overlay_replaces_disk_and_keeps_scope_component_boundary()->Result<(),Box<dyn std::error::Error>>{
+        let (_t,w)=setup()?;
+        let req=request(vec![snapshot("src/a","é needle unsaved"),snapshot("src2/c","needle outside draft")]);
+        let result=scan_with_drafts(&w,Some("src"),&req,&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(result.hits.len(),2);assert_eq!(result.draft_files,1);assert_eq!(result.draft_captures,1);
+        assert_eq!(result.attempted,1);assert_eq!(result.files,1);
+        assert_eq!(result.hits[0].origin,Origin::Draft);assert_eq!(result.hits[0].offset,3);
+        assert!(result.hits[0].matches(&req.drafts[0].file,&req.query));
+        assert_eq!(result.hits[1].origin,Origin::Disk);
+        assert!(!result.hits[0].matches(&w.read("src/a",0,MAX_FILE)?,&req.query));Ok(())
+    }
+    #[test]
+    fn removed_match_never_falls_back_to_disk_and_unlisted_capture_is_reported()->Result<(),Box<dyn std::error::Error>>{
+        let (_t,w)=setup()?;
+        let req=request(vec![snapshot("src/a","removed"),snapshot("src/missing","needle phantom")]);
+        let result=scan_with_drafts(&w,Some("src"),&req,&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(result.hits.len(),1);assert_eq!(result.hits[0].path,"src/b");
+        assert_eq!(result.draft_captures,2);assert_eq!(result.draft_files,1);Ok(())
+    }
+    #[test]
+    fn overlay_validates_handoff_and_rejects_duplicate_or_bad_hash()->Result<(),Box<dyn std::error::Error>>{
+        let (_t,w)=setup()?;
+        let flag=AtomicBool::new(false);
+        let req=request(vec![snapshot("src/a","needle"),snapshot("src/a","other")]);
+        assert!(matches!(scan_with_drafts(&w,None,&req,&flag),Err(Failure::Invalid)));
+        let mut req=request(vec![snapshot("src/a","needle")]);
+        req.drafts[0].file.sha256="invalid".into();
+        assert!(matches!(scan_with_drafts(&w,None,&req,&flag),Err(Failure::Invalid)));
+        let mut req=request(vec![snapshot("src/a","needle")]);req.query.include_drafts=false;
+        assert!(matches!(scan_with_drafts(&w,None,&req,&flag),Err(Failure::Invalid)));Ok(())
+    }
+    #[test]
+    fn overlay_shares_hit_budget_and_cancellation()->Result<(),Box<dyn std::error::Error>>{
+        let (_t,w)=setup()?;
+        let req=request(vec![snapshot("src/a",&"needle ".repeat(MAX_HITS+1))]);
+        let result=scan_with_drafts(&w,Some("src"),&req,&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(result.hits.len(),MAX_HITS);assert!(result.limited);
+        assert!(result.hits.iter().all(|h|h.origin==Origin::Draft));
+        assert!(matches!(scan_with_drafts(&w,None,&req,&AtomicBool::new(true)),Err(Failure::Cancelled)));Ok(())
+    }
+    #[test]
+    fn repeated_query_keeps_overlay_option(){
+        let mut input=QueryInput::default();assert!(!input.include_drafts());
+        assert!(input.key(Key::Paste("needle")));input.toggle_drafts();
+        let mut next=QueryInput::from_query(&input.request());
+        assert!(next.include_drafts());next.toggle_drafts();
+        assert!(!next.include_drafts());assert!(input.include_drafts());
     }
 }

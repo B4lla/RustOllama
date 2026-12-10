@@ -3,7 +3,7 @@
 //! Default read-only. Explicit F04 laboratory opt-in allows reviewed mutations, not product authority.
 use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, InputMode, git_capture::escaped};
 use crate::workspace_draft::{Draft, External};
-use crate::workspace_search::{self, QueryInput, Results as GlobalResults, Landing, Query};
+use crate::workspace_search::{self, QueryInput, Results as GlobalResults, Landing, Origin, DraftSnapshot, ScanRequest};
 use crate::workspace_write::{self, Plan, Outcome, Status, Receipt, Rejection};
 use crate::{ConflictChoice, workspace_conflict::{self, Extra, Choice, Review}};
 use ai_workspace::{Workspace, Error, Listing, FileView, MAX_FILE};
@@ -43,11 +43,11 @@ pub enum WorkspaceCommand {
     BrowseFiles, OpenDrafts, ActivateDraft(usize),
     PinDraft(usize), PinPrevious, PinNext, UnpinDraft,
     FindDraft, GotoDraft, ReplaceDraft, SubmitInput, CancelInput, SearchNext, SearchPrevious, ClearSearch, ReplaceOne, ReplaceAll, FocusSpan(usize),
-    BeginGlobalSearch, SubmitGlobalSearch, CancelGlobalSearch, ToggleGlobalAsciiCase, ToggleGlobalWholeWord, OpenSearchHit(usize), BackToSearch,
+    BeginGlobalSearch, SubmitGlobalSearch, CancelGlobalSearch, ToggleGlobalAsciiCase, ToggleGlobalWholeWord, ToggleGlobalDrafts, OpenSearchHit(usize), BackToSearch,
 }
 impl WorkspaceCommand{
     pub fn focuses_editor(self)->bool{
-        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord)
+        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord|Self::ToggleGlobalDrafts)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -126,7 +126,7 @@ impl Payload {
     fn len(&self)->usize {match self{Self::Directory(d)=>d.entries.len(),Self::File(p)=>p.spans.len(),Self::Mutation(_)=>0,Self::GlobalSearch(results)=>results.hits.len()}}
 }
 pub struct WorkspaceRequest {
-    revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>, mutation:Option<Plan>, scan:Option<Query>,
+    revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>, mutation:Option<Plan>, scan:Option<ScanRequest>,
 }
 pub struct WorkspaceCompletion { revision:u64, location:Location, result:Result<Payload,Failure> }
 impl WorkspaceRequest {
@@ -137,9 +137,9 @@ impl WorkspaceRequest {
         // limits and a cooperative lock. It is not safe for a hostile live tree.
         let workspace=Workspace::open(&self.root,&self.control)?;
         check_cancel(&self.cancel)?;
-        if let Some(query)=&self.scan{
+        if let Some(scan)=&self.scan{
             if matches!(self.location,Location::File(_)){return Err(Failure::Invalid);}
-            return workspace_search::scan(&workspace,self.location.logical(),query.clone(),&self.cancel).map(Payload::GlobalSearch);
+            return workspace_search::scan_with_drafts(&workspace,self.location.logical(),scan,&self.cancel).map(Payload::GlobalSearch);
         }
         let result=match &self.location{
             Location::Root=>Payload::Directory(workspace.list(None)?),
@@ -285,6 +285,20 @@ impl WorkspaceView{
         if self.open_count()==0{(0,false)}else{(self.revision,self.attention_count()>0)}
     }
     fn parked_index(&self,path:&str)->Option<usize>{self.parked.iter().position(|d|d.path==path)}
+    fn search_hit_available(&self,hit:&workspace_search::Hit)->bool{
+        match hit.origin{
+            Origin::Disk=>self.parked_index(&hit.path).is_none(),
+            Origin::Draft=>self.parked_index(&hit.path).and_then(|i|self.parked.get(i))
+                .is_some_and(|d|d.draft.preview.file.sha256==hit.hash),
+        }
+    }
+    fn capture_search_drafts(&self)->Vec<DraftSnapshot>{
+        self.parked.iter().map(|d|{
+            let file=&d.draft.preview.file;
+            DraftSnapshot{path:d.path.clone(),file:FileView{offset:file.offset,total_bytes:file.total_bytes,
+                text:file.text.clone(),sha256:file.sha256.clone()}}
+        }).collect()
+    }
     fn pinned_document(&self)->Option<(&PinnedDraft,&ParkedDraft)>{
         let pin=self.pinned.as_ref()?;
         Some((pin,self.parked.get(self.parked_index(&pin.path)?)?))
@@ -463,7 +477,7 @@ impl WorkspaceView{
         if self.config.is_none()||self.revision==u64::MAX||self.mutation_in_flight(){return false;}
         if let Some(input)=&self.global_input{
             return self.active&&!self.busy()&&match command{
-                SubmitGlobalSearch=>input.valid(),CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord=>true,_=>false,
+                SubmitGlobalSearch=>input.valid(),CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord|ToggleGlobalDrafts=>true,_=>false,
             };
         }
         if let Some(plan)=&self.write_review{
@@ -563,9 +577,9 @@ impl WorkspaceView{
             SubmitInput|CancelInput|ReplaceOne|ReplaceAll=>false,
             BeginGlobalSearch=>self.active&&!self.busy()&&!drafting&&!matches!(self.location,Location::File(_)),
             OpenSearchHit(index)=>self.active&&!self.busy()&&!drafting&&index>=self.start&&index<self.start.saturating_add(PAGE)
-                &&matches!(&self.payload,Some(Payload::GlobalSearch(results)) if results.hits.get(index).is_some_and(|hit|self.parked_index(&hit.path).is_none())),
+                &&matches!(&self.payload,Some(Payload::GlobalSearch(results)) if results.hits.get(index).is_some_and(|hit|self.search_hit_available(hit))),
             BackToSearch=>self.active&&!self.busy()&&self.back_results.is_some()&&self.can_park(),
-            SubmitGlobalSearch|CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord=>false,
+            SubmitGlobalSearch|CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord|ToggleGlobalDrafts=>false,
         }
     }
     fn action(&self,command:WorkspaceCommand)->Option<Action>{
@@ -582,7 +596,9 @@ impl WorkspaceView{
             ascii.selected=input.ignore_ascii_case();
             let mut word=spec("workspace-global-word",Text::WorkspaceGlobalWholeWord,ToggleGlobalWholeWord);
             word.selected=input.whole_word();
-            return vec![ascii,word,spec("workspace-global-submit",Text::WorkspaceGlobalRun,SubmitGlobalSearch),
+            let mut drafts=spec("workspace-global-drafts",Text::WorkspaceGlobalDrafts,ToggleGlobalDrafts);
+            drafts.selected=input.include_drafts();
+            return vec![ascii,word,drafts,spec("workspace-global-submit",Text::WorkspaceGlobalRun,SubmitGlobalSearch),
                 spec("workspace-global-cancel-input",Text::CloseCancel,CancelGlobalSearch)];
         }
         if let Some(draft)=self.draft.as_ref().filter(|d|d.input_active()){
@@ -723,22 +739,44 @@ impl WorkspaceView{
             ToggleGlobalWholeWord=>{
                 let Some(input)=self.global_input.as_mut()else{return false;};input.toggle_whole_word();
             }
+            ToggleGlobalDrafts=>{
+                let Some(input)=self.global_input.as_mut()else{return false;};input.toggle_drafts();
+            }
             CancelGlobalSearch=>self.global_input=None,
             SubmitGlobalSearch=>{
                 let Some(input)=self.global_input.take()else{return false;};
                 let query=input.request();
+                let drafts=if query.include_drafts{self.capture_search_drafts()}else{Vec::new()};
                 let Some((root,control))=self.config.clone()else{return false;};
                 self.clear();self.failure=None;self.back_results=None;
                 self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),
-                    cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:Some(query)});
+                    cancel:Arc::new(AtomicBool::new(false)),mutation:None,scan:Some(ScanRequest{query,drafts})});
             }
             OpenSearchHit(index)=>{
-                let Some(Payload::GlobalSearch(results))=self.payload.take()else{return false;};
+                let Some(Payload::GlobalSearch(results))=&self.payload else{return false;};
                 let Some(hit)=results.hits.get(index)else{return false;};
                 let landing=Landing{hit:hit.clone(),query:results.query.clone()};
                 let scope=self.location.clone();let start=self.start;
-                if !self.enqueue(Location::File(landing.hit.path.clone())){return false;}
-                self.pending_hit=Some(landing);self.back_results=Some((scope,results,start));
+                let draft_index=if landing.hit.origin==Origin::Draft{
+                    let Some(i)=self.parked_index(&landing.hit.path)else{return false;};
+                    let Some(d)=self.parked.get(i)else{return false;};
+                    if !landing.hit.matches(&d.draft.preview.file,&landing.query){return false;}
+                    Some(i)
+                }else{None};
+                let Some(Payload::GlobalSearch(results))=self.payload.take()else{return false;};
+                if let Some(i)=draft_index{
+                    if !self.activate_parked(i){return false;}
+                    // Display the captured buffer, not its baseline or recovery copy.
+                    self.extra=None;
+                    let Some(draft)=self.draft.as_mut()else{return false;};
+                    draft.show_original=false;
+                    let _=draft.focus_search_range(landing.hit.offset,landing.query.bytes());
+                    self.reveal_caret();
+                }else{
+                    if !self.enqueue(Location::File(landing.hit.path.clone())){return false;}
+                    self.pending_hit=Some(landing);
+                }
+                self.back_results=Some((scope,results,start));
             }
             BackToSearch=>{
                 if !self.park(){return false;}
@@ -961,8 +999,13 @@ impl WorkspaceView{
             }else{match &self.payload{
                 Some(Payload::GlobalSearch(results))=>(self.start..end).filter_map(|i|{
                     let hit=results.hits.get(i)?;
-                    let parked=if self.parked_index(&hit.path).is_some(){tr(locale," · draft open (use tab)"," · borrador abierto (usa pestaña)")}else{""};
-                    Some(row(i,format!("{}:{} · byte {} · {}{parked}",escaped(hit.path.as_bytes(),256),hit.line,hit.offset,hit.excerpt),
+                    let source=match hit.origin{
+                        Origin::Draft if self.search_hit_available(hit)=>tr(locale," · retained draft"," · borrador retenido"),
+                        Origin::Draft=>tr(locale," · stale draft (repeat search)"," · borrador obsoleto (repite búsqueda)"),
+                        Origin::Disk if self.parked_index(&hit.path).is_some()=>tr(locale," · draft open (use tab)"," · borrador abierto (usa pestaña)"),
+                        Origin::Disk=>tr(locale," · disk"," · disco"),
+                    };
+                    Some(row(i,format!("{}:{} · byte {} · {}{source}",escaped(hit.path.as_bytes(),256),hit.line,hit.offset,hit.excerpt),
                         self.action(WorkspaceCommand::OpenSearchHit(i))))
                 }).collect(),
                 Some(Payload::Directory(d))=>(self.start..end).filter_map(|i|{
@@ -989,15 +1032,19 @@ impl WorkspaceView{
         if self.busy(){
             lines.push(if self.cancelling(){tr(locale,"Cancelling; waiting for current I/O","Cancelando; esperando a la E/S actual")}
                 else if self.search_running||self.pending.as_ref().is_some_and(|r|r.scan.is_some()){
-                    tr(locale,"Searching disk under selected directory…","Buscando en disco bajo el directorio seleccionado…")
+                    tr(locale,"Searching selected directory…","Buscando en el directorio seleccionado…")
                 }else{tr(locale,"Reading location…","Leyendo ubicación…")}.into());
             return lines;
         }
         lines.push(format!("{}: {}/{} · {}: {}",tr(locale,"Open drafts","Borradores abiertos"),self.open_count(),MAX_OPEN_DRAFTS,
             tr(locale,"Need preservation","Requieren conservación"),self.attention_count()));
         if let Some(input)=&self.global_input{
-            lines.push(tr(locale,"Search scope is the displayed directory and its descendants. Literal, disk only; confirm before scanning.",
-                "El ámbito es el directorio mostrado y sus descendientes. Literal, solo disco; confirma antes de buscar.").into());
+            lines.push(tr(locale,"Search scope is the displayed directory and its descendants. Confirm before scanning.",
+                "El ámbito es el directorio mostrado y sus descendientes. Confirma antes de buscar.").into());
+            lines.push(if input.include_drafts(){
+                tr(locale,"Use retained draft text instead of disk for matching listed paths; unlisted drafts are not scanned.",
+                    "Usa el texto del borrador retenido en vez del disco para rutas listadas; los borradores no listados no se buscan.")
+            }else{tr(locale,"Disk only; no draft contents are scanned.","Solo disco; no se busca contenido de borradores.")}.into());
             lines.push(input.request().mode_label(locale));
             lines.push(tr(locale,"Case folding affects ASCII A–Z only; word boundaries follow Unicode segmentation.",
                 "La equivalencia de mayúsculas solo afecta ASCII A–Z; los límites de palabra siguen la segmentación Unicode.").into());
@@ -1009,7 +1056,7 @@ impl WorkspaceView{
         }
         if let Some(draft)=&self.draft{
             lines.extend(draft.summary(locale));
-            if self.back_results.is_some(){lines.push(tr(locale,"Back to search preserves this draft; results remain an earlier disk observation.","Volver a resultados conserva este borrador; los resultados siguen siendo una observación anterior del disco.").into());}
+            if self.back_results.is_some(){lines.push(tr(locale,"Back to search preserves this draft; results remain earlier disk or buffer observations.","Volver a resultados conserva este borrador; los resultados siguen siendo observaciones anteriores de disco o buffer.").into());}
             if self.draft_token().is_some(){
                 lines.push(tr(locale,"Select a visible row to move the caret to its grapheme-safe start; > caret, * matching line.","Selecciona una fila visible para mover el cursor a su inicio seguro Unicode; > cursor, * línea coincidente.").into());
             }
@@ -1699,6 +1746,90 @@ mod global_search_view_tests{
         assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalAsciiCase));
         assert!(key(&mut v,Key::Enter));finish(&mut v)?;
         assert_eq!(v.display().rows.len(),2);Ok(())
+    }
+    fn make_retained_draft(v:&mut WorkspaceView)->io::Result<()>{
+        assert!(apply(v,WorkspaceCommand::Entry(1)));finish(v)?;
+        assert!(apply(v,WorkspaceCommand::Entry(0)));finish(v)?;
+        assert!(apply(v,WorkspaceCommand::BeginDraft));
+        assert!(key(v,Key::SelectAll));assert!(key(v,Key::Paste("é DRAFT needle")));
+        assert!(apply(v,WorkspaceCommand::BrowseFiles));finish(v)?;
+        assert_eq!(v.parked.len(),1);Ok(())
+    }
+    fn overlay_search(v:&mut WorkspaceView,q:&str)->io::Result<()>{
+        assert!(apply(v,WorkspaceCommand::BeginGlobalSearch));
+        assert!(key(v,Key::SelectAll)||v.global_input.as_ref().is_some_and(|i|i.query().is_empty()));
+        assert!(key(v,Key::Paste(q)));
+        if !v.global_input.as_ref().is_some_and(QueryInput::include_drafts){
+            assert!(apply(v,WorkspaceCommand::ToggleGlobalDrafts));
+        }
+        assert!(key(v,Key::Enter));finish(v)
+    }
+    #[test]
+    fn overlay_hit_opens_exact_retained_buffer_without_worker_and_selects_match()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        make_retained_draft(&mut v)?;overlay_search(&mut v,"DRAFT")?;
+        assert_eq!(v.display().rows.len(),1);assert!(v.display().rows[0].text.contains("retained draft"));
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));assert!(!v.ready());
+        assert!(!v.apply(old,WorkspaceCommand::OpenSearchHit(0),Locale::En));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="é DRAFT needle"));
+        assert_eq!(v.draft.as_ref().and_then(Draft::selected_text).as_deref(),Some("DRAFT"));
+        assert!(!std::fs::read_to_string(root.join("src/a.txt"))?.contains("DRAFT"));
+        assert!(apply(&mut v,WorkspaceCommand::BackToSearch));assert_eq!(v.display().rows.len(),1);
+        assert!(v.display().rows[0].action.is_some());Ok(())
+    }
+    #[test]
+    fn edited_overlay_hit_is_stale_until_explicit_repeat()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        make_retained_draft(&mut v)?;overlay_search(&mut v,"DRAFT")?;
+        assert!(apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));
+        assert!(key(&mut v,Key::Insert("NEW")));
+        assert!(apply(&mut v,WorkspaceCommand::BackToSearch));
+        assert!(v.display().rows[0].text.contains("stale draft"));assert!(v.display().rows[0].action.is_none());
+        assert!(!apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));
+        overlay_search(&mut v,"NEW")?;assert_eq!(v.display().rows.len(),1);
+        assert!(apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));
+        assert_eq!(v.draft.as_ref().and_then(Draft::selected_text).as_deref(),Some("NEW"));Ok(())
+    }
+    #[test]
+    fn overlay_toggle_cancel_preserves_previous_results_and_default_disk_policy()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        make_retained_draft(&mut v)?;search(&mut v,"needle")?;
+        assert_eq!(v.display().rows.len(),2);assert!(v.display().rows[0].action.is_none());
+        assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalDrafts));
+        assert!(!v.apply(old,WorkspaceCommand::ToggleGlobalDrafts,Locale::En));
+        assert!(v.controls().iter().any(|c|c.id=="workspace-global-drafts"&&c.selected));
+        assert!(key(&mut v,Key::Escape));assert!(!v.ready());assert!(v.display().rows[0].action.is_none());
+        overlay_search(&mut v,"needle")?;
+        assert_eq!(v.display().rows.len(),2);assert!(v.display().rows[0].action.is_some());
+        assert!(v.display().rows[1].text.contains("disk"));Ok(())
+    }
+    #[test]
+    fn overlay_activation_restores_draft_not_original_and_unpins_same_document()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        make_retained_draft(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(apply(&mut v,WorkspaceCommand::ShowOriginal));
+        assert!(apply(&mut v,WorkspaceCommand::BrowseFiles));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::PinDraft(0)));
+        overlay_search(&mut v,"DRAFT")?;
+        assert!(apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));assert!(v.pinned.is_none());
+        assert!(v.draft.as_ref().is_some_and(|d|!d.show_original));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="é DRAFT needle"));
+        assert!(apply(&mut v,WorkspaceCommand::BackToSearch));assert_eq!(v.parked.len(),1);Ok(())
+    }
+    #[test]
+    fn cancelled_overlay_worker_cannot_restore_results_or_destroy_parked_buffer()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        make_retained_draft(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));
+        assert!(key(&mut v,Key::Paste("DRAFT")));assert!(apply(&mut v,WorkspaceCommand::ToggleGlobalDrafts));
+        assert!(key(&mut v,Key::Enter));
+        let req=v.take().ok_or_else(||io::Error::other("scan"))?;
+        assert!(apply(&mut v,WorkspaceCommand::Cancel));assert!(v.complete(req.run(),Locale::En));
+        assert!(v.display().rows.is_empty());assert_eq!(v.parked.len(),1);
+        assert!(v.parked[0].draft.preview.file.text.contains("DRAFT"));
+        assert!(v.dirty_state().1);Ok(())
     }
     #[test]
     fn results_pagination_rejects_nonvisible_indices_and_uses_same_scope()->io::Result<()>{
