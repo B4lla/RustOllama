@@ -5,6 +5,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Negative cases inspect native exit codes explicitly.
+$PSNativeCommandUseErrorActionPreference = $false
 if (-not $IsWindows) { throw 'El fixture del motor WebView2 sólo se ejecuta en Windows.' }
 
 $cliPath = (Resolve-Path -LiteralPath $Cli).Path

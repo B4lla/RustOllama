@@ -18,7 +18,9 @@ y revisar el lote local según la [guía del visor](local-source-browser.md).
 
 ```powershell
 cargo build --locked -p ai-cli
-dotnet build .\native\browser-webview2\BrowserPreview.csproj -c Release
+Push-Location .\native\browser-webview2
+dotnet build BrowserPreview.csproj -c Release
+Pop-Location
 $hostExe = '.\native\browser-webview2\bin\Release\net8.0-windows\rustollama-browser-preview.exe'
 .\target\debug\ai-cli.exe browser preview-frame $root bundle.json $sha preview.html 1 |
     & $hostExe

@@ -43,7 +43,8 @@ jobs:
       - name: Build separate restricted WebView2 source host
         if: runner.os == 'Windows'
         shell: pwsh
-        run: dotnet build native/browser-webview2/BrowserPreview.csproj -c Release
+        working-directory: native/browser-webview2
+        run: dotnet build BrowserPreview.csproj -c Release
       - name: Check reviewed Rust frame and optional installed WebView2 runtime
         if: runner.os == 'Windows'
         shell: pwsh

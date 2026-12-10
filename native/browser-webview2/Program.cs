@@ -42,7 +42,7 @@ internal static class Program
             return RunWindow(html, args is ["--render-smoke"]);
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
-                                  or UnauthorizedAccessException or System.Text.Json.JsonException
+                                  or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
                                   or TimeoutException or OperationCanceledException or FormatException
                                   or System.Runtime.InteropServices.COMException)
         {
@@ -80,7 +80,13 @@ internal static class Program
             using var view = new WebView2 { Dock = DockStyle.Fill, Visible = false, AllowExternalDrop = false };
             form.Controls.Add(view);
             using var watchdog = new System.Windows.Forms.Timer { Interval = 20_000 };
-            watchdog.Tick += (_, _) => { watchdog.Stop(); form.Close(); };
+            string stage = "environment";
+            watchdog.Tick += (_, _) =>
+            {
+                watchdog.Stop();
+                Console.Error.WriteLine($"WebView2 timed out during {stage}.");
+                form.Close();
+            };
             form.Shown += async (_, _) =>
             {
                 watchdog.Start();
@@ -93,6 +99,7 @@ internal static class Program
                         throw new InvalidOperationException("Effective profile root differs.");
                     var options = env.CreateCoreWebView2ControllerOptions();
                     options.IsInPrivateModeEnabled = true;
+                    stage = "controller";
                     await view.EnsureCoreWebView2Async(env, options);
                     if (form.IsDisposed) return;
                     var core = view.CoreWebView2 ?? throw new InvalidOperationException("Missing WebView2.");
@@ -100,6 +107,7 @@ internal static class Program
                     if (!core.Profile.IsInPrivateModeEnabled)
                         throw new InvalidOperationException("InPrivate profile not granted.");
 
+                    stage = "navigation";
                     Configure(core, env);
                     bool pending = true;
                     ulong? permittedId = null;
@@ -122,14 +130,19 @@ internal static class Program
                             view.Visible = true;
                             result = 0;
                         }
-                        else form.Close();
+                        else
+                        {
+                            if (!rendered) Console.Error.WriteLine($"WebView2 local navigation did not complete: {e.WebErrorStatus}.");
+                            form.Close();
+                        }
                     };
                     core.NavigateToString(html);
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
                     // Event callbacks must not fall through to a partially
                     // configured renderer or expose native exception paths.
+                    Console.Error.WriteLine($"WebView2 failed during {stage}: {error.GetType().Name}.");
                     if (!form.IsDisposed) form.Close();
                 }
             };
@@ -172,6 +185,7 @@ internal static class Program
             CoreWebView2WebResourceRequestSourceKinds.All);
         core.WebResourceRequested += (_, e) =>
         {
+            if (e.Request.Uri == "about:blank") return; // Local in-memory document, no transport.
             e.Response = env.CreateWebResourceResponse(new MemoryStream(), 403, "Blocked", "Content-Length: 0");
         };
     }
