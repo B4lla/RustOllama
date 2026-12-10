@@ -8,8 +8,10 @@ El contrato comprueba scope, revisión, referencia y admisión de imagen en cada
 
 ## Desarrollo pendiente
 - Integración con CAS y referencia durable de PR #1, broker autenticado, cuotas agregadas, revocación/retención de derivados y UI lazy, EXIF/orientación y prueba de corrupción, sandbox de decoders y límites OS.
-- PDF, UTF16, OCR/captioning etiquetado, tokenizer real, FTS5/Tree-sitter, selector y drag/drop. No tocar inferencia distribuida, Arc o NPU en este incremento.
+- PDF, OCR/captioning etiquetado, tokenizer real, FTS5/Tree-sitter, selector y drag/drop. No tocar inferencia distribuida, Arc o NPU en este incremento.
 - Selección final de versión, dependencia, formatos y manejo de imágenes animadas según revisión. No habilitar producto hasta superar F01/F05/F07.
+
+La ingesta UTF16 y ranking de texto se amplían en `docs/evidence/f09-text-retrieval/closure.md`.
 
 ## Validación diferida
 ```sh

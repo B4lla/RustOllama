@@ -3,7 +3,7 @@
 //! No filesystem, MIME sniffer, tokenizer, secret scanner or model access.
 use crate::{Hash, Scope};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Range};
 
 pub const CONTRACT_VERSION: u16 = 1;
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
@@ -11,6 +11,8 @@ const MAX_SOURCES: usize = 4096;
 const MAX_CHUNKS: usize = 32768;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_QUERY_BYTES: usize = 1024;
+const MAX_QUERY_TERMS: usize = 32;
+const MAX_RANK_WORK: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -19,6 +21,7 @@ pub enum Error {
     Stale,
     Missing,
     Capacity,
+    Cancelled,
     UnsupportedText,
 }
 
@@ -320,6 +323,77 @@ impl Index {
         Ok(selection)
     }
 
+    /// Local BM25 candidate over authorized chunks only, with deterministic
+    /// ties and cooperative cancellation. Not FTS5, embeddings, or token counts.
+    pub fn search_ranked(
+        &self, scope: &Scope, revision: u64, allowed: &[SourceRef],
+        folder: Option<&Label>, query: &str, budget: QueryBudget,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Selection, Error> {
+        self.check(scope, revision)?;
+        budget.validate(self.limits)?;
+        if query.len() > MAX_QUERY_BYTES || query.chars().any(char::is_control) { return Err(Error::Invalid); }
+        let terms: BTreeSet<String> = words(query).map(str::to_lowercase).collect();
+        if terms.is_empty() || terms.len() > MAX_QUERY_TERMS { return Err(Error::Invalid); }
+        let sources = self.grants(allowed)?;
+        if cancelled() { return Err(Error::Cancelled); }
+        let mut documents = Vec::new();
+        let mut df = BTreeMap::<&str, usize>::new();
+        let mut total_words = 0usize;
+        let mut work = 0usize;
+        for (label, source) in sources {
+            if folder.is_some_and(|f| !label.as_str().strip_prefix(f.as_str()).is_some_and(|p| p.starts_with('/'))) { continue; }
+            for chunk in &source.chunks {
+                if cancelled() { return Err(Error::Cancelled); }
+                let text = source.text.get(chunk.bytes.clone()).ok_or(Error::Invalid)?;
+                let mut counts = BTreeMap::<&str, usize>::new();
+                let mut length = 0usize;
+                for word in words(text) {
+                    work = work.checked_add(word.len()).ok_or(Error::Capacity)?;
+                    if work > MAX_RANK_WORK { return Err(Error::Capacity); }
+                    if length % 256 == 0 && cancelled() { return Err(Error::Cancelled); }
+                    length += 1;
+                    if let Some(term) = terms.get(&word.to_lowercase()) {
+                        *counts.entry(term.as_str()).or_default() += 1;
+                    }
+                }
+                total_words += length;
+                for term in counts.keys() { *df.entry(term).or_default() += 1; }
+                documents.push((chunk, length, counts));
+            }
+        }
+        let mut selection = Selection { scope: scope.clone(), revision, refs: Vec::new(), bytes: 0, omitted: 0 };
+        if documents.is_empty() || total_words == 0 { return Ok(selection); }
+        let n = documents.len() as f64;
+        let avg = total_words as f64 / n;
+        let mut ranked = Vec::new();
+        // BM25 k1=1.2, b=0.75: provisional ranking parameters.
+        for (chunk, length, counts) in documents {
+            if cancelled() { return Err(Error::Cancelled); }
+            let mut score = 0.0;
+            for (term, tf) in counts {
+                let freq = *df.get(term).ok_or(Error::Invalid)? as f64;
+                let idf = (1.0 + (n-freq+0.5)/(freq+0.5)).ln();
+                let tf = tf as f64;
+                score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length as f64 / avg));
+            }
+            if score > 0.0 { ranked.push((chunk, score)); }
+        }
+        ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x)
+            .then_with(|| a.source.label.cmp(&b.source.label))
+            .then_with(|| a.first_line.cmp(&b.first_line)));
+        for (chunk, _) in ranked {
+            if cancelled() { return Err(Error::Cancelled); }
+            let len = chunk.bytes.len();
+            if selection.refs.len() >= budget.chunks || len > budget.bytes - selection.bytes {
+                selection.omitted += 1; continue;
+            }
+            selection.bytes += len;
+            selection.refs.push(chunk.clone());
+        }
+        Ok(selection)
+    }
+
     /// Recheck current grants, scope, revision and references. Borrows bytes
     /// so the index cannot be mutated while the caller holds these fragments.
     /// Host must still revalidate external file state and measure final tokens.
@@ -355,6 +429,10 @@ impl Index {
         }
         Ok(result)
     }
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> + '_ {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty())
 }
 
 fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize) -> Result<Vec<ChunkRef>, Error> {

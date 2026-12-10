@@ -14,3 +14,7 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ## F09 imágenes (incremento independiente)
 
 Siete pruebas Rust escritas, no ejecutadas. Feature `image-lab` opt-in con dependencia candidata; revisión de lockfile/seguridad pendiente. Ver `docs/evidence/f09-image-attachments/closure.md`. No se acredita soporte multimodal efectivo ni límites OS.
+
+## F09 ingesta Unicode y retrieval
+
+Siete pruebas nuevas escritas, no ejecutadas; no se añade dependencia externa en este commit. Ver `docs/evidence/f09-text-retrieval/closure.md`. No se acredita FTS5, OCR, PDF ni tokenizer real.

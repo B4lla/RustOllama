@@ -5,7 +5,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 ## Desarrollo
 
 - [x] F09 (rama independiente): decodificación PNG/JPEG/WebP opt-in, límites explícitos, hash/scope/revisión, miniaturas lazy autorizadas y ruta multimodal local candidata; siete pruebas escritas, no ejecutadas.
-- [ ] F09 residual: CAS/ACL autenticado, revocación y retención, sandbox y cuotas reales, PDF/UTF16, OCR/captioning, FTS5/Tree-sitter, tokenizer, selector/UI y transferencia autorizada; ver `docs/evidence/f09-image-attachments/closure.md`.
+- [x] F09 ingesta Unicode streaming (UTF8/BOM/UTF16), lineage de derivado, preview de líneas, BM25 local por grants/carpeta y cancelación; siete pruebas nuevas escritas, sin ejecución.
+- [ ] F09 residual: CAS/ACL autenticado, revocación y retención, sandbox y cuotas reales, PDF, líneas largas, OCR/captioning, FTS5/Tree-sitter, tokenizer, selector/UI y transferencia autorizada; ver `docs/evidence/f09-image-attachments/closure.md` y `docs/evidence/f09-text-retrieval/closure.md`.
 - [ ] F09 validación diferida: resolver lockfile, licencias/advisories y ejecutar pruebas de feature, corpus y límites Windows/Linux. No se declara F09 cerrada.
 
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).
