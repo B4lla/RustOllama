@@ -87,6 +87,7 @@ impl Journal {
         flush(&pool,scope,registry.store_mut()).await?;
         Ok(Self{pool,scope,registry:Some(registry)})
     }
+    pub(super) fn scope(&self)->Digest{self.scope}
     pub fn entries(&self)->Result<&[registry::Entry],Error>{
         self.registry.as_ref().ok_or(Error::ReloadRequired)?.entries().map_err(Error::Journal)
     }
@@ -127,6 +128,13 @@ impl Journal {
         scheduler_receipt:Digest,opt_in:bool,now:u64)->Result<registry::Admission,Error>{
         self.scoped(current)?;
         self.apply(|r|r.admit(review,current,support,scheduler_receipt,opt_in,now)).await
+    }
+    /// Only the F24 coordinator may use this path: it binds the durable
+    /// reservation identity to the admission in the same journal transaction.
+    pub(super) async fn admit_reserved(&mut self,review:Review,current:Manifest,support:Capability,
+        scheduler_receipt:Digest,reservation:registry::Reservation,now:u64)->Result<registry::Admission,Error>{
+        self.scoped(current)?;
+        self.apply(|r|r.admit_reserved(review,current,support,scheduler_receipt,reservation,now)).await
     }
     pub async fn reject(&mut self,id:Digest,reason:registry::DiscardReason,evidence:Digest)->Result<(),Error>{
         self.apply(|r|r.reject(id,reason,evidence)).await

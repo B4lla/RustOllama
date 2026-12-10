@@ -22,3 +22,5 @@ Catálogo, flags, Scheduler/Ledger F21, runner y proyección: 9 pruebas adiciona
 Colector de recibos y driver Adapter: 8 pruebas adicionales escritas, no ejecutadas; fixtures no prueban inferencia real ni procedencia autenticada. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
 
 Codec SHA-256 y SQLx opcional: 7 pruebas adicionales escritas (3 SQLite in-memory bajo sqlite-experiments), no ejecutadas; fixture SQL no migrado. No prueba de autenticación real, reinicio físico ni integración daemon. `cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+Coordinador backend async y binding durable de reservas: 4 pruebas adicionales escritas, no ejecutadas; sin prueba de leases físicos, autenticación, daemon ni migración central. `cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry backend_tests`.

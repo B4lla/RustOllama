@@ -616,3 +616,100 @@ mod sqlite_tests {
         Ok(())
     }
 }
+
+#[cfg(feature="sqlite-experiments")]
+mod backend_tests {
+    use super::*;
+    use ai_performance::experiments::campaign::{backend as be,sqlite as db};
+    struct Authority {ready:bool,allow:bool}
+    impl be::Authority for Authority {
+        fn global_ready(&mut self,_:Digest,_:Digest)->bool{self.ready}
+        fn authorize(&mut self,_:&be::Authorization,_:&be::Plan,_:Manifest)->bool{self.allow}
+        fn cleanup(&mut self,_:&be::Cleanup,_:Digest)->bool{self.allow}
+    }
+    async fn pool()->Result<sqlx::SqlitePool,String>{
+        let p=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.map_err(|e|e.to_string())?;
+        sqlx::raw_sql(include_str!("fixtures/f24_schema.sql")).execute(&p).await.map_err(|e|e.to_string())?;
+        Ok(p)
+    }
+    fn reservation_plan()->be::Plan{
+        be::Plan{attempt:d(60),boot:d(70),pool_snapshot:d(81),job:1,catalog_revision:1,
+            settings_revision:1,expires_at:112,demands:vec![pl::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
+    }
+    fn authorization(m:Manifest,p:&be::Plan)->Result<be::Authorization,String>{
+        Ok(be::Authorization{receipt:d(62),plan:p.digest().map_err(|e|format!("{e:?}"))?,
+            boot:p.boot,setting_review:d(80),review:review(m,60,61),support:support(m)})
+    }
+    #[test]
+    fn canonical_plan_digest_binds_memory_and_boot()->Result<(),String>{
+        let mut p=reservation_plan();let h=p.digest().map_err(|e|format!("{e:?}"))?;
+        p.demands[0].kv+=1;assert_ne!(p.digest(),Ok(h));
+        p.demands.push(p.demands[0]);assert_eq!(p.digest(),Err(be::Error::Invalid));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn backend_persists_reservation_and_releases_after_cleanup()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let plan=reservation_plan();let a=authorization(m,&plan)?;
+        let mut authority=Authority{ready:true,allow:true};
+        b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(30));
+        let res=b.entries().map_err(|e|format!("{e:?}"))?[0].reservation.ok_or("missing reservation")?;
+        assert_eq!(res.plan,a.plan);
+        b.stop(d(60)).await.map_err(|e|format!("{e:?}"))?;
+        let mut clean=be::Cleanup{attempt:d(60),scope:m.key.scope,stable_config:m.stable_config,
+            reservation:res,receipt:d(85),physical_released:false};
+        assert_eq!(b.finish(&mut l,clean,&mut authority).await,Err(be::Error::Unauthorized));
+        assert_eq!(l.available(1),Ok(30));
+        clean.physical_released=true;
+        b.finish(&mut l,clean,&mut authority).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(80));
+        drop(b);
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let e=j.entries().map_err(|e|format!("{e:?}"))?[0];
+        assert_eq!(e.state,State::RolledBack);assert_eq!(e.reservation,Some(res));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn backend_recovery_requires_exact_durable_binding()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let plan=reservation_plan();let a=authorization(m,&plan)?;
+        let mut authority=Authority{ready:true,allow:true};
+        b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await.map_err(|e|format!("{e:?}"))?;
+        let res=b.entries().map_err(|e|format!("{e:?}"))?[0].reservation.ok_or("missing")?;
+        drop(b);
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(71),d(82)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].state,State::Unknown);
+        let mut clean=be::Cleanup{attempt:d(60),scope:m.key.scope,stable_config:m.stable_config,
+            reservation:res,receipt:d(85),physical_released:true};
+        clean.reservation.job=2;assert_eq!(b.reconcile_reopened(clean,&mut authority).await,Err(be::Error::Drift));
+        clean.reservation=res;authority.allow=false;
+        assert_eq!(b.reconcile_reopened(clean,&mut authority).await,Err(be::Error::Unauthorized));
+        authority.allow=true;b.reconcile_reopened(clean,&mut authority).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].state,State::RolledBack);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn backend_rejects_global_recovery_and_untrusted_plan_before_reserve()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let plan=reservation_plan();let mut a=authorization(m,&plan)?;
+        let mut authority=Authority{ready:false,allow:true};
+        assert_eq!(b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await,Err(be::Error::RecoveryRequired));
+        authority.ready=true;authority.allow=false;
+        assert_eq!(b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await,Err(be::Error::Unauthorized));
+        authority.allow=true;a.plan=d(99);
+        assert_eq!(b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await,Err(be::Error::Drift));
+        assert_eq!(l.available(1),Ok(80));Ok(())
+    }
+}

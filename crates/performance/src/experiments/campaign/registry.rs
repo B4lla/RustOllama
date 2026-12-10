@@ -31,7 +31,7 @@ impl Decision {
             Self::Discarded { manifest, .. } => manifest,
         }
     }
-    fn binding(self) -> Option<Binding> {
+    pub(super) fn binding(self) -> Option<Binding> {
         match self {
             Self::Speed { binding, .. } | Self::Capacity { binding, .. } => Some(binding),
             Self::Discarded { .. } => None,
@@ -58,10 +58,29 @@ fn valid_binding(b: Binding) -> bool {
         && b.support.observed_at <= b.assessed_at
         && super::capability(b.manifest.key, b.support, b.assessed_at, u64::MAX).is_ok()
 }
+/// Durable identity of the scheduler reservation. Full ordered demands are
+/// resolved from the authenticated plan digest by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Reservation {
+    pub boot: Digest,
+    pub pool_snapshot: Digest,
+    pub plan: Digest,
+    pub job: u64,
+    pub setting_review: Digest,
+    pub catalog_revision: u64,
+    pub settings_revision: u64,
+}
+impl Reservation {
+    fn valid(self)->bool {
+        [self.boot,self.pool_snapshot,self.plan,self.setting_review].into_iter().all(super::present)
+            && self.job>0 && self.catalog_revision>0 && self.settings_revision>0
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Register { attempt: Digest, decision: Decision },
     Admit { review: Review, scheduler_receipt: Digest, at: u64 },
+    AdmitReserved { review: Review, scheduler_receipt: Digest, reservation: Reservation, at: u64 },
     Reject { attempt: Digest, reason: DiscardReason, evidence: Digest },
     Stop { attempt: Digest },
     Lost { attempt: Digest },
@@ -80,6 +99,7 @@ pub struct Entry {
     pub state: State,
     pub approval: Option<Digest>,
     pub scheduler_receipt: Option<Digest>,
+    pub reservation: Option<Reservation>,
     pub rejection: Option<(DiscardReason, Digest)>,
     pub cleanup: Option<Digest>,
 }
@@ -121,13 +141,25 @@ impl Projection {
                 if self.entries.len() >= MAX_ATTEMPTS { return Err(Error::Full); }
                 if self.entries.iter().any(|e| e.attempt == attempt) { return Err(Error::Duplicate); }
                 let state = if decision.binding().is_some() { State::AwaitingReview } else { State::Rejected };
-                self.entries.push(Entry { attempt, decision, state, approval: None, scheduler_receipt: None,
+                self.entries.push(Entry { attempt, decision, state, approval: None, scheduler_receipt: None, reservation: None,
                     rejection: match decision {
                         Decision::Discarded { reason, evidence, .. } => Some((reason, evidence)),
                         _ => None,
                     }, cleanup: None });
             }
-            Action::Admit { review, scheduler_receipt, at } => {
+            Action::Admit { review, scheduler_receipt, at }
+            | Action::AdmitReserved { review, scheduler_receipt, at, .. } => {
+                let reservation=match event.action {
+                    Action::AdmitReserved { reservation, .. } => {
+                        if !reservation.valid(){return Err(Error::Invalid);}
+                        if self.entries.iter().any(|e|e.reservation.is_some_and(|r|
+                            r.plan==reservation.plan || (r.boot==reservation.boot && r.job==reservation.job))) {
+                            return Err(Error::Duplicate);
+                        }
+                        Some(reservation)
+                    }
+                    _=>None,
+                };
                 let idx = self.entries.iter().position(|e| e.attempt == review.attempt)
                     .ok_or(Error::Missing)?;
                 let e = self.entries[idx];
@@ -147,6 +179,7 @@ impl Projection {
                 }
                 self.entries[idx].approval = Some(review.approval);
                 self.entries[idx].scheduler_receipt = Some(scheduler_receipt);
+                self.entries[idx].reservation = reservation;
                 self.entries[idx].state = State::Admitted;
             }
             Action::Reject { attempt, reason, evidence } => {
@@ -273,6 +306,17 @@ impl<S: Store> Registry<S> {
         self.commit(Action::Admit { review, scheduler_receipt, at: now })?;
         Ok(Admission { attempt: review.attempt, key: current.key,
             approval: review.approval, scheduler_receipt, expires_at })
+    }
+    #[cfg(feature = "sqlite-experiments")]
+    pub(super) fn admit_reserved(&mut self, review: Review, current: Manifest, support: Capability,
+        scheduler_receipt: Digest, reservation: Reservation, now: u64) -> Result<Admission, Error> {
+        let e=self.entries()?.iter().find(|e|e.attempt==review.attempt).ok_or(Error::Missing)?;
+        let b=e.decision.binding().ok_or(Error::WrongState)?;
+        if current!=b.manifest||support!=b.support{return Err(Error::Drift);}
+        let expires_at=b.valid_until.min(review.expires_at);
+        self.commit(Action::AdmitReserved{review,scheduler_receipt,reservation,at:now})?;
+        Ok(Admission{attempt:review.attempt,key:current.key,approval:review.approval,
+            scheduler_receipt,expires_at})
     }
     pub fn reject(&mut self, attempt: Digest, reason: DiscardReason, evidence: Digest) -> Result<(), Error> {
         self.commit(Action::Reject { attempt, reason, evidence })

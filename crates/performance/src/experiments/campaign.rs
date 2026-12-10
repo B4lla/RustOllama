@@ -410,3 +410,7 @@ pub mod codec;
 /// Optional adapter over the existing SQLite pool (central migration required).
 #[cfg(feature = "sqlite-experiments")]
 pub mod sqlite;
+
+/// Durable backend coordinator over the existing F21 ledger and SQLx journal.
+#[cfg(feature = "sqlite-experiments")]
+pub mod backend;

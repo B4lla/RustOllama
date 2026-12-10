@@ -39,7 +39,7 @@ pub fn encode_event(scope: Digest, event: registry::Event) -> Result<Vec<u8>, Er
     match event.action {
         registry::Action::Register { decision, .. } if decision.manifest().key.scope != scope
             => return Err(Error::Scope),
-        registry::Action::Admit { review, .. } if review.manifest.key.scope != scope
+        registry::Action::Admit { review, .. } | registry::Action::AdmitReserved { review, .. } if review.manifest.key.scope != scope
             => return Err(Error::Scope),
         _ => (),
     }

@@ -85,3 +85,11 @@ cargo test --locked -p ai-performance --test experiment_campaign_registry
 cargo test --locked -p ai-performance --test experiment_campaign_registry
 cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry
 ```
+
+## Coordinador backend durable
+
+`campaign::backend` (sqlite-experiments) combina el Journal async y el Ledger F21 que aporta el host; no crea ledger paralelo ni modifica el daemon compartido. Plan v1 tiene digest SHA-256 sobre boot, intento, snapshot, revisiones, deadline y demandas ordenadas por pool sin aliases. Authority debe validar global recovery, aprobación, configuración, evidencias y leases, no aceptar booleanos del runtime. El evento AdmitReserved persiste identidad de reserva (boot/job/plan/snapshot/revisiones/flag) junto con admisión; no requiere tabla nueva. El documento completo de plan se resuelve por digest autenticado en CAS por el host. Eventos Admit previos siguen decodificando, pero el coordinador no reconcilia automáticamente reservas legacy sin binding.
+
+Se reserva contabilidad antes de commit, no se autoriza ejecución física antes de devolver permiso. Cancelación/commit incierto conserva contabilidad y bloquea el coordinador; rechazo determinista anterior a commit libera. Cleanup exige identidad durable exacta, recibo autorizado y restauración estable; commit antes de liberar contabilidad. Reapertura mantiene Unknown y sólo permite reconciliar un boot previo con prueba física; no libera IDs del ledger reconstruido. El daemon debe mantener barrera global, single-owner y reconstrucción física, incluyendo casos de crash entre commit y dispatch, antes de emitir nuevas reservas. No se conectan UI, transporte, procesos ni migraciones en esta fase.
+
+4 tests adicionales escritos, no ejecutados (SQLite in-memory y autoridades fixture). `cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry backend_tests`.
