@@ -336,3 +336,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 strict human terminal control boundary: sealed surface, post-resume grant, expiry, revoke-before-stop, terminal absence proof; 6 tests written.
 - [ ] F14 real native terminal/renderer and enforcement, credential/OS isolation, job accounting, authorization/billing, daemon/UI, native build and dependency audit; coordinate with F05 rather than use raw replay.
+
+
+- [x] F14 ephemeral terminal data plane: bounded live I/O, human sequence/grant, no replay, deadline/close/drain; 10 tests written.
+- [ ] F14 audited safe ConPTY owner compatible with JOB_LIST suspended creation, native transport/renderer/enforcement, independent release and product authorization; no physical terminal yet.

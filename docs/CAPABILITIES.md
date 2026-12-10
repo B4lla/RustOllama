@@ -122,3 +122,6 @@ F14 Windows fixture Platform now composed with durable staged supervisor; no rea
 
 
 F14 metadata-only strict human terminal access written, default deny and no generic PTY fallback. No physical terminal backend. Ver docs/evidence/f14-claude-human-terminal-boundary/closure.md.
+
+
+F14 ephemeral terminal data plane written; no native transport, renderer or production terminal enforcement. Ver docs/evidence/f14-claude-live-surface/closure.md.

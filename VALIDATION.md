@@ -74,3 +74,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 human terminal boundary
 
 6 new tests written (86 cumulative incl. platform variants/fixtures), not executed. No physical PTY or production terminal enforcement. Ver docs/evidence/f14-claude-human-terminal-boundary/closure.md.
+
+
+### F14 live surface
+
+10 new tests written (96 cumulative including platform variants/fixtures), not executed. No ConPTY or CLI execution. Ver docs/evidence/f14-claude-live-surface/closure.md.

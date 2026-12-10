@@ -335,3 +335,6 @@ pub mod windows_atomic;
 
 /// Claude-specific human terminal policy and opaque surface control.
 pub mod terminal_access;
+
+/// Bounded ephemeral local terminal data plane; native adapters are separate.
+pub mod live_surface;

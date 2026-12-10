@@ -507,7 +507,14 @@ impl<H: Host> Supervisor<H> {
     }
     fn request_stop_inner(&mut self) -> Result<(), Error> {
         let a = self.active.as_mut().ok_or(Error::Correlation)?;
-        if a.stop != Stop::NotRequested { return Ok(()); }
+        if a.stop != Stop::NotRequested {
+            // Legacy lab retains its old idempotent API. Strict mode must
+            // never turn a lost stop/revoke ACK into a successful response.
+            if self.terminal_required && (a.stop != Stop::Acknowledged || self.gate.phase() == Phase::Uncertain) {
+                return Err(Error::Uncertain);
+            }
+            return Ok(());
+        }
         if self.gate.phase() != Phase::Uncertain { self.gate.request_stop(&a.preview.review)?; }
         // Latch before effect. A lost ACK never causes an automatic retry.
         a.stop = Stop::Requested;
@@ -542,7 +549,7 @@ impl<H: Host> Supervisor<H> {
         self.clock(now)?;
         let Some(a) = &self.active else { return Ok(self.status()); };
         let p = a.preview.clone();
-        let now = if self.staged { self.staged_clock(now).map_err(|e| self.fail_stage(e))? } else { now };
+        let mut now = if self.staged { self.staged_clock(now).map_err(|e| self.fail_stage(e))? } else { now };
         if let Some(j) = &self.journal {
             if !matches!(j.lifecycle(&p.review), Ok(_)) {
                 self.storage_fault = true;
@@ -555,6 +562,7 @@ impl<H: Host> Supervisor<H> {
         if self.gate.phase() == Phase::Interactive ||
             (self.staged && self.gate.phase() == Phase::Starting) {
             let inspection = self.host.inspect(&p.review.verified);
+            if self.staged { now = self.staged_clock(now).map_err(|e| self.fail_stage(e))?; }
             let fresh = matches!(inspection, Ok(ref i) if i.valid() && i == &p.isolation);
             if !fresh || self.gate.revalidate(&p.review.verified, now).is_err() {
                 let _ = self.request_stop_inner();
@@ -571,7 +579,13 @@ impl<H: Host> Supervisor<H> {
             };
             if !exact { return Err(self.fail_stage(Error::Isolation)); }
         }
-        match self.host.observe(&p.review) {
+        let observation = self.host.observe(&p.review);
+        if self.staged { now = self.staged_clock(now).map_err(|e| self.fail_stage(e))?; }
+        if self.terminal_required && self.active.as_ref().is_some_and(|a|
+            matches!(a.terminal_access, Some(Access::HumanOnly { until_ms }) if now >= until_ms)) {
+            return Err(self.fail_stage(Error::Isolation));
+        }
+        match observation {
             Ok(Observation::Released(proof)) => self.accept_release(&proof, now)?,
             Ok(Observation::Alive(process)) | Ok(Observation::DirectChildExited(process))
                 if self.active.as_ref().and_then(|a| a.process.as_ref()) != Some(&process) => {

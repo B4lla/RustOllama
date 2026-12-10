@@ -1121,3 +1121,142 @@ mod staged_supervisor_tests {
         assert_eq!(h.borrow().revoke_count,1); assert_eq!(h.borrow().stop_count,1);
     }
 }
+
+mod live_surface_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{live_surface as live, terminal_access as term};
+    use std::{cell::{Cell,RefCell},rc::Rc,collections::VecDeque};
+    #[derive(Default)]
+    struct State {
+        chunks: VecDeque<Vec<u8>>, eof: bool, closed: bool, fail_close: bool,
+        fail_view: bool, fail_clear: bool, writes: usize, renders: usize,
+        clears: usize, closes: usize, write_limit: usize, pending: bool,
+        deadline: Option<u64>, advance_read: Option<u64>,
+    }
+    struct Io(Rc<RefCell<State>>,Rc<Cell<u64>>);
+    impl live::Transport for Io {
+        fn read_live(&mut self, b:&mut [u8])->Result<live::ReadProgress,live::TransportError>{
+            let mut s=self.0.borrow_mut();
+            if let Some(now)=s.advance_read.take(){self.1.set(now);}
+            if let Some(chunk)=s.chunks.pop_front(){b[..chunk.len()].copy_from_slice(&chunk); Ok(live::ReadProgress::Data(chunk.len()))}
+            else if s.eof {Ok(live::ReadProgress::Eof)} else {Ok(live::ReadProgress::Pending)}
+        }
+        fn write_human(&mut self,b:&[u8],deadline:u64)->Result<live::WriteProgress,live::TransportError>{
+            let mut s=self.0.borrow_mut();s.writes+=1;s.deadline=Some(deadline);
+            if s.pending{Ok(live::WriteProgress::Pending)} else{Ok(live::WriteProgress::Accepted(b.len().min(s.write_limit)))}
+        }
+        fn request_close(&mut self)->Result<(),live::TransportError>{let mut s=self.0.borrow_mut();s.closes+=1;
+            if s.fail_close{Err(live::TransportError::UnknownEffect)}else{Ok(())}}
+        fn closed(&mut self)->Result<bool,live::TransportError>{Ok(self.0.borrow().closed)}
+    }
+    struct View(Rc<RefCell<State>>);
+    impl live::View for View {
+        fn render_live(&mut self,_:&[u8])->Result<(),live::ViewError>{
+            let mut s=self.0.borrow_mut();s.renders+=1;if s.fail_view{Err(live::ViewError::Failed)}else{Ok(())}}
+        fn clear(&mut self)->Result<(),live::ViewError>{
+            let mut s=self.0.borrow_mut();s.clears+=1;if s.fail_clear{Err(live::ViewError::Failed)}else{Ok(())}}
+    }
+    struct Clock(Rc<Cell<u64>>);
+    impl live::Clock for Clock{fn now_ms(&self)->Result<u64,live::Error>{Ok(self.0.get())}}
+    type Surface=live::Surface<Io,View,Clock>;
+    fn binding()->term::Binding{
+        let mut g=gate();let v=verified();let r=preview(&mut g,&v);
+        term::Binding{review:r,process:process(),surface:evidence("surface"),
+            privacy:term::Privacy{human_surface_only:true,no_raw_replay:true,no_capture_or_export:true,
+                no_model_input_or_output:true,no_clipboard_bridge:true,no_automatic_input:true}}
+    }
+    fn setup()->(Surface,term::Binding,Rc<RefCell<State>>,Rc<Cell<u64>>){
+        let s=Rc::new(RefCell::new(State{write_limit:usize::MAX,..State::default()}));
+        let now=Rc::new(Cell::new(3));let b=binding();
+        let surface=live::Surface::new(b.clone(),Io(s.clone(),now.clone()),View(s.clone()),Clock(now.clone())).unwrap();
+        (surface,b,s,now)
+    }
+    fn gesture<'a>(b:&'a term::Binding,seq:u64,bytes:&'a [u8])->live::HumanGesture<'a>{
+        live::HumanGesture{binding:b,sequence:seq,bytes}
+    }
+    #[test]
+    fn sealed_view_renders_live_but_never_writes(){
+        let(mut surface,b,s,_)=setup();s.borrow_mut().chunks.push_back(b"fixture".to_vec());
+        assert_eq!(surface.submit(gesture(&b,1,b"x")),Err(live::Error::Denied));
+        surface.poll().unwrap();surface.poll().unwrap();
+        assert_eq!(s.borrow().renders,1);assert_eq!(s.borrow().writes,0);
+        surface.grant(&b,50).unwrap();
+        assert_eq!(surface.submit(gesture(&b,1,b"x")),Ok(live::WriteProgress::Accepted(1)));
+        assert_eq!(s.borrow().deadline,Some(50));
+        assert_eq!(surface.grant(&b,60),Err(live::Error::Denied));
+    }
+    #[test]
+    fn partial_and_pending_write_consume_gesture_without_replay(){
+        let(mut surface,b,s,_)=setup();surface.grant(&b,50).unwrap();
+        s.borrow_mut().write_limit=1;
+        assert_eq!(surface.submit(gesture(&b,1,b"abc")),Ok(live::WriteProgress::Accepted(1)));
+        assert_eq!(surface.submit(gesture(&b,1,b"abc")),Err(live::Error::Sequence));
+        s.borrow_mut().pending=true;
+        assert_eq!(surface.submit(gesture(&b,2,b"bc")),Ok(live::WriteProgress::Pending));
+        assert_eq!(surface.submit(gesture(&b,2,b"bc")),Err(live::Error::Sequence));
+        assert_eq!(s.borrow().writes,2);
+    }
+    #[test]
+    fn foreign_surface_and_oversized_input_denied_before_effect(){
+        let(mut surface,b,s,_)=setup();let mut wrong=b.clone();wrong.surface=evidence("foreign");
+        assert_eq!(surface.grant(&wrong,50),Err(live::Error::Correlation));
+        assert_eq!(surface.grant(&b,81),Err(live::Error::Denied));
+        surface.grant(&b,50).unwrap();
+        assert_eq!(surface.submit(gesture(&wrong,1,b"x")),Err(live::Error::Correlation));
+        assert_eq!(surface.submit(gesture(&b,1,&[0;live::MAX_INPUT+1])),Err(live::Error::Limit));
+        assert_eq!(s.borrow().writes,0);
+    }
+    #[test]
+    fn expiry_revokes_before_input_and_never_reopens(){
+        let(mut surface,b,s,now)=setup();surface.grant(&b,50).unwrap();now.set(50);
+        assert_eq!(surface.submit(gesture(&b,1,b"x")),Err(live::Error::Expired));
+        assert!(!surface.status().can_accept_input);assert_eq!(s.borrow().writes,0);
+        assert_eq!(s.borrow().closes,1);assert_eq!(s.borrow().clears,1);
+        assert_eq!(surface.grant(&b,60),Err(live::Error::Denied));
+    }
+    #[test]
+    fn output_arriving_after_expiry_is_not_rendered(){
+        let(mut surface,b,s,_)=setup();surface.grant(&b,50).unwrap();
+        s.borrow_mut().chunks.push_back(b"late".to_vec());s.borrow_mut().advance_read=Some(50);
+        assert!(surface.poll().is_err());assert_eq!(s.borrow().renders,0);assert_eq!(s.borrow().closes,1);
+    }
+    #[test]
+    fn revoked_surface_drains_tail_without_view_or_release_inference(){
+        let(mut surface,b,s,_)=setup();surface.grant(&b,50).unwrap();surface.revoke(&b).unwrap();
+        s.borrow_mut().chunks.push_back(b"tail".to_vec());surface.poll().unwrap();
+        assert_eq!(s.borrow().renders,0);
+        s.borrow_mut().eof=true;surface.poll().unwrap();assert_eq!(surface.status().phase,live::Phase::Closing);
+        s.borrow_mut().closed=true;surface.poll().unwrap();
+        assert_eq!(surface.status().phase,live::Phase::Closed);
+        assert!(matches!(surface.observation(),term::Observation::Bound{access:term::Access::Closed,..}));
+        assert_eq!(s.borrow().closes,1);
+    }
+    #[test]
+    fn renderer_failure_still_requests_close(){
+        let(mut surface,_,s,_)=setup();s.borrow_mut().fail_view=true;s.borrow_mut().fail_clear=true;
+        s.borrow_mut().chunks.push_back(b"fixture".to_vec());
+        assert_eq!(surface.poll(),Err(live::Error::Renderer));
+        assert_eq!(surface.status().phase,live::Phase::Uncertain);
+        assert_eq!(s.borrow().closes,1);assert_eq!(s.borrow().clears,1);
+    }
+    #[test]
+    fn lost_close_ack_never_becomes_success_or_retries(){
+        let(mut surface,b,s,_)=setup();s.borrow_mut().fail_close=true;
+        assert_eq!(surface.revoke(&b),Err(live::Error::Uncertain));
+        assert_eq!(surface.revoke(&b),Err(live::Error::Uncertain));
+        s.borrow_mut().eof=true;s.borrow_mut().closed=true;
+        assert_eq!(surface.poll(),Err(live::Error::Uncertain));
+        assert_eq!(s.borrow().closes,1);
+    }
+    #[test]
+    fn clock_rollback_closes_without_effect(){
+        let(mut surface,b,s,now)=setup();surface.grant(&b,50).unwrap();now.set(2);
+        assert_eq!(surface.submit(gesture(&b,1,b"x")),Err(live::Error::Clock));
+        assert_eq!(s.borrow().writes,0);assert_eq!(s.borrow().closes,1);
+    }
+    #[test]
+    fn drop_requests_close_once_without_retaining_view(){
+        let(surface,_,s,_)=setup();drop(surface);
+        assert_eq!(s.borrow().closes,1);assert_eq!(s.borrow().clears,1);
+    }
+}
