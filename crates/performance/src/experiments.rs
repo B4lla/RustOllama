@@ -1,7 +1,7 @@
 //! F24 isolated experimental evidence. No inference, routing, cache or activation.
 use crate::transport::{self, Decision, Digest, Policy, Trial};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Workload {
     SingleGeneration,
     ConcurrentGenerations,
@@ -10,7 +10,7 @@ pub enum Workload {
 
 /// Each variant describes one experiment, not a combination of untested changes.
 /// Digests refer to evidence supplied and authenticated by a future host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Strategy {
     Layer,
     Pipeline { microbatches: u32, rpc_gate_failed: Digest },
@@ -66,7 +66,7 @@ pub enum Outcome {
     EligibleForReview(Comparison),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ratio {
     pub numerator: u64,
     pub denominator: u64,
@@ -79,7 +79,7 @@ pub struct ExperimentPolicy {
     pub require_kv_transfer_gain: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Comparison {
     pub strategy: Strategy,
     pub baseline_total_bytes_per_token: Ratio,
@@ -94,6 +94,10 @@ pub struct Comparison {
     pub candidate_prefill_micros: u64,
     pub baseline_decode_micros: u64,
     pub candidate_decode_micros: u64,
+    /// Measured baseline/candidate totals; None means no energy comparison.
+    /// Omit None to keep previously encoded v1 journal events canonical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_millijoules: Option<(u64,u64)>,
     pub draft_acceptance: Option<Ratio>,
     pub kv_transfer_faster_than_rebuild: Option<bool>,
 }
@@ -151,6 +155,46 @@ fn strategy_gate(s: Strategy, w: Workload) -> Result<(), Outcome> {
     }
 }
 
+/// F24 D190/D197: compare energy only when measured for both variants.
+/// F23 retains its stricter transport policy unchanged. No sentinel or
+/// fabricated energy measurements are passed to that evaluator.
+fn compare_trials(baseline:Trial,candidate:Trial,policy:Policy,now:u64)
+    -> Result<Decision,transport::Error>{
+    match (baseline.energy_millijoules,candidate.energy_millijoules){
+        (Some(_),Some(_))=>return transport::evaluate(baseline,candidate,policy,now,true),
+        (Some(_),None)|(None,Some(_))=>return Err(transport::Error::MissingEvidence),
+        (None,None)=>(),
+    }
+    if policy.min_runs==0||policy.max_age==0||policy.min_time_gain_bps==0
+        ||policy.min_time_gain_bps>10_000||policy.max_energy_increase_bps>10_000{
+        return Err(transport::Error::Invalid);
+    }
+    for t in [baseline,candidate]{
+        if [t.scenario,t.variant,t.evidence].contains(&[0;32])||t.attempted<policy.min_runs
+            ||t.completed>t.attempted||t.elapsed_micros==0{return Err(transport::Error::Invalid);}
+        if now.checked_sub(t.observed_at).is_none_or(|age|age>policy.max_age){
+            return Err(transport::Error::Stale);
+        }
+    }
+    if baseline.scenario!=candidate.scenario||baseline.variant==candidate.variant
+        ||baseline.evidence==candidate.evidence||baseline.attempted!=candidate.attempted{
+        return Err(transport::Error::NotComparable);
+    }
+    for t in [baseline,candidate]{
+        if t.completed!=t.attempted||t.quality_passed==Some(false)||t.stability_passed==Some(false){
+            return Ok(Decision::RejectQualityOrStability);
+        }
+        if t.quality_passed.is_none()||t.stability_passed.is_none(){
+            return Err(transport::Error::MissingEvidence);
+        }
+    }
+    if u128::from(candidate.elapsed_micros)*10_000
+        >u128::from(baseline.elapsed_micros)*(10_000-u128::from(policy.min_time_gain_bps)){
+        return Ok(Decision::RejectPerformance);
+    }
+    Ok(Decision::EligibleForReview)
+}
+
 /// Only recommends review. F21/F23, provenance and release gates are external.
 /// The host binds equal work, model, route, sampling and quality policy in scenario.
 /// No automatic enablement, no default thresholds and no extrapolation from mocks.
@@ -176,7 +220,7 @@ pub fn evaluate(
         return Outcome::InvalidEvidence;
     }
     if let Err(outcome) = strategy_gate(experiment.strategy, candidate.workload) { return outcome; }
-    match transport::evaluate(baseline.trial, candidate.trial, policy.comparison, now, true) {
+    match compare_trials(baseline.trial, candidate.trial, policy.comparison, now) {
         Ok(Decision::EligibleForReview) => (),
         Ok(Decision::KeepDisabled) => return Outcome::KeepDisabled,
         Ok(Decision::RejectQualityOrStability) => return Outcome::RejectQualityOrStability,
@@ -210,6 +254,7 @@ pub fn evaluate(
         candidate_prefill_micros: candidate.prefill_micros,
         baseline_decode_micros: baseline.decode_micros,
         candidate_decode_micros: candidate.decode_micros,
+        energy_millijoules: baseline.trial.energy_millijoules.zip(candidate.trial.energy_millijoules),
         draft_acceptance: match experiment.strategy {
             Strategy::Speculative { proposed, accepted, .. } => Some(Ratio { numerator: accepted, denominator: proposed }),
             _ => None,
@@ -220,3 +265,9 @@ pub fn evaluate(
         },
     })
 }
+
+/// Reviewable repeated experiment campaigns and explicit rollback gate.
+pub mod campaign;
+
+/// Bounded KV, speculative and MoE strategy state contracts.
+pub mod strategy_state;

@@ -151,3 +151,26 @@ fn no_speed_gain_is_rejected() {
     let mut e = experiment(Strategy::Layer); e.candidate.trial.elapsed_micros = 901;
     assert_eq!(run(e), Outcome::RejectPerformance);
 }
+
+#[test]
+fn d190_unmeasured_energy_is_not_fabricated_and_other_gates_remain(){
+    let mut b=measurement(false);let mut e=experiment(Strategy::Layer);
+    b.trial.energy_millijoules=None;e.candidate.trial.energy_millijoules=None;
+    let Outcome::EligibleForReview(report)=evaluate(b,e,policy(),100,true) else {panic!("expected review");};
+    assert_eq!(report.energy_millijoules,None);
+    e.candidate.trial.quality_passed=Some(false);
+    assert_eq!(evaluate(b,e,policy(),100,true),Outcome::RejectQualityOrStability);
+    e.candidate.trial.quality_passed=Some(true);e.candidate.trial.elapsed_micros=b.trial.elapsed_micros;
+    assert_eq!(evaluate(b,e,policy(),100,true),Outcome::RejectPerformance);
+}
+#[test]
+fn d190_partial_or_measured_regression_cannot_bypass_energy_gate(){
+    let b=measurement(false);let mut e=experiment(Strategy::Layer);
+    e.candidate.trial.energy_millijoules=None;
+    assert_eq!(evaluate(b,e,policy(),100,true),Outcome::MissingEvidence);
+    e.candidate.trial.energy_millijoules=Some(101);
+    assert_eq!(evaluate(b,e,policy(),100,true),Outcome::RejectEnergy);
+    e.candidate.trial.energy_millijoules=Some(100);
+    let Outcome::EligibleForReview(report)=evaluate(b,e,policy(),100,true) else {panic!("expected review");};
+    assert_eq!(report.energy_millijoules,Some((100,100)));
+}

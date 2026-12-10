@@ -17,6 +17,8 @@ mod run_sessions;
 mod settings;
 mod sessions;
 mod storage;
+#[cfg(feature = "f24-experiments")]
+pub mod f24;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
 pub use backup_inventory::{BackupPreflight, BackupTableCount};

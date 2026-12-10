@@ -10,3 +10,37 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+## F24 — rama experimental
+
+Campañas y estado KV/speculative/MoE: 13 pruebas de contrato Rust nuevas escritas, no ejecutadas. Sin cambios SQL, adaptadores físicos, autenticación de recibos, ni aceptación de fase. Comando una vez disponible toolchain/lockfile: `cargo test --locked -p ai-performance --test experiment_strategy_state`.
+
+Capacidad y journal experimental: 9 tests adicionales escritos, no ejecutados. Store de memoria para pruebas, sin validación de persistencia física ni migraciones nuevas. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
+
+Catálogo, flags, Scheduler/Ledger F21, runner y proyección: 9 pruebas adicionales escritas, no ejecutadas. Sin reserva física, runtime, persistencia de settings ni panel UI conectado. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
+
+Colector de recibos y driver Adapter: 8 pruebas adicionales escritas, no ejecutadas; fixtures no prueban inferencia real ni procedencia autenticada. `cargo test --locked -p ai-performance --test experiment_campaign_registry`.
+
+Codec SHA-256 y SQLx opcional: 7 pruebas adicionales escritas (3 SQLite in-memory bajo sqlite-experiments), no ejecutadas; fixture SQL no migrado. No prueba de autenticación real, reinicio físico ni integración daemon. `cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+Coordinador backend async y binding durable de reservas: 4 pruebas adicionales escritas, no ejecutadas; sin prueba de leases físicos, autenticación, daemon ni migración central. `cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry backend_tests`.
+
+F24 procedencia y dispatch durable: 6 tests adicionales escritos, no ejecutados; Source/LaunchAuthority son límites del host, no prueba de autenticación o runtime. Cargo.lock no presente en esta rama al revisar. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+D198 scheduler de etapas densas: 5 pruebas adicionales escritas, no ejecutadas; sin prueba de transporte, tensor, residencia física, target sampling ni rendimiento. `cargo test -p ai-performance --test experiment_strategy_state pipeline_`.
+
+D199–D201: 8 pruebas adicionales escritas, no ejecutadas; coordinación KV, draft/target/resync y comparación MoE por token con fixtures, no prueba de ejecución upstream física. `cargo test -p ai-performance --test experiment_strategy_state`.
+
+Supervisor TrialOnly: 4 pruebas adicionales escritas, no ejecutadas. SQLite fixture y adaptador simulado, sin prueba de CAS/leases físicos, recuperación de proceso ni hardware. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.
+
+F24 puente Instance/daemon: 4 pruebas escritas, no ejecutadas; migración fixture sólo en test, sin autenticación Windows, supervisor físico ni CAS de PR #1/#21. `cargo test -p ai-persistence --features f24-experiments f24::tests`; `cargo test -p ai-daemon --features f24-experiments`.
+
+F24 propuesta SQL owner-scope SHA-256 967f8aae60e54604f4783bf268e13434f073891f11497c921e0d433c7a2054a1: SQLite 3.46.1 en memoria, catálogo mínimo equivalente, 9 negativas y transiciones válidas; foreign_key_check limpio. No migración real ni compilación Rust. 2 tests Rust adicionales escritos. `cargo test -p ai-persistence --features f24-experiments f24::tests`.
+
+F24 coherencia D190 y recuperación: 4 pruebas Rust adicionales escritas, 2 existentes reforzadas, no ejecutadas; comparación de energía all-or-none, expiración warmup, catálogo Unknown, aprobación exacta. `cargo test -p ai-performance --test experiments`; `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+F24 lifecycle: 3 pruebas nuevas escritas, no ejecutadas; Unknown durable y cleanup, duplicación de tickets, bloqueo de sellado incompleto. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+F24 historial offline: 2 pruebas Rust escritas, no ejecutadas; ciclo completo capacity, auditoría de blobs por hash y rechazo de replay completo/parcial antes de reserva. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.
+
+F24 límites operativos: 6 tests Rust adicionales escritos, no ejecutados; crédito de entrada/commit, exclusión por nodo, KV no-effect/reserva histórica y speculative reloj/entrega/replay. `cargo test -p ai-performance --test experiment_strategy_state`.
