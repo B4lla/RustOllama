@@ -616,3 +616,7 @@ D163/D181 avanzan parcialmente con codificación canónica v1 de digests y archi
 ## F19a/F20/F23 — puente binario
 
 D157/D161/D164/D165 avanzan parcialmente con data pump async, conexión loopback exacta, binding externo a grant/canal, revocación y límites. No se selecciona implementación TLS/certificados ni se prueba autenticación, firewall o identidad de proceso. Los caps buffer 64 KiB, cuota 1 TiB, idle 10 min y duración 24 h son defensivos, no defaults de producto. El emisor debe proveer reloj ms, unicidad durable y canal cifrado, reservar y reconciliar. Wire bytes, threat model y pruebas negativas físicas pendientes. Sin cambio A1–A5.
+
+## F19a/F20 — TLS dedicado
+
+D151/D157/D161/D165 avanzan parcialmente con TLS1.3, rustls 0.23.48 (candidato estable consultado 2026-12-10), tokio-rustls 0.26.6, provider ring explícito, rcgen 0.13.3 dev-only compatible candidato con MSRV workspace. Versiones fijadas para laboratorio opt-in, no auditadas ni resueltas; revisar transitivas/MSRV/advisories/licencias antes de ejecución. SPKI SHA-256, CA privada, nombre, ALPN y pin exacto, binding digest y exporter, issuer acotado en memoria. No CA/vault/pairing/CRL durable, ni autenticación de ruta/NIC o autorización durable; caps 4096 admissions, 30s handshake, 8 certs/64KiB son defensivos. TLS no certifica seguridad de RPC upstream ni ausencia física. D151/D157/D161/D165 abiertas, A1–A5 sin cambio.

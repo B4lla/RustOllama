@@ -101,3 +101,7 @@ Almacén aislado por scope/nodo/namespace, identidad canónica, verificación de
 ## F19a/F20/F23 — relay de datos
 
 Puente async binario acotado y conexiones loopback con stream externo autenticado por host, permit/fencing, cuotas, backpressure, cancelación y contadores de payload. Código y 15 pruebas escritas, no ejecutadas. No TLS, listener, autenticación, firewall, ejecución física ni integración de supervisor.
+
+## F19a/F20 — mTLS de datos
+
+Implementación opt-in TLS1.3 mutuo, CA privada, pin SPKI, ALPN, binding de grant/fence, exporter, issuer en memoria, revocación/deadline y relay exacto. 12 pruebas escritas no ejecutadas. Sin pairing/PKI durable, apertura listener, firewall, identidad proceso ni validación física.

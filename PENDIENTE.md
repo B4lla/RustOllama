@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F19a/F20 mTLS opt-in: rustls TLS 1.3, CA privada + client cert obligatorio + nombre servidor + SPKI pins exactos, ALPN exclusivo, no resumption/0-RTT, scope digest de fence/grant y pins ordenados, exporter evidence por conexión, issuer acotado sin replay en memoria, deadline/revocación durante handshake y relay integrado sin exponer stream. 12 pruebas escritas, no ejecutadas (TLS en memoria y TCP loopback). Nuevas dependencias opcionales rustls/tokio-rustls y rcgen sólo tests.
+- [ ] F19a/F20 residual mTLS: resolución lockfile/MSRV/audit/licencias, pairing/CA/vault y ACL durables, revocación/rotación/CRL, issuer persistente, sockets/listener y binding NIC/firewall autorizados, procesos y supervisión física, pruebas adversariales y matriz LAN. No habilitar producto.
+
 - [x] F19a/F20/F23 puente binario rpc_relay: worker dial loopback exacto, coordinator socket local, stream de datos externo preautenticado por host, permit de un solo uso, fence/grant/peer/ruta, revocación oneshot, deadline/idle, backpressure bidireccional, cuotas, half-close y contadores de payload. 15 pruebas escritas (2 loopback), no ejecutadas; tokio net feature existente.
 - [ ] F19a/F20 residual transporte: mTLS dedicado, ACL/certificados/pairing, vínculo criptográfico al stream y grant durable, listener autorizado y firewall/identidad proceso, integración supervisor/OS y mediciones wire/seguridad. Relay no es TLS ni autorización de datos y no prueba cleanup; no habilitar RPC de producto.
 

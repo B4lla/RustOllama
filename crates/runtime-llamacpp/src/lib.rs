@@ -8,3 +8,6 @@ pub mod placement_search;
 pub mod rpc_supervisor;
 
 pub mod rpc_relay;
+
+#[cfg(feature = "rpc-mtls")]
+pub mod rpc_mtls;

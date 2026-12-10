@@ -68,3 +68,7 @@ cargo test --locked -p ai-runtime-llamacpp --test distributed
 ## F20/F23 — puente de datos
 
 `rpc_relay` implementa transferencia binaria bidireccional de streams, conexiones worker loopback y socket local coordinador, cuotas, deadlines, revocación y contadores de payload aceptado. Requiere canal previamente autenticado/cifrado por host, no verifica TLS ni abre listener ni habilita RPC. Ver `docs/rpc-data-relay-lab.md`. 15 pruebas escritas, no ejecutadas. Los contadores no son wire bytes ni evidencia de cleanup.
+
+## F20 — canal TLS de datos
+
+`rpc_mtls` conecta el relay existente a TLS1.3 mutuo sobre sockets ya autorizados, verifica pins SPKI y ALPN, intercambia digest de scope del worker fence y grant, deriva evidencia por exporter y conserva deadline/revocación. No abre listener ni realiza pairing/PKI/ACL durable. 12 pruebas escritas, no ejecutadas. Ver `docs/rpc-mtls-lab.md`.

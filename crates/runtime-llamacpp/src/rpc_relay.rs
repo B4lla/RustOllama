@@ -22,7 +22,7 @@ pub struct Limits {
     pub buffer_bytes:usize,pub idle_ms:u64,pub duration_ms:u64,
 }
 impl Limits {
-    fn validate(self)->Result<(),Error>{
+    pub(crate) fn validate(self)->Result<(),Error>{
         if self.local_to_tunnel==0||self.local_to_tunnel>MAX_BYTES||
             self.tunnel_to_local==0||self.tunnel_to_local>MAX_BYTES||
             self.buffer_bytes==0||self.buffer_bytes>MAX_BUFFER||
@@ -99,6 +99,11 @@ impl Permit {
         let issued=Instant::now();
         let deadline=issued+Duration::from_millis(remaining.min(limits.duration_ms));
         Ok(Self{binding,channel,limits,deadline,issued,revocation})
+    }
+    #[cfg(feature = "rpc-mtls")]
+    pub(crate) fn restrict_deadline(mut self,deadline:Instant)->Self{
+        self.deadline=self.deadline.min(deadline);
+        self
     }
     fn report(&self,end:End,local_to_tunnel:Direction,tunnel_to_local:Direction)->Report{
         Report{fence:self.binding.fence,link:self.binding.data.link,
@@ -200,6 +205,9 @@ async fn transfer<R:AsyncRead+Unpin,W:AsyncWrite+Unpin>(mut reader:R,mut writer:
             // Give expiry/revocation a chance even with ready in-memory I/O.
             tokio::task::yield_now().await;
         }
+        // TLS AsyncWrite may accept data into its own buffer. Flush each
+        // bounded chunk before waiting for more input (request/response).
+        writer.flush().await.map_err(|e|write_error(forward,e))?;
     }
 }
 

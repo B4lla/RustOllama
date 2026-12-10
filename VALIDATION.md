@@ -30,3 +30,7 @@ Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12
 ## F19a/F20/F23 — puente binario RPC
 
 15 pruebas Rust escritas (dos sockets loopback), no ejecutadas. Relay async real de streams con límites y cancelación, no TLS ni autenticación comprobada, ni red física/RPC probado. Nueva feature tokio net, lockfile pendiente. Sin listener de producto, ACL/firewall ni gates aceptados.
+
+## F19a/F20 — túnel mTLS opt-in
+
+12 pruebas nuevas escritas, no ejecutadas, incluyendo handshake TLS real sobre duplex, certificados efímeros y roundtrip con sockets loopback y relay. Fuente Rustls TLS1.3/ALPN/SPKI/exporter y anti-replay en memoria; no compilación, resolución lockfile, CI, auditoría de dependencias, certificados reales, mTLS físico, firewall ni aceptación. Opt-in rpc-mtls.

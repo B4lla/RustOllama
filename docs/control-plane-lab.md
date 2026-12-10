@@ -27,3 +27,7 @@ Aplicar PLAN.md F19 y §17: comprobar identidades Windows/Linux, código/huella,
 ## F19a — frontera de relay F20
 
 El laboratorio `ai-runtime-llamacpp::rpc_relay` consume Participant/DataGrant/Fence revisados y un stream de datos ya autenticado/cifrado por host; no integra Coordinator F19 ni genera/valida certificados. Revocación fail-closed si emisor cierra oneshot, lease máximo y loopback; el host debe asegurar unicidad durable, ACL y cierre físico. Ver `docs/rpc-data-relay-lab.md`.
+
+## F19a — túnel de datos candidato
+
+`ai-runtime-llamacpp::rpc_mtls` opt-in implementa TLS1.3 mutual, CA privada y pin SPKI por rol, protocolo ALPN separado de control, scope por grant/fence y anti-replay de issuer en memoria. No sustituye Coordinator F19, pairing, revocación durable o supervisor. Ver `docs/rpc-mtls-lab.md`.

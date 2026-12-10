@@ -51,3 +51,7 @@ negociación, listener de producto, ACL/firewall, threat model/ataques
 negativos físicos, durable fences, vínculo certificado-stream, runtime
 upstream, conexión al supervisor/daemon ni confirmación física.
 D157/D161/D164/D165 y gates F02/F19a/F20 abiertos.
+
+## F19a/F20 — integración mTLS opt-in
+
+`rpc_mtls` añade wrapper con propiedad del stream TLS, CA privada, cliente obligatorio, SPKI exactos, TLS1.3/ALPN dedicado, sin resumption/early data, scope por grant/fence y exporter por conexión. El relay ahora hace flush por bloque para streams TLS. Ver `docs/rpc-mtls-lab.md`. El relay genérico anterior sigue siendo un laboratorio no autenticador; usar sólo wrapper mTLS para el candidato de túnel. Sin integración de daemon ni autorización física.
