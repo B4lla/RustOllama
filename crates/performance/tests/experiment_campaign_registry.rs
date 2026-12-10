@@ -846,3 +846,106 @@ fn provenance_rejects_other_boot_and_bounded_reads()->Result<(),String>{
     assert!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw).is_err());
     Ok(())
 }
+
+#[cfg(feature="sqlite-experiments")]
+mod trial_supervisor_tests{
+    use super::*;
+    use ai_performance::experiments::campaign::{trial as tr,adapter as ad};
+    struct Runtime {unknown:bool,stopped:bool}
+    impl ad::Adapter for Runtime{
+        fn start(&mut self,step:w::Step,reservation:Digest)->Result<ad::Ticket,ad::StartError>{
+            if self.unknown{return Err(ad::StartError::Unknown);}
+            Ok(ad::Ticket{step,reservation,execution:d(150+step.sequence as u8)})
+        }
+        fn poll(&mut self,t:ad::Ticket)->ad::Poll{
+            ad::Poll::Finished(Box::new(raw_for(t.step,100+t.step.sequence as u8,101)))
+        }
+        fn request_stop(&mut self,_:ad::Ticket){self.stopped=true;}
+    }
+    struct Authority(bool);
+    impl tr::Authority for Authority{
+        fn global_ready(&mut self,_:Digest,_:Digest)->bool{self.0}
+        fn authorize(&mut self,_:&tr::Plan,_:tr::Route,_:Digest)->bool{self.0}
+        fn started(&mut self,_:&tr::Record,_:ad::Ticket)->bool{self.0}
+        fn no_effect(&mut self,_:&tr::Record)->Option<Digest>{self.0.then_some(d(170))}
+        fn finished(&mut self,_:&tr::Record,_:ad::Ticket,_:&col::Raw,_:Digest)->Option<Digest>{self.0.then_some(d(171))}
+        fn cleanup(&mut self,_:&tr::Record,_:Digest,_:Digest)->bool{self.0}
+    }
+    async fn pool()->Result<sqlx::SqlitePool,String>{
+        let p=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.map_err(|e|e.to_string())?;
+        sqlx::raw_sql(include_str!("fixtures/f24_schema.sql")).execute(&p).await.map_err(|e|e.to_string())?;
+        Ok(p)
+    }
+    fn plan(run:&w::Campaign)->tr::Plan{
+        let s=run.spec();tr::Plan{scope:s.manifest.key.scope,boot:d(140),pool_snapshot:d(141),
+            step:run.steps()[0],manifest:s.manifest,job:1,deadline:114,
+            catalog_revision:s.catalog_revision,settings_revision:s.settings_revision,approval:d(92),
+            demands:vec![tr::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
+    }
+    #[tokio::test]
+    async fn trial_supervisor_records_intent_and_releases_only_after_result()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let plan=plan(&run);
+        assert_eq!(plan.route(),Ok(tr::Route::StableBaseline));
+        let j=tr::Journal::new(p.clone(),m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        sup.start(&mut l,&c,&s,m,plan,&mut a,100,20).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(30));
+        let inspect=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(inspect.unresolved().await.map_err(|e|format!("{e:?}"))?[0].state,tr::State::Running);
+        assert!(sup.poll(&mut l,&c,&s,m,&mut a,101,20).await.map_err(|e|format!("{e:?}"))?);
+        assert_eq!(l.available(1),Ok(80));assert_eq!(sup.raw().len(),1);
+        assert!(inspect.unresolved().await.map_err(|e|format!("{e:?}"))?.is_empty());Ok(())
+    }
+    #[tokio::test]
+    async fn trial_supervisor_unknown_start_keeps_reservation()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let plan=plan(&run);
+        let j=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:true,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        assert_eq!(sup.start(&mut l,&c,&s,m,plan,&mut a,100,20).await,Err(tr::Error::Uncertain));
+        assert_eq!(l.available(1),Ok(30));
+        a.0=false;assert_eq!(sup.reconcile(&mut l,d(172),&mut a).await,Err(tr::Error::Unauthorized));
+        a.0=true;sup.reconcile(&mut l,d(172),&mut a).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(80));assert_eq!(sup.campaign().state(),w::State::Cancelled);Ok(())
+    }
+    #[tokio::test]
+    async fn trial_supervisor_restart_never_reissues_old_step()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let plan=plan(&run);
+        let j=tr::Journal::new(p.clone(),m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        sup.start(&mut l,&c,&s,m,plan,&mut a,100,20).await.map_err(|e|format!("{e:?}"))?;
+        drop(sup);
+        let new=tr::Journal::new(p,m.key.scope,d(142)).map_err(|e|format!("{e:?}"))?;
+        let records=new.unresolved().await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(records.len(),1);assert_eq!(records[0].state,tr::State::Running);
+        a.0=false;assert_eq!(new.reconcile_old(&records[0],d(172),&mut a).await,Err(tr::Error::Unauthorized));
+        a.0=true;new.reconcile_old(&records[0],d(172),&mut a).await.map_err(|e|format!("{e:?}"))?;
+        assert!(new.unresolved().await.map_err(|e|format!("{e:?}"))?.is_empty());
+        // Old ledger remains untouched; host rebuilds accounting only after physical reconciliation.
+        assert_eq!(l.available(1),Ok(30));Ok(())
+    }
+    #[tokio::test]
+    async fn trial_supervisor_revoked_flag_stops_and_fences()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let mut s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let plan=plan(&run);
+        let j=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        sup.start(&mut l,&c,&s,m,plan,&mut a,100,20).await.map_err(|e|format!("{e:?}"))?;
+        s.update(1,i::Setting{key:m.key,mode:i::Mode::Off,catalog_revision:1,review:d(80),expires_at:120},
+            &c,100,20).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(sup.poll(&mut l,&c,&s,m,&mut a,101,20).await,Err(tr::Error::Uncertain));
+        assert_eq!(l.available(1),Ok(30));assert_eq!(sup.campaign().state(),w::State::Unknown);
+        assert!(sup.raw().is_empty());Ok(())
+    }
+}

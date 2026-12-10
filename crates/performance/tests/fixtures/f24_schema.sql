@@ -18,3 +18,15 @@ CREATE TABLE f24_settings (
   payload BLOB NOT NULL CHECK(length(payload) BETWEEN 1 AND 2097152),
   digest BLOB NOT NULL CHECK(length(digest)=32)
 ) STRICT;
+
+-- Candidate trial journal, also subject to central migration review.
+CREATE TABLE f24_trial_steps (
+  scope BLOB NOT NULL CHECK(length(scope)=32),
+  campaign BLOB NOT NULL CHECK(length(campaign)=32),
+  sequence INTEGER NOT NULL CHECK(sequence BETWEEN 1 AND 259),
+  state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 4),
+  payload BLOB NOT NULL CHECK(length(payload) BETWEEN 1 AND 32768),
+  digest BLOB NOT NULL CHECK(length(digest)=32),
+  PRIMARY KEY(scope,campaign,sequence)
+) STRICT;
+CREATE INDEX f24_trial_unresolved ON f24_trial_steps(scope,state);

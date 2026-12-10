@@ -30,3 +30,5 @@ F24 procedencia y dispatch durable: 6 tests adicionales escritos, no ejecutados;
 D198 scheduler de etapas densas: 5 pruebas adicionales escritas, no ejecutadas; sin prueba de transporte, tensor, residencia física, target sampling ni rendimiento. `cargo test -p ai-performance --test experiment_strategy_state pipeline_`.
 
 D199–D201: 8 pruebas adicionales escritas, no ejecutadas; coordinación KV, draft/target/resync y comparación MoE por token con fixtures, no prueba de ejecución upstream física. `cargo test -p ai-performance --test experiment_strategy_state`.
+
+Supervisor TrialOnly: 4 pruebas adicionales escritas, no ejecutadas. SQLite fixture y adaptador simulado, sin prueba de CAS/leases físicos, recuperación de proceso ni hardware. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.

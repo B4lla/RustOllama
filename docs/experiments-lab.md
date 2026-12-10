@@ -120,3 +120,9 @@ Es un scheduler host-side, no un motor de tensores ni transporte. El executor up
 
 8 pruebas escritas, no ejecutadas. Sin cambios UI, transporte, daemon, migraciones o hardware. Estos módulos preparan los adaptadores upstream, no prueban soporte ni rendimiento físico.
 `cargo test -p ai-performance --test experiment_strategy_state`.
+
+## Supervisor durable de ensayos
+
+`campaign::trial` (sqlite-experiments) cubre el camino anterior a la aprobación D202: un ensayo no es activación del producto. Plan v1 vincula ámbito, boot, snapshot, manifest, paso/work/variant, revisión, aprobación y demandas por pool canónicas. Route distingue baseline estable de candidato experimental por Kind; Authority debe conectar el adaptador exacto, comprobar la autorización y reservas físicas, capturar raw auténtico y persistirlo en CAS. El supervisor usa Ledger F21 compartido, reserva antes de dispatch, guarda intent SQLite antes de start, verifica ticket y persiste Running. No avanza hasta que raw y cleanup estén confirmados y el resultado se haya registrado duraderamente; entonces libera contabilidad. Revisa flags/revisiones/deadline y recuperación global en cada poll, detiene ante drift y retiene reservas. La recuperación de boot previo requiere cleanup físico autorizado, no emite tickets nuevos ni libera IDs antiguos. Un resultado SQL incierto bloquea el supervisor y necesita recuperación global. La tabla candidata f24_trial_steps no es migración numerada ni está instalada. No se modifican UI, transporte, daemon compartido ni PR #1/#21. La conexión física sigue pendiente.
+
+4 pruebas adicionales escritas, no ejecutadas; fixtures SQLite in-memory y runtime simulado. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.

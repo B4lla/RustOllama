@@ -417,3 +417,7 @@ pub mod backend;
 
 /// Scoped node provenance and artifact verification over trusted host sources.
 pub mod provenance;
+
+/// Durable trial-only execution supervisor and per-step reservation journal.
+#[cfg(feature = "sqlite-experiments")]
+pub mod trial;
