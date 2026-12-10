@@ -104,3 +104,5 @@ F16 mensajes (ADR-098): tres pruebas escritas, no ejecutadas. `cargo test -p ai-
 F16 dispatcher local (ADR-099): tres pruebas fixture escritas, no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch`. No llamada runtime ni proveedor, no prueba de hardware, fencing o ACL. Cargo.lock/compilación pendientes.
 
 F16 recuperación local (ADR-100): tres pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe`. No ejecución física ni prueba de fencing/ACL. Cargo.lock/compilación pendientes.
+
+F16 Windows toast (ADR-101): dos tests Windows-only escritos, no ejecutados. `cargo test -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe`. No PowerShell/WinRT ejecutado, no toast enviado, sin prueba AUMID/ACL ni proceso físico. Cargo.lock/compilación pendientes.

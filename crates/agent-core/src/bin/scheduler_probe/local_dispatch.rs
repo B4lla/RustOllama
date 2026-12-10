@@ -17,6 +17,9 @@ struct Config{
     model:PathBuf,model_sha256:String,runtime_dir:PathBuf,
     backend:String,port:u16,context:u32,max_output:u32,threads:u32,gpu_layers:u32,
     startup_seconds:u64,generation_seconds:u64,max_runs:u32,
+    #[cfg(windows)]
+    #[serde(default)]
+    windows_notice:Option<super::windows_notice::NoticeConfig>,
 }
 fn now()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)}
 fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
@@ -153,6 +156,13 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
     let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:"local-probe".into()};
     let max_runs=c.max_runs;
+    #[cfg(windows)]
+    let mut notice=match &c.windows_notice{
+        Some(config)=>Some(super::windows_notice::WindowsSink::prepare(&config.powershell_sha256)?),
+        None=>None,
+    };
+    #[cfg(windows)]
+    if notice.is_some(){super::windows_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone()};
     let mut conn=root.connect(false,false).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
@@ -163,6 +173,8 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
         (worker.c.startup_seconds+worker.c.generation_seconds+5)*1000>binding.max_runtime_ms{
         return Err("approved configuration mismatch".into());
     }
+    #[cfg(windows)]
+    if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
     let mut runs=0u32;
     while runs<max_runs{
         let at=now()?;if at>=grant.valid_until_ms{break;}
@@ -175,9 +187,20 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
             step=q.dispatch_step(&scope,&grant,&messages,&mut worker,at)=>step.map_err(error)?,
         };
         match step{
-            Step::Completed{lease}=>{runs+=1;output(&serde_json::json!({"state":"completed","lease":lease}))?;},
-            Step::NeedsReview{lease}=>{output(&serde_json::json!({"state":"uncertain","lease":lease}))?;return Err("execution needs review".into());},
+            Step::Completed{lease}=>{
+                runs+=1;output(&serde_json::json!({"state":"completed","lease":lease}))?;
+                #[cfg(windows)]
+                if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
+            },
+            Step::NeedsReview{lease}=>{
+                output(&serde_json::json!({"state":"uncertain","lease":lease}))?;
+                #[cfg(windows)]
+                if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
+                return Err("execution needs review".into());
+            },
             Step::Idle{next_ms}=>{
+                #[cfg(windows)]
+                if let Some(sink)=notice.as_mut(){super::windows_notice::drain(&root,&scope,sink,8).await?;}
                 let Some(next)=next_ms else{break;};
                 let delay=next.min(grant.valid_until_ms).saturating_sub(now()?).max(1);
                 tokio::select!{signal=tokio::signal::ctrl_c()=>{signal?;break;},_=tokio::time::sleep(Duration::from_millis(delay))=>{}}

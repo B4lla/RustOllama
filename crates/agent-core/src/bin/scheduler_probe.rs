@@ -4,6 +4,9 @@
 mod local_dispatch;
 #[path="scheduler_probe/local_recovery.rs"]
 mod local_recovery;
+#[cfg(windows)]
+#[path="scheduler_probe/windows_notice.rs"]
+mod windows_notice;
 use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},messages::{MessageStore,MAX_MESSAGE_BYTES,prompt_digest},sqlite::SqliteCheckpointStore};
 use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
 use ai_tool_broker::Scope;
@@ -24,6 +27,11 @@ scheduler-probe result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESU
 scheduler-probe result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
 scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel
 scheduler-probe recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
+Windows only (registered RustOllama.Scheduler.Lab AUMID, private ACLs):
+scheduler-probe notice-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-private
+scheduler-probe notice-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
+scheduler-probe notice-drain ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- POWERSHELL_SHA LIMIT --confirm-notify
+scheduler-probe notice-resolve ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- REVIEW_SHA accepted|discard --confirm-exclusive
 scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
 scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe occurrences ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB AFTER_DUE|- LIMIT
@@ -208,6 +216,29 @@ async fn run(a:&[String])->Result<()>{
         ("recovery-apply",[results,job,due,action,sha,c]) if c=="--confirm-worker-exited"=>{
             digest(sha)?;
             local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(sha)).await?;
+        },
+        #[cfg(windows)]
+        ("notice-init",[confirm]) if confirm=="--confirm-private"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            windows_notice::init(&root,&scope).await?;
+        },
+        #[cfg(windows)]
+        ("notice-status",[])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            windows_notice::status(&root,&scope).await?;
+        },
+        #[cfg(windows)]
+        ("notice-drain",[sha,limit,confirm]) if confirm=="--confirm-notify"=>{
+            digest(sha)?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut sink=windows_notice::WindowsSink::prepare(sha)?;
+            windows_notice::drain(&root,&scope,&mut sink,limit).await?;
+        },
+        #[cfg(windows)]
+        ("notice-resolve",[sha,resolution,confirm]) if confirm=="--confirm-exclusive"=>{
+            digest(sha)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            windows_notice::resolve(&root,&scope,sha,resolution).await?;
         },
         ("jobs",[after,limit])=>{
             let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;

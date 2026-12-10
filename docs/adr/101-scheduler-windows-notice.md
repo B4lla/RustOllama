@@ -1,0 +1,14 @@
+# ADR-101 — F16: consumidor Windows de toast y conexión con servicio local
+
+Estado: laboratorio opt-in, Windows únicamente. Se reutiliza DeliveryJournal y NoticeBatch. Journal fijo scheduler-notice.sqlite3 dentro de raíz del scheduler; misma lease cooperante que editor/servicio y anchors de generación; no binding físico de Windows ni protección de clon/host hostil. Init explícito desde generación actual (sin backlog histórico). CLI notice-init/status/drain/resolve; digest exacto de revisión, resolución manual tras confirmar exclusión, no replay. No mezclar con otro consumidor de notificaciones de la misma fuente.
+
+WindowsSink usa Windows PowerShell del SystemRoot/System32/WindowsPowerShell/v1.0 con SHA-256 explícito y verificación previa a cada envío. Script fijo no perfil ni interpolación de código, stdin sólo contadores agregados; WinRT ToastNotificationManager con AUMID exacto RustOllama.Scheduler.Lab, comprobación Get-StartApps y Setting Enabled, XML fijo con nodo de texto, sin acciones ni credenciales. No registro/instalación de shortcut ni activación automática. Operador debe provisionar identidad propia, sesión interactiva y ACL privadas; verificar hash del ejecutable. No se usa identidad de terceros, no elevación, no bypass de política. Éxito sólo significa que Show retornó, no prueba de visualización. Error tras spawn es Unknown; no reintento. Timeout 8s, kill/wait acotado, no prueba de árbol físico. No se ejecutó PowerShell ni se envió notificación.
+
+Configuración opcional Windows del servicio existente serve-local: `"windows_notice":{"powershell_sha256":"<64 hex>"}`. Config SHA del servicio cubre esta elección. Debe existir journal inicializado; verifica antes de Restore, drena antes de despachar y tras Completed/NeedsReview/Idle, máximo 8 batches por llamada. Error, límite o incertidumbre detiene servicio; no continuación silenciosa. No integra daemon/IPC de producto ni hace autostart. La rama Linux conserva consumidor notify-send independiente; no se atribuye entrega automática Linux a este cambio.
+
+Referencias API: https://learn.microsoft.com/en-us/windows/win32/shell/quickstart-sending-desktop-toast ; https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid ; https://learn.microsoft.com/en-us/powershell/module/startlayout/get-startapps .
+
+Validación pendiente en Windows: 
+- cargo test -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe
+- cargo run -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe -- --help
+Dos tests escritos Windows-only, no ejecutados. Provisión y prueba física de toast y AUMID, ACL, lockfile/compilación pendientes. Sin nuevas dependencias, migraciones SQL ni cambios a otras PR. Se marca subtask Windows y conexión foreground, objetivo principal de notificaciones queda abierto hasta instalación de identidad y validación de integración (Linux automático y producto).
