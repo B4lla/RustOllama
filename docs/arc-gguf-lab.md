@@ -13,11 +13,11 @@ arquitectura `llama` con `llama.block_count` inequívoco.
    binarios, DLL cargadas y el driver antes de ejecutarlos. Se elimina el
    entorno de selección de dispositivos; no se aceptan argumentos adicionales.
 2. En el mismo host, generar y conservar una captura AGP1 Vulkan en modo
-   `graph` con `arc-probe`. Correlacionar el ID que reporta con el adaptador
-   Intel real mediante datos PCI/PnP revisados. Confirmar que `llama-server
-   --list-devices` usa el mismo alias `VulkanN` para ese adaptador.
-   Un nombre de runtime no certifica el hardware. Si la correlación no es
-   inequívoca, no ejecutar la comparación como evidencia Intel.
+   `graph` con `arc-probe`. El ID debe ser la dirección PCI canónica
+   `dddd:bb:dd.f`. Revisar el segmento en las propiedades de ubicación de
+   Windows y confirmar qué adaptador corresponde a ese ID. Si el driver
+   no declara la dirección PCI o no puede confirmarse el segmento, no
+   ejecutar la comparación como evidencia Intel.
 3. Reservar un directorio con ACL privadas en Windows (0700 en Unix) y con
    padres y dependencias protegidos, un puerto loopback libre y memoria
    disponible para **cada** ejecución. El programa comprueba metadatos de
@@ -33,7 +33,24 @@ cmake -S $src -B $build -DGGML_VULKAN=ON -DGGML_RPC=OFF -DLLAMA_BUILD_UI=OFF -DL
 cmake --build $build --config Release --target llama-server
 ```
 
-Crear un JSON privado con rutas absolutas y los SHA-256 reales de los tres
+Desde el repositorio, recoger una observación PnP privada con PowerShell 7
+y el ID exacto que acaba de reportar el helper. El script comprueba bus,
+dispositivo y función de un adaptador Intel presente; la confirmación del
+segmento sigue siendo manual.
+
+```powershell
+$review = 'C:\Lab\private\pci.json'
+./scripts/validation/f22_capture_intel_pci.ps1 -PciBdf '0000:00:02.0' -ConfirmSegmentReviewed |
+  Set-Content -LiteralPath $review -Encoding utf8NoBOM
+Get-FileHash -LiteralPath $review -Algorithm SHA256
+```
+
+La observación caduca a los diez minutos. Regenerar y actualizar el hash al
+cambiar driver, adaptador o tras reiniciar. El formato de ubicación y el
+cálculo del segmento se describen en la
+[documentación PCI de Windows](https://learn.microsoft.com/en-us/windows-hardware/drivers/pci/obtaining-pci-segment-values).
+
+Crear un JSON privado con rutas absolutas y los SHA-256 reales de los cinco
 archivos revisados. No reutilizar la captura AGP1 si cambia la configuración.
 
 ```json
@@ -42,8 +59,10 @@ archivos revisados. No reutilizar la captura AGP1 si cambia la configuración.
   "llama_server": {"path": "C:/Lab/llama-vulkan/bin/Release/llama-server.exe", "sha256": "<sha256>"},
   "model": {"path": "C:/Lab/test.gguf", "sha256": "<sha256>"},
   "arc_graph": {"path": "C:/Lab/private/arc.agp1", "sha256": "<sha256>"},
+  "arc_helper": {"path": "C:/Lab/arc-helper/Release/ggml-arc-probe.exe", "sha256": "<sha256>"},
+  "pci_review": {"path": "C:/Lab/private/pci.json", "sha256": "<sha256>"},
   "device": "Vulkan0",
-  "runtime_id": "<ID exacto de la captura AGP1>",
+  "runtime_id": "0000:00:02.0",
   "private_dir": "C:/Lab/private",
   "port": 18081,
   "context": 2048,
@@ -65,7 +84,14 @@ Get-Content 'C:\Lab\private\prompt.txt' -Raw | .\target\debug\llama-probe.exe ar
 ## Qué acredita el resultado
 
 - La captura AGP1 pasa su comprobación matemática y coincide en revisión,
-  backend, alias e ID revisados. El servidor se inicia primero en CPU
+  backend, alias e ID revisados. Antes de empezar y de nuevo al terminar
+  la referencia CPU, se consulta el inventario actual del helper y de
+  `llama-server --list-devices`. Se cotejan BDF, tipo y descripción del
+  helper, y alias y descripción del servidor. Si dos dispositivos Vulkan
+  tienen la misma descripción, rechaza en vez de adivinar.
+- El inventario del servidor no expone BDF; esta comprobación cruza dos
+  observaciones y una captura PnP de confianza, no autentica el driver ni
+  prueba por sí sola el dispositivo físico. El servidor se inicia primero en CPU
   (`--device none`) y después en un único `VulkanN`, con límite por fase,
   sin ajuste automático (`--fit off`), y una clave efímera distinta para
   cada proceso.
@@ -83,5 +109,7 @@ Get-Content 'C:\Lab\private\prompt.txt' -Raw | .\target\debug\llama-probe.exe ar
   calidad ni certifica que las dos salidas sean estadísticamente equivalentes.
 
 En CI, el caso positivo de Vulkan usa un servidor de prueba y una traza
-sintética. Se ejecuta también la referencia con llama.cpp CPU real y se exige
-que ese binario no pueda sustituir Vulkan. El paso no usa una GPU real.
+sintética. Se prueba también el inventario nativo de llama.cpp CPU y un recorrido con
+referencia CPU real y preflight simulado. No se usa una GPU real.
+El script PnP tiene una prueba Windows con dispositivos simulados y no
+requiere el portátil Intel para probar el contrato.

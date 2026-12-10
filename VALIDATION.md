@@ -120,3 +120,19 @@ físicos ni a Arc, SYCL, Vulkan o NPU.
 - El fixture RPC de dos procesos CPU pasó después de compartir el lector de
   trazas. Pendientes: prueba física Arc/125H, Windows SDK/ACL, perfiles de
   rendimiento y despacho de producto.
+
+
+## F22 — comprobación de identidad del adaptador Intel
+
+- Rust 1.85.1 Linux: 182 pruebas de `ai-runtime`, `ai-runtime-llamacpp` y
+  `ai-gguf-format`, Clippy estricto y build aprobados. Pruebas nuevas:
+  observación PCI obsoleta/futura o vendor no Intel, descripción ambigua y
+  etiqueta distinta.
+- Fixture Arc: inventarios sintéticos rechazan BDF distinto, alias cambiado
+  después de CPU, dos descripciones idénticas y evidencia caducada. El
+  inventario de llama.cpp CPU real devuelve sin candidato Vulkan. Con
+  inventario simulado, CPU real completa la referencia y el intento Vulkan
+  no devuelve texto. El fixture RPC de dos procesos CPU sigue pasando.
+- El colector PnP tiene una prueba Windows con dispositivos simulados en CI;
+  no se ha ejecutado el colector en hardware Intel. Las comprobaciones de
+  identidad no son atestación del dispositivo, del driver ni de la ejecución.

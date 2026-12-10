@@ -1,7 +1,10 @@
 //! Single-host F22 test, independent of production dispatch and distributed RPC.
+#[path = "arc_generation/identity.rs"]
+mod identity;
+
 use super::reviewed_probe::{Capped, TextSummary, collect, summarize};
 use super::{Config, GenerationOptions, create_key, failure, generate, ready, stop};
-use ai_runtime::native_probe::{read_reviewed_capture, reviewed_directory, reviewed_file};
+use ai_runtime::native_probe::{Helper, read_reviewed_capture, reviewed_directory, reviewed_file};
 use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
 use ai_runtime_llamacpp::{
     arc_probe::{self, Backend, Capture},
@@ -23,7 +26,6 @@ pub const HELP: &str = "llama-probe arc-compare <private-manifest.json> --confir
 const MAX_MANIFEST: usize = 16 * 1024;
 const MAX_MODEL: u64 = 128 << 30;
 const MAX_METADATA: u64 = 128 << 20;
-const MAX_RUNTIME: u64 = 2 << 30;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +41,8 @@ struct Manifest {
     llama_server: Artifact,
     model: Artifact,
     arc_graph: Artifact,
+    arc_helper: Artifact,
+    pci_review: Artifact,
     device: String,
     runtime_id: String,
     private_dir: PathBuf,
@@ -54,6 +58,7 @@ struct Reviewed {
     config: Config,
     device: String,
     blocks: u16,
+    binding: identity::Binding,
 }
 
 fn allowed_device(name: &str) -> bool {
@@ -63,7 +68,7 @@ fn allowed_device(name: &str) -> bool {
     })
 }
 
-fn check_evidence(data: &[u8], device: &str, id: &str) -> io::Result<()> {
+fn check_evidence(data: &[u8], device: &str, id: &str) -> io::Result<arc_probe::Device> {
     let capture = arc_probe::parse(data).map_err(|_| failure("invalid Arc graph evidence"))?;
     let Capture::Graph(graph) = capture else {
         return Err(failure("Arc graph evidence required"));
@@ -78,7 +83,8 @@ fn check_evidence(data: &[u8], device: &str, id: &str) -> io::Result<()> {
             "Arc graph evidence does not match the reviewed Vulkan identity",
         ));
     }
-    arc_probe::verify(&graph, 0.0).map_err(|_| failure("Arc graph numeric evidence rejected"))
+    arc_probe::verify(&graph, 0.0).map_err(|_| failure("Arc graph numeric evidence rejected"))?;
+    Ok(graph.device().clone())
 }
 
 impl Reviewed {
@@ -88,8 +94,7 @@ impl Reviewed {
             .map_err(|_| failure("invalid Arc generation manifest"))?;
         if m.source_commit != UPSTREAM_COMMIT
             || !allowed_device(&m.device)
-            || !arc_probe::token(&m.runtime_id)
-            || m.runtime_id == "-"
+            || !identity::canonical_pci_id(&m.runtime_id)
             || m.port < 1024
         {
             return Err(failure(
@@ -97,18 +102,37 @@ impl Reviewed {
             ));
         }
         let private_dir = reviewed_directory(m.private_dir.as_os_str())?;
-        let (evidence, _) = reviewed_file(
+        let (evidence, graph_hash) = reviewed_file(
             m.arc_graph.path.as_os_str(),
             OsStr::new(&m.arc_graph.sha256),
             1..=arc_probe::MAX_CAPTURE as u64,
         )?;
         let evidence = read_reviewed_capture(evidence.as_os_str(), arc_probe::MAX_CAPTURE)?;
-        check_evidence(&evidence, &m.device, &m.runtime_id)?;
+        use sha2::{Digest, Sha256};
+        if <[u8; 32]>::from(Sha256::digest(&evidence)) != graph_hash {
+            return Err(failure("Arc graph evidence changed during read"));
+        }
+        let device = check_evidence(&evidence, &m.device, &m.runtime_id)?;
 
-        let (executable, _) = reviewed_file(
+        let arc = Helper::reviewed(
+            m.arc_helper.path.as_os_str(),
+            OsStr::new(&m.arc_helper.sha256),
+            private_dir.as_os_str(),
+            OsStr::new("15"),
+        )?;
+        let server = Helper::reviewed(
             m.llama_server.path.as_os_str(),
             OsStr::new(&m.llama_server.sha256),
-            1..=MAX_RUNTIME,
+            private_dir.as_os_str(),
+            OsStr::new("15"),
+        )?;
+        let executable = server.executable().to_owned();
+        let binding = identity::Binding::reviewed(
+            device,
+            &m.pci_review.path,
+            &m.pci_review.sha256,
+            arc,
+            server,
         )?;
         let (model, _) = reviewed_file(
             m.model.path.as_os_str(),
@@ -140,6 +164,7 @@ impl Reviewed {
             },
             device: m.device,
             blocks,
+            binding,
         })
     }
 }
@@ -257,6 +282,9 @@ async fn sample(
 }
 
 async fn compare(review: Reviewed, prompt: &str) -> io::Result<()> {
+    // Before even sending the prompt to the CPU baseline, both independent
+    // inventories must corroborate the current reviewed device binding.
+    review.binding.check_live().await?;
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -277,6 +305,7 @@ async fn compare(review: Reviewed, prompt: &str) -> io::Result<()> {
     };
 
     let cpu = sample(&cpu_config, "none", "CPU", review.blocks, prompt, &client).await?;
+    review.binding.check_live().await?;
     let gpu = sample(
         &config,
         &review.device,

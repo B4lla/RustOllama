@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 from f20_real_two_process_fixture import COMMIT, synthetic_model
 
@@ -22,7 +23,8 @@ def artifact(path):
 def arc_graph(path):
     # Synthetic shape and exact arithmetic, not an observed device or PCI ID.
     lines = [f"AGP1\t{COMMIT}\tVULKAN\tGRAPH",
-             "D\tVULKAN\tIGPU\t56756c6b616e30\t-\t666978747572652d6964\t-\t-",
+             "D\tVULKAN\tIGPU\t56756c6b616e30\t" + b"Fixture Arc (not hardware)".hex()
+             + "\t" + b"0000:00:02.0".hex() + "\t-\t-",
              "G\t5\t4096"]
     for t in range(6):
         fields = ["T", str(t), "1", str(100 + t), "2"]
@@ -35,14 +37,21 @@ def arc_graph(path):
     path.write_text("\n".join(lines + ["END", ""]), encoding="ascii")
 
 
-def invoke(root, args, helper, runtime_id="fixture-id"):
+def invoke(root, args, helper, runtime_id="0000:00:02.0", vendor="8086", age=0):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    pci = root / "pci.json"
+    pci.write_text(json.dumps({
+        "schema": 1, "observed_at": int(time.time()) - age, "bdf": runtime_id,
+        "hardware_id": f"PCI\\VEN_{vendor}&DEV_1234", "driver_version": "32.0.101.6557",
+    }), encoding="utf-8")
+    pci.chmod(0o600)
     manifest = root / "arc.json"
     manifest.write_text(json.dumps({
         "source_commit": COMMIT, "llama_server": artifact(helper),
         "model": artifact(root / "model.gguf"), "arc_graph": artifact(root / "graph.agp1"),
+        "arc_helper": artifact(root / "fixture-server"), "pci_review": artifact(pci),
         "device": "Vulkan0", "runtime_id": runtime_id, "private_dir": str(root),
         "port": port, "context": 256, "max_output": 4, "threads": 2,
         "startup_seconds": 10, "generation_seconds": 10,
@@ -117,13 +126,52 @@ def main():
         require(received.read_text() == "CPU\nVulkan0\n", result)
 
         received.unlink()
-        result = invoke(root, args, fake, runtime_id="other-fixture-id")
+        result = invoke(root, args, fake, runtime_id="0000:00:03.0")
         require(result.returncode != 0 and not result.stdout and not received.exists(), result)
         require(b"does not match the reviewed Vulkan identity" in result.stderr, result)
 
-        # Real, pinned CPU-only llama-server must complete the reference and
-        # fail the explicit Vulkan candidate without emitting CPU as a fallback.
+        for scenario, reason in [
+            ("live-bdf-changed", b"live Arc inventory no longer matches"),
+            ("ambiguous", b"unexpected or ambiguous llama-server device inventory"),
+        ]:
+            mode.write_text(scenario)
+            result = invoke(root, args, fake)
+            require(result.returncode != 0 and not result.stdout and not received.exists(), result)
+            require(reason in result.stderr, result)
+        mode.write_text("equal")
+        for kwargs, reason in [
+            ({"vendor": "10DE"}, b"does not match the reviewed Intel adapter"),
+            ({"age": 601}, b"PCI review is stale"),
+        ]:
+            result = invoke(root, args, fake, **kwargs)
+            require(result.returncode != 0 and not result.stdout and not received.exists(), result)
+            require(reason in result.stderr, result)
+
+        mode.write_text("switch-after-cpu")
+        result = invoke(root, args, fake)
+        require(result.returncode != 0 and not result.stdout, result)
+        require(received.read_text() == "CPU\n", result)
+        require(b"Vulkan alias or description changed" in result.stderr, result)
+        received.unlink()
+
+        # Native upstream --list-devices really reports no Vulkan for this CPU build.
+        mode.write_text("equal")
         result = invoke(root, args, args.cpu_server)
+        require(result.returncode != 0 and not result.stdout, result)
+        require(b"llama-server did not enumerate the reviewed Vulkan adapter" in result.stderr, result)
+
+        # The controlled wrapper supplies synthetic inventory only. All native
+        # requests are forwarded to real CPU llama.cpp, which must complete the
+        # reference then refuse the actual attempt to select Vulkan.
+        wrapper = root / "cpu-with-test-inventory"
+        wrapper.write_text(
+            f"#!{py}\nimport os, sys\n"
+            f"chosen = {str(fake)!r} if sys.argv[1:] == ['--list-devices'] else {str(args.cpu_server.resolve(strict=True))!r}\n"
+            "os.execv(chosen, [chosen] + sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        result = invoke(root, args, wrapper)
         require(result.returncode != 0 and not result.stdout, result)
         require(b'"backend_requested":"cpu"' in result.stderr and b'"status":"stream_complete"' in result.stderr,
                 result)

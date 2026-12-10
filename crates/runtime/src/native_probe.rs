@@ -144,6 +144,10 @@ impl Helper {
         })
     }
 
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }

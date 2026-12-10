@@ -11,6 +11,7 @@ on:
       - 'crates/gguf-format/**'
       - 'scripts/validation/f20_*_fixture.py'
       - 'scripts/validation/f22_arc_*_fixture.py'
+      - 'scripts/validation/f22_*pci*.ps1'
 permissions:
   contents: read
 jobs:
@@ -31,6 +32,10 @@ jobs:
         run: cargo +1.85.1 clippy --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features --all-targets -- -D warnings
       - name: Build all runtime binaries
         run: cargo +1.85.1 build --locked -p ai-runtime -p ai-runtime-llamacpp --all-features --bins
+      - name: Verify the Windows Intel PCI collector contract
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f22_intel_pci_fixture.ps1
   cpu-rpc:
     name: Native CPU RPC two-process fixture
     runs-on: ubuntu-24.04
