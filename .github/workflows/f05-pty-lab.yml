@@ -45,3 +45,10 @@ jobs:
         run: cargo +1.85.1 test --locked -p ai-terminal --features vt-lab --test pty native_pty_ -- --ignored --nocapture --test-threads=1
       - name: Lint scoped terminal changes
         run: cargo +1.85.1 clippy --locked -p ai-terminal --features vt-lab --all-targets -- -D warnings
+      - name: Verify Linux session cleanup while retaining the leader
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          cargo +1.85.1 test --locked -p ai-terminal --features linux-session-lab --test pty linux_scope_is_separately_reviewed
+          cargo +1.85.1 test --locked -p ai-terminal --features linux-session-lab --test pty native_linux_scope_ -- --ignored --nocapture --test-threads=1
+          cargo +1.85.1 clippy --locked -p ai-terminal --features vt-lab,linux-session-lab --all-targets -- -D warnings

@@ -57,7 +57,7 @@ abren una PTY real y dejan un hijo y un nieto en grupos de procesos
 distintos. Tanto al cerrar manualmente como al salir el líder por su
 cuenta, los pidfds de ambos descendientes indican salida; el proceso
 de control de otra sesión queda vivo. Sin dependencia nueva en el
-lockfile: se reutiliza el rustix ya fijado. El workflow existente
-valida regresiones de Windows y Ubuntu; los dos smokes de sesión se
-ejecutaron localmente. No se declaran cubiertos procesos fuera de sesión, todo el
+lockfile: se reutiliza el rustix ya fijado. El workflow conserva las
+regresiones de Windows y Ubuntu y añade los dos smokes de sesión en
+Linux. No se declaran cubiertos procesos fuera de sesión, todo el
 árbol, un Job Object de Windows ni aislamiento del sistema.
