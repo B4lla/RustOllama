@@ -53,7 +53,8 @@ pub struct CalendarCursor{pub due_ms:u64,pub job:String}
 pub struct CalendarPage{pub rows:Vec<CalendarRow>,pub next:Option<CalendarCursor>}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Observed<T>{pub generation:u64,pub value:T}
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum UiAction{Pause,Resume,RequestCancel{due_ms:u64}}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ActionEffect{StopNewClaims,AllowFutureClaimsSubjectToPolicy,CancelPending,RequestWorkerCancellation}

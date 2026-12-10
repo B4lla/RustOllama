@@ -169,34 +169,34 @@ async fn project(conn: &mut SqliteConnection, bytes: &[u8], w: &Wire, source: &s
     }else{verify_v2(conn,Some(bytes)).await}
 }
 
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct GenerationEvent {
     pub generation:u64, pub source:String, pub operation:String, pub rejection:Option<String>,
     pub observed_ms:u64, pub clock_blocked:bool,
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct OccurrenceEvent {
     pub generation:u64, pub state:String, pub attempt:u32,
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct AttemptRecord {
     pub attempt:u32, pub worker:Option<String>, pub first_generation:u64, pub baseline:bool,
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct HistoryPage<T> { pub records:Vec<T>, pub next:Option<u64> }
 
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct JobSummary {
     pub job_id:String, pub revision:[u8;32], pub paused:bool, pub first_generation:u64,
     pub occurrences:u32, pub active:u32,
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct JobPage { pub records:Vec<JobSummary>, pub next:Option<String> }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct OccurrenceSummary {
     pub due_ms:u64, pub latest_start_ms:u64, pub state:String, pub attempt:u32,
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
 pub struct PauseEvent { pub generation:u64, pub paused:bool }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum MetadataKind { Calendar, Lineage, Control, Grant, Shared }

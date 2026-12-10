@@ -1,0 +1,170 @@
+//! Explicit local offline F16 lab. No prompt material, execution, auth, or
+//! product DB. Use a disposable private directory and cooperating writers.
+use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},sqlite::SqliteCheckpointStore};
+use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
+use ai_tool_broker::Scope;
+use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode,SqliteSynchronous}};
+use std::{fs::{self,File,OpenOptions},io::{Read,self},path::{Path,PathBuf,Component},process::ExitCode,time::Duration};
+
+const HELP:&str="Offline scheduler laboratory; explicit scope; no dispatch
+scheduler-probe init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- NOW_MS PARALLEL --confirm-private
+scheduler-probe preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json
+scheduler-probe apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json GENERATION REVIEW_SHA --confirm-quiescent
+scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
+scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
+scheduler-probe occurrences ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB AFTER_DUE|- LIMIT
+scheduler-probe history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER_GENERATION LIMIT
+scheduler-probe occurrence-history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS AFTER_GENERATION LIMIT
+scheduler-probe attempts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS
+EDIT.json is a bounded, private JSON enum: Register, Replace, Control, Advance or Extend.
+Register/Replace accept Job (prompt/policy/revision digests; model/account references) and optional CalendarDraft.
+No provider call, worker claim or permission grant. Advance updates only laboratory clock.
+Apply requires operator confirmation that no external scheduler/worker is using this root.
+";
+type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
+fn n<T:std::str::FromStr>(a:&str)->Result<T>{a.parse().map_err(|_|"invalid number".into())}
+fn scope(a:&[String])->Result<Scope>{
+    let [o,w,p,c]=a else{return Err("invalid scope".into());};
+    Ok(Scope{owner:OwnerId::parse(o).map_err(|_|"invalid owner")?,
+        workspace:WorkspaceId::parse(w).map_err(|_|"invalid workspace")?,
+        project:if p=="-"{None}else{Some(ProjectId::parse(p).map_err(|_|"invalid project")?)},
+        conversation:if c=="-"{None}else{Some(ConversationId::parse(c).map_err(|_|"invalid conversation")?)}})
+}
+fn optional(a:&str)->Option<&str>{if a=="-"{None}else{Some(a)}}
+fn digest(a:&str)->Result<[u8;32]>{
+    if a.len()!=64||!a.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("invalid digest".into());}
+    let mut out=[0;32];for (i,b) in out.iter_mut().enumerate(){*b=u8::from_str_radix(&a[2*i..2*i+2],16)?;}Ok(out)
+}
+fn no_link(m:&fs::Metadata)->Result<()>{
+    if m.file_type().is_symlink(){return Err("unsafe path".into());}
+    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if m.file_attributes()&0x400!=0{return Err("reparse point".into());}}
+    Ok(())
+}
+fn directory(p:&Path)->Result<PathBuf>{
+    let p=std::path::absolute(p)?;
+    if p.components().any(|c|matches!(c,Component::ParentDir)){return Err("unsafe path".into());}
+    for a in p.ancestors(){let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err("not directory".into());}}
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if fs::symlink_metadata(&p)?.permissions().mode()&0o077!=0{return Err("private directory required".into());}}
+    Ok(p.canonicalize()?)
+}
+fn private_file(p:&Path)->Result<fs::Metadata>{
+    let m=fs::symlink_metadata(p)?;no_link(&m)?;
+    if !m.is_file(){return Err("not file".into());}
+    #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if m.nlink()!=1||m.mode()&0o077!=0{return Err("private single-link file required".into());}}
+    Ok(m)
+}
+fn optional_file(p:&Path)->Result<()>{
+    match fs::symlink_metadata(p){Ok(_)=>{private_file(p)?;Ok(())},Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())}
+}
+fn read_edit(p:&Path)->Result<Edit>{
+    directory(p.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(p)?;const MAX:u64=128*1024;
+    if m.len()==0||m.len()>MAX{return Err("edit file size".into());}
+    let mut b=Vec::new();File::open(p)?.take(MAX+1).read_to_end(&mut b)?;
+    if b.len() as u64!=m.len()||b.len() as u64>MAX{return Err("edit changed".into());}
+    Ok(serde_json::from_slice(&b)?)
+}
+struct Root{path:PathBuf,_lease:File}
+impl Root{
+    fn lock(path:&Path)->Result<Self>{
+        let path=directory(path)?;
+        let p=path.join("scheduler-editor.lock");optional_file(&p)?;
+        let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+        let f=opts.open(&p)?;private_file(&p)?;
+        fs2::FileExt::try_lock_exclusive(&f)?;
+        Ok(Self{path,_lease:f})
+    }
+    async fn connect(&self,init:bool,read_only:bool)->Result<SqliteConnection>{
+        let db=self.path.join("scheduler.sqlite3");
+        for suffix in ["-wal","-shm","-journal"]{
+            let p=self.path.join(format!("scheduler.sqlite3{suffix}"));optional_file(&p)?;
+            if init&&p.exists(){return Err("unexpected SQLite sidecar".into());}
+        }
+        if init{
+            let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+            opts.open(&db)?.sync_all()?;
+        }
+        private_file(&db)?;
+        let mut opts=SqliteConnectOptions::new().filename(db).create_if_missing(false).read_only(read_only)
+            .foreign_keys(true).busy_timeout(Duration::from_secs(2));
+        if !read_only{opts=opts.journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);}
+        Ok(SqliteConnection::connect_with(&opts).await?)
+    }
+}
+fn output<T:serde::Serialize>(x:&T)->Result<()>{println!("{}",serde_json::to_string_pretty(x)?);Ok(())}
+fn error(e:impl std::fmt::Debug)->Box<dyn std::error::Error>{format!("scheduler rejected: {e:?}").into()}
+async fn run(a:&[String])->Result<()>{
+    if a.is_empty()||(a.len()==1&&a[0]=="--help"){print!("{HELP}");return Ok(());}
+    if a.len()<6{return Err(HELP.into());}
+    let scope=scope(&a[2..6])?;
+    let cmd=a[0].as_str();let tail=&a[6..];
+    // Validate shape, confirmations, and all external input before DB effects.
+    match (cmd,tail){
+        ("init",[now,parallel,c]) if c=="--confirm-private"=>{
+            let now=n(now)?;let parallel=n::<usize>(parallel)?;
+            if !(1..=16).contains(&parallel){return Err("parallel limit".into());}
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(true,false).await?;
+            let store=SqliteCheckpointStore::install(&mut conn).await.map_err(error)?;
+            let q=DurableScheduler::initialize(store,scope,now,parallel).await.map_err(error)?;
+            output(&serde_json::json!({"generation":q.generation().map_err(error)?,"dispatch":false}))?;
+            drop(q);conn.close().await?;
+        },
+        ("preview",[edit])=>{
+            let edit=read_edit(Path::new(edit))?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope).await.map_err(error)?;
+            output(&q.preview(&edit).map_err(error)?)?;drop(q);conn.close().await?;
+        },
+        ("apply",[edit,g,h,c]) if c=="--confirm-quiescent"=>{
+            let edit=read_edit(Path::new(edit))?;let generation=n(g)?;digest(h)?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,false).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let mut q=EditorSession::open(store,scope).await.map_err(error)?;
+            output(&q.apply(&edit,generation,h,true).await.map_err(error)?)?;drop(q);conn.close().await?;
+        },
+        ("jobs",[after,limit])=>{
+            let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.jobs(&scope,optional(after),limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("job",[id,rev])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.revision(&scope,id,rev).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("occurrences",[id,after,limit])=>{
+            let after=optional(after).map(n::<u64>).transpose()?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.occurrences(&scope,id,after,limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("history",[after,limit])=>{
+            let after=n(after)?;let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.history(&scope,after,limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("occurrence-history",[id,due,after,limit])=>{
+            let due=n(due)?;let after=n(after)?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.occurrence_history(&scope,id,due,after,limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("attempts",[id,due])=>{
+            let due=n(due)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.attempts(&scope,id,due).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        _=>return Err(HELP.into()),
+    }
+    Ok(())
+}
+#[tokio::main(flavor="current_thread")]
+async fn main()->ExitCode{
+    let args:Result<Vec<String>>=std::env::args_os().skip(1).map(|a|a.into_string().map_err(|_|"invalid argument".into())).collect();
+    let result=match args{Ok(a)=>run(&a).await,Err(e)=>Err(e)};
+    match result{Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");ExitCode::FAILURE}}
+}

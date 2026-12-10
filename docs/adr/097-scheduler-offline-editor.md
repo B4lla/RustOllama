@@ -1,0 +1,11 @@
+# ADR-097 — F16: consumidor durable de programación y edición
+
+Estado: laboratorio opt-in. EditorSession sólo admite checkpoints sin leases ocupadas (incluido Unknown), control avanzado ni coordinador. Open/preview no hacen Restore, no convierten leases, no escriben checkpoint ni avanzan reloj implícitamente. Preview clona y valida estado, aplica operaciones puras y liga SHA-256 de checkpoint anterior, resultado y acción serializada. Apply exige generación/digest exactos, confirmación y CAS del checkpoint; se envenena sesión antes de await y no reintenta. Rechazo de preview no muta estado. Reloj de laboratorio explícito mediante Advance; el operador confirma exclusión de workers. No es autorización ni fence físico.
+
+Acciones Register (una fecha o CalendarDraft RRULE/IANA), Replace (nuevo ID/revisión, conserva terminales, inicia pausado), Control (pausa/reanudación/cancelación de ocurrencia), Extend (horizonte con revisión/cursor) y Advance. Target incluye modelo y cuenta de proveedor, Scope proyecto/conversación; prompt/policy/revision son referencias digest, no almacenamiento/resolución de mensaje, ni permiso de dispatch. Coste y límites se conservan. CLI scheduler-probe con SQLite v3 aislado, init/preview/apply y consultas jobs/job/occurrences/history/occurrence-history/attempts paginadas según APIs existentes. Raíz privada, lock cooperante, rutas sin enlaces, input JSON máximo 128 KiB, lectura SQLite read-only en consultas/preview. ACL Windows y exclusividad externa pendientes. Sin esquema de producto nuevo ni dependencia externa nueva (tokio/fs2 ya workspace).
+
+Cuatro pruebas Rust escritas, no ejecutadas; validar:
+- cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_editor
+- cargo run -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe -- --help
+
+El fichero Cargo.lock no está disponible en esta rama mediante la consulta de contenido; resolución/lockfile y compilación pendientes. Se marcan recurrencia, edición, pausa/reanudación, cancelación, selección de referencias modelo/cuenta/proyecto e historial como objetivos locales de configuración/consulta. Programar mensaje real, ejecución sin UI y notificación final siguen abiertos por resolución de prompt, broker/worker/daemon y plataforma. No se ejecutó tarea ni se llamó a proveedor.

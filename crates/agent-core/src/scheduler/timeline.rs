@@ -111,7 +111,8 @@ impl CalendarPlan {
 }
 
 #[cfg(feature="scheduler-lab-calendar")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalendarDraft {
     pub start_local:String, pub zone:String, pub rule:Option<String>,
     pub gap:GapChoice, pub overlap:OverlapChoice,

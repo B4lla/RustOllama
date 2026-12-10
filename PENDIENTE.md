@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-097): editor offline CAS durable, preview/apply, RRULE, reemplazo, pausa/reanudación, cancelación, extensión, selección de referencias y consultas de historial. Cuatro pruebas escritas, no ejecutadas.
+- [ ] F16 producto: resolución de prompt, ejecución autenticada/daemónica, fencing y notificación final Windows/Linux. Resolver dependencias/lockfile y validar.
+
 - [x] F03/F19 (ADR-096): grant v2 general de proyecto, dominio separado, aprobación explícita por rol/ID, APIs específicas para adjuntos/revisiones/artefactos y consumidores LAN/reconciliación. Tres pruebas escritas, no ejecutadas; sin ampliación de permisos de Model DataLease.
 - [ ] F03/F19 producto: pairing/CA, autorización real de proyecto, lease de archivos autenticado, autoridad distribuida, scopes sin proyecto y validación física.
 

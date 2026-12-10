@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+scheduler-lab-operator = ["scheduler-lab-sqlite", "scheduler-lab-calendar", "dep:tokio", "dep:fs2"]
 # Isolated F16 checkpoint experiment; never enabled by the product daemon.
 scheduler-lab-sqlite = ["dep:sqlx"]
 # Optional IANA calendar, not linked by the product daemon.
@@ -22,9 +23,17 @@ sqlx = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
 
+tokio = { workspace = true, optional = true }
+fs2 = { workspace = true, optional = true }
+
 [dev-dependencies]
 tokio.workspace = true
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "scheduler-probe"
+path = "src/bin/scheduler_probe.rs"
+required-features = ["scheduler-lab-operator"]
