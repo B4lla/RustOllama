@@ -42,6 +42,16 @@ impl ClockGuard {
         Ok(())
     }
 
+    /// A late wake is evidence of an unobserved gap, not proof of suspension.
+    /// Use the same laboratory tolerance as the wall/monotonic comparison.
+    pub fn verify_wake(&mut self, lateness: Duration) -> Result<(), StoreError> {
+        if self.blocked || lateness > Duration::from_millis(MAX_SKEW_MS as u64) {
+            self.blocked = true;
+            return Err(StoreError::MaintenanceClock);
+        }
+        Ok(())
+    }
+
     pub fn sample(&mut self) -> Result<u64, StoreError> {
         let now = match super::now_ms() {
             Ok(now) => now,
@@ -108,6 +118,18 @@ mod tests {
         clock.observe_at(10500, ms(1000))?;
         clock.observe_at(12000, ms(4000))?;
         assert!(matches!(clock.observe_at(12499, ms(4500)), Err(StoreError::MaintenanceClock)));
+        Ok(())
+    }
+
+    #[test]
+    fn late_wake_blocks_even_with_matching_wall_and_monotonic() -> Result<(), StoreError> {
+        let mut clock = ClockGuard::new();
+        clock.observe_at(10000, ms(0))?;
+        clock.observe_at(20000, ms(10000))?;
+        clock.verify_wake(ms(2000))?;
+        assert!(matches!(clock.verify_wake(ms(2001)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(clock.observe_at(21000, ms(11000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(clock.verify_wake(ms(0)), Err(StoreError::MaintenanceClock)));
         Ok(())
     }
 

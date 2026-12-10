@@ -190,6 +190,7 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     let mut clock = ClockGuard::new();
     clock.sample()?;
     let mut db = Instance::open(dir).await?;
+    let mut startup_recovered = false;
     let result = async {
         if stop.load(Ordering::Acquire) { return Ok(true); }
         // Storage is open and leased, but no recovery or job claim has happened.
@@ -205,6 +206,7 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         if stop.load(Ordering::Acquire) { return Ok(true); }
         let recovery_time = clock.sample()?;
         let recovered = db.recover_interrupted(recovery_time).await?;
+        startup_recovered = true;
         println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         // Recovery is safe even if a previous process recorded a later time:
         // it marks unknown, never replays. Dispatch and expiry must wait for
@@ -216,8 +218,13 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         let mut expired = 0u64;
         for _ in 0..BATCH_LIMIT {
             if stop.load(Ordering::Acquire) { break; }
-            let now = clock.sample()?;
-            expired += db.expire_check_windows(now).await?;
+            expired += db.expire_check_windows_guarded(|utc| {
+                clock.observe(utc)?;
+                if stop.load(Ordering::Acquire) {
+                    return Err(ai_persistence::StoreError::JobTransition);
+                }
+                Ok(())
+            }).await?;
             if stop.load(Ordering::Acquire) { break; }
             let now = clock.sample()?;
             let id = match db.next_check_job_at(now).await? {
@@ -227,11 +234,14 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
                     let delay = Duration::from_millis(next.saturating_sub(now));
                     if delay.is_zero() || delay > WINDOW_WAIT_LIMIT { break; }
                     waited = true;
+                    let deadline = tokio::time::Instant::now() + delay;
                     tokio::select! {
                         biased;
                         _ = signal_notice.notified() => break,
-                        _ = tokio::time::sleep(delay) => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
                     }
+                    clock.verify_wake(tokio::time::Instant::now().saturating_duration_since(deadline))?;
+                    clock.sample()?;
                     // Re-read UTC and enforce the window at claim after waking;
                     // a backward clock jump cannot trigger repeated timer waits.
                     continue;
@@ -261,6 +271,16 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", future.map_or_else(|| "none".to_owned(), |v| v.to_string()));
         Ok::<bool, ai_persistence::StoreError>(stopped)
     }.await;
+    // Once startup recovery succeeded, this worker is the sole owner of
+    // maintenance execution. If its batch fails, classify a durable running
+    // claim immediately without trusting a potentially discontinuous clock.
+    // If even this write fails, the next startup still handles the claim.
+    if startup_recovered && result.is_err() {
+        match db.recover_check_jobs_preserving_timestamp().await {
+            Ok(count) => eprintln!("maintenance abnormal exit; unknown_maintenance_jobs={count}"),
+            Err(error) => eprintln!("maintenance recovery deferred: {error}"),
+        }
+    }
     db.close().await;
     if result? {
         return Err(io::Error::other("maintenance stop requested; inspect durable job status").into());

@@ -10,3 +10,14 @@
 | Entrega | commit Git y manifiesto SHA-256 actualizado |
 
 La evidencia 0.0.51 se conserva en `docs/evidence/f01-maintenance-clock/validation-0.0.51.md`. Resolver lockfile/toolchain; ver ADR-054 y `docs/evidence/f01-maintenance-clock/closure.md`. Ninguna fase cerrada; esquema 12 y dependencias sin cambios.
+
+## Incrementos posteriores de la misma rama
+
+| Bloque | Evidencia |
+|---|---|
+| Ancla temporal y suelo durable | 4 pruebas escritas, no ejecutadas |
+| Despertar tardío | 1 prueba unitaria escrita, no ejecutada |
+| Expiración guardada y recuperación sin reloj fiable | 3 pruebas de persistencia escritas, no ejecutadas |
+| Reinicio y suelo durable desde supervisor real | 2 pruebas de subprocess escritas, no ejecutadas |
+
+No se ha cambiado el esquema ni el lockfile. La recuperación de salida conserva proyección y no afirma un resultado físico. Los límites de detección de suspensión y las políticas de producto siguen abiertos. No se certifica integración con #1/#5.

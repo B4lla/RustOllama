@@ -125,6 +125,24 @@ impl Instance {
         Ok(sqlx::query(include_str!("../queries/expire_check_windows.sql"))
             .bind(integer(at_ms)?).execute(&self.pool).await?.rows_affected())
     }
+    /// Supervisor-only expiry using a real UTC sample inside the transaction.
+    /// Check the durable floor before allowing terminal cancellation. A rejected
+    /// observation or floor check rolls the transaction back without effects.
+    pub async fn expire_check_windows_guarded(
+        &mut self, observe: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
+            .fetch_one(&mut *tx).await?;
+        let now = now_ms()?;
+        observe(unsigned(now)?)?;
+        if floor.is_some_and(|floor| floor > now) { return Err(StoreError::MaintenanceClock); }
+        let expired = sqlx::query(include_str!("../queries/expire_check_windows.sql"))
+            .bind(now).execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(expired)
+    }
+
     pub async fn has_expired_check_windows(&self, at_ms: u64) -> Result<bool> {
         let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_window w JOIN maintenance_job j ON j.job_id=w.job_id WHERE j.state='queued' AND w.expires_ms<=?)")
             .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
@@ -224,6 +242,15 @@ impl Instance {
             .bind(integer(at_ms)?).execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
+    /// For an abnormal exit after startup recovery, under the exclusive lease.
+    /// No reliable UTC sample is required: keep the previous projection time
+    /// and record only the fact that the physical outcome is unknown.
+    /// The existing transition journal records that projection, not a new audit time.
+    pub async fn recover_check_jobs_preserving_timestamp(&mut self) -> Result<u64> {
+        Ok(sqlx::query("UPDATE maintenance_job SET state='unknown' WHERE state='running'")
+            .execute(&self.pool).await?.rows_affected())
+    }
+
     /// Select a single queued fixed maintenance job in stable order. No claim
     /// is implied: run_check_job still performs the durable conditional claim.
     /// Call only under the trusted instance lease, after startup recovery.
