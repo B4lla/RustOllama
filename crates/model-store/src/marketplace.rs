@@ -141,6 +141,27 @@ impl Catalog{
         self.marks.retain(|k,m|entries.get(k).is_some_and(|(_,d)|*d==m.digest));
         self.entries=entries;self.expires=expires;Ok(rev)
     }
+    /// Merge separately reviewed upstream candidates without replacing
+    /// curated entries or silently changing a previously observed version.
+    /// Conservative global TTL: never extend existing catalog freshness
+    /// using a partial observation. No grants, network or download.
+    pub fn merge_upstream(&mut self,owner:Hash,expected:u64,candidates:&[crate::upstream::Candidate],now:u64,
+        confirmed:bool)->Result<u64,Error>{
+        self.check(owner,expected,now)?;
+        if !confirmed{return Err(Error::Denied);}
+        if candidates.is_empty()||candidates.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        let mut next=self.entries.clone();let mut seen=std::collections::BTreeSet::new();
+        let mut expires=if self.entries.is_empty(){u64::MAX}else{self.expires};
+        for c in candidates{
+            let(e,ttl)=c.checked_entry(owner,now).map_err(|_|Error::Denied)?;
+            if !valid(e)||!seen.insert(e.key.clone()){return Err(Error::Invalid);}
+            let digest=hash(&serde_json::to_vec(e).map_err(|_|Error::Parse)?);
+            if next.get(&e.key).is_some_and(|(_,d)|*d!=digest){return Err(Error::Stale);}
+            next.insert(e.key.clone(),(e.clone(),digest));expires=expires.min(ttl);
+            if next.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        }
+        let rev=self.bump(now)?;self.entries=next;self.expires=expires;Ok(rev)
+    }
     pub fn cache_bytes(&self,owner:Hash,expected:u64)->Result<Vec<u8>,Error>{
         self.check(owner,expected,self.observed)?;
         encode(self.entries.values().map(|(e,_)|e.clone()).collect())

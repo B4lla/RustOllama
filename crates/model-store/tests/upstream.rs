@@ -56,3 +56,34 @@ fn ollama_manifest_digest_pins_revision_and_complex_layers_block(){
     let s=Plan::new([1;32],oq(),1,100,None,true).unwrap().accept(200,None,&ollama(true),None,2,true).unwrap();
     assert!(s.review([1;32],review(&s,BLOB),3,true).is_err());
 }
+
+#[test]
+fn offline_projection_requires_fresh_observation_to_promote(){
+    use sha2::{Digest,Sha256};
+    let s=Plan::new([1;32],hf(),1,100,None,true).unwrap().accept(200,Some("\"v1\""),&body(false),None,2,true).unwrap();
+    let raw=s.cache_bytes([1;32]).unwrap();let digest=Sha256::digest(&raw).into();
+    let offline=ai_model_store::upstream::Snapshot::restore([1;32],&raw,digest,110).unwrap();
+    assert!(offline.expired(110));assert!(!offline.online_observed());
+    assert!(offline.review([1;32],review(&offline,"model.gguf"),3,true).is_err());
+    let fresh=Plan::new([1;32],hf(),110,200,Some(&offline),true).unwrap().accept(304,None,b"",Some(&offline),111,true).unwrap();
+    assert!(fresh.online_observed());assert!(fresh.review([1;32],review(&fresh,"model.gguf"),112,true).is_ok());
+    assert!(ai_model_store::upstream::Snapshot::restore([2;32],&raw,digest,110).is_err());
+    assert!(ai_model_store::upstream::Snapshot::restore([1;32],&raw,[0;32],110).is_err());
+}
+#[test]
+fn merge_keeps_existing_entries_and_rejects_conflicting_version(){
+    use ai_model_store::marketplace::{Catalog,Filter};
+    let s=Plan::new([1;32],hf(),1,100,None,true).unwrap().accept(200,None,&body(false),None,2,true).unwrap();
+    let candidate=s.review([1;32],review(&s,"model.gguf"),3,true).unwrap();
+    let mut cat=Catalog::new([1;32],[2;32]).unwrap();
+    let rev=cat.merge_upstream([1;32],0,&[candidate],4,true).unwrap();
+    let o=Plan::new([1;32],oq(),4,200,None,true).unwrap().accept(200,None,&ollama(false),None,5,true).unwrap();
+    let candidate=o.review([1;32],review(&o,BLOB),6,true).unwrap();
+    let rev=cat.merge_upstream([1;32],rev,&[candidate],7,true).unwrap();
+    assert_eq!(cat.page([1;32],rev,&Filter::default(),None,10,8).unwrap().total,2);
+    let mut changed=review(&s,"model.gguf");changed.quantization="q8".into();
+    let candidate=s.review([1;32],changed,9,true).unwrap();
+    assert!(cat.merge_upstream([1;32],rev,&[candidate],10,true).is_err());
+    let page=cat.page([1;32],rev,&Filter::default(),None,10,100).unwrap();
+    assert!(page.cards.iter().all(|c|c.expired));
+}

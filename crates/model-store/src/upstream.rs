@@ -2,7 +2,7 @@
 //! credentials, automatic paging, downloads, or execution. Registry records
 //! are claims, not publisher authentication or runtime compatibility.
 use crate::marketplace::{self,Entry,Key,Capability};
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use sha2::{Sha256,Digest};
 use std::collections::BTreeSet;
 pub type Hash=[u8;32];
@@ -22,7 +22,8 @@ fn etag(s:&str)->bool{
     let s=s.strip_prefix("W/").unwrap_or(s);
     s.len()>=2&&s.len()<=256&&s.starts_with('"')&&s.ends_with('"')&&s[1..s.len()-1].bytes().all(|b|b==33||(35..=126).contains(&b))
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Query{HfSearch(String),HfRevision{repo:String,revision:String},OllamaManifest{namespace:String,model:String,tag:String}}
 impl Query{
     fn url(&self)->Result<String>{
@@ -87,25 +88,73 @@ impl Plan{
         };
         let mut h=Sha256::new();h.update(b"f17-upstream-snapshot-v1");h.update(self.fingerprint);h.update(source);h.update(now.to_le_bytes());
         if let Some(e)=&tag{field(&mut h,e.as_bytes());}
-        Ok(Snapshot{owner:self.owner,query:self.query,fetched:now,expires:self.expires,etag:tag,source,payload,fingerprint:h.finalize().into()})
+        Ok(Snapshot{owner:self.owner,query:self.query,fetched:now,expires:self.expires,etag:tag,source,payload,fingerprint:h.finalize().into(),online:true})
     }
 }
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Repo{pub id:String,pub revision:Option<String>,pub gated:bool}
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Artifact{pub name:String,pub digest:String,pub bytes:u64}
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Payload{
     Search(Vec<Repo>),
     Hf{repo:String,revision:String,artifacts:Vec<Artifact>,license:Option<String>},
     Ollama{namespace:String,model:String,tag:String,manifest:Hash,artifacts:Vec<Artifact>,standalone_candidate:bool},
 }
-pub struct Snapshot{owner:Hash,query:Query,fetched:u64,expires:u64,etag:Option<String>,source:Hash,payload:Payload,fingerprint:Hash}
+pub struct Snapshot{owner:Hash,query:Query,fetched:u64,expires:u64,etag:Option<String>,source:Hash,payload:Payload,fingerprint:Hash,online:bool}
 impl Snapshot{
     pub fn payload(&self)->&Payload{&self.payload}
     pub fn fingerprint(&self)->Hash{self.fingerprint}
     pub fn expired(&self,now:u64)->bool{now<self.fetched||now>=self.expires}
     pub fn source_digest(&self)->Hash{self.source}
+    pub fn online_observed(&self)->bool{self.online}
+    /// Cache only the bounded projection and ETag, not raw server bodies.
+    /// Caller stores owner-bound digest and times in the existing cache.
+    pub fn cache_bytes(&self,owner:Hash)->Result<Vec<u8>>{
+        if owner!=self.owner{return Err(Error::Denied);}
+        let raw=serde_json::to_vec(&Cache{version:1,owner:self.owner,query:self.query.clone(),fetched:self.fetched,
+            expires:self.expires,etag:self.etag.clone(),source:self.source,payload:self.payload.clone(),fingerprint:self.fingerprint})
+            .map_err(|_|Error::Parse)?;
+        if raw.len()>CAP{return Err(Error::Capacity);}Ok(raw)
+    }
+    /// Offline cache can be browsed and used for conditional revalidation,
+    /// never directly promoted. Digest is trusted storage evidence, not
+    /// signature/authentication. A fresh 304 binds to this exact record.
+    pub fn restore(owner:Hash,raw:&[u8],expected:Hash,now:u64)->Result<Self>{
+        if raw.is_empty()||raw.len()>CAP{return Err(Error::Capacity);}
+        if hash(raw)!=expected{return Err(Error::Stale);}
+        let c:Cache=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
+        if c.version!=1||c.owner!=owner||owner==[0;32]||c.source==[0;32]||c.fingerprint==[0;32]
+            ||c.fetched==0||c.fetched>now||c.expires.checked_sub(c.fetched).is_none_or(|d|d==0||d>MAX_TTL)
+            ||c.etag.as_ref().is_some_and(|s|!etag(s)){return Err(Error::Invalid);}
+        c.query.url()?;validate_projection(&c.query,&c.payload)?;
+        if serde_json::to_vec(&c).map_err(|_|Error::Parse)?!=raw{return Err(Error::Invalid);}
+        Ok(Self{owner,query:c.query,fetched:c.fetched,expires:c.expires,etag:c.etag,source:c.source,
+            payload:c.payload,fingerprint:c.fingerprint,online:false})
+    }
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cache{version:u16,owner:Hash,query:Query,fetched:u64,expires:u64,etag:Option<String>,source:Hash,payload:Payload,fingerprint:Hash}
+fn validate_projection(q:&Query,p:&Payload)->Result<()>{
+    let valid_artifacts=|a:&[Artifact]|->bool{
+        a.len()<=MAX_FILES&&a.iter().all(|x|part(&x.name)&&crate::id_valid(&x.digest)&&x.bytes>0)
+            &&a.iter().map(|x|&x.name).collect::<BTreeSet<_>>().len()==a.len()
+    };
+    let valid=match(q,p){
+        (Query::HfSearch(_),Payload::Search(rows))=>rows.len()<=50&&rows.iter().all(|r|repo(&r.id)&&r.revision.as_ref().is_none_or(|s|commit(s)))
+            &&rows.iter().map(|r|&r.id).collect::<BTreeSet<_>>().len()==rows.len(),
+        (Query::HfRevision{repo:r,revision:v},Payload::Hf{repo,revision,artifacts,license})=>
+            r==repo&&v==revision&&valid_artifacts(artifacts)&&artifacts.iter().all(|a|a.name.ends_with(".gguf"))
+                &&license.as_ref().is_none_or(|s|part(s)),
+        (Query::OllamaManifest{namespace:n,model:m,tag:t},Payload::Ollama{namespace,model,tag,manifest,artifacts,standalone_candidate})=>
+            n==namespace&&m==model&&t==tag&&*manifest!=[0;32]&&artifacts.len()<=64&&valid_artifacts(artifacts)
+                &&artifacts.iter().all(|a|a.name==a.digest)&&(!standalone_candidate||artifacts.len()==1),
+        _=>false,
+    };if !valid{return Err(Error::Invalid);}Ok(())
 }
 #[derive(Deserialize)]
 struct HfRepo{id:String,sha:Option<String>,private:Option<bool>,gated:Option<serde_json::Value>,disabled:Option<bool>}
@@ -188,6 +237,10 @@ impl Candidate{
     pub fn entry(&self)->&Entry{&self.entry}
     pub fn source_digest(&self)->Hash{self.source}
     pub fn provenance(&self)->Hash{self.provenance}
+    pub(crate) fn checked_entry(&self,owner:Hash,now:u64)->Result<(&Entry,u64)>{
+        if owner!=self.owner{return Err(Error::Denied);}
+        if now<self.issued||now>=self.expires{return Err(Error::Expired);}Ok((&self.entry,self.expires))
+    }
     /// Promote as a single reviewed local catalog record. Does not grant
     /// download; host merges with current catalog using its revision CAS.
     pub fn catalog_bytes(&self,owner:Hash,now:u64)->Result<Vec<u8>>{
@@ -199,6 +252,7 @@ impl Candidate{
 impl Snapshot{
     pub fn review(&self,owner:Hash,r:Review,now:u64,confirmed:bool)->Result<Candidate>{
         if !confirmed||!r.standalone_verified||owner!=self.owner||r.provenance==[0;32]{return Err(Error::Denied);}
+        if !self.online{return Err(Error::Denied);}
         if self.expired(now){return Err(Error::Expired);}
         if r.snapshot!=self.fingerprint{return Err(Error::Stale);}
         let(source_id,revision,artifact)=match &self.payload{

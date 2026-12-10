@@ -7,3 +7,7 @@ Plan owner/query/fingerprint/TTL candidato <=24 h, ETag condicional, 304 sólo c
 ```sh
 cargo test --locked -p ai-model-store --test upstream --features download-http-lab
 ```
+
+## Cache y merge
+
+Proyección serializable canónica acotada a 512 KiB, owner y digest externo, query/payload estructuralmente revalidados, TTL y ETag. Restore offline sin promoción hasta 200/304 de transporte fresco sobre plan exacto. No raw JSON ni confianza persistida; guardado de bytes/huella en cache host todavía pendiente. Catalog::merge_upstream CAS conserva registros previos y marks, rechaza colisión de misma key con digest distinto, TTL común conservador mínimo y ningún retiro por ausentes. No extiende TTL de entradas antiguas; renovación completa de catálogo sigue explícita. Dos pruebas más escritas, no ejecutadas; sin prueba real de red.
