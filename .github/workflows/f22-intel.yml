@@ -1,0 +1,27 @@
+name: F22 Intel laboratory contracts
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/f22-intel.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/runtime/**'
+      - 'native/openvino-probe/**'
+      - 'native/ggml-arc-probe/**'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
+      - run: cargo +1.85.1 test --locked -p ai-runtime --features native-probe-lab
+      - run: cargo +1.85.1 clippy --locked -p ai-runtime --features native-probe-lab --all-targets -- -D warnings

@@ -1,0 +1,198 @@
+# F22: diagnóstico nativo OpenVINO
+
+Helper C++17 independiente de Cargo, sin instalación ni descarga automática.
+Usar sólo en host de pruebas aislado, SDK y DLL revisados, directorio privado,
+límites OS y operador con control de parada. No ejecutar modelos no confiables.
+La versión exacta, hashes, licencias y compatibilidad del driver (D178) siguen
+pendientes. El SDK 2025.4.0 se ejecutó en CPU; eso no fija el SDK/driver
+para Windows o NPU. No se configura caché ni se instala servicio.
+
+## Windows (PowerShell)
+
+Seleccionar una versión oficial revisada y configurar OpenVINO_DIR y
+RUST_AI_OV_VERSION con el paquete local y la versión exacta de tres componentes.
+
+```powershell
+cmake -S native/openvino-probe -B C:/RustAILab/ov-build "-DOpenVINO_DIR=$env:OpenVINO_DIR" "-DRUST_AI_OV_VERSION=$env:RUST_AI_OV_VERSION"
+cmake --build C:/RustAILab/ov-build --config Release
+$probe = 'C:\RustAILab\ov-build\Release\rust-ai-ov-probe.exe'
+$p = Start-Process -FilePath $probe -ArgumentList 'inventory' -RedirectStandardOutput C:\RustAILab\inventory.txt -RedirectStandardError C:\RustAILab\inventory.err -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw 'Inventory failed' }
+```
+
+Ajustar ruta según generador. Ejecutar desde directorio aislado y entorno
+de carga SDK revisado. Seleccionar ID exacto listado (NPU sólo si aparece).
+El grafo ReLU genera una entrada sintética fija; no es benchmark de LLM.
+IR admite XML/BIN locales de confianza, paths absolutos ASCII, un input
+y output f32 estáticos y máximo 4096 elementos cada uno, sin variables.
+No tokenizer, conversión, preprocesamiento ni inferencia GenAI.
+
+```powershell
+$p = Start-Process -FilePath $probe -ArgumentList 'graph','NPU' -RedirectStandardOutput C:\RustAILab\npu.txt -RedirectStandardError C:\RustAILab\npu.err -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw 'NPU diagnostic failed' }
+$p = Start-Process -FilePath $probe -ArgumentList 'ir','CPU','C:\RustAILab\model.xml','C:\RustAILab\model.bin' -RedirectStandardOutput C:\RustAILab\cpu-ir.txt -RedirectStandardError C:\RustAILab\cpu-ir.err -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw 'IR diagnostic failed' }
+```
+
+Conservar stdout sólo con exit 0. No hay timeout, supervisor OS, reserva
+física ni confirmación de limpieza; usar laboratorio supervisado, no ejecutar
+junto al runtime principal. No usar redirección que recodifique stdout.
+Un log adicional del SDK invalida la captura; no quitar líneas para aceptarla.
+
+## Rust
+
+```sh
+cargo test --locked -p ai-runtime --test openvino_probe
+cargo build --locked -p ai-runtime --bin ov-capture
+```
+
+```powershell
+$p = Start-Process -FilePath .\target\debug\ov-capture.exe -RedirectStandardInput C:\RustAILab\npu.txt -Wait -PassThru -NoNewWindow
+if ($p.ExitCode -ne 0) { throw 'Capture rejected' }
+```
+
+OVP1 registra build de runtime, IDs y nombres reportados, dimensiones,
+lectura/compilación y seis inferencias (warmup + cinco), outputs f32 finitos
+codificados en hex. Rechaza aliases efectivos distintos del solicitado,
+AUTO/MULTI/HETERO y fallback CPU silencioso. IDs GPU no prueban identidad Arc
+ni pool físico. Mediana excluye warmup. verify_graph y compare_cpu permiten
+comparación numérica explícita de todas las repeticiones; los hashes de
+modelo/probe/captura deben verificarse fuera del lector. No confundir
+coincidencia sintética con calidad de tarea ni compilación sin caché configurada
+con caché fría verificada. Sin datos de usuario ni paths en protocolo.
+
+## Lanzador Rust (Windows PowerShell)
+
+Tras compilar el helper, usar un directorio ya privado por ACL. El lanzador
+comprueba atributos básicos, **no** la ACL ni el origen de las DLL; no usar
+rutas modificables por terceros. Guardar el hash y el identificador de build
+del SDK tras revisar los binarios. Si el primer inventario manual de arriba
+es del SDK ya revisado, `ov-capture` permite leer el campo `runtime_build`;
+introducir su valor completo, no sólo `2025.4.0`.
+
+```powershell
+cargo build --locked -p ai-runtime --features native-probe-lab --bin ov-probe
+$hash = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
+$lab = 'C:\RustAILab\private'
+$build = '<runtime_build exacto del SDK revisado>'
+$runner = '.\target\debug\ov-probe.exe'
+& $runner $probe $hash $lab $build 60 inventory
+& $runner $probe $hash $lab $build 60 graph CPU
+# Sustituir NPU por el ID exacto devuelto; omitir si no figura.
+& $runner $probe $hash $lab $build 60 graph-compare NPU
+```
+
+`graph-compare` acepta un ID GPU/NPU exacto como candidato, nunca CPU.
+Ejecuta CPU y candidato consecutivamente, con timeout por proceso (hasta dos
+procesos en serie), y comprueba el resultado de las seis inferencias por
+dispositivo. La línea `OVG1` contiene ambas medianas sin warmup y sólo se emite
+si todo pasa. No mide calidad de un modelo auxiliar, consumo o RAM compartida.
+En `graph` e `inventory`, la salida sigue siendo OVP1. En Unix se exige modo
+0700 o más restrictivo para el directorio, y ejecutable que no puedan escribir
+grupo u otros. No se muestran logs nativos; si el inventario no lista NPU, no
+se inicia una carga en otro dispositivo para sustituirla.
+
+## IR revisado: CPU y comparación con el ID efectivo
+
+Con `$runner`, `$probe`, `$hash`, `$lab` y `$build` configurados como
+arriba, se puede generar y comprobar un modelo de puntuación pequeño sin
+dependencias Python. Usar un directorio privado vacío; el generador no
+sobrescribe ninguno de los dos archivos. Para conservar una captura sin
+recodificarla, usar PowerShell 7.4+ al redirigir salida nativa.
+
+```powershell
+python scripts/validation/f22_openvino_ir_fixture.py generate $lab
+$xml = Join-Path $lab 'fixture.xml'
+$bin = Join-Path $lab 'fixture.bin'
+$x = (Get-FileHash -LiteralPath $xml -Algorithm SHA256).Hash.ToLowerInvariant()
+$b = (Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant()
+$capture = Join-Path $lab 'cpu.ovp1'
+& $runner $probe $hash $lab $build 60 ir CPU $xml $x $bin $b > $capture
+if ($LASTEXITCODE -ne 0) { throw 'CPU IR rejected' }
+python scripts/validation/f22_openvino_ir_fixture.py check-cpu $capture
+# Usar el ID exacto devuelto en inventario. 0/0 exige coincidencia numérica exacta para esta fixture.
+& $runner $probe $hash $lab $build 60 ir-compare NPU $xml $x $bin $b 0 0
+```
+
+La fixture espera el escalar `-1.109375` en los seis ensayos CPU.
+`ir` entrega OVP1; verifica que el helper usó el build, tipo e ID solicitados,
+no la calidad del modelo. `ir-compare` lanza ambos procesos en serie con el
+mismo par XML/BIN y acepta sólo si todas las repeticiones coinciden dentro de
+las tolerancias dadas. Los hashes de ambos archivos se verifican antes de
+lanzar y los archivos deben permanecer inmutables durante toda la prueba.
+OVI1 incluye hash del modelo compuesto ordenado, del helper, de las capturas
+de esa ejecución, tolerancias, error máximo, valores comprobados y ambas
+medianas. Si una ejecución falla, cambia el dispositivo, o se supera la
+tolerancia, no se emite resumen ni se usa CPU como sustituto. No abrir IR no
+revisado, cargas de usuario o modelos dinámicos; este alcance no usa GenAI.
+Ni la conversión, ni la identidad OS/PnP ni el rendimiento de NPU quedan
+validados por la fixture de CPU.
+
+## Exportación y reimportación de un IR compilado
+
+```powershell
+# Usar el mismo modelo revisado y variables de la sección anterior.
+& $runner $probe $hash $lab $build 60 ir-roundtrip CPU $xml $x $bin $b 0 0
+# Sólo si el inventario contiene el ID exacto y el plugin admite export/import:
+& $runner $probe $hash $lab $build 60 ir-roundtrip NPU $xml $x $bin $b 0 0
+```
+
+El helper compila e infiere, exporta hasta 64 MiB a memoria y destruye los
+objetos de compilación. Un `ov::Core` nuevo importa ese stream para el mismo
+ID; no usa otro dispositivo ni acepta blobs externos. Se repiten los seis
+ensayos y el lanzador exige el build, ID, dimensiones y tolerancias revisados
+antes de entregar `OVC1`. El tamaño es el límite del blob serializado, no
+de los buffers del SDK o del driver. El timeout abarca el proceso completo;
+no se informa liberación física.
+
+`OVC1` separa los tiempos de compilación, exportación e importación y las
+medianas de inferencia sin warmup. No es una prueba de hit persistente, de
+arranque en otro proceso ni de portabilidad entre drivers. El auxiliar
+emite `OVR1` seguido de dos capturas OVP1 IR; en la captura importada el
+campo de lectura mide la preparación del stream y el de compilación mide
+la importación. No se publica el blob ni se activa la caché del producto.
+Si falla el plugin o la comparación numérica, se devuelve código distinto
+de cero y no se emite resumen.
+
+## Caché local: guarda una vez, recarga en otro proceso
+
+Requiere los valores del IR revisado de arriba y cuatro datos locales:
+`$cache` es un directorio absoluto que aún no existe, bajo un padre privado;
+`$scope` es el SHA-256 de la identidad de tu laboratorio, `$deviceReview`
+el SHA-256 de la evidencia revisada que vincula el ID OpenVINO y el
+dispositivo físico, y `$driverReview` el SHA-256 del inventario de las
+versiones y archivos del driver/SDK usados (cambiarlo tras actualizar).
+Usar ACL privadas en Windows; los hashes no autentican por sí mismos.
+`$node` es un entero positivo que identifica el nodo dentro del scope.
+
+```powershell
+$device = 'CPU' # Cambiar sólo por un ID exacto revisado del inventario.
+$node = 1
+$row = & $runner $probe $hash $lab $build 60 ir-cache-store $device $xml $x $bin $b $cache $scope $node $deviceReview $driverReview
+if ($LASTEXITCODE -ne 0) { throw 'Compiled IR was not published' }
+$receipt = ($row -split "	")[2]
+& $runner $probe $hash $lab $build 60 ir-cache-load $device $xml $x $bin $b $cache $scope $node $deviceReview $driverReview 3600 $receipt
+```
+
+Conservar el recibo `OVK1` fuera del directorio de caché, bajo control del
+operador. `OVS1` sólo se produce tras compilar, exportar, reimportar en un
+helper distinto y comprobar las seis salidas. Se publica sin sobreescritura.
+`ir-cache-load` exige el recibo revisado, edad máxima explícita en segundos
+(3600 en el ejemplo), clave exacta y SHA-256 del blob; si todo coincide,
+importa sin recompilar y comprueba la huella de las formas y todas las salidas
+f32 antes de emitir `OVH1`. No usar los comandos internos del helper para
+importar blobs de origen desconocido. Si cambia un dato del modelo, del
+helper/SDK o de la revisión de dispositivo/driver, no hay fallback ni se
+reutiliza el recibo. Esta caché no tiene GC automático y opera en laboratorio
+con cuota de 256 MiB lógicos, 32 entradas y 64 MiB máximo por blob.
+
+## Referencias oficiales consultadas
+
+- https://docs.openvino.ai/2025/api/c_cpp_api/classov_1_1_core.html
+- https://docs.openvino.ai/2025/api/c_cpp_api/group__ov__runtime__cpp__prop__api.html
+- https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-request.html
+- https://docs.openvino.ai/2025/openvino-workflow/running-inference.html
+- https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html
+
+F18/F21 y requisitos de identidad física, supervisor de producto, memoria,
+caché y modelos auxiliares permanecen abiertos.

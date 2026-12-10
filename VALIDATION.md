@@ -142,3 +142,13 @@ El cambio de terminal se aplicó sobre el workspace validado, conservando
 su lockfile y resolviendo sólo las dependencias opcionales de PTY y VT.
 La feature sigue deshabilitada por defecto. Los contratos locales
 no sustituyen el CI específico de ConPTY y sesión Linux.
+
+## F22: probes Intel separados del supervisor RPC
+
+Linux, Rust 1.85.1: 85 pruebas de ai-runtime con native-probe-lab,
+formato, Clippy estricto y build. El helper GGML compiló en variante CPU
+sobre llama.cpp `1579b025`, identificó CPU y completó seis repeticiones.
+El helper OpenVINO compiló con SDK 2025.4.0, ejecutó el grafo CPU y
+`ov-capture` validó el protocolo en Rust. No se midió Intel Arc ni NPU
+físicas. Tampoco se incorporó el launcher Arc de #21, que depende de
+componentes del runtime de inferencia.
