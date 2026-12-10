@@ -86,8 +86,8 @@ def private_file(path, contents):
     path.chmod(0o600)
 
 
-def free_ports():
-    sockets = [socket.socket() for _ in range(3)]
+def free_ports(count=3):
+    sockets = [socket.socket() for _ in range(count)]
     try:
         for sock in sockets:
             sock.bind(("127.0.0.1", 0))
@@ -97,9 +97,15 @@ def free_ports():
             sock.close()
 
 
-def run_case(root, args, blocker, profile="baseline", measured=False):
-    ports = free_ports()
-    server, forward, worker = ports
+def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, rejected=False):
+    if ssh is None:
+        server, forward, worker = free_ports()
+    else:
+        worker = ssh["worker_port"]
+        server, forward = free_ports(2)
+        while worker in (server, forward) or ssh["ssh_port"] in (server, forward):
+            server, forward = free_ports(2)
+    ports = [server, forward, worker]
     native = args.native_bin
     worker_config, coordinator_config = root / "worker.json", root / "coordinator.json"
     private_file(worker_config, json.dumps({
@@ -107,6 +113,15 @@ def run_case(root, args, blocker, profile="baseline", measured=False):
         "private_dir": str(root), "worker_port": worker, "device": "CPU", "threads": 2,
         "startup_seconds": 15, "lifetime_seconds": 90,
     }))
+    transport = ({
+        "client": artifact(root / "fixture-transport"),
+        "known_hosts": str(root / "known-hosts-fixture"), "identity": str(root / "identity-fixture"),
+        "host": "192.168.10.20", "user": "fixture", "ssh_port": 22,
+    } if ssh is None else dict(ssh))
+    transport.update({
+        "forward_port": forward, "worker_port": worker,
+        "managed_worker": {"launcher": str(args.runner.resolve(strict=True)), "manifest": str(worker_config)},
+    })
     private_file(coordinator_config, json.dumps({
         "source_commit": COMMIT, "llama_server": artifact(native / "llama-server"),
         "model": artifact(root / "synthetic.gguf"), "private_dir": str(root),
@@ -114,15 +129,9 @@ def run_case(root, args, blocker, profile="baseline", measured=False):
         "relay_profile": profile, "measure_native_phases": measured,
         "local_layers": 2 if blocker else 1, "context": 256, "max_output": 4,
         "threads": 2, "startup_seconds": 25, "generation_seconds": 15,
-        "ssh": {
-            "client": artifact(root / "fixture-transport"),
-            "known_hosts": str(root / "known-hosts-fixture"), "identity": str(root / "identity-fixture"),
-            "host": "192.168.10.20", "user": "fixture", "ssh_port": 22,
-            "forward_port": forward, "worker_port": worker,
-            "managed_worker": {"launcher": str(args.runner.resolve(strict=True)), "manifest": str(worker_config)},
-        },
+        "ssh": transport,
     }))
-    action = "rpc-chat" if blocker else "rpc-compare"
+    action = "rpc-chat" if blocker or rejected else "rpc-compare"
     before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
     result = subprocess.run(
         [args.runner, action, coordinator_config, "--confirm-isolated-lab"],
@@ -132,7 +141,12 @@ def run_case(root, args, blocker, profile="baseline", measured=False):
     fixture_cpu_ms = 1000 * (cpu.ru_utime + cpu.ru_stime - before_cpu.ru_utime - before_cpu.ru_stime)
     sample = None
     stderr = result.stderr.decode("utf-8")
-    if blocker:
+    if rejected:
+        if result.returncode == 0 or result.stdout or "stream_complete" in stderr:
+            raise RuntimeError("an invalid SSH identity admitted generation")
+        if "remote worker cleanup remains unconfirmed" not in stderr:
+            raise RuntimeError(f"SSH rejection failed for an unrelated reason: {stderr}")
+    elif blocker:
         if result.returncode == 0 or result.stdout or "stream_complete" in stderr:
             raise RuntimeError("an incompatible layer plan admitted generation")
         if "reviewed layer split was not observed" not in stderr:
@@ -154,7 +168,9 @@ def run_case(root, args, blocker, profile="baseline", measured=False):
         if sample["relay_profile"] != profile or sample["connections_through_generation"] < 1:
             raise RuntimeError("the reviewed relay profile was not observed")
         expected_bytes = 128 * 1024 if profile == "bulk" else 32 * 1024
-        if sample["relay_buffer_bytes_per_direction"] != expected_bytes                 or sample["relay_tcp_nodelay"] != (profile == "low_latency")                 or sample["relay_max_user_buffer_bytes"] != 16 * expected_bytes:
+        if (sample["relay_buffer_bytes_per_direction"] != expected_bytes
+            or sample["relay_tcp_nodelay"] != (profile == "low_latency")
+            or sample["relay_max_user_buffer_bytes"] != 16 * expected_bytes):
             raise RuntimeError("wrong relay settings or memory bound")
         if measured:
             phases = sample["generation_phases"]

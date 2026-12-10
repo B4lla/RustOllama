@@ -88,6 +88,8 @@ struct Ssh {
     identity: PathBuf,
     host: Ipv4Addr,
     #[serde(default)]
+    loopback_fixture: bool,
+    #[serde(default)]
     source_ipv4: Option<Ipv4Addr>,
     user: String,
     ssh_port: u16,
@@ -346,11 +348,22 @@ fn ssh_arguments(ssh: &Ssh, known_hosts: &str, identity: &str) -> io::Result<Vec
     for number in [ssh.forward_port, ssh.worker_port] {
         port(number)?;
     }
+    let allowed_endpoint = if ssh.loopback_fixture {
+        ssh.host == LOCAL
+            && ssh.ssh_port >= 1024
+            && ssh.ssh_port != ssh.forward_port
+            && ssh.ssh_port != ssh.worker_port
+            && ssh.forward_port != ssh.worker_port
+            && ssh.managed_worker.is_some()
+            && ssh.source_ipv4.is_none()
+    } else {
+        ssh.host.is_private()
+            && ssh
+                .source_ipv4
+                .is_none_or(|source| source.is_private() && source != ssh.host)
+    };
     if ssh.ssh_port == 0
-        || !ssh.host.is_private()
-        || ssh
-            .source_ipv4
-            .is_some_and(|source| !source.is_private() || source == ssh.host)
+        || !allowed_endpoint
         || ssh.user.is_empty()
         || ssh.user.len() > 32
         || !ssh
@@ -364,7 +377,7 @@ fn ssh_arguments(ssh: &Ssh, known_hosts: &str, identity: &str) -> io::Result<Vec
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
     {
         return Err(failure(
-            "SSH requires a reviewed private IPv4 address and username",
+            "SSH requires a reviewed private IPv4 peer, or the explicit managed loopback fixture",
         ));
     }
     let mut args: Vec<String> = [
@@ -373,6 +386,14 @@ fn ssh_arguments(ssh: &Ssh, known_hosts: &str, identity: &str) -> io::Result<Vec
         "-T",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "PasswordAuthentication=no",
+        "-o",
+        "KbdInteractiveAuthentication=no",
+        "-o",
+        "Compression=no",
         "-o",
         "StrictHostKeyChecking=yes",
         "-o",
@@ -720,7 +741,9 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
         } => status,
     };
     if let Err(error) = forwarded {
-        finish_forward(&mut forward, control, receipts).await?;
+        if let Err(cleanup) = finish_forward(&mut forward, control, receipts).await {
+            return Err(io::Error::other(format!("{error}; {cleanup}")));
+        }
         return Err(error);
     }
     let listener = AsyncListener::bind(SocketAddrV4::new(LOCAL, 0)).await;
@@ -875,6 +898,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             "relay_buffer_bytes_per_direction": review.relay_profile.buffer_bytes(),
             "relay_max_user_buffer_bytes": review.relay_profile.max_user_buffer_bytes(),
             "ssh_source_binding_requested": review.ssh.source_ipv4.is_some(),
+            "ssh_loopback_fixture_requested": review.ssh.loopback_fixture,
             "connections_through_generation": complete.connections,
             "load_ms": load_ms,
             "generation_wall_ms": generation_ms,
@@ -978,6 +1002,7 @@ mod tests {
             identity: "/p/key".into(),
             host: Ipv4Addr::new(192, 168, 0, 2),
             source_ipv4: None,
+            loopback_fixture: false,
             user: "rpc_worker".to_owned(),
             ssh_port: 22,
             forward_port: 15052,
@@ -992,6 +1017,10 @@ mod tests {
         assert!(args.contains(&"-N".to_owned()));
         assert!(args.contains(&"StrictHostKeyChecking=yes".to_owned()));
         assert!(args.contains(&"IdentityAgent=none".to_owned()));
+        assert!(args.contains(&"PreferredAuthentications=publickey".to_owned()));
+        assert!(args.contains(&"PasswordAuthentication=no".to_owned()));
+        assert!(args.contains(&"KbdInteractiveAuthentication=no".to_owned()));
+        assert!(args.contains(&"Compression=no".to_owned()));
         assert!(args.contains(&"ExitOnForwardFailure=yes".to_owned()));
         assert!(args.contains(&"127.0.0.1:15052:127.0.0.1:50052".to_owned()));
         assert_eq!(
@@ -1018,6 +1047,31 @@ mod tests {
         peer.managed_worker.as_mut().unwrap().launcher = "/opt/w;id".to_owned();
         assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
         assert!(!safe_remote_path("/opt/../launcher"));
+    }
+
+    #[test]
+    fn loopback_fixture_requires_explicit_scope_managed_worker_and_nonprivileged_port() {
+        let mut peer = known_peer();
+        peer.host = LOCAL;
+        peer.ssh_port = 22222;
+        assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
+        peer.loopback_fixture = true;
+        assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
+        peer.managed_worker = Some(RemoteWorker {
+            launcher: "/lab/llama-probe".to_owned(),
+            manifest: "/lab/worker.json".to_owned(),
+        });
+        let args = ssh_arguments(&peer, "/p/hosts", "/p/key").unwrap();
+        assert!(args.contains(&"rpc_worker@127.0.0.1".to_owned()));
+        assert!(args.contains(&"StrictHostKeyChecking=yes".to_owned()));
+        peer.ssh_port = 22;
+        assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
+        peer.ssh_port = 22222;
+        peer.host = Ipv4Addr::new(192, 168, 0, 2);
+        assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
+        peer.host = LOCAL;
+        peer.source_ipv4 = Some(Ipv4Addr::new(192, 168, 0, 1));
+        assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
     }
 
     #[test]

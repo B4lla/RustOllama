@@ -171,3 +171,15 @@ de vuelta durante generación. El máximo de buffers pasó de 512 KiB a
 a Ethernet física; las duraciones son una muestra sintética, no un SLA.
 Las pruebas de contrato cubren direcciones SSH rechazadas, uso de memoria,
 transferencia bidireccional más grande que el buffer, cuota y half-close.
+
+
+## F23 — OpenSSH autenticado en loopback
+
+Linux sin elevación, OpenSSH 10.0p2 y llama.cpp CPU del commit fijado:
+clave de host y cliente de fixture, forward con un único destino loopback,
+una capa local y una RPC y cuatro tokens iguales a la referencia. Se
+observaron 198.809 B ida y 4.307 B vuelta de payload de aplicación durante
+la generación, junto con el recibo de cierre y los puertos cerrados. El
+cliente rechazó un pin de host falso y una clave de cliente no autorizada;
+sshd denegó el segundo destino sin conectar con él. No se usaron claves
+reales del usuario, host remoto, enlace físico, captura de paquetes ni RDMA.

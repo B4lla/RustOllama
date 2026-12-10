@@ -193,6 +193,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F23 laboratorio: comparación bidireccional de enlaces, evaluación antes/después con política explícita y ventana de créditos acotada; código y 14 tests escritos, no ejecutados.
 - [x] F23 laboratorio: variantes de relay TCP acotadas, dirección de origen SSH opt-in y matriz de fases nativas/costes con paridad y cleanup. Baseline sigue por defecto; no equivale a rendimiento LAN ni a activar RDMA.
+- [x] F23 laboratorio: OpenSSH real en loopback con claves desechables, pin de host y forwarding exacto. Prueba negativa de identidades y destino no autorizado; comparación nativa y cierre. LAN física pendiente.
 - [ ] F23 producto/F23a: F21/F22 abiertas. Medir rutas y optimizaciones reales, perfilar runtime existente, seleccionar transporte autorizado, verificar aislamiento, estabilidad y consumo, evaluar pipeline sólo si falla RPC; feature flags y rollback reales pendientes. D187–D194.
 
 - [x] F24 laboratorio: evaluación separada de nueve estrategias con evidencia de compatibilidad, métricas y gates específicos, política explícita; 15 tests Rust escritos, no ejecutados.

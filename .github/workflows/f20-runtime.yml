@@ -10,6 +10,7 @@ on:
       - 'crates/runtime-llamacpp/**'
       - 'crates/gguf-format/**'
       - 'scripts/validation/f20_*_fixture.py'
+      - 'scripts/validation/f23_openssh_fixture.py'
       - 'scripts/validation/f22_arc_*_fixture.py'
       - 'scripts/validation/f22_*pci*.ps1'
 permissions:
@@ -72,6 +73,14 @@ jobs:
             "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f20_real_two_process_fixture.py \
             --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
             --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private" --transport-matrix
+      - name: Exercise pinned CPU RPC through isolated OpenSSH and verify denied forwards
+        run: |
+          command -v sshd
+          if [ ! -d /run/sshd ]; then sudo install -d -o root -g root -m 0755 /run/sshd; fi
+          PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \
+            "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f23_openssh_fixture.py \
+            --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
+            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private"
       - name: Check Arc gates with a mock backend and a real CPU reference
         run: |
           PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \

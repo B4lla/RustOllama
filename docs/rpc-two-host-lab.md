@@ -213,3 +213,35 @@ loopback con transporte simulado: **el resultado no elige automáticamente
 un perfil ni acredita mejoras en una LAN física**. Antes de cambiar el
 default, repetir en tus equipos con modelos reales, ancho de banda/RTT y
 consumo por equipo, y medir estabilidad bajo carga.
+
+## Autenticación OpenSSH real en un solo equipo
+
+El fixture F23 sustituye la simulación del túnel por cliente y servidor
+OpenSSH reales, **aislados en loopback** con un puerto efímero, host key
+fijada e identidad de cliente de un solo uso. No altera el sshd del sistema
+ni las claves del usuario. La configuración privada autoriza sólo el
+forward al worker de la prueba y la orden gestionada exacta; se rechazan
+una clave de host incorrecta, una clave de cliente incorrecta y un forward
+a otro listener privado. El cliente de RustOllama no admite loopback por
+defecto: el fixture declara explícitamente `ssh.loopback_fixture: true`,
+exige worker gestionado, `127.0.0.1`, puerto no privilegiado y no combina
+ese modo con `source_ipv4`. Los requisitos de pin y de claves no cambian.
+Se ofrecen sólo claves públicas, sin login interactivo ni compresión.
+[Política de forward de OpenSSH](https://man.openbsd.org/sshd_config.5#PermitOpen).
+
+Con las mismas rutas del fixture CPU anterior, bajo una cuenta normal:
+
+~~~sh
+PYTHONPATH="$LLAMA_SOURCE/gguf-py" python3 scripts/validation/f23_openssh_fixture.py \
+  --upstream "$LLAMA_SOURCE" --native-bin "$LLAMA_BUILD/bin" \
+  --runner "$PWD/target/debug/llama-probe" --work-dir "$LAB_PRIVATE_DIR"
+~~~
+
+Requiere `ssh`, `sshd` y `ssh-keygen` instalados. Si la distribución exige
+un directorio de runtime de OpenSSH, éste debe estar preparado desde su
+instalación; el script no lo crea ni necesita elevarse. Las claves y los
+logs son efímeros y de un solo uso. La prueba confirma SSH cifrado y
+autenticado, generación y limpieza **en un host**, y rechaza el reparto de
+capas incorrecto incluso con las claves válidas. Los bytes se miden en el
+relay antes/después del cifrado, no en el cable. No acredita rendimiento o
+aislamiento en dos máquinas físicas, Wi-Fi, Ethernet ni RDMA.
