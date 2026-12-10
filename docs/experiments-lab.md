@@ -30,3 +30,19 @@ cargo test --locked -p ai-performance --test experiments
 ```
 
 15 tests Rust escritos, no ejecutados. El script Python sólo verifica ejemplos aritméticos independientes, no compila Rust ni demuestra compatibilidad. Decisiones D195–D203 pendientes.
+
+## Incrementos de campaña y estado por estrategia
+
+`experiments::campaign` vincula configuración exacta, soporte upstream y físico declarado, metodología, baseline, variante y gates externos. Exige cinco o más repeticiones, soak de 30 minutos, presupuestos y margen de ruido adicional a D190; no sustituye evidencia autenticada. El gate requiere opt-in/review y conserva incertidumbre hasta cleanup confirmado. Capacidad no se confunde con velocidad y queda pendiente su evaluador propio.
+
+`experiments::strategy_state` añade tres contratos aislados:
+
+- KV: ledger por sesión/generación/placement/formato; contabiliza páginas ya asignadas por adaptador, conserva capacidad en pérdida y sólo permite reconstrucción vacía en una nueva generación después de liberar y autorizar historial. El host reserva memoria antes de asignar y verifica recibos. No hay migración transparente ni paging físico.
+- Speculative: propuestas acotadas por paso/historial, aceptación de prefijo y corrección/bonus del target con recibo exacto; sin replay después de incertidumbre. No ejecuta sampling ni verifica logits; tokenizer, compatibilidad y device efectivo dependen del adaptador.
+- MoE: inventario completo sin eliminar expertos, asignación única por experto (sin asumir replicación), presupuesto por pool, observaciones explícitas incluso para expertos inactivos, suma top-k por capa y tráfico de pesos/activaciones separado. Bloquea streaming remoto por token en 1GbE. Conteos agregados no demuestran routing token a token.
+
+13 pruebas Rust nuevas escritas, no ejecutadas. Sin nuevas dependencias ni migraciones. El host debe autenticar los recibos y garantizar exclusión/durabilidad; los digests no otorgan permisos. No hay inferencia real.
+
+```sh
+cargo test -p ai-performance --test experiment_strategy_state
+```

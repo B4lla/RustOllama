@@ -160,6 +160,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] F23 producto/F23a: F21/F22 abiertas. Medir rutas y optimizaciones reales, perfilar runtime existente, seleccionar transporte autorizado, verificar aislamiento, estabilidad y consumo, evaluar pipeline sólo si falla RPC; feature flags y rollback reales pendientes. D187–D194.
 
 - [x] F24 laboratorio: evaluación separada de nueve estrategias con evidencia de compatibilidad, métricas y gates específicos, política explícita; 15 tests Rust escritos, no ejecutados.
+- [x] F24 D195–D198/D202: campaña de ensayos repetidos, compatibilidad exacta, control de recursos, review y rollback lógico (sin ejecución).
+- [x] F24 D199–D201: ledger KV por sesión/generación/formato con cuarentena; coordinación draft/target sin liberar sufijo no verificado; inventario y conteos MoE por experto, presupuesto y bloqueo 1GbE. 13 tests escritos, no ejecutados.
+- [ ] F24 desarrollo residual: evaluación de capacidad separada, persistencia y autenticación de recibos/manifest, integración con scheduler y flags, adaptadores upstream físicos, límites de memoria por dominio, reconstrucción KV real, semántica de sampling y router reales, UI y registro de descartes.
 - [ ] F24 producto: F21/F23 abiertas. Modelos y soporte real, estrategias físicas separadas, calidad y rendimiento, bytes/token y estado experimental, revisión de fallos y descarte; no activar en automático. D195–D203.
 
 - [x] F25 preliminar: inventario de gates, revisión documental y herramienta de diagnóstico sin autoridad de publicación, pruebas Python ejecutadas.

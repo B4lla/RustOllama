@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+## F24 — rama experimental
+
+Campañas y estado KV/speculative/MoE: 13 pruebas de contrato Rust nuevas escritas, no ejecutadas. Sin cambios SQL, adaptadores físicos, autenticación de recibos, ni aceptación de fase. Comando una vez disponible toolchain/lockfile: `cargo test --locked -p ai-performance --test experiment_strategy_state`.

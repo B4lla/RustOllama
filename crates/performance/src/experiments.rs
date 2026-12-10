@@ -223,3 +223,6 @@ pub fn evaluate(
 
 /// Reviewable repeated experiment campaigns and explicit rollback gate.
 pub mod campaign;
+
+/// Bounded KV, speculative and MoE strategy state contracts.
+pub mod strategy_state;
