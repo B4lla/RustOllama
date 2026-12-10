@@ -150,7 +150,7 @@ impl Shell {
                 Key::PasteRequest=>cx.read_from_clipboard().and_then(|item|item.text()).is_some_and(|text|self.model.workspace_draft_key(token,Key::Paste(&text))),
                 _=>self.model.workspace_draft_key(token,key),
             };
-            if handled{cx.stop_propagation();cx.notify();}
+            if handled{self.pump_workspace(cx);cx.stop_propagation();cx.notify();}
             return;
         }
         if let Some(token)=self.model.explorer_token(){

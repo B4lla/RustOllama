@@ -698,7 +698,8 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
             EditorKey::PasteRequest=>if let Ok(text)=Clipboard::get_contents(){model.update(|m|handled=m.workspace_draft_key(token,EditorKey::Paste(&text)));},
             _=>model.update(|m|handled=m.workspace_draft_key(token,key)),
         }
-        return if handled{EventPropagation::Stop}else{EventPropagation::Continue};
+        if handled{ui.pump_workspace();return EventPropagation::Stop;}
+        return EventPropagation::Continue;
     }
     if let Some(token)=model.with(Model::explorer_token){
         let mut handled=false;

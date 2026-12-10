@@ -13,6 +13,7 @@ mod diagnostic_queue;
 mod git_capture;
 mod workspace_view;
 mod workspace_draft;
+mod workspace_search;
 mod workspace_write;
 mod workspace_conflict;
 pub use workspace_view::{WorkspaceCommand, WorkspaceRequest, WorkspaceCompletion, WorkspaceTabView};

@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 búsqueda recursiva explícita en disco bajo directorio seleccionado: worker cancelable y presupuestos de recorrido/E/S/resultados; ruta/línea/offset/hash, paginación, relectura y navegación verificada, retorno conservando borrador, exclusiones F04 y guardas por revisión. 10 tests escritos, no ejecutados.
+- [ ] **Residual búsqueda real:** overlay de borradores sin guardar, regex/índice persistente, evidencia toolkits/Windows, permisos y seguridad de producción. La búsqueda de disco no representa una captura atómica ni cubre archivos excluidos.
+
 - [x] F00a/F04 búsqueda/reemplazo real y navegación: búsqueda literal por borrador, offsets acotados/recuento completo, selección consulta, revisión current/all y undo, invalidación por cambios, salto a línea, foco inicio de fila Unicode, sangría y columna vertical, ambos candidatos. 10 tests escritos, no ejecutados.
 - [ ] **Residual editor real:** búsqueda global de archivos no abiertos, selección pixel/IME y resaltado de sintaxis real, edición secundaria, recuperación durable y autorización de producto; evidencia de ambos toolkits. ADR-001 abierto.
 

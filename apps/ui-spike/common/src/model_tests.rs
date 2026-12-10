@@ -3667,3 +3667,32 @@
         assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.workspace_draft_token().is_none());
         Ok(())
     }
+
+
+    #[test]
+    fn workspace_global_input_is_dispatched_through_existing_native_presentation()->io::Result<()>{
+        let t=tempfile::tempdir()?;let fixture=t.path().join("fixture");let source=t.path().join("source");
+        let control=t.path().join("control");
+        for dir in [&fixture,&source,&control]{fs::create_dir(dir)?;}
+        fs::write(fixture.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(source.join("a.txt"),"needle")?;
+        let mut m=Model::new(fixture)?;m.workspace_view.configure(source,control);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        let get=|m:&Model,id|m.workspace_controls().into_iter().find(|s|s.id==id)
+            .and_then(|s|s.action).ok_or_else(||invalid("workspace control"));
+        assert!(m.dispatch(get(&m,"workspace-open")?));
+        assert!(m.dispatch(get(&m,"workspace-global-find")?));
+        assert_eq!(m.workspace_draft_hint(),Text::WorkspaceGlobalHint);
+        let token=m.workspace_draft_token().ok_or_else(||invalid("global input"))?;
+        assert!(m.workspace_draft_key(token,Key::Paste("needle")));
+        let token=m.workspace_draft_token().ok_or_else(||invalid("global input"))?;
+        assert!(m.workspace_draft_key(token,Key::Enter));assert!(m.workspace_ready());
+        let r=m.take_workspace().ok_or_else(||invalid("scan"))?;assert!(m.complete_workspace(r.run()));
+        let action=m.presentation_display().rows[0].action.ok_or_else(||invalid("hit"))?;
+        assert!(m.dispatch(action));let r=m.take_workspace().ok_or_else(||invalid("hit read"))?;
+        assert!(m.complete_workspace(r.run()));assert_eq!(m.primary_focus_row(),Some(0));
+        assert!(m.dispatch(get(&m,"workspace-back-results")?));assert!(!m.workspace_ready());
+        assert!(m.presentation_display().rows[0].text.contains("a.txt:1"));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.workspace_draft_token().is_none());
+        Ok(())
+    }
