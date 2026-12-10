@@ -62,3 +62,31 @@ fn legacy_sse_event_id_does_not_enable_resume(){
     let mut d=Decoder::legacy(1,1024).unwrap();assert!(d.feed(raw).unwrap().is_some());assert!(d.finish().is_ok());
     let mut d=Decoder::new(1,1024).unwrap();assert!(d.feed(raw).is_err());
 }
+
+#[test]
+fn explicit_close_consumes_stateful_session_and_stateless_needs_no_delete(){
+    use ai_tool_broker::{Policy,Rule,Decision};
+    let(mut m,t)=fixture();let mut s=ready(&mut m,&t,Some("secret-session"));
+    let p=s.next(&t,6).unwrap();s.accept(p,200,None,&tools(2,"a",None),&t,7,true).unwrap();
+    let done=s.finish(&t,8).unwrap();
+    let plan=done.prepare_close(&t,9,true).unwrap().unwrap();
+    let req=plan.request().clone();
+    let policy=Policy::new(vec![Rule{scope:t.scope.clone(),action:Action::Network,decision:Decision::Ask,fingerprint:Some(req.fingerprint)}]);
+    let a=policy.approve(&req,9,100).unwrap();
+    let attempt=plan.authorize(&t,&policy,a,10).unwrap();
+    assert_eq!(attempt.endpoint(),t.endpoint);assert_eq!(attempt.version(),l::Version::November2025);
+    assert_eq!(attempt.binding().account_epoch,t.account_epoch);assert!(attempt.check(&attempt.binding(),60009).is_err());
+    let mut s=ready(&mut m,&t,None);let p=s.next(&t,6).unwrap();
+    s.accept(p,200,None,&tools(2,"a",None),&t,7,true).unwrap();
+    assert!(s.finish(&t,8).unwrap().prepare_close(&t,9,true).unwrap().is_none());
+}
+#[test]
+fn close_rejects_changed_target_and_unapproved_policy(){
+    use ai_tool_broker::{Policy,Rule,Decision};
+    let(mut m,t)=fixture();let mut s=ready(&mut m,&t,Some("session"));
+    let p=s.next(&t,6).unwrap();s.accept(p,200,None,&tools(2,"a",None),&t,7,true).unwrap();
+    let plan=s.finish(&t,8).unwrap().prepare_close(&t,9,true).unwrap().unwrap();
+    let req=plan.request().clone();let policy=Policy::new(vec![Rule{scope:t.scope.clone(),action:Action::Network,decision:Decision::Ask,fingerprint:Some(req.fingerprint)}]);
+    let a=policy.approve(&req,9,100).unwrap();let mut other=t.clone();other.account_epoch+=1;
+    assert!(plan.authorize(&other,&policy,a,10).is_err());
+}

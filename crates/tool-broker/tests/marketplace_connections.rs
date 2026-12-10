@@ -355,3 +355,54 @@ fn lost_batch_transitions_once_to_uncertain(){
     assert_eq!(book.view(&b,9).unwrap().state,o::custody::State::Uncertain);
     assert!(book.lose_revocation(&b,id,9,true).is_err());
 }
+
+fn close_attempt(manager:&mut c::ConnectorManager,target:&d::Target)->ai_tool_broker::mcp_legacy::close::Attempt{
+    use ai_tool_broker::mcp_legacy as l;
+    let mut s=l::Session::start(manager,target.clone(),l::Version::November2025,[5;32],7,1000,true).unwrap();
+    let p=s.next(target,8).unwrap();
+    s.accept(p,200,Some("fixture-session"),br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}"#,target,9,true).unwrap();
+    let p=s.next(target,10).unwrap();s.accept(p,202,None,b"",target,11,true).unwrap();
+    let p=s.next(target,12).unwrap();s.accept(p,200,None,br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,target,13,true).unwrap();
+    let plan=s.finish(target,14).unwrap().prepare_close(target,15,true).unwrap().unwrap();
+    let p=ask(plan.request());let a=p.approve(plan.request(),15,1000).unwrap();
+    plan.authorize(target,&p,a,16).unwrap()
+}
+#[test]
+fn legacy_close_fences_ordinary_token_and_lost_attempt(){
+    use o::custody::{Book,State};
+    let(mut m,mut target)=manager();let s=scope();let b=bind(&s);let mut book=Book::new(s.clone()).unwrap();
+    let token=revocable_token(&s,true,true);let auth=token.authorization_id();target.authorization=auth;
+    book.admit(&mut m,&b,token,6,true,false).unwrap();
+    let attempt=close_attempt(&mut m,&target);
+    book.begin_session_close(&mut m,&b,&attempt,17,true).unwrap();
+    assert_eq!(book.view(&b,17).unwrap().state,State::Closing);
+    assert!(book.token(&m,&b,&target.endpoint,auth,17).is_err());
+    assert!(book.begin_refresh(&mut m,&b,17,true).is_err());
+    assert!(book.closing_token(&m,&b,&attempt,17).is_ok());
+    assert!(book.lose_session_close(&b,[0;32],18,true).is_err());
+    book.lose_session_close(&b,attempt.id(),18,true).unwrap();
+    assert_eq!(book.view(&b,18).unwrap().state,State::Uncertain);
+    assert!(book.closing_token(&m,&b,&attempt,18).is_err());
+}
+#[cfg(feature="mcp-http-lab")]
+#[tokio::test]
+async fn legacy_delete_mismatched_network_review_is_not_sent_then_oauth_revocation(){
+    use ai_tool_broker::{connector_http::session_close as h,web_policy::{RemotePolicy,Limits},
+        mcp_legacy::close::Outcome};
+    use std::net::{IpAddr,Ipv4Addr};
+    let(mut m,mut target)=manager();let s=scope();let b=bind(&s);let mut book=o::custody::Book::new(s.clone()).unwrap();
+    let token=revocable_token(&s,true,true);target.authorization=token.authorization_id();
+    book.admit(&mut m,&b,token,6,true,false).unwrap();
+    let attempt=close_attempt(&mut m,&target);
+    book.begin_session_close(&mut m,&b,&attempt,17,true).unwrap();
+    let id=attempt.id();
+    let token=book.closing_token(&m,&b,&attempt,18).unwrap();
+    let mut remote=RemotePolicy::new(s,vec!["example.com".into()],Limits{redirects:0,wire_bytes:65536,decoded_bytes:65536}).unwrap();remote.set_enabled(true);
+    let ip=Ipv4Addr::new(8,8,8,8);let other=Ipv4Addr::new(1,1,1,1);let answers=[IpAddr::V4(ip),IpAddr::V4(other)];
+    let plan=h::plan_delete(&remote,&attempt,&b,token,18,&answers,ip).unwrap();
+    let p=ask(plan.request());let a=p.approve(plan.request(),18,100).unwrap();drop(plan);
+    let receipt=h::send(&remote,attempt,&b,token,&answers,other,&p,a,|seen|(seen==id).then_some(19),std::future::pending()).await;
+    let(outcome,batch)=book.finish_session_close(&b,receipt,19,true,true).unwrap();
+    assert_eq!(outcome,Outcome::NotSent);assert!(batch.is_some());
+    assert_eq!(book.view(&b,20).unwrap().state,o::custody::State::Revoking);
+}

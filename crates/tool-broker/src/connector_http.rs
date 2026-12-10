@@ -319,3 +319,5 @@ pub async fn fetch_legacy<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut
 }
 
 pub mod revocation;
+
+pub mod session_close;

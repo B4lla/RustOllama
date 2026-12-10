@@ -660,3 +660,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 custodia OAuth y revocación
 
 - Cap candidato 256 cuentas incluyendo retiradas por scope; TTL de revocación 5 min. Validar lifecycle durable y reconexión con autoridad host; no garantizar borrado seguro, ni compatibilidad de revocación de proveedor por metadata. No nueva política de acceso ni presupuesto; A2/A3 permanecen.
+
+### F17 cierre MCP legacy
+
+- TTL candidato 60 s. Cierre sólo de sesión observada; 404 y 405 no equivalen a revocación OAuth. Sin retry tras incertidumbre; reconciliación y coordinación de invocaciones y cierre de discovery incompleto pendientes.

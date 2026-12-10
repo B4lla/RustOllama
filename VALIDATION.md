@@ -76,3 +76,7 @@ Cinco pruebas Rust escritas, no ejecutadas. Fragmento SQL de fixture no numerado
 Siete pruebas Rust escritas, no ejecutadas; ninguna revocación real. Ver `docs/evidence/f17-connector-custody/closure.md`.
 
 F17 fence remoto e invalidación de conector: tres pruebas adicionales escritas, no ejecutadas; sin conexión real.
+
+## F17 cierre MCP legacy
+
+Cinco pruebas Rust escritas, no ejecutadas. Ningún DELETE remoto realizado. Ver `docs/evidence/f17-mcp-session-close/closure.md`.

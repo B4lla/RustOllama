@@ -10,6 +10,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| F17 cierre MCP legacy | DELETE exacto y fence Closing, cierre local y revocación separada | Cinco pruebas escritas; sin red real ni host integrado |
 | F17 custodia y logout OAuth | Custodia efímera, refresh exacto, revocación RFC 7009 opt-in y recibos | Diez pruebas escritas; fence remoto e invalidación; sin vault/journal/host ni conexión real |
 | F17 mantenimiento local | Preferencias globales revisadas y preview de retención A4/A5 | Cinco pruebas escritas; schema staged; sin borrado/servicio/IPC |
 | F03/F17 inventario almacenamiento | Uso, reservas, auditoría y preview de limpieza | Tres pruebas escritas; sin GC destructivo |

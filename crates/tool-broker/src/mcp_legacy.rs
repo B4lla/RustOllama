@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
+pub mod close;
 pub type Hash=[u8;32];
 const TTL:u64=300_000;
 const PAGE:usize=256*1024;
@@ -150,15 +151,21 @@ impl Session{
         let mut h=Sha256::new();h.update(b"f17-legacy-session-v1");h.update(self.epoch);field(&mut h,self.version.as_str().as_bytes());
         if let Some(s)=&self.session{h.update([1]);h.update(hash(s.as_bytes()));}else{h.update([0]);}
         let binding:Hash=h.finalize().into();
-        let snapshot=mcp_discovery::legacy_snapshot(self.target,binding,self.deadline,now,self.tools);
-        Ok(Completed{snapshot,version:self.version,session:self.session})
+        let snapshot=mcp_discovery::legacy_snapshot(self.target.clone(),binding,self.deadline,now,self.tools);
+        Ok(Completed{snapshot,version:self.version,session:self.session,target:self.target,observed:now})
     }
 }
 /// Retain this object for the discovery lifetime. Session ID never enters
 /// durable cache, logs or model context; later invocation adapter pending.
-pub struct Completed{snapshot:Snapshot,version:Version,session:Option<String>}
+pub struct Completed{snapshot:Snapshot,version:Version,session:Option<String>,target:Target,observed:u64}
 impl Completed{
     pub fn snapshot(&self)->&Snapshot{&self.snapshot}
     pub fn version(&self)->Version{self.version}
     pub fn stateful(&self)->bool{self.session.is_some()}
+    /// Consume the snapshot so this handle cannot republish tools after close.
+    pub fn prepare_close(self,live:&Target,now:u64,host_authorized:bool)->Result<Option<close::Plan>,Error>{
+        if !host_authorized{return Err(Error::Denied);}
+        if live!=&self.target||now<self.observed{return Err(Error::Stale);}
+        self.session.map(|s|close::Plan::new(self.target,self.version,s,now)).transpose()
+    }
 }

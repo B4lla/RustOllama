@@ -1,12 +1,12 @@
 //! Principal-local in-memory custody for connector OAuth only.
 //! Not an OS vault, IPC service, durable journal or provider credential broker.
 use super::{Binding, Error, Hash, RefreshPlan, Token, revocation};
-use crate::{Scope, connectors::{AccountKey, ConnectorManager, Transport}};
+use crate::{Scope, mcp_legacy::close, connectors::{AccountKey, ConnectorManager, Transport}};
 use std::collections::BTreeMap;
 
 const MAX_ACCOUNTS: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State { Connected, Expired, Refreshing, Revoking, Disconnected, Uncertain }
+pub enum State { Connected, Expired, Refreshing, Closing, Revoking, Disconnected, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
     pub state: State,
@@ -18,6 +18,7 @@ pub struct View {
 enum SlotState {
     Ready(Token),
     Refreshing { authorization: Hash, generation: u32 },
+    Closing { id: Hash, token: Token },
     Revoking { batch: Hash },
     Disconnected,
     Uncertain,
@@ -88,6 +89,7 @@ impl Book {
                 if now >= t.expires { State::Expired } else { State::Connected },
                 Some(t.generation), Some(t.expires), Some(t.authorization)),
             SlotState::Refreshing { generation, .. } => (State::Refreshing, Some(*generation), None, None),
+            SlotState::Closing { .. } => (State::Closing, None, None, None),
             SlotState::Revoking { .. } => (State::Revoking, None, None, None),
             SlotState::Disconnected => (State::Disconnected, None, None, None),
             SlotState::Uncertain => (State::Uncertain, None, None, None),
@@ -178,12 +180,66 @@ impl Book {
                     Err(e) => { slot.state = SlotState::Uncertain; Err(e) }
                 }
             },
-            SlotState::Refreshing { .. } | SlotState::Uncertain => {
+            SlotState::Refreshing { .. } | SlotState::Closing { .. } | SlotState::Uncertain => {
                 slot.state = SlotState::Uncertain;
                 Ok(None)
             },
             _ => Ok(None),
         }
+    }
+    /// Close a completed legacy session before optional OAuth revocation.
+    /// Withdraw tools and ordinary token access first. Only the exact close
+    /// operation may borrow the retained token. Host serializes all I/O.
+    pub fn begin_session_close(&mut self, manager:&mut ConnectorManager, live:&Binding,
+        attempt:&close::Attempt, now:u64, host_authorized:bool)->Result<(),Error>{
+        self.observe(now)?;self.installed(manager,live)?;
+        if !host_authorized||attempt.check(live,now).is_err(){return Err(Error::Denied);}
+        let slot=self.slot(live)?;
+        let SlotState::Ready(t)=&slot.state else{return Err(Error::Stale);};
+        if t.authorization!=attempt.target().authorization{return Err(Error::Stale);}
+        t.bearer(live,attempt.endpoint(),now)?;
+        let k=key(live);manager.disconnect(&k).map_err(|_|Error::Denied)?;
+        let slot=self.slots.get_mut(&k).ok_or(Error::Stale)?;
+        let SlotState::Ready(token)=std::mem::replace(&mut slot.state,SlotState::Uncertain)
+            else{return Err(Error::Stale);};
+        slot.state=SlotState::Closing{id:attempt.id(),token};Ok(())
+    }
+    pub fn closing_token(&mut self,manager:&ConnectorManager,live:&Binding,attempt:&close::Attempt,
+        now:u64)->Result<&Token,Error>{
+        self.observe(now)?;self.installed(manager,live)?;
+        if attempt.check(live,now).is_err(){return Err(Error::Stale);}
+        let SlotState::Closing{id,token}=&self.slot(live)?.state else{return Err(Error::Denied);};
+        if *id!=attempt.id()||token.authorization!=attempt.target().authorization{return Err(Error::Stale);}
+        token.bearer(live,attempt.endpoint(),now)?;Ok(token)
+    }
+    /// Close receipt always retires the ordinary credential. Optional OAuth
+    /// revocation follows independently, even when the server refused DELETE.
+    /// Return the close outcome separately; it never proves token revocation.
+    pub fn finish_session_close(&mut self,live:&Binding,receipt:close::Receipt,now:u64,
+        remote_requested:bool,host_authorized:bool)->Result<(close::Outcome,Option<revocation::Batch>),Error>{
+        self.observe(now)?;
+        if !host_authorized{return Err(Error::Denied);}
+        if !matches!(&self.slot(live)?.state,SlotState::Closing{id,..} if *id==receipt.id()){return Err(Error::Stale);}
+        let slot=self.slots.get_mut(&key(live)).ok_or(Error::Stale)?;
+        let SlotState::Closing{token,..}=std::mem::replace(&mut slot.state,SlotState::Uncertain)
+            else{return Err(Error::Stale);};
+        let outcome=receipt.outcome();
+        // A DELETE that may still be in flight must not be hidden by a
+        // subsequent token acknowledgement. Require reconciliation instead.
+        if outcome==close::Outcome::Unknown{
+            // The token is retired. Do not start another remote mutation
+            // while the prior session operation remains uncertain.
+            return Ok((outcome,None));
+        }
+        let batch=if remote_requested{revocation::Batch::new(token,now)?}else{None};
+        slot.state=if let Some(b)=&batch{SlotState::Revoking{batch:b.id()}}else{SlotState::Disconnected};
+        Ok((outcome,batch))
+    }
+    pub fn lose_session_close(&mut self,live:&Binding,id:Hash,now:u64,host_authorized:bool)->Result<(),Error>{
+        self.observe(now)?;
+        if !host_authorized{return Err(Error::Denied);}
+        if !matches!(&self.slot(live)?.state,SlotState::Closing{id:pending,..} if *pending==id){return Err(Error::Stale);}
+        self.slots.get_mut(&key(live)).ok_or(Error::Stale)?.state=SlotState::Uncertain;Ok(())
     }
     /// Revocation is fenced to an exact outstanding batch. Use this in the
     /// trusted transport current callback, along with live host authority.
