@@ -5,6 +5,7 @@
 pub mod startup;
 pub mod requests;
 pub mod threads;
+pub mod events;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -43,6 +44,8 @@ pub trait Host {
     fn verify_thread(&mut self, _review: &threads::Review, _view: threads::View<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Reverse mapping is checked again by the forward mapper before dispatch.
     fn wire_turn(&mut self, _turn: &NativeTurnRef) -> Result<String, Error> { Err(Error::Unsupported) }
+    /// Stage redacted public item evidence; commit only after correlation.
+    fn item(&mut self, _thread: &NativeThreadRef, _turn: &NativeTurnRef, _view: events::ItemView<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
 }
 
 #[derive(Deserialize)]
@@ -79,7 +82,7 @@ struct Delta { thread_id: String, turn_id: String, item_id: String, delta: Strin
 #[serde(rename_all = "camelCase")]
 enum TurnStatus { Completed, Interrupted, Failed, InProgress }
 #[derive(Deserialize)]
-struct Turn { id: String, status: TurnStatus, items: Vec<serde::de::IgnoredAny> }
+struct Turn { id: String, status: TurnStatus, items: Vec<events::Header> }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TurnNotification { thread_id: String, turn: Turn }
@@ -145,27 +148,37 @@ impl Decoder {
         host: &mut impl Host) -> Result<Decoded, Error> {
         if super::classify_line(line.as_bytes()).ok() != Some(incoming) { return Err(Error::Decode); }
         match incoming {
-            Incoming::Notification(method @ (Method::TextDelta | Method::CommandOutput | Method::FileOutput)) => {
+            Incoming::Notification(method @ (Method::ThreadStarted | Method::ThreadStatus |
+                Method::ItemStarted | Method::ItemCompleted | Method::ReasoningDelta |
+                Method::ReasoningSummaryDelta | Method::ReasoningPart)) => {
+                events::decode(method, line, host)
+            },
+            Incoming::Notification(method @ (Method::TextDelta | Method::CommandOutput | Method::FileOutput | Method::PlanDelta)) => {
                 let v: Delta = body(line, true)?;
                 if v.delta.len() > MAX_DELTA_BYTES { return Err(Error::Limit); }
                 let thread = host.thread(checked_id(&v.thread_id)?)?;
                 let turn = host.turn(checked_id(&v.turn_id)?)?;
                 let evidence = host.delta(method, &thread, &turn, checked_id(&v.item_id)?, &v.delta)?;
-                if method == Method::TextDelta { Ok(Decoded::Text { thread, turn, evidence }) }
-                else { Ok(Decoded::Item { thread, turn, evidence }) }
+                let kind = match method {
+                    Method::TextDelta => events::Kind::AgentMessage,
+                    Method::CommandOutput => events::Kind::CommandExecution,
+                    Method::FileOutput => events::Kind::FileChange,
+                    Method::PlanDelta => events::Kind::Plan,
+                    _ => return Err(Error::Unsupported),
+                };
+                Ok(Decoded::StreamItem { thread, turn, event: events::Event::Delta {
+                    key: events::Key::new(&v.item_id)?, kind, evidence: Some(evidence) } })
             },
             Incoming::Notification(method @ (Method::TurnStarted | Method::TurnCompleted)) => {
                 let v: TurnNotification = body(line, true)?;
-                // Items are not delivered by this projection; do not silently
-                // lose content/effects when the provider embeds any.
-                if !v.turn.items.is_empty() { return Err(Error::Unsupported); }
                 let thread = host.thread(checked_id(&v.thread_id)?)?;
                 let turn = host.turn(checked_id(&v.turn.id)?)?;
                 if method == Method::TurnStarted {
-                    if v.turn.status != TurnStatus::InProgress { return Err(Error::Decode); }
+                    if v.turn.status != TurnStatus::InProgress || !v.turn.items.is_empty() { return Err(Error::Decode); }
                     Ok(Decoded::TurnStarted { thread, turn })
                 } else {
-                    Ok(Decoded::Terminal { thread, turn, outcome: outcome(v.turn.status)? })
+                    Ok(Decoded::TrackedTerminal { thread, turn, outcome: outcome(v.turn.status)?,
+                        items: events::terminal_items(v.turn.items)? })
                 }
             },
             Incoming::Notification(Method::RequestResolved) => {

@@ -34,6 +34,10 @@ impl From<framing::Error> for Error {
 pub enum Decoded {
     Reply(codex::Reply),
     VerifiedThread(codex::wire_v2::threads::Verified),
+    ThreadNotice(codex::wire_v2::events::Key),
+    ThreadStatus { thread: codex::NativeThreadRef, status: codex::wire_v2::events::Status },
+    StreamItem { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, event: codex::wire_v2::events::Event },
+    TrackedTerminal { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, outcome: codex::Outcome, items: Vec<(codex::wire_v2::events::Key, codex::wire_v2::events::Kind)> },
     Text {
         thread: codex::NativeThreadRef,
         turn: codex::NativeTurnRef,
@@ -63,11 +67,12 @@ pub struct Transport {
     telemetry: crate::telemetry::Ledger,
     thread_plan: Option<codex::wire_v2::threads::Plan>,
     verified_thread: Option<codex::wire_v2::threads::Verified>,
+    stream: codex::wire_v2::events::Tracker,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None, stream: Default::default() })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -172,6 +177,7 @@ impl Transport {
         let telemetry = &mut self.telemetry;
         let thread_plan = &mut self.thread_plan;
         let verified_thread = &mut self.verified_thread;
+        let stream = &mut self.stream;
         let mut cause = None;
         let result = self.decoder.push(chunk, |line| {
             let frame = (|| -> Result<(), Error> {
@@ -192,6 +198,7 @@ impl Transport {
                             || dispatch.pending().map(codex::Ticket::operation) != Some(plan.operation()) {
                             return Err(Error::Correlation);
                         }
+                        stream.confirm_thread(codex::wire_v2::events::Key::new(proof.wire_id())?)?;
                         dispatch.reply(pool, now, connection, envelope, codex::Reply::Thread(proof.native().clone()))?;
                         *verified_thread = Some(proof);
                         *thread_plan = None;
@@ -211,7 +218,31 @@ impl Transport {
                             // A generic reply cannot bypass the pinned configuration review.
                             return Err(Error::Correlation);
                         }
+                        if let codex::Reply::Turn(ref turn) = reply { stream.confirm_turn(turn)?; }
                         dispatch.reply(pool, now, connection, envelope, reply)?;
+                    },
+                    (codex::Incoming::Notification(codex::Method::ThreadStarted), Decoded::ThreadNotice(key)) => {
+                        if thread_plan.is_some() && dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::StartThread) {
+                            stream.notice_thread(key)?;
+                        } else if let Some(proof) = verified_thread.as_ref() {
+                            if key != codex::wire_v2::events::Key::new(proof.wire_id())? { return Err(Error::Correlation); }
+                            stream.notice_thread(key)?;
+                        } else { return Err(Error::Correlation); }
+                    },
+                    (codex::Incoming::Notification(codex::Method::ThreadStatus), Decoded::ThreadStatus { thread, status }) => {
+                        if dispatch.session.native_thread() != Some(&thread) { return Err(Error::Correlation); }
+                        if matches!(status, codex::wire_v2::events::Status::SystemError | codex::wire_v2::events::Status::NotLoaded) {
+                            return Err(Error::Correlation);
+                        }
+                        // Status is informational only, never terminal or authorization.
+                    },
+                    (codex::Incoming::Notification(codex::Method::ItemStarted | codex::Method::ItemCompleted |
+                        codex::Method::TextDelta | codex::Method::CommandOutput | codex::Method::FileOutput |
+                        codex::Method::PlanDelta | codex::Method::ReasoningDelta |
+                        codex::Method::ReasoningSummaryDelta | codex::Method::ReasoningPart),
+                        Decoded::StreamItem { thread, turn, event }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                        if let Some(reference) = stream.accept(event)? { evidence(reference).map_err(|_| Error::Sink)?; }
                     },
                     (codex::Incoming::Notification(codex::Method::TextDelta),
                         Decoded::Text { thread, turn, evidence: reference }) => {
@@ -252,11 +283,24 @@ impl Transport {
                     },
                     (codex::Incoming::Notification(codex::Method::TurnStarted),
                         Decoded::TurnStarted { thread, turn }) => {
-                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                        if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::StartTurn)
+                            && dispatch.session.native_thread() == Some(&thread) {
+                            stream.notice_turn(turn)?;
+                        } else {
+                            dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                            stream.notice_turn(turn)?;
+                        }
+                    },
+                    (codex::Incoming::Notification(codex::Method::TurnCompleted),
+                        Decoded::TrackedTerminal { thread, turn, outcome, items }) => {
+                        if approvals.unresolved() { return Err(Error::Correlation); }
+                        stream.finish(&items)?;
+                        dispatch.finish_turn(pool, now, connection, &thread, &turn, outcome)?;
                     },
                     (codex::Incoming::Notification(codex::Method::TurnCompleted),
                         Decoded::Terminal { thread, turn, outcome }) => {
                         if approvals.unresolved() { return Err(Error::Correlation); }
+                        stream.finish(&[])?;
                         dispatch.finish_turn(pool, now, connection, &thread, &turn, outcome)?;
                     },
                     _ => return Err(Error::Correlation),
