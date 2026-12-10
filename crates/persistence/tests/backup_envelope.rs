@@ -190,3 +190,141 @@ async fn encryption_does_not_bypass_the_history_guard() -> TestResult {
     assert!(!target.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn sealed_restore_preserves_source_quarantines_pending_work_and_never_clobbers() -> TestResult
+{
+    use ai_domain::{
+        CorrelationId, JobId, Origin, RunEvent, RunEventInput, RunId, RunState, Version,
+    };
+    use ai_persistence::{CheckJobState, restore_sealed_fixture_file};
+    let live = private_dir()?;
+    let fixture_dir = private_dir()?;
+    let sealed_dir = private_dir()?;
+    let restored = private_dir()?;
+    let store = Instance::initialize(live.path()).await?;
+    let job = JobId::parse("queued-check")?;
+    let owner = OwnerId::parse("fixture-owner")?;
+    let run = RunId::parse("pending-run")?;
+    store.set_autostart_preference(true).await?;
+    store.queue_check_job(&job, 10).await?;
+    store
+        .append_event(&RunEvent::new(RunEventInput {
+            owner: owner.clone(),
+            run: run.clone(),
+            correlation: CorrelationId::parse("fixture-correlation")?,
+            created_ms: 10,
+            timestamp_ms: 10,
+            sequence: 1,
+            version: Version::V1,
+            origin: Origin::Local,
+            state: RunState::Queued,
+        })?)
+        .await?;
+    let source = fixture_dir.path().join("fixture.sqlite3");
+    let sealed = sealed_dir.path().join("fixture.sealed");
+    let expected = store.export_fixture_snapshot(&source).await?;
+    store.close().await;
+    let key = BackupLabKey::generate_ephemeral()?;
+    seal_reviewed_fixture_file(&source, &sealed, expected, &key).await?;
+    let original_ciphertext = fs::read(&sealed)?;
+    restore_sealed_fixture_file(&sealed, restored.path(), expected, &key).await?;
+    let db = Instance::open(restored.path()).await?;
+    assert!(!db.product_preferences().await?.autostart_requested);
+    assert_eq!(
+        db.check_job_status(&job).await?.map(|j| j.state),
+        Some(CheckJobState::Cancelled)
+    );
+    assert_eq!(db.status().await?.interrupted_count, 1);
+    let events = db.events_after(&owner, &run, 0, 8).await?;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].event.state(), RunState::Interrupted);
+    db.close().await;
+    let result = restored.path().join("state.sqlite3");
+    let original_restore = fs::read(&result)?;
+    assert!(
+        restore_sealed_fixture_file(&sealed, restored.path(), expected, &key)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(result)?, original_restore);
+    assert_eq!(review_fixture_snapshot(&source).await?, expected);
+    assert_eq!(fs::read(sealed)?, original_ciphertext);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealed_restore_rejects_bad_key_drift_and_nonempty_destination_without_plaintext()
+-> TestResult {
+    use ai_persistence::restore_sealed_fixture_file;
+    let fixtures = fixture().await?;
+    let output = private_dir()?;
+    let restored = private_dir()?;
+    let source = fixtures.path().join("fixture.sqlite3");
+    let sealed = output.path().join("fixture.sealed");
+    let receipt = review_fixture_snapshot(&source).await?;
+    let key = BackupLabKey::generate_ephemeral()?;
+    let wrong_key = BackupLabKey::generate_ephemeral()?;
+    seal_reviewed_fixture_file(&source, &sealed, receipt, &key).await?;
+    let mut wrong_receipt = receipt;
+    wrong_receipt.sha256[0] ^= 1;
+    assert!(matches!(
+        restore_sealed_fixture_file(&sealed, restored.path(), receipt, &wrong_key).await,
+        Err(StoreError::BackupEnvelope(
+            BackupEnvelopeError::Authentication
+        ))
+    ));
+    assert!(matches!(
+        restore_sealed_fixture_file(&sealed, restored.path(), wrong_receipt, &key).await,
+        Err(StoreError::SnapshotReceiptMismatch)
+    ));
+    assert_eq!(fs::read_dir(restored.path())?.count(), 1);
+    fs::write(restored.path().join("keep.txt"), b"keep")?;
+    assert!(matches!(
+        restore_sealed_fixture_file(&sealed, restored.path(), receipt, &key).await,
+        Err(StoreError::UnsafePath)
+    ));
+    assert_eq!(fs::read(restored.path().join("keep.txt"))?, b"keep");
+    assert!(!restored.path().join("state.sqlite3").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealed_restore_does_not_trust_authenticated_history_or_blob_sets() -> TestResult {
+    use ai_persistence::{FixtureSnapshotReceipt, restore_sealed_fixture_file};
+    use sha2::{Digest, Sha256};
+    let state = private_dir()?;
+    let sealed_dir = private_dir()?;
+    let dest = private_dir()?;
+    let mut db = Instance::initialize(state.path()).await?;
+    db.bind_local_owner(42, &OwnerId::parse("fixture-owner")?)
+        .await?;
+    db.create_conversation(42, &ConversationId::parse("synthetic-history")?, 100)
+        .await?;
+    db.close().await;
+    let sqlite = fs::read(state.path().join("state.sqlite3"))?;
+    let expected = FixtureSnapshotReceipt {
+        bytes: sqlite.len() as u64,
+        schema: ai_persistence::CURRENT_SCHEMA_VERSION,
+        sha256: Sha256::digest(&sqlite).into(),
+    };
+    let key = BackupLabKey::generate_ephemeral()?;
+    let sealed = sealed_dir.path().join("unreviewed.sealed");
+    fs::write(&sealed, seal_lab_backup(&key, &sqlite, &[])?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o600))?;
+    }
+    assert!(matches!(
+        restore_sealed_fixture_file(&sealed, dest.path(), expected, &key).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+    fs::write(&sealed, seal_lab_backup(&key, &sqlite, &[b"blob"])?)?;
+    assert!(matches!(
+        restore_sealed_fixture_file(&sealed, dest.path(), expected, &key).await,
+        Err(StoreError::BackupEnvelope(BackupEnvelopeError::Payload))
+    ));
+    assert_eq!(fs::read_dir(dest.path())?.count(), 1);
+    Ok(())
+}

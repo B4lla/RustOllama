@@ -855,49 +855,58 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
     sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
     // Restoring an old snapshot must not silently reactivate grants or pending work.
     // Modify only the unpublished temporary copy, with rollback journal mode.
-    if revoke_grants {
-        let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
-            .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
-        let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
-        let result = async {
-            fixture_snapshot_guard(&restored).await?;
-            integrity(&restored).await?;
-            let version = schema_version(&restored).await?;
-            let mut tx = restored.begin().await?;
-            let exhausted: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted') AND last_seq=9223372036854775807)").fetch_one(&mut *tx).await?;
-            if exhausted != 0 { return Err(StoreError::Integrity); }
-            let inserted = sqlx::query(include_str!("../queries/restore_interrupt_events.sql")).execute(&mut *tx).await?;
-            let updated = sqlx::query(include_str!("../queries/restore_interrupt_runs.sql")).execute(&mut *tx).await?;
-            if inserted.rows_affected() != updated.rows_affected() { return Err(StoreError::Integrity); }
-            if version >= 2 {
-                sqlx::query("UPDATE product_preference SET autostart_requested=0 WHERE singleton=1").execute(&mut *tx).await?;
+    if revoke_grants { quarantine_fixture(path).await?; }
+    verify_prepared_fixture(temporary, staging).await
+}
+
+async fn quarantine_fixture(path: &Path) -> Result<()> {
+    let options = SqliteConnectOptions::new().filename(path).create_if_missing(false)
+        .foreign_keys(true).journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);
+    let restored = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    let result = async {
+        fixture_snapshot_guard(&restored).await?;
+        integrity(&restored).await?;
+        let version = schema_version(&restored).await?;
+        let mut tx = restored.begin().await?;
+        let exhausted: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted') AND last_seq=9223372036854775807)").fetch_one(&mut *tx).await?;
+        if exhausted != 0 { return Err(StoreError::Integrity); }
+        let inserted = sqlx::query(include_str!("../queries/restore_interrupt_events.sql")).execute(&mut *tx).await?;
+        let updated = sqlx::query(include_str!("../queries/restore_interrupt_runs.sql")).execute(&mut *tx).await?;
+        if inserted.rows_affected() != updated.rows_affected() { return Err(StoreError::Integrity); }
+        if version >= 2 {
+            sqlx::query("UPDATE product_preference SET autostart_requested=0 WHERE singleton=1").execute(&mut *tx).await?;
+        }
+        if version >= 4 {
+            sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
+        }
+        if version >= 13 {
+            sqlx::query(include_str!("../queries/restore_check_jobs_v13.sql")).execute(&mut *tx).await?;
+        } else if version >= 5 {
+            sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
+        }
+        let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
+        if pending != 0 { return Err(StoreError::Integrity); }
+        for (minimum, query) in [
+            (2, "SELECT EXISTS(SELECT 1 FROM product_preference WHERE autostart_requested<>0)"),
+            (4, "SELECT EXISTS(SELECT 1 FROM replay_grant WHERE revoked<>1)"),
+            (5, "SELECT EXISTS(SELECT 1 FROM maintenance_job WHERE state IN ('queued','running'))"),
+        ] {
+            if version >= minimum {
+                let pending: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
+                if pending != 0 { return Err(StoreError::Integrity); }
             }
-            if version >= 4 {
-                sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
-            }
-            if version >= 13 {
-                sqlx::query(include_str!("../queries/restore_check_jobs_v13.sql")).execute(&mut *tx).await?;
-            } else if version >= 5 {
-                sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
-            }
-            let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
-            if pending != 0 { return Err(StoreError::Integrity); }
-            for (minimum, query) in [
-                (2, "SELECT EXISTS(SELECT 1 FROM product_preference WHERE autostart_requested<>0)"),
-                (4, "SELECT EXISTS(SELECT 1 FROM replay_grant WHERE revoked<>1)"),
-                (5, "SELECT EXISTS(SELECT 1 FROM maintenance_job WHERE state IN ('queued','running'))"),
-            ] {
-                if version >= minimum {
-                    let pending: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
-                    if pending != 0 { return Err(StoreError::Integrity); }
-                }
-            }
-            tx.commit().await?;
-            Ok::<(), StoreError>(())
-        }.await;
-        restored.close().await;
-        result?;
-    }
+        }
+        tx.commit().await?;
+        Ok::<(), StoreError>(())
+    }.await;
+    restored.close().await;
+    result
+}
+
+async fn verify_prepared_fixture(
+    temporary: tempfile::TempPath, staging: tempfile::TempDir,
+) -> Result<PreparedSnapshot> {
+    let path: &Path = temporary.as_ref();
     let check = connect(path, true).await?;
     let result = async {
         fixture_snapshot_guard(&check).await?;
@@ -930,6 +939,57 @@ pub async fn restore_reviewed_fixture(
     source: &Path, dir: &Path, expected: FixtureSnapshotReceipt,
 ) -> Result<()> {
     restore_fixture(source, dir, Some(expected)).await
+}
+
+/// Authenticate a previously reviewed, SQLite-only test fixture and restore it
+/// to an empty isolated instance. Plaintext is staged only after authentication
+/// and exact receipt comparison; it is rechecked and quarantined before publication.
+pub async fn restore_sealed_fixture_file(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt, key: &crate::BackupLabKey,
+) -> Result<()> {
+    use std::io::Write;
+    let _lease = lease(dir)?;
+    ensure_new_db(dir)?;
+    let source_dir = source.parent().ok_or(StoreError::UnsafePath)?;
+    if fs::canonicalize(source_dir)? == fs::canonicalize(dir)? {
+        return Err(StoreError::UnsafePath);
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != "instance.lock" { return Err(StoreError::UnsafePath); }
+    }
+
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let encrypted = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let opened = crate::open_lab_backup(key, &encrypted).map_err(StoreError::BackupEnvelope)?;
+    if opened.blobs().len() != 0 {
+        return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload));
+    }
+    let digest: [u8; 32] = Sha256::digest(opened.sqlite_bytes()).into();
+    if expected.schema != i64::from(opened.schema()) || expected.bytes != opened.sqlite_bytes().len() as u64
+        || expected.sha256 != digest
+    {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+
+    let staging = tempfile::Builder::new().prefix(".sealed-restore-").tempdir_in(dir)?;
+    private_staging(staging.path())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(staging.path())?;
+    temporary.write_all(opened.sqlite_bytes())?;
+    temporary.as_file().sync_all()?;
+    drop(opened);
+    let temporary = temporary.into_temp_path();
+    let path: &Path = temporary.as_ref();
+
+    // A holder of the encryption key can encrypt arbitrary bytes. Never
+    // treat valid AEAD as permission to import history, CAS or live authority.
+    let actual = review_fixture_snapshot_leased(path).await?;
+    if actual != expected { return Err(StoreError::SnapshotReceiptMismatch); }
+    quarantine_fixture(path).await?;
+    let prepared = verify_prepared_fixture(temporary, staging).await?;
+    if prepared.schema != expected.schema { return Err(StoreError::SnapshotReceiptMismatch); }
+    let current = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    if current[..] != encrypted[..] { return Err(StoreError::SourceChanged); }
+    prepared.publish(&dir.join(DATABASE))
 }
 
 async fn restore_fixture(
