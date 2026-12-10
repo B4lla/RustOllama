@@ -4,19 +4,50 @@ use sqlx::{SqliteConnection, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJo
 use std::{fs::{self, File, OpenOptions}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use sha2::{Digest, Sha256};
 
-pub(crate) const SCHEMA: i64 = 12;
-const MIGRATION_12: &str = include_str!("../migrations/0012_maintenance_windows.sql");
-const MIGRATION_11: &str = include_str!("../migrations/0011_maintenance_history.sql");
-const MIGRATION_10: &str = include_str!("../migrations/0010_owner_preferences.sql");
-const MIGRATION_9: &str = include_str!("../migrations/0009_run_session.sql");
-const MIGRATION_8: &str = include_str!("../migrations/0008_project_catalog.sql");
-const MIGRATION_7: &str = include_str!("../migrations/0007_conversation_sessions.sql");
-const MIGRATION_6: &str = include_str!("../migrations/0006_conversation_history.sql");
-const MIGRATION_5: &str = include_str!("../migrations/0005_maintenance_jobs.sql");
-const MIGRATION_4: &str = include_str!("../migrations/0004_replay_grants.sql");
-const MIGRATION_3: &str = include_str!("../migrations/0003_local_owner.sql");
-const MIGRATION_2: &str = include_str!("../migrations/0002_product_policy.sql");
-const MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_product_policy.sql"),
+    include_str!("../migrations/0003_local_owner.sql"),
+    include_str!("../migrations/0004_replay_grants.sql"),
+    include_str!("../migrations/0005_maintenance_jobs.sql"),
+    include_str!("../migrations/0006_conversation_history.sql"),
+    include_str!("../migrations/0007_conversation_sessions.sql"),
+    include_str!("../migrations/0008_project_catalog.sql"),
+    include_str!("../migrations/0009_run_session.sql"),
+    include_str!("../migrations/0010_owner_preferences.sql"),
+    include_str!("../migrations/0011_maintenance_history.sql"),
+    include_str!("../migrations/0012_maintenance_windows.sql"),
+    include_str!("../migrations/0013_maintenance_cancel_reason.sql"),
+    include_str!("../migrations/0014_scoped_cas.sql"),
+    include_str!("../migrations/0015_model_workspace_revisions.sql"),
+    include_str!("../migrations/0016_scheduler_metadata.sql"),
+    include_str!("../migrations/0017_question_broker_metadata.sql"),
+    include_str!("../migrations/0018_tool_authority_journal.sql"),
+    include_str!("../migrations/0019_context_ledger.sql"),
+    include_str!("../migrations/0020_attachment_retrieval_metadata.sql"),
+    include_str!("../migrations/0021_extension_catalog.sql"),
+    include_str!("../migrations/0022_provider_account_metadata.sql"),
+    include_str!("../migrations/0023_node_resource_registry.sql"),
+    include_str!("../migrations/0024_delegation_memory.sql"),
+    include_str!("../migrations/0025_workspace_sync_metadata.sql"),
+    include_str!("../migrations/0026_test_job_metadata.sql"),
+    include_str!("../migrations/0027_model_weight_binding.sql"),
+    include_str!("../migrations/0028_retrieval_workspace_binding.sql"),
+    include_str!("../migrations/0029_context_attachment_binding.sql"),
+    include_str!("../migrations/0030_context_compaction_policy.sql"),
+    include_str!("../migrations/0031_connector_schema_binding.sql"),
+    include_str!("../migrations/0032_connector_call_binding.sql"),
+    include_str!("../migrations/0033_delegated_placement.sql"),
+    include_str!("../migrations/0034_delegated_inputs_context.sql"),
+    include_str!("../migrations/0035_delegation_workflow.sql"),
+    include_str!("../migrations/0036_workspace_manifest.sql"),
+    include_str!("../migrations/0037_test_managed_lifecycle.sql"),
+    include_str!("../migrations/0038_workspace_receive.sql"),
+    include_str!("../migrations/0039_node_workspace_authority.sql"),
+    include_str!("../migrations/0040_credential_broker.sql"),
+    include_str!("../migrations/0041_cas_quota_retention.sql"),
+];
+pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 const DATABASE: &str = "state.sqlite3";
 
 /// The local directory must be private and trusted by the operator. File locking
@@ -76,7 +107,7 @@ fn check_linux_regular(meta: &fs::Metadata, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(super) fn private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     reject_link(&meta)?;
     if !meta.is_dir() { return Err(StoreError::UnsafePath); }
@@ -99,7 +130,7 @@ fn private_staging(dir: &Path) -> Result<()> {
     }
     private_directory(dir)
 }
-fn regular_if_exists(path: &Path) -> Result<bool> {
+pub(super) fn regular_if_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             reject_link(&meta)?;
@@ -169,13 +200,13 @@ fn require_no_companions(path: &Path) -> Result<()> {
 // guarantee against a malicious same-UID writer. Hash only the initial length;
 // a growing input cannot keep the reader alive indefinitely.
 #[derive(Debug, PartialEq, Eq)]
-struct SourceStamp {
+pub(super) struct SourceStamp {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
 }
-fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
+pub(super) fn source_stamp(meta: &fs::Metadata) -> Result<SourceStamp> {
     reject_link(meta)?;
     if !meta.is_file() { return Err(StoreError::UnsafePath); }
     #[cfg(unix)]
@@ -222,7 +253,7 @@ fn verify_source(path: &Path, expected: &SourceSeal) -> Result<()> {
 
 /// The file is already published at this point. Do not retry by replacing it
 /// or report that the operation was rolled back if the directory sync fails.
-fn sync_published_parent(parent: &Path) -> Result<()> {
+pub(super) fn sync_published_parent(parent: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     File::open(parent).and_then(|directory| directory.sync_all())
         .map_err(StoreError::PublicationDurabilityUnknown)?;
@@ -254,7 +285,7 @@ async fn schema_version(pool: &SqlitePool) -> Result<i64> {
 }
 async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
     let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version").fetch_one(&mut *conn).await?;
-    if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | SCHEMA) { return Err(StoreError::UnsupportedSchema(version)); }
+    if !(1..=SCHEMA).contains(&version) { return Err(StoreError::UnsupportedSchema(version)); }
     // Verify the required tables/columns exist; this is not authentication of a backup.
     for query in [
         "SELECT kind,id,parent_kind,parent_id FROM scope LIMIT 0",
@@ -315,6 +346,12 @@ async fn verify_schema_on(conn: &mut SqliteConnection) -> Result<()> {
         let guards: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('maintenance_window_birth','maintenance_window_no_update','maintenance_window_no_delete','maintenance_window_claim_guard')").fetch_one(&mut *conn).await?;
         if guards != 4 { return Err(StoreError::Integrity); }
     }
+    if version >= 13 {
+        sqlx::query("SELECT cancel_reason FROM maintenance_job LIMIT 0").execute(&mut *conn).await?;
+        let guard: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='maintenance_cancel_reason_guard'").fetch_one(&mut *conn).await?;
+        if guard != 1 { return Err(StoreError::Integrity); }
+    }
+    crate::backup_inventory::verify_added_schema(conn, version).await?;
     Ok(())
 }
 pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
@@ -357,6 +394,45 @@ pub(crate) async fn integrity_on(conn: &mut SqliteConnection) -> Result<()> {
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_window_integrity.sql")).fetch_one(&mut *conn).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
     }
+    if version >= 13 {
+        let bad: i64 = sqlx::query_scalar(include_str!("../queries/maintenance_cancel_reason_integrity.sql")).fetch_one(&mut *conn).await?;
+        if bad != 0 { return Err(StoreError::Integrity); }
+    }
+    for (since, query) in [
+        (14, include_str!("../queries/cas_metadata_integrity.sql")),
+        (15, include_str!("../queries/revision_metadata_integrity.sql")),
+        (16, include_str!("../queries/scheduler_metadata_integrity.sql")),
+        (17, include_str!("../queries/question_metadata_integrity.sql")),
+        (18, include_str!("../queries/tool_authority_integrity.sql")),
+        (19, include_str!("../queries/context_ledger_integrity.sql")),
+        (20, include_str!("../queries/retrieval_metadata_integrity.sql")),
+        (21, include_str!("../queries/extension_catalog_integrity.sql")),
+        (22, include_str!("../queries/provider_metadata_integrity.sql")),
+        (23, include_str!("../queries/node_resource_integrity.sql")),
+        (24, include_str!("../queries/delegation_memory_integrity.sql")),
+        (25, include_str!("../queries/workspace_sync_integrity.sql")),
+        (26, include_str!("../queries/test_job_integrity.sql")),
+        (27, include_str!("../queries/model_weight_binding_integrity.sql")),
+        (28, include_str!("../queries/retrieval_workspace_binding_integrity.sql")),
+        (29, include_str!("../queries/context_attachment_binding_integrity.sql")),
+        (30, include_str!("../queries/context_compaction_policy_integrity.sql")),
+        (31, include_str!("../queries/connector_schema_binding_integrity.sql")),
+        (32, include_str!("../queries/connector_call_binding_integrity.sql")),
+        (33, include_str!("../queries/delegated_placement_integrity.sql")),
+        (34, include_str!("../queries/delegated_inputs_context_integrity.sql")),
+        (35, include_str!("../queries/delegation_workflow_integrity.sql")),
+        (36, include_str!("../queries/workspace_manifest_integrity.sql")),
+        (37, include_str!("../queries/test_managed_lifecycle_integrity.sql")),
+        (38, include_str!("../queries/workspace_receive_integrity.sql")),
+        (39, include_str!("../queries/node_workspace_authority_integrity.sql")),
+        (40, include_str!("../queries/credential_broker_integrity.sql")),
+        (41, include_str!("../queries/cas_quota_retention_integrity.sql")),
+    ] {
+        if version >= since {
+            let bad: i64 = sqlx::query_scalar(query).fetch_one(&mut *conn).await?;
+            if bad != 0 { return Err(StoreError::Integrity); }
+        }
+    }
     Ok(())
 }
 async fn verify_schema(pool: &SqlitePool) -> Result<()> {
@@ -367,23 +443,22 @@ pub(crate) async fn integrity(pool: &SqlitePool) -> Result<()> {
     let mut conn = pool.acquire().await?;
     integrity_on(&mut conn).await
 }
+/// Apply the same ordered registry for initialization and explicit upgrades.
+/// Caller owns the transaction and performs postflight before commit.
+async fn apply_schema_migrations(conn: &mut SqliteConnection, from: i64) -> Result<()> {
+    let start = usize::try_from(from).map_err(|_| StoreError::UnsupportedSchema(from))?;
+    let pending = MIGRATIONS.get(start..).ok_or(StoreError::UnsupportedSchema(from))?;
+    for migration in pending {
+        sqlx::raw_sql(migration).execute(&mut *conn).await?;
+    }
+    sqlx::query(&format!("PRAGMA user_version={SCHEMA}")).execute(&mut *conn).await?;
+    Ok(())
+}
 async fn initialize_schema(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
     if version != 0 { return Err(StoreError::UnsupportedSchema(version)); }
-    sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?;
-    sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-    sqlx::query("PRAGMA user_version=12").execute(&mut *tx).await?;
+    apply_schema_migrations(&mut tx, version).await?;
     integrity_on(&mut tx).await?;
     tx.commit().await?;
     Ok(())
@@ -401,13 +476,14 @@ pub struct Instance {
     // Drop the pool before releasing the process lease. Prefer explicit close().
     pub(crate) pool: SqlitePool,
     _lease: Lease,
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
 }
 impl Instance {
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {
         let lease = lease(dir)?;
         ensure_new_db(dir)?;
+        if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
         let path = dir.join(DATABASE);
         // Stage a complete standalone database on the same filesystem. A failed
         // migration must not publish an empty state.sqlite3 that blocks retries.
@@ -432,7 +508,7 @@ impl Instance {
         // If opening WAL fails after publication, the valid database remains;
         // the operator can retry open/status, not replace it with a new DB.
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self { pool, _lease: lease, directory: dir.canonicalize()? })
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
     pub async fn open(dir: &Path) -> Result<Self> {
@@ -451,9 +527,9 @@ impl Instance {
         readonly.close().await;
         checked?;
         let pool = connect(&path, false).await?;
-        Ok(Self { pool, _lease: lease, directory: dir.to_owned() })
+        Ok(Self { pool, _lease: lease, directory: dir.canonicalize()? })
     }
-    /// Explicit additive upgrade of a trusted v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11 lab database. Never migrates
+    /// Explicit additive upgrade of a trusted older supported lab database. Never migrates
     /// implicitly, never replaces an existing DB, refuses unknown versions.
     /// The caller should preserve a trusted offline copy before this operation.
     pub async fn upgrade(dir: &Path) -> Result<()> {
@@ -467,26 +543,13 @@ impl Instance {
         }.await;
         readonly.close().await;
         let version = checked?;
-        if !matches!(version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) { return Err(StoreError::UnsupportedSchema(version)); }
+        if !(1..SCHEMA).contains(&version) { return Err(StoreError::UnsupportedSchema(version)); }
         let pool = connect(&path, false).await?;
         let result = async {
             let mut tx = pool.begin().await?;
             let actual: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
             if actual != version { return Err(StoreError::UnsupportedSchema(actual)); }
-            if actual == 1 {
-                sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
-            }
-            if actual < 3 { sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?; }
-            if actual < 4 { sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?; }
-            if actual < 5 { sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?; }
-            if actual < 6 { sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?; }
-            if actual < 7 { sqlx::raw_sql(MIGRATION_7).execute(&mut *tx).await?; }
-            if actual < 8 { sqlx::raw_sql(MIGRATION_8).execute(&mut *tx).await?; }
-            if actual < 9 { sqlx::raw_sql(MIGRATION_9).execute(&mut *tx).await?; }
-            if actual < 10 { sqlx::raw_sql(MIGRATION_10).execute(&mut *tx).await?; }
-            if actual < 11 { sqlx::raw_sql(MIGRATION_11).execute(&mut *tx).await?; }
-            sqlx::raw_sql(MIGRATION_12).execute(&mut *tx).await?;
-            sqlx::query("PRAGMA user_version=12").execute(&mut *tx).await?;
+            apply_schema_migrations(&mut tx, actual).await?;
             // Run all semantic checks against the uncommitted schema on the
             // SAME connection; on failure the transaction rolls back DDL/version.
             integrity_on(&mut tx).await?;
@@ -522,7 +585,8 @@ impl Instance {
         let result = async {
             let mut tx = pool.begin().await?;
             let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
-            let report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            let mut report = crate::backup_inventory::inventory(&mut tx, version).await?;
+            if crate::physical_cas::cas_layout_present(dir)? { report.fixture_blocked = true; }
             integrity_on(&mut tx).await?;
             tx.commit().await?;
             Ok::<_, StoreError>(report)
@@ -533,6 +597,7 @@ impl Instance {
     /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
     /// Standalone consistent SQLite snapshot, not a copy of the live main file.
     pub async fn backup(&self, destination: &Path) -> Result<()> {
+        if crate::physical_cas::cas_layout_present(&self.directory)? { return Err(StoreError::HistorySnapshotBlocked); }
         // Even if the DB is temporarily missing, do not allow reserved names
         // in the instance directory as backup destinations.
         let parent = destination.parent().ok_or(StoreError::UnsafePath)?;
@@ -563,6 +628,9 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
             let blocked: i64 = sqlx::query_scalar(query).fetch_one(&mut *tx).await?;
             if blocked != 0 { return Err(StoreError::HistorySnapshotBlocked); }
         }
+    }
+    if crate::backup_inventory::new_metadata_present_on(&mut tx, version).await? {
+        return Err(StoreError::HistorySnapshotBlocked);
     }
     tx.commit().await?;
     Ok(())
@@ -622,7 +690,9 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
             if version >= 4 {
                 sqlx::query("UPDATE replay_grant SET revoked=1 WHERE revoked=0").execute(&mut *tx).await?;
             }
-            if version >= 5 {
+            if version >= 13 {
+                sqlx::query(include_str!("../queries/restore_check_jobs_v13.sql")).execute(&mut *tx).await?;
+            } else if version >= 5 {
                 sqlx::query(include_str!("../queries/restore_check_jobs.sql")).execute(&mut *tx).await?;
             }
             let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run WHERE state NOT IN ('completed','failed','cancelled','interrupted'))").fetch_one(&mut *tx).await?;
@@ -668,12 +738,14 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
 pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
     let _lease = lease(dir)?;
     ensure_new_db(dir)?;
+    if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
     let source_parent = source.parent().ok_or(StoreError::UnsafePath)?;
     private_directory(source_parent)?;
     if fs::canonicalize(source_parent)? == fs::canonicalize(dir)? {
         return Err(StoreError::UnsafePath);
     }
     let _source_lease = lease(source_parent)?;
+    if crate::physical_cas::cas_layout_present(source_parent)? { return Err(StoreError::HistorySnapshotBlocked); }
     if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
     let seal = seal_source(source)?;
     let source_pool = connect(source, true).await?;

@@ -596,3 +596,135 @@ ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, tam
 ### 0.0.51 — Ventanas persistentes (ADR-053)
 
 D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
+
+
+## F01 — Inventario consistente de cola 0.0.52
+
+ADR-054 avanza parcialmente D18/D125–D130/D227/D228/D247 sin nueva decisión de producto: snapshot local de una transacción, no prueba de ejecución ni autorización. El drenaje de vencidos usa las cotas existentes de lote; no define política de recurrencia, motivos persistentes ni SLA. D212–D247 permanecen abiertas. A1–A5 intactas.
+
+
+## F01 — Motivos de cancelación 0.0.53
+
+ADR-055 desarrolla parcialmente D227/D228/D245/D247 y la base de F16. Las causas se limitan a operaciones de laboratorio ya existentes; NULL histórico se interpreta desconocido, no se infiere quién canceló. La auditoría distingue cuarentena de cancelación manual; las copias anteriores a v13 con motivos desconocidos pueden requerir revisión. No se autoriza restauración de producto ni se define una política de missed/retry para agentes. D212–D247 abiertas. A1–A5 intactas.
+
+
+## Fundación SQL transversal v14–17 (0.0.54)
+
+ADR-056 implementa DDL base según D27/D28/D70, D126–D129, F04b/F19c y §22.3 sin resolver sus gates. Scope usa IDs canónicos locales de F01, no identidad ni autorización. Retención de manifests conservadora por FK; sin GC físico. Jobs inicialmente pausados y nueva revisión sólo en pausa sin intento activo; no se migra una ocurrencia implícitamente. Fencing de fila/attempt no sustituye epochs autenticados. Las preguntas no alteran el FSM de run ni autorizan herramientas. Datos históricos no se importan de los laboratorios. Nuevos dominios bloquean backup/audit de fixtures con cualquier fila. Falta resolver integración, seguridad, retención y esquemas específicos restantes; inventario en `docs/persistence/MIGRATION_COVERAGE.md`. A1–A5 intactas, D212–D247 abiertas. Sin nuevas decisiones de producto ni ejecución.
+
+
+## SQL v18–22 (0.0.55)
+
+ADR-057 desarrolla DDL base de D40–D82, D133–D139 y F12–F14. Se exige aprobación explícita para dispatch de laboratorio, no cambia default de lectura de producto; se mantienen pendientes autenticación, policy efectiva, revocación y leases. FTS5 se mantiene efímero en memoria y fuera del inventario de estado para no persistir plaintext nuevo; falta autorización, integración y prueba de soporte real. Cuenta de proveedor API facturable no puede ligarse a sesión/turn; no habilita gasto ni presupone cuota. Los manifests, refs e IDs de cuenta no son autoridad ni credenciales. Retención conservadora y backup/audit fail closed. No se importan datos de labs ni se cambia A1–A5. D212–D247 abiertas. Ver cobertura SQL actualizada.
+
+
+## SQL v23–26 (0.0.56)
+
+ADR-058 desarrolla DDL base de F15/F18/F19/F21 conforme D115–D123, D145–D159, D173–D175 y contratos de workspace sync/test runner. Admisión conservadora por inventory/epoch, release explícito y evidencia, una tentativa por task/test hasta retry autorizado. Consentimiento por proyecto, decisiones sin TTL, vista consent_current exige filtro TTL y revalidación; sin borrado físico. Raíces y hashes no son handles ni grants; patch review no autoriza efecto. No pairing, transport, scheduler, transferencias, tests, acceso a recursos ni credenciales. Pendientes retención, grants, revocación en vivo, fencing auténtico, cleanup y reconcile. A1–A5 intactas, D212–D247 abiertas. Ver cobertura.
+
+
+### 0.0.57 — Autoría offline scheduler (ADR-059)
+
+D126–D129: sólo borradores pausados, timestamps UTC explícitos, horizonte finito suministrado por host, límite defensivo 128 ocurrencias por revisión y 64 por página. No se valida TZID/RRULE como calendario real ni se concede permiso por UID o ref/hash; faltan CAS físico, identidad de app, grants, arming/dispatch, runtime y reconciliación. Revisión exige todos los estados anteriores terminales; IDs/due UTC y tombstones retenidos. No es política de edición de producto. A1–A5 intactas.
+
+
+### 0.0.58 — Recovery scheduler y Question Broker (ADR-060)
+
+Recovery conserva slots de unknown, sin resolución automática ni reintento. Expira sólo por expiry absoluta, no por una política de missed run inferida. Sweeps explícitos, scope vivo y límite defensivo 128. Question Broker admite hasta 128 blockers/128 versiones por API (límite defensivo, no SLA), páginas 64, respuesta completa declarada por host que deberá validar payload y no concede autorización. Replay exacto devuelve recibo original incluso después de estado terminal, si scope aún vivo; no reanuda. Faltan CAS físico, auth, sesiones históricas, revisión/calendario y fencing real, integración DAG/proveedor/daemon y reconciliación de PR. A1–A5 intactas.
+
+
+### 0.0.59 — CAS lógico y revisiones (ADR-061)
+
+Metadata v14/v15 con límites defensivos 64 por página, ámbito vivo exacto y precondiciones de hash/pin/cabeza. La release exige que el host haya confirmado cese de uso; no existe prueba física ni expiración que libere slots. Tags conservan retiradas y versiones; una época nueva de workspace requiere cabeza exacta y no realiza checkout. Sin GC, importación, sincronización, recuperación de scopes históricos ni autorización. D27/D28/D70 y gates previos siguen abiertos; A1–A5 intactas.
+
+
+### 0.0.60 — Autoridad offline (ADR-062)
+
+D40–D52: sello de política y reglas declarativas no prueban hash canónico ni aplicabilidad. Límite defensivo 128 reglas y 64 por página; review exacta de todos los campos intent, actor_ref no autenticado, aprobación declarada no consumida. Denegación atómica; retirada de intent pendiente y expiry no revocan grant runtime. Recovery offline sólo de scope vivo bajo lease, unknown sin replay, batch 128. Faltan identidad, evaluación deny-by-default real, revocación/grant, revalidación, consumo efectivo, sandbox, evidencia/reconcile y acceso a historial cerrado. A1–A5 intactas.
+
+
+### 0.0.61 — Ledger y retrieval offline (ADR-063)
+
+Límites defensivos: 128 fuentes de summary, 512 miembros, 1024 rangos por fuente, páginas 64. Compact/undo declarado exige presupuesto idéntico y reglas v19, no autentica review ni prueba tokens; revisión ordinaria no equivale a política de retención. Confidencialidad export_authorized es label, no grant. Revocación lógica impide nuevas consultas de rangos del head exacto y no purga caché/exportaciones. No se infiere validez de hash, coordenadas ni workspace revision; faltan tokenizer, CAS físico, FTS, permisos, leases y consumidores reales. A1–A5 intactas.
+
+
+### 0.0.62 — Extensiones y proveedores (ADR-064)
+
+Selecciones exactas sin herencia ni grants; catálogo TTL y época exacta, 256 herramientas por catálogo y páginas 64 como límites defensivos. Vault refs son labels opacos no comprobados, no credenciales; no OAuth. v22 permite inventariar API pero no binding de sesión/turno, A2 sin gasto intacta. Receipts no prueban uso ni se suman como facturación. Faltan adapters, revocación efectiva, validación de manifests y schemas, historial de extensiones/catálogos completo, revalidación temporal con reloj confiable y reconciliación de scopes retirados. A1–A5 intactas.
+
+
+### 0.0.63 — Nodos, delegación y memoria (ADR-065)
+
+Límites defensivos: 128 dominios/dispositivos/tareas/dependencias y batch, páginas 64. Identidad, capacity measured y release evidence declaradas no prueban pairing, medición ni cese. Expiry/revocation no libera reserva. DAG presupuestado ordenado por ordinal, sin dispatch ni review efectivo. Consentimiento actor_ref declarado, sin auth; revocar oculta épocas anteriores; tombstone explícito conserva historial. Faltan mTLS, medición y fencing real, grant, reconciliación, scheduler multiagente, resultados y review, consentimiento autenticado, purge y retrieval efectivo. A1–A5 intactas.
+
+
+### 0.0.64 — Sync y testing (ADR-066)
+
+Root/delta/snapshot/receipt/review son declaraciones. Verified exige tamaño declarado completo, no demuestra transferencia física. Expiry no libera snapshot. Apply sólo lectura histórica: no intent/receipt writer ni autorización. Test job fijado a perfil y workspace head, replay exacto incluyendo timestamp original, no dispatch; unknown conserva ambas leases, no retry. Límites defensivos batch 128 y páginas 64. Pendientes path grants, sincronización y hashes reales, revisión autenticada, apply, runner, admission, result writer y reconciliación, scopes retirados. A1–A5 intactas.
+
+
+### 0.0.65 — CAS físico integrado (ADR-067)
+
+Layout interno cas-v1/blobs + staging, bajo lease existente, sin paths de usuario; se mantiene separado del laboratorio GGUF, no migración automática. Import exige bytes completos incluso dedup, tamaño/hash esperado, cuota y límite defensivo 100000 entradas; lectura inline hasta 16 MiB. Publish antes de SQL; fallo posterior puede dejar huérfano conservado, nunca borrar automáticamente. Audit cuenta metadata/physical/staging con presupuesto, no acredita backup. Cualquier layout bloquea fixture SQLite-only; init/restore no adopta layout previo. Sin auth, GC, runtime, cifrado, Windows ACL/durabilidad ni host adversario mismo UID. A1–A5 intactas.
+
+
+### 0.0.66 — ADR-068
+
+Pendiente: validación tensor/runtime, FK de pesos (refs pinned pero metadata-only puede alterar pin), migración del laboratorio GGUF, MIME real/OCR/FTS/embeddings, auth, streaming grande, GC y backup cifrado. Index ligado al hash de manifest, no epoch distinto con hash igual; raw CAS trusted host no aplica revocación del adjunto. Dependencia local ai-gguf-format, ninguna externa nueva; lockfile pendiente.
+Límites defensivos: prefijo 64 MiB, manifest 64 KiB, inline 16 MiB, 1024 chunks completos por líneas LF/CRLF, rechazo de línea excesiva. A1–A5 intactas.
+
+
+### 0.0.67 — ADR-069
+
+Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.
+A1–A5 intactas.
+
+
+### 0.0.78 — ADR-080
+
+Formato de fingerprint interno v1 y límites técnicos heredados de fan-in; límites por intento declarados. No adopción de placements sin recibo, reconciliar stop explícitamente. Staging local-only explícito de resultados como tool_result, no exportación ni tokenización; sin permisos autenticados ni auto-inyección. A1–A5 intactas.
+
+
+### 0.0.79 — ADR-081
+
+Límites defensivos: 16 preguntas por task, 64 KiB por spec/answer, 128 preguntas managed por run. WaitingForUser derivado para queued; running no se pausa. Resume sólo declara revisión del dato completo, no autoriza efectos. Planner intra-run por sucesores directos/plazo/ordinal es criterio provisional; sin fairness global ni arming F16. Cancelación por DAG completo no cambia run padre, no libera leases. Sin backfill legacy. A1–A5 intactas.
+
+
+### 0.0.80 — ADR-082
+
+D125–D131: preview y cierre metadata-only con ventanas UTC explícitas, latest inclusivo, expiry exclusivo, one-shot missed manual y RunOnce sólo última due. Catch-up fuera de ventana no se admite; no se inventa gracia, reloj monotónico ni ejecución desatendida. Preflight local de draft pausado, límite defensivo 64 KiB de prompt, snapshot no interpretado. A1–A5 intactas.
+
+
+### 0.0.81 — ADR-083
+
+Perfil defensivo de manifest v1 una raíz, ASCII portable, 4096 archivos, manifest 4 MiB, límites explícitos. No normalización Unicode, multi-root, symlink, rename inferido ni adopción de legacy. Delta candidato por hash no prueba cache miss remoto. Preview overlay file-level sin apply. Test preflight local distingue bytes lógicos y receipt remoto declarado, stale por head exacto; no autorización ni ejecución. A1–A5 intactas; gates físicos y decisiones D212+ abiertas.
+
+
+### 0.0.82 — ADR-084
+
+Perfil defensivo: output opaco máx 1 MiB, límites físicos y edad máxima de inventory declarados. Exclusión por nodo mientras lease/estado activo, snapshot preexistente y no adopción de legacy; stale inicial exige opt-in explícito. Stop dual con tres evidencias host, no libera por TTL ni acepta éxito de unknown. Formato review v2/pinned v1 interno. Clock monotónico, auth, runner, redacción, outputs grandes y reconciliación de scopes retirados pendientes. A1–A5 intactas; D212+ abiertas.
+
+
+### 0.0.83 — ADR-085
+
+Perfil defensivo de recepción local: una sesión de plan por snapshot, chunk máximo 1 MiB, 65536 slots, límites de manifest/archivo explícitos, dedup por hash y reuso scoped explícito. No sustitución de chunk corrupto/replay distinto, no retry automático. Copia temporal privada y receipt verified_local no equivalen a receipt remoto ni permiso de ejecución; ejecutable Unix y rechazo no Unix. Bootstrap remoto, identidad, protocolo, eficiencia, backpressure, reparación, GC y crash cleanup pendientes. A1–A5 intactas; D212+ abiertas.
+
+
+### 0.0.84 — ADR-086
+
+Perfil de laboratorio v1.0 protobuf estricto y separado de gRPC/mTLS de D152; cinco capabilities baseline, chunk payload max 256 KiB menos 512 bytes, páginas need max 128, negotiated minima. Control/data seq independientes, nonce/grant host, table slots revisada y ACK declarados. Cola strict priority FIFO, control reservado, scope tickets y claim exclusivo de lease. No fairness, RSS, interoperabilidad, grant auténtico, bootstrap remoto, ACK durable ni transporte verificados. No nueva versión de dependencia externa; lockfile pendiente. A1–A5 intactas; D212+ abiertas.
+
+
+### 0.0.85 — ADR-087
+
+Perfil defensivo pairing/grant: nonce hash de alta entropía aportado por host, nunca código corto; 5 min max TTL, 8 pending, 32 starts/owner/h y 4/node/h provisionales. Grant workspace de dirección única, canal único, presupuesto exacto y claim único pendiente, revalidación y cese explícito. No autoridad criptográfica, proof de OOB, vault, proxy Git/provider/MCP, issuer, mTLS o reloj real. Reconciliación separada del stage y sin replay automático; no backfill legacy. A1–A5 intactas.
+
+
+### 0.0.86 — ADR-088
+
+Perfil restrictivo offline broker PR read GitHub/GitLab (namespace simple), provider subscription-only, connector read; intento remoto v34/v39 exacto y policy read/network/credential, grant one-shot, TTL máximo 5 min y output metadata máx 1 MiB. Reserva tokens conservadora sin refund, ningún uso API de pago. Approval/nonce host declarados, no bearer, no vault ni auth, no raw cuerpo o URL. Vault OS, adapters, política de targets y egress, redacción/denial audit y ejecución física pendientes. A1–A5 intactas.
+
+
+### 0.0.87 — ADR-089
+
+Perfil explícito CAS: cuota lógica global/exact scope por referencia y cuota física de pico committed+staging, free margin ajustable sin default. Retención manual por creación, receipts v41, no backfill. GC de nunca registrados con dry-run/mark/24h/review/intent/observación; tracked CAS y staging no se eliminan. Sin garantía de power-loss/secure erase, reloj autenticado, LRU automático, quota de DB/telemetry, multi-volume o backup cifrado. A4 intacta.

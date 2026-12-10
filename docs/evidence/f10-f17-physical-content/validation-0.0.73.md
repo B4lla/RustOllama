@@ -1,0 +1,3 @@
+# Validación — 0.0.73 / F09–F10b
+
+Desarrollo sin ejecución por la restricción vigente. BM25 offline de fuentes físicas exactas y exposición selectiva de schemas con revalidación. Cuatro tests Rust nuevos escritos, no ejecutados (tres integrated_attachments y uno extensions_providers). Schema permanece v30. Sin dependencias nuevas. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f09-f10-selective-context/validation-0.0.72.md. Ver ADR-075 y closure.md.

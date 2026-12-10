@@ -1,0 +1,3 @@
+# Validación — 0.0.71 / F07–F07a
+
+Desarrollo sin ejecución por la restricción vigente. Lector de contexto físico local, import transaccional de texto, contraste de recibo medido y guarda de forma de compactación. Cinco tests Rust nuevos escritos, no ejecutados (tres context_payload, uno context_retrieval y uno integrated_attachments). Schema permanece v29. Sin dependencias nuevas. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f07-context-payload/validation-0.0.70.md. Ver ADR-073 y closure.md.

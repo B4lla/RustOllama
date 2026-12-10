@@ -1,0 +1,3 @@
+# Validación — 0.0.74 / F10a–F10b–F17
+
+Desarrollo sin ejecución por la restricción vigente. Import físico de skill, carga exacta, v31 schema binding y carga de toolset CAS, guard JSON estructural. Tres tests de contrato y uno de rollback de migración escritos, no ejecutados. Matriz legacy v1–30, inventario, manifiesto y fixtures actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Sin nuevas dependencias. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f10-f17-physical-content/validation-0.0.73.md. Ver ADR-076 y closure.md.

@@ -191,3 +191,113 @@ async fn explicit_scheduled_batch_waits_for_near_window_and_never_replays_expire
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn supervisor_drains_expired_backlog_before_considering_future_window() -> TestResult {
+    use ai_persistence::CheckWindow;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    for i in 0..129 {
+        let id = JobId::parse(&format!("expired-{i:03}"))?;
+        db.schedule_check_job(&id, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    }
+    let far = JobId::parse("far")?;
+    db.schedule_check_job(&far, now, CheckWindow { not_before_ms: now + 3_600_000, expires_ms: now + 3_660_000 }).await?;
+    db.close().await;
+    let before = daemon("lab-check-queue", dir.path()).await?;
+    assert!(before.status.success());
+    assert!(String::from_utf8(before.stdout)?.contains("queued_total=130 eligible=0 future=1 expired=129 running=0"));
+    let batch = daemon("lab-supervise-scheduled-maintenance", dir.path()).await?;
+    assert!(batch.status.success());
+    let stdout = String::from_utf8(batch.stdout)?;
+    assert!(stdout.contains("maintenance completed=0 pending=false"));
+    assert!(stdout.contains("expired_cancelled=129 expired_remaining=false queued_total=1"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.cancelled, 129);
+    assert_eq!(db.check_job_status(&far).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_only_backlog_drains_multiple_batches_and_cli_is_observational() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    for n in 0..129 {
+        db.schedule_check_job(&JobId::parse(&format!("expired-{n:03}"))?, 100,
+            CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    }
+    db.close().await;
+    let view = daemon("lab-check-queue", dir.path()).await?;
+    assert!(view.status.success());
+    let view = String::from_utf8(view.stdout)?;
+    assert!(view.contains("queued_total=129 eligible=0 future=0 expired=129 running=0"));
+    assert!(view.contains("next_due=none next_window_ms=none"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.queued, 129);
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout)?;
+    assert!(output.contains("maintenance completed=0 pending=false"));
+    assert!(output.contains("expired_cancelled=129 expired_remaining=false queued_total=0"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.summarize_check_jobs().await?.cancelled, 129);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_cli_requires_confirmation_and_the_exact_preview() -> TestResult {
+    async fn run_recovery(dir: &Path, cmd: &str, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+        Ok(timeout(Duration::from_secs(30), Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+            .arg(cmd).arg(dir).args(args).stdin(Stdio::null()).kill_on_drop(true).output()).await??)
+    }
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("interrupted")?;
+    let queued = JobId::parse("queued")?;
+    db.queue_check_job(&job, 100).await?;
+    db.queue_check_job(&queued, 100).await?;
+    let mut samples = 0;
+    let interrupted = db.run_check_job_guarded(&job, |_| {
+        samples += 1;
+        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await;
+    assert!(matches!(interrupted, Err(StoreError::MaintenanceClock)));
+    let preview = db.preview_check_recovery(&job).await?.ok_or(StoreError::Integrity)?;
+    let started = preview.started_ms.to_string();
+    let updated = preview.updated_ms.to_string();
+    let sequence = preview.history_seq.to_string();
+    db.close().await;
+
+    let shown = run_recovery(dir.path(), "lab-preview-check-recovery", &["interrupted"]).await?;
+    assert!(shown.status.success());
+    assert!(String::from_utf8(shown.stdout)?.contains(&format!(
+        "recovery_candidate=true job=interrupted started_ms={started} updated_ms={updated} history_seq={sequence} target=unknown"
+    )));
+    let cmd = "lab-recover-check-job";
+    let args = ["interrupted", started.as_str(), updated.as_str(), sequence.as_str()];
+    assert!(!run_recovery(dir.path(), cmd, &args).await?.status.success());
+
+    let stale = ["interrupted", started.as_str(), "0", sequence.as_str(), "--confirm"];
+    assert!(!run_recovery(dir.path(), cmd, &stale).await?.status.success());
+    let exact = [args[0], args[1], args[2], args[3], "--confirm"];
+    let result = run_recovery(dir.path(), cmd, &exact).await?;
+    assert!(result.status.success());
+    let output = String::from_utf8(result.stdout)?;
+    assert!(output.contains("job=interrupted state=unknown"));
+    assert!(output.contains("history_seq=3 replayed=false"));
+    assert!(!run_recovery(dir.path(), cmd, &exact).await?.status.success());
+    let after = run_recovery(dir.path(), "lab-preview-check-recovery", &["interrupted"]).await?;
+    assert!(after.status.success());
+    assert_eq!(String::from_utf8(after.stdout)?.trim(), "recovery_candidate=false");
+
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&queued).await?.map(|status| status.state), Some(CheckJobState::Queued));
+    db.close().await;
+    Ok(())
+}

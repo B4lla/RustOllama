@@ -1,0 +1,3 @@
+# Validación — 0.0.82 / F19d–F15a
+
+Desarrollo sin ejecución. v37 añade receipts managed de test, admisión, ciclo de vida, recuperación de identidad, resultado CAS y revalidación. Cuatro tests nuevos escritos (tres contratos y rollback); fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias. Inventario estático: 109 tablas, 37 migraciones. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f19d-test-lifecycle/validation-0.0.81.md. Ver ADR-084.

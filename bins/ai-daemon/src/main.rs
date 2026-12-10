@@ -14,13 +14,14 @@ mod sessions;
 mod catalog;
 #[cfg(target_os = "linux")]
 mod preferences;
+mod maintenance_clock;
 mod supervisor;
 mod stop_signals;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
-use ai_persistence::{CheckJobState, CheckWindow, Instance, StoreError, restore_new};
+use ai_persistence::{CheckJobState, CheckRecoveryPreview, CheckWindow, Instance, StoreError, restore_new};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::{SystemTime, UNIX_EPOCH}};
 
-const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon lab-supervise-maintenance <private-data-directory> (explicit fixed-job batch)\n  ai-daemon lab-supervise-scheduled-maintenance <private-data-directory> (fixed batch, one bounded future-window wait)\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon lab-recover-ipc-socket <private-data-directory> --confirm (Linux offline)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon lab-create-chat <dir> <chat> (Linux offline)\n  ai-daemon lab-append-message <dir> <chat> <message> <user|assistant> (Linux offline, UTF-8 stdin)\n  ai-daemon lab-list-chats <dir> [after-chat] (Linux offline)\n  ai-daemon lab-read-messages <dir> <chat> <after-seq> (Linux offline)\n  ai-daemon lab-delete-chat <dir> <chat> --confirm (Linux offline)\n  ai-daemon lab-create-session <dir> <session> <chat> (Linux offline)\n  ai-daemon lab-close-session <dir> <session> (Linux offline)\n  ai-daemon lab-list-sessions <dir> [after-session] (Linux offline)\n  ai-daemon lab-run-session <dir> <run> (Linux offline, read-only reference)\n  ai-daemon lab-create-workspace <dir> <workspace> (Linux offline)\n  ai-daemon lab-create-project <dir> <project> <workspace> (Linux offline)\n  ai-daemon lab-bind-project <dir> <chat> <project> (Linux offline)\n  ai-daemon lab-retire-workspace <dir> <workspace> --confirm (Linux offline)\n  ai-daemon lab-retire-project <dir> <project> --confirm (Linux offline)\n  ai-daemon lab-list-workspaces <dir> [after-workspace] (Linux offline)\n  ai-daemon lab-list-projects <dir> <workspace> [after-project] (Linux offline)\n  ai-daemon lab-chat-project <dir> <chat> (Linux offline)\n  ai-daemon lab-session-project <dir> <session> (Linux offline)\n  ai-daemon lab-set-preference <dir> <global|workspace|project|session> <id> <theme|language> <value> (Linux offline)\n  ai-daemon lab-clear-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon lab-resolve-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-storage-diagnose <private-data-directory> [private-backup-directory] (Linux, observation only)\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>\n  ai-daemon lab-expire-check-windows <dir> (up to 128)\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-check-job-history <private-data-directory> <job> (offline)\n  ai-daemon lab-check-job-summary <private-data-directory> (offline)\n  ai-daemon lab-list-check-jobs <private-data-directory> [after-job] (offline, 16 per page)\n  ai-daemon lab-backup-preflight <private-data-directory> (offline, SQLite counts only)\n  ai-daemon lab-backup-rotation-preview (bounded fixture JSON stdin; no deletion)\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n  ai-daemon lab-audit-restore <current-authority-dir> <isolated-candidate-dir> (Linux offline, metadata only)\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
+const HELP: &str = "ai-daemon (F01 foundation; Linux diagnostic IPC opt-in)\n\nUSAGE:\n  ai-daemon init <private-data-directory>\n  ai-daemon serve <private-data-directory>\n  ai-daemon lab-supervise-maintenance <private-data-directory> (explicit fixed-job batch)\n  ai-daemon lab-supervise-scheduled-maintenance <private-data-directory> (fixed batch, one bounded future-window wait)\n  ai-daemon status <private-data-directory>\n  ai-daemon serve-ipc <private-data-directory> (Linux lab)\n  ai-daemon lab-recover-ipc-socket <private-data-directory> --confirm (Linux offline)\n  ai-daemon ipc-ping <private-data-directory> (Linux lab)\n  ai-daemon ipc-status <private-data-directory> (Linux lab)\n  ai-daemon bind-local-owner <private-data-directory> <owner> (Linux offline, explicit)\n  ai-daemon ipc-owner-summary <private-data-directory> (Linux read-only)\n  ai-daemon grant-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon revoke-replay <private-data-directory> <run> <client> (Linux offline)\n  ai-daemon ack-local-replay <private-data-directory> <run> <client> <sequence> (Linux offline)\n  ai-daemon ipc-replay-next <private-data-directory> <run> <client> (Linux read-only)\n  ai-daemon lab-create-chat <dir> <chat> (Linux offline)\n  ai-daemon lab-append-message <dir> <chat> <message> <user|assistant> (Linux offline, UTF-8 stdin)\n  ai-daemon lab-list-chats <dir> [after-chat] (Linux offline)\n  ai-daemon lab-read-messages <dir> <chat> <after-seq> (Linux offline)\n  ai-daemon lab-delete-chat <dir> <chat> --confirm (Linux offline)\n  ai-daemon lab-create-session <dir> <session> <chat> (Linux offline)\n  ai-daemon lab-close-session <dir> <session> (Linux offline)\n  ai-daemon lab-list-sessions <dir> [after-session] (Linux offline)\n  ai-daemon lab-run-session <dir> <run> (Linux offline, read-only reference)\n  ai-daemon lab-create-workspace <dir> <workspace> (Linux offline)\n  ai-daemon lab-create-project <dir> <project> <workspace> (Linux offline)\n  ai-daemon lab-bind-project <dir> <chat> <project> (Linux offline)\n  ai-daemon lab-retire-workspace <dir> <workspace> --confirm (Linux offline)\n  ai-daemon lab-retire-project <dir> <project> --confirm (Linux offline)\n  ai-daemon lab-list-workspaces <dir> [after-workspace] (Linux offline)\n  ai-daemon lab-list-projects <dir> <workspace> [after-project] (Linux offline)\n  ai-daemon lab-chat-project <dir> <chat> (Linux offline)\n  ai-daemon lab-session-project <dir> <session> (Linux offline)\n  ai-daemon lab-set-preference <dir> <global|workspace|project|session> <id> <theme|language> <value> (Linux offline)\n  ai-daemon lab-clear-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon lab-resolve-preference <dir> <scope-kind> <id> <key> (Linux offline)\n  ai-daemon upgrade <private-data-directory>\n  ai-daemon policy <private-data-directory>\n  ai-daemon set-autostart <private-data-directory> <on|off>\n  ai-daemon replay <private-data-directory> <owner> <run> <client> <limit>\n  ai-daemon ack <private-data-directory> <owner> <run> <client> <sequence>\n  ai-daemon check <private-data-directory>\n  ai-daemon lab-storage-diagnose <private-data-directory> [private-backup-directory] (Linux, observation only)\n  ai-daemon queue-check-job <private-data-directory> <job>\n  ai-daemon lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>\n  ai-daemon lab-expire-check-windows <dir> (up to 128)\n  ai-daemon run-check-job <private-data-directory> <job>\n  ai-daemon check-job-status <private-data-directory> <job>\n  ai-daemon cancel-check-job <private-data-directory> <job>\n  ai-daemon recover-check-jobs <private-data-directory>\n  ai-daemon lab-preview-check-recovery <dir> <job> (read-only)\n  ai-daemon lab-recover-check-job <dir> <job> <started-ms> <updated-ms> <history-seq> --confirm\n  ai-daemon lab-check-job-history <private-data-directory> <job> (offline)\n  ai-daemon lab-check-job-summary <private-data-directory> (offline)\n  ai-daemon lab-check-queue <private-data-directory> (offline, read-only snapshot)\n  ai-daemon lab-list-check-jobs <private-data-directory> [after-job] (offline, 16 per page)\n  ai-daemon lab-backup-preflight <private-data-directory> (offline, SQLite counts only)\n  ai-daemon lab-backup-rotation-preview (bounded fixture JSON stdin; no deletion)\n  ai-daemon lab-backup <private-data-directory> <new-backup-file>\n  ai-daemon lab-restore <trusted-backup-file> <empty-private-data-directory>\n  ai-daemon lab-audit-restore <current-authority-dir> <isolated-candidate-dir> (Linux offline, metadata only)\n\nDirectories must already exist and be private. Maintenance is offline only. Autostart is a stored preference, not OS activation. Backup/restore are unencrypted LAB operations for non-sensitive fixtures only.\n";
 
 fn now_ms() -> Result<u64, StoreError> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StoreError::IntegerRange)?;
@@ -144,16 +145,21 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     db.queue_check_job(&id, now_ms()?).await?;
                     println!("state=queued");
                 } else if cmd == "run-check-job" {
-                    let state = db.run_check_job(&id).await?;
+                    let mut clock = maintenance_clock::ClockGuard::new();
+                    clock.sample()?;
+                    let state = db.run_check_job_guarded(&id, |utc| clock.observe(utc)).await?;
                     println!("state={}", state.as_str());
                     if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed); }
                 } else if cmd == "cancel-check-job" {
                     db.cancel_check_job(&id, now_ms()?).await?;
-                    println!("state=cancelled");
+                    println!("state=cancelled cancel_reason=operator");
                 } else {
                     let status = db.check_job_status(&id).await?.ok_or(StoreError::JobTransition)?;
                     println!("state={} created_ms={} updated_ms={} started_ms={}", status.state.as_str(), status.created_ms,
                         status.updated_ms, status.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                    if let Some(reason) = status.cancel_reason {
+                        println!("cancel_reason={}", reason.as_str());
+                    }
                     if let Some(window) = db.check_job_window(&id).await? {
                         let eligibility = if status.state == CheckJobState::Queued { window.eligibility(now_ms()?) } else { "terminal_or_running" };
                         println!("not_before_ms={} expires_ms={} window={eligibility}", window.not_before_ms, window.expires_ms);
@@ -175,6 +181,18 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     event.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
             }
         }
+        [cmd, dir] if cmd == "lab-check-queue" => {
+            let at = now_ms()?;
+            let db = Instance::open(Path::new(dir)).await?;
+            let result = db.check_queue_snapshot(at).await;
+            db.close().await;
+            let q = result?;
+            println!("observed_ms={} queued_total={} eligible={} future={} expired={} running={}",
+                q.observed_ms, q.queued_total, q.eligible, q.future, q.expired, q.running);
+            println!("next_due={} next_window_ms={}",
+                q.next_due.as_ref().map_or("none", JobId::as_str),
+                q.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        }
         [cmd, dir] if cmd == "lab-check-job-summary" => {
             let db = Instance::open(Path::new(dir)).await?;
             let result = db.summarize_check_jobs().await;
@@ -190,12 +208,45 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             db.close().await;
             let page = result?;
             for record in page.records {
-                println!("job={} state={} created_ms={} updated_ms={} started_ms={}", record.id.as_str(), record.job.state.as_str(),
-                    record.job.created_ms, record.job.updated_ms, record.job.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                println!("job={} state={} created_ms={} updated_ms={} started_ms={} cancel_reason={}", record.id.as_str(), record.job.state.as_str(),
+                    record.job.created_ms, record.job.updated_ms, record.job.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()),
+                    record.job.cancel_reason.map_or("none", |reason| reason.as_str()));
             }
             // Prefix distinguishes an empty next cursor from a valid ID such as 'none'.
             if let Some(next) = page.next { println!("next_job={}", next.as_str()); }
             else { println!("end_of_page=true"); }
+        }
+        [cmd, dir, job] if cmd == "lab-preview-check-recovery" => {
+            let id: JobId = parse_id(job)?;
+            let db = Instance::open(Path::new(dir)).await?;
+            let result = db.preview_check_recovery(&id).await;
+            db.close().await;
+            match result? {
+                Some(p) => println!(
+                    "recovery_candidate=true job={} started_ms={} updated_ms={} history_seq={} target=unknown",
+                    p.job.as_str(), p.started_ms, p.updated_ms, p.history_seq,
+                ),
+                None => println!("recovery_candidate=false"),
+            }
+        }
+        [cmd, dir, job, started, updated, sequence, confirmation]
+            if cmd == "lab-recover-check-job" && confirmation == "--confirm" =>
+        {
+            let expected = CheckRecoveryPreview {
+                job: parse_id(job)?,
+                started_ms: parse_number(started)?,
+                updated_ms: parse_number(updated)?,
+                history_seq: parse_number(sequence)?,
+            };
+            let at = now_ms()?;
+            let mut db = Instance::open(Path::new(dir)).await?;
+            let result = db.recover_check_job_exact(&expected, at).await;
+            db.close().await;
+            let receipt = result?;
+            println!(
+                "job={} state=unknown recorded_ms={} history_seq={} replayed=false",
+                expected.job.as_str(), receipt.recorded_ms, receipt.history_seq,
+            );
         }
         [cmd, dir] if cmd == "recover-check-jobs" => {
             let mut db = Instance::open(Path::new(dir)).await?;

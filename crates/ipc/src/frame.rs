@@ -43,6 +43,12 @@ fn validate(len: usize, kind: FrameKind) -> Result<(), FrameError> {
 /// The trusted negotiated protocol chooses the kind; never let a peer increase
 /// the allowed size by labelling its own data differently.
 pub fn read_frame(reader: &mut impl Read, kind: FrameKind) -> Result<Option<Vec<u8>>, FrameError> {
+    read_frame_limited(reader, kind, kind.limit())
+}
+
+/// The negotiated endpoint may further reduce, never raise, the hard cap.
+pub fn read_frame_limited(reader: &mut impl Read, kind: FrameKind, limit: usize) -> Result<Option<Vec<u8>>, FrameError> {
+    if limit == 0 || limit > kind.limit() { return Err(FrameError::TooLarge); }
     let mut header = [0_u8; 4];
     loop {
         match reader.read(&mut header[..1]) {
@@ -55,6 +61,7 @@ pub fn read_frame(reader: &mut impl Read, kind: FrameKind) -> Result<Option<Vec<
     reader.read_exact(&mut header[1..]).map_err(map_read)?;
     let len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| FrameError::TooLarge)?;
     validate(len, kind)?;
+    if len > limit { return Err(FrameError::TooLarge); }
     let mut payload = Vec::new();
     payload.try_reserve_exact(len).map_err(|_| FrameError::Allocation)?;
     payload.resize(len, 0);

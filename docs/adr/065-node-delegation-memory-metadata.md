@@ -1,0 +1,8 @@
+# ADR-065 — Nodos, delegación y memoria v23/v24
+Estado: código offline escrito, no ejecutado. Sin nuevas dependencias, migraciones o efectos de producto.
+
+- Nodo: identidad por epoch y hash SPKI declarado, revocación lógica. Inventario, dominios, dispositivos y sello atómicos. Dominio compartido cuenta una vez por identidad; measured declarado no demuestra capacidad real. Latest sellado y epoch vivo, sin fallback. No TTL adicional inventado.
+- Reserva: metadata contra dominio/epoch/inventario exactos, capacidad disponible descontando reservas no liberadas. Expiry y revocación no liberan. Cambiar inventario/epoch bloquea nuevas reservas mientras queden antiguas. Release exacta con hash declarado y cese verificado por host; sin prueba física ni launch.
+- DAG: presupuesto exacto run/session/workspace head al alta; append de lote con ordinal y token budget, edges a anteriores sellados, rollback integral. Cancelar sólo draft sin attempt. Recovery offline explícito bajo lease antes de admisión, estados reservados/running/cancel_requested a unknown sin release; expiración de drafts acotada. No attempt API ni aceptación de resultados. Lectura de estado no equivale a readiness.
+- Memoria: revisión de consentimiento por actor declarado, no autenticado. Append con consentimiento vigente y precondición de versión, CAS exacto; revocar oculta anteriores y reactivar no los resucita. TTL sólo en lecturas, decisión no expira. Tombstone explícito incluso pinned, historia retenida; no borrado físico.
+- Límites defensivos 128 por colección/batch y páginas 64. No auth, red, ejecución, semantic retrieval ni efectos físicos. F00/F01/F15/F18/F19/F21 abiertas. A1–A5 intactas.

@@ -1,0 +1,3 @@
+# Validación — 0.0.83 / F04b–F19a–F19c
+
+Desarrollo sin ejecución. v38 añade journal de plan, blobs, chunks y final local, dedup, fuente verificada, staging CAS, reanudación, cancelación y copia aislada verificada. Cuatro tests nuevos escritos (tres contratos y rollback); fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias. Inventario estático: 113 tablas, 38 migraciones. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f04-f19-workspace-receive/validation-0.0.82.md. Ver ADR-085.

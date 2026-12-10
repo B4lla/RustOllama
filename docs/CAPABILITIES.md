@@ -1,9 +1,44 @@
-# Matriz de capacidades · F01 ventanas persistentes de mantenimiento/0.0.51
+# Matriz de capacidades · cuotas CAS, retención y huérfanos/0.0.87
 
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Review scheduler v16 | Ventanas, propuestas missed, wakeup, cierre exacto y preflight local CAS | Dos tests escritos; no timer, RRULE, grants ni dispatch |
+| Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
+| Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |
+| Question Broker v17 | Alta, respuestas versionadas, idempotencia exacta, cancelación, expiry y páginas | 3 pruebas Rust escritas; sin payload validado ni reanudación |
+| Skills físicos | SKILL.md exacto CAS/revisión, selección de sesión, verificación y relectura, perfil plano estricto | Tests escritos; sin parser YAML completo, bundle, grants ni ejecución |
+| Delegation workflow v35 | Gates de preguntas exactos, resume explícito, fingerprint v2, planner intra-run y cancelación conservadora | Cuatro tests escritos; sin auth, suspensión real, integración F16 ni runtime |
+| Delegation inputs/context v34 | Fingerprint de dependencias, recibo atómico, relectura CAS en inicio/resultado, contexto local-only con lineage y stale guard | Contratos Rust y rollback escritos; sin auth, runtime, síntesis ni envío externo |
+| Delegation fan-in | Dependencias directas aceptadas, orden DAG, límites y revalidación CAS | Test escrito; uso declarado, no tokenizer |
+| Delegation placement v33 | Evaluación DAG, elección remote-first, lease/attempt/event atómicos, lifecycle/review, resultado CAS | Tres tests escritos; solo read-only, no worker, ejecución, autenticación ni patch apply |
+| Connector call v32 | Argumentos perfil v1, binding exacto, declaración de aprobación, reserva única offline y recovery unknown | Tres tests escritos; no actor autenticado, dialecto completo, grant ni ejecución |
+| Connector schema v31 | Binding inmutable catalog/tool/account/scope, CAS, retención, load toolset, guard JSON | Tests escritos; sin dialecto/args, MCP/OAuth, permisos ni dispatch |
+| Ranked retrieval físico | BM25 por allowlist, preflight, coordenadas y hash exactos, revalidación y materialización acotada | Tres tests escritos; sin FTS persistente, embeddings, tokenizer, grants ni evaluación |
+| Context toolset | Exposición sesión/catálogo/epoch/activation exactos, always/on-demand, fingerprint, schemas hash/JSON/límites | Un test escrito; sin credenciales, permiso, schema semantics, transporte ni dispatch |
+| Compaction policy v30 | Override sesión/binding, threshold input, reserva y recovery unknown, evidencia y mínimo de reducción | Cuatro tests escritos; sin control provider, lease, scheduler o reloj autenticado |
+| Context payload / compactación Rust | Import texto CAS/SQL, orden/bytes/hash exactos, límites y recheck de scope/workspace/adjuntos, contraste de receipt, sustitución contigua history | Cinco pruebas nuevas escritas; sin tokenizer/render, grants, dispatch ni verificación retroactiva |
+| Context attachment v29 | Lineage exacto de chunk, CAS, latest sealed, estado histórico y bloqueo de stale/revoked | Cuatro tests escritos; sin prompt, export, herencia ni auth |
+| Snapshot de workspace / índice v28 | Binding inmutable, inventario vigente, invalidación aun con hash igual, API de lectura de adjunto y policy hash v2 | Cuatro tests escritos; sin acceso autenticado, FTS ni caché de producto |
+| Retención GGUF v27 | Vínculo exacto e inmutable, FK/trigger, import/verify y adopción legacy explícita | Tres tests escritos; no validación tensor/runtime ni autorización |
+| CAS metadata v14 | Alta atómica, dedup, pin, lease, tombstone e inventario por scope | Pruebas escritas; metadata-only no acredita bytes |
+| CAS físico integrado | Import privado exacto, hash/tamaño, publicación no-clobber, referencia scoped, lectura pequeña y auditoría | Sin auth, runtime, backup cifrado ni Windows ACL validada |
+| Cuotas/retención CAS v41 | Quota global/exact scope, pico físico/free margin, tombstone receipts, selección manual, dry-run y journal GC de nunca registrados | Ocho tests escritos, no ejecutados; sin tracked GC, staging cleanup, backups cifrados ni validación física |
+| Revisiones v15 | Modelos, tags versionados y workspace con cabeza/época exacta | Pruebas escritas; no import, checkout ni merge |
+| Autoridad tool v18 | Políticas selladas, intent/review exacto, decisiones declaradas, retirada y recuperación offline, auditoría | 4 pruebas Rust escritas; sin auth, grant, consumo efectivo ni dispatch |
+| Context ledger v19 | Items CAS, lineage, revisión/recibo, compact/undo declarados, rollback y observaciones | Pruebas escritas; sin tokenizer ni compactación efectiva |
+| Retrieval v20 | Adjuntos/derivados, fuente sellada/rangos, revocación y páginas exactas | Pruebas escritas; sin extracción, FTS, cache ni grant |
+| Extensiones y conectores v21 | Instalación declarada, revisión/activación/retiro, selección skill, epoch, catálogo sellado y exposición | Pruebas escritas; sin instalación física, OAuth, permisos o ejecución MCP |
+| Proveedores v22 | Cuenta/epoch, capabilities, binding thread/turn y uso observado | Pruebas escritas; sin login, API facturable ni autenticidad de receipts |
+| Nodos y recursos v23 | Epoch, inventario sellado, dominio compartido, reserva/release lógica y páginas | Pruebas escritas; sin pairing, medición ni fencing físico |
+| Delegación y memoria v24 | Presupuesto, DAG/edges/sellos, cancelación y recovery, consentimiento y memoria con TTL/tombstone | Pruebas escritas; sin dispatch, review, consentimiento autenticado ni retrieval semántico |
+| Workspace receive v38 | Plan y journal CAS por chunks, dedup, reuso verificado, resume y materialización privada con hash final | Cuatro tests escritos, no ejecutados; sin red, bootstrap, grants, runner, GC ni compatibilidad medida |
+| Workspace manifest v36 | Publicación atómica de refs CAS físicas/raíz, retención, delta dedup y review overlay file-level | Tres contratos y rollback escritos junto con test preflight; sin watcher, transporte, apply ni grants |
+| Test input review | Snapshot fijado, perfil CAS local, receipt remoto declarado, pinned digest y stale | Sin prueba remota ni auth |
+| Managed test lifecycle v37 | Reserva, start revalidado, cancel/unknown, recuperación key, stop dual y resultado CAS/stale | Cuatro tests escritos, no ejecutados; sin runner, transporte ni cese físico |
+| Sync y patches v25 | Raíces/delta, snapshots, receipts declarados, bundle/review y estado histórico de aplicación | Pruebas escritas; sin transferencia física, grants ni apply |
+| Test jobs v26 | Perfil/job, idempotencia, cancelación, recovery y lectura de resultados | Pruebas escritas; sin runner, admission, attempt o result writer |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Manifests revisados; Rust sin ejecutar |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Tests escritos, sin ejecutar; no benchmark |
@@ -18,10 +53,13 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Comparación de journals de restore | Inventarios completos acotados, prefijo exacto, cuarentena determinista y baseline legacy; integridad/allowlist en misma transacción por DB | 3 tests nuevos y 1 ampliado, sin ejecutar; sin linaje autenticado, fusión o autorización |
 | Logs operativos locales | Linux serve-ipc, JSONL de eventos fijos, slots privados, rotación y expiración bajo lease; sin contenido ni auditoría | 4 comprobaciones independientes PASS; 7 tests Rust escritos, no ejecutados; Windows/disco/crash pendientes |
 | Diagnóstico de almacenamiento | Linux offline, rutas privadas, metadatos de estado, espacio, clasificación de montaje y candidato no autorizado | 4 comprobaciones independientes PASS; 6 tests Rust escritos, sin ejecutar; localidad física, Windows y A4 pendientes |
-| Inventario SQLite de backup | Preflight read-only bajo lease, recuentos/bytes lógicos y allowlist de objetos/columnas v1–v12 integrada en guard de fixtures; CAS unknown | 3 tests nuevos y smoke ampliado, no ejecutados; cifrado/vault/CAS pendientes |
+| Inventario SQLite de backup | Preflight read-only bajo lease, recuentos/bytes lógicos y allowlist de objetos/columnas v1–v41 integrada en guard de fixtures; CAS unknown | 3 tests nuevos y smoke ampliado, no ejecutados; cifrado/vault/CAS pendientes |
 | Verificación de fuente / publicación | SHA-256 streaming antes/después, leases en ambos directorios, cierre de origen antes de publicar; sync padre Linux con error de durabilidad incierta | 2 tests nuevos y 1 ampliado, sin ejecutar; sin autenticidad, Windows fsync, cuotas ni evidencia de crash |
 | Handshake de worker fijo | Confirmaciones exactas, S para abrir, R para recuperar/claim, deadline común, stdout acotado y señal durante espera | 1 test de subproceso nuevo, no ejecutado; sin identidad app, scheduler ni aislamiento OS |
 | Scheduler de mantenimiento fijo | SQLite v12, ventana UTC inmutable, selección/claim, cancelación de vencidos y timer supervisado opt-in de una espera; guard de backup/restore/audit | 4 pruebas Rust y 3 SQL nuevas escritas, no ejecutadas; sin recurrencias, auth, servicio residente ni scheduler de agentes |
+| Cadena SQL transversal | 33 migraciones, 100 tablas totales; 28 nuevas v23–26, inventario y guard de restore | DDL, 5 tests SQL + 2 Rust nuevos escritos, no ejecutados; productores de producto ausentes |
+| Motivo de cancelación de mantenimiento fijo | SQLite v13, operador/vencimiento/cuarentena, histórico desconocido, CLI y comparación en auditoría | 2 pruebas nuevas y regresiones ampliadas, no ejecutadas; sin autenticidad ni scheduler de agentes |
+| Inventario temporal de cola fija | Snapshot de lectura con partición y candidato condicionado; CLI offline; supervisor usa snapshot para resumen y drenaje antes del timer | 3 tests escritos (uno de subproceso), no ejecutados; sin auth, recurrencia ni scheduler de producto |
 | Staging de backup/restore | Directorio temporal propio, permisos privados antes de escribir, rechazo de compañeros SQLite, publicación create-only | 2 tests escritos, no ejecutados; estabilidad observacional y fsync padre Linux añadidos; autenticación, evidencia y recuperación de staging pendientes |
 | Propiedad de almacenamiento Linux | UID kernel, ancestros, archivos y lease verificada por handle/nombre, sin ACL Windows | 2 tests escritos, no ejecutados; ACL, TOCTOU, namespaces y multiusuario pendientes |
 | Rotación de backups D17 | Vista previa acotada 7 diarios/4 semanales UTC, sin filesystem ni autorización de borrado | 3 tests escritos, no ejecutados; inventario autenticado y rotación real pendientes |
@@ -71,13 +109,23 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Programación / automatizaciones | Contrato puro de ocurrencias, leases y recuperación; experimento SQL aislado | 13 tests Rust escritos; SQLite independiente PASS; sin TZDB, daemon, ejecución, persistencia integrada ni notificaciones |
 | Marketplace / preferencias | Contrato offline de conectores, ajuste por evidencia y formato tipado tema/idioma | 17 tests escritos; no Rust, UI, OAuth, MCP, instalación real ni importación persistente |
 | Node Agent | Diagnóstico local one-shot, CPU y cgroup v2 visible, contrato de lease puro | 12 tests Rust escritos; observación Python independiente; sin Windows real, aceleradores, supervisor OS ni instalación |
-| Plano de control / rutas | Registro y contratos en memoria; sin transporte ni auth | 14 tests escritos, no ejecutados; sin pairing físico, mTLS ni telemetría real |
+| Credential Broker v40 | Git PR read, provider subscription y connector read; grants exactos por intento, cuenta, política y canal, claim/revoke/reconcile y guard de release | Cinco tests escritos, no ejecutados; sin vault, autenticación, adapter, proxy ni efecto externo |
+| Identidad/grants workspace v39 | Pairing review durable, rotation epoch, grant exacto por snapshot/job/plan/node/channel, claims con presupuesto, CAS wrappers y reconciliación/revoke | Seis tests escritos, no ejecutados; identidad y aprobación declaradas, sin PKI/mTLS/vault/credential proxy |
+| Plano de control / rutas | Registro y contratos en memoria, objective Workspace y claim exclusivo de lease por canal | Sin pairing físico, mTLS ni telemetría real |
+| Protocolo workspace v1.0 | Protobuf offline, negociación, fences y secuencias, offer/need/ACK/cancel/finish, slots y manifest SHA-256, descriptor CAS | 7 tests IPC/persistence escritos; sin gRPC, auth, bootstrap remoto ni red |
+| Adapter workspace Node Agent | Canal limitado al lease, crédito scoped, freeze ante pérdida de ruta, cleanup explícito | 2 tests escritos, no ejecutados; sin cese físico, runner ni crash recovery |
 | Inferencia distribuida / RPC | Contrato offline de evidencia de placement, tráfico y comparaciones; sin RPC activo | 15 tests escritos, oráculo aritmético sintético; sin Rust, inferencia física, cache ni calidad validada |
 | Benchmark y planificación / memoria | Ranking offline de recibos y ledger de pools; sin I/O | 16 tests Rust escritos, no ejecutados; oráculo sintético; sin matriz física, persistencia, scheduler ni reservas reales |
-| Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
+| Transporte avanzado / optimizaciones | Contratos offline de medición comparativa, créditos scoped y cola con control/data independiente, prioridad bulk y cleanup | 4 tests nuevos escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
 | Sync distribuido / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+0.0.66: 0.0.66 F09: adjuntos y derivados físicos, validación UTF-8, chunks por líneas, hashes reales, lectura scoped, revocación y hash vigente de workspace. Dos pruebas escritas, no ejecutadas; ADR-068.
+Pendiente: validación tensor/runtime, adopción explícita de revisiones legacy (v27 protege nuevos vínculos), migración del laboratorio GGUF, MIME real/OCR/FTS/embeddings, auth, streaming grande, GC y backup cifrado. Index ligado al hash de manifest, no epoch distinto con hash igual; raw CAS trusted host no aplica revocación del adjunto. Dependencia local ai-gguf-format, ninguna externa nueva; lockfile pendiente.
+
+0.0.67 F05: políticas canónicas por scope/revisión, evaluación conservadora por sesión y restricciones ancestro, deny por defecto, ask mínimo para acciones no-read, hash efectivo con ancestry/action/target/workspace manifest, review preflight de intención exacta, aprobación declarada/TTL/terminal/stale. 3 pruebas Rust escritas, no ejecutadas; ADR-069.
+Decisiones conservadoras provisionales: allow ancestro no concede permiso, sesión necesita regla explícita; incluso allow de lectura exige review durable antes de futuro dispatch. Legacy hash no verificable falla cerrado. Conectores excluidos de este camino (falta binding exacto catalog/account/exposure), hash de workspace no distingue epoch con contenido igual. No autenticación de actor, canonical args/schema/target reales, reloj fiable, grant consumible, dispatch ni sandbox. Nueva arista local ai-tool-broker, lockfile pendiente; ninguna dependencia externa nueva.

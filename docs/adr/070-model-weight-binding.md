@@ -1,0 +1,9 @@
+# ADR-070 — Retención exacta de pesos GGUF
+
+Estado: implementación offline escrita, aceptación pendiente. F03/D27/D28.
+
+El manifest v1 contiene el ID, hash y tamaño de los pesos, pero hasta v26 no existía FK desde la revisión a esa referencia. El pin es mutable y no es una garantía de retención. v27 añade model_weight_binding con referencia a la revisión y a la identidad CAS global exacta (owner/scope/namespace/ID/hash), tamaño contrastado y fecha; nacimiento y retención protegidos por triggers e inventario. No se borra ni modifica el vínculo. Unpin sigue siendo una preferencia; un tombstone queda bloqueado mientras el vínculo exista, incluso con foreign_keys desactivado. La revisión y sus pesos se conservan aunque el tag se retire.
+
+Import nuevo registra ambas referencias, revisión y vínculo en una transacción SQL. El archivo publicado puede quedar huérfano si la transacción falla; no se elimina en rollback. Verificación y tags verificados requieren vínculo concordante y hash físico completo. No se deduce automáticamente un vínculo de filas antiguas o manifests arbitrarios. bind_legacy_gguf_weights requiere seleccionar el digest exacto del manifest, comparar metadata GGUF de los pesos y rehash del mismo handle antes de insertar, bajo el lease de Instance. Un retry exacto revalida bytes. La comprobación de prefijo no valida tensores ni compatibilidad; no hay autorización ni apertura de un handle runtime.
+
+Las revisiones declaradas sin vínculo siguen visibles en inventario metadata-only, pero la vía verificada falla cerrado. No se inventan refs para pesos perdidos o manifests incompatibles. El guard SQLite-only continúa bloqueando datos CAS y la nueva tabla. Falta política autenticada de adopción, protección frente a filesystem hostil del mismo UID, GC, cifrado, restore y pruebas reales.

@@ -1,6 +1,6 @@
 //! Offline two-instance comparison. Labels and UID equality are not proof of
 //! common lineage. Results never authorize restore or publication.
-use crate::{CheckJob, CheckJobState, Instance, Result, StoreError, maintenance::decode_job, storage::integrity_on};
+use crate::{CheckCancelReason, CheckJob, CheckJobState, Instance, Result, StoreError, maintenance::decode_job, storage::integrity_on};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Laboratory ceiling; reject rather than silently truncate either inventory.
@@ -82,7 +82,9 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
     crate::backup_inventory::verify_inventory(&mut tx, schema).await?;
     // Until authenticated schedule reconciliation exists, refuse to claim agreement.
     let schedules: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_window)").fetch_one(&mut *tx).await?;
-    if schedules != 0 { return Err(StoreError::RestoreAuditUnavailable); }
+    if schedules != 0 || crate::backup_inventory::new_metadata_present_on(&mut tx, schema).await? {
+        return Err(StoreError::RestoreAuditUnavailable);
+    }
     let binding: (i64, String) = sqlx::query_as("SELECT linux_uid,owner_id FROM local_owner WHERE singleton=1")
         .fetch_optional(&mut *tx).await?.ok_or(StoreError::RestoreAuditUnavailable)?;
     if u32::try_from(binding.0).is_err() || !label(&binding.1) { return Err(StoreError::Integrity); }
@@ -111,13 +113,14 @@ async fn inventory(instance: &mut Instance) -> Result<Inventory> {
         owner != &binding.1 || !(0..=3).contains(kind) || !label(id)
         || !matches!((key.as_str(),value.as_str()), ("theme","system" | "light" | "dark") | ("language","en" | "es"))
     }) { return Err(StoreError::Integrity); }
-    let job_rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/restore_job_inventory.sql"))
+    let job_rows: Vec<(String, String, i64, i64, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT job_id,state,created_ms,updated_ms,started_ms,cancel_reason FROM maintenance_job ORDER BY job_id LIMIT ?")
         .bind(limit).fetch_all(&mut *tx).await?;
     if job_rows.len() > MAX_RESTORE_AUDIT_ROWS { return Err(StoreError::RestoreAuditUnavailable); }
     let mut jobs = BTreeMap::new();
-    for (id, state, created, updated, started) in job_rows {
+    for (id, state, created, updated, started, reason) in job_rows {
         if ai_domain::JobId::parse(&id).is_err() { return Err(StoreError::Integrity); }
-        if jobs.insert(id, decode_job(&state, created, updated, started)?).is_some() { return Err(StoreError::Integrity); }
+        if jobs.insert(id, decode_job(&state, created, updated, started, reason.as_deref())?).is_some() { return Err(StoreError::Integrity); }
     }
     let run_rows: Vec<RunRow> = sqlx::query_as(include_str!("../queries/restore_run_inventory.sql"))
         .bind(limit).fetch_all(&mut *tx).await?;
@@ -185,15 +188,19 @@ fn terminal(job: &CheckJob) -> bool {
 /// Compare terminal projections only. A matching quarantine transition is
 /// expected when the authority still records that exact pending projection.
 /// This is conservative metadata agreement, never proof of common lineage.
+fn expected_job_quarantine(old: &CheckJob, new: &CheckJob) -> bool {
+    matches!((old.state, new.state, new.cancel_reason),
+        (CheckJobState::Queued, CheckJobState::Cancelled, Some(CheckCancelReason::RestoreQuarantine))
+        | (CheckJobState::Running, CheckJobState::Unknown, None))
+        && old.created_ms == new.created_ms && old.updated_ms == new.updated_ms && old.started_ms == new.started_ms
+}
 fn job_terminal_mismatches(current: &BTreeMap<String, CheckJob>, candidate: &BTreeMap<String, CheckJob>) -> usize {
     let ids: BTreeSet<_> = current.keys().chain(candidate.keys()).collect();
     ids.into_iter().filter(|id| {
         match (current.get(*id), candidate.get(*id)) {
             (Some(a), Some(b)) if terminal(a) => a != b,
             (Some(a), Some(b)) if terminal(b) => {
-                let expected = matches!((a.state,b.state),
-                    (CheckJobState::Queued,CheckJobState::Cancelled) | (CheckJobState::Running,CheckJobState::Unknown));
-                !expected || a.created_ms != b.created_ms || a.updated_ms != b.updated_ms || a.started_ms != b.started_ms
+                !expected_job_quarantine(a,b)
             }
             (Some(a), None) => terminal(a),
             (None, Some(b)) => terminal(b),
@@ -232,9 +239,7 @@ fn job_history_mismatches(current: &Inventory, candidate: &Inventory) -> usize {
         let (Some(a), Some(b), Some(old), Some(new)) = (current.job_history.get(*id),
             candidate.job_history.get(*id), current.jobs.get(*id), candidate.jobs.get(*id)) else { return true; };
         if a == b { return old != new; }
-        if !matches!((old.state,new.state), (CheckJobState::Queued,CheckJobState::Cancelled) | (CheckJobState::Running,CheckJobState::Unknown))
-            || old.created_ms != new.created_ms || old.updated_ms != new.updated_ms || old.started_ms != new.started_ms
-            || b.len() != a.len() + 1 || !b.starts_with(a) { return true; }
+        if !expected_job_quarantine(old,new) || b.len() != a.len() + 1 || !b.starts_with(a) { return true; }
         let seq = i64::try_from(b.len()).ok();
         !b.last().is_some_and(|(n,source,state,time,started)| {
             Some(*n) == seq && source == "transition" && state == new.state.as_str()

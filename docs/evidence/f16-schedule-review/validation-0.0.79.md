@@ -1,0 +1,3 @@
+# Validación — 0.0.79 / F06c–F15d–F15a
+
+Desarrollo sin ejecución. v35 gates, resume y cancelación del DAG, fingerprint v2, planner offline. Cuatro tests nuevos escritos (tres contratos y rollback), fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias. Se corrigió expectativa antigua del recuento de tablas del inventario (102 en v34 según allowlist, 105 en v35). Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f06-f15-question-workflow/validation-0.0.78.md. Ver ADR-081.

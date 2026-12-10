@@ -1,0 +1,3 @@
+# Validación — 0.0.75 / F05–F06–F17a
+
+Desarrollo sin ejecución por la restricción vigente. Perfil de validación de argumentos, v32 binding de connector call, declaración/revisión y reserva única offline con recheck, recuperación unknown. Dos tests de contrato y uno de rollback de migración escritos, no ejecutados. Matriz legacy v1–31, inventario, manifiesto y fixtures actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Sin nuevas dependencias. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f05-f17-connector-review/validation-0.0.74.md. Ver ADR-077 y closure.md.

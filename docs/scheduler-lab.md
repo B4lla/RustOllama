@@ -11,6 +11,10 @@
 - Timeout o cancelación no demuestran fin; lease vencida o recuperación pone activos en Unknown. Mantener slot hasta reconciliar con identidad exacta y confirmación de liberación. Resultado incierto no se reintenta. Los estados de ocurrencias permanecen hasta descartar la instancia: no hay persistencia ni recarga del horizonte en Rust.
 - El tiempo usado es UTC ms suministrado por host. Un retroceso detectado bloquea nuevos despachos hasta recuperar la marca previa; no reemplaza reloj monotónico ni comprueba autenticidad de fechas. El host debe cancelar/limitar ejecución real aun si el reloj de pared retrocede.
 
+## Migración integrada (0.0.54, sólo DDL)
+
+La migración `0016_scheduler_metadata.sql` establece jobs, revisiones, ocurrencias, intentos y referencias de grant en la cadena SQLite común. No sustituye aún la máquina Rust ni activa dispatch. El experimento siguiente sigue siendo independiente y no se importa automáticamente. Ver ADR-056 y el inventario de persistencia.
+
 ## Experimento SQL independiente
 
 `crates/persistence/labs/f16/occurrences.sql` crea tabla STRICT, clave primaria scope/job/fecha, índices parciales de ocupación y vencimiento. `scripts/validation/f16_sql_contract.py` usa base temporal WAL, dos conexiones y consultas parametrizadas: demuestra claim condicional, conflicto de escritor, fencing de intento, aislamiento de clave, persistencia al cerrar/reabrir, recuperación Unknown y no replay de terminales. No integra SQLx, no implementa el estado completo Rust, no demuestra recuperación de proceso abrupta ni exactly-once de efectos externos. `scope_id` es una referencia canónica suministrada por host; su codificación queda pendiente. No ejecutar el SQL en DB de producto.

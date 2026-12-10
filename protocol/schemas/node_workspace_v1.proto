@@ -1,0 +1,27 @@
+syntax = "proto3";
+package rustai.node.workspace.v1;
+// Offline wire profile. Negotiation and fences do not authenticate a peer.
+message Hello {
+  uint32 major = 1; uint32 minor = 2; uint64 capabilities = 3;
+  uint32 control_bytes = 4; uint32 chunk_bytes = 5; uint32 manifest_bytes = 6;
+  uint32 slots = 7; uint64 transfer_bytes = 8;
+}
+message Fence {
+  bytes channel = 1; uint64 epoch = 2; uint64 generation = 3;
+  bytes grant_digest = 4; bytes plan = 5; uint64 sequence = 6;
+}
+message Offer {
+  bytes manifest = 1; uint32 manifest_bytes = 2; uint64 logical_bytes = 3;
+  uint64 payload_bytes = 4; uint32 file_slots = 5;
+}
+message Slot { uint32 ordinal = 1; uint32 index = 2; }
+message Need { repeated Slot slots = 1; }
+message Ack { Slot slot = 1; bytes hash = 2; }
+message Cancel { uint32 reason = 1; }
+message Finish { bytes manifest = 1; bytes receipt = 2; }
+message Heartbeat {}
+message Control {
+  Fence fence = 1;
+  oneof body { Offer offer = 2; Need need = 3; Ack ack = 4; Cancel cancel = 5; Finish finish = 6; Heartbeat heartbeat = 7; }
+}
+message Data { Fence fence = 1; Slot slot = 2; bytes hash = 3; bytes payload = 4; }

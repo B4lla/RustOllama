@@ -1,0 +1,3 @@
+# Validación — 0.0.76 / F15–F15a–F19b
+
+Desarrollo sin ejecución por la restricción vigente. v33 binding de placement, planner offline de candidatos declarados, reserva única, lifecycle y resultados físicos revisados. Dos tests de contrato y uno de rollback de migración escritos, no ejecutados. Matriz legacy v1–32, inventario, manifiesto y fixtures actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, format ni clippy. Revisión estática parcial, no aceptación de producto. Sin nuevas dependencias. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f15-f19-delegation-admission/validation-0.0.75.md. Ver ADR-078 y closure.md.

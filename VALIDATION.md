@@ -1,12 +1,11 @@
-# Validación — 0.0.51 / F01 ventanas persistentes
+# Validación — 0.0.87 / F01–F03–F09
 
-**Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
+Desarrollo sin ejecución. v41 añade cuotas y recibos, preflight físico, candidatos de retención y protocolo de GC manual limitado a huérfanos nunca registrados, con recuperación de intentos inciertos. Ocho tests nuevos escritos (siete contratos y rollback); fixtures y matriz legacy actualizados. Ninguna ejecución de Rust, SQLite, Python, CI, fmt, clippy o build; revisión estática parcial, no aceptación. Sin nuevas dependencias (fs2 existente). Inventario estático: 129 tablas, 41 migraciones, cinco tablas/tres views/un índice/22 triggers nuevos. Lockfile, SHA256SUMS y reconciliación PR #2/#4 pendientes. Evidencia anterior conservada en docs/evidence/f03-cas-quota-retention/validation-0.0.86.md. Ver ADR-089.
 
-| Bloque | Evidencia actual |
-|---|---|
-| Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |
-| Supervisor con timer | 1 prueba de subproceso nueva; no ejecutada |
-| Migraciones/compatibilidad | Matriz legacy ampliada a v11, fixtures de esquema/manifiesto/inventario actualizados; no ejecutados |
-| Entrega | Git local, diff, manifiesto SHA-256 |
+## Incremento F01: cola y reloj reconciliados
 
-La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+Base: `fa440f9b269545e2cdca64b42f0c46f78327d5f7` (0.0.87/v41). Ocho pruebas escritas; Rust y CI no ejecutados. Para el alcance, los casos y los comandos, ver `docs/evidence/f01-maintenance-reconciliation/closure.md`. El manifiesto se actualiza sólo para archivos del incremento; la comprobación global del árbol sigue pendiente.
+
+## F01: recuperación exacta del check fijo
+
+`python3 scripts/validation/f01_exact_check_recovery.py -v`: 5/5 sobre SQLite 3.53.1 en memoria. Tres pruebas Rust escritas, no ejecutadas. Sin cambios de migraciones ni dependencias. Ver `docs/evidence/f01-exact-recovery/closure.md`.
