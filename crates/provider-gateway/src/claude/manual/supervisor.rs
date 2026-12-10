@@ -4,11 +4,16 @@
 use super::{AttemptId, Confirmation, End, EpochId, Error as GateError, Gate, Handoff,
     Phase, ProcessRef, ReleaseProof, Review, SpawnProof, Verified};
 use ai_domain::EvidenceId;
+use super::journal::{self, Journal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Gate(GateError), Backend, Isolation, Correlation, Busy, Clock, Uncertain }
+pub enum Error { Gate(GateError), Backend, Isolation, Correlation, Busy, Clock, Uncertain, Journal(journal::Error), RecoveryRequired }
 impl From<GateError> for Error {
     fn from(value: GateError) -> Self { Self::Gate(value) }
+}
+
+impl From<journal::Error> for Error {
+    fn from(value: journal::Error) -> Self { Self::Journal(value) }
 }
 
 /// Explicit host proof of terminal properties. In particular a generic PTY
@@ -25,7 +30,7 @@ pub struct Isolation {
     pub evidence: EvidenceId,
 }
 impl Isolation {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.native_login_only && self.no_transcript_retention && self.no_model_input &&
             self.no_shell_or_headless && self.isolated_account_config && self.process_tree_contained &&
             ![&self.verified.official_binary, &self.verified.permitted_interactive_use,
@@ -76,6 +81,8 @@ pub struct Status {
     pub stop: Stop,
     pub direct_child_exited: bool,
     pub can_accept_human_input: bool,
+    pub durable: bool,
+    pub recovery_required: bool,
 }
 struct Active {
     preview: Preview,
@@ -92,18 +99,68 @@ pub struct Supervisor<H: Host> {
     preview: Option<Preview>,
     active: Option<Active>,
     last_now: u64,
+    journal: Option<Journal>,
+    recovery_required: bool,
+    storage_fault: bool,
 }
 impl<H: Host> Supervisor<H> {
     pub fn new(host: H, epoch: EpochId, now: u64) -> Self {
-        Self { gate: Gate::new(epoch, now), host, preview: None, active: None, last_now: now }
+        Self { gate: Gate::new(epoch, now), host, preview: None, active: None, last_now: now,
+            journal: None, recovery_required: false, storage_fault: false }
+    }
+    /// Durable constructor: existing reservation blocks admission; corrupt
+    /// marker fails closed. Keep the journal's exclusive lock for this worker.
+    pub fn durable(host: H, epoch: EpochId, now: u64, journal: Journal) -> Result<Self, Error> {
+        let recovery_required = journal.pending()?;
+        let mut s = Self::new(host, epoch, now);
+        s.journal = Some(journal);
+        s.recovery_required = recovery_required;
+        Ok(s)
+    }
+    fn admission_ready(&mut self) -> Result<(), Error> {
+        if self.recovery_required || self.storage_fault { return Err(Error::RecoveryRequired); }
+        if let Some(j) = &self.journal {
+            match j.pending() {
+                Ok(false) => {},
+                Ok(true) => { self.recovery_required = true; return Err(Error::RecoveryRequired); }
+                Err(e) => { self.storage_fault = true; return Err(e.into()); }
+            }
+        }
+        Ok(())
+    }
+    /// Retrieve original review from authenticated durable host storage.
+    /// Independently observe physical release; no spawn, adoption or replay.
+    pub fn recover(&mut self, review: &Review, now: u64) -> Result<(), Error> {
+        self.clock(now)?;
+        if self.active.is_some() || self.preview.is_some() || self.storage_fault ||
+            !self.recovery_required { return Err(Error::RecoveryRequired); }
+        let j = self.journal.as_ref().ok_or(Error::RecoveryRequired)?;
+        if !j.matches_review(review)? { return Err(Error::Correlation); }
+        let proof = match self.host.observe(review) {
+            Ok(Observation::Released(proof)) => proof,
+            _ => return Err(Error::Uncertain),
+        };
+        if &proof.review != review || proof.reconciliation.is_none() ||
+            proof.reconciliation.as_ref() == Some(&proof.evidence) {
+            return Err(Error::Correlation);
+        }
+        let j = self.journal.as_mut().ok_or(Error::RecoveryRequired)?;
+        if let Err(e) = j.clear_after_release(&proof) {
+            self.storage_fault = true;
+            return Err(e.into());
+        }
+        self.recovery_required = false;
+        Ok(())
     }
     pub fn status(&self) -> Status {
-        let phase = self.gate.phase();
+        let recovery_required = self.recovery_required || self.storage_fault;
+        let phase = if recovery_required { Phase::Uncertain } else { self.gate.phase() };
         let stop = self.active.as_ref().map_or(Stop::NotRequested, |a| a.stop);
         let direct_child_exited = self.active.as_ref().is_some_and(|a| a.direct_child_exited);
         Status { phase, stop, direct_child_exited,
             can_accept_human_input: phase == Phase::Interactive &&
-                stop == Stop::NotRequested && !direct_child_exited }
+                stop == Stop::NotRequested && !direct_child_exited,
+            durable: self.journal.is_some(), recovery_required }
     }
     fn quarantine(&mut self) {
         if let Some(a) = &self.active { let _ = self.gate.lost(&a.preview.review); }
@@ -121,6 +178,7 @@ impl<H: Host> Supervisor<H> {
         -> Result<Preview, Error> {
         self.clock(now)?;
         if self.active.is_some() { return Err(Error::Busy); }
+        self.admission_ready()?;
         if let Some(old) = self.preview.take() { self.gate.withdraw(&old.review)?; }
         let isolation = self.host.inspect(&verified).map_err(|_| Error::Backend)?;
         if !isolation.valid() || isolation.verified != verified { return Err(Error::Isolation); }
@@ -139,6 +197,7 @@ impl<H: Host> Supervisor<H> {
         -> Result<(), Error> {
         self.clock(now)?;
         if self.active.is_some() { return Err(Error::Busy); }
+        self.admission_ready()?;
         if self.preview.as_ref() != Some(preview) || confirmation == preview.isolation.evidence {
             return Err(Error::Correlation);
         }
@@ -149,6 +208,15 @@ impl<H: Host> Supervisor<H> {
         self.preview = None;
         self.active = Some(Active { preview: preview.clone(), process: None,
             stop: Stop::NotRequested, direct_child_exited: false });
+        // Consume confirmation, sync reservation, then permit native effect.
+        // On failed reserve, latch closed and never attempt backend launch.
+        if let Some(j) = &mut self.journal {
+            if let Err(e) = j.reserve(handoff.review()) {
+                self.storage_fault = true;
+                self.quarantine();
+                return Err(e.into());
+            }
+        }
         match self.host.launch(&handoff, &live) {
             Ok(Launch::Spawned(proof)) => {
                 if proof.review != preview.review { self.quarantine(); return Err(Error::Correlation); }
@@ -184,6 +252,12 @@ impl<H: Host> Supervisor<H> {
             return Err(e.into());
         }
         self.active = None;
+        if let Some(j) = &mut self.journal {
+            if let Err(e) = j.clear_after_release(proof) {
+                self.storage_fault = true;
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
     fn request_stop_inner(&mut self) -> Result<(), Error> {
@@ -208,6 +282,14 @@ impl<H: Host> Supervisor<H> {
         self.clock(now)?;
         let Some(a) = &self.active else { return Ok(self.status()); };
         let p = a.preview.clone();
+        if let Some(j) = &self.journal {
+            if !matches!(j.matches_review(&p.review), Ok(true)) {
+                self.storage_fault = true;
+                self.quarantine();
+                let _ = self.request_stop_inner();
+                return Err(Error::RecoveryRequired);
+            }
+        }
         if self.gate.phase() == Phase::Interactive {
             let inspection = self.host.inspect(&p.review.verified);
             let fresh = matches!(inspection, Ok(ref i) if i.valid() && i == &p.isolation);

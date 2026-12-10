@@ -294,3 +294,6 @@ pub mod supervisor;
 pub mod native;
 /// Cooperative crash-conservative reservation marker.
 pub mod journal;
+
+/// Native preflight composition without selecting a physical backend.
+pub mod host;

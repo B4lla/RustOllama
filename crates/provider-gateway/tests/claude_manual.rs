@@ -390,3 +390,168 @@ mod native_tests {
         assert_eq!(n::binary_sha256(&alias), Err(n::Error::Path));
     }
 }
+
+mod durable_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{journal as j, supervisor as sup, native as n, host as nh};
+    use std::{cell::RefCell, rc::Rc, fs, path::Path};
+    struct Shared {
+        launches: usize,
+        stops: usize,
+        observation: sup::Observation,
+        root: PathBuf,
+        contained: bool,
+    }
+    struct Backend(Rc<RefCell<Shared>>);
+    fn isolation(v: &Verified, contained: bool) -> sup::Isolation {
+        sup::Isolation { verified: v.clone(), native_login_only: true, no_transcript_retention: true,
+            no_model_input: true, no_shell_or_headless: true, isolated_account_config: true,
+            process_tree_contained: contained, evidence: evidence("isolation") }
+    }
+    impl sup::Host for Backend {
+        fn inspect(&mut self, v: &Verified) -> Result<sup::Isolation, sup::BackendError> {
+            Ok(isolation(v, self.0.borrow().contained))
+        }
+        fn launch(&mut self, h: &Handoff, _: &sup::Isolation) -> Result<sup::Launch, sup::BackendError> {
+            let mut s = self.0.borrow_mut();
+            assert!(s.root.join("claude-manual.pending").is_file());
+            s.launches += 1;
+            Ok(sup::Launch::Spawned(SpawnProof { review: h.review().clone(), process: process(),
+                observed_target: h.target().clone(), evidence: evidence("spawn") }))
+        }
+        fn observe(&mut self, _: &Review) -> Result<sup::Observation, sup::BackendError> {
+            Ok(self.0.borrow().observation.clone())
+        }
+        fn stop(&mut self, _: &Review, _: Option<&ProcessRef>) -> Result<(), sup::BackendError> {
+            self.0.borrow_mut().stops += 1; Ok(())
+        }
+    }
+    impl nh::Platform for Backend {
+        fn now_ms(&self) -> u64 { 3 }
+        fn attest(&mut self, _: &n::Prepared, v: &Verified) -> Result<sup::Isolation, sup::BackendError> {
+            sup::Host::inspect(self, v)
+        }
+        fn start(&mut self, p: &n::Prepared, h: &Handoff, i: &sup::Isolation) -> Result<sup::Launch, sup::BackendError> {
+            assert!(p.args().is_empty()); assert_eq!(p.target(), h.target());
+            sup::Host::launch(self, h, i)
+        }
+        fn observe(&mut self, r: &Review) -> Result<sup::Observation, sup::BackendError> { sup::Host::observe(self, r) }
+        fn stop(&mut self, r: &Review, p: Option<&ProcessRef>) -> Result<(), sup::BackendError> { sup::Host::stop(self, r, p) }
+    }
+    fn setup() -> (tempfile::TempDir, Rc<RefCell<Shared>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        (dir, Rc::new(RefCell::new(Shared { launches: 0, stops: 0,
+            observation: sup::Observation::Alive(process()), root, contained: true })))
+    }
+    fn durable(s: Rc<RefCell<Shared>>, epoch: &str) -> sup::Supervisor<Backend> {
+        let journal = j::Journal::open(&s.borrow().root).unwrap();
+        sup::Supervisor::durable(Backend(s), EpochId::parse(epoch).unwrap(), 1, journal).unwrap()
+    }
+    fn prepare<H: sup::Host>(s: &mut sup::Supervisor<H>, v: Verified) -> sup::Preview {
+        s.preview(AttemptId::parse("attempt").unwrap(), v, 20, 2).unwrap()
+    }
+    #[test]
+    fn reserve_precedes_effect_and_release_follows_tree_proof() {
+        let (_dir, h) = setup(); let mut s = durable(h.clone(), "epoch");
+        let p = prepare(&mut s, verified());
+        s.launch(&p, evidence("confirm"), 3).unwrap();
+        assert_eq!(h.borrow().launches, 1);
+        assert!(s.status().durable);
+        h.borrow_mut().observation = sup::Observation::DirectChildExited(process());
+        s.tick(4).unwrap();
+        assert!(h.borrow().root.join("claude-manual.pending").exists());
+        h.borrow_mut().observation = sup::Observation::Released(release(&p.review));
+        s.tick(5).unwrap();
+        assert!(!h.borrow().root.join("claude-manual.pending").exists());
+    }
+    #[test]
+    fn restart_requires_exact_release_and_reconciliation() {
+        let (_dir, h) = setup();
+        let p = { let mut s = durable(h.clone(), "epoch"); let p = prepare(&mut s, verified());
+            s.launch(&p, evidence("confirm"), 3).unwrap(); p };
+        let mut s = durable(h.clone(), "new-epoch");
+        assert!(s.status().recovery_required);
+        assert_eq!(s.preview(AttemptId::parse("new").unwrap(), verified(), 20, 2), Err(sup::Error::RecoveryRequired));
+        assert_eq!(s.recover(&p.review, 3), Err(sup::Error::Uncertain));
+        let mut wrong = p.review.clone(); wrong.serial += 1;
+        assert_eq!(s.recover(&wrong, 4), Err(sup::Error::Correlation));
+        h.borrow_mut().observation = sup::Observation::Released(release(&p.review));
+        assert_eq!(s.recover(&p.review, 5), Err(sup::Error::Correlation));
+        let mut proof = release(&p.review); proof.reconciliation = Some(evidence("recovery"));
+        h.borrow_mut().observation = sup::Observation::Released(proof);
+        s.recover(&p.review, 6).unwrap(); assert_eq!(s.status().phase, Phase::Idle);
+        assert_eq!(h.borrow().launches, 1);
+    }
+    #[test]
+    fn corrupt_marker_blocks_open() {
+        let (_dir, h) = setup();
+        fs::write(h.borrow().root.join("claude-manual.pending"), b"partial").unwrap();
+        let journal = j::Journal::open(&h.borrow().root).unwrap();
+        assert!(matches!(sup::Supervisor::durable(Backend(h.clone()), EpochId::parse("epoch").unwrap(), 1, journal),
+            Err(sup::Error::Journal(j::Error::Corrupt))));
+        assert_eq!(h.borrow().launches, 0);
+    }
+    #[test]
+    fn missing_marker_blocks_input_and_requests_stop() {
+        let (_dir, h) = setup(); let mut s = durable(h.clone(), "epoch");
+        let p = prepare(&mut s, verified()); s.launch(&p, evidence("confirm"), 3).unwrap();
+        fs::remove_file(h.borrow().root.join("claude-manual.pending")).unwrap();
+        assert_eq!(s.tick(4), Err(sup::Error::RecoveryRequired));
+        assert!(!s.status().can_accept_human_input); assert_eq!(h.borrow().stops, 1);
+    }
+    #[test]
+    fn marker_inserted_after_preview_prevents_effect() {
+        let (_dir, h) = setup(); let mut s = durable(h.clone(), "epoch");
+        let p = prepare(&mut s, verified());
+        fs::write(h.borrow().root.join("claude-manual.pending"), b"partial").unwrap();
+        assert!(s.launch(&p, evidence("confirm"), 3).is_err()); assert_eq!(h.borrow().launches, 0);
+    }
+    fn directory(root: &Path, name: &str) -> PathBuf {
+        let p = root.join(name); fs::create_dir(&p).unwrap(); fs::canonicalize(p).unwrap()
+    }
+    fn native_fixture(root: &Path) -> (Verified, n::Profiles) {
+        let exe = root.join(if cfg!(windows) { "fixture.exe" } else { "fixture" });
+        fs::write(&exe, b"fixture not executable code").unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap(); }
+        let exe = fs::canonicalize(exe).unwrap();
+        let cwd = directory(root, "workspace"); let home = directory(root, "profile");
+        let config = directory(&home, "config"); let temp = directory(&home, "temp");
+        let mut v = verified();
+        v.target = Target::new(exe.clone(), cwd, "fixture-release".into(), n::binary_sha256(&exe).unwrap(), [2;32]).unwrap();
+        let mut profiles = n::Profiles::new();
+        profiles.register(n::Profile::new(v.account.key.clone(), &home, &config, &temp).unwrap()).unwrap();
+        (v, profiles)
+    }
+    #[test]
+    fn preflight_and_platform_are_composed_with_durable_supervisor() {
+        let (_dir, h) = setup(); let (v, profiles) = native_fixture(&h.borrow().root);
+        let journal = j::Journal::open(&h.borrow().root).unwrap();
+        let host = nh::PreparedHost::new(Backend(h.clone()), profiles);
+        let mut s = sup::Supervisor::durable(host, EpochId::parse("epoch").unwrap(), 1, journal).unwrap();
+        let p = prepare(&mut s, v); s.launch(&p, evidence("confirm"), 3).unwrap();
+        assert_eq!(h.borrow().launches, 1);
+    }
+    #[test]
+    fn changed_binary_prevents_native_effect() {
+        let (_dir, h) = setup(); let (v, profiles) = native_fixture(&h.borrow().root);
+        let path = v.target.executable().to_owned();
+        let journal = j::Journal::open(&h.borrow().root).unwrap();
+        let host = nh::PreparedHost::new(Backend(h.clone()), profiles);
+        let mut s = sup::Supervisor::durable(host, EpochId::parse("epoch").unwrap(), 1, journal).unwrap();
+        let p = prepare(&mut s, v); fs::write(path, b"tampered").unwrap();
+        assert!(s.launch(&p, evidence("confirm"), 3).is_err()); assert_eq!(h.borrow().launches, 0);
+        assert!(!h.borrow().root.join("claude-manual.pending").exists());
+    }
+    #[test]
+    fn missing_containment_prevents_native_effect() {
+        let (_dir, h) = setup(); let (v, profiles) = native_fixture(&h.borrow().root);
+        h.borrow_mut().contained = false;
+        let journal = j::Journal::open(&h.borrow().root).unwrap();
+        let host = nh::PreparedHost::new(Backend(h.clone()), profiles);
+        let mut s = sup::Supervisor::durable(host, EpochId::parse("epoch").unwrap(), 1, journal).unwrap();
+        assert_eq!(s.preview(AttemptId::parse("attempt").unwrap(), v, 20, 2), Err(sup::Error::Isolation));
+        assert_eq!(h.borrow().launches, 0);
+    }
+}

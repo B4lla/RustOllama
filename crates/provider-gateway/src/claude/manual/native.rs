@@ -148,6 +148,7 @@ impl Prepared {
         }
         Ok(Self { target: verified.target.clone(), profile: profile.clone() })
     }
+    pub fn target(&self) -> &Target { &self.target }
     pub fn executable(&self) -> &Path { self.target.executable() }
     pub fn cwd(&self) -> &Path { self.target.workspace() }
     pub fn args(&self) -> &[&str] { &[] }

@@ -103,6 +103,14 @@ impl Journal {
             Err(_) => Err(Error::Io),
         }
     }
+    /// Compare persisted reservation with the exact review; not authentication.
+    pub fn matches_review(&self, review: &Review) -> Result<bool, Error> {
+        if !self.pending()? { return Ok(false); }
+        let mut bytes = Vec::new();
+        File::open(&self.marker).map_err(|_| Error::Io)?
+            .take((SIZE + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+        Ok(bytes == encode(review_digest(review)))
+    }
     /// Call AFTER consuming authenticated review and BEFORE native spawn.
     /// create_new prevents replacing an unresolved marker. Sync failure is
     /// uncertain: caller must not launch or remove the marker automatically.
@@ -121,8 +129,11 @@ impl Journal {
     /// authentication and tree/terminal absence are the host's responsibility.
     pub fn clear_after_release(&mut self, proof: &ReleaseProof) -> Result<(), Error> {
         if !self.pending()? { return Err(Error::Correlation); }
-        if !matches!((&proof.end, &proof.process), (End::NoSpawn, None) |
-            (End::ProcessTreeReleased, Some(_))) { return Err(Error::Correlation); }
+        match (&proof.end, &proof.process) {
+            (End::NoSpawn, None) => {},
+            (End::ProcessTreeReleased, Some(p)) if p.pid != 0 && p.start_identity != 0 => {},
+            _ => return Err(Error::Correlation),
+        }
         let digest = review_digest(&proof.review);
         if self.owned != Some(digest) && proof.reconciliation.is_none() {
             return Err(Error::Reconciliation);

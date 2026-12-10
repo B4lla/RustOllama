@@ -41,3 +41,6 @@ F14: supervisor host-side de terminal humana con aislamiento requerido, stop y r
 
 
 F14 preflight físico y reserva local: I/O escrito, sin spawn ni credenciales. Aislamiento OS real y conexión a supervisor pendientes. Ver docs/evidence/f14-claude-native-preflight/closure.md.
+
+
+F14 supervisor durable y PreparedHost compuestos; backend Platform y fuente durable de Review pendientes. Ver docs/evidence/f14-claude-durable-supervisor/closure.md.

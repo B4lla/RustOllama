@@ -296,3 +296,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 preflight físico: hash streaming, rutas y perfiles, allowlist de entorno sin secretos y reserva local con lock/marker; 8 tests escritos.
 - [ ] F14 preflight: validar ACL/TOCTOU/identidad OS, lockfile, durabilidad Windows, conectar Journal al supervisor y backend PTY/containment; prueba oficial de login/entitlement/gasto.
+
+
+- [x] F14 supervisor durable y PreparedHost: reserva previa a efecto, recovery sin replay, comprobación marker y composición preflight/Platform; 8 tests escritos.
+- [ ] F14 backend físico: fuente durable de Review, aislamiento de credenciales/terminal OS, containment, integración daemon/UI, autorización y gasto, optimización de hash, validación Windows/Linux.
