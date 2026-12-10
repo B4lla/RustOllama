@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Notificaciones F16 (laboratorio) | Proyección de historial SQLite con opt-in, conteos genéricos, prefijo fijo y cursor acotado | 3 Rust escritas, no ejecutadas; sin cursor durable de entrega, IPC ni OS |
 | Recuperación CAS F03/F19 (lab opt-in) | Inventario keyset de spent, revisión de destino exacto y verificado, reconciliación local confirmada con estado terminal distinto de ACK | 3 Rust escritas, no ejecutadas; ausencia/conflicto y fuente siguen inciertos; sin red ni replay |
 | Data plane CAS F03/F19 (lab opt-in) | mTLS TLS 1.3 + SPKI, grant exacto y ledger local one-shot, transferencia binaria/ACK y preflight CAS | 4 Rust escritas, no ejecutadas; sin listener, certificados, pairing, revocación distribuida ni prueba física |
 | Purga y recuperación de claves CAS (laboratorio) | Intent/receipt, purga explícita de archivados sin dependientes, cápsula AEAD de clave bajo wrapping key externa | 3 Rust escritas, no ejecutadas; CLI de purga conectada, sin revocación real ni borrado seguro, cápsulas UI/CLI pendiente |

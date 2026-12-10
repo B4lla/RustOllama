@@ -78,3 +78,5 @@ F03/F19 data plane CAS (ADR-086): 4 Rust escritas, no ejecutadas; TLS 1.3 mTLS/S
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Los incrementos hasta ADR-056 no añadían crates externos; ADR-057 añade dos dependencias opcionales, no resueltas ni compiladas.
 
 F03/F19 recuperación local de transferencias (ADR-087): 3 pruebas Rust escritas, no ejecutadas; inventario acotado, verificación física y revalidación del destino, estado terminal distinto de ACK. Sin migración, dependencia nueva, replay, red ni cierre de F03/F19. Ver `docs/evidence/f03-cas-transfer-recovery/closure.md`.
+
+F16 notificaciones (ADR-088): tres pruebas Rust escritas, no ejecutadas. `cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_notices`. Proyección de historial; sin entrega OS ni migración/dependencia nueva.

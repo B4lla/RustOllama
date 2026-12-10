@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
 mod archive;
+mod notices;
+pub use notices::{NoticeBatch, NoticeCount, MAX_NOTICE_GENERATIONS};
 pub use archive::{AdmissionLimits, ArchiveBoundary, ArchiveCursor, ArchivePage, ArchiveRecord, ArchiveVerifier, JournalUsage};
 
 const APPLICATION_ID: i64 = 0x52534c42;
