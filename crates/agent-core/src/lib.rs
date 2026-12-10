@@ -9,6 +9,7 @@ pub mod scheduler;
 pub mod resilience;
 pub mod session;
 pub mod journal;
+pub mod profiles;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
@@ -87,6 +88,7 @@ pub struct Harness {
     reconcile: bool,
     final_text: Option<String>,
     review: Option<resilience::ReviewState>,
+    profiles: Option<profiles::ProfileCatalog>,
 }
 impl Harness {
     pub fn new(run: RunId, scope: Scope, revision: Revision, limits: Limits,
@@ -97,9 +99,23 @@ impl Harness {
         Ok(Self { run, scope, limits, enabled, test_profiles, state: RunState::Queued,
             elapsed: 0, steps: 0, calls: 0, tokens: 0, usage_known: true, turn: None, pending: None,
             revision, repetitions: BTreeMap::new(), events: vec![Event { sequence: 1, elapsed_ms: 0, state: RunState::Queued, failure: None }],
-            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None, review: None })
+            records: Vec::new(), needs_tests: require_tests, tested_revision: None, reconcile: false, final_text: None, review: None, profiles: None })
     }
     pub fn state(&self) -> RunState { self.state }
+    /// Install once before prepare. Entries must be built from trusted,
+    /// canonical host configuration, never supplied by a model.
+    pub fn install_profiles(&mut self, catalog: profiles::ProfileCatalog) -> Result<(), Error> {
+        if self.state != RunState::Queued || self.profiles.is_some()
+            || catalog.iter().any(|entry| !self.enabled.contains(&entry.kind)) {
+            return Err(Error::Configuration);
+        }
+        self.profiles = Some(catalog);
+        Ok(())
+    }
+    pub fn pending_profile(&self) -> Option<&profiles::Profile> {
+        let call = &self.pending.as_ref()?.call;
+        self.profiles.as_ref()?.resolve(call.kind(), call.external_profile()?)
+    }
     pub fn events(&self) -> &[Event] { &self.events }
     pub fn records(&self) -> &[Record] { &self.records }
     pub fn confirmed_tokens(&self) -> u64 { self.tokens }
@@ -181,6 +197,15 @@ impl Harness {
                 if !self.enabled.contains(&call.kind()) || matches!(&call, ToolCall::Test(a) if !self.test_profiles.contains(&a.profile)) {
                     return Err(self.stop(Failure::InvalidTool(ToolError::Disabled)));
                 }
+                if call.kind().requires_review() && self.review.is_none() {
+                    return Err(self.stop(Failure::InvalidTool(ToolError::Disabled)));
+                }
+                let profile_fingerprint = if let Some(name) = call.external_profile() {
+                    let Some(profile) = self.profiles.as_ref().and_then(|c| c.resolve(call.kind(), name)) else {
+                        return Err(self.stop(Failure::InvalidTool(ToolError::Disabled)));
+                    };
+                    Some(profile.fingerprint)
+                } else { None };
                 let hash = match call.fingerprint() { Ok(h) => h, Err(e) => return Err(self.stop(Failure::InvalidTool(e))) };
                 let key = (self.revision, hash);
                 let count = self.repetitions.get(&key).copied().unwrap_or(0);
@@ -195,6 +220,12 @@ impl Harness {
                 bytes.extend_from_slice(&self.calls.to_be_bytes());
                 bytes.extend_from_slice(&self.revision);
                 bytes.extend_from_slice(&hash);
+                // The profile definition is immutable for this run. The trusted
+                // executor must revalidate its effective config before effects.
+                if let Some(profile) = profile_fingerprint {
+                    bytes.extend_from_slice(b"profile-v1");
+                    bytes.extend_from_slice(&profile);
+                }
                 let request = Request { scope: self.scope.clone(), action: call.action(), fingerprint: digest(&bytes) };
                 self.pending = Some(Pending { id: self.calls, call, request });
                 self.transition(RunState::ToolRequest, None);
@@ -249,8 +280,8 @@ impl Harness {
         let kind = p.call.kind();
         if result.outcome != Outcome::Success { return Err(self.stop(Failure::ToolFailed)); }
         let Some(evidence) = result.evidence else { return Err(self.stop(Failure::InvalidEvidence)); };
-        if kind != ToolKind::Replace && result.revision != self.revision { return Err(self.stop(Failure::StaleRevision)); }
-        if kind == ToolKind::Replace {
+        if !kind.invalidates_tests() && result.revision != self.revision { return Err(self.stop(Failure::StaleRevision)); }
+        if kind.invalidates_tests() {
             self.needs_tests = true;
             self.tested_revision = None;
             self.revision = result.revision;

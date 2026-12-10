@@ -3,7 +3,7 @@
 //! No restart of a recorded run and no automatic replay of any effect.
 use crate::resilience::{CallBinding, Disposition, Effect, FinalReview, Next, ReceiptState, Reconciliation, ReviewPolicy};
 use crate::session::{Dispatch, ModelInput, OutputKind, Session, ToolOutput};
-use crate::tools::{ToolKind, digest};
+use crate::tools::digest;
 use crate::{Error, Failure, Harness, Revision, Usage};
 use ai_domain::{EvidenceId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy};
@@ -120,8 +120,7 @@ pub struct Binding {
 }
 fn binding(b: &CallBinding) -> Binding {
     Binding { call_id: b.call_id, revision: b.revision, request: b.request_fingerprint,
-        kind: match b.kind { ToolKind::Read => "read", ToolKind::Search => "search",
-            ToolKind::Replace => "replace", ToolKind::Test => "test" }.to_owned() }
+        kind: b.kind.name().to_owned() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,13 +137,16 @@ fn receipt_metadata(r: &crate::resilience::ReceiptRecord) -> ReceiptMetadata {
     let artifacts = match &r.effect {
         Effect::Read(a) | Effect::Search(a) => vec![*a],
         Effect::Replace { before, after } => vec![*before, *after],
-        Effect::Test { report, .. } => vec![*report],
+        Effect::Create { after, .. } => vec![*after],
+        Effect::Test { report, .. } | Effect::Command { report, .. }
+            | Effect::GitInspect { report, .. } | Effect::GitMutation { report, .. } => vec![*report],
         _ => vec![],
     };
     ReceiptMetadata { binding: binding(&r.binding), evidence: r.evidence.as_str().to_owned(),
         revision: r.observed_revision,
         result: match r.state { ReceiptState::Success => "success", ReceiptState::Transient => "transient",
             ReceiptState::RetryExhausted => "retry_exhausted", ReceiptState::FailedTest => "failed_test",
+            ReceiptState::FailedCommand => "failed_command",
             ReceiptState::Ambiguous => "ambiguous" }.to_owned(),
         hashes: artifacts.iter().map(|a| a.sha256()).collect(),
         bytes: artifacts.iter().map(|a| a.bytes()).collect() }

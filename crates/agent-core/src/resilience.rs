@@ -45,6 +45,10 @@ pub enum Effect {
     /// Hash of actual pre-write bytes and actual post-write bytes.
     Replace { before: Artifact, after: Artifact },
     Test { profile: String, exit_code: i32, report: Artifact },
+    Create { prior_absent: bool, after: Artifact },
+    Command { profile_fingerprint: [u8;32], exit_code: i32, report: Artifact },
+    GitInspect { profile_fingerprint: [u8;32], report: Artifact },
+    GitMutation { profile_fingerprint: [u8;32], report: Artifact },
     /// Trusted adapter has established no effect. Only read/search can
     /// continue; this is never accepted as a successful observation.
     TransientNoEffect(TransientClass),
@@ -66,7 +70,7 @@ pub struct Receipt {
     pub effect: Effect,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReceiptState { Success, Transient, RetryExhausted, FailedTest, Ambiguous }
+pub enum ReceiptState { Success, Transient, RetryExhausted, FailedTest, FailedCommand, Ambiguous }
 #[derive(Debug, Clone)]
 pub struct ReceiptRecord {
     pub binding: CallBinding,
@@ -246,6 +250,34 @@ impl Harness {
                     return Err(self.stop(Failure::InvalidEvidence));
                 }
             }
+            (ToolCall::Create(a), Effect::Create { prior_absent, after }) => {
+                if !*prior_absent || observed == current || after.sha256 != digest(a.content.as_bytes())
+                    || after.bytes != a.content.len() {
+                    return Err(self.stop(Failure::InvalidEvidence));
+                }
+            }
+            (ToolCall::Command(_), Effect::Command { profile_fingerprint, exit_code, .. }) => {
+                if self.pending_profile().map(|p| p.fingerprint) != Some(*profile_fingerprint) {
+                    return Err(self.stop(Failure::InvalidEvidence));
+                }
+                if *exit_code != 0 {
+                    self.review.as_mut().ok_or(Error::State)?.record(receipt, ReceiptState::FailedCommand);
+                    return Err(self.stop(Failure::ToolFailed));
+                }
+                // A successful command can change the workspace even if its
+                // adapter reports the same revision. Invalidate previous tests.
+            }
+            (ToolCall::GitInspect(_), Effect::GitInspect { profile_fingerprint, report }) => {
+                if observed != current || self.pending_profile().map(|p| p.fingerprint) != Some(*profile_fingerprint) {
+                    return Err(self.stop(Failure::InvalidEvidence));
+                }
+                signature = Some(Signature { revision: current, args, result: report.sha256 });
+            }
+            (ToolCall::GitMutation(_), Effect::GitMutation { profile_fingerprint, .. }) => {
+                if observed == current || self.pending_profile().map(|p| p.fingerprint) != Some(*profile_fingerprint) {
+                    return Err(self.stop(Failure::InvalidEvidence));
+                }
+            }
             (ToolCall::Test(a), Effect::Test { profile, exit_code, .. }) if observed == current && profile == &a.profile => {
                 if *exit_code != 0 {
                     self.review.as_mut().ok_or(Error::State)?.record(receipt, ReceiptState::FailedTest);
@@ -259,7 +291,7 @@ impl Harness {
         self.observe_inner(elapsed_ms, ticket, Observation { outcome: Outcome::Success, revision: observed, evidence: Some(evidence) })?;
         let review = self.review.as_mut().ok_or(Error::State)?;
         review.record(receipt, ReceiptState::Success);
-        if kind == ToolKind::Replace {
+        if kind.invalidates_tests() {
             review.tests.clear();
             review.history.clear();
         }

@@ -22,6 +22,7 @@ struct Stream {
 pub struct Dispatch {
     pub binding: CallBinding,
     pub call: ToolCall,
+    pub profile: Option<crate::profiles::Profile>,
 }
 
 /// Only a trusted host adapter may construct these from observed effects.
@@ -30,6 +31,10 @@ pub enum ToolOutput {
     Read(Vec<u8>),
     Search(Vec<u8>),
     Replace { before: Vec<u8>, after: Vec<u8> },
+    Create { prior_absent: bool, after: Vec<u8> },
+    Command { profile_fingerprint: [u8;32], exit_code: i32, report: Vec<u8> },
+    GitInspect { profile_fingerprint: [u8;32], report: Vec<u8> },
+    GitMutation { profile_fingerprint: [u8;32], report: Vec<u8> },
     Test { profile: String, exit_code: i32, report: Vec<u8> },
     TransientNoEffect(TransientClass),
     Ambiguous,
@@ -40,6 +45,10 @@ pub enum Feedback {
     Read(Vec<u8>),
     Search(Vec<u8>),
     Replaced,
+    Created,
+    CommandCompleted(Vec<u8>),
+    GitInspected(Vec<u8>),
+    GitMutated(Vec<u8>),
     TestPassed(Vec<u8>),
     ReplanRead(TransientClass),
 }
@@ -176,9 +185,10 @@ impl Session {
         if self.ticket.is_some() { return Err(Error::State); }
         let call = self.harness.pending().ok_or(Error::State)?.0.clone();
         let binding = self.harness.call_binding().ok_or(Error::State)?;
+        let profile = self.harness.pending_profile().cloned();
         let ticket = self.harness.authorize(elapsed_ms, now_ms, policy, approval)?;
         self.ticket = Some(ticket);
-        Ok(Dispatch { binding, call })
+        Ok(Dispatch { binding, call, profile })
     }
 
     pub fn complete_tool(&mut self, elapsed_ms: u64, binding: CallBinding, revision: Revision, evidence: EvidenceId, output: ToolOutput) -> Result<Next, Error> {
@@ -229,6 +239,16 @@ fn make_effect(output: ToolOutput) -> Result<(Effect, Option<Feedback>), Error> 
         ToolOutput::Read(bytes) => (Effect::Read(Artifact::from_bytes(&bytes)?), Some(Feedback::Read(bytes))),
         ToolOutput::Search(bytes) => (Effect::Search(Artifact::from_bytes(&bytes)?), Some(Feedback::Search(bytes))),
         ToolOutput::Replace { before, after } => (Effect::Replace { before: Artifact::from_bytes(&before)?, after: Artifact::from_bytes(&after)? }, Some(Feedback::Replaced)),
+        ToolOutput::Create { prior_absent, after } => (Effect::Create { prior_absent, after: Artifact::from_bytes(&after)? }, Some(Feedback::Created)),
+        ToolOutput::Command { profile_fingerprint, exit_code, report } => (
+            Effect::Command { profile_fingerprint, exit_code, report: Artifact::from_bytes(&report)? },
+            Some(Feedback::CommandCompleted(report))),
+        ToolOutput::GitInspect { profile_fingerprint, report } => (
+            Effect::GitInspect { profile_fingerprint, report: Artifact::from_bytes(&report)? },
+            Some(Feedback::GitInspected(report))),
+        ToolOutput::GitMutation { profile_fingerprint, report } => (
+            Effect::GitMutation { profile_fingerprint, report: Artifact::from_bytes(&report)? },
+            Some(Feedback::GitMutated(report))),
         ToolOutput::Test { profile, exit_code, report } => {
             if profile.len() > 128 { return Err(Error::Configuration); }
             (Effect::Test { profile, exit_code, report: Artifact::from_bytes(&report)? }, Some(Feedback::TestPassed(report)))
