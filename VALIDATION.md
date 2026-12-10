@@ -70,3 +70,7 @@ Tres pruebas escritas, no ejecutadas. Auditoría y preview no destructivo; GC de
 ## F17 mantenimiento local
 
 Cinco pruebas Rust escritas, no ejecutadas. Fragmento SQL de fixture no numerado; sin efecto OS ni retención efectiva. Comandos y límites: `docs/evidence/f17-maintenance-settings/closure.md`.
+
+## F17 custodia y revocación OAuth
+
+Siete pruebas Rust escritas, no ejecutadas; ninguna revocación real. Ver `docs/evidence/f17-connector-custody/closure.md`.

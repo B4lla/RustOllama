@@ -317,3 +317,5 @@ pub async fn fetch_legacy<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut
         Ok(done)=>Ok(done),Err(_)=>{session.abort_transport();Err(Error::Unsupported)}
     }
 }
+
+pub mod revocation;

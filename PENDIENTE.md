@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F17 custodia OAuth en memoria, refresh por autorización/generación y logout local con revocación remota RFC 7009 opt-in, revisión separada y resultado ambiguo sin replay; siete pruebas escritas, no ejecutadas. Vault OS, journal/epoch durable, cierre MCP, integración host/UI y validación proveedor pendientes. Ver `docs/evidence/f17-connector-custody/closure.md`.
+
 - [x] F17 D17–D19: settings globales de mantenimiento no portables con preview/CAS, política A4/A5 explícita y preview de retención acotado sin borrado. Cinco pruebas escritas, no ejecutadas. Schema staged; faltan integración owner/backup/restore, ruta privada, cuota por volumen, servicios OS, retención efectiva e IPC/UI. Ver `docs/evidence/f17-maintenance-settings/closure.md`.
 
 - [x] F17a (rama independiente): catálogo offline JSON v1 acotado, procedencia por evidencia host, TTL, filtros/paginación y revisión install/update/rollback/remove metadata-only conectada a ConnectorManager; seis pruebas escritas, no ejecutadas.

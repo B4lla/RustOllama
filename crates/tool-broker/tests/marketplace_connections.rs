@@ -206,3 +206,111 @@ async fn callback_uses_ephemeral_loopback_and_one_approved_flow(){
     let(server,())=tokio::join!(listener.receive(b,&binding,||Some(3),std::future::pending()),client);
     assert!(server.is_ok());
 }
+
+fn revocable_token(s:&Scope, public_revocation:bool, with_refresh:bool)->o::Token{
+    let e=entry();
+    let raw=serde_json::to_vec(&serde_json::json!({
+        "issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/authorize",
+        "token_endpoint":"https://auth.example.com/token","code_challenge_methods_supported":["S256"],
+        "response_types_supported":["code"],"token_endpoint_auth_methods_supported":["none"],
+        "authorization_response_iss_parameter_supported":true,"revocation_endpoint":"https://auth.example.com/revoke",
+        "revocation_endpoint_auth_methods_supported":[if public_revocation {"none"} else {"client_secret_basic"}]
+    })).unwrap();
+    let meta=o::Metadata::from_documents(&e,"https://auth.example.com",
+        br#"{"resource":"https://example.com/mcp","authorization_servers":["https://auth.example.com"]}"#,
+        &raw,"public-client",vec!["tools:read".into()],[2;32],true).unwrap();
+    let mut p=o::Plan::new(bind(s),&e,meta,49152,1,1000,true).unwrap();
+    if with_refresh {p=p.rotating_refresh(o::Rotation{evidence:[12;32],until:100000}).unwrap();}
+    let policy=ask(p.request());let a=policy.approve(p.request(),1,1000).unwrap();
+    let b=p.authorize_browser(&policy,a,&bind(s),2).unwrap();
+    let q=format!("state={}&code=abc&iss=https%3A%2F%2Fauth.example.com",state(&b.authorization_url()));
+    let uri=b.redirect_uri().to_owned();let x=b.callback(&uri,&q,&bind(s),3).unwrap();
+    let p=ask(x.request());let a=p.approve(x.request(),3,1000).unwrap();
+    let req=x.authorize_exchange(&p,a,&bind(s),4).unwrap();
+    req.accept(if with_refresh {br#"{"access_token":"access1","token_type":"Bearer","expires_in":10,"refresh_token":"refresh1"}"#.as_slice()}
+        else {br#"{"access_token":"access1","token_type":"Bearer","expires_in":10}"#.as_slice()},&bind(s),5,true).unwrap()
+}
+#[test]
+fn custody_disconnect_retires_epoch_and_invalidates_tools(){
+    use o::custody::{Book,State};
+    let (mut manager,target)=manager();let s=scope();let b=bind(&s);
+    let mut book=Book::new(s.clone()).unwrap();let token=revocable_token(&s,true,true);let auth=token.authorization_id();
+    book.admit(&mut manager,&b,token,6,true,false).unwrap();
+    assert!(book.token(&manager,&b,&target.endpoint,auth,7).is_ok());
+    let mut target=target;target.authorization=auth;
+    let mut discovery=d::Session::start(&mut manager,target.clone(),[5;32],7,1000,true).unwrap();
+    let p=discovery.next(&target,8).unwrap();
+    discovery.accept(p,&page(1,"a",None),&target,9,true).unwrap();
+    let snap=discovery.finish(&target,10).unwrap();
+    let schema=snap.candidates(&target,11).unwrap()[0].schema_hash;
+    snap.publish(&mut manager,&target,&[d::ReviewedTool{name:"a".into(),schema_hash:schema,action:Action::Read}],snap.digest(),12,true).unwrap();
+    let batch=book.disconnect(&mut manager,&b,13,true,true).unwrap().unwrap();
+    assert_eq!(book.view(&b,14).unwrap().state,State::Disconnected);
+    assert!(book.retired(&b,14));assert!(book.token(&manager,&b,&target.endpoint,auth,14).is_err());
+    assert!(manager.exposed(&target.binding,false,14).is_err());
+    assert_eq!(batch.statuses().len(),2);
+    assert!(book.admit(&mut manager,&b,revocable_token(&s,true,false),15,true,false).is_err());
+}
+#[test]
+fn unsupported_revocation_never_prevents_local_disconnect(){
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=o::custody::Book::new(s.clone()).unwrap();
+    book.admit(&mut manager,&b,revocable_token(&s,false,false),6,true,false).unwrap();
+    assert!(book.disconnect(&mut manager,&b,7,true,true).unwrap().is_none());
+    assert!(book.retired(&b,8));
+    assert!(!book.retired(&b,7)); // monotonic clock
+}
+#[test]
+fn custody_refresh_exact_generation_and_disconnect_fence(){
+    use o::custody::{Book,State};
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=Book::new(s.clone()).unwrap();
+    let t=revocable_token(&s,true,true);let old=t.authorization_id();
+    book.admit(&mut manager,&b,t,6,true,false).unwrap();
+    let plan=book.begin_refresh(&mut manager,&b,7,true).unwrap();
+    assert_eq!(book.view(&b,7).unwrap().state,State::Refreshing);
+    assert!(book.token(&manager,&b,"https://example.com/mcp",old,7).is_err());
+    let p=ask(plan.request());let a=p.approve(plan.request(),7,1000).unwrap();
+    let req=plan.authorize(&p,a,&b,8).unwrap();
+    let next=req.accept(br#"{"access_token":"access2","token_type":"Bearer","expires_in":20,"refresh_token":"refresh2"}"#,&b,9,true).unwrap();
+    let auth=next.authorization_id();
+    book.finish_refresh(&mut manager,&b,next,9,true).unwrap();
+    assert_eq!(book.view(&b,10).unwrap().generation,Some(1));
+    assert!(book.token(&manager,&b,"https://example.com/mcp",old,10).is_err());
+    assert!(book.token(&manager,&b,"https://example.com/mcp",auth,10).is_ok());
+    let plan=book.begin_refresh(&mut manager,&b,11,true).unwrap();
+    let p=ask(plan.request());let a=p.approve(plan.request(),11,1000).unwrap();
+    let req=plan.authorize(&p,a,&b,12).unwrap();
+    let next=req.accept(br#"{"access_token":"access3","token_type":"Bearer","expires_in":20,"refresh_token":"refresh3"}"#,&b,13,true).unwrap();
+    assert!(book.disconnect(&mut manager,&b,14,true,true).unwrap().is_none());
+    assert!(book.finish_refresh(&mut manager,&b,next,15,true).is_err());
+    assert_eq!(book.view(&b,15).unwrap().state,State::Uncertain);
+}
+#[test]
+fn failed_refresh_requires_exact_pending_request(){
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=o::custody::Book::new(s.clone()).unwrap();
+    book.admit(&mut manager,&b,revocable_token(&s,true,true),6,true,false).unwrap();
+    let plan=book.begin_refresh(&mut manager,&b,7,true).unwrap();
+    assert!(book.fail_refresh(&b,[0;32],8).is_err());
+    book.fail_refresh(&b,plan.request().fingerprint,8).unwrap();
+    assert_eq!(book.view(&b,9).unwrap().state,o::custody::State::Uncertain);
+    assert!(book.begin_refresh(&mut manager,&b,9,true).is_err());
+}
+#[cfg(feature="mcp-http-lab")]
+#[tokio::test]
+async fn revocation_transport_wrong_peer_approval_is_not_sent(){
+    use ai_tool_broker::{connector_http::revocation as h,web_policy::{RemotePolicy,Limits}};
+    use std::net::{IpAddr,Ipv4Addr};
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=o::custody::Book::new(s.clone()).unwrap();
+    book.admit(&mut manager,&b,revocable_token(&s,true,false),6,true,false).unwrap();
+    let mut batch=book.disconnect(&mut manager,&b,7,true,true).unwrap().unwrap();
+    let (_,r)=batch.next(&b,8).unwrap().unwrap();let p=ask(&r);let a=p.approve(&r,8,100).unwrap();
+    let attempt=batch.authorize_next(&b,&p,a,8,true).unwrap();
+    let mut remote=RemotePolicy::new(s,vec!["auth.example.com".into()],Limits{redirects:0,wire_bytes:65536,decoded_bytes:65536}).unwrap();
+    remote.set_enabled(true);
+    let ip=Ipv4Addr::new(8,8,8,8);let other=Ipv4Addr::new(1,1,1,1);let answers=[IpAddr::V4(ip),IpAddr::V4(other)];
+    let post=h::plan_post(&remote,&attempt,&b,9,&answers,ip).unwrap();
+    let dns=h::plan_dns(&remote,&attempt,&b,9).unwrap();
+    assert_ne!(post.request().fingerprint,dns.request().fingerprint);
+    let p=ask(post.request());let a=p.approve(post.request(),9,100).unwrap();drop(post);
+    let receipt=h::send(&remote,attempt,&b,&answers,other,&p,a,||Some(10),std::future::pending()).await;
+    batch.finish(receipt,10).unwrap();assert_eq!(batch.statuses()[0].outcome,o::revocation::Outcome::NotSent);
+}

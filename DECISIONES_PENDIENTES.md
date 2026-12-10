@@ -656,3 +656,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 mantenimiento local
 
 - A4/A5 no se reabren. Settings de autostart/tray no portables; política de retención fija inicial y dry-run informativo. Límite candidato 32768 entradas, validar contra inventario real. Pendiente coordinar owner lifecycle, rutas privadas verificadas, cuota por volumen, esquema principal y autorización/ejecución OS; no borrar ni activar servicios automáticamente.
+
+### F17 custodia OAuth y revocación
+
+- Cap candidato 256 cuentas incluyendo retiradas por scope; TTL de revocación 5 min. Validar lifecycle durable y reconexión con autoridad host; no garantizar borrado seguro, ni compatibilidad de revocación de proveedor por metadata. No nueva política de acceso ni presupuesto; A2/A3 permanecen.

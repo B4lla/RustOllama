@@ -5,6 +5,8 @@ use crate::{Scope,Request,Action,Policy,Decision,Approval,marketplace_catalog::{
 use sha2::{Digest,Sha256};
 use serde::Deserialize;
 use std::collections::{BTreeMap,BTreeSet};
+pub mod custody;
+pub mod revocation;
 pub type Hash=[u8;32];
 const TTL:u64=300_000;
 const MAX_RESPONSE:usize=64*1024;
@@ -57,6 +59,7 @@ fn redirect(port:u16)->Result<String,Error>{
 pub struct Metadata{
     resource:String,issuer:String,authorization:String,token:String,
     client_id:String,scopes:Vec<String>,iss_required:bool,evidence:Hash,
+    revocation:Option<String>,
 }
 #[derive(Deserialize)]
 struct Resource{resource:String,authorization_servers:Vec<String>}
@@ -67,6 +70,8 @@ struct Issuer{
     response_types_supported:Vec<String>,
     #[serde(default)] authorization_response_iss_parameter_supported:bool,
     token_endpoint_auth_methods_supported:Option<Vec<String>>,
+    revocation_endpoint:Option<String>,
+    revocation_endpoint_auth_methods_supported:Option<Vec<String>>,
 }
 impl Metadata{
     pub fn resource(&self)->&str{&self.resource}
@@ -86,15 +91,20 @@ impl Metadata{
             ||i.issuer!=expected_issuer||!catalog::url(&i.authorization_endpoint)||!catalog::url(&i.token_endpoint)
             ||!i.code_challenge_methods_supported.iter().any(|s|s=="S256")||!i.response_types_supported.iter().any(|s|s=="code")
             ||!i.token_endpoint_auth_methods_supported.as_ref().is_some_and(|v|v.iter().any(|s|s=="none")){return Err(Error::Denied);}
+        // Require explicit public-client support for revocation; absence or
+        // unsupported authentication does not disable login or local logout.
+        let revocation=i.revocation_endpoint.filter(|url|catalog::url(url)
+            &&i.revocation_endpoint_auth_methods_supported.as_ref().is_some_and(|v|v.iter().any(|s|s=="none")));
         Ok(Self{resource:r.resource,issuer:i.issuer,authorization:i.authorization_endpoint,token:i.token_endpoint,client_id:client_id.into(),scopes,
-            iss_required:i.authorization_response_iss_parameter_supported,evidence})
+            iss_required:i.authorization_response_iss_parameter_supported,evidence,revocation})
     }
     fn valid(&self)->bool{[&self.resource,&self.issuer,&self.authorization,&self.token].iter().all(|v|catalog::url(v))
         &&text(&self.client_id,512)&&words(&self.scopes)&&self.evidence!=[0;32]}
     fn digest(&self)->Hash{
         let mut h=Sha256::new();h.update(b"f17-oauth-metadata-v1");
         for s in [&self.resource,&self.issuer,&self.authorization,&self.token,&self.client_id]{field(&mut h,s.as_bytes());}
-        for s in &self.scopes{field(&mut h,s.as_bytes());}h.update([u8::from(self.iss_required)]);h.update(self.evidence);h.finalize().into()
+        for s in &self.scopes{field(&mut h,s.as_bytes());}h.update([u8::from(self.iss_required)]);h.update(self.evidence);
+        if let Some(url)=&self.revocation{h.update([1]);field(&mut h,url.as_bytes());}else{h.update([0]);}h.finalize().into()
     }
 }
 /// Binding to existing installed manifest, account and current permission
