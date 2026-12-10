@@ -90,3 +90,7 @@ Correlación exacta de capturas name-status/numstat, proyección staged/working,
 ## F18/F19/F21 — recursos y series
 
 Diagnóstico Linux de CPU/RAM/red y deltas; series de benchmark con repetición, calidad y picos. Sin reserva efectiva, proceso residente, métricas Windows adicionales ni benchmark físico.
+
+## F05/F04a — terminal de laboratorio
+
+PTY humana y ANSI opt-in, cola de entrada acotada y recibo de cierre. Cierre por sesión Linux experimental; sin panel de producto, sandbox ni prueba global del árbol.

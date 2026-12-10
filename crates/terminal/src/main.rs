@@ -75,7 +75,7 @@ async fn run() -> Result<bool, Box<dyn Error>> {
     })
     .await?;
     let report = serde_json::json!({"outcome":format!("{:?}",result.outcome), "exit_code":result.exit_code,"success":result.success,"elapsed_ms":result.elapsed_ms,
-        "stdout_bytes":result.stdout.len(),"stderr_bytes":result.stderr.len(), "direct_child_reaped":result.direct_child_reaped,
+        "stdout_bytes":result.stdout.len(),"stderr_bytes":result.stderr.len(), "spawned":result.spawned,"direct_child_reaped":result.direct_child_reaped,
         "sandbox":false,"descendant_containment":false,
         "stdout_lossy":if show {Some(String::from_utf8_lossy(&result.stdout))}else{None}, "stderr_lossy":if show {Some(String::from_utf8_lossy(&result.stderr))}else{None}});
     println!("{}", serde_json::to_string(&report)?);

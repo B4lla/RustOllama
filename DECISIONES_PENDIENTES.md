@@ -603,3 +603,21 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 D22–D26/D28/D42: pool de un host, epoch único suministrado por host (no durable), key de aislamiento/model/runtime/config/backend/device exacto; CPU RAM y CUDA RAM + VRAM dedicada, no sumar RAM compartida ni admitir iGPU/NPU/distribuida. Budget es envolvente gestionada observada por host descontando OS/externos, reserva pico completa con evidencia; snapshot fresco, health secuenciado, cap de queue/runners. Prioridad chat/aging FIFO y bloqueo de cabecera deliberado; LRU idle/keep-alive, una generación por runner, sin auto fallback. Start/lease/stop timeouts no liberan recursos; sólo evidencia física positiva del adapter, cuarentena y no replay. Intents no son ejecución ni permisos. Pendientes supervisor OS/puertos/auth, CAS pin/lease, medición RAM/VRAM real, pool F21/F22, persistencia, epoch y fencing durables, stop/reap/huérfanos y recuperación, API y validación. A1–A5 intactos.
 
 Endurecimiento: cualquier runner con recursos inciertos bloquea nuevas starts/leases incluso tras emitir stop, hasta liberación física confirmada; un ready concurrente no concede lease. La evidencia de reserva se conserva y se vincula al start exacto. Los leases ya activos requieren supervisión real; el pool no los cancela físicamente.
+
+
+## F05/F04a — PTY humana y streaming estructurado (ADR-054 independiente)
+
+D40–D46: candidato portable-pty =0.9.0 opt-in, revisar dependencias y Windows/Linux. PTY manual con ejecución absoluta confirmada por review, argv/CWD/hash/tamaño/capacidad, env_clear y TERM=dumb Unix; no shell por defecto, no autoridad de agente. Lector dedicado, view raw con ring máximo 1 MiB, página 64 KiB, input 16 KiB, tamaños 1..512, sin persistencia ni emulador; gaps explícitos. Métodos nativos y drop bloqueantes en worker host, no deadline físico, ETX no garantiza señal, stop directo y poll de exit separados, reader EOF/fallo/reap separados, cierre/huérfanos abiertos. Streaming estructurado existente notifica sólo prefijo retenido, offset por pipe, secuencia de observación y callback no bloqueante; cancelación ya lista antes de spawn tras preflight, no hay interrupción de hash ni spool/IPC. Sin cambio de política ni sandbox. A1–A5 intactos.
+
+D40–D46, incremento del controlador: la cola local y los recibos son de laboratorio. Sigue pendiente decidir contención de árbol/OS, límite global, recuperación de I/O nativa bloqueada, renderer, integración gráfica y política del executor. No se convierte la revisión humana en identidad o permiso de agente.
+
+D40–D46, incremento de visualización: vt100 sólo como candidato reversible
+del laboratorio. No se elige stack gráfico ni se habilitan callbacks de
+la terminal sobre el host. Siguen pendientes perfiles reales de shell,
+rendimiento en varios terminales, orden de resize/bytes, accesibilidad,
+renderer e IME, y contención de procesos.
+
+D40–D46, incremento Linux: se prueba limpieza por sesión con pidfds,
+como capacidad manual opt-in, no como decisión de sandbox. Contención
+de procesos que salgan de la sesión, Job Objects en Windows, políticas
+de identidad/egress y recuperación tras crash siguen abiertos.
