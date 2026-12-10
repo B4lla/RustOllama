@@ -92,6 +92,42 @@ En `graph` e `inventory`, la salida sigue siendo OVP1. En Unix se exige modo
 grupo u otros. No se muestran logs nativos; si el inventario no lista NPU, no
 se inicia una carga en otro dispositivo para sustituirla.
 
+## IR revisado: CPU y comparación con el ID efectivo
+
+Con `$runner`, `$probe`, `$hash`, `$lab` y `$build` configurados como
+arriba, se puede generar y comprobar un modelo de puntuación pequeño sin
+dependencias Python. Usar un directorio privado vacío; el generador no
+sobrescribe ninguno de los dos archivos. Para conservar una captura sin
+recodificarla, usar PowerShell 7.4+ al redirigir salida nativa.
+
+```powershell
+python scripts/validation/f22_openvino_ir_fixture.py generate $lab
+$xml = Join-Path $lab 'fixture.xml'
+$bin = Join-Path $lab 'fixture.bin'
+$x = (Get-FileHash -LiteralPath $xml -Algorithm SHA256).Hash.ToLowerInvariant()
+$b = (Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant()
+$capture = Join-Path $lab 'cpu.ovp1'
+& $runner $probe $hash $lab $build 60 ir CPU $xml $x $bin $b > $capture
+if ($LASTEXITCODE -ne 0) { throw 'CPU IR rejected' }
+python scripts/validation/f22_openvino_ir_fixture.py check-cpu $capture
+# Usar el ID exacto devuelto en inventario. 0/0 exige coincidencia numérica exacta para esta fixture.
+& $runner $probe $hash $lab $build 60 ir-compare NPU $xml $x $bin $b 0 0
+```
+
+La fixture espera el escalar `-1.109375` en los seis ensayos CPU.
+`ir` entrega OVP1; verifica que el helper usó el build, tipo e ID solicitados,
+no la calidad del modelo. `ir-compare` lanza ambos procesos en serie con el
+mismo par XML/BIN y acepta sólo si todas las repeticiones coinciden dentro de
+las tolerancias dadas. Los hashes de ambos archivos se verifican antes de
+lanzar y los archivos deben permanecer inmutables durante toda la prueba.
+OVI1 incluye hash del modelo compuesto ordenado, del helper, de las capturas
+de esa ejecución, tolerancias, error máximo, valores comprobados y ambas
+medianas. Si una ejecución falla, cambia el dispositivo, o se supera la
+tolerancia, no se emite resumen ni se usa CPU como sustituto. No abrir IR no
+revisado, cargas de usuario o modelos dinámicos; este alcance no usa GenAI.
+Ni la conversión, ni la identidad OS/PnP ni el rendimiento de NPU quedan
+validados por la fixture de CPU.
+
 ## Referencias oficiales consultadas
 
 - https://docs.openvino.ai/2025/api/c_cpp_api/classov_1_1_core.html

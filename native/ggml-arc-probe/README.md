@@ -56,6 +56,21 @@ previo es síncrono y acotado, no entra en ese deadline. stderr se drena sin
 publicar datos, caps 256KiB stdout/1MiB stderr. Un fallo de reap no certifica
 limpieza. No usar la salida como autorización del scheduler.
 
+### Comparar una captura CPU y otra Arc sin lanzar procesos nativos
+
+Conservar dos salidas completas de `graph`, una CPU y otra del backend
+elegido, de la misma revisión. No editar las capturas; usar rutas absolutas
+a archivos protegidos. Registrar la correlación Intel por separado.
+
+```powershell
+cargo run --locked -p ai-runtime-llamacpp --features arc-lab --bin arc-probe -- compare 'C:\Lab\private\cpu.agp1' 'C:\Lab\private\arc.agp1' $commit VULKAN '<nombre exacto>' '<device_id exacto>'
+```
+
+AGC1 sólo se emite si la revisión y el dispositivo esperado coinciden y
+ambas capturas pasan la verificación matemática. Las medianas son de cómputo
+sin warmup; no son tiempos de transferencia, tokens/s ni una prueba autenticada
+de identidad física.
+
 ## Evidencia y límites
 
 - Inventario de backend/type/name/description/runtime_id (opcional) y

@@ -1,4 +1,7 @@
 //! Explicit OpenVINO laboratory runner; no product routing or device fallback.
+#[path = "ov_support/ir.rs"]
+mod ir;
+
 use ai_runtime::native_probe::{Helper, arg, err, publish};
 use ai_runtime::openvino_probe::{self, Capture, Kind, Tolerance};
 use std::ffi::OsString;
@@ -10,13 +13,18 @@ ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> inve
 ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> graph <exact-device-id>
 ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> graph-compare <exact-GPU-or-NPU-id>
 
-Laboratory only. No fallback, models, downloads, reservations or physical release claims.
+ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> ir <exact-device-id> <xml> <xml-sha256> <bin> <bin-sha256>
+ov-probe <helper> <sha256> <private-dir> <expected-runtime-build> <seconds> ir-compare <exact-GPU-or-NPU-id> <xml> <xml-sha256> <bin> <bin-sha256> <absolute-tolerance> <relative-tolerance>
+
+Laboratory only, reviewed local files. No fallback, downloads, reservations or physical release claims.
 ";
 
 enum Mode<'a> {
     Inventory,
     Graph(&'a str),
     Compare(&'a str),
+    Ir(&'a str, ir::Model),
+    IrCompare(&'a str, ir::Model, Tolerance),
 }
 
 impl<'a> Mode<'a> {
@@ -28,16 +36,25 @@ impl<'a> Mode<'a> {
                 openvino_probe::device_family(device).map_err(|_| err("invalid exact device"))?;
                 Ok(Self::Graph(device))
             }
-            [mode, device] if mode == "graph-compare" => {
+            [mode, device] if mode == "graph-compare" => Ok(Self::Compare(ir::candidate(device)?)),
+            [mode, device, xml, xml_sha, bin, bin_sha] if mode == "ir" => {
                 let device = arg(device)?;
-                use openvino_probe::Family;
-                if !matches!(
-                    openvino_probe::device_family(device),
-                    Ok(Family::Gpu | Family::Npu)
-                ) {
-                    return Err(err("comparison requires an exact GPU or NPU device"));
-                }
-                Ok(Self::Compare(device))
+                openvino_probe::device_family(device).map_err(|_| err("invalid exact device"))?;
+                Ok(Self::Ir(
+                    device,
+                    ir::Model::reviewed(xml, xml_sha, bin, bin_sha)?,
+                ))
+            }
+            [mode, device, xml, xml_sha, bin, bin_sha, absolute, relative]
+                if mode == "ir-compare" =>
+            {
+                let device = ir::candidate(device)?;
+                let policy = ir::tolerance(absolute, relative)?;
+                Ok(Self::IrCompare(
+                    device,
+                    ir::Model::reviewed(xml, xml_sha, bin, bin_sha)?,
+                    policy,
+                ))
             }
             _ => Err(err("invalid mode")),
         }
@@ -89,6 +106,10 @@ async fn run(args: &[OsString]) -> io::Result<()> {
     let data = match mode {
         Mode::Inventory => helper.capture(&["inventory"], cap).await?,
         Mode::Graph(device) => helper.capture(&["graph", device], cap).await?,
+        Mode::Ir(device, model) => return model.capture(&helper, build, device).await,
+        Mode::IrCompare(device, model, policy) => {
+            return model.compare(&helper, build, device, policy).await;
+        }
         Mode::Compare(device) => {
             // The CPU reference is a separate, positively checked process, not fallback.
             // Do not publish a baseline that could be mistaken for candidate evidence.

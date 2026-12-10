@@ -47,13 +47,20 @@ fn trusted(path: &Path, dir: bool) -> io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let forbidden = if dir { 0o077 } else { 0o022 };
         if metadata.permissions().mode() & forbidden != 0 {
-            return Err(err("private directory or protected executable required"));
+            return Err(err("private directory or protected file required"));
         }
     }
     path.canonicalize()
 }
 
-fn verify_binary(path: &Path, expected: &str) -> io::Result<()> {
+/// Verify reviewed local bytes. The operator must keep the file and its parents
+/// immutable until the native helper has exited; this is not a filesystem sandbox.
+pub fn reviewed_file(
+    raw: &OsStr,
+    expected: &OsStr,
+    size_range: std::ops::RangeInclusive<u64>,
+) -> io::Result<(PathBuf, [u8; 32])> {
+    let expected = arg(expected)?;
     if expected.len() != 64
         || !expected
             .bytes()
@@ -61,12 +68,14 @@ fn verify_binary(path: &Path, expected: &str) -> io::Result<()> {
     {
         return Err(err("invalid SHA-256"));
     }
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    if size == 0 || size > MAX_BINARY {
-        return Err(err("binary size limit"));
+    let path = trusted(Path::new(raw), false)?;
+    let file = File::open(&path)?;
+    let meta = file.metadata()?;
+    let size = meta.len();
+    if !meta.is_file() || !size_range.contains(&size) {
+        return Err(err("reviewed file size limit"));
     }
-    let mut source = file.take(size + 1);
+    let mut source = file.take(size.saturating_add(1));
     let mut hash = Sha256::new();
     let mut buf = [0; 64 * 1024];
     let mut bytes = 0;
@@ -78,14 +87,32 @@ fn verify_binary(path: &Path, expected: &str) -> io::Result<()> {
         bytes += n as u64;
         hash.update(&buf[..n]);
     }
-    if bytes != size || format!("{:x}", hash.finalize()) != expected {
-        return Err(err("binary checksum mismatch"));
+    let digest = hash.finalize();
+    if bytes != size || format!("{digest:x}") != expected {
+        return Err(err("reviewed file checksum mismatch"));
     }
-    Ok(())
+    Ok((path, digest.into()))
+}
+
+pub fn read_reviewed_capture(raw: &OsStr, limit: usize) -> io::Result<Vec<u8>> {
+    let path = trusted(Path::new(raw), false)?;
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(err("capture file size limit"));
+    }
+    let mut data = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(err("capture file size limit"));
+    }
+    Ok(data)
 }
 
 pub struct Helper {
     executable: PathBuf,
+    digest: [u8; 32],
     private_dir: PathBuf,
     deadline: Duration,
 }
@@ -104,13 +131,17 @@ impl Helper {
             return Err(err("timeout outside lab range"));
         }
         let private_dir = trusted(Path::new(private_dir), true)?;
-        let executable = trusted(Path::new(executable), false)?;
-        verify_binary(&executable, arg(sha)?)?;
+        let (executable, digest) = reviewed_file(executable, sha, 1..=MAX_BINARY)?;
         Ok(Self {
             executable,
+            digest,
             private_dir,
             deadline: Duration::from_secs(seconds),
         })
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     pub async fn capture(&self, args: &[&str], stdout_cap: usize) -> io::Result<Vec<u8>> {

@@ -1,6 +1,6 @@
 //! Explicit laboratory launcher of a reviewed native AGP1 helper.
 //! No product dispatch, downloads, model input, remote sockets or OS tree proof.
-use ai_runtime::native_probe::{Helper, arg, err, publish};
+use ai_runtime::native_probe::{Helper, arg, err, publish, read_reviewed_capture};
 use ai_runtime_llamacpp::arc_probe::{self, Backend, Capture, Revision};
 use std::ffi::OsString;
 use std::io;
@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "arc-probe <helper> <sha256> <private-dir> <revision> <CPU|VULKAN|SYCL> <seconds> inventory\n\
 arc-probe <helper> <sha256> <private-dir> <revision> <CPU|VULKAN|SYCL> <seconds> graph <CPU|VULKAN|SYCL> <device-name> <runtime-id-or-dash>\n\
+arc-probe compare <cpu-agp1> <gpu-agp1> <revision> <VULKAN|SYCL> <device-name> <exact-runtime-id>\n\
 Laboratory only; trusted reviewed files/SDK/loader, one exclusive host allocation. No model or physical proof.\n";
 #[derive(Debug)]
 enum Mode {
@@ -98,6 +99,43 @@ async fn run(config: Config) -> io::Result<()> {
     config.check(&capture)?;
     publish(&data)
 }
+fn compare(args: &[OsString]) -> io::Result<()> {
+    let [cpu_file, gpu_file, revision, backend, name, id] = args else {
+        return Err(err("invalid comparison arguments"));
+    };
+    let revision = Revision::parse(arg(revision)?).map_err(|_| err("invalid revision"))?;
+    let backend = Backend::parse(arg(backend)?).map_err(|_| err("invalid GPU backend"))?;
+    let name = arg(name)?;
+    let id = arg(id)?;
+    if backend == Backend::Cpu || !arc_probe::token(name) || !arc_probe::token(id) || id == "-" {
+        return Err(err("comparison requires an exact Vulkan/SYCL identity"));
+    }
+    let load = |file| match arc_probe::parse(&read_reviewed_capture(file, arc_probe::MAX_CAPTURE)?)
+    {
+        Ok(Capture::Graph(graph)) => Ok(graph),
+        _ => Err(err("invalid AGP1 graph capture")),
+    };
+    let cpu = load(cpu_file.as_os_str())?;
+    let gpu = load(gpu_file.as_os_str())?;
+    if cpu.revision() != &revision
+        || gpu.revision() != &revision
+        || gpu.variant() != backend
+        || gpu.device().backend != backend
+        || gpu.device().name != name
+        || gpu.device().runtime_id.as_deref() != Some(id)
+    {
+        return Err(err(
+            "comparison capture does not match the reviewed identity",
+        ));
+    }
+    let checked =
+        arc_probe::compare(&cpu, &gpu, 0.0).map_err(|_| err("incomparable AGP1 results"))?;
+    publish(format!(
+        "AGC1\t{}\t{}\t{name}\t{id}\tCPU_median_ns={}\tcandidate_median_ns={}\texact_matmul_fixture\n",
+        revision.as_str(), backend.label(), checked.cpu_median_ns, checked.gpu_median_ns
+    ).as_bytes())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -105,9 +143,12 @@ async fn main() -> ExitCode {
         print!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let result = match Config::parse(&args) {
-        Ok(c) => run(c).await,
-        Err(e) => Err(e),
+    let result = match args.split_first() {
+        Some((command, rest)) if command == "compare" => compare(rest),
+        _ => match Config::parse(&args) {
+            Ok(c) => run(c).await,
+            Err(e) => Err(e),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

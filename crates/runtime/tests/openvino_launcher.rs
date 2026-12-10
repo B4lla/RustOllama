@@ -124,7 +124,7 @@ fn rejects_stale_build_complete_output_from_failed_child_and_wrong_digest() {
     );
     rejected(
         invoke(&dir, &"0".repeat(64), "4", &["inventory"]),
-        "binary checksum mismatch",
+        "reviewed file checksum mismatch",
     );
 }
 
@@ -195,4 +195,71 @@ fn compares_serially_and_never_accepts_baseline_in_place_of_candidate() {
         fixture(&dir, &cpu, "4", &["graph-compare", "CPU"]),
         "requires an exact GPU or NPU",
     );
+}
+
+fn ir_capture(device: &str, value: f32) -> String {
+    let mut trace = format!("OVP1\tir\t7265766965776564\nS\t{device}\t1,4\t1,1\t1\t1\n");
+    for i in 0..6 {
+        writeln!(trace, "T\t{i}\t1\t{:08x}", value.to_bits()).unwrap();
+    }
+    trace + "END\t6\n"
+}
+
+#[test]
+fn ir_uses_two_reviewed_files_and_rejects_bad_hash_or_uncertain_device() {
+    let dir = scratch();
+    let xml = dir.path().join("model.xml");
+    let bin = dir.path().join("model.bin");
+    fs::write(&xml, b"reviewed graph fixture").unwrap();
+    fs::write(&bin, b"reviewed weight fixture").unwrap();
+    for path in [&xml, &bin] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let x = format!("{:x}", Sha256::digest(fs::read(&xml).unwrap()));
+    let b = format!("{:x}", Sha256::digest(fs::read(&bin).unwrap()));
+    let xml = xml.to_str().unwrap();
+    let bin = bin.to_str().unwrap();
+    let cpu = ir_capture("CPU", -1.0);
+    let gpu = ir_capture("GPU.1", -1.0);
+    let branch = |candidate: &str| {
+        format!(
+            "test \"$1\" = ir && test -f \"$3\" && test -f \"$4\" || exit 9\nif [ \"$2\" = CPU ]; then\n{}\nelse\n{}\nfi",
+            report(&cpu),
+            report(candidate)
+        )
+    };
+    let res = fixture(&dir, &branch(&gpu), "4", &["ir", "CPU", xml, &x, bin, &b]);
+    assert!(res.status.success(), "{res:?}");
+    assert_eq!(res.stdout, cpu.as_bytes());
+
+    let mode = ["ir-compare", "GPU.1", xml, &x, bin, &b, "0.0", "0.0"];
+    let result = fixture(&dir, &branch(&gpu), "4", &mode);
+    assert!(result.status.success(), "{result:?}");
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(out.starts_with("OVI1\tGPU.1\tmodel_sha256="));
+    assert!(out.contains("\tvalues=36\tmax_abs_error=0\tCPU_median_ns=1\tcandidate_median_ns=1\n"));
+    rejected(
+        fixture(&dir, &branch(&cpu), "4", &mode),
+        "IR capture does not match",
+    );
+    rejected(
+        fixture(&dir, &branch(&ir_capture("GPU.1", -0.5)), "4", &mode),
+        "exceeded reviewed tolerance",
+    );
+
+    let mut bad = mode;
+    let bad_digest = "0".repeat(64);
+    bad[5] = &bad_digest;
+    rejected(
+        fixture(&dir, "touch ran-with-bad-hash", "4", &bad),
+        "reviewed file checksum mismatch",
+    );
+    assert!(!dir.path().join("ran-with-bad-hash").exists());
+    let mut nonfinite = mode;
+    nonfinite[6] = "NaN";
+    rejected(
+        fixture(&dir, "touch ran-with-bad-tolerance", "4", &nonfinite),
+        "invalid IR comparison tolerance",
+    );
+    assert!(!dir.path().join("ran-with-bad-tolerance").exists());
 }

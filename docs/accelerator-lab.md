@@ -74,9 +74,24 @@ rechaza AUTO/MULTI/HETERO y comprueba el ReLU de cada repetición de forma
 analítica. `graph-compare` corre CPU y GPU/NPU en serie y publica dos medianas
 sin warmup únicamente si ambos resultados son válidos. CPU es una referencia
 independiente, no un fallback. Este comando no compara modelos de lenguaje,
-no ajusta tolerancias de producto y no abre IR; se conserva el diagnóstico IR
-manual heredado. El camino Arc conserva ID/backend/revisión exactos y control
+no ajusta tolerancias de producto. Para IR estático revisado, usar `ir` o
+`ir-compare`: verifica ambos hashes, contrasta CPU con el candidato exacto en
+serie y exige una tolerancia explícita. El camino Arc conserva ID/backend/revisión exactos y control
 matemático de matmul; correlacionar el ID con el dispositivo Intel por separado.
 
 - [OpenVINO: inventario y comparación desde PowerShell](../native/openvino-probe/README.md#lanzador-rust-windows-powershell).
 - [Arc: inventario y prueba Vulkan/SYCL](../native/ggml-arc-probe/README.md).
+
+
+### Evidencia de una carga auxiliar
+
+La fixture reproducible de IR usa un modelo estático XML/BIN con pesos
+sintéticos y un escalar de salida. Sirve para comprobar que se leen los
+pesos y se ejecuta una tarea de puntuación mínima; no es un LLM, tokenizer ni
+prueba de calidad para embeddings. El resumen OVI1 liga los hashes del par de
+modelo, helper y capturas calculados durante la prueba. No prueba procedencia,
+identidad física del acelerador ni liberación de memoria del driver.
+
+Para Arc, `arc-probe compare` compara dos capturas AGP1 sin arrancar un helper,
+exigiendo revisión y backend/alias/ID esperados y verificando numéricamente
+matmul. Informa el tiempo de cómputo, no throughput de un modelo.

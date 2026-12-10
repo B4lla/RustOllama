@@ -75,3 +75,9 @@ físicos ni a Arc, SYCL, Vulkan o NPU.
 - Rust 1.85.1, Linux: `cargo test --locked -p ai-runtime -p ai-runtime-llamacpp --all-features` (169 aprobadas); Clippy estricto y build de los binarios de ambos paquetes aprobados.
 - Los nuevos tests del CLI simulan capturas para probar ID exacto, build obsoleto, falso éxito con CPU, salida numérica errónea, error del helper, streams acotados y timeout con hijo directo terminado. No simulan soporte físico.
 - Probes nativos reales, Linux CPU: `arc-probe` (llama.cpp `1579b02`) aceptó inventario y matmul, `ov-probe` (OpenVINO 2025.4.0) aceptó inventario y ReLU. El SDK de este host sólo enumeró CPU; `graph-compare NPU` falló sin publicar resultado. No hay ejecución en Arc/Vulkan/SYCL ni NPU.
+
+
+## F22 — comparación IR revisado y AGP1 offline
+
+- Rust 1.85.1 Linux: 171 tests de `ai-runtime` y `ai-runtime-llamacpp` con todas las features; Clippy estricto y build de binarios aprobados. Pruebas nuevas: resultados IR dispares/dispositivo distinto/hash incorrecto, y comparación Arc con backend/revisión/ID exactos sobre capturas sintéticas.
+- OpenVINO 2025.4.0 CPU real: el IR sintético XML/BIN salió `-1.109375` exactamente en seis ensayos. `f22_openvino_ir_fixture.py check-cpu` verificó la captura. `ir-compare NPU` sin NPU disponible no publicó resumen. No se validó ejecución Arc/NPU, comparación física ni utilidad de un modelo auxiliar real.
