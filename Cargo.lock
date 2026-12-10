@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ai-agent-core"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "ai-tool-broker",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "ai-cli"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "ai-ipc",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "ai-context-engine"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "sha2",
@@ -47,34 +47,35 @@ dependencies = [
 
 [[package]]
 name = "ai-daemon"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "ai-ipc",
  "ai-persistence",
  "fs2",
+ "suspend-time",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "ai-domain"
-version = "0.0.51"
+version = "0.0.52"
 
 [[package]]
 name = "ai-gguf-format"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ai-git-inspect"
-version = "0.0.51"
+version = "0.0.52"
 
 [[package]]
 name = "ai-ipc"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "prost",
@@ -84,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ai-model-store"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-gguf-format",
  "fs2",
@@ -96,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "ai-node-agent"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "serde",
  "serde_json",
@@ -104,11 +105,11 @@ dependencies = [
 
 [[package]]
 name = "ai-performance"
-version = "0.0.51"
+version = "0.0.52"
 
 [[package]]
 name = "ai-persistence"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "fs2",
@@ -122,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "ai-provider-gateway"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "serde",
@@ -131,14 +132,14 @@ dependencies = [
 
 [[package]]
 name = "ai-runtime"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ai-runtime-llamacpp"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-gguf-format",
  "ai-runtime",
@@ -151,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "ai-terminal"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "ai-tool-broker",
@@ -166,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "ai-tool-broker"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "ai-domain",
  "sha2",
@@ -174,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "ai-workspace"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "fs2",
  "serde",
@@ -475,6 +476,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -519,6 +535,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -536,8 +563,10 @@ version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
+ "futures-channel",
  "futures-core",
  "futures-io",
+ "futures-macro",
  "futures-sink",
  "futures-task",
  "memchr",
@@ -1407,6 +1436,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "suspend-time"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64fabc7898b95d31d62f658af640b3f09617900ed5cf9e8edcce5d8074a98405"
+dependencies = [
+ "cfg-if",
+ "futures",
+ "libc",
+ "pin-project-lite",
+ "tokio",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1521,10 +1564,12 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.5.10",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.52.0",
 ]
 

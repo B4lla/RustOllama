@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+
+## PR-04 — Reconciliación de cola y recuperación
+
+Candidato sobre develop ece818e y PR-04 93a2186. Rust 1.85.1. El fallo remoto de Ubuntu y Windows en la ejecución 48645284477 fue la ausencia de Cargo.lock antes de compilar. El lockfile de develop se actualizó con Cargo para la dependencia fijada de Windows.
+
+| Comprobación | Resultado |
+|---|---|
+| cargo fmt --all -- --check y cargo clippy --workspace --all-targets --locked -- -D warnings | PASS en Windows x64 y Linux x64 (Debian Bookworm bajo Docker Desktop/WSL2, UID 10001). |
+| cargo test --workspace --locked | PASS en ambos entornos. Windows informó 564 pruebas aprobadas y 2 fixtures marcados como ignorados. La terminación forzada del daemon, los supervisores concurrentes y la no reejecución pasaron en ambos. |
+| cargo build --workspace --locked | PASS en Linux x64. |
+| python -B scripts/validation/f01_maintenance_windows.py | PASS, 6 pruebas. |
+| python -B scripts/validation/f25_preflight_contract.py | PASS con los bytes LF de referencia. El checkout Windows con core.autocrlf=true altera el hash físico de PLAN.md. En LF pasaron 12 casos y se omitió el de symlink. |
+
+Pendientes de aceptación: suspensión/reanudación física, autoridad y fencing de productores externos, integración del scheduler y validación de CI sobre el commit publicado. PR-01 mueve la persistencia a v43. PR-05 mantiene su scheduler y CAS en revisión independiente. Las comprobaciones anteriores acreditan la integración local con PR-02 y el esquema v12.
+
 ## PR-02 — Incremento pendiente de validación
 
 Se incorporan las pruebas de la cola fija local, guard temporal y selección/claim atómicos sin ejecutarlas. La evidencia histórica de 0.0.51 que sigue abajo no acredita esta PR. Tras reconciliar `develop`, quedan pendientes `cargo fmt --all -- --check`, Clippy, `cargo test --locked -p ai-persistence --test maintenance_jobs`, `cargo test --locked -p ai-daemon --test supervised_maintenance`, `cargo test --locked -p ai-daemon maintenance_clock` y `python -B scripts/validation/f01_maintenance_windows.py`. No se acredita la integración v43 ni la autoridad de producto.

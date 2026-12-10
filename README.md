@@ -5,6 +5,7 @@
 ## Qué se ha hecho
 
 - **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
+- **PR-04:** recuperación común de runs y checks, control temporal antes de admitir trabajo y clasificación de claims inciertos sin reejecución. Ver [ADR del guard temporal](docs/adr/054-maintenance-clock-guard.md).
 
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.
 

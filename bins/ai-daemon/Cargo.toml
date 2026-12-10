@@ -15,6 +15,10 @@ tokio.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 fs2.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Safe wrapper of QueryUnbiasedInterruptTimePrecise; Windows-only.
+suspend-time = "=0.1.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 

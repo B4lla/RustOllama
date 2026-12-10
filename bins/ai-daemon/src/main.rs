@@ -6,13 +6,13 @@ mod catalog;
 mod diagnostic;
 #[cfg(target_os = "linux")]
 mod history;
+mod maintenance_clock;
 #[cfg(target_os = "linux")]
 mod operational_log;
 #[cfg(target_os = "linux")]
 mod preferences;
 #[cfg(target_os = "linux")]
 mod sessions;
-mod maintenance_clock;
 mod stop_signals;
 #[cfg(target_os = "linux")]
 mod storage_diagnostic;
@@ -49,16 +49,31 @@ fn parse_number<T: std::str::FromStr>(raw: &OsString) -> Result<T, StoreError> {
         .map_err(|_| StoreError::IntegerRange)
 }
 fn parse_job_batch(raw: &[OsString]) -> Result<Vec<JobId>, StoreError> {
-    if !(1..=CHECK_BATCH_LIMIT).contains(&raw.len()) { return Err(StoreError::InvalidJobBatch); }
+    if !(1..=CHECK_BATCH_LIMIT).contains(&raw.len()) {
+        return Err(StoreError::InvalidJobBatch);
+    }
     raw.iter().map(parse_id).collect()
 }
 fn print_queue(queue: &CheckQueueSnapshot) {
-    println!("observed_ms={} queued={} running={} unscheduled={} due={} future={} expired={} dispatch_pending={} next_window_ms={}",
-        queue.observed_ms, queue.queued, queue.running, queue.unscheduled, queue.due,
-        queue.future, queue.expired, queue.dispatch_pending(),
-        queue.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
-    if let Some(id) = &queue.next_job { println!("candidate_job={}", id.as_str()); }
-    else { println!("candidate_absent=true"); }
+    println!(
+        "observed_ms={} queued={} running={} unscheduled={} due={} future={} expired={} dispatch_pending={} next_window_ms={}",
+        queue.observed_ms,
+        queue.queued,
+        queue.running,
+        queue.unscheduled,
+        queue.due,
+        queue.future,
+        queue.expired,
+        queue.dispatch_pending(),
+        queue
+            .next_window_ms
+            .map_or_else(|| "none".to_owned(), |v| v.to_string())
+    );
+    if let Some(id) = &queue.next_job {
+        println!("candidate_job={}", id.as_str());
+    } else {
+        println!("candidate_absent=true");
+    }
 }
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
@@ -217,10 +232,16 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let mut clock = maintenance_clock::ClockGuard::new();
             clock.sample()?;
             let mut db = Instance::open(Path::new(dir)).await?;
-            let result = db.expire_check_queue_guarded(|utc| clock.observe(utc)).await;
+            let result = db
+                .expire_check_queue_guarded(|utc| clock.observe(utc))
+                .await;
             db.close().await;
             let report = result?;
-            println!("expired_cancelled={} expired_remaining={}", report.changed, report.snapshot.expired != 0);
+            println!(
+                "expired_cancelled={} expired_remaining={}",
+                report.changed,
+                report.snapshot.expired != 0
+            );
             print_queue(&report.snapshot);
         }
         [cmd, dir] if cmd == "lab-check-queue" => {
@@ -231,7 +252,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir, rest @ ..] if cmd == "lab-queue-check-batch" => {
             let ids = parse_job_batch(rest)?;
-            let jobs: Vec<_> = ids.into_iter().map(|id| CheckAdmission { id, window: None }).collect();
+            let jobs: Vec<_> = ids
+                .into_iter()
+                .map(|id| CheckAdmission { id, window: None })
+                .collect();
             let db = Instance::open(Path::new(dir)).await?;
             let result = db.admit_check_jobs(&jobs, now_ms()?).await;
             db.close().await;
@@ -240,15 +264,26 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir, start, end, rest @ ..] if cmd == "lab-schedule-check-batch" => {
             let ids = parse_job_batch(rest)?;
-            let window = CheckWindow { not_before_ms: parse_number(start)?, expires_ms: parse_number(end)? };
-            let jobs: Vec<_> = ids.into_iter().map(|id| CheckAdmission { id, window: Some(window) }).collect();
+            let window = CheckWindow {
+                not_before_ms: parse_number(start)?,
+                expires_ms: parse_number(end)?,
+            };
+            let jobs: Vec<_> = ids
+                .into_iter()
+                .map(|id| CheckAdmission {
+                    id,
+                    window: Some(window),
+                })
+                .collect();
             let db = Instance::open(Path::new(dir)).await?;
             let result = db.admit_check_jobs(&jobs, now_ms()?).await;
             db.close().await;
             result?;
             println!("queued_count={} scheduled=true; no dispatch", jobs.len());
         }
-        [cmd, dir, confirm, rest @ ..] if cmd == "lab-cancel-check-batch" && confirm == "--confirm" => {
+        [cmd, dir, confirm, rest @ ..]
+            if cmd == "lab-cancel-check-batch" && confirm == "--confirm" =>
+        {
             let ids = parse_job_batch(rest)?;
             let db = Instance::open(Path::new(dir)).await?;
             let result = db.cancel_check_jobs(&ids, now_ms()?).await;
@@ -256,35 +291,54 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             result?;
             println!("cancelled_count={}", ids.len());
         }
-        [cmd, dir, job] if cmd == "queue-check-job" || cmd == "run-check-job"
-            || cmd == "check-job-status" || cmd == "cancel-check-job" => {
+        [cmd, dir, job] if cmd == "run-check-job" => {
             let id: JobId = parse_id(job)?;
-            let mut db = Instance::open(Path::new(dir)).await?;
+            let state = supervisor::run_single_check(Path::new(dir), &id).await?;
+            println!("state={}", state.as_str());
+            if state != CheckJobState::Passed {
+                return Err(StoreError::JobCheckFailed.into());
+            }
+        }
+        [cmd, dir, job]
+            if cmd == "queue-check-job"
+                || cmd == "check-job-status"
+                || cmd == "cancel-check-job" =>
+        {
+            let id: JobId = parse_id(job)?;
+            let db = Instance::open(Path::new(dir)).await?;
             let result = async {
                 if cmd == "queue-check-job" {
                     db.queue_check_job(&id, now_ms()?).await?;
                     println!("state=queued");
-                } else if cmd == "run-check-job" {
-                    let mut clock = maintenance_clock::ClockGuard::new();
-                    clock.sample()?;
-                    let state = db.run_check_job_guarded(&id, |utc| clock.observe(utc)).await?;
-                    println!("state={}", state.as_str());
-                    if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed); }
                 } else if cmd == "cancel-check-job" {
                     db.cancel_check_job(&id, now_ms()?).await?;
                     println!("state=cancelled");
                 } else {
-                    let detail = db.check_job_detail(&id).await?.ok_or(StoreError::JobTransition)?;
+                    let detail = db
+                        .check_job_detail(&id)
+                        .await?
+                        .ok_or(StoreError::JobTransition)?;
                     let status = detail.job;
-                    println!("state={} created_ms={} updated_ms={} started_ms={}", status.state.as_str(), status.created_ms,
-                        status.updated_ms, status.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                    println!(
+                        "state={} created_ms={} updated_ms={} started_ms={}",
+                        status.state.as_str(),
+                        status.created_ms,
+                        status.updated_ms,
+                        status
+                            .started_ms
+                            .map_or_else(|| "none".to_owned(), |v| v.to_string())
+                    );
                     if let Some(window) = detail.window {
                         let eligibility = detail.eligibility(now_ms()?);
-                        println!("not_before_ms={} expires_ms={} window={eligibility}", window.not_before_ms, window.expires_ms);
+                        println!(
+                            "not_before_ms={} expires_ms={} window={eligibility}",
+                            window.not_before_ms, window.expires_ms
+                        );
                     }
                 }
                 Ok::<(), StoreError>(())
-            }.await;
+            }
+            .await;
             db.close().await;
             result?;
         }
@@ -294,9 +348,16 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let result = db.check_job_history(&id).await;
             db.close().await;
             for event in result?.ok_or(StoreError::JobTransition)? {
-                println!("seq={} source={} state={} recorded_ms={} started_ms={}", event.seq,
-                    event.source.as_str(), event.state.as_str(), event.recorded_ms,
-                    event.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                println!(
+                    "seq={} source={} state={} recorded_ms={} started_ms={}",
+                    event.seq,
+                    event.source.as_str(),
+                    event.state.as_str(),
+                    event.recorded_ms,
+                    event
+                        .started_ms
+                        .map_or_else(|| "none".to_owned(), |v| v.to_string())
+                );
             }
         }
         [cmd, dir] if cmd == "lab-check-job-summary" => {
@@ -304,24 +365,48 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let result = db.summarize_check_jobs().await;
             db.close().await;
             let summary = result?;
-            println!("queued={} running={} passed={} failed={} cancelled={} unknown={}",
-                summary.queued, summary.running, summary.passed, summary.failed, summary.cancelled, summary.unknown);
+            println!(
+                "queued={} running={} passed={} failed={} cancelled={} unknown={}",
+                summary.queued,
+                summary.running,
+                summary.passed,
+                summary.failed,
+                summary.cancelled,
+                summary.unknown
+            );
         }
-        [cmd, dir, ..] if (cmd == "lab-list-check-jobs" || cmd == "lab-list-pending-check-jobs") && args.len() <= 3 => {
+        [cmd, dir, ..]
+            if (cmd == "lab-list-check-jobs" || cmd == "lab-list-pending-check-jobs")
+                && args.len() <= 3 =>
+        {
             let after: Option<JobId> = args.get(2).map(parse_id).transpose()?;
             let db = Instance::open(Path::new(dir)).await?;
             let result = if cmd == "lab-list-pending-check-jobs" {
                 db.list_pending_check_jobs(after.as_ref(), 16).await
-            } else { db.list_check_jobs(after.as_ref(), 16).await };
+            } else {
+                db.list_check_jobs(after.as_ref(), 16).await
+            };
             db.close().await;
             let page = result?;
             for record in page.records {
-                println!("job={} state={} created_ms={} updated_ms={} started_ms={}", record.id.as_str(), record.job.state.as_str(),
-                    record.job.created_ms, record.job.updated_ms, record.job.started_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+                println!(
+                    "job={} state={} created_ms={} updated_ms={} started_ms={}",
+                    record.id.as_str(),
+                    record.job.state.as_str(),
+                    record.job.created_ms,
+                    record.job.updated_ms,
+                    record
+                        .job
+                        .started_ms
+                        .map_or_else(|| "none".to_owned(), |v| v.to_string())
+                );
             }
             // Prefix distinguishes an empty next cursor from a valid ID such as 'none'.
-            if let Some(next) = page.next { println!("next_job={}", next.as_str()); }
-            else { println!("end_of_page=true"); }
+            if let Some(next) = page.next {
+                println!("next_job={}", next.as_str());
+            } else {
+                println!("end_of_page=true");
+            }
         }
         [cmd, dir, ..] if cmd == "lab-list-check-windows" && args.len() <= 3 => {
             let after: Option<JobId> = args.get(2).map(parse_id).transpose()?;
@@ -332,13 +417,25 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let page = result?;
             println!("observed_ms={at}");
             for record in page.records {
-                let eligibility = if record.job.state == CheckJobState::Queued { record.window.eligibility(at) }
-                    else { "terminal_or_running" };
-                println!("job={} state={} not_before_ms={} expires_ms={} window={}", record.id.as_str(),
-                    record.job.state.as_str(), record.window.not_before_ms, record.window.expires_ms, eligibility);
+                let eligibility = if record.job.state == CheckJobState::Queued {
+                    record.window.eligibility(at)
+                } else {
+                    "terminal_or_running"
+                };
+                println!(
+                    "job={} state={} not_before_ms={} expires_ms={} window={}",
+                    record.id.as_str(),
+                    record.job.state.as_str(),
+                    record.window.not_before_ms,
+                    record.window.expires_ms,
+                    eligibility
+                );
             }
-            if let Some(id) = page.next { println!("next_job={}", id.as_str()); }
-            else { println!("end_of_page=true"); }
+            if let Some(id) = page.next {
+                println!("next_job={}", id.as_str());
+            } else {
+                println!("end_of_page=true");
+            }
         }
         [cmd, dir, mode, ..] if cmd == "lab-check-details" && args.len() <= 4 => {
             let mode = match mode.to_str() {
@@ -355,14 +452,26 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let page = result?;
             println!("observed_ms={at}");
             for record in page.records {
-                println!("job={} state={} created_ms={} updated_ms={} window={}", record.id.as_str(),
-                    record.job.state.as_str(), record.job.created_ms, record.job.updated_ms, record.eligibility(at));
+                println!(
+                    "job={} state={} created_ms={} updated_ms={} window={}",
+                    record.id.as_str(),
+                    record.job.state.as_str(),
+                    record.job.created_ms,
+                    record.job.updated_ms,
+                    record.eligibility(at)
+                );
                 if let Some(window) = record.window {
-                    println!("not_before_ms={} expires_ms={}", window.not_before_ms, window.expires_ms);
+                    println!(
+                        "not_before_ms={} expires_ms={}",
+                        window.not_before_ms, window.expires_ms
+                    );
                 }
             }
-            if let Some(id) = page.next { println!("next_job={}", id.as_str()); }
-            else { println!("end_of_page=true"); }
+            if let Some(id) = page.next {
+                println!("next_job={}", id.as_str());
+            } else {
+                println!("end_of_page=true");
+            }
         }
         [cmd, dir] if cmd == "recover-check-jobs" => {
             let mut db = Instance::open(Path::new(dir)).await?;
@@ -471,12 +580,17 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         [cmd, dir] if cmd == "serve" => {
             let mut signals = stop_signals::StopSignals::register()?;
-            let db = Instance::open(Path::new(dir)).await?;
+            let mut startup = maintenance_clock::StartupRecovery::begin();
+            let mut db = Instance::open(Path::new(dir)).await?;
             let result = async {
                 if signals.stop_pending().await {
                     return Ok(());
                 }
-                let report = db.recover_interrupted(now_ms()?).await?;
+                let report = startup.recover(&mut db).await?;
+                if signals.stop_pending().await {
+                    return Ok(());
+                }
+                startup.admit(&db).await?;
                 if signals.stop_pending().await {
                     return Ok(());
                 }
