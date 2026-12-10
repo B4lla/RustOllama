@@ -254,6 +254,13 @@ impl IndexDb{
         let refs=rows.into_iter().map(|row|decode(row).map(|(r,_,_)|r)).collect::<Result<Vec<_>>>()?;
         tx.commit().await?;Ok(refs)
     }
+    /// Cache-side cleanup after the host has revoked the exact original.
+    /// Does not acknowledge context detachment or CAS reference release.
+    pub async fn cleanup_withdrawal(&mut self,scope:&Scope,expected:u64,registry:&crate::attachment_lifecycle::Registry,
+        ticket:&crate::attachment_lifecycle::Withdrawal)->Result<(u64,usize)>{
+        registry.state(scope,ticket).map_err(|_|Error::Denied)?;
+        self.withdraw_original(scope,expected,ticket.source()).await
+    }
     /// Withdraw every indexed derivative of an exact original snapshot in one
     /// transaction. A newer hash at the same original label is not removed.
     /// Trusted host operation, not a permission from the reference itself.

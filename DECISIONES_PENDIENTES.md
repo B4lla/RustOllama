@@ -629,3 +629,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F09 multimodal y referencias
 
 - D72–D74: payload RGBA8 bajo grant y capacidad modelo/proyector/runtime/config exacta; caption receipt local, sin productor seleccionado. Adaptar parser F08, picker/drop/clipboard y UI nativa, ACL y consentimiento export separado. Folder sólo referencia explícita. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+### F09 lifecycle y transferencia
+
+- D69/D70/D74: export-lab sólo fragmentos textuales, Ask explícito por destino/contenido exacto, nonce de host, TTL candidato 5 min y revalidación. Integrar journal durable y transporte, ACL y CAS. Aislamiento extractor continúa bloqueado para entrada no confiable; no sustituir sandbox por flags. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.

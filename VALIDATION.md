@@ -58,3 +58,7 @@ Cinco pruebas nuevas escritas, no ejecutadas; feature ocr-lab reutiliza document
 ## F09 multimodal y selección de adjuntos
 
 Cinco pruebas nuevas escritas, no ejecutadas. Payload RGBA8 local, receipt de caption, refs de hunks y estado de draft; no runtime de visión, parser integrado, UI real ni tokenizer. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+## F09 lifecycle y consentimiento de exportación
+
+Cuatro pruebas escritas, no ejecutadas. Registro local y gate export-lab, sin transporte ni ACL/journal durable, sin aislamiento OS. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
