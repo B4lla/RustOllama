@@ -33,3 +33,11 @@ Codec binario v1 acotado y canónico, receipt independiente, restauración con r
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-lab --test skill_storage_context
 ```
+
+## Comandos, ejecución autorizada y descubrimiento AGENTS
+
+Registro de comandos/alias con CRUD en memoria y resolución explícita a skills activas y revisadas, texto de usuario separado; ejecución de scripts mediante dispatch de un solo uso, aprobación broker Ask obligatoria, binding de ejecutor y revisión de biblioteca, argumentos y límites; lectura física AGENTS de raíces autorizadas y ancestros exactos, revalidación ante drift. Seis pruebas escritas (una Unix), no ejecutadas. El callback de scripts es un contrato para un ejecutor confiable; sandbox real, persistencia de intentos y lifecycle aún pendientes. Comandos no persistidos; UI, integración de proveedor, CAS/ACL pendientes.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-lab --test skill_commands_scripts
+```

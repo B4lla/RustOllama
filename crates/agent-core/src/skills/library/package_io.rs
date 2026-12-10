@@ -32,7 +32,7 @@ fn checked(path: &Path) -> Result<fs::Metadata> {
     if !meta.is_file() && !meta.is_dir() { return Err(IoError::UnsafePath); }
     Ok(meta)
 }
-fn ancestors(path: &Path) -> Result<()> {
+pub(super) fn ancestors(path: &Path) -> Result<()> {
     let absolute = std::path::absolute(path)?;
     if absolute.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return Err(IoError::UnsafePath); }
     for p in absolute.ancestors() {
@@ -40,7 +40,7 @@ fn ancestors(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let before = checked(path)?;
     if !before.is_file() { return Err(IoError::UnsafePath); }
     if before.len() > limit as u64 { return Err(Error::Limit.into()); }

@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 pub mod snapshot;
 pub mod context;
 pub mod package_io;
+pub mod commands;
+pub mod scripts;
+pub mod instruction_io;
 
 const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ASSIGNMENTS: usize = 4096;
