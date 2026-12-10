@@ -718,6 +718,29 @@ mod backend_tests {
         assert_eq!(l.available(1),Ok(80));Ok(())
     }
 
+
+    #[tokio::test]
+    async fn backend_denied_start_is_durable_unknown_and_cleanup_remains_possible()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let plan=reservation_plan();let a=authorization(m,&plan)?;
+        let mut auth=Authority{ready:true,allow:true};let mut sup=Supervisor(true);
+        let admission=b.admit(&mut l,&c,&s,m,a,&plan,&mut auth,100,20).await.map_err(|e|format!("{e:?}"))?;
+        let res=b.entries().map_err(|e|format!("{e:?}"))?[0].reservation.ok_or("missing")?;
+        let clean=be::Cleanup{attempt:d(60),scope:m.key.scope,stable_config:m.stable_config,
+            reservation:res,receipt:d(85),physical_released:true};
+        assert_eq!(b.finish(&mut l,clean,&mut auth).await,Err(be::Error::Busy));
+        let permit=b.prepare_launch(admission,d(86),m,&c,&s,&mut auth,&mut sup,101,20)
+            .await.map_err(|e|format!("{e:?}"))?;
+        sup.0=false;
+        assert_eq!(b.confirm_started(permit,d(87),&mut sup).await,Err(be::Error::Unauthorized));
+        assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].state,State::Unknown);
+        assert_eq!(l.available(1),Ok(30));
+        b.finish(&mut l,clean,&mut auth).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(80));Ok(())
+    }
     struct Supervisor(bool);
     impl be::LaunchAuthority for Supervisor {
         fn authorize_launch(&mut self,_:Digest,_:Digest,_:r::Reservation,_:Manifest)->bool{self.0}
@@ -889,6 +912,18 @@ mod trial_supervisor_tests{
             demands:vec![tr::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
     }
 
+
+    #[tokio::test]
+    async fn incomplete_campaign_cannot_seal_or_read_completed_history()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;
+        let j=tr::Journal::new(p.clone(),m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let inspect=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(inspect.completed(&run).await,Err(tr::Error::Busy));
+        let sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        assert_eq!(sup.seal(bundle(m)).await,Err(tr::Error::Busy));Ok(())
+    }
     #[tokio::test]
     async fn trial_supervisor_rejects_approval_substitution()->Result<(),String>{
         let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
@@ -989,5 +1024,19 @@ fn collector_expiry_includes_oldest_warmup_for_speed_and_capacity()->Result<(),S
         };
         assert_eq!(expiry,120);
     }
+    Ok(())
+}
+
+#[test]
+fn adapter_rejects_repeated_reservation_and_execution()->Result<(),String>{
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+    let mut driver=ad::Driver::new(FixtureAdapter{unknown:false,no_effect:false,wrong:false},campaign(m,&c,&s)?)
+        .map_err(|e|format!("{e:?}"))?;
+    driver.start(&c,&s,m,d(71),100,20).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(driver.poll(100),Ok(true));
+    assert_eq!(driver.start(&c,&s,m,d(71),100,20),Err(ad::Error::Invalid));
+    // Fixture deliberately reuses the same execution identity.
+    assert_eq!(driver.start(&c,&s,m,d(72),100,20),Err(ad::Error::Unknown));
+    assert_eq!(driver.campaign().state(),w::State::Unknown);
     Ok(())
 }

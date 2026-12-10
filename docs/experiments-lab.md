@@ -155,3 +155,7 @@ D190/D197 permite evaluar velocidad sin energía cuando **ninguna** variante tie
 cargo test -p ai-performance --test experiments
 cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry
 ```
+
+## Cierre de ciclo de evidencias y reservas
+
+Un inicio no autenticado registra Unknown antes de devolver error: mantiene reserva y bloquea nuevas admisiones, pero permite cleanup exacto en el mismo boot si el commit fue confirmado. Un error de almacenamiento incierto conserva el bloqueo de recuperación. Rollback prematuro se rechaza sin invalidar el coordinador. Revisión global de catálogo/settings y TTL invalida admisiones activas. El supervisor trial limita muestras y bytes acumulados antes de retener raw; el adaptador de laboratorio también limita muestras y rechaza reusar reservas/ejecuciones. `Journal::completed` lee sólo la campaña completa en orden, comprueba SHA, codificación canónica, manifest/review/boot/snapshot y unicidad de recibos; `Supervisor::seal` liga cada raw retenido a la huella registrada antes de construir bundle. No restaura ni relanza una campaña, y el verificador de CAS/procedencia sigue obligatorio. Los límites son defensivos, no SLA. 3 tests nuevos escritos, no ejecutados. No cambios de UI ni de APIs compartidas de F21/F23.

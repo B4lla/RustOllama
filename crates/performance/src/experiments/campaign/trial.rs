@@ -157,6 +157,42 @@ impl Journal {
         }
         Ok(out)
     }
+    /// Read a completed campaign's immutable terminal records in worklist
+    /// order. No runtime is started and no previous approval is reissued.
+    /// Caller must still resolve raw bytes in scoped CAS and authenticate them.
+    pub async fn completed(&self,campaign:&runner::Campaign)->Result<Vec<Record>,Error>{
+        if campaign.state()!=runner::State::Complete{return Err(Error::Busy);}
+        let spec=campaign.spec();
+        if spec.manifest.key.scope!=self.scope{return Err(Error::Drift);}
+        let expected=campaign.steps();
+        let rows:Vec<(i64,i64,Option<Vec<u8>>,Vec<u8>)>=sqlx::query_as(
+            "SELECT sequence,state,CASE WHEN length(payload)<=? THEN payload ELSE NULL END,digest
+             FROM f24_trial_steps WHERE scope=? AND campaign=? ORDER BY sequence LIMIT ?")
+            .bind(MAX_RECORD_BYTES as i64).bind(self.scope.as_slice()).bind(spec.campaign.as_slice())
+            .bind((expected.len()+1) as i64).fetch_all(&self.pool).await.map_err(|_|Error::Storage)?;
+        if rows.len()!=expected.len(){return Err(Error::Corrupt);}
+        let mut out=Vec::with_capacity(rows.len());
+        let mut seen=BTreeSet::new();
+        for ((seq,state,bytes,digest),step) in rows.into_iter().zip(expected){
+            let bytes=bytes.ok_or(Error::Corrupt)?;
+            if digest.as_slice()!=codec::hash(&bytes).as_slice(){return Err(Error::Corrupt);}
+            let r:Record=codec::decode("f24-trial-record",&bytes,MAX_RECORD_BYTES).map_err(|_|Error::Corrupt)?;
+            r.bytes()?;
+            if seq!=i64::from(step.sequence)||state!=State::Finished.code()||r.state!=State::Finished
+                ||r.plan.scope!=self.scope||r.plan.step!=*step||r.plan.manifest!=spec.manifest
+                ||r.plan.approval!=campaign.approval()||r.plan.catalog_revision!=spec.catalog_revision
+                ||r.plan.settings_revision!=spec.settings_revision||r.plan.deadline>spec.deadline{
+                return Err(Error::Corrupt);
+            }
+            if out.first().is_some_and(|first:&Record|first.plan.boot!=r.plan.boot
+                ||first.plan.pool_snapshot!=r.plan.pool_snapshot){return Err(Error::Corrupt);}
+            for d in [Some(r.reservation),r.execution,r.raw,r.cleanup].into_iter().flatten(){
+                if !seen.insert(d){return Err(Error::Corrupt);}
+            }
+            out.push(r);
+        }
+        Ok(out)
+    }
     /// Called only at startup while the daemon holds the exclusive instance
     /// lease. Quarantine every unresolved durable record, retaining all
     /// execution/reservation identities. Never release accounting here.
@@ -189,6 +225,7 @@ impl Journal {
 pub struct Supervisor<A:Adapter>{
     journal:Journal,campaign:runner::Campaign,adapter:A,approval:Digest,pool_snapshot:Digest,
     active:Option<Record>,raw:Vec<Raw>,seen:BTreeSet<Digest>,uncertain:bool,
+    samples:usize,raw_bytes:usize,
 }
 impl<A:Adapter> Supervisor<A>{
     pub fn new(journal:Journal,campaign:runner::Campaign,adapter:A,approval:Digest,pool_snapshot:Digest)
@@ -197,11 +234,25 @@ impl<A:Adapter> Supervisor<A>{
             ||campaign.spec().manifest.key.scope!=journal.scope||approval!=campaign.approval()||!super::present(approval)
             ||!super::present(pool_snapshot){return Err(Error::Invalid);}
         Ok(Self{journal,campaign,adapter,approval,pool_snapshot,active:None,
-            raw:Vec::new(),seen:BTreeSet::new(),uncertain:false})
+            raw:Vec::new(),seen:BTreeSet::new(),uncertain:false,samples:0,raw_bytes:0})
     }
     pub fn campaign(&self)->&runner::Campaign{&self.campaign}
     pub fn raw(&self)->&[Raw]{&self.raw}
     pub fn active(&self)->Option<&Record>{self.active.as_ref()}
+    /// Seal only a complete campaign whose raw receipts match the durable
+    /// terminal records. Provenance authorization remains a separate gate.
+    pub async fn seal(&self,bundle:super::collector::Bundle)->Result<(super::collector::Bundle,Vec<u8>),Error>{
+        if self.uncertain||self.active.is_some(){return Err(Error::RecoveryRequired);}
+        let records=self.journal.completed(&self.campaign).await?;
+        let spec=self.campaign.spec();
+        if records.len()!=self.raw.len()||bundle.manifest!=spec.manifest||bundle.campaign!=spec.campaign
+            ||bundle.support.key!=spec.manifest.key{return Err(Error::Drift);}
+        for (r,raw) in records.iter().zip(&self.raw){
+            if r.raw!=Some(provenance::raw_digest(raw).map_err(|_|Error::Corrupt)?)
+                ||r.plan.step!=raw.receipt.step{return Err(Error::Corrupt);}
+        }
+        codec::seal_bundle(bundle,&self.raw).map_err(|_|Error::Invalid)
+    }
     fn ticket(r:&Record)->Result<adapter::Ticket,Error>{
         Ok(adapter::Ticket{step:r.plan.step,reservation:r.reservation,execution:r.execution.ok_or(Error::Drift)?})
     }
@@ -288,8 +339,25 @@ impl<A:Adapter> Supervisor<A>{
                 if raw.receipt.step!=t.step||raw.actual_variant!=t.step.variant||!raw.receipt.cleanup_confirmed{
                     self.stop().await?;return Err(Error::Drift);
                 }
-                let digest=match provenance::raw_digest(&raw){
-                    Ok(d) if !self.seen.contains(&d)&&!self.seen.contains(&raw.receipt.trace)=>d,
+                // Bound the campaign's retained raw evidence before accepting
+                // another receipt. Leave room for the canonical bundle header.
+                let samples=self.samples.checked_add(raw.ttft_samples_micros.len());
+                if raw.ttft_samples_micros.len()>super::collector::MAX_TTFT_PER_RUN
+                    ||raw.peaks.len()>super::collector::MAX_DOMAINS{
+                    self.stop().await?;return Err(Error::Invalid);
+                }
+                let encoded=codec::encode("f24-raw-receipt",&raw,provenance::MAX_ARTIFACT_BYTES);
+                let (digest,bytes)=match encoded{
+                    Ok(bytes) if samples.is_some_and(|n|n<=super::collector::MAX_TTFT_TOTAL)
+                        &&raw.ttft_samples_micros.len()<=super::collector::MAX_TTFT_PER_RUN
+                        &&raw.peaks.len()<=super::collector::MAX_DOMAINS=>{
+                        let d=codec::hash(&bytes);
+                        match self.raw_bytes.checked_add(bytes.len()){
+                            Some(n) if n<=codec::MAX_BUNDLE_BYTES-64*1024
+                                &&!self.seen.contains(&d)&&!self.seen.contains(&raw.receipt.trace)=>(d,n),
+                            _=>{self.stop().await?;return Err(Error::Invalid);}
+                        }
+                    }
                     _=>{self.stop().await?;return Err(Error::Invalid);}
                 };
                 let Some(cleanup)=authority.finished(&r,t,&raw,digest).filter(|d|super::present(*d)
@@ -303,7 +371,8 @@ impl<A:Adapter> Supervisor<A>{
                 let next=r.transition(State::Finished,Some(t.execution),Some(digest),Some(cleanup))?;
                 self.journal.replace(&r,&next).await?;
                 ledger.release(r.plan.job,true).map_err(Error::Ledger)?;
-                self.seen.insert(cleanup);self.seen.insert(digest);self.seen.insert(raw.receipt.trace);self.raw.push(raw);self.active=None;self.uncertain=false;Ok(true)
+                self.seen.insert(cleanup);self.seen.insert(digest);self.seen.insert(raw.receipt.trace);
+                self.samples=samples.ok_or(Error::Invalid)?;self.raw_bytes=bytes;self.raw.push(raw);self.active=None;self.uncertain=false;Ok(true)
             }
         }
     }

@@ -3,6 +3,7 @@
 //! No custom RPC, shell, model download or fallback is implemented here.
 use super::{collector::Raw, integration::{Catalog, Settings}, runner, Manifest};
 use crate::transport::Digest;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
@@ -32,13 +33,16 @@ pub struct Driver<A: Adapter> {
     active: Option<Ticket>,
     raw: Vec<Raw>,
     uncertain: bool,
+    executions:BTreeSet<Digest>,
+    reservations:BTreeSet<Digest>,
+    samples:usize,
 }
 impl<A: Adapter> Driver<A> {
     pub fn new(adapter: A, campaign: runner::Campaign) -> Result<Self, Error> {
         if campaign.state() != runner::State::Ready || !campaign.receipts().is_empty() {
             return Err(Error::Invalid);
         }
-        Ok(Self { adapter,campaign,active:None,raw:Vec::new(),uncertain:false })
+        Ok(Self { adapter,campaign,active:None,raw:Vec::new(),uncertain:false,executions:BTreeSet::new(),reservations:BTreeSet::new(),samples:0 })
     }
     pub fn campaign(&self) -> &runner::Campaign { &self.campaign }
     pub fn raw(&self) -> &[Raw] { &self.raw }
@@ -47,10 +51,12 @@ impl<A: Adapter> Driver<A> {
         reservation: Digest, now: u64, max_age: u64) -> Result<Ticket, Error> {
         if self.uncertain { return Err(Error::Unknown); }
         if self.active.is_some() { return Err(Error::Busy); }
-        if !super::present(reservation) { return Err(Error::Invalid); }
+        if !super::present(reservation)||self.reservations.contains(&reservation) { return Err(Error::Invalid); }
         let step = self.campaign.dispatch(catalog,settings,current,now,max_age).map_err(Error::Runner)?;
         match self.adapter.start(step,reservation) {
-            Ok(t) if t.step == step && t.reservation == reservation && super::present(t.execution) => {
+            Ok(t) if t.step == step && t.reservation == reservation && super::present(t.execution)
+                && !self.executions.contains(&t.execution) => {
+                self.reservations.insert(reservation);self.executions.insert(t.execution);
                 self.active = Some(t); Ok(t)
             }
             Ok(_) | Err(StartError::Unknown) => {
@@ -78,7 +84,11 @@ impl<A: Adapter> Driver<A> {
                 Err(Error::Unknown)
             }
             Poll::Finished(raw) => {
-                if raw.receipt.step != t.step {
+                let samples=self.samples.checked_add(raw.ttft_samples_micros.len());
+                if raw.receipt.step != t.step || raw.actual_variant!=t.step.variant
+                    ||raw.ttft_samples_micros.len()>super::collector::MAX_TTFT_PER_RUN
+                    ||raw.peaks.len()>super::collector::MAX_DOMAINS
+                    ||samples.is_none_or(|n|n>super::collector::MAX_TTFT_TOTAL) {
                     self.uncertain = true;
                     self.campaign.cancel().map_err(Error::Runner)?;
                     return Err(Error::Drift);
@@ -90,6 +100,7 @@ impl<A: Adapter> Driver<A> {
                     }
                     return Err(Error::Runner(e));
                 }
+                self.samples=samples.ok_or(Error::Invalid)?;
                 self.raw.push(*raw);
                 self.active = None;
                 Ok(true)

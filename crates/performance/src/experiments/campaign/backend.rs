@@ -128,8 +128,8 @@ impl Coordinator {
         self.entries()?;self.journal.discard(id,m,evidence,reason).await.map_err(Error::Journal)
     }
     fn unresolved(&self)->Result<bool,Error>{
-        Ok(self.entries()?.iter().any(|e|matches!(e.state,State::Admitted|State::Stopping|State::Unknown)
-            && !self.held.contains_key(&e.attempt)))
+        Ok(self.entries()?.iter().any(|e|matches!(e.state,State::Stopping|State::Unknown)
+            ||(e.state==State::Admitted&&!self.held.contains_key(&e.attempt))))
     }
     /// The caller passes the SAME global F21 ledger used by other jobs.
     /// No physical process may start before this durable admission returns.
@@ -218,9 +218,13 @@ impl Coordinator {
         if e.state!=State::Admitted||e.launch!=Some(permit.launch)||e.reservation!=Some(permit.reservation){
             return Err(Error::Drift);
         }
-        if !super::present(execution)||!supervisor.confirm_started(permit.attempt,permit.launch,execution,permit.reservation){
-            // A physical effect may already exist. Fence all further admissions.
+        if !super::present(execution)||!supervisor.confirm_started(permit.attempt,permit.launch,execution,permit.reservation)
+            ||self.entries()?.iter().any(|entry|entry.execution==Some(execution)){
+            // Persist Unknown instead of permanently disabling local cleanup.
+            // A storage failure still poisons the coordinator until recovery.
             self.uncertain=true;
+            self.journal.lost(permit.attempt).await.map_err(Error::Journal)?;
+            self.uncertain=false;
             return Err(Error::Unauthorized);
         }
         self.uncertain=true;
@@ -235,7 +239,10 @@ impl Coordinator {
             if e.state!=State::Admitted{return false;}
             let Some(h)=self.held.get(&e.attempt) else{return true;};
             let Some(b)=e.decision.binding() else{return true;};
-            now>=h.expires_at||now>b.valid_until||catalog.capability(b.manifest.key)!=Some(b.support)
+            now>=h.expires_at||now>=b.valid_until
+                ||catalog.revision()!=h.reservation.catalog_revision
+                ||settings.revision()!=h.reservation.settings_revision
+                ||catalog.capability(b.manifest.key)!=Some(b.support)
                 ||settings.setting(b.manifest.key)!=Some(h.setting)
                 ||settings.effective(b.manifest.key,catalog,now,max_age)!=Mode::ReviewedUse
         }).map(|e|e.attempt).collect())
@@ -252,6 +259,10 @@ impl Coordinator {
         ->Result<(),Error>{
         self.entries()?;
         let h=self.held.get(&c.attempt).copied().ok_or(Error::Missing)?;
+        let e=self.entries()?.iter().find(|e|e.attempt==c.attempt).ok_or(Error::Missing)?;
+        if !matches!(e.state,State::Stopping|State::Unknown){return Err(Error::Busy);}
+        if e.reservation!=Some(h.reservation){return Err(Error::Drift);}
+        if self.entries()?.iter().any(|e|e.cleanup==Some(c.receipt)){return Err(Error::Duplicate);}
         if c.scope!=self.journal.scope()||c.reservation!=h.reservation||c.stable_config!=h.stable_config{
             return Err(Error::Drift);
         }
