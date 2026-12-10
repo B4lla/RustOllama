@@ -574,3 +574,114 @@ mod resident_tests {
         assert_eq!(p.reserved().unwrap().ram,100);
     }
 }
+
+
+#[cfg(feature="agent-manual-tools-lab")]
+mod manual_tool_tests {
+    use super::*;
+    use ai_agent_core::manual_tools::{ManualWorkspace,ReadTarget,GitCapture,inspect_git};
+    use ai_agent_core::profiles::{Profile,ProfileCatalog};
+
+    fn scope()->Scope {
+        Scope { owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("workspace").unwrap(),
+            project:Some(ProjectId::parse("project").unwrap()),conversation:Some(ConversationId::parse("chat").unwrap()) }
+    }
+    fn new_driver(kind:ToolKind)->Driver<Sink> {
+        let mut h=Harness::new(RunId::parse("run").unwrap(),scope(),R,
+            Limits { model_steps:20,tool_calls:20,total_tokens:2000,deadline_ms:1000,repeats:8 },
+            [kind].into_iter().collect(),Default::default(),false).unwrap();
+        if kind==ToolKind::GitInspect {
+            h.install_profiles(ProfileCatalog::new(vec![Profile { kind,name:"status".into(),fingerprint:[7;32] }]).unwrap()).unwrap();
+        }
+        let j=JournaledSession::new(h,ReviewPolicy { retry_budget:2,cycle_repeats:2,required_profiles:Default::default() },
+            Sink::default(),RetryPolicy { initial_ms:10,max_ms:20,max_consecutive:3 },0).unwrap();
+        Driver::new(j,pin(Mode::Structured),[kind].into_iter().collect()).unwrap()
+    }
+    fn proposed(kind:ToolKind,raw:&str)->Driver<Sink> {
+        let mut d=new_driver(kind);
+        let b=begin(&mut d,1);d.native_delta(1,&b,0,OutputKind::Tool,raw).unwrap();
+        d.native_end(1,&b,EndReason::Tool,usage()).unwrap();d
+    }
+    fn approved(d:&mut Driver<Sink>)->(Policy,ai_tool_broker::Approval,ai_agent_core::resilience::CallBinding) {
+        let p=policy(d,Decision::Ask);let (b,r)=d.pending_request().unwrap();
+        let a=p.approve(r,2,20).unwrap();d.evaluate(2,&p).unwrap();(p,a,b)
+    }
+    fn workspace(dir:&PrivateDir)->ManualWorkspace {
+        let root=dir.0.join("root");let control=dir.0.join("control");
+        std::fs::create_dir(&root).unwrap();std::fs::create_dir(&control).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a"),"uno\né dos\ntres\n").unwrap();
+        ManualWorkspace::open(&root,&control,scope(),R).unwrap()
+    }
+    fn target(binding:ai_agent_core::resilience::CallBinding)->ReadTarget {
+        ReadTarget { scope:scope(),binding,path:"src/a".into(),
+            expected_sha256:ai_workspace::digest("uno\né dos\ntres\n".as_bytes()) }
+    }
+    #[test]
+    fn actual_workspace_read_preserves_line_boundaries_and_feedback() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
+        let (p,a,b)=approved(&mut d);
+        assert_eq!(ws.execute(&mut d,&p,a,target(b),ev("read"),3,||3,None).unwrap(),Next::Continue);
+        let ai_agent_core::session::Feedback::Read(bytes)=&d.feedback().unwrap().output else { panic!("read"); };
+        let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();
+        assert_eq!(v["text"],"uno\né dos\n");assert_eq!(v["returned_lines"],2);assert_eq!(v["eof"],false);
+        assert_eq!(d.harness().receipts().len(),1);
+    }
+    #[test]
+    fn actual_workspace_search_returns_line_and_byte_offset() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);
+        let mut d=proposed(ToolKind::Search,r#"{"tool":"search","arguments":{"path":"src/a","needle":"dos"}}"#);
+        let (p,a,b)=approved(&mut d);ws.execute(&mut d,&p,a,target(b),ev("search"),3,||3,None).unwrap();
+        let ai_agent_core::session::Feedback::Search(bytes)=&d.feedback().unwrap().output else { panic!("search"); };
+        let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();
+        assert_eq!(v["matches"][0]["line"],2);assert_eq!(v["matches"][0]["byte_offset"],7);
+    }
+    #[test]
+    fn manual_target_and_scope_mismatch_do_not_dispatch() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
+        let (p,a,b)=approved(&mut d);let mut t=target(b);t.path="src/other".into();
+        assert!(ws.execute(&mut d,&p,a,t,ev("bad"),3,||3,None).is_err());
+        assert_eq!(d.phase(),Phase::Approval);assert!(d.harness().receipts().is_empty());
+    }
+    #[test]
+    fn changed_file_cannot_yield_successful_receipt() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
+        let (p,a,b)=approved(&mut d);std::fs::write(dir.0.join("root/src/a"),"changed").unwrap();
+        assert!(ws.execute(&mut d,&p,a,target(b),ev("bad"),3,||3,None).is_err());
+        assert_eq!(d.harness().state(),RunState::Interrupted);assert!(d.feedback().is_none());
+    }
+    #[test]
+    fn expired_manual_approval_never_reads_or_returns_feedback() {
+        let dir=PrivateDir::new();let ws=workspace(&dir);let mut d=proposed(ToolKind::Read,READ);
+        let (p,a,b)=approved(&mut d);
+        assert!(ws.execute(&mut d,&p,a,target(b),ev("bad"),20,||3,None).is_err());
+        assert!(d.feedback().is_none());assert!(d.harness().receipts().is_empty());
+    }
+    fn git_capture(binding:ai_agent_core::resilience::CallBinding)->GitCapture {
+        let status=b"# branch.oid (initial)\0# branch.head develop\0? src/a\0".to_vec();
+        GitCapture { scope:scope(),binding,profile_fingerprint:[7;32],before:status.clone(),
+            staged_changes:vec![],staged_stats:vec![],working_changes:vec![],working_stats:vec![],after:status }
+    }
+    #[test]
+    fn git_capture_uses_real_decoder_and_preserves_paths() {
+        let mut d=proposed(ToolKind::GitInspect,r#"{"tool":"git_inspect","arguments":{"profile":"status"}}"#);
+        let (p,a,b)=approved(&mut d);
+        inspect_git(&mut d,&p,a,git_capture(b),ev("git"),3,||3,None).unwrap();
+        let ai_agent_core::session::Feedback::GitInspected(bytes)=&d.feedback().unwrap().output else { panic!("git"); };
+        let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();
+        assert_eq!(v["capture_only"],true);assert_eq!(v["branch"]["utf8"],"develop");
+        assert_eq!(v["untracked"][0]["utf8"],"src/a");
+    }
+    #[test]
+    fn git_capture_drift_and_wrong_profile_never_yield_success() {
+        for drift in [false,true] {
+            let mut d=proposed(ToolKind::GitInspect,r#"{"tool":"git_inspect","arguments":{"profile":"status"}}"#);
+            let (p,a,b)=approved(&mut d);let mut c=git_capture(b);
+            if drift { c.after=b"# branch.oid (initial)\0# branch.head changed\0".to_vec(); }
+            else { c.profile_fingerprint=[8;32]; }
+            assert!(inspect_git(&mut d,&p,a,c,ev("git"),3,||3,None).is_err());
+            assert!(d.feedback().is_none());
+            assert!(d.harness().receipts().is_empty());
+        }
+    }
+}

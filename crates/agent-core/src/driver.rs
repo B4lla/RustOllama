@@ -407,6 +407,26 @@ impl<S: JournalSink> Driver<S> {
         let r = self.journal.authorize(now, wall_ms, policy, approval);
         self.settle(r)
     }
+    /// Separate operator-only laboratory path. Never advertise this as
+    /// containment or call it from an autonomous tool executor. Only reads
+    /// and externally captured Git inspections; always require exact Ask.
+    #[cfg(feature = "agent-manual-tools-lab")]
+    pub(crate) fn manual_read_dispatch(&mut self, now: u64, wall_ms: u64,
+        policy: &Policy, approval: Approval, expected: &CallBinding) -> Result<Dispatch> {
+        self.tick(now)?;
+        let (binding, request) = self.pending_request().ok_or(DriverError::State)?;
+        if &binding != expected || binding.revision != self.revision() {
+            return Err(DriverError::StaleTool);
+        }
+        if self.phase() != Phase::Approval || policy.decide(request) != Decision::Ask
+            || !self.tools.contains(&binding.kind)
+            || !matches!(binding.kind, ToolKind::Read | ToolKind::Search | ToolKind::GitInspect) {
+            return Err(DriverError::GateClosed);
+        }
+        let r = self.journal.authorize(now, wall_ms, policy, Some(approval));
+        self.settle(r)
+    }
+
     /// Explicit local retention only. Bytes are written before the accepted
     /// receipt, never inferred from model data. Storage failures stop the
     /// run; unreferenced bytes are not valid evidence.
