@@ -462,8 +462,12 @@ impl Instance {
     /// and record only the fact that the physical outcome is unknown.
     /// The existing transition journal records that projection, not a new audit time.
     pub async fn recover_check_jobs_preserving_timestamp(&mut self) -> Result<u64> {
-        Ok(sqlx::query("UPDATE maintenance_job SET state='unknown' WHERE state='running'")
-            .execute(&self.pool).await?.rows_affected())
+        let mut tx = self.pool.begin().await?;
+        crate::events::validate_recovery_preflight(&mut tx).await?;
+        let count = sqlx::query("UPDATE maintenance_job SET state='unknown' WHERE state='running'")
+            .execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(count)
     }
 
     /// Recover interrupted fixed jobs and observe the resulting queue atomically.

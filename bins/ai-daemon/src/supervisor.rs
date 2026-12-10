@@ -51,6 +51,47 @@ async fn stop_and_reap(child: &mut Child) -> io::Result<()> {
     Ok(())
 }
 
+/// Best effort after an authorized worker has definitely exited. Reacquire the
+/// cooperative lease once; never kill, wait for or mutate another live owner.
+/// A remaining fixed claim is unknown, not attributable to a particular PID.
+/// If the lease/storage is unavailable, the next normal startup recovers it.
+async fn reconcile_reaped_worker(dir: &Path) {
+    match Instance::open(dir).await {
+        Ok(mut db) => {
+            let result = db.recover_check_jobs_preserving_timestamp().await;
+            db.close().await;
+            match result {
+                Ok(count) => eprintln!("maintenance post-exit recovery; unknown_maintenance_jobs={count}"),
+                Err(error) => eprintln!("maintenance post-exit recovery deferred: {error}"),
+            }
+        }
+        Err(error) => eprintln!("maintenance post-exit recovery deferred: {error}"),
+    }
+}
+
+/// Explicit single fixed check, using the same clock, durable recovery and
+/// error reconciliation as the supervised batch. Never execute another ID.
+pub async fn run_single_check(dir: &Path, id: &ai_domain::JobId) -> Result<CheckJobState, ai_persistence::StoreError> {
+    use ai_persistence::StoreError;
+    let mut clock = ClockGuard::new();
+    let _ = clock.sample();
+    let mut db = Instance::open(dir).await?;
+    let mut recovered = false;
+    let result = async {
+        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
+        recovered = true;
+        if recovery.clock_blocked { return Err(StoreError::MaintenanceClock); }
+        db.run_check_job_guarded(id, |utc| clock.observe(utc)).await
+    }.await;
+    if recovered && result.is_err() {
+        if let Err(error) = db.recover_check_jobs_preserving_timestamp().await {
+            eprintln!("maintenance recovery deferred: {error}");
+        }
+    }
+    db.close().await;
+    result
+}
+
 /// The child owns the storage lease, not the supervisor. There is no PID-file
 /// based killing or automatic restart. Closing the pipe requests a drain, also
 /// when the supervisor itself dies. Only a directly spawned child is signalled.
@@ -95,7 +136,7 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     }
     // This is the daemon's own fixed worker, not a generic subprocess logger.
     // Drain concurrently with wait and cap output even if the child misbehaves.
-    let drain = tokio::spawn(async move {
+    let mut drain = tokio::spawn(async move {
         let mut bytes = Vec::new();
         output.take(MAX_WORKER_OUTPUT + 1).read_to_end(&mut bytes).await?;
         if bytes.len() as u64 > MAX_WORKER_OUTPUT {
@@ -103,33 +144,59 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         }
         Ok::<_, io::Error>(bytes)
     });
+    // A failed output drain is also a supervisor failure, not a reason
+    // to wait out the entire run budget. Successful EOF may precede wait.
+    let mut early_output = None;
     let outcome = tokio::select! {
         biased;
         _ = signals.wait() => {
             drop(control);
             stop_and_reap(&mut child).await?;
+            reconcile_reaped_worker(dir).await;
             return Err(io::Error::other("supervisor stopped; inspect durable job status"));
         }
         _ = tokio::time::sleep(RUN_LIMIT) => None,
         status = child.wait() => Some(status),
+        output = &mut drain => {
+            match output {
+                Ok(Ok(bytes)) => {
+                    early_output = Some(bytes);
+                    tokio::select! {
+                        biased;
+                        _ = signals.wait() => None,
+                        status = timeout(REAP_LIMIT, child.wait()) => status.ok(),
+                    }
+                }
+                Ok(Err(error)) => Some(Err(error)),
+                Err(_) => Some(Err(io::Error::other("worker output drain failed"))),
+            }
+        },
     };
     drop(control);
     match outcome {
         Some(Ok(status)) if status.success() => {
-            let bytes = timeout(REAP_LIMIT, drain).await
-                .map_err(|_| io::Error::other("worker output drain timed out"))?
-                .map_err(|_| io::Error::other("worker output drain failed"))??;
+            let bytes = match early_output {
+                Some(bytes) => bytes,
+                None => timeout(REAP_LIMIT, drain).await
+                    .map_err(|_| io::Error::other("worker output drain timed out"))?
+                    .map_err(|_| io::Error::other("worker output drain failed"))??,
+            };
             acknowledge(WAITING)?;
             acknowledge(PREPARED)?;
             acknowledge(&bytes)
         },
-        Some(Ok(_)) => Err(io::Error::other("maintenance worker failed; inspect durable job status")),
+        Some(Ok(_)) => {
+            reconcile_reaped_worker(dir).await;
+            Err(io::Error::other("maintenance worker failed; inspect durable job status"))
+        },
         Some(Err(error)) => {
             stop_and_reap(&mut child).await?;
+            reconcile_reaped_worker(dir).await;
             Err(error)
         }
         None => {
             stop_and_reap(&mut child).await?;
+            reconcile_reaped_worker(dir).await;
             Err(io::Error::other("maintenance supervisor timed out; inspect durable job status"))
         }
     }
@@ -188,7 +255,7 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         return Err(io::Error::other("worker stopped before opening storage").into());
     }
     let mut clock = ClockGuard::new();
-    clock.sample()?;
+    let _ = clock.sample();
     let mut db = Instance::open(dir).await?;
     let mut startup_recovered = false;
     let result = async {
@@ -204,15 +271,19 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             }
         }
         if stop.load(Ordering::Acquire) { return Ok(true); }
-        let recovery_time = clock.sample()?;
-        let recovered = db.recover_interrupted(recovery_time).await?;
+        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
         startup_recovered = true;
-        println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
+        let recovered = recovery.report;
+        if recovery.clock_blocked {
+            eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
+            return Err(ai_persistence::StoreError::MaintenanceClock);
+        }
         // Recovery is safe even if a previous process recorded a later time:
         // it marks unknown, never replays. Dispatch and expiry must wait for
         // the wall clock to reach the durable maintenance timestamp floor.
         let now = clock.sample()?;
         db.ensure_check_clock_floor(now).await?;
+        println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         let mut completed = 0;
         let mut waited = false;
         let mut expired = 0u64;

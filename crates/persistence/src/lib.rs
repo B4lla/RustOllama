@@ -73,7 +73,7 @@ pub use cas_retention::{CasQuotaDraft,CasVolumeQuota,CasQuotaStatus,CasRetiremen
 pub use physical_cas::{CasPhysicalLimits,VerifiedBlob,CasAuditLimits,CasAudit,MAX_CAS_INLINE_BYTES};
 pub use model_import::{GgufImportDraft,GgufManifest,ImportedGguf};
 pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarget, ModelTagRecord, ModelTagPage, WorkspaceHead, WorkspaceSnapshot, WorkspaceRevisionRecord, WorkspaceRevisionPage};
-pub use events::{EventRecord, RecoveryReport};
+pub use events::{EventRecord, GuardedRecovery, RecoveryReport, RunWriter};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
 pub use maintenance_recovery::{CheckRecoveryPreview, CheckRecoveryReceipt};

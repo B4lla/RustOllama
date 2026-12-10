@@ -46,3 +46,7 @@ Base: `fa440f9b269545e2cdca64b42f0c46f78327d5f7` (0.0.87/v41). Ocho pruebas escr
 ## F01: recuperación exacta del check fijo
 
 `python3 scripts/validation/f01_exact_check_recovery.py -v`: 5/5 sobre SQLite 3.53.1 en memoria. Tres pruebas Rust escritas, no ejecutadas. Sin cambios de migraciones ni dependencias. Ver `docs/evidence/f01-exact-recovery/closure.md`.
+
+## Candidato PR-04 sobre v43
+
+Doce tests trasladados más pruebas del reloj, no ejecutados en este candidato. Los resultados históricos de PR-01 no certifican esta integración. Cargo.lock sin cambio, resolver dependencia Windows y ejecutar comandos de [evidencia](docs/evidence/f01-pr04-integration-v43.md).

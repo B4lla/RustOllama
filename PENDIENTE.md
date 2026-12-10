@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] Candidato aislado PR-04 sobre integración v43 de PR-02: guard Linux/Windows, recovery común, RunWriter y supervisión reconciliados con selección+claim atómicos. Ver [evidencia](docs/evidence/f01-pr04-integration-v43.md).
+- [ ] Revalidar contra HEAD de PR-01/02/05, resolver lockfile Windows y conectar productores externos; no hacer merge de este candidato por sí solo.
+
 - [x] PR-01: guardado y recuperación local de sesiones de proveedor reutilizando v22, con reenvío exacto, estado histórico y CLI redactada. [ADR-092](docs/adr/092-saved-provider-sessions.md).
 
 - [x] PR-01: historial local con alta atómica del chat y título, guardado de mensajes con reenvío exacto, lectura paginada y purga de título y mensajes al borrar el chat. Ver [ADR-091](docs/adr/091-conversation-title-replay.md).
