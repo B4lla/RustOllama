@@ -20,3 +20,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 17 tests escritos (12 + 3 + 2), no ejecutados por ausencia de Cargo. No se conectan cuentas, no se realizan llamadas de red, no se inicia MCP ni se modifica SQLite. El catálogo no está persistido, la UI, instalación real, rollback de paquetes, skills/extensiones y ajustes restantes están pendientes.
+
+## Catálogo offline F17a
+
+`marketplace_catalog` implementa JSON estricto, TTL, filtros, paginación y revisión de cambios de versión ligada al ConnectorManager. Ver `docs/evidence/f17-marketplace-catalog/closure.md`. No acredita instalación física ni proveedores conectados.

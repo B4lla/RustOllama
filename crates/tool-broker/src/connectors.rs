@@ -103,6 +103,7 @@ impl ConnectorManager {
         self.installed.remove(connector);
         Ok(())
     }
+    pub fn scope(&self) -> &Scope { &self.scope }
     pub fn installed(&self) -> impl Iterator<Item = &Manifest> { self.installed.values() }
     /// Revokes old observations before processing refresh. Never fall back to an
     /// earlier account or cached schema when validation fails. Host must supply

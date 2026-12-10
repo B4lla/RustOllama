@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+## F17a catálogo offline
+
+Seis pruebas escritas, no ejecutadas. Catálogo JSON y ciclo de revisión metadata-only; sin fetch, firmas reales, OAuth, instalación de paquetes ni transporte. Ver `docs/evidence/f17-marketplace-catalog/closure.md`.
