@@ -151,6 +151,7 @@ impl Prepared {
     pub fn target(&self) -> &Target { &self.target }
     pub fn executable(&self) -> &Path { self.target.executable() }
     pub fn cwd(&self) -> &Path { self.target.workspace() }
+    pub fn config_dir(&self) -> &Path { &self.profile.config }
     pub fn args(&self) -> &[&str] { &[] }
     pub fn account(&self) -> &AccountKey { self.profile.account() }
     /// Allowlist only; caller MUST clear inherited env first. These variables

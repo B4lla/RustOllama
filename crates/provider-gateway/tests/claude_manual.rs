@@ -1260,3 +1260,78 @@ mod live_surface_tests {
         assert_eq!(s.borrow().closes,1);assert_eq!(s.borrow().clears,1);
     }
 }
+
+mod config_review_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{config_review as c,native as n};
+    use std::{fs,path::{Path,PathBuf}};
+    struct Fixture{_d:tempfile::TempDir,home:PathBuf,config:PathBuf,cwd:PathBuf,temp:PathBuf,managed:PathBuf,exe:PathBuf}
+    fn dir(parent:&Path,name:&str)->PathBuf{let p=parent.join(name);fs::create_dir(&p).unwrap();fs::canonicalize(p).unwrap()}
+    fn fixture()->Fixture{
+        let d=tempfile::tempdir().unwrap();let root=fs::canonicalize(d.path()).unwrap();
+        let home=dir(&root,"home");let config=dir(&home,"config");let temp=dir(&home,"temp");
+        let cwd=dir(&root,"workspace");let managed=dir(&root,"managed");dir(&cwd,".claude");
+        let exe=root.join(if cfg!(windows){"fixture.exe"}else{"fixture"});
+        fs::write(&exe,b"hash fixture").unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();}
+        Fixture{_d:d,home,config,cwd,temp,managed,exe:fs::canonicalize(exe).unwrap()}
+    }
+    fn roots(f:&Fixture)->c::Roots{c::Roots::new(&f.config,&f.cwd,Some(&f.managed)).unwrap()}
+    fn stamp(s:&str,n:u8)->c::Stamp{c::Stamp{evidence:evidence(s),fingerprint:[n;32]}}
+    fn coverage()->c::Coverage{c::Coverage{managed:stamp("managed",1),global_mcp:stamp("global",2),
+        environment:stamp("environment",3),extensions:stamp("extensions",4),trust_permissions:stamp("trust",5),
+        no_extra_charge:stamp("billing",6)}}
+    fn seal(inv:c::Inventory,approvals:Vec<c::Approval>,cov:c::Coverage)->Result<c::Reviewed,c::Error>{
+        let v=verified();c::Reviewed::new(inv,v.account.key,v.account.scope,"fixture-release",cov,approvals,evidence("config"),70)
+    }
+    #[test]
+    fn distinguishes_missing_and_external(){let f=fixture();
+        let inv=c::Inventory::scan(&c::Roots::new(&f.config,&f.cwd,None).unwrap()).unwrap();
+        assert_eq!(inv.items().len(),6);assert!(inv.items()[..4].iter().all(|i|i.presence==c::Presence::Missing));
+        assert!(inv.items()[4..].iter().all(|i|i.presence==c::Presence::External));}
+    #[test]
+    fn classifies_extensions_without_returning_values(){let f=fixture();
+        fs::write(f.config.join("settings.json"),r#"{"hooks":{"PreToolUse":[{"command":"secret-fixture"}]},"permissions":{"allow":["Bash(*)"]},"enabledPlugins":{"fixture":true},"agent":"local"}"#).unwrap();
+        fs::write(f.cwd.join(".mcp.json"),r#"{"mcpServers":{"private-name":{"type":"http","url":"https://example.invalid"},"stdio":{"command":"fixture"}}}"#).unwrap();
+        let inv=c::Inventory::scan(&roots(&f)).unwrap();let a=&inv.items()[0];let m=&inv.items()[3];
+        for finding in [c::Finding::Hooks,c::Finding::Permissions,c::Finding::Plugins,c::Finding::AgentsSkills]{assert!(a.findings.contains(&finding));}
+        assert_eq!(m.server_count,2);assert!(m.findings.contains(&c::Finding::Remote));assert!(m.findings.contains(&c::Finding::Stdio));
+        let redacted=format!("{:?}",inv.items());assert!(!redacted.contains("secret-fixture"));assert!(!redacted.contains("private-name"));assert!(!redacted.contains("example.invalid"));}
+    #[test]
+    fn rejects_duplicate_keys_and_invalid_root(){let f=fixture();let p=f.config.join("settings.json");
+        for raw in [r#"{"env":{"A":"1","A":"2"}}"#,r#"{"hooks":{},"hooks":{}}"#,"[]","{"]{
+            fs::write(&p,raw).unwrap();assert!(matches!(c::Inventory::scan(&roots(&f)),Err(c::Error::Syntax)));}}
+    #[test]
+    fn rejects_oversized_file(){let f=fixture();fs::write(f.config.join("settings.json"),vec![b' ';256*1024+1]).unwrap();
+        assert!(matches!(c::Inventory::scan(&roots(&f)),Err(c::Error::Limit)));}
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_settings(){let f=fixture();fs::write(f.managed.join("fixture.json"),"{}").unwrap();
+        std::os::unix::fs::symlink(f.managed.join("fixture.json"),f.config.join("settings.json")).unwrap();
+        assert!(matches!(c::Inventory::scan(&roots(&f)),Err(c::Error::Path)));}
+    #[test]
+    fn requires_exact_unknown_source_approval(){let f=fixture();fs::write(f.config.join("settings.json"),r#"{"futureSetting":true}"#).unwrap();
+        let inv=c::Inventory::scan(&roots(&f)).unwrap();assert!(matches!(seal(inv.clone(),vec![],coverage()),Err(c::Error::Review)));
+        let a=c::Approval{source:c::Source::User,hash:inv.items()[0].hash.unwrap(),evidence:evidence("approval")};
+        assert!(seal(inv,vec![a],coverage()).is_ok());}
+    #[test]
+    fn denies_bypass_and_api_overrides(){let f=fixture();let p=f.config.join("settings.json");
+        for raw in [r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,r#"{"env":{"ANTHROPIC_API_KEY":"fixture"}}"#]{
+            fs::write(&p,raw).unwrap();let inv=c::Inventory::scan(&roots(&f)).unwrap();
+            assert!(matches!(seal(inv,vec![],coverage()),Err(c::Error::Prohibited)));}}
+    #[test]
+    fn review_detects_disk_external_and_scope_drift(){let f=fixture();let cov=coverage();
+        let review=seal(c::Inventory::scan(&roots(&f)).unwrap(),vec![],cov.clone()).unwrap();
+        let mut v=verified();v.target=Target::new(f.exe.clone(),f.cwd.clone(),"fixture-release".into(),n::binary_sha256(&f.exe).unwrap(),review.digest()).unwrap();
+        let mut profiles=n::Profiles::new();profiles.register(n::Profile::new(v.account.key.clone(),&f.home,&f.config,&f.temp).unwrap()).unwrap();
+        let p=n::Prepared::verify(&v,&profiles,3).unwrap();review.verify(&p,&v,&cov,3).unwrap();
+        let mut changed=cov.clone();changed.environment.fingerprint=[9;32];assert_eq!(review.verify(&p,&v,&changed,3),Err(c::Error::Review));
+        let mut foreign=v.clone();foreign.account.scope.conversation=ConversationId::parse("other").unwrap();
+        assert_eq!(review.verify(&p,&foreign,&cov,3),Err(c::Error::Review));
+        assert_eq!(review.verify(&p,&v,&cov,70),Err(c::Error::Expired));
+        fs::write(f.cwd.join(".claude/settings.local.json"),"{}").unwrap();
+        assert_eq!(review.verify(&p,&v,&cov,3),Err(c::Error::Changed));}
+    #[test]
+    fn does_not_read_login_files(){let f=fixture();fs::write(f.home.join(".claude.json"),"invalid fixture").unwrap();
+        fs::write(f.config.join(".credentials.json"),"invalid fixture").unwrap();assert!(c::Inventory::scan(&roots(&f)).is_ok());}
+}

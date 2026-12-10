@@ -1,6 +1,7 @@
 //! Physical preflight composition. No default backend or uncontained fallback.
 use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::native::{Prepared, Profiles};
+use super::config_review;
 use super::journal::Lifecycle;
 use super::terminal_access::{self as terminal, Binding};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
@@ -36,14 +37,23 @@ pub struct PreparedHost<P: Platform> {
     profiles: Profiles,
     inspected: Option<(Verified, Prepared, Isolation)>,
     suspended: Option<(SpawnProof, Prepared, Isolation)>,
+    config_observer: Option<Box<dyn config_review::Observer>>,
 }
 impl<P: Platform> PreparedHost<P> {
     pub fn new(platform: P, profiles: Profiles) -> Self {
-        Self { platform, profiles, inspected: None, suspended: None }
+        Self { platform, profiles, inspected: None, suspended: None, config_observer: None }
+    }
+    /// Explicit opt-in; legacy lab is not a product admission path.
+    pub fn with_config_observer(mut self, observer: Box<dyn config_review::Observer>) -> Self {
+        self.config_observer = Some(observer); self
     }
     fn preflight(&mut self, reviewed: &Verified) -> Result<(Prepared, Isolation), BackendError> {
         let prepared = Prepared::verify(reviewed, &self.profiles, self.platform.now_ms())
             .map_err(|_| BackendError::Unavailable)?;
+        if let Some(observer) = &mut self.config_observer {
+            let (seal, live) = observer.current(&prepared, reviewed).map_err(|_| BackendError::Unavailable)?;
+            seal.verify(&prepared, reviewed, &live, self.platform.now_ms()).map_err(|_| BackendError::Unavailable)?;
+        }
         let isolation = self.platform.attest(&prepared, reviewed)?;
         if &isolation.verified != reviewed { return Err(BackendError::Unavailable); }
         Ok((prepared, isolation))

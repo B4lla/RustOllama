@@ -338,3 +338,6 @@ pub mod terminal_access;
 
 /// Bounded ephemeral local terminal data plane; native adapters are separate.
 pub mod live_surface;
+
+/// Read-only conservative local configuration review.
+pub mod config_review;

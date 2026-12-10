@@ -79,3 +79,6 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 live surface
 
 10 new tests written (96 cumulative including platform variants/fixtures), not executed. No ConPTY or CLI execution. Ver docs/evidence/f14-claude-live-surface/closure.md.
+
+
+F14 configuration review inventory and optional preflight written; no real discovery, config mutation or provider invocation. See docs/evidence/f14-claude-config-review/closure.md. Nine tests written, not run.
