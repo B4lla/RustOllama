@@ -680,3 +680,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F03/F17 tags versionados
 
 - Candidatos historial máximo 64 revisiones, review 5 min y retirada terminal; no descartar history refs automáticamente. Integrar CAS general, owner lifecycle y leases antes de producción.
+
+### F03/F17 configuración de bibliotecas
+
+- Candidatos 64 bibliotecas por owner y una por volumen/locator hasta reserva compartida; sin default de cuota ni path. Binding estable y verificación privada OS pendientes; coordinar SQL staged con PR #1.

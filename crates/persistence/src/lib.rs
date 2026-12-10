@@ -13,6 +13,7 @@ mod product;
 mod owner_preferences;
 pub mod portable_settings;
 pub mod maintenance_settings;
+pub mod library_settings;
 pub mod marketplace_cache;
 mod replay_grants;
 mod restore_audit;

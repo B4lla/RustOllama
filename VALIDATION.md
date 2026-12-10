@@ -98,3 +98,7 @@ Seis pruebas Rust escritas, no ejecutadas; sin cuota física OS, shared reservat
 ## F03/F17 etiquetas versionadas
 
 Cuatro pruebas Rust escritas, no ejecutadas. Sin GC destructivo ni integración CAS autoritativo. Ver `docs/evidence/f17-versioned-tags/closure.md`.
+
+## F03/F17 settings de bibliotecas
+
+Tres pruebas Rust escritas no ejecutadas, SQL staged sin instalar. Ver `docs/evidence/f17-library-settings/closure.md`.
