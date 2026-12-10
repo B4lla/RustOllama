@@ -1,5 +1,15 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: catálogo persistente de proyectos (v42)
+
+El caso real de CLI Linux crea y renombra un proyecto, vuelve a leerlo en
+otro proceso y exige confirmación para retirarlo. Las pruebas SQLx
+comprueban aislamiento por propietario, bloqueo si hay conversaciones
+vivas, conservación del nombre y referencias al retirar, catálogo v41
+poblado tras el upgrade y rollback si falla el último trigger v42.
+La matriz vuelve a ejecutar las migraciones desde cada versión v1–v41.
+[Comandos y límites](docs/adr/090-project-display-name.md).
+
 ## PR-01: primer arranque y registro SQL
 
 Rust 1.85.1 en Linux. Cuatro pruebas nuevas del bootstrap de persistencia y
@@ -12,8 +22,9 @@ v41, la reabre y pasa el check de integridad.
 Lockfile versionado y manifiesto regenerado para el árbol completo. Clippy
 estricto y formato global no están verdes: siguen advertencias y formateo
 preexistentes fuera de este cambio. CI F01 acotado repite los tests/build
-en Windows y Ubuntu, sin implicar aceptación de toda la PR. No incluye
-CRUD de proyectos/conversaciones, backup cifrado ni ACL de Windows.
+en Windows y Ubuntu; ambos pasaron en [el commit de bootstrap](https://github.com/B4lla/RustOllama/actions/runs/48624006595).
+El CI general seguía rojo por formato global. El incremento de arranque no
+incluía catálogo, conversaciones, backup cifrado ni ACL de Windows.
 
 ## Evidencia histórica (antes de este incremento)
 

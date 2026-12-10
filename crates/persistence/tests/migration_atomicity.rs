@@ -2,7 +2,7 @@ use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError}
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::{error::Error, fs, path::Path};
 
-const MIGRATIONS: [&str; 41] = [
+const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
     include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
     include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
@@ -39,6 +39,7 @@ const MIGRATIONS: [&str; 41] = [
     include_str!("../migrations/0039_node_workspace_authority.sql"),
     include_str!("../migrations/0040_credential_broker.sql"),
     include_str!("../migrations/0041_cas_quota_retention.sql"),
+    include_str!("../migrations/0042_project_display_name.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -446,4 +447,77 @@ async fn v40_to_v41_conflict_preserves_legacy_schema()->TestResult{
     let sentinel:String=sqlx::query_scalar("SELECT sentinel FROM cas_orphan_end").fetch_one(&pool).await?;assert_eq!(sentinel,"keep");
     let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('cas_quota_revision','cas_retirement_receipt','cas_orphan_mark','cas_orphan_sweep')").fetch_one(&pool).await?;assert_eq!(n,0);
     pool.close().await;Ok(())
+}
+
+#[tokio::test]
+async fn v41_project_upgrade_preserves_live_and_retired_identities() -> TestResult {
+    use ai_domain::{ConversationId, ProjectId, WorkspaceId};
+    let dir = private_dir()?;
+    legacy(dir.path(), 41).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::raw_sql(
+        "INSERT INTO local_owner VALUES(1,42,'alice');
+         INSERT INTO owner_workspace(owner_id,workspace_id) VALUES('alice','w');
+         INSERT INTO owner_project(owner_id,project_id,workspace_id)
+             VALUES('alice','live','w'),('alice','old','w');
+         UPDATE owner_project SET retired=1 WHERE project_id='old';
+         INSERT INTO conversation VALUES('alice','chat',100,NULL);
+         INSERT INTO conversation_project VALUES('alice','chat','live');",
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    Instance::upgrade(dir.path()).await?;
+    let workspace = WorkspaceId::parse("w")?;
+    let project = ProjectId::parse("live")?;
+    let old = ProjectId::parse("old")?;
+    let chat = ConversationId::parse("chat")?;
+    let mut db = Instance::open(dir.path()).await?;
+    let rows = db.list_projects(42, &workspace, None, 16).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].id.clone(), rows[0].display_name.as_str(), rows[0].retired), (project.clone(), "live", false));
+    assert_eq!((rows[1].id.clone(), rows[1].display_name.as_str(), rows[1].retired), (old, "old", true));
+    db.rename_project(42, &project, "Proyecto existente").await?;
+    assert_eq!(db.conversation_project(42, &chat).await?.ok_or(StoreError::Integrity)?.project, project);
+    db.close().await;
+    let pool = connect(dir.path(), false).await?;
+    for forbidden in [
+        "UPDATE owner_project_name SET project_id='old'",
+        "INSERT INTO owner_project_name VALUES('alice','old','Retired')",
+        "INSERT INTO owner_project_name VALUES('bob','live','Wrong owner')",
+        "UPDATE owner_project_name SET display_name=char(27)",
+        "DELETE FROM owner_project_name",
+    ] {
+        assert!(sqlx::query(forbidden).execute(&pool).await.is_err(), "{forbidden}");
+    }
+    pool.close().await;
+    Instance::check(dir.path()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_late_trigger_conflict_does_not_publish_name_table() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 41).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::raw_sql(
+        "CREATE TRIGGER project_name_no_delete AFTER INSERT ON setting BEGIN SELECT 1; END;",
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    assert!(Instance::upgrade(dir.path()).await.is_err());
+    let pool = connect(dir.path(), false).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema
+         WHERE name IN ('owner_project_name','project_name_live_insert','project_name_live_update')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((version, leaked), (41, 0));
+    pool.close().await;
+    Ok(())
 }

@@ -152,6 +152,8 @@ fn offline_project_catalog_lifecycle() -> io::Result<()> {
     assert!(call("bind-local-owner", &["alice"])?.status.success());
     assert!(call("lab-create-workspace", &["w"])?.status.success());
     assert!(call("lab-create-project", &["p", "w"])?.status.success());
+    assert!(!call("lab-rename-project", &["p", " "])?.status.success());
+    assert!(call("lab-rename-project", &["p", "Investigación Intel"])?.status.success());
     assert!(call("lab-create-chat", &["chat"])?.status.success());
     assert!(call("lab-bind-project", &["chat", "p"])?.status.success());
     assert!(call("lab-create-session", &["s", "chat"])?.status.success());
@@ -163,10 +165,11 @@ fn offline_project_catalog_lifecycle() -> io::Result<()> {
     assert!(call("lab-delete-chat", &["chat", "--confirm"])?.status.success());
     assert!(!call("lab-retire-project", &["p"])?.status.success());
     assert!(call("lab-retire-project", &["p", "--confirm"])?.status.success());
+    assert!(!call("lab-rename-project", &["p", "Otro nombre"])?.status.success());
     assert!(call("lab-retire-workspace", &["w", "--confirm"])?.status.success());
     let listed = call("lab-list-projects", &["w"])?;
     assert!(listed.status.success());
-    assert!(String::from_utf8_lossy(&listed.stdout).contains("project=p workspace=w retired=true"));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains(r#"project=p workspace=w retired=true name="Investigación Intel""#));
     assert!(call("check", &[])?.status.success());
     Ok(())
 }

@@ -6,6 +6,8 @@ Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de re
 
 ## Qué se ha hecho
 
+- PR-01: [catálogo local de proyectos](docs/adr/090-project-display-name.md) con nombre editable, referencias estables y retirada lógica. La migración v42 es explícita en bases existentes.
+
 - 0.0.87 F01/F03/F09/D17/D28/D70: v41 cuotas revisadas persistentes, cargo lógico por referencia y global/exact scope, límites físicos de pico committed+staging y espacio libre mediante fs2, preflight integrado en publicación CAS y trigger metadata, receipts de tombstones, review/retire exacto de candidatos, dry-run de huérfanos, mark con gracia 24 h, sweep intent durable y recheck antes de unlink de archivos nunca registrados, receipt de ausencia observada y reconcile sin replay, auditoría de sweeps pendientes. Ocho tests escritos, no ejecutados; ADR-089. No GC de blobs registrados, staging cleanup ni backup cifrado.
 
 - 0.0.86 F12a/F19e/F17b: v40 broker central offline, referencia opaca de cuenta Git/epoch, consultas tipadas PR, provider turn sólo cuenta suscripción/sesión/capability fijadas, connector read con schema/args/exposición/aprobación previa. Review digest de política read/network/credential y parent grants, grant exacto por intento/nodo/canal/nonce y presupuesto, claim único, reserva de dispatch connector atómica, revocación y recuperación/reconciliación de efecto incierto; no libera lease con claim pendiente. Cinco tests escritos, no ejecutados; ADR-088. Sin vault real, autenticación, login, proxy ni ejecución externa.

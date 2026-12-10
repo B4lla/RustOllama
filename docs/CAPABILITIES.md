@@ -4,7 +4,8 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
-| Bootstrap de persistencia | Primer arranque crea SQLite en directorio privado; reapertura sin sobrescritura, upgrade explícito | Arranque del daemon y migraciones v1–v41 probados en Linux; Windows pendiente de CI |
+| Bootstrap de persistencia | Primer arranque crea SQLite en directorio privado; reapertura sin sobrescritura, upgrade explícito | CI acotado verde en Ubuntu y Windows para el commit de bootstrap (v41) |
+| Catálogo local v42 | Alta, listado, nombre editable y retirada lógica con referencias históricas | Persistencia y CLI Linux; conexión a la interfaz y catálogo Windows, pendientes |
 | Review scheduler v16 | Ventanas, propuestas missed, wakeup, cierre exacto y preflight local CAS | Dos tests escritos; no timer, RRULE, grants ni dispatch |
 | Autoría scheduler v16 | Borradores pausados y revisiones atómicas, cancelación y retiro, lectura keyset exacta | 4 pruebas Rust escritas; sin auth de app, dispatch ni ejecución |
 | Recovery scheduler v16 | Historial de intentos, cuarentena sin liberar slot y expiración acotada | 1 prueba Rust escrita; sin reconciliación física ni dispatch |

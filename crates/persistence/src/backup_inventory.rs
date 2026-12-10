@@ -129,6 +129,7 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 41, name: "cas_orphan_mark", columns: &["owner_id","mark_id","hash","bytes","preview_hash","marked_ms","eligible_ms"] },
     TableSpec { since: 41, name: "cas_orphan_sweep", columns: &["owner_id","mark_id","review_hash","evidence_hash","recorded_ms"] },
     TableSpec { since: 41, name: "cas_orphan_end", columns: &["owner_id","mark_id","outcome","evidence_hash","recorded_ms"] },
+    TableSpec { since: 42, name: "owner_project_name", columns: &["owner_id", "project_id", "display_name"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -773,6 +774,10 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (41, "trigger", "cas_orphan_mark_duplicate"),
     (41, "trigger", "cas_orphan_sweep_duplicate"),
     (41, "trigger", "cas_orphan_end_duplicate"),
+    (42, "table", "owner_project_name"),
+    (42, "trigger", "project_name_live_insert"),
+    (42, "trigger", "project_name_live_update"),
+    (42, "trigger", "project_name_no_delete"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

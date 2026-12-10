@@ -46,6 +46,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0039_node_workspace_authority.sql"),
     include_str!("../migrations/0040_credential_broker.sql"),
     include_str!("../migrations/0041_cas_quota_retention.sql"),
+    include_str!("../migrations/0042_project_display_name.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 /// Latest schema supported by this binary. A newer store is never opened for writing.

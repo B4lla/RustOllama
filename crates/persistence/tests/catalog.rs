@@ -22,12 +22,21 @@ async fn catalog_refs_persist_and_retire_in_dependency_order() -> TestResult {
     db.bind_local_owner(42, &OwnerId::parse("alice")?).await?;
     db.create_workspace(42, &workspace).await?;
     db.create_project(42, &project, &workspace).await?;
+    assert_eq!(db.list_projects(42, &workspace, None, 1).await?[0].display_name, "project");
     db.create_conversation(42, &chat, 100).await?;
     db.bind_conversation_project(42, &chat, &project).await?;
     db.create_session(42, &session, &chat, 101).await?;
+    db.rename_project(42, &project, "Original name").await?;
+    assert!(matches!(db.rename_project(43, &project, "Other owner").await, Err(StoreError::CatalogUnavailable)));
+    for invalid in ["", "   ", "line\nbreak", "a\0b", "trailing ", &"á".repeat(129)] {
+        assert!(matches!(db.rename_project(42, &project, invalid).await, Err(StoreError::InvalidProjectName)));
+    }
+    db.rename_project(42, &project, "Investigación Arc").await?;
     db.close().await;
     let mut db = Instance::open(dir.path()).await?;
     let reference = db.session_project(42, &session).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(db.list_projects(42, &workspace, None, 1).await?[0].display_name, "Investigación Arc");
+    assert!(db.list_projects(43, &workspace, None, 1).await?.is_empty());
     assert_eq!(reference.workspace, workspace);
     assert_eq!(reference.project, project);
     assert_eq!(db.conversation_project(42, &chat).await?, Some(reference.clone()));
@@ -39,7 +48,11 @@ async fn catalog_refs_persist_and_retire_in_dependency_order() -> TestResult {
     db.retire_project(42, &project).await?;
     db.retire_workspace(42, &workspace).await?;
     assert!(db.list_workspaces(42, None, 1).await?[0].retired);
-    assert!(db.list_projects(42, &workspace, None, 1).await?[0].retired);
+    let projects = db.list_projects(42, &workspace, None, 1).await?;
+    assert!(projects[0].retired);
+    assert_eq!(projects[0].display_name, "Investigación Arc");
+    assert!(matches!(db.rename_project(42, &project, "No resurrection").await, Err(StoreError::CatalogUnavailable)));
+    assert!(db.create_project(42, &project, &workspace).await.is_err());
     assert!(db.create_workspace(42, &workspace).await.is_err());
     assert_eq!(db.session_project(42, &session).await?, Some(reference));
     db.close().await;
