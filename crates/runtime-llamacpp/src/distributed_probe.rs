@@ -655,6 +655,8 @@ async fn baseline(
 fn model_command(config: &Config, key: &Path, r: &Chat, proxy_port: u16) -> Command {
     let mut cmd = private_model_command(config, key);
     cmd.args([
+        "--fit",
+        "off",
         "--no-log-jsonl",
         "--log-colors",
         "off",

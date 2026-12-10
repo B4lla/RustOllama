@@ -55,3 +55,16 @@ Perfil opt-in `rpc-lab-runner`. Doce pruebas Rust escritas, no ejecutadas; check
 - `cargo test --locked --workspace --all-features --no-fail-fast`: 601 aprobadas, 2 ignoradas de fixtures, 8 fallos de diagnóstico dependientes de AF_UNIX en la sandbox (creación de sockets Unix rechazada con EPERM). El formato global tiene diferencias heredadas, no se reescriben crates ajenos.
 - El helper GGML de la revisión 1579b02 y OpenVINO SDK 2025.4.0 compilaron con CMake 3.31.6. AGP1 CPU aceptó su grafo a través de `arc-probe`; OVP1 CPU inventarió, ejecutó ReLU y coincidió exactamente con la referencia en warmup y cinco repeticiones. No son pruebas de GPU Arc, Vulkan, SYCL o NPU.
 - El workflow F20 exige lockfile y comprueba todas las features en Ubuntu y Windows; el runner físico en dos nodos y el soporte operacional Windows siguen fuera de la evidencia local.
+
+## F20 — prueba integrada CPU con binarios reales en loopback
+
+PASS con llama.cpp 1579b02545274244eb159d204218d8dfab37baf0, GGML RPC
+habilitado, Rust 1.85.1 y CMake 3.31.6. Dos procesos nativos en un host
+aislado y GGUF generado para probar el contrato; SSH fue sustituido por el
+fixture descrito en la guía. Se observaron una capa local y una RPC, cuatro
+tokens de texto sintético idénticos al baseline, tráfico bidireccional,
+recibo de cierre del hijo remoto y puertos cerrados. Un reparto incompatible
+fue rechazado sin generación. La primera corrida real detectó un mapa
+preliminar duplicado por auto-fit; el perfil revisado lo desactiva para que
+la traza comprobada sea la carga efectiva. No extrapolar a dos equipos
+físicos ni a Arc, SYCL, Vulkan o NPU.

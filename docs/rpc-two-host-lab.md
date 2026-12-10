@@ -146,3 +146,28 @@ de bytes/token, casos de caída bajo carga y ACL/contención Windows. Para cerra
 la aceptación de producto: dos equipos físicos aislados, evidencias de
 placement y transferencia real, contraste local/cliente, cleanup y matriz
 CPU+CPU, CUDA+CPU y Arc sólo con soporte medido.
+
+## Prueba reproducible con dos procesos reales en un mismo host
+
+El paquete no contiene pesos de terceros. La prueba genera un GGUF minúsculo
+sintético con dos capas y ejecuta los binarios CPU reales del commit fijado.
+Sustituye **sólo** SSH por un fixture de transporte TCP en loopback. Las
+manifestaciones de claves son datos de prueba, sin secretos. No acredita
+autenticación de SSH, red física ni rendimiento de un modelo real.
+
+Después de compilar el runner y los binarios `llama-server` y
+`ggml-rpc-server` con RPC activado en el checkout upstream revisado:
+
+```sh
+PYTHONPATH="$LLAMA_SOURCE/gguf-py" python3 scripts/validation/f20_real_two_process_fixture.py \
+  --upstream "$LLAMA_SOURCE" --native-bin "$LLAMA_BUILD/bin" \
+  --runner "$PWD/target/debug/llama-probe" --work-dir "$LAB_PRIVATE_DIR"
+```
+
+Requiere Python 3.11+ y NumPy; no descarga modelos. Aserciones: una capa local
+y otra RPC observadas, cuatro tokens de texto sintético idénticos a la
+referencia, payload en ambas direcciones, recibo de cierre y puertos cerrados.
+Un reparto incompatible debe rechazarse sin salida ni generación.
+El runner desactiva el ajuste automático (`--fit off`): la versión fijada
+puede emitir un mapa preliminar de ajuste de memoria antes del mapa real;
+no se usa ese mapa preliminar como autorización para enviar el prompt.

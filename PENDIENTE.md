@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F20 smoke reproducible en un host: generación CPU real con dos procesos y un GGUF sintético, comparación con baseline, RPC bidireccional, cleanup y rechazo de reparto incorrecto. SSH simulado sólo en el fixture; siguen pendientes LAN física y Windows operacional.
+
 - [x] F20/F22 cierre reproducible Linux: Cargo.lock conciliado, suites all-features y Clippy estricto de runtime, recuperación de lease corregida, benchmarks CPU de los helpers GGML y OpenVINO. CI específico en Ubuntu/Windows; quedan ejecución nativa Windows, Arc/NPU y pruebas con dos hosts físicos, aparte del formato heredado del workspace.
 
 - [x] F20/F20a ruta ejecutable de laboratorio: binarios revisados, worker local o gestionado por SSH, reparto de capas verificado antes del prompt, resultado acotado, payload por carga/generación y comparación local. Ver `docs/rpc-two-host-lab.md`.
