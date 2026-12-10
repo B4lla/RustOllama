@@ -57,6 +57,26 @@ impl<S:CheckpointStore> EditorSession<S>{
         Ok(Self{store,scope,state,generation,bytes,poisoned:false})
     }
     pub fn generation(&self)->u64{self.generation}
+    fn message_job(edit:&Edit)->Result<&Job,super::messages::MessageError>{
+        match edit{Edit::Register{job,..}|Edit::Replace{job,..}=>Ok(job),_=>Err(super::messages::MessageError::Invalid)}
+    }
+    pub fn preview_message(&self,edit:&Edit,text:&str)->super::messages::Result<(Review,super::messages::MessageReceipt)>{
+        let job=Self::message_job(edit)?;
+        let r=self.preview(edit)?;
+        Ok((r,super::messages::preview_message(&self.scope,job,text)?))
+    }
+    /// Material first, then checkpoint CAS. Failed/stale commits may leave
+    /// an inert immutable record, never a dangling committed reference.
+    pub async fn apply_message(&mut self,edit:&Edit,text:&str,messages:&super::messages::MessageStore,
+        expected_generation:u64,expected_sha:&str,confirmed:bool)->super::messages::Result<(Review,super::messages::MessageReceipt)>{
+        use super::messages::MessageError;
+        if !confirmed{return Err(MessageError::Denied);}
+        let (r,_)=self.preview_message(edit,text)?;
+        if r.generation!=expected_generation||r.review_sha256!=expected_sha{return Err(MessageError::Conflict);}
+        let receipt=messages.publish(&self.scope,Self::message_job(edit)?,text,true)?;
+        let r=self.apply(edit,expected_generation,expected_sha,true).await?;
+        Ok((r,receipt))
+    }
     fn prepare(&self,edit:&Edit)->Result<Prepared,DurableError>{
         if self.poisoned{return Err(DurableError::Poisoned);}
         quiescent(&self.state)?;

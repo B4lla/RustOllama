@@ -98,3 +98,5 @@ F03 operador LAN (ADR-095): tres pruebas escritas, no ejecutadas (una Unix-only)
 F03 grant de archivos de proyecto (ADR-096): tres pruebas escritas, no ejecutadas. `cargo test --locked -p ai-model-store --features shared-cas-lab --test shared_general_replication`; `cargo test --locked -p ai-node-agent --features cas-replication-cli --lib`. Sin prueba de red, pairing ni autorización de producto.
 
 F16 editor durable (ADR-097): cuatro pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_editor`; sin ejecución de tareas o proveedor; Cargo.lock no disponible mediante consulta de contenido.
+
+F16 mensajes (ADR-098): tres pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages`. Sin llamada proveedor, dispatch real, cifrado/ACL validada ni pruebas de crash.

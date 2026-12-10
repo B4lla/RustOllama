@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod sqlite;
 #[cfg(feature = "scheduler-lab-operator")]
 pub mod editor;
+#[cfg(feature = "scheduler-lab-operator")]
+pub mod messages;
 
 const LEGACY_VERSION: u32 = 1;
 const TIMELINE_VERSION: u32 = 2;

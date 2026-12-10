@@ -1,6 +1,6 @@
 //! Explicit local offline F16 lab. No prompt material, execution, auth, or
 //! product DB. Use a disposable private directory and cooperating writers.
-use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},sqlite::SqliteCheckpointStore};
+use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},messages::{MessageStore,MAX_MESSAGE_BYTES,prompt_digest},sqlite::SqliteCheckpointStore};
 use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
 use ai_tool_broker::Scope;
 use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode,SqliteSynchronous}};
@@ -10,6 +10,10 @@ const HELP:&str="Offline scheduler laboratory; explicit scope; no dispatch
 scheduler-probe init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- NOW_MS PARALLEL --confirm-private
 scheduler-probe preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json
 scheduler-probe apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json GENERATION REVIEW_SHA --confirm-quiescent
+scheduler-probe message-digest ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- PROMPT.txt
+scheduler-probe message-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt
+scheduler-probe message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt MESSAGE_DIR GENERATION REVIEW_SHA --confirm-private-message
+scheduler-probe message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR
 scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
 scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe occurrences ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB AFTER_DUE|- LIMIT
@@ -18,7 +22,7 @@ scheduler-probe occurrence-history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe attempts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS
 EDIT.json is a bounded, private JSON enum: Register, Replace, Control, Advance or Extend.
 Register/Replace accept Job (prompt/policy/revision digests; model/account references) and optional CalendarDraft.
-No provider call, worker claim or permission grant. Advance updates only laboratory clock.
+Message material is plaintext in a separate existing private directory; no printing of text.\nNo provider call, worker claim or permission grant. Advance updates only laboratory clock.
 Apply requires operator confirmation that no external scheduler/worker is using this root.
 ";
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
@@ -63,6 +67,20 @@ fn read_edit(p:&Path)->Result<Edit>{
     let mut b=Vec::new();File::open(p)?.take(MAX+1).read_to_end(&mut b)?;
     if b.len() as u64!=m.len()||b.len() as u64>MAX{return Err("edit changed".into());}
     Ok(serde_json::from_slice(&b)?)
+}
+fn read_message(p:&Path)->Result<String>{
+    directory(p.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(p)?;
+    if m.len()==0||m.len()>MAX_MESSAGE_BYTES as u64{return Err("message size".into());}
+    let mut raw=Vec::new();File::open(p)?.take(MAX_MESSAGE_BYTES as u64+1).read_to_end(&mut raw)?;
+    if raw.len() as u64!=m.len(){return Err("message changed".into());}
+    let text=String::from_utf8(raw).map_err(|_|"invalid UTF-8 message")?;
+    prompt_digest(&text).map_err(error)?;Ok(text)
+}
+fn message_store(root:&Root,path:&Path)->Result<MessageStore>{
+    let p=directory(path)?;
+    if p.starts_with(&root.path)||root.path.starts_with(&p){return Err("separate message directory required".into());}
+    MessageStore::open(&p).map_err(error)
 }
 struct Root{path:PathBuf,_lease:File}
 impl Root{
@@ -125,6 +143,35 @@ async fn run(a:&[String])->Result<()>{
             let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
             let mut q=EditorSession::open(store,scope).await.map_err(error)?;
             output(&q.apply(&edit,generation,h,true).await.map_err(error)?)?;drop(q);conn.close().await?;
+        },
+        ("message-digest",[prompt])=>{
+            let text=read_message(Path::new(prompt))?;
+            output(&serde_json::json!({"prompt":prompt_digest(&text).map_err(error)?,"bytes":text.len()}))?;
+        },
+        ("message-preview",[edit,prompt])=>{
+            let edit=read_edit(Path::new(edit))?;let text=read_message(Path::new(prompt))?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope).await.map_err(error)?;
+            let (review,message)=q.preview_message(&edit,&text).map_err(error)?;
+            output(&serde_json::json!({"review":review,"message":message}))?;drop(q);conn.close().await?;
+        },
+        ("message-apply",[edit,prompt,messages,g,h,c]) if c=="--confirm-private-message"=>{
+            let edit=read_edit(Path::new(edit))?;let text=read_message(Path::new(prompt))?;let generation=n(g)?;digest(h)?;
+            let root=Root::lock(Path::new(&a[1]))?;let messages=message_store(&root,Path::new(messages))?;
+            let mut conn=root.connect(false,false).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let mut q=EditorSession::open(store,scope).await.map_err(error)?;
+            let (review,message)=q.apply_message(&edit,&text,&messages,generation,h,true).await.map_err(error)?;
+            output(&serde_json::json!({"review":review,"message":message}))?;drop(q);conn.close().await?;
+        },
+        ("message-verify",[id,rev,messages])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;
+            let messages=message_store(&root,Path::new(messages))?;
+            let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let job=s.revision(&scope,id,rev).await.map_err(error)?.ok_or("job revision missing")?;
+            output(&messages.verify(&scope,&job).map_err(error)?)?;drop(s);conn.close().await?;
         },
         ("jobs",[after,limit])=>{
             let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;

@@ -1,0 +1,69 @@
+#![cfg(feature="scheduler-lab-operator")]
+#![allow(clippy::unwrap_used)]
+use ai_agent_core::scheduler::*;
+use ai_agent_core::scheduler::durable::{DurableScheduler,DurableError,editor::{Edit,EditorSession},messages::{MessageStore,MessageError,prompt_digest},sqlite::SqliteCheckpointStore};
+use ai_domain::{OwnerId,WorkspaceId,ProjectId};
+use ai_tool_broker::Scope;
+use sqlx::{Connection,SqliteConnection};
+fn scope()->Scope{Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("ws").unwrap(),
+    project:Some(ProjectId::parse("p").unwrap()),conversation:None}}
+fn job(text:&str)->Job{Job{id:"j".into(),revision:[1;32],policy:[2;32],prompt:prompt_digest(text).unwrap(),
+    target:Target::Local{model:"fixture".into()},context:Context::Live,timezone:"UTC".into(),recurring:false,
+    occurrences:vec![Occurrence{due_ms:10,latest_start_ms:20}],missed:Missed::Skip,expires_ms:100,max_tokens:100,
+    max_runtime_ms:10,cost:None,max_attempts:1,retry_delay_ms:1,notify_local:true}}
+fn private_temp()->tempfile::TempDir{
+    let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    d
+}
+#[tokio::test]
+async fn persist_then_claim_and_resolve_exact_message(){
+    let d=private_temp();let m=MessageStore::open(d.path()).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let s=scope();let j=job("message");let edit=Edit::Register{job:j.clone(),calendar:None};
+    let store=SqliteCheckpointStore::install(&mut conn).await.unwrap();
+    let q=DurableScheduler::initialize(store,s.clone(),0,1).await.unwrap();
+    let mut e=EditorSession::open(q.into_store(),s.clone()).await.unwrap();
+    assert!(e.preview_message(&edit,"changed").is_err());
+    let (review,_)=e.preview_message(&edit,"message").unwrap();
+    assert!(e.apply_message(&edit,"message",&m,review.generation,&review.review_sha256,false).await.is_err());
+    assert!(matches!(m.verify(&s,&j),Err(MessageError::Missing)));
+    e.apply_message(&edit,"message",&m,review.generation,&review.review_sha256,true).await.unwrap();
+    drop(e);drop(m);let m=MessageStore::open(d.path()).unwrap();
+    let mut q=DurableScheduler::restore(SqliteCheckpointStore::open(&mut conn).await.unwrap(),s.clone(),10).await.unwrap();
+    let auth=Authorization{scope:s.clone(),job:j.id.clone(),revision:j.revision,policy:j.policy,target:j.target.clone(),
+        preapproved:true,valid_until_ms:90};
+    let l=q.claim(&s,&j.id,10,"w",20,&auth).await.unwrap();
+    let mut wrong=l.clone();wrong.worker="other".into();
+    assert!(q.start_with_message(&s,&wrong,&auth,&m).await.is_err());
+    let r=q.start_with_message(&s,&l,&auth,&m).await.unwrap();
+    assert_eq!(r.text(),"message");assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Running);
+    assert!(q.start_with_message(&s,&l,&auth,&m).await.is_err());
+}
+#[tokio::test]
+async fn missing_material_never_commits_start(){
+    let d=private_temp();let m=MessageStore::open(d.path()).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let s=scope();let j=job("missing");
+    let store=SqliteCheckpointStore::install(&mut conn).await.unwrap();
+    let mut q=DurableScheduler::initialize(store,s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();q.advance(10).await.unwrap();
+    let auth=Authorization{scope:s.clone(),job:j.id.clone(),revision:j.revision,policy:j.policy,target:j.target.clone(),
+        preapproved:true,valid_until_ms:90};
+    let l=q.claim(&s,&j.id,10,"w",20,&auth).await.unwrap();
+    let g=q.generation().unwrap();
+    assert!(matches!(q.start_with_message(&s,&l,&auth,&m).await,Err(MessageError::Missing)));
+    assert_eq!(q.generation().unwrap(),g);assert_eq!(q.state(&s,&j.id,10).unwrap(),State::Claimed);
+}
+#[test]
+fn immutable_scope_and_revision_binding_and_tamper(){
+    let d=private_temp();let m=MessageStore::open(d.path()).unwrap();let s=scope();let j=job("text");
+    assert!(!m.publish(&s,&j,"text",true).unwrap().reused);
+    assert!(m.publish(&s,&j,"text",true).unwrap().reused);
+    let mut other=s.clone();other.project=None;assert!(matches!(m.verify(&other,&j),Err(MessageError::Missing)));
+    let mut changed=j.clone();changed.policy=[9;32];assert!(matches!(m.publish(&s,&changed,"text",true),Err(MessageError::Conflict)));
+    let p=std::fs::read_dir(d.path()).unwrap().map(|e|e.unwrap().path()).find(|p|p.extension().is_some_and(|x|x=="json")).unwrap();
+    let mut v:serde_json::Value=serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();v["text"]="evil".into();
+    std::fs::write(p,serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(m.verify(&s,&j).is_err());
+}

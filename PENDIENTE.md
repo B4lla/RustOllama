@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-098): material de mensaje inmutable exact-scope/job/revision, digest real, preview/apply y verificación, resolución ligada a Start durable. Tres pruebas escritas, no ejecutadas.
+- [ ] F16 mensaje: dispatcher real y broker/worker/fencing, protección de texto en reposo y ACL Windows, retención y resultados; no usar CLI lab como servicio.
+
 - [x] F16 (ADR-097): editor offline CAS durable, preview/apply, RRULE, reemplazo, pausa/reanudación, cancelación, extensión, selección de referencias y consultas de historial. Cuatro pruebas escritas, no ejecutadas.
 - [ ] F16 producto: resolución de prompt, ejecución autenticada/daemónica, fencing y notificación final Windows/Linux. Resolver dependencias/lockfile y validar.
 
