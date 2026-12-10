@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 laboratorio de guardado opt-in: revisión/confirmación versionada de path y hashes, worker no cancelable, preflight y replace/checkpoint existentes, readback y receipt verificado, rollback del último receipt, bloqueo ante incertidumbre y cierre/navegación durante mutación. Default solo lectura. 8 tests escritos, no ejecutados.
+- [ ] **Residual guardado:** permisos/broker de producto, CAS atómico e identidad frente a escritores externos, recuperación durable/restart y cierre OS Floem, aceptación Windows/ambos candidatos. F04 laboratorio quiescente; no gate cerrado.
+
 - [x] F00a/F04 borrador workspace en memoria: Buffer existente 64 KiB, edición por teclado, selección/clipboard y undo/redo, hash baseline/borrador, revisión de intervalo, original/borrador paginados, comprobación externa hash por worker sin escritura, conservación al navegar, descarte confirmado, guardas cierre/checkpoint. Seis tests escritos, no ejecutados.
 - [ ] **Residual workspace editable:** UI de edición multilinea nativa/IME/puntero, multiarchivo, CAS y checkpoint/rollback autorizados, cierre OS Floem, pruebas Windows y GPUI/Floem. No persistencia de borradores ni mutación del archivo original.
 

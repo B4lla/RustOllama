@@ -13,6 +13,7 @@ mod diagnostic_queue;
 mod git_capture;
 mod workspace_view;
 mod workspace_draft;
+mod workspace_write;
 pub use workspace_view::{WorkspaceCommand, WorkspaceRequest, WorkspaceCompletion};
 pub use git_capture::{GitCaptureCommand, GitCaptureRequest, GitCaptureCompletion, GitCaptureFilter};
 pub use diagnostic_queue::{DiagnosticRequest, DiagnosticCompletion};
@@ -552,6 +553,7 @@ impl Model {
     pub fn dispatch(&mut self, action: Action) -> bool {
          self.pointer_end();
         self.composition_cancel();
+        if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
         if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         if self.workspace_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::ToggleFolder(_) | Action::OpenFile { .. } | Action::ExplorerFilter { .. } | Action::ExplorerClear { .. } | Action::ExplorerEdge { .. } | Action::ExplorerOpen { .. } | Action::ExplorerContentOpen { .. }) { return false; }
         let (panel, start) = match action {
@@ -1182,7 +1184,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir>] [--git-status-capture <file>] [--diagnostic-dir <private-directory>]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--diagnostic-dir <private-directory>]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1216,7 +1218,10 @@ pub fn model_from_args() -> io::Result<Model> {
         model.diagnostic.configure(dir);
     }
     if let Some(file) = git_capture_file { model.git_capture.configure(file); }
-    if let Some((root, control)) = workspace_config { model.workspace_view.configure(root, control); }
+    if let Some((root, control, write)) = workspace_config {
+        model.workspace_view.configure(root, control);
+        if write {model.workspace_view.enable_write_lab();}
+    }
     Ok(model)
 }
 

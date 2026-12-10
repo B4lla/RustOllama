@@ -31,7 +31,7 @@ impl Model {
         let Some(store) = self.session.as_ref() else { return false; };
         self.session_status = if self.studio.any_dirty() { Text::StudioCheckpointBlocked }
             else if self.composer.has_draft() { Text::ComposeSessionBlocked }
-            else if self.workspace_view.dirty_state().1 { Text::WorkspaceSessionBlocked }
+            else if self.workspace_view.dirty_state().1 || self.workspace_view.mutation_in_flight() { Text::WorkspaceSessionBlocked }
             else if self.tabs().iter().any(|tab| tab.dirty) { Text::SessionDirty }
             else if self.display.loading || self.display.error.is_some()
                 || self.split_page.as_ref().is_some_and(|p| p.loading || p.error.is_some()) { Text::SessionBusy }

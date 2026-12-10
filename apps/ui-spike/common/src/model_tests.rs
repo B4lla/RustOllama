@@ -3532,3 +3532,37 @@
         let child=m.fork_window()?;assert!(!child.workspace_view.dirty_state().1);
         Ok(())
     }
+
+
+    #[test]
+    fn workspace_write_dispatch_blocks_panel_and_application_close_until_completion()->io::Result<()>{
+        let t=tempfile::tempdir()?;let fixture=t.path().join("fixture");let source=t.path().join("source");
+        let control=t.path().join("control");
+        for dir in [&fixture,&source,&control]{fs::create_dir(dir)?;}
+        fs::write(fixture.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(source.join("a.txt"),"before")?;
+        let mut m=Model::new(fixture)?;m.workspace_view.configure(source.clone(),control);
+        m.workspace_view.enable_write_lab();
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        let get=|m:&Model,id|m.workspace_controls().into_iter().find(|s|s.id==id)
+            .and_then(|s|s.action).ok_or_else(||invalid("workspace control"));
+        assert!(m.dispatch(get(&m,"workspace-open")?));
+        assert!(m.dispatch(get(&m,"workspace-load")?));
+        let r=m.take_workspace().ok_or_else(||invalid("request"))?;assert!(m.complete_workspace(r.run()));
+        let action=m.presentation_display().rows[0].action.ok_or_else(||invalid("entry"))?;
+        assert!(m.dispatch(action));
+        let r=m.take_workspace().ok_or_else(||invalid("request"))?;assert!(m.complete_workspace(r.run()));
+        assert!(m.dispatch(get(&m,"workspace-begin-draft")?));
+        let token=m.workspace_draft_token().ok_or_else(||invalid("draft"))?;
+        assert!(m.workspace_draft_key(token,Key::Insert("after ")));
+        assert!(m.dispatch(get(&m,"workspace-review-save")?));
+        assert!(m.dispatch(get(&m,"workspace-confirm-write")?));
+        assert!(!m.dispatch(Action::Select(Panel::Overview)));
+        assert!(!m.request_window_close());
+        assert_eq!(fs::read_to_string(source.join("a.txt"))?,"before");
+        let r=m.take_workspace().ok_or_else(||invalid("request"))?;assert!(m.complete_workspace(r.run()));
+        assert_eq!(fs::read_to_string(source.join("a.txt"))?,"after before");
+        assert!(m.dispatch(Action::Select(Panel::Overview)));
+        assert!(m.request_window_close());
+        Ok(())
+    }

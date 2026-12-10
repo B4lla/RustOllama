@@ -107,8 +107,8 @@ impl Draft {
         if self.selection!=old {self.rejected=false;true}else{false}
     }
     pub(crate) fn summary(&self,locale:Locale)->Vec<String>{
-        let mut lines=vec![tr(locale,"Memory-only draft · no save or apply to disk",
-            "Borrador en memoria · sin guardar ni aplicar a disco").into(),
+        let mut lines=vec![tr(locale,"Memory-only draft · edits do not write to disk",
+            "Borrador en memoria · editar no escribe en disco").into(),
             format!("{} · {}: {}",if self.show_original{tr(locale,"Captured original","Original capturado")}
                 else{tr(locale,"Draft","Borrador")},tr(locale,"State","Estado"),
                 if self.dirty(){tr(locale,"Modified","Modificado")}else{tr(locale,"Unmodified","Sin cambios")}),

@@ -1,8 +1,9 @@
 //! F00a source inspection and isolated memory-only drafts using the F04 laboratory.
 //! Only the F04 cooperative lock may be created in the explicitly supplied control dir.
-//! No product permission, sandbox, source writes, search index, or auto-discovery.
+//! Default read-only. Explicit F04 laboratory opt-in allows reviewed mutations, not product authority.
 use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, git_capture::escaped};
 use crate::workspace_draft::{Draft, External};
+use crate::workspace_write::{self, Plan, Outcome, Status, Receipt, Rejection};
 use ai_workspace::{Workspace, Error, Listing, FileView, MAX_FILE};
 use std::{ffi::OsString, io, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -10,24 +11,29 @@ const PAGE: usize = 50;
 const CHUNK: usize = 160;
 const MAX_PREVIEW_ROWS: usize = 32_768;
 
-pub(crate) fn split_startup_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, Option<(PathBuf, PathBuf)>)> {
+pub(crate) fn split_startup_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, Option<(PathBuf, PathBuf, bool)>)> {
     let positions: Vec<_> = args.iter().enumerate()
         .filter_map(|(i,a)| (a=="--workspace-view").then_some(i)).collect();
-    if positions.is_empty() { return Ok((args,None)); }
+    if positions.is_empty() {
+        if args.iter().any(|a|a=="--workspace-write-lab"){return Err(io::Error::new(io::ErrorKind::InvalidInput,"write lab requires workspace view"));}
+        return Ok((args,None));
+    }
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput,
         "--workspace-view requires two absolute directories after fixture/session options");
-    if positions.len()!=1 || positions[0]==0 || positions[0].checked_add(3)!=Some(args.len()) { return Err(invalid()); }
+    let write=args.last().is_some_and(|a|a=="--workspace-write-lab");
+    if positions.len()!=1 || positions[0]==0 || positions[0].checked_add(if write{4}else{3})!=Some(args.len()) { return Err(invalid()); }
     let mut tail=args.split_off(positions[0]).into_iter().skip(1);
     let root=PathBuf::from(tail.next().ok_or_else(invalid)?);
     let control=PathBuf::from(tail.next().ok_or_else(invalid)?);
     if !root.is_absolute() || !control.is_absolute() || root==control { return Err(invalid()); }
-    Ok((args,Some((root,control))))
+    Ok((args,Some((root,control,write))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkspaceCommand {
     Open, Close, Load, Cancel, Parent, Root, Previous, Next, First, Last, Entry(usize),
     BeginDraft, ShowOriginal, ShowDraft, UndoDraft, RedoDraft, Recheck, ReviewDiscard, CancelDiscard, ConfirmDiscard,
+    ReviewSave, ReviewRollback, CancelWrite, ConfirmWrite,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Location { #[default] Root, Directory(String), File(String) }
@@ -100,12 +106,12 @@ impl Preview {
         Ok(Self{file,spans,limited})
     }
 }
-enum Payload { Directory(Listing), File(Preview) }
+enum Payload { Directory(Listing), File(Preview), Mutation(Outcome) }
 impl Payload {
-    fn len(&self)->usize {match self{Self::Directory(d)=>d.entries.len(),Self::File(p)=>p.spans.len()}}
+    fn len(&self)->usize {match self{Self::Directory(d)=>d.entries.len(),Self::File(p)=>p.spans.len(),Self::Mutation(_)=>0}}
 }
 pub struct WorkspaceRequest {
-    revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>,
+    revision:u64, root:PathBuf, control:PathBuf, location:Location, cancel:Arc<AtomicBool>, mutation:Option<Plan>,
 }
 pub struct WorkspaceCompletion { revision:u64, location:Location, result:Result<Payload,Failure> }
 impl WorkspaceRequest {
@@ -124,8 +130,15 @@ impl WorkspaceRequest {
         check_cancel(&self.cancel)?;
         Ok(result)
     }
-    pub fn run(self)->WorkspaceCompletion{
-        let result=self.read();
+    pub fn run(mut self)->WorkspaceCompletion{
+        let result=if let Some(plan)=self.mutation.take(){
+            // Confirmed mutation is deliberately non-cancellable; no automatic retry.
+            let outcome=match Workspace::open(&self.root,&self.control){
+                Ok(workspace)=>workspace_write::execute(&workspace,plan),
+                Err(_)=>Outcome::rejected_before_dispatch(),
+            };
+            Ok(Payload::Mutation(outcome))
+        }else{self.read()};
         WorkspaceCompletion{revision:self.revision,location:self.location,result}
     }
 }
@@ -138,6 +151,11 @@ pub(crate) struct WorkspaceView {
     running:Option<(u64,Arc<AtomicBool>)>,
     payload:Option<Payload>,
     draft:Option<Draft>,
+    write_enabled:bool,
+    write_review:Option<Plan>,
+    write_running:bool,
+    write_status:Status,
+    receipt:Option<Receipt>,
     failure:Option<Failure>,
     start:usize,
     view:Display,
@@ -145,7 +163,7 @@ pub(crate) struct WorkspaceView {
 impl Default for WorkspaceView{
     fn default()->Self{
         Self{config:None,active:false,revision:0,location:Location::Root,pending:None,running:None,
-            payload:None,draft:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
+            payload:None,draft:None,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
     }
 }
 impl Drop for WorkspaceView{
@@ -153,6 +171,25 @@ impl Drop for WorkspaceView{
 }
 impl WorkspaceView{
     pub(crate) fn configure(&mut self,root:PathBuf,control:PathBuf){self.config=Some((root,control));}
+    pub(crate) fn enable_write_lab(&mut self){if self.config.is_some(){self.write_enabled=true;}}
+    pub(crate) fn mutation_in_flight(&self)->bool{
+        self.write_running||self.pending.as_ref().is_some_and(|r|r.mutation.is_some())
+    }
+    fn save_plan(&self)->Option<Plan>{
+        let draft=self.draft.as_ref()?;
+        let Location::File(path)=&self.location else{return None;};
+        if !self.write_enabled||!draft.dirty()||draft.discard_review||self.write_status.uncertain()
+            || matches!(draft.external,External::Changed(_)|External::Unavailable){return None;}
+        Some(Plan::Save{path:path.clone(),before:draft.baseline_hash.clone(),after:draft.preview.file.sha256.clone(),text:draft.preview.file.text.clone()})
+    }
+    fn rollback_plan(&self)->Option<Plan>{
+        let draft=self.draft.as_ref()?;let receipt=self.receipt.as_ref()?;
+        let Location::File(path)=&self.location else{return None;};
+        if !self.write_enabled||draft.dirty()||draft.discard_review||self.write_status.uncertain()
+            ||matches!(draft.external,External::Changed(_)|External::Unavailable)
+            ||receipt.path!=*path||receipt.after!=draft.baseline_hash{return None;}
+        Some(Plan::Rollback(receipt.clone()))
+    }
     pub(crate) fn active(&self)->bool{self.active}
     pub(crate) fn display(&self)->&Display{&self.view}
     fn advance(&mut self)->bool{
@@ -169,9 +206,9 @@ impl WorkspaceView{
     fn total(&self)->usize{
         self.current_preview().map_or_else(||self.payload.as_ref().map_or(0,Payload::len),|p|p.spans.len())
     }
-    pub(crate) fn dirty_state(&self)->(u64,bool){self.draft.as_ref().map_or((0,false),|d|(self.revision,d.dirty()))}
+    pub(crate) fn dirty_state(&self)->(u64,bool){self.draft.as_ref().map_or((0,false),|d|(self.revision,d.dirty()||self.write_status.uncertain()))}
     pub(crate) fn draft_token(&self)->Option<u64>{
-        (self.active&&!self.busy()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
+        (self.active&&!self.busy()&&self.write_review.is_none()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
     }
     pub(crate) fn draft_input(&self)->String{
         if self.draft_token().is_none(){return String::new();}
@@ -193,7 +230,14 @@ impl WorkspaceView{
     fn last(&self)->usize{self.total().saturating_sub(1)/PAGE*PAGE}
     fn can(&self,command:WorkspaceCommand)->bool{
         use WorkspaceCommand::*;
-        if self.config.is_none()||self.revision==u64::MAX{return false;}
+        if self.config.is_none()||self.revision==u64::MAX||self.mutation_in_flight(){return false;}
+        if let Some(plan)=&self.write_review{
+            return self.active&&!self.busy()&&match command{
+                CancelWrite=>true,
+                ConfirmWrite=>if plan.rollback(){self.rollback_plan().as_ref()==Some(plan)}else{self.save_plan().as_ref()==Some(plan)},
+                _=>false,
+            };
+        }
         let drafting=self.draft.is_some();
         match command{
             Open=>!self.active,
@@ -212,6 +256,9 @@ impl WorkspaceView{
             Recheck=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
             ReviewDiscard=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
             CancelDiscard|ConfirmDiscard=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|d.discard_review),
+            ReviewSave=>self.active&&!self.busy()&&self.save_plan().is_some(),
+            ReviewRollback=>self.active&&!self.busy()&&self.rollback_plan().is_some(),
+            CancelWrite|ConfirmWrite=>false,
         }
     }
     fn action(&self,command:WorkspaceCommand)->Option<Action>{
@@ -238,6 +285,12 @@ impl WorkspaceView{
         }else if matches!(&self.payload,Some(Payload::File(_))){
             result.push(spec("workspace-begin-draft",Text::WorkspaceBeginDraft,BeginDraft));
         }
+        if self.write_enabled&&self.draft.is_some(){
+            result.extend([spec("workspace-review-save",Text::WorkspaceReviewSave,ReviewSave),
+                spec("workspace-review-rollback",Text::WorkspaceReviewRollback,ReviewRollback),
+                spec("workspace-cancel-write",Text::CloseCancel,CancelWrite),
+                spec("workspace-confirm-write",Text::WorkspaceConfirmWrite,ConfirmWrite)]);
+        }
         if self.payload.is_some(){
             result.extend([spec("workspace-first",Text::WorkspaceFirst,First),spec("workspace-prev",Text::Previous,Previous),
                 spec("workspace-next",Text::Next,Next),spec("workspace-last",Text::WorkspaceLast,Last)]);
@@ -246,6 +299,8 @@ impl WorkspaceView{
     }
     fn clear(&mut self){self.payload=None;self.start=0;}
     fn cancel(&mut self){
+        if self.mutation_in_flight(){return;}
+        self.write_review=None;
         self.pending=None;
         if let Some((_,flag))=&self.running{flag.store(true,Ordering::Release);}
         if let Some(draft)=self.draft.as_mut(){
@@ -254,6 +309,8 @@ impl WorkspaceView{
         self.failure=Some(Failure::Cancelled);
     }
     pub(crate) fn leave(&mut self){
+        if self.mutation_in_flight(){return;}
+        self.write_review=None;
         if self.active{
             if self.busy(){self.cancel();}
             if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;}
@@ -265,8 +322,8 @@ impl WorkspaceView{
     }
     fn enqueue(&mut self,location:Location)->bool{
         let Some((root,control))=self.config.clone()else{return false;};
-        self.clear();self.failure=None;self.location=location.clone();
-        self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location,cancel:Arc::new(AtomicBool::new(false))});
+        self.clear();self.failure=None;self.location=location.clone();self.receipt=None;self.write_status=Status::Idle;
+        self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location,cancel:Arc::new(AtomicBool::new(false)),mutation:None});
         true
     }
     pub(crate) fn apply(&mut self,revision:u64,command:WorkspaceCommand,locale:Locale)->bool{
@@ -317,15 +374,27 @@ impl WorkspaceView{
                 let Some((root,control))=self.config.clone()else{return false;};
                 let Some(draft)=self.draft.as_mut()else{return false;};
                 draft.external=External::Unknown;self.failure=None;
-                self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),cancel:Arc::new(AtomicBool::new(false))});
+                self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),cancel:Arc::new(AtomicBool::new(false)),mutation:None});
             }
             ReviewDiscard|CancelDiscard=>{
                 let Some(draft)=self.draft.as_mut()else{return false;};
                 draft.discard_review=command==ReviewDiscard;
             }
             ConfirmDiscard=>{
-                self.draft=None;self.start=0;self.failure=None;
-                // The old baseline remains an explicitly captured observation; the user can re-read it.
+                let must_reload=!matches!(self.write_status,Status::Idle|Status::Verified(_));
+                self.draft=None;self.start=0;self.failure=None;self.receipt=None;self.write_status=Status::Idle;
+                // Only a rejected or uncertain mutation invalidates the captured baseline.
+                if must_reload{self.payload=None;}
+            }
+            ReviewSave=>self.write_review=self.save_plan(),
+            ReviewRollback=>self.write_review=self.rollback_plan(),
+            CancelWrite=>self.write_review=None,
+            ConfirmWrite=>{
+                let Some(plan)=self.write_review.take()else{return false;};
+                let Some((root,control))=self.config.clone()else{return false;};
+                self.failure=None;self.write_status=Status::Idle;
+                self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location:self.location.clone(),
+                    cancel:Arc::new(AtomicBool::new(false)),mutation:Some(plan)});
             }
         }
         self.rebuild(locale);true
@@ -334,6 +403,7 @@ impl WorkspaceView{
     pub(crate) fn take(&mut self)->Option<WorkspaceRequest>{
         if !self.ready(){return None;}
         let request=self.pending.take()?;
+        self.write_running=request.mutation.is_some();
         self.running=Some((request.revision,Arc::clone(&request.cancel)));Some(request)
     }
     pub(crate) fn complete(&mut self,result:WorkspaceCompletion,locale:Locale)->bool{
@@ -341,6 +411,30 @@ impl WorkspaceView{
         if *revision!=result.revision{return false;}
         let cancelled=flag.load(Ordering::Acquire)||!self.active;
         self.running=None;self.failure=None;
+        if self.write_running{
+            self.write_running=false;
+            let outcome=if self.location!=result.location {Outcome::Uncertain{checkpoint:None}}
+                else{match result.result{Ok(Payload::Mutation(outcome))=>outcome,_=>Outcome::Uncertain{checkpoint:None}}};
+            match outcome{
+                Outcome::Verified{receipt,preview}=>{
+                    if let Some(draft)=Draft::new(&preview){
+                        self.payload=Some(Payload::File(preview));self.draft=Some(draft);self.start=0;
+                        self.receipt=Some(receipt.clone());self.write_status=Status::Verified(receipt);
+                    }else{
+                        self.receipt=None;self.write_status=Status::Uncertain(Some(receipt.checkpoint));
+                    }
+                }
+                Outcome::Rejected(reason)=>{
+                    if reason==Rejection::Conflict{if let Some(draft)=self.draft.as_mut(){draft.external=External::Unavailable;}}
+                    self.write_status=Status::Rejected(reason);
+                }
+                Outcome::Uncertain{checkpoint}=>{
+                    self.receipt=None;self.write_status=Status::Uncertain(checkpoint);
+                    if let Some(draft)=self.draft.as_mut(){draft.external=External::Unknown;}
+                }
+            }
+            let _=self.advance();self.rebuild(locale);return true;
+        }
         if let Some(draft)=self.draft.as_mut(){
             draft.external=if cancelled{External::Unknown}
                 else if self.location!=result.location{External::Unavailable}
@@ -361,7 +455,8 @@ impl WorkspaceView{
         let _=self.advance();self.rebuild(locale);true
     }
     pub(crate) fn start_failed(&mut self,revision:u64,locale:Locale)->bool{
-        self.complete(WorkspaceCompletion{revision,location:self.location.clone(),result:Err(Failure::Worker)},locale)
+        let result=if self.write_running{Ok(Payload::Mutation(Outcome::rejected_before_dispatch()))}else{Err(Failure::Worker)};
+        self.complete(WorkspaceCompletion{revision,location:self.location.clone(),result},locale)
     }
     pub(crate) fn rebuild(&mut self,locale:Locale){
         let mut view=Display::empty(Panel::Explorer,self.start);
@@ -391,15 +486,22 @@ impl WorkspaceView{
     }
     pub(crate) fn summary(&self,locale:Locale)->Vec<String>{
         if !self.active{return Vec::new();}
-        let mut lines=vec![tr(locale,"Trusted workspace · no source writes","Workspace de confianza · sin escritura de código").into(),
+        let mut lines=vec![if self.write_enabled{tr(locale,"Trusted F04 write laboratory · explicit confirmation only","Laboratorio F04 de escritura · solo con confirmación explícita")}
+            else{tr(locale,"Trusted workspace · no source writes","Workspace de confianza · sin escritura de código")}.into(),
             format!("{}: {}",tr(locale,"Location","Ubicación"),self.location.logical().map_or_else(||"/".into(),|p|escaped(p.as_bytes(),256)))];
+        if self.mutation_in_flight(){
+            lines.push(tr(locale,"Confirmed mutation in progress; wait for its outcome. Do not terminate the process.","Mutación confirmada en curso; espera el resultado. No termines el proceso.").into());return lines;
+        }
         if self.busy(){
             lines.push(if self.cancelling(){tr(locale,"Cancelling; waiting for current I/O","Cancelando; esperando a la E/S actual")}
                 else{tr(locale,"Reading location…","Leyendo ubicación…")}.into());
             return lines;
         }
         if let Some(draft)=&self.draft{
-            lines.extend(draft.summary(locale));return lines;
+            lines.extend(draft.summary(locale));
+            lines.extend(self.write_status.lines(locale));
+            if let Some(plan)=&self.write_review{lines.extend(plan.lines(locale));}
+            return lines;
         }
         if let Some(error)=self.failure{lines.push(failure(locale,error).into());return lines;}
         match &self.payload{
@@ -414,6 +516,7 @@ impl WorkspaceView{
                 if !Draft::eligible(p){lines.push(tr(locale,"Not eligible for the bounded editor buffer.","No apto para el buffer de edición acotado.").into());}
                 if p.limited{lines.push(format!("{} {MAX_PREVIEW_ROWS}",tr(locale,"Partial preview: row limit","Vista parcial: límite de filas")));}
             }
+            Some(Payload::Mutation(_))=>lines.push(failure(locale,Failure::Invalid).into()),
         }
         lines
     }
@@ -559,5 +662,81 @@ mod draft_tests{
         assert!(!v.apply(stale,WorkspaceCommand::ConfirmDiscard,Locale::En));
         assert!(action(&mut v,WorkspaceCommand::ReviewDiscard));assert!(action(&mut v,WorkspaceCommand::ConfirmDiscard));
         assert!(v.draft.is_none());assert_eq!(std::fs::read_to_string(file)?,"original");Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod write_tests{
+    use super::*;
+    fn apply(v:&mut WorkspaceView,c:WorkspaceCommand)->bool{v.apply(v.revision,c,Locale::En)}
+    fn finish(v:&mut WorkspaceView)->io::Result<()>{
+        let r=v.take().ok_or_else(||io::Error::other("missing request"))?;assert!(v.complete(r.run(),Locale::En));Ok(())
+    }
+    fn setup(t:&tempfile::TempDir,enable:bool)->io::Result<(WorkspaceView,PathBuf)>{
+        let root=t.path().join("source");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        let path=root.join("a");std::fs::write(&path,"before")?;
+        let mut v=WorkspaceView::default();v.configure(root,control);if enable{v.enable_write_lab();}
+        assert!(apply(&mut v,WorkspaceCommand::Open));assert!(apply(&mut v,WorkspaceCommand::Load));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(0)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));
+        let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
+        assert!(v.draft_key(token,Key::SelectAll,Locale::En));
+        let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
+        assert!(v.draft_key(token,Key::Insert("after"),Locale::En));Ok((v,path))
+    }
+    #[test]
+    fn default_read_only_and_review_is_not_mutation()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t,false)?;
+        assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));assert!(!apply(&mut v,WorkspaceCommand::ConfirmWrite));
+        assert_eq!(std::fs::read_to_string(path)?,"before");Ok(())
+    }
+    #[test]
+    fn review_confirmation_freezes_and_save_enables_guarded_rollback()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t,true)?;
+        assert!(apply(&mut v,WorkspaceCommand::ReviewSave));assert!(!v.ready());assert!(v.draft_token().is_none());
+        let stale=v.revision;assert!(apply(&mut v,WorkspaceCommand::CancelWrite));
+        assert!(!v.apply(stale,WorkspaceCommand::ConfirmWrite,Locale::En));
+        assert!(apply(&mut v,WorkspaceCommand::ReviewSave));assert!(apply(&mut v,WorkspaceCommand::ConfirmWrite));
+        assert!(v.mutation_in_flight());assert!(!apply(&mut v,WorkspaceCommand::Cancel));v.leave();assert!(v.active());
+        assert_eq!(std::fs::read_to_string(&path)?,"before");finish(&mut v)?;
+        assert!(!v.dirty_state().1);assert_eq!(std::fs::read_to_string(&path)?,"after");assert!(v.receipt.is_some());
+        assert!(apply(&mut v,WorkspaceCommand::ReviewRollback));assert!(apply(&mut v,WorkspaceCommand::ConfirmWrite));finish(&mut v)?;
+        assert_eq!(std::fs::read_to_string(path)?,"before");assert!(!v.dirty_state().1);Ok(())
+    }
+    #[test]
+    fn unknown_outcome_blocks_retry_and_preserves_draft()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t,true)?;
+        assert!(apply(&mut v,WorkspaceCommand::ReviewSave));assert!(apply(&mut v,WorkspaceCommand::ConfirmWrite));
+        let r=v.take().ok_or_else(||io::Error::other("request"))?;
+        assert!(v.complete(WorkspaceCompletion{revision:r.revision,location:r.location,
+            result:Ok(Payload::Mutation(Outcome::Uncertain{checkpoint:None}))},Locale::En));
+        assert!(v.dirty_state().1);assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));
+        assert!(apply(&mut v,WorkspaceCommand::Recheck));finish(&mut v)?;
+        assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));assert_eq!(std::fs::read_to_string(path)?,"before");Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod write_startup_tests{
+    use super::*;
+    #[test]
+    fn write_opt_in_is_explicit_and_only_after_workspace_paths()->io::Result<()>{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("source");
+        let control=t.path().join("control");
+        let args=vec![OsString::from("fixture"),OsString::from("--workspace-view"),
+            root.as_os_str().to_owned(),control.as_os_str().to_owned()];
+        let (_,config)=split_startup_args(args.clone())?;
+        assert!(config.is_some_and(|(_,_,write)|!write));
+        let mut enabled=args;enabled.push(OsString::from("--workspace-write-lab"));
+        let (_,config)=split_startup_args(enabled.clone())?;
+        assert!(config.is_some_and(|(_,_,write)|write));
+        enabled.push(OsString::from("--workspace-write-lab"));
+        assert!(split_startup_args(enabled).is_err());
+        assert!(split_startup_args(vec![OsString::from("fixture"),OsString::from("--workspace-write-lab")]).is_err());
+        Ok(())
     }
 }
