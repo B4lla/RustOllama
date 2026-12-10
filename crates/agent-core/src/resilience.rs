@@ -344,6 +344,10 @@ impl Harness {
             || review.policy.required_profiles.iter().any(|p| review.tests.get(p) != Some(&self.revision)) {
             return false;
         }
+        // A command may have external effects even when its workspace revision
+        // is unchanged. Earlier receipts are not current final evidence.
+        let first = review.records.iter().rposition(|r| r.state == ReceiptState::Success
+            && r.binding.kind.invalidates_tests()).unwrap_or(0);
         let mut end = 0;
         for claim in &final_review.claims {
             if claim.start != end || claim.start >= claim.end || text.get(claim.start..claim.end).is_none()
@@ -352,7 +356,7 @@ impl Harness {
             }
             let mut seen = BTreeSet::new();
             for id in &claim.evidence {
-                if !seen.insert(id.as_str()) || !review.records.iter().any(|r| r.evidence == *id
+                if !seen.insert(id.as_str()) || !review.records[first..].iter().any(|r| r.evidence == *id
                     && r.state == ReceiptState::Success && r.observed_revision == self.revision) {
                     return false;
                 }

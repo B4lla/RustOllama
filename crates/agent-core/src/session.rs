@@ -88,6 +88,11 @@ impl Session {
 
     pub fn harness(&self) -> &Harness { &self.harness }
     pub fn is_paused(&self) -> bool { self.paused }
+    pub(crate) fn feedback(&self) -> Option<&ToolFeedback> { self.feedback.as_ref() }
+    pub(crate) fn final_candidate(&self) -> Option<&str> {
+        let stream = self.stream.as_ref()?;
+        (stream.kind == Some(OutputKind::Final)).then_some(stream.text.as_str())
+    }
 
     fn clear(&mut self) {
         self.stream = None;

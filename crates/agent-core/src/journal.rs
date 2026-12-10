@@ -233,6 +233,15 @@ impl<S: JournalSink> JournaledSession<S> {
     pub fn harness(&self) -> &Harness { self.session.harness() }
     pub fn retry_at_ms(&self) -> Option<u64> { self.retry_at }
     pub fn poisoned(&self) -> bool { self.poisoned }
+    pub(crate) fn is_paused(&self) -> bool { self.session.is_paused() }
+    pub(crate) fn feedback(&self) -> Option<&crate::session::ToolFeedback> { self.session.feedback() }
+    pub(crate) fn final_candidate(&self) -> Option<&str> { self.session.final_candidate() }
+    pub(crate) fn abort(&mut self, now: u64, failure: Failure) -> Result<()> {
+        self.tick(now)?;
+        let error = self.session.fail(failure);
+        self.persist(Operation::DeadlineOrFailure)?;
+        Err(error.into())
+    }
 
     fn ensure(&self) -> Result<()> {
         if self.poisoned { Err(JournalError::Poisoned) } else { Ok(()) }
