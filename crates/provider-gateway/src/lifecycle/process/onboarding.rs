@@ -116,18 +116,18 @@ pub enum Action { ReadAccount, StartConfirmed, Cancel }
 #[derive(Deserialize)]
 struct InitReply { result: wire_v2::startup::InitializeResponse }
 
-fn initialize_frame() -> Result<Vec<u8>, Error> {
+pub(super) fn initialize_frame() -> Result<Vec<u8>, Error> {
     let params = wire_v2::requests::initialize(env!("CARGO_PKG_VERSION"))?;
     frame(json!({"id":1,"method":"initialize","params":params}))
 }
-fn initialized_frame() -> Result<Vec<u8>, Error> { frame(json!({"method":"initialized"})) }
+pub(super) fn initialized_frame() -> Result<Vec<u8>, Error> { frame(json!({"method":"initialized"})) }
 fn frame(value: Value) -> Result<Vec<u8>, Error> {
     let mut b = serde_json::to_vec(&value).map_err(|_| Error::Review)?;
     b.push(b'\n');
     if b.len() > framing::MAX_FRAME_BYTES { return Err(Error::Limit); }
     Ok(b)
 }
-fn init_reply(line: &str) -> Result<wire_v2::startup::InitializeResponse, Error> {
+pub(super) fn init_reply(line: &str) -> Result<wire_v2::startup::InitializeResponse, Error> {
     if codex::classify_line(line.as_bytes()) != Ok(codex::Incoming::Success(1)) {
         return Err(Error::Review);
     }

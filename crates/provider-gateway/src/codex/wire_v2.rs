@@ -9,6 +9,7 @@ pub mod events;
 pub mod history;
 pub mod compact;
 pub mod auth;
+pub mod logout;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};

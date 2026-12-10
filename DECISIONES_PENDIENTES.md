@@ -613,3 +613,5 @@ Ampliación F12b: cada admisión de Book retiene PendingRun exacto worker/run/se
 
 
 F13 perfiles (D92/D93, implementación parcial): falta decidir/integrar el anclaje y recuperación del diario local de Codex dentro del registro central, política de altas tras tombstone, transacción entre journal y registro, ruta/ACL/durabilidad Windows/Linux y backup/restore. No restaurar un journal anterior para reactivar generaciones; el host necesita un anclaje monotónico independiente. No se modifica la resolución A2.
+
+**F13 — logout nativo (D99–D106, sin cerrar decisiones previas):** el pin confirma `account/logout` sin params y ACK vacío. No equiparar logout local a revocación global de tokens. Pendiente contrato central PR #18 para revocación, exclusión durable de workers y verificación independiente del estado físico sin leer/exportar credenciales; recuperación de LoggingOut tras crash únicamente mediante reconciliación explícita. TTL de 60 s del review y timeout total <=30 s son límites provisionales del supervisor, no límites del proveedor. Pendiente gate de aceptación en SO y release fijada, y política de expiración durante turnos activos.

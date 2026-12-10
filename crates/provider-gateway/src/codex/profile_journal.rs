@@ -21,7 +21,7 @@ const MAX_TTL_MS: u64 = 60_000;
 pub enum Error { Io, Busy, Path, Integrity, Limit, Stale, State, Review, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Status { Enrolling, Ready, InUse, Revoked, Uncertain, LoggedOut }
+pub enum Status { Enrolling, Ready, InUse, Revoked, Uncertain, LoggingOut, LoggedOut }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key { owner: String, provider: String, account: String }
@@ -70,6 +70,8 @@ enum Change {
     Revoke { key: Key, generation: u64 },
     Fence { key: Key, generation: u64 },
     Reconcile { key: Key, generation: u64, logged_out: bool },
+    BeginLogout { key: Key, generation: u64 },
+    FinishLogout { key: Key, generation: u64, claim: String },
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +99,8 @@ impl State {
         let key = match &e.change {
             Change::Enroll { key, .. } | Change::Register { key, .. } | Change::Acquire { key, .. }
             | Change::Release { key, .. } | Change::Revoke { key, .. } | Change::Fence { key, .. }
-            | Change::Reconcile { key, .. } => key,
+            | Change::Reconcile { key, .. } | Change::BeginLogout { key, .. }
+            | Change::FinishLogout { key, .. } => key,
         };
         if !key.valid() { return Err(Error::Integrity); }
         match &e.change {
@@ -145,7 +148,7 @@ impl State {
             },
             Change::Revoke { generation, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
-                if p.generation != *generation || matches!(p.status, Status::Revoked | Status::LoggedOut) {
+                if p.generation != *generation || matches!(p.status, Status::Revoked | Status::LoggingOut | Status::LoggedOut) {
                     return Err(Error::Stale);
                 }
                 p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
@@ -159,9 +162,28 @@ impl State {
                 }
                 p.status = Status::Uncertain;
             },
+            Change::BeginLogout { generation, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                if p.generation != *generation || p.status != Status::Revoked
+                    || p.hold.is_some() || p.identity.is_none() {
+                    return Err(Error::State);
+                }
+                p.status = Status::LoggingOut;
+                p.hold = Some(e.evidence.clone());
+            },
+            Change::FinishLogout { generation, claim, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                if p.generation != *generation || p.status != Status::LoggingOut
+                    || p.hold.as_ref() != Some(claim) {
+                    return Err(Error::Stale);
+                }
+                p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
+                p.status = Status::LoggedOut;
+                p.hold = None;
+            },
             Change::Reconcile { generation, logged_out, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
-                if p.generation != *generation || !matches!(p.status, Status::Revoked | Status::Uncertain) {
+                if p.generation != *generation || !matches!(p.status, Status::Revoked | Status::Uncertain | Status::LoggingOut) {
                     return Err(Error::State);
                 }
                 // Reconciliation cannot re-enable a revoked or uncertain
@@ -347,6 +369,41 @@ impl Journal {
     pub fn fence(&mut self, now: u64, account: &AccountKey, generation: u64, evidence: &EvidenceId) -> Result<(), Error> {
         self.append(now, evidence, Change::Fence { key: Key::from(account), generation })
     }
+    /// Durable, exclusive physical logout claim. Revocation and cleanup
+    /// of prior workers must already have been committed; never run logout
+    /// concurrently with inference or onboarding.
+    pub(crate) fn begin_logout(&mut self, now: u64,
+        review: &crate::codex::wire_v2::logout::Review) -> Result<(), Error> {
+        self.healthy()?;
+        let key = Key::from(&review.account);
+        let p = self.state.profiles.get(&key).ok_or(Error::State)?;
+        if !review.valid_at(now) || p.profile != review.profile || p.identity != Some(review.identity)
+            || p.release != review.release || p.schema != review.schema || p.policy != review.policy {
+            return Err(Error::Review);
+        }
+        self.append(now, &review.evidence, Change::BeginLogout { key, generation: review.generation })
+    }
+    pub(crate) fn check_logout(&self, now: u64,
+        review: &crate::codex::wire_v2::logout::Review) -> Result<(), Error> {
+        self.healthy()?;
+        let p = self.state.profiles.get(&Key::from(&review.account)).ok_or(Error::State)?;
+        if now < self.state.now || !review.valid_at(now) || p.generation != review.generation
+            || p.status != Status::LoggingOut || p.hold.as_deref() != Some(review.evidence.as_str())
+            || p.profile != review.profile || p.identity != Some(review.identity)
+            || p.release != review.release || p.schema != review.schema || p.policy != review.policy {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    /// Only the dedicated physical supervisor calls this after verified
+    /// native readback, direct reaping and independent exit/credential evidence.
+    pub(crate) fn finish_logout(&mut self, now: u64,
+        review: &crate::codex::wire_v2::logout::Review, evidence: &EvidenceId) -> Result<(), Error> {
+        self.check_logout(now, review)?;
+        self.append(now, evidence, Change::FinishLogout { key: Key::from(&review.account),
+            generation: review.generation, claim: review.evidence.as_str().into() })
+    }
+
     /// Cleanup evidence is not a native logout implementation. The host
     /// must verify actual logout and all resources before setting logged_out.
     pub fn reconcile(&mut self, now: u64, review: &ReconcileReview) -> Result<(), Error> {
@@ -394,6 +451,35 @@ mod tests {
         j.append(2, &ev("registry"), Change::Register { key: Key::from(k), generation: 1,
             claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
             identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+    }
+    #[test]
+    fn logout_claim_survives_restart_and_requires_exact_generation() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("profiles.log");
+        let k = key("a");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut j, &k);
+        let mut r = crate::codex::wire_v2::logout::Review {
+            account:k.clone(), generation:2, profile:[1;32], release:[2;32], schema:[3;32],
+            policy:[4;32], identity:[6;32], observed_ms:2, expires_ms:30,
+            evidence:ev("logout"), confirmed:true,
+        };
+        assert!(j.begin_logout(3, &r).is_err());
+        j.revoke(3, &k, 1, true, &ev("revoke")).unwrap();
+        j.begin_logout(4, &r).unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        assert_eq!(j.view(&k).unwrap().unwrap().status, Status::LoggingOut);
+        assert!(j.view(&k).unwrap().unwrap().held);
+        assert!(j.begin_logout(5, &r).is_err());
+        r.generation = 1;
+        assert!(j.finish_logout(5, &r, &ev("exit2")).is_err());
+        r.generation = 2;
+        assert!(j.finish_logout(30, &r, &ev("exit2")).is_err());
+        j.finish_logout(6, &r, &ev("exit2")).unwrap();
+        assert_eq!(j.view(&k).unwrap().unwrap().status, Status::LoggedOut);
+        assert!(!j.view(&k).unwrap().unwrap().held);
+        assert!(j.finish_logout(7, &r, &ev("exit3")).is_err());
     }
     #[test]
     fn reservations_survive_reopen_and_block_duplicate_profile() {
