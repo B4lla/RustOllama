@@ -11,7 +11,8 @@ use tokio::{sync::watch, time::{Instant, sleep, sleep_until, timeout}};
 
 const SCHEMA: &str = include_str!("script_attempt.sql");
 const MAX_ATTEMPTS: i64 = 10_000;
-const STOP_GRACE: Duration = Duration::from_secs(3);
+// Allow bounded engine cleanup after stopping, not additional script runtime.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 pub enum JournalError { Store(StoreError), Sql(sqlx::Error), Skill(Error), Conflict, Integrity, Unavailable }

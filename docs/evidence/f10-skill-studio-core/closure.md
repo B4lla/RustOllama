@@ -81,3 +81,13 @@ Adaptador opt-in de llama-server HTTP IPv4 loopback con identidad Binding local/
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-local --test skill_local_transport
 ```
+
+## Backend de scripts generales Linux
+
+Adaptador real opt-in a Podman rootless local para Python y shell; engine hash y configuración/imagen local fijadas, admission Linux cgroups v2/seccomp, creación sin pull/red/mounts, readonly, usuario no privilegiado, caps eliminadas, memoria/CPU/PIDs/timeout, inspección antes de enviar bytes por stdin, captura acotada, limpieza por ID y comprobación de ausencia, journal de aprobación/claim y reconciliación sin replay. Cuatro pruebas escritas de contrato; no ejecutadas. No se ha probado Podman ni un contenedor real; requiere cuenta dedicada, configuración/hook/mounts/imágenes auditadas, kernel/LSM confiables y prueba adversarial. Contenedores no equivalen a VM. Windows nativo no soportado, no fallback. Recuperación física automática de huérfanos pendiente; el nombre determinista permite inspección manual. No añade dependencias.
+
+Documentación de referencia: https://docs.podman.io/en/stable/markdown/podman-create.1.html ; https://docs.podman.io/en/latest/markdown/podman-info.1.html ; https://docs.podman.io/en/stable/markdown/podman-start.1.html ; https://docs.podman.io/en/latest/markdown/podman-rm.1.html .
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-storage --lib --test skill_podman --test skill_script_journal
+```

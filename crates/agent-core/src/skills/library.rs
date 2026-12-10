@@ -18,6 +18,8 @@ pub mod transfer;
 pub mod script_journal;
 #[cfg(feature = "skill-studio-storage")]
 pub mod restricted;
+#[cfg(all(feature = "skill-studio-storage", target_os = "linux"))]
+pub mod podman;
 #[cfg(feature = "skill-studio-provider")]
 pub mod provider;
 #[cfg(feature = "skill-studio-local")]
