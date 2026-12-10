@@ -388,3 +388,217 @@ async fn fixture_bundle_does_not_export_history_or_tombstones() -> TestResult {
     assert_eq!(fs::read_dir(output.path())?.count(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn fixture_bundle_restores_sqlite_and_verified_cas_after_rotation() -> TestResult {
+    use ai_persistence::{
+        CasAuditLimits, CasNamespace, CasObject, export_versioned_fixture_bundle,
+        restore_versioned_fixture_bundle, review_versioned_fixture_bundle,
+    };
+    let (source, mut store, scope) = bundle_source().await?;
+    let first = bundle_artifact(&mut store, &scope, "first", b"first fixture").await?;
+    bundle_artifact(&mut store, &scope, "alias", b"first fixture").await?;
+    let second = bundle_artifact(&mut store, &scope, "second", b"second fixture").await?;
+    store.close().await;
+    let backups = private_dir()?;
+    let backup = backups.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    let first_key = rotate_lab_backup_key(&vault, None)?;
+    let receipt = export_versioned_fixture_bundle(source.path(), &backup, 42, &vault).await?;
+    rotate_lab_backup_key(&vault, Some(first_key))?;
+    assert_eq!(review_versioned_fixture_bundle(&backup, &vault)?, receipt);
+    let encrypted = fs::read(&backup)?;
+    let target = private_dir()?;
+    restore_versioned_fixture_bundle(&backup, target.path(), receipt, 42, &vault).await?;
+    assert_eq!(fs::read_dir(target.path())?.count(), 3); // SQLite, CAS and lease.
+
+    for _ in 0..2 {
+        let restored = Instance::open(target.path()).await?;
+        for (id, blob, data) in [
+            ("first", first, b"first fixture".as_slice()),
+            ("alias", first, b"first fixture".as_slice()),
+            ("second", second, b"second fixture".as_slice()),
+        ] {
+            let object = CasObject {
+                namespace: CasNamespace::Artifact,
+                id: id.into(),
+            };
+            assert_eq!(
+                restored
+                    .read_cas_bytes(42, &scope, &object, blob.hash, 64)
+                    .await?,
+                data
+            );
+        }
+        let audit = restored
+            .audit_physical_cas(
+                42,
+                CasAuditLimits {
+                    max_entries: 16,
+                    max_verify_bytes: 4096,
+                },
+            )
+            .await?;
+        assert!(audit.clean());
+        assert_eq!(audit.verified, 2);
+        restored.close().await;
+    }
+    assert!(
+        restore_versioned_fixture_bundle(&backup, target.path(), receipt, 42, &vault)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&backup)?, encrypted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_bundle_restore_rejects_receipt_owner_or_bytes_inconsistent_with_sqlite()
+-> TestResult {
+    use ai_persistence::{
+        export_versioned_fixture_bundle, restore_versioned_fixture_bundle,
+        review_versioned_fixture_bundle,
+    };
+    let (source, mut store, scope) = bundle_source().await?;
+    bundle_artifact(&mut store, &scope, "first", b"good").await?;
+    store.close().await;
+    let backups = private_dir()?;
+    let backup = backups.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    rotate_lab_backup_key(&vault, None)?;
+    let receipt = export_versioned_fixture_bundle(source.path(), &backup, 42, &vault).await?;
+    let target = private_dir()?;
+    let mut wrong_receipt = receipt;
+    wrong_receipt.sqlite.sha256[0] ^= 1;
+    assert!(matches!(
+        restore_versioned_fixture_bundle(&backup, target.path(), wrong_receipt, 42, &vault).await,
+        Err(StoreError::SnapshotReceiptMismatch)
+    ));
+    assert!(matches!(
+        restore_versioned_fixture_bundle(&backup, target.path(), receipt, 43, &vault).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+
+    let ciphertext = fs::read(&backup)?;
+    let opened = open_versioned_lab_backup(&vault, &ciphertext)?;
+    // An authorized sealer can produce a valid envelope containing the same
+    // total sizes but a different blob, or add objects not referenced by SQLite.
+    for contents in [
+        &[b"evil".as_slice()][..],
+        &[b"good".as_slice(), b"extra".as_slice()][..],
+    ] {
+        let wrong = seal_versioned_lab_backup(&vault, opened.sqlite_bytes(), contents)?;
+        fs::write(&backup, wrong)?;
+        let wrong_receipt = review_versioned_fixture_bundle(&backup, &vault)?;
+        assert!(matches!(
+            restore_versioned_fixture_bundle(&backup, target.path(), wrong_receipt, 42, &vault)
+                .await,
+            Err(StoreError::CasContentMismatch)
+        ));
+        assert_eq!(fs::read_dir(target.path())?.count(), 1);
+    }
+    let mut corrupted = ciphertext;
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 1;
+    }
+    fs::write(&backup, corrupted)?;
+    assert!(matches!(
+        restore_versioned_fixture_bundle(&backup, target.path(), receipt, 42, &vault).await,
+        Err(StoreError::BackupEnvelope(
+            BackupEnvelopeError::Authentication
+        ))
+    ));
+    assert_eq!(fs::read_dir(target.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_bundle_restore_does_not_reuse_interrupted_or_nonempty_targets() -> TestResult {
+    use ai_persistence::{export_versioned_fixture_bundle, restore_versioned_fixture_bundle};
+    let (source, mut store, scope) = bundle_source().await?;
+    bundle_artifact(&mut store, &scope, "first", b"good").await?;
+    store.close().await;
+    let backups = private_dir()?;
+    let backup = backups.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    rotate_lab_backup_key(&vault, None)?;
+    let receipt = export_versioned_fixture_bundle(source.path(), &backup, 42, &vault).await?;
+    let target = private_dir()?;
+    let marker = target.path().join(".bundle-restore-interrupted");
+    fs::create_dir(&marker)?;
+    fs::write(marker.join("untouched"), b"keep")?;
+    assert!(matches!(
+        Instance::open_or_initialize(target.path()).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+    assert!(matches!(
+        restore_versioned_fixture_bundle(&backup, target.path(), receipt, 42, &vault).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+    assert_eq!(fs::read(marker.join("untouched"))?, b"keep");
+
+    // Simulate interruption after the exclusive CAS reservation.
+    let cas_target = private_dir()?;
+    let cas_root = cas_target.path().join("cas-v1");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&cas_root)?;
+    assert!(matches!(
+        Instance::open_or_initialize(cas_target.path()).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+    assert!(matches!(
+        restore_versioned_fixture_bundle(&backup, cas_target.path(), receipt, 42, &vault).await,
+        Err(StoreError::UnsafePath)
+    ));
+    assert!(!cas_target.path().join("state.sqlite3").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_bundle_rejects_modified_schema_even_with_matching_object_names() -> TestResult {
+    use ai_persistence::{
+        export_versioned_fixture_bundle, restore_versioned_fixture_bundle,
+        review_versioned_fixture_bundle,
+    };
+    let (source, mut store, scope) = bundle_source().await?;
+    bundle_artifact(&mut store, &scope, "first", b"fixture").await?;
+    store.close().await;
+    let backups = private_dir()?;
+    let backup = backups.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    rotate_lab_backup_key(&vault, None)?;
+    export_versioned_fixture_bundle(source.path(), &backup, 42, &vault).await?;
+    let opened = open_versioned_lab_backup(&vault, &fs::read(&backup)?)?;
+    let staged = private_dir()?;
+    let sqlite = staged.path().join("fixture.sqlite");
+    fs::write(&sqlite, opened.sqlite_bytes())?;
+    let pool =
+        sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&sqlite))
+            .await?;
+    sqlx::raw_sql(
+        "DROP TRIGGER run_session_no_delete;
+         CREATE TRIGGER run_session_no_delete BEFORE DELETE ON run_session BEGIN SELECT 1; END;",
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    fs::write(
+        &backup,
+        seal_versioned_lab_backup(&vault, &fs::read(&sqlite)?, &[b"fixture"])?,
+    )?;
+    let receipt = review_versioned_fixture_bundle(&backup, &vault)?;
+    let target = private_dir()?;
+    assert!(matches!(
+        restore_versioned_fixture_bundle(&backup, target.path(), receipt, 42, &vault).await,
+        Err(StoreError::BackupInventoryUnavailable)
+    ));
+    assert_eq!(fs::read_dir(target.path())?.count(), 1);
+    Ok(())
+}

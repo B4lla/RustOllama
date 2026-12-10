@@ -6,7 +6,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
-- [x] PR-01: exportación cifrada conjunta SQLite/CAS para el perfil sintético acotado y revisión sin extracción. Sigue pendiente restaurar CAS y habilitar copias reales. [ADR-102](docs/adr/102-atomic-fixture-sqlite-cas-export.md).
+- [x] PR-01: exportación cifrada conjunta SQLite/CAS para el perfil sintético acotado y revisión sin extracción. La restauración conjunta aislada verifica el alcance sintético y publica SQLite solo después de comprobar e instalar los objetos. Pendientes las copias reales. [Exportación](docs/adr/102-atomic-fixture-sqlite-cas-export.md) y [restauración](docs/adr/103-isolated-fixture-sqlite-cas-restore.md).
 
 - [x] PR-01: adaptador offline de claves de copia usando DPAPI por usuario en Windows y journal sin sobrescritura. Siguen pendientes ACL/puesta en marcha de producto, recuperación de claves, Linux y copia de datos reales. [ADR-101](docs/adr/101-windows-dpapi-backup-vault.md).
 

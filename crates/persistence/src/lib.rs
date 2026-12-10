@@ -138,7 +138,7 @@ pub use test_lifecycle::{TestAttemptDraft,TestAttemptKey,TestStop,TestStopEviden
 pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{CURRENT_SCHEMA_VERSION, FixtureSnapshotReceipt, Instance, LabBundleReceipt, StartupState, Status, export_versioned_fixture_bundle, restore_new, restore_reviewed_fixture, restore_sealed_fixture_file, restore_versioned_fixture_file, review_fixture_snapshot, review_sealed_fixture_file, review_versioned_fixture_bundle, review_versioned_fixture_file, seal_reviewed_fixture_file, seal_versioned_fixture_file};
+pub use storage::{CURRENT_SCHEMA_VERSION, FixtureSnapshotReceipt, Instance, LabBundleReceipt, StartupState, Status, export_versioned_fixture_bundle, restore_new, restore_reviewed_fixture, restore_sealed_fixture_file, restore_versioned_fixture_bundle, restore_versioned_fixture_file, review_fixture_snapshot, review_sealed_fixture_file, review_versioned_fixture_bundle, review_versioned_fixture_file, seal_reviewed_fixture_file, seal_versioned_fixture_file};
 
 use std::{error::Error, fmt, io};
 

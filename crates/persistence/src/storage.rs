@@ -53,6 +53,7 @@ pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
 /// Latest schema supported by this binary. A newer store is never opened for writing.
 pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
 const DATABASE: &str = "state.sqlite3";
+const BUNDLE_RESTORE_STAGING: &str = ".bundle-restore-";
 
 /// The local directory must be private and trusted by the operator. File locking
 /// prevents cooperating processes from racing; it is NOT user authentication.
@@ -271,6 +272,11 @@ fn ensure_new_db(dir: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         if regular_if_exists(&dir.join(format!("{DATABASE}{suffix}")))? {
             return Err(StoreError::Integrity);
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name().to_string_lossy().starts_with(BUNDLE_RESTORE_STAGING) {
+            return Err(StoreError::HistorySnapshotBlocked);
         }
     }
     Ok(())
@@ -836,12 +842,48 @@ pub struct LabBundleReceipt {
     pub blob_bytes: u64,
 }
 
+// A matching inventory of names and columns is not proof that the schema
+// has the original constraints or trigger/view definitions. Compare the
+// SQL itself with a fresh in-memory application of our ordered registry.
+async fn verify_fixture_bundle_schema(conn: &mut SqliteConnection) -> Result<()> {
+    type SchemaEntry = (String, String, String, Option<String>);
+    const SCHEMA_SQL: &str =
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name LIMIT ?";
+    let reference = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(true))
+        .await?;
+    let expected = async {
+        initialize_schema(&reference).await?;
+        let entries = sqlx::query_as::<_, SchemaEntry>(SCHEMA_SQL)
+            .bind(4097_i64)
+            .fetch_all(&reference)
+            .await?;
+        if entries.len() > 4096 {
+            return Err(StoreError::BackupInventoryUnavailable);
+        }
+        Ok::<_, StoreError>(entries)
+    }
+    .await;
+    reference.close().await;
+    let expected = expected?;
+    let actual = sqlx::query_as::<_, SchemaEntry>(SCHEMA_SQL)
+        .bind((expected.len() + 1) as i64)
+        .fetch_all(conn)
+        .await?;
+    if actual != expected {
+        return Err(StoreError::BackupInventoryUnavailable);
+    }
+    Ok(())
+}
+
 async fn inspect_fixture_bundle(
     pool: &SqlitePool, uid: u32,
 ) -> Result<crate::backup_content::CandidateSet> {
     let mut tx = pool.begin().await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
     if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+    verify_fixture_bundle_schema(&mut tx).await?;
     let report = crate::backup_inventory::inventory(&mut tx, version).await?;
     if report.sqlite_allocated_bytes > crate::MAX_LAB_BACKUP_BYTES as u64 {
         return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Limit));
@@ -1133,6 +1175,91 @@ pub async fn restore_versioned_fixture_file(
 ) -> Result<()> {
     restore_sealed_fixture_using(source, dir, expected,
         |bytes| crate::open_versioned_lab_backup(vault, bytes)).await
+}
+
+/// Restore a previously reviewed SQLite/CAS fixture to a private, empty
+/// instance. SQLite is the activation marker: CAS is verified, installed
+/// and synced first, and a cooperating reader can never open half a bundle.
+pub async fn restore_versioned_fixture_bundle(
+    source: &Path,
+    dir: &Path,
+    expected: LabBundleReceipt,
+    uid: u32,
+    vault: &dyn crate::LabBackupVault,
+) -> Result<()> {
+    use std::io::Write;
+
+    let _target_lease = lease(dir)?;
+    ensure_new_db(dir)?;
+    require_isolated_bundle_target(dir, None)?;
+    let parent = source.parent().ok_or(StoreError::UnsafePath)?;
+    let target = fs::canonicalize(dir)?;
+    let origin = fs::canonicalize(parent)?;
+    if target.starts_with(&origin) || origin.starts_with(&target) {
+        return Err(StoreError::UnsafePath);
+    }
+
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let encrypted = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    let archive = crate::open_versioned_lab_backup(vault, &encrypted)?;
+    if archive.blobs().len() == 0 {
+        return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload));
+    }
+    if describe_bundle(&archive)? != expected {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix(BUNDLE_RESTORE_STAGING)
+        .tempdir_in(dir)?;
+    private_staging(staging.path())?;
+    let mut temporary = tempfile::NamedTempFile::new_in(staging.path())?;
+    temporary.write_all(archive.sqlite_bytes())?;
+    temporary.as_file().sync_all()?;
+    let temporary = temporary.into_temp_path();
+    let path: &Path = temporary.as_ref();
+    let seal = seal_source(path)?;
+    if seal.digest != expected.sqlite.sha256 || seal.stamp.len != expected.sqlite.bytes {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
+
+    // Authentication alone does not permit importing live history or
+    // authority. Verify the same exact synthetic profile as at export.
+    let pool = connect(path, true).await?;
+    let checked = inspect_fixture_bundle(&pool, uid).await;
+    pool.close().await;
+    let checked = checked?;
+    verify_source(path, &seal)?;
+    if !archive.blobs().map(|(digest, blob)| (*digest, blob.len() as u64))
+        .eq(checked.blobs.iter().map(|blob| (blob.hash, blob.bytes)))
+    {
+        return Err(StoreError::CasContentMismatch);
+    }
+    crate::physical_cas::stage_fixture_bundle_objects(staging.path(), &archive)?;
+    drop(archive);
+    let unchanged = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
+    if unchanged[..] != encrypted[..] {
+        return Err(StoreError::SourceChanged);
+    }
+    require_isolated_bundle_target(dir, Some(staging.path()))?;
+    require_no_companions(&dir.join(DATABASE))?;
+
+    // Once installation starts, leave an incomplete CAS in place on error.
+    // New/open cannot activate it without the DB marker, nor can a retry
+    // overwrite it. A post-publication sync error remains ambiguous.
+    crate::physical_cas::publish_fixture_bundle_objects(staging.path(), dir)?;
+    PreparedSnapshot { schema: expected.sqlite.schema, temporary, _staging: staging }
+        .publish(&dir.join(DATABASE))
+}
+
+fn require_isolated_bundle_target(dir: &Path, staging: Option<&Path>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != "instance.lock" && staging.is_none_or(|path| entry.path() != path) {
+            return Err(StoreError::UnsafePath);
+        }
+    }
+    Ok(())
 }
 
 async fn restore_sealed_fixture_using(

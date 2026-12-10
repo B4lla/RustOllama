@@ -1,8 +1,8 @@
 # ADR-102: Copia conjunta SQLite/CAS de laboratorio
 
 **Estado:** exportación y comprobación de un único archivo cifrado con
-SQLite y sus objetos sintéticos. No habilita copias de usuario ni restauración
-de blobs CAS.
+SQLite y sus objetos sintéticos. La restauración conjunta se describe en
+[ADR-103](103-isolated-fixture-sqlite-cas-restore.md); no habilita copias de usuario.
 
 `export_versioned_fixture_bundle` recibe explícitamente una instancia de prueba,
 un destino nuevo `.sealed`, el UID del fixture y un vault de copia disponible.
@@ -31,8 +31,7 @@ No es una garantía contra escrituras de un actor que ignore el lease, caída
 del equipo, ni eliminación segura de plaintext temporal.
 
 Las rutas de restauración SQLite anteriores rechazan sobres con CAS. Quedan
-pendientes la publicación conjunta de un destino restaurado y la
-reconciliación autenticada de borrados, además del flujo de producto: copia
+pendientes la reconciliación autenticada de borrados y el flujo de producto: copia
 sin staging de plaintext, selección segura de datos reales, ACL y recuperación
 de claves. Esta entrega no cambia los dos checks abiertos de PR-01.
 

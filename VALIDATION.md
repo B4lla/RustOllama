@@ -2,7 +2,7 @@
 
 ## PR-01: copia conjunta SQLite/CAS
 
-Cobertura: instantánea SQLite y blobs exactos, deduplicación, lease ocupado, no sobrescritura, rechazo de archivo faltante/corrupto, historial y tombstones. [Comandos y límites](docs/adr/102-atomic-fixture-sqlite-cas-export.md).
+Cobertura: instantánea SQLite y blobs exactos, deduplicación, lease ocupado, no sobrescritura, rechazo de archivo faltante/corrupto, historial y tombstones. Restauración aislada: lectura verificable tras reabrir, rotación de claves, rechazo de recibo/UID/esquema incorrectos o CAS no coincidente y bloqueo de destinos interrumpidos. [Restauración](docs/adr/103-isolated-fixture-sqlite-cas-restore.md). [Exportación](docs/adr/102-atomic-fixture-sqlite-cas-export.md).
 
 ## PR-01: almacén Windows DPAPI
 
