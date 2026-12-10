@@ -20,3 +20,7 @@ cargo build --locked -p ai-provider-gateway
 ```
 
 Cinco tests escritos (códigos, variantes HTTP, willRetry, terminal, fence durable exacto). Sin compilación ni prueba de integración física. Faltan fixtures de transporte con lease activo, revocación concurrente y prueba de broker/daemon real.
+
+## Revisión de escrituras fijadas
+
+Las rutas tipadas de apertura/reanudación normal, workspace-write, auto, mensaje normal, cuota, paginación histórica e interrupción comparten ahora `Process::send_reviewed_pinned`: revisión host antes de staging, antes de escritura física y después, con deadline de lease/review aplicable. Las firmas públicas afectadas requieren decoder y host explícitos; el API genérico de laboratorio sigue existiendo. Cada página con texto revalida el permiso de captura, no sólo la primera. Ante pérdida de autoridad después de staging se conserva la cuarentena y se solicita kill directo; no se confirma reaping ni atomicidad con el broker. Pendiente implementación del host de producción y pruebas de integración/compilación; no se afirma cierre de los checks de producto.

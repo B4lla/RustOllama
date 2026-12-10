@@ -565,16 +565,22 @@ impl Transport {
         }
         let proof = self.verified_native(pool, now, account, negotiated, policy)?;
         if !proof.resumed() { return Err(Error::Unsupported); }
+        if let Some(review) = &self.history_review {
+            review.check(&self.dispatch.lease, self.connection(), self.dispatch.session.thread(), proof, now)?;
+        }
         if self.history.is_none() {
             let mut pager = codex::wire_v2::history::Pager::new(proof.wire_id(),
                 proof.items_revision().ok_or(Error::Unsupported)?)?;
-            if let Some(review) = &self.history_review {
-                review.check(&self.dispatch.lease, self.connection(), self.dispatch.session.thread(), proof, now)?;
+            if self.history_review.is_some() {
                 pager = pager.with_text();
             }
             self.history = Some(pager);
         }
         self.history.as_mut().ok_or(Error::Correlation)?.next()
+    }
+    pub(crate) fn history_request_deadline(&self) -> u64 {
+        self.dispatch.lease.deadline_ms.min(
+            self.history_review.as_ref().map_or(u64::MAX, |review| review.expires_ms))
     }
     pub fn history(&self) -> Option<&codex::wire_v2::history::Snapshot> {
         self.history.as_ref()?.snapshot()

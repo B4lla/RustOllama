@@ -352,17 +352,55 @@ impl Process {
         Ok(())
     }
 
+    /// Principal-reviewed request path. Recheck the exact lease and host
+    /// authorization after staging and after physical I/O. A staged ticket
+    /// is never replayed if authority or the operation deadline is lost.
+    async fn send_reviewed_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        operation: codex::Operation, account: &AccountSnapshot, negotiated: &Negotiated,
+        policy: Digest, params: Map<String, Value>, deadline: u64,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let deadline = deadline.min(transport.lease().deadline_ms);
+        Self::budget(deadline, now, timeout_ms)?;
+        let mut bytes = Vec::new();
+        let ticket = match transport.send(pool, now, operation, account, negotiated, policy, Some(params), &mut bytes) {
+            Ok(ticket) => ticket,
+            Err(e) => return Err(self.reject_dispatch(pool, transport, e.into())),
+        };
+        let now = clock();
+        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let duration = match Self::budget(deadline, now, timeout_ms) {
+            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
+        };
+        self.write_staged(pool, transport, &bytes, duration).await?;
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        if let Err(e) = Self::budget(deadline, now, timeout_ms) {
+            return Err(self.io_failed(pool, transport, e));
+        }
+        Ok(ticket)
+    }
+
     /// Start or resume only the narrow, reviewed read-only thread profile.
     pub async fn open_thread_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
         review: codex::wire_v2::threads::Review,
-        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest, timeout_ms: u64,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64,
         mut clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
         let now = clock();
-        self.active(pool, now, transport)?;
-        Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let deadline = transport.lease().deadline_ms.min(review.expires_ms);
+        Self::budget(deadline, now, timeout_ms)?;
         let (operation, params) = transport.prepare_thread(pool, now, review, account, negotiated, policy)?;
-        let result = self.send(pool, transport, operation, account, negotiated, policy,
-            Some(params), timeout_ms, clock).await;
+        let result = self.send_reviewed_pinned(pool, transport, operation, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await;
         match result {
             Ok(ticket) => Ok(ticket),
             Err(error) => Err(self.io_failed(pool, transport, error)),
@@ -379,9 +417,11 @@ impl Process {
     ) -> Result<codex::Ticket, Error> {
         let now = clock();
         self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
-        Self::budget(transport.lease().deadline_ms.min(write.expires_ms), now, timeout_ms)?;
+        let deadline = transport.lease().deadline_ms.min(write.expires_ms).min(review.expires_ms);
+        Self::budget(deadline, now, timeout_ms)?;
         let (operation, params) = transport.prepare_thread_mode(pool, now, review, Some(write), account, negotiated, policy)?;
-        match self.send(pool, transport, operation, account, negotiated, policy, Some(params), timeout_ms, clock).await {
+        match self.send_reviewed_pinned(pool, transport, operation, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await {
             Ok(ticket) => Ok(ticket),
             Err(e) => Err(self.io_failed(pool, transport, e)),
         }
@@ -403,23 +443,11 @@ impl Process {
         Self::budget(deadline, now, timeout_ms)?;
         let (operation, params) = transport.prepare_thread_options(pool, now, review, write, Some(auto),
             account, negotiated, policy)?;
-        // Bound both staging and actual write to the reviewed expiry.
-        let mut bytes = Vec::new();
-        let ticket = match transport.send(pool, now, operation, account, negotiated, policy, Some(params), &mut bytes) {
-            Ok(ticket) => ticket,
-            Err(e) => return Err(self.reject_dispatch(pool, transport, e.into())),
-        };
-        let now = clock();
-        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
-            return Err(self.io_failed(pool, transport, e.into()));
+        match self.send_reviewed_pinned(pool, transport, operation, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await {
+            Ok(ticket) => Ok(ticket),
+            Err(e) => Err(self.io_failed(pool, transport, e)),
         }
-        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
-        let duration = match Self::budget(deadline, now, timeout_ms) {
-            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
-        };
-        self.write_staged(pool, transport, &bytes, duration).await?;
-        self.revalidate_pinned_auth(pool, transport, clock(), decoder, host)?;
-        Ok(ticket)
     }
     /// Typed auto-owned turn, with fresh effective profile and identity
     /// before both staging and physical write. No manual auto RPC loop.
@@ -456,15 +484,18 @@ impl Process {
     /// proof still does not replace Book::bind_native or effect review.
     pub async fn send_text_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
         text: &str, account: &AccountSnapshot, negotiated: &Negotiated,
-        policy: Digest, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
     ) -> Result<codex::Ticket, Error> {
         let now = clock();
-        self.active(pool, now, transport)?;
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
         if !transport.history_ready() { return Err(Error::Review); }
         let params = codex::wire_v2::requests::start_text(proof.wire_id(), text)?;
-        self.send(pool, transport, codex::Operation::StartTurn, account, negotiated, policy,
-            Some(params), timeout_ms, clock).await
+        let deadline = transport.lease().deadline_ms;
+        self.send_reviewed_pinned(pool, transport, codex::Operation::StartTurn, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await
     }
 
     /// One explicit usage read for the loaded thread; no automatic polling.
@@ -477,8 +508,9 @@ impl Process {
         self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
         let params = codex::wire_v2::requests::rate_limits(proof.wire_id())?;
-        self.send(pool, transport, codex::Operation::RateLimits, account, negotiated, policy,
-            Some(params), timeout_ms, clock).await
+        let deadline = transport.lease().deadline_ms;
+        self.send_reviewed_pinned(pool, transport, codex::Operation::RateLimits, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await
     }
 
     /// Explicit local transcript capture; metadata-only remains default.
@@ -495,17 +527,20 @@ impl Process {
     /// Send the next history page request; callers poll_pinned for the reply.
     /// No background pagination, replay, or implicit user message.
     pub async fn read_history_page_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
-        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest, timeout_ms: u64,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64,
         mut clock: impl FnMut() -> u64,
     ) -> Result<Option<codex::Ticket>, Error> {
         let now = clock();
-        self.active(pool, now, transport)?;
-        Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let deadline = transport.history_request_deadline();
+        Self::budget(deadline, now, timeout_ms)?;
         let Some((operation, params)) = transport.prepare_history(pool, now, account, negotiated, policy)? else {
             return Ok(None);
         };
-        match self.send(pool, transport, operation, account, negotiated, policy,
-            Some(params), timeout_ms, clock).await {
+        match self.send_reviewed_pinned(pool, transport, operation, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await {
             Ok(ticket) => Ok(Some(ticket)),
             Err(error) => Err(self.io_failed(pool, transport, error)),
         }
@@ -514,18 +549,19 @@ impl Process {
     /// Reverse lookup must round-trip to the active native turn; no caller
     /// supplied arbitrary target or automatic retry.
     pub async fn interrupt_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
-        host: &mut impl codex::wire_v2::Host, account: &AccountSnapshot, negotiated: &Negotiated,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host, account: &AccountSnapshot, negotiated: &Negotiated,
         policy: Digest, timeout_ms: u64, mut clock: impl FnMut() -> u64,
     ) -> Result<codex::Ticket, Error> {
         let now = clock();
-        self.active(pool, now, transport)?;
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
         let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
         let turn = transport.native_turn().ok_or(Error::State)?;
         let raw = host.wire_turn(turn)?;
         if host.turn(&raw)? != *turn { return Err(Error::Review); }
         let params = codex::wire_v2::requests::interrupt(proof.wire_id(), &raw)?;
-        self.send(pool, transport, codex::Operation::Interrupt, account, negotiated, policy,
-            Some(params), timeout_ms, clock).await
+        let deadline = transport.lease().deadline_ms;
+        self.send_reviewed_pinned(pool, transport, codex::Operation::Interrupt, account, negotiated, policy,
+            params, deadline, decoder, host, timeout_ms, clock).await
     }
 
     /// Read one chunk and use the pinned decoder, including the thread
