@@ -19,6 +19,10 @@ vt100 = { version = "=0.18.1", default-features = false, optional = true }
 [features]
 pty-lab = ["dep:portable-pty"]
 vt-lab = ["pty-lab", "dep:vt100"]
+linux-session-lab = ["pty-lab", "dep:rustix"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", optional = true, features = ["event", "process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

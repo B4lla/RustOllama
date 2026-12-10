@@ -48,3 +48,16 @@ Cargo de `vt-lab` usa vte sin `std`, con almacenamiento OSC acotado.
 Cargo.lock sólo añade vt100, vte, unicode-width y arrayvec, sin
 actualizar dependencias existentes. Véase [terminal-lab](docs/terminal-lab.md)
 para los comandos; no se certifica el panel ni el aislamiento.
+
+## F05 — Cierre de la sesión Linux
+
+Rust 1.85.1 / Linux, feature `linux-session-lab`: se verifica que una
+revisión del modo directo no autoriza el modo de sesión. Dos smokes
+abren una PTY real y dejan un hijo y un nieto en grupos de procesos
+distintos. Tanto al cerrar manualmente como al salir el líder por su
+cuenta, los pidfds de ambos descendientes indican salida; el proceso
+de control de otra sesión queda vivo. Sin dependencia nueva en el
+lockfile: se reutiliza el rustix ya fijado. El workflow existente
+valida regresiones de Windows y Ubuntu; los dos smokes de sesión se
+ejecutaron localmente. No se declaran cubiertos procesos fuera de sesión, todo el
+árbol, un Job Object de Windows ni aislamiento del sistema.

@@ -151,6 +151,7 @@ fn native_pty_input_resize_and_exit() {
         .unwrap()
         .expect("native close receipt");
     assert_eq!(report.outcome, CloseOutcome::Confirmed, "{report:?}");
+    assert_eq!(report.scope, ScopeCleanup::NotRequested);
     let status = report.status.unwrap();
     assert!(status.io_released && status.reader_joined && status.exit.unwrap().success);
     assert!(
@@ -466,4 +467,171 @@ fn native_pty_viewport_renders_styled_cells_and_final_output() {
     let frame = display.frame().unwrap();
     assert!(find_token(&frame, "VT_END").is_some());
     assert_eq!(frame.lost_bytes, 0);
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+mod linux_scope {
+    use super::*;
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        fd::OwnedFd,
+        process::{Pid, PidfdFlags, getsid, pidfd_open},
+    };
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Child, Command, Stdio},
+    };
+
+    fn spawn(entry: &str, dir: &std::path::Path) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", entry])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // The descendant must not share the leader's process group.
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    struct Unrelated(Child);
+    impl Drop for Unrelated {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "fixture entry, not a standalone test"]
+    fn sleeper() {
+        assert!(std::path::Path::new(".pty-fixture").is_file());
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "fixture entry, not a standalone test"]
+    fn descendant() {
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.join(".pty-fixture").is_file());
+        let mut leaf = spawn("linux_scope::sleeper", &cwd);
+        fs::write(cwd.join("grandchild.pid"), leaf.id().to_string()).unwrap();
+        let _ = leaf.wait();
+    }
+
+    #[test]
+    #[ignore = "fixture entry, not a standalone test"]
+    fn leader() {
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.join(".pty-fixture").is_file());
+        let trunk = spawn("linux_scope::descendant", &cwd);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !cwd.join("grandchild.pid").is_file() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(cwd.join("leader.pid"), std::process::id().to_string()).unwrap();
+        fs::write(cwd.join("child.pid"), trunk.id().to_string()).unwrap();
+        println!("session-tree-ready");
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "quit");
+        // Deliberately leave descendants alive while our exit becomes waitable.
+        drop(trunk);
+    }
+
+    fn pid(dir: &tempfile::TempDir, name: &str) -> Pid {
+        let value = fs::read_to_string(dir.path().join(name)).unwrap();
+        Pid::from_raw(value.parse().unwrap()).unwrap()
+    }
+
+    fn exited(fd: &OwnedFd) -> bool {
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        poll(&mut fds, Some(&timeout)).unwrap();
+        fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP)
+    }
+
+    #[test]
+    fn linux_scope_is_separately_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = spec(&dir, Size { rows: 24, cols: 80 });
+        let digest = s.review_sha256();
+        let scoped = s.with_linux_session_cleanup();
+        let new_digest = scoped.review_sha256();
+        assert_ne!(digest, new_digest);
+        let scoped = scoped.with_linux_session_cleanup();
+        assert_eq!(scoped.review_sha256(), new_digest);
+        assert!(matches!(
+            Session::open(scoped, digest, true),
+            Err(Error::Changed)
+        ));
+    }
+
+    fn check(native_exit: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".pty-fixture"), b"fixture").unwrap();
+        let mut unrelated = Unrelated(spawn("linux_scope::sleeper", dir.path()));
+        let size = Size { rows: 24, cols: 80 };
+        let spec = fixture_spec(&dir, size, "linux_scope::leader").with_linux_session_cleanup();
+        let review = spec.review_sha256();
+        let budget = CloseBudget::new(Duration::from_secs(6)).unwrap();
+        let handle = worker::Worker::launch(spec, review, true, budget).unwrap();
+        let monitor = handle.monitor();
+        let _ = wait_worker_output(&monitor, "session-tree-ready");
+
+        let leader = pid(&dir, "leader.pid");
+        let child = pid(&dir, "child.pid");
+        let grandchild = pid(&dir, "grandchild.pid");
+        assert_eq!(getsid(Some(child)).unwrap(), leader);
+        assert_eq!(getsid(Some(grandchild)).unwrap(), leader);
+        assert_eq!(rustix::process::getpgid(Some(child)).unwrap(), child);
+        assert_eq!(
+            rustix::process::getpgid(Some(grandchild)).unwrap(),
+            grandchild
+        );
+        let fds = [child, grandchild].map(|pid| pidfd_open(pid, PidfdFlags::empty()).unwrap());
+        assert!(fds.iter().all(|fd| !exited(fd)));
+
+        let expected = if native_exit {
+            let mut receipt = handle.input(b"quit\r\n").unwrap();
+            assert_eq!(
+                wait_worker(|| receipt.poll().unwrap()),
+                worker::ControlResult::Applied
+            );
+            worker::CloseReason::ChildExited
+        } else {
+            handle.close().unwrap();
+            worker::CloseReason::Requested
+        };
+        let finish = wait_worker(|| match monitor.phase().unwrap() {
+            worker::Phase::Finished(finish) => Some(finish),
+            _ => None,
+        });
+        let worker::Completion::Closed { reason, report } = finish else {
+            panic!("expected close report: {finish:?}");
+        };
+        assert_eq!(reason, expected);
+        assert_eq!(report.scope, ScopeCleanup::LinuxSessionObservedEmpty);
+        assert_eq!(report.outcome, CloseOutcome::Confirmed, "{report:?}");
+        assert_eq!(report.status.unwrap().exit.unwrap().success, native_exit);
+        assert!(fds.iter().all(exited));
+        assert!(unrelated.0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires Linux pidfds, real PTY and a disposable fixture"]
+    fn native_linux_scope_manual_close() {
+        check(false);
+    }
+
+    #[test]
+    #[ignore = "requires Linux pidfds, real PTY and a disposable fixture"]
+    fn native_linux_scope_natural_leader_exit() {
+        check(true);
+    }
 }

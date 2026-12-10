@@ -608,3 +608,8 @@ del laboratorio. No se elige stack gráfico ni se habilitan callbacks de
 la terminal sobre el host. Siguen pendientes perfiles reales de shell,
 rendimiento en varios terminales, orden de resize/bytes, accesibilidad,
 renderer e IME, y contención de procesos.
+
+D40–D46, incremento Linux: se prueba limpieza por sesión con pidfds,
+como capacidad manual opt-in, no como decisión de sandbox. Contención
+de procesos que salgan de la sesión, Job Objects en Windows, políticas
+de identidad/egress y recuperación tras crash siguen abiertos.

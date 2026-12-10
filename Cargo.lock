@@ -156,6 +156,7 @@ dependencies = [
  "ai-domain",
  "ai-tool-broker",
  "portable-pty",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",

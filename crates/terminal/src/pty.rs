@@ -17,6 +17,8 @@ use std::{
 
 #[cfg(feature = "vt-lab")]
 pub mod display;
+#[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+mod linux_session;
 pub mod worker;
 
 const MAX_INPUT: usize = 16 * 1024;
@@ -38,6 +40,7 @@ pub enum Error {
     Denied,
     Native(NativeStage),
     Io,
+    ScopeUnavailable,
     Busy,
     Closed,
     Replay(ReplayError),
@@ -54,6 +57,7 @@ impl fmt::Display for Error {
             Self::Native(NativeStage::Launch) => "native PTY child launch failed",
             Self::Native(NativeStage::Resize) => "native PTY resize failed",
             Self::Io => "PTY I/O failed",
+            Self::ScopeUnavailable => "reviewed PTY cleanup mode unavailable",
             Self::Busy => "PTY view unavailable",
             Self::Closed => "PTY session closed",
             Self::Replay(_) => "PTY replay rejected",
@@ -97,6 +101,7 @@ pub struct ManualPtySpec {
     size: Size,
     capacity: usize,
     review: [u8; 32],
+    linux_session_cleanup: bool,
 }
 impl ManualPtySpec {
     pub fn new(
@@ -154,11 +159,26 @@ impl ManualPtySpec {
             size,
             capacity,
             review: h.finalize().into(),
+            linux_session_cleanup: false,
         })
     }
     pub fn review_sha256(&self) -> [u8; 32] {
         self.review
     }
+    /// Bind the explicitly selected Linux cleanup scope into the review.
+    /// Must be called before showing or confirming the review digest.
+    #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+    pub fn with_linux_session_cleanup(mut self) -> Self {
+        if !self.linux_session_cleanup {
+            let mut h = Sha256::new();
+            field(&mut h, b"rust-ai-pty-linux-session-cleanup-v1");
+            field(&mut h, &self.review);
+            self.review = h.finalize().into();
+            self.linux_session_cleanup = true;
+        }
+        self
+    }
+
     fn check(&self, reviewed: [u8; 32], confirmed: bool) -> Result<()> {
         if !confirmed {
             return Err(Error::Denied);
@@ -346,11 +366,21 @@ pub enum CloseOutcome {
     NativeFailure,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeCleanup {
+    NotRequested,
+    /// Two bounded sweeps of the pinned Linux session found no live members
+    /// after termination requests. It is not proof about a process tree.
+    LinuxSessionObservedEmpty,
+    LinuxSessionUnconfirmed,
+}
+
 /// Transport closure does not certify complete output or process-tree exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseReport {
     pub outcome: CloseOutcome,
     pub status: Option<Status>,
+    pub scope: ScopeCleanup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,10 +465,18 @@ pub struct Session {
     size: Size,
     stop_requested: bool,
     exit: Option<Exit>,
+    #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+    anchor: Option<linux_session::Anchor>,
 }
 impl Session {
     pub fn open(spec: ManualPtySpec, reviewed: [u8; 32], confirmed: bool) -> Result<Self> {
         spec.check(reviewed, confirmed)?;
+        if spec.linux_session_cleanup {
+            #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+            linux_session::preflight()?;
+            #[cfg(not(all(target_os = "linux", feature = "linux-session-lab")))]
+            return Err(Error::ScopeUnavailable);
+        }
         let executable = native_launch_path(&spec.executable, true)?;
         let cwd = native_launch_path(&spec.cwd, false)?;
         let pair = native_pty_system()
@@ -490,6 +528,20 @@ impl Session {
             .spawn_command(cmd)
             .map_err(|_| Error::Native(NativeStage::Launch))?;
         drop(pair.slave);
+        #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+        let (child, anchor) = if spec.linux_session_cleanup {
+            match linux_session::Anchor::bind(child.process_id()) {
+                Ok(anchor) => (child, Some(anchor)),
+                Err(error) => {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                    return Err(error);
+                }
+            }
+        } else {
+            (child, None)
+        };
         Ok(Self {
             child,
             writer: Some(writer),
@@ -499,6 +551,8 @@ impl Session {
             size: spec.size,
             stop_requested: false,
             exit: None,
+            #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+            anchor,
         })
     }
     pub fn output_view(&self) -> OutputView {
@@ -506,6 +560,11 @@ impl Session {
     }
     fn update_exit(&mut self) -> Result<()> {
         if self.exit.is_none() {
+            #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+            if let Some(anchor) = &self.anchor {
+                self.exit = anchor.observe_exit()?;
+                return Ok(());
+            }
             if let Some(status) = self.child.try_wait().map_err(|_| Error::Io)? {
                 self.exit = Some(Exit {
                     code: status.exit_code(),
@@ -598,12 +657,19 @@ impl Session {
         if self.exit.is_some() || self.stop_requested {
             return Ok(());
         }
+        #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+        if let Some(anchor) = &self.anchor {
+            anchor.stop()?;
+            self.stop_requested = true;
+            return Ok(());
+        }
         self.child.kill().map_err(|_| Error::Io)?;
         self.stop_requested = true;
         Ok(())
     }
     /// Hand off ownership to a dedicated closer. It requests direct-child
-    /// termination if the child has not already exited. No descendant kill.
+    /// termination if the child has not already exited. Session-scope
+    /// cleanup is only attempted in the separately reviewed Linux mode.
     /// The caller can keep reading OutputView while waiting on the receipt.
     /// Start it on the session owner: a thread-creation failure can still
     /// cause native destruction there. An absent receipt is never a close.
@@ -624,17 +690,52 @@ impl Session {
     /// May block on the backend, may discard pending output; never infer EOF.
     pub fn release_io(&mut self) -> Result<()> {
         self.update_exit()?;
-        if self.exit.is_none() {
+        if self.exit.is_none() || self.scope_pending() {
             return Err(Error::Busy);
         }
         self.writer.take();
         self.master.take();
         self.join_finished()
     }
+
+    fn scope_pending(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+        {
+            self.anchor.is_some()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-session-lab")))]
+        {
+            false
+        }
+    }
+
+    fn finish_scope(&mut self, _deadline: Instant) -> (ScopeCleanup, Result<()>) {
+        #[cfg(all(target_os = "linux", feature = "linux-session-lab"))]
+        if let Some(anchor) = self.anchor.take() {
+            let scope = anchor.cleanup(_deadline);
+            // Undo the peek; after scanning, wait through the actual owner.
+            // No session scanning or numerical signaling after this point.
+            self.exit = None;
+            let reaped = self
+                .update_exit()
+                .and_then(|()| self.exit.ok_or(Error::Io).map(|_| ()));
+            return (scope, reaped);
+        }
+        (ScopeCleanup::NotRequested, Ok(()))
+    }
 }
 fn close_session(mut session: Session, budget: Duration) -> CloseReport {
     let deadline = Instant::now() + budget;
-    let report = |outcome, status| CloseReport { outcome, status };
+    let incomplete_scope = if session.scope_pending() {
+        ScopeCleanup::LinuxSessionUnconfirmed
+    } else {
+        ScopeCleanup::NotRequested
+    };
+    let report = |outcome, status| CloseReport {
+        outcome,
+        status,
+        scope: incomplete_scope,
+    };
     if session.request_stop().is_err() {
         return report(CloseOutcome::NativeFailure, session.poll().ok());
     }
@@ -651,6 +752,15 @@ fn close_session(mut session: Session, budget: Duration) -> CloseReport {
         }
         thread::sleep(remaining.min(CLOSE_POLL));
     };
+    let (scope, reaped) = session.finish_scope(deadline);
+    let report = |outcome, status| CloseReport {
+        outcome,
+        status,
+        scope,
+    };
+    if reaped.is_err() {
+        return report(CloseOutcome::NativeFailure, None);
+    }
     // Give the dedicated reader a bounded head start for trailing output.
     // ConPTY may not deliver EOF until the pseudo console itself closes.
     loop {
@@ -685,8 +795,21 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Best effort, not a verified stop/reap; explicit lifecycle above
         // is required. Native destruction and kill can block. No tree claim.
-        if self.update_exit().is_ok() && self.exit.is_none() && !self.stop_requested {
-            let _ = self.child.kill();
+        let _ = self.request_stop();
+        if self.scope_pending() {
+            let deadline = Instant::now() + FINAL_OUTPUT_GRACE;
+            while self.update_exit().is_ok() {
+                if self.exit.is_some() {
+                    let _ = self.finish_scope(deadline);
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(remaining.min(CLOSE_POLL));
+            }
+        } else {
             let _ = self.update_exit();
         }
         self.writer.take();
@@ -707,6 +830,7 @@ mod close_tests {
         let report = CloseReport {
             outcome: CloseOutcome::DirectChildUnconfirmed,
             status: None,
+            scope: ScopeCleanup::NotRequested,
         };
         assert!(tx.send(report).is_ok());
         drop(tx);

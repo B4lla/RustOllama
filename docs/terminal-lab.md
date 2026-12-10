@@ -170,3 +170,41 @@ manual de prueba y deja una línea final. El viewport reanuda desde
 oculto y verifica el color y los glifos del proceso. Esto no valida
 todo xterm/VTE, apps de pantalla completa, perfiles de shell, IME,
 rendimiento en los equipos del usuario ni aislamiento de procesos.
+
+## Cierre de la sesión Linux (opt-in)
+
+`linux-session-lab` habilita en Linux `ManualPtySpec::with_linux_session_cleanup()`.
+Selecciónala **antes** de mostrar y confirmar el digest. No se aplica por
+defecto y no cambia el control en Windows. Requiere pidfds, `waitid(P_PIDFD)`
+y un `/proc` en el mismo espacio de PID y con visibilidad suficiente. Falla
+si el sistema no permite anclar el hijo directo como líder de su sesión.
+No se aceptan PID, PGID ni SID de argumentos del usuario o de la salida
+del proceso.
+
+Al cerrar, se observa la salida del líder con `WNOWAIT` para no liberar su
+identificador mientras se busca a los miembros de su sesión. Se comprueba
+la pertenencia antes y después de abrir un pidfd, y se señala el handle,
+no el PID numérico. El cierre manual y la salida natural pasan por el
+mismo supervisor. Se considera evidencia sólo si dos inventarios
+acotados no observan miembros vivos y el líder se puede seguir comprobando.
+Después se recoge el estado del hijo directo y se liberan los handles.
+
+Lee por separado `CloseReport.outcome` (hijo directo/lector) y
+`CloseReport.scope` (sesión Linux). `LinuxSessionObservedEmpty` no es una
+prueba de árbol completo ni afirma que se hayan recogido los zombies de
+otro padre. `LinuxSessionUnconfirmed` cubre permiso insuficiente, lectura
+fallida, plazo agotado o más de 32 768 entradas. Es un muestreo de la
+sesión visible, no una operación atómica ni un sandbox. No cubre procesos
+fuera de esa sesión, namespaces, fallos de arranque antes de anclar el
+líder, ni Job Objects de Windows. No lo habilites para herramientas de
+agente o binarios no verificados.
+
+~~~sh
+cargo test --locked -p ai-terminal --features linux-session-lab --test pty linux_scope_is_separately_reviewed
+cargo test --locked -p ai-terminal --features linux-session-lab --test pty native_linux_scope_ -- --ignored --nocapture --test-threads=1
+~~~
+
+El fixture usa un hijo y un nieto en grupos distintos dentro de la PTY;
+el test comprueba sus pidfds y que un proceso de control ajeno a la
+sesión queda vivo. No utiliza una shell ni depende de entrada de otro
+usuario.
