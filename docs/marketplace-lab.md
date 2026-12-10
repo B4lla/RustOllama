@@ -32,3 +32,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ## Persistencia y preferencias avanzadas
 
 Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags exactos. Adaptador de settings avanzado preparado con fragmento SQL pendiente de migración coordinada. Ver `docs/evidence/f17-settings-cache/closure.md`.
+
+## Preferencias de ejecución
+
+`portable_settings::execution` prepara parámetros locales y budgets contra baseline/ceilings admitidos, no ejecuta ni autoriza. Los nuevos campos requieren fragmento SQL coordinado. Ver `docs/evidence/f17-execution-settings/closure.md`.

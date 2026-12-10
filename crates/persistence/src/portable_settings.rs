@@ -6,6 +6,7 @@ use serde::{Serialize,Deserialize};
 use sha2::{Digest,Sha256};
 use sqlx::{Sqlite,Transaction};
 mod advanced;
+pub mod execution;
 pub use advanced::{AdvancedValue,AdvancedDiff};
 const MAX_JSON:usize=16*1024;
 #[derive(Debug)]
@@ -26,7 +27,7 @@ pub enum Density{Compact,Comfortable}
 #[serde(rename_all="snake_case")]
 pub enum Compaction{Native,Manual,Percent75,Percent85,Absolute400k}
 /// Optional user-requested preferences. No invented operational defaults.
-/// Advanced settings cannot be applied through this storage version.
+/// Advanced settings require the coordinated schema; operational effects require host admission.
 #[derive(Debug,Clone,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile{
@@ -34,12 +35,52 @@ pub struct Profile{
     pub density:Option<Density>,pub reduced_motion:Option<bool>,pub high_contrast:Option<bool>,
     pub editor_font_percent:Option<u16>,pub show_line_numbers:Option<bool>,pub wrap_lines:Option<bool>,
     pub compaction:Option<Compaction>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub context_tokens:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub max_output_tokens:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub context_margin_tokens:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub threads:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub gpu_layers:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub startup_timeout_ms:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub generation_timeout_ms:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub temperature_milli:Option<u16>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub top_p_milli:Option<u16>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub top_k:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub seed:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub agent_model_steps:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub agent_tool_calls:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub agent_total_tokens:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub agent_deadline_ms:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub agent_repeats:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub parallel_children:Option<u16>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub parallel_jobs:Option<u16>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub continue_jobs_on_close:Option<bool>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub show_usage:Option<bool>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire{version:u16,settings:Profile}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Field{Theme,Language,Density,ReducedMotion,HighContrast,EditorFont,LineNumbers,WrapLines,Compaction}
+pub enum Field{Theme,Language,Density,ReducedMotion,HighContrast,EditorFont,LineNumbers,WrapLines,Compaction,ContextTokens,MaxOutputTokens,ContextMarginTokens,Threads,GpuLayers,StartupTimeout,GenerationTimeout,Temperature,TopP,TopK,Seed,AgentModelSteps,AgentToolCalls,AgentTotalTokens,AgentDeadline,AgentRepeats,ParallelChildren,ParallelJobs,ContinueJobsOnClose,ShowUsage}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ApplyMode{LivePreference,PendingSchema}
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -47,7 +88,52 @@ pub struct Entry{pub field:Field,pub mode:ApplyMode}
 impl Profile{
     pub fn validate(&self)->Result<()>{
         if self.editor_font_percent.is_some_and(|n|!(50..=200).contains(&n)){return Err(Error::Invalid);}
-        if self.fields().is_empty(){return Err(Error::Invalid);}Ok(())
+        if self.fields().is_empty(){return Err(Error::Invalid);}
+        self.validate_values()
+    }
+    /// Effective inherited combinations must be checked before activation too:
+    /// another scope can change independently after a preference is stored.
+    pub fn validate_values(&self)->Result<()>{
+        for (f,v) in advanced::requested(self){advanced::validate_field(f,&v)?;}
+        if let Some(window)=self.context_tokens{
+            let output=self.max_output_tokens.unwrap_or(0);
+            let margin=self.context_margin_tokens.unwrap_or(0);
+            if output.checked_add(margin).is_none_or(|n|n>=window){return Err(Error::Invalid);}
+        }
+        Ok(())
+    }
+    pub fn overlay(&self,overrides:&Self)->Self{
+        let mut next=self.clone();
+        if overrides.theme.is_some(){next.theme=overrides.theme;}
+        if overrides.language.is_some(){next.language=overrides.language;}
+        if overrides.density.is_some(){next.density=overrides.density;}
+        if overrides.reduced_motion.is_some(){next.reduced_motion=overrides.reduced_motion;}
+        if overrides.high_contrast.is_some(){next.high_contrast=overrides.high_contrast;}
+        if overrides.editor_font_percent.is_some(){next.editor_font_percent=overrides.editor_font_percent;}
+        if overrides.show_line_numbers.is_some(){next.show_line_numbers=overrides.show_line_numbers;}
+        if overrides.wrap_lines.is_some(){next.wrap_lines=overrides.wrap_lines;}
+        if overrides.compaction.is_some(){next.compaction=overrides.compaction;}
+        if overrides.context_tokens.is_some(){next.context_tokens=overrides.context_tokens;}
+        if overrides.max_output_tokens.is_some(){next.max_output_tokens=overrides.max_output_tokens;}
+        if overrides.context_margin_tokens.is_some(){next.context_margin_tokens=overrides.context_margin_tokens;}
+        if overrides.threads.is_some(){next.threads=overrides.threads;}
+        if overrides.gpu_layers.is_some(){next.gpu_layers=overrides.gpu_layers;}
+        if overrides.startup_timeout_ms.is_some(){next.startup_timeout_ms=overrides.startup_timeout_ms;}
+        if overrides.generation_timeout_ms.is_some(){next.generation_timeout_ms=overrides.generation_timeout_ms;}
+        if overrides.temperature_milli.is_some(){next.temperature_milli=overrides.temperature_milli;}
+        if overrides.top_p_milli.is_some(){next.top_p_milli=overrides.top_p_milli;}
+        if overrides.top_k.is_some(){next.top_k=overrides.top_k;}
+        if overrides.seed.is_some(){next.seed=overrides.seed;}
+        if overrides.agent_model_steps.is_some(){next.agent_model_steps=overrides.agent_model_steps;}
+        if overrides.agent_tool_calls.is_some(){next.agent_tool_calls=overrides.agent_tool_calls;}
+        if overrides.agent_total_tokens.is_some(){next.agent_total_tokens=overrides.agent_total_tokens;}
+        if overrides.agent_deadline_ms.is_some(){next.agent_deadline_ms=overrides.agent_deadline_ms;}
+        if overrides.agent_repeats.is_some(){next.agent_repeats=overrides.agent_repeats;}
+        if overrides.parallel_children.is_some(){next.parallel_children=overrides.parallel_children;}
+        if overrides.parallel_jobs.is_some(){next.parallel_jobs=overrides.parallel_jobs;}
+        if overrides.continue_jobs_on_close.is_some(){next.continue_jobs_on_close=overrides.continue_jobs_on_close;}
+        if overrides.show_usage.is_some(){next.show_usage=overrides.show_usage;}
+        next
     }
     pub fn fields(&self)->Vec<Entry>{
         let mut r=Vec::new();
@@ -61,6 +147,26 @@ impl Profile{
             (Field::LineNumbers,self.show_line_numbers.is_some(),ApplyMode::PendingSchema),
             (Field::WrapLines,self.wrap_lines.is_some(),ApplyMode::PendingSchema),
             (Field::Compaction,self.compaction.is_some(),ApplyMode::PendingSchema),
+            (Field::ContextTokens,self.context_tokens.is_some(),ApplyMode::PendingSchema),
+            (Field::MaxOutputTokens,self.max_output_tokens.is_some(),ApplyMode::PendingSchema),
+            (Field::ContextMarginTokens,self.context_margin_tokens.is_some(),ApplyMode::PendingSchema),
+            (Field::Threads,self.threads.is_some(),ApplyMode::PendingSchema),
+            (Field::GpuLayers,self.gpu_layers.is_some(),ApplyMode::PendingSchema),
+            (Field::StartupTimeout,self.startup_timeout_ms.is_some(),ApplyMode::PendingSchema),
+            (Field::GenerationTimeout,self.generation_timeout_ms.is_some(),ApplyMode::PendingSchema),
+            (Field::Temperature,self.temperature_milli.is_some(),ApplyMode::PendingSchema),
+            (Field::TopP,self.top_p_milli.is_some(),ApplyMode::PendingSchema),
+            (Field::TopK,self.top_k.is_some(),ApplyMode::PendingSchema),
+            (Field::Seed,self.seed.is_some(),ApplyMode::PendingSchema),
+            (Field::AgentModelSteps,self.agent_model_steps.is_some(),ApplyMode::PendingSchema),
+            (Field::AgentToolCalls,self.agent_tool_calls.is_some(),ApplyMode::PendingSchema),
+            (Field::AgentTotalTokens,self.agent_total_tokens.is_some(),ApplyMode::PendingSchema),
+            (Field::AgentDeadline,self.agent_deadline_ms.is_some(),ApplyMode::PendingSchema),
+            (Field::AgentRepeats,self.agent_repeats.is_some(),ApplyMode::PendingSchema),
+            (Field::ParallelChildren,self.parallel_children.is_some(),ApplyMode::PendingSchema),
+            (Field::ParallelJobs,self.parallel_jobs.is_some(),ApplyMode::PendingSchema),
+            (Field::ContinueJobsOnClose,self.continue_jobs_on_close.is_some(),ApplyMode::PendingSchema),
+            (Field::ShowUsage,self.show_usage.is_some(),ApplyMode::PendingSchema),
         ]{if present{r.push(Entry{field,mode});}}
         r
     }
@@ -93,10 +199,11 @@ struct Snapshot{owner:String,theme:Option<ResolvedPreference>,language:Option<Re
 pub struct Diff{pub key:SettingKey,pub previous_effective:Option<ResolvedPreference>,pub previous_override:Option<Setting>,pub requested:Setting}
 /// A review is bound to the exact owner, scope, imported fields and prior
 /// effective/override values. No paths or raw database contents exposed.
-pub struct Preview{uid:u32,scope:PreferenceScope,prior:Snapshot,profile:Profile,diffs:Vec<Diff>,advanced_diffs:Vec<AdvancedDiff>,fingerprint:[u8;32]}
+pub struct Preview{uid:u32,scope:PreferenceScope,prior:Snapshot,profile:Profile,projected:Profile,diffs:Vec<Diff>,advanced_diffs:Vec<AdvancedDiff>,fingerprint:[u8;32]}
 impl Preview{
     pub fn scope(&self)->&PreferenceScope{&self.scope}
     pub fn profile(&self)->&Profile{&self.profile}
+    pub fn projected(&self)->&Profile{&self.projected}
     pub fn diffs(&self)->&[Diff]{&self.diffs}
     pub fn fingerprint(&self)->[u8;32]{self.fingerprint}
     pub fn advanced_diffs(&self)->&[AdvancedDiff]{&self.advanced_diffs}
@@ -146,14 +253,40 @@ async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope)->Re
     let advanced=advanced::read(tx,uid,scope,&owner).await?;
     Ok(Snapshot{owner,theme,language,theme_override,language_override,advanced})
 }
+fn effective(s:&Snapshot)->Result<Profile>{
+        let theme=match s.theme.as_ref().map(|v|v.value){Some(Setting::Theme(t))=>Some(match t{Theme::System=>Appearance::System,Theme::Light=>Appearance::Light,Theme::Dark=>Appearance::Dark}),None=>None,_=>return Err(Error::Invalid)};
+        let language=match s.language.as_ref().map(|v|v.value){Some(Setting::Language(l))=>Some(match l{Language::English=>Locale::En,Language::Spanish=>Locale::Es}),None=>None,_=>return Err(Error::Invalid)};
+        let mut profile=Profile{theme,language,..Profile::default()};advanced::export(&s.advanced,&mut profile)?;Ok(profile)
+}
+/// Resolution is distinct from activation. A host should read this again
+/// before a run and validate against the current admitted hardware/budgets.
+#[derive(Debug,Clone)]
+pub struct EffectiveSettings{pub profile:Profile,pub sources:Vec<(Field,PreferenceScope)>,pub advanced_schema:bool}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Impact{LiveUi,NextRun,RuntimeReload,NextDispatch}
+impl Field{
+    pub fn impact(self)->Impact{match self{
+        Self::Theme|Self::Language|Self::Density|Self::ReducedMotion|Self::HighContrast|Self::EditorFont|Self::LineNumbers|Self::WrapLines|Self::ShowUsage=>Impact::LiveUi,
+        Self::Compaction|Self::MaxOutputTokens|Self::ContextMarginTokens|Self::GenerationTimeout|Self::Temperature|Self::TopP|Self::TopK|Self::Seed|Self::AgentModelSteps|Self::AgentToolCalls|Self::AgentTotalTokens|Self::AgentDeadline|Self::AgentRepeats|Self::ParallelChildren=>Impact::NextRun,
+        Self::ContextTokens|Self::Threads|Self::GpuLayers|Self::StartupTimeout=>Impact::RuntimeReload,
+        Self::ParallelJobs|Self::ContinueJobsOnClose=>Impact::NextDispatch,
+    }}
+}
 impl Instance{
+    pub async fn effective_settings(&self,uid:u32,scope:&PreferenceScope)->Result<EffectiveSettings>{
+        let mut tx=self.pool.begin().await?;let s=read(&mut tx,uid,scope).await?;tx.commit().await?;
+        let profile=effective(&s)?;profile.validate_values()?;
+        let mut sources=Vec::new();
+        if let Some(v)=&s.theme{sources.push((Field::Theme,v.source.clone()));}
+        if let Some(v)=&s.language{sources.push((Field::Language,v.source.clone()));}
+        sources.extend(s.advanced.values.iter().map(|v|(v.field,v.source.clone())));
+        Ok(EffectiveSettings{profile,sources,advanced_schema:s.advanced.supported})
+    }
     /// Export only explicit effective values; do not substitute defaults.
     /// If neither is set, return an empty-profile error instead of inventing.
     pub async fn export_portable_settings(&self,uid:u32,scope:&PreferenceScope)->Result<Vec<u8>>{
         let mut tx=self.pool.begin().await?;let s=read(&mut tx,uid,scope).await?;tx.commit().await?;
-        let theme=match s.theme.map(|v|v.value){Some(Setting::Theme(t))=>Some(match t{Theme::System=>Appearance::System,Theme::Light=>Appearance::Light,Theme::Dark=>Appearance::Dark}),None=>None,_=>return Err(Error::Invalid)};
-        let language=match s.language.map(|v|v.value){Some(Setting::Language(l))=>Some(match l{Language::English=>Locale::En,Language::Spanish=>Locale::Es}),None=>None,_=>return Err(Error::Invalid)};
-        let mut profile=Profile{theme,language,..Profile::default()};advanced::export(&s.advanced,&mut profile)?;profile.encode()
+        effective(&s)?.encode()
     }
     pub async fn preview_portable_settings(&self,uid:u32,scope:&PreferenceScope,raw:&[u8])->Result<Preview>{
         let profile=Profile::parse(raw)?;
@@ -165,7 +298,8 @@ impl Instance{
         }
         let fingerprint=fingerprint(uid,scope,&prior,&profile)?;
         let advanced_diffs=advanced::diffs(&prior.advanced,&profile);
-        Ok(Preview{uid,scope:scope.clone(),prior,profile,diffs,advanced_diffs,fingerprint})
+        let projected=effective(&prior)?.overlay(&profile);projected.validate_values()?;
+        Ok(Preview{uid,scope:scope.clone(),prior,profile,projected,diffs,advanced_diffs,fingerprint})
     }
     /// Trusted caller supplies authenticated UID and explicit approval of the
     /// shown diff. Compare exact state again in the same write transaction.
@@ -186,6 +320,7 @@ impl Instance{
             if n!=1{return Err(Error::Denied);}changed+=1;
         }
         changed+=advanced::apply(&mut tx,uid,scope,preview.advanced_diffs).await?;
+        let final_state=read(&mut tx,uid,scope).await?;effective(&final_state)?.validate_values()?;
         tx.commit().await?;Ok(Applied{changed,fingerprint:confirmed})
     }
 }
@@ -209,5 +344,32 @@ mod advanced_tests{
         let fp=plan.fingerprint();assert_eq!(db.apply_portable_settings(42,&scope,plan,fp,true).await.unwrap().changed,4);
         let exported=Profile::parse(&db.export_portable_settings(42,&scope).await.unwrap()).unwrap();
         assert_eq!(exported,Profile::parse(raw).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod execution_settings_tests{
+    #![allow(clippy::unwrap_used,clippy::expect_used)]
+    use super::*;
+    use ai_domain::{OwnerId,WorkspaceId};
+    #[tokio::test]
+    async fn inherited_conflict_is_rejected_and_projected_diff_is_exact(){
+        let d=tempfile::tempdir().unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let mut db=Instance::initialize(d.path()).await.unwrap();db.bind_local_owner(42,&OwnerId::parse("alice").unwrap()).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f17-settings-cache/advanced_preferences.sql")).execute(&db.pool).await.unwrap();
+        let global=PreferenceScope::Global;
+        let g=br#"{"version":2,"settings":{"context_tokens":4096,"max_output_tokens":512,"context_margin_tokens":128,"agent_tool_calls":32}}"#;
+        let plan=db.preview_portable_settings(42,&global,g).await.unwrap();let fp=plan.fingerprint();
+        assert_eq!(db.apply_portable_settings(42,&global,plan,fp,true).await.unwrap().changed,4);
+        let w=WorkspaceId::parse("workspace").unwrap();db.create_workspace(42,&w).await.unwrap();let target=PreferenceScope::Workspace(w);
+        assert!(matches!(db.preview_portable_settings(42,&target,br#"{"version":2,"settings":{"context_tokens":512}}"#).await,Err(Error::Invalid)));
+        let plan=db.preview_portable_settings(42,&target,br#"{"version":2,"settings":{"context_tokens":2048,"threads":4}}"#).await.unwrap();
+        assert_eq!(plan.projected().max_output_tokens,Some(512));assert_eq!(plan.projected().context_tokens,Some(2048));
+        let fp=plan.fingerprint();assert_eq!(db.apply_portable_settings(42,&target,plan,fp,true).await.unwrap().changed,2);
+        let settings=db.effective_settings(42,&target).await.unwrap();
+        assert_eq!(settings.profile.context_tokens,Some(2048));assert_eq!(settings.profile.agent_tool_calls,Some(32));
+        assert!(settings.sources.contains(&(Field::AgentToolCalls,global.clone())));assert!(settings.sources.contains(&(Field::Threads,target)));
+        assert_eq!(db.effective_settings(42,&global).await.unwrap().profile.context_tokens,Some(4096));
     }
 }

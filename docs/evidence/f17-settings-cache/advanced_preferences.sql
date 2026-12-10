@@ -8,7 +8,27 @@ CREATE TABLE owner_advanced_preference(
  (key='density' AND value IN ('compact','comfortable')) OR
  (key IN ('reduced_motion','high_contrast','show_line_numbers','wrap_lines') AND value IN ('true','false')) OR
  (key='editor_font_percent' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 50 AND 200) OR
- (key='compaction' AND value IN ('native','manual','percent75','percent85','absolute400k'))
+ (key='compaction' AND value IN ('native','manual','percent75','percent85','absolute400k')) OR
+ (key='context_tokens' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 128 AND 131072) OR
+ (key='max_output_tokens' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 8192) OR
+ (key='context_margin_tokens' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 0 AND 131071) OR
+ (key='threads' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 256) OR
+ (key='gpu_layers' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 0 AND 1024) OR
+ (key='startup_timeout_ms' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 1800000) OR
+ (key='generation_timeout_ms' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 1800000) OR
+ (key='temperature_milli' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 0 AND 2000) OR
+ (key='top_p_milli' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 1000) OR
+ (key='top_k' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 0 AND 1024) OR
+ (key='seed' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 0 AND 2147483647) OR
+ (key='agent_model_steps' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 1024) OR
+ (key='agent_tool_calls' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 1024) OR
+ (key='agent_total_tokens' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 1000000000) OR
+ (key='agent_deadline_ms' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 86400000) OR
+ (key='agent_repeats' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 32) OR
+ (key='parallel_children' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 2) OR
+ (key='parallel_jobs' AND value=CAST(CAST(value AS INTEGER) AS TEXT) AND CAST(value AS INTEGER) BETWEEN 1 AND 16) OR
+ (key='continue_jobs_on_close' AND value IN ('true','false')) OR
+ (key='show_usage' AND value IN ('true','false'))
  )
 ) STRICT;
 CREATE TRIGGER owner_advanced_preference_insert_guard BEFORE INSERT ON owner_advanced_preference

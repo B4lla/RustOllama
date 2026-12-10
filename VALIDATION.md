@@ -22,3 +22,7 @@ Siete pruebas escritas, no ejecutadas. Marketplace join CAS metadata/verify expl
 ## F17 cache y settings avanzados
 
 Cinco pruebas nuevas escritas, no ejecutadas. Caché SQLite dedicada, restauración offline/marks; fragmento SQL de preferencias avanzado no activado en esquema de producto. Ver `docs/evidence/f17-settings-cache/closure.md`.
+
+## F17 perfiles de ejecución
+
+Cinco pruebas nuevas escritas, no ejecutadas. Settings adicionales, SQL staged, mapping runtime condicionado a límites host, sampling bloqueado si no soportado; sin activación runtime/harness/scheduler/UI. Ver `docs/evidence/f17-execution-settings/closure.md`.
