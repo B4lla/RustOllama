@@ -7,7 +7,8 @@ use std::{ffi::OsString, path::Path};
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     let [cmd, dir, rest @ ..] = args else { return Ok(false); };
     let Some(command) = cmd.to_str() else { return Ok(false); };
-    if !matches!((command, rest), ("lab-create-session", [_, _]) | ("lab-close-session", [_]) | ("lab-list-sessions", [] | [_]) | ("lab-run-session", [_])) {
+    if !matches!((command, rest), ("lab-create-session", [_, _]) | ("lab-close-session", [_]) | ("lab-list-sessions", [] | [_]) | ("lab-run-session", [_])
+        | ("lab-provider-session", [_]) | ("lab-list-provider-sessions", [] | [_])) {
         return Ok(false);
     }
     let dir = ai_ipc::linux::checked_directory(Path::new(dir))?;
@@ -30,6 +31,25 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
                         session.closed_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
                 }
             }
+            ("lab-provider-session", [session]) => {
+                let id = parse_id::<Session>(session)?;
+                let record = db.inspect_provider_session(uid, &id, now_ms()?).await?;
+                if let Some(record) = record {
+                    print_provider_session(&record);
+                } else {
+                    println!("binding=none");
+                }
+            }
+            ("lab-list-provider-sessions", [] | [_]) => {
+                let after: Option<SessionId> = rest.first().map(parse_id).transpose()?;
+                let page = db.list_saved_provider_sessions(uid, after.as_ref(), 16, now_ms()?).await?;
+                for record in page.records {
+                    print_provider_session(&record);
+                }
+                if let Some(next) = page.next {
+                    println!("next={}", next.as_str());
+                }
+            }
             ("lab-run-session", [run]) => {
                 if let Some(row) = db.run_session(uid, &parse_id::<Run>(run)?).await? {
                     if let Some(project) = row.project {
@@ -46,4 +66,9 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     db.close().await;
     result?;
     Ok(true)
+}
+
+fn print_provider_session(record: &ai_persistence::SavedProviderSession) {
+    println!("session={} provider={} state={} metadata_only=true",
+        record.session.as_str(), record.provider.as_str(), record.state.as_str());
 }

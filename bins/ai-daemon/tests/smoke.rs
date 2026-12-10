@@ -240,3 +240,53 @@ fn bootstrap_creates_once_then_preserves_the_store() -> io::Result<()> {
     assert!(command("check")?.status.success());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn provider_session_inspection_does_not_print_provider_handles() -> Result<(), Box<dyn std::error::Error>> {
+    use ai_domain::{ConversationId, OwnerId, SessionId};
+    use ai_persistence::{BillingKind, CapabilityDraft, Instance, ProviderAccountDraft, ProviderKind};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let uid = ai_ipc::linux::local_uid()?;
+    let chat = ConversationId::parse("chat")?;
+    let saved = SessionId::parse("saved")?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(uid, &OwnerId::parse("local")?).await?;
+    db.create_conversation(uid, &chat, 100).await?;
+    db.create_session(uid, &saved, &chat, 101).await?;
+    let account = db.record_provider_account(uid, &ProviderAccountDraft {
+        id: "sensitive-account".into(),
+        provider: ProviderKind::Codex,
+        billing: BillingKind::Subscription,
+        vault_ref: Some("sensitive-vault".into()),
+    }, 0, 102).await?;
+    db.append_provider_capability(uid, &account, 0, &CapabilityDraft {
+        hash: [1; 32],
+        adapter_version: "sample".into(),
+        expires_ms: None,
+    }, 103).await?;
+    db.bind_provider_session(uid, &saved, &account, 1, "sensitive-thread", 104).await?;
+    db.close().await;
+
+    let call = |cmd: &str, args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg(cmd).arg(dir.path()).args(args).output();
+    for (cmd, args) in [
+        ("lab-provider-session", &["saved"][..]),
+        ("lab-list-provider-sessions", &[][..]),
+    ] {
+        let out = call(cmd, args)?;
+        assert!(out.status.success());
+        let shown = String::from_utf8(out.stdout)?;
+        assert_eq!(shown.trim(), "session=saved provider=codex state=saved metadata_only=true");
+        assert!(!shown.contains("sensitive-"));
+    }
+    assert!(call("lab-close-session", &["saved"])?.status.success());
+    let out = call("lab-provider-session", &["saved"])?;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("state=session_closed"));
+    assert_eq!(String::from_utf8(call("lab-provider-session", &["missing"])?.stdout)?.trim(), "binding=none");
+    Ok(())
+}

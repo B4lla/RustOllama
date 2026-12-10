@@ -8,8 +8,8 @@ use ai_domain::{SessionId,RunId};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ProviderKind {Codex,Claude,Local,Other}
 impl ProviderKind {
-    fn as_str(self)->&'static str {match self {Self::Codex=>"codex",Self::Claude=>"claude",Self::Local=>"local",Self::Other=>"other"}}
-    fn parse(s:&str)->Result<Self>{match s {"codex"=>Ok(Self::Codex),"claude"=>Ok(Self::Claude),"local"=>Ok(Self::Local),"other"=>Ok(Self::Other),_=>Err(StoreError::Integrity)}}
+    pub fn as_str(self)->&'static str {match self {Self::Codex=>"codex",Self::Claude=>"claude",Self::Local=>"local",Self::Other=>"other"}}
+    pub(super) fn parse(s:&str)->Result<Self>{match s {"codex"=>Ok(Self::Codex),"claude"=>Ok(Self::Claude),"local"=>Ok(Self::Local),"other"=>Ok(Self::Other),_=>Err(StoreError::Integrity)}}
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum BillingKind {Subscription,Local,Api}
@@ -103,12 +103,26 @@ impl Instance {
         tx.commit().await?;Ok(result)
     }
     /// A binding is immutable; no automatic migration to another account.
+    /// Exact retries of a still-current binding succeed without rewriting it.
     /// v22 denies API billing regardless of metadata.
     pub async fn bind_provider_session(&mut self,uid:u32,session:&SessionId,k:&ProviderAccountKey,capability:u64,thread:&str,now:u64)->Result<()> {
         if !valid_key(k)||capability==0||!valid_id(thread) {return Err(StoreError::ProviderTransition);}
         let mut tx=self.pool.begin().await?;
         let owner=owner(&mut tx,uid,&PreferenceScope::Session(session.clone())).await?;
-        sqlx::query("INSERT INTO provider_session_binding VALUES(?,?,?,?,?,?,?)").bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?).bind(thread).bind(int(capability)?).bind(int(now)?).execute(&mut *tx).await?;
+        let saved = sqlx::query(include_str!("../queries/save_provider_session.sql"))
+            .bind(&owner).bind(session.as_str()).bind(&k.id).bind(int(k.epoch)?)
+            .bind(thread).bind(int(capability)?).bind(int(now)?)
+            .execute(&mut *tx).await?.rows_affected();
+        if saved == 0 {
+            use crate::{ProviderSessionState, provider_sessions::inspect_on};
+            let record = inspect_on(&mut tx, uid, session, now).await?
+                .ok_or(StoreError::ProviderTransition)?;
+            if record.state != ProviderSessionState::Saved || &record.binding.account != k
+                || record.binding.capability_revision != capability || record.binding.thread_ref != thread
+            {
+                return Err(StoreError::ProviderTransition);
+            }
+        }
         tx.commit().await?;Ok(())
     }
     /// Require exact expected account epoch and latest capability observation.

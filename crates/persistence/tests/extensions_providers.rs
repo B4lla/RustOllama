@@ -309,3 +309,52 @@ async fn connector_bound_review_is_single_use_and_recovers_unknown()->TestResult
     assert!(db.reserve_connector_dispatch(UID,&d,&spec,args,"approve2",123).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn provider_session_receipt_recovers_without_rebinding() -> TestResult {
+    use ProviderSessionState::*;
+    let (dir, mut db) = fixture().await?;
+    let s = SessionId::parse("s")?;
+    let other = SessionId::parse("other")?;
+    let account = db.record_provider_account(UID, &provider("sub", BillingKind::Subscription), 0, 105).await?;
+    db.append_provider_capability(UID, &account, 0, &capability(), 106).await?;
+    db.bind_provider_session(UID, &s, &account, 1, "thread_main", 107).await?;
+    assert!(db.bind_provider_session(UID, &other, &account, 1, "thread_main", 108).await.is_err());
+    db.bind_provider_session(UID, &other, &account, 1, "thread_other", 108).await?;
+    db.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(db.inspect_provider_session(UID + 1, &s, 109).await?.is_none());
+    assert!(db.list_saved_provider_sessions(UID + 1, None, 1, 109).await?.records.is_empty());
+    assert!(db.list_saved_provider_sessions(UID, None, 0, 109).await.is_err());
+    let first = db.list_saved_provider_sessions(UID, None, 1, 109).await?;
+    assert_eq!(first.records[0].session, other);
+    let next = db.list_saved_provider_sessions(UID, first.next.as_ref(), 1, 109).await?;
+    assert_eq!(next.records[0].session, s);
+    assert!(next.next.is_none());
+    for (time, state) in [(106, NotYetObserved), (109, Saved), (200, CapabilityExpired)] {
+        assert_eq!(db.inspect_provider_session(UID, &s, time).await?.ok_or(StoreError::Integrity)?.state, state);
+    }
+    assert!(db.bind_provider_session(UID, &s, &account, 1, "thread_main", 106).await.is_err());
+    assert!(db.bind_provider_session(UID, &s, &account, 1, "different_thread", 109).await.is_err());
+    assert!(db.bind_provider_session(UID + 1, &s, &account, 1, "thread_main", 109).await.is_err());
+    db.bind_provider_session(UID, &s, &account, 1, "thread_main", 109).await?;
+    assert_eq!(db.inspect_provider_session(UID, &s, 110).await?.ok_or(StoreError::Integrity)?.binding.created_ms, 107);
+    db.close_session(UID, &other, 110).await?;
+    assert_eq!(db.inspect_provider_session(UID, &other, 111).await?.ok_or(StoreError::Integrity)?.state, SessionClosed);
+    assert!(db.bind_provider_session(UID, &other, &account, 1, "thread_other", 111).await.is_err());
+    db.append_provider_capability(UID, &account, 1, &capability(), 111).await?;
+    assert_eq!(db.inspect_provider_session(UID, &s, 112).await?.ok_or(StoreError::Integrity)?.state, CapabilityChanged);
+    assert!(db.bind_provider_session(UID, &s, &account, 1, "thread_main", 112).await.is_err());
+    assert!(db.bind_provider_session(UID, &s, &account, 2, "thread_main", 112).await.is_err());
+    db.revoke_provider_account(UID, &account, 113).await?;
+    let replacement = db.record_provider_account(UID, &provider("sub", BillingKind::Subscription), 1, 114).await?;
+    db.append_provider_capability(UID, &replacement, 0, &capability(), 115).await?;
+    let record = db.inspect_provider_session(UID, &s, 116).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(record.state, AccountRevoked);
+    assert_eq!(record.binding.account, account);
+    assert!(db.bind_provider_session(UID, &s, &replacement, 1, "thread_main", 116).await.is_err());
+    db.close().await;
+    Instance::check(dir.path()).await?;
+    Ok(())
+}

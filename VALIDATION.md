@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: guardado y recuperación de sesiones de proveedores
+
+La prueba SQLx guarda dos referencias, reabre el almacén, pagina y comprueba el reenvío exacto sin reescritura. Verifica el rechazo por propietario ajeno, cierre, caducidad, revisión nueva y cambio de época. El smoke de Linux inspecciona el estado sin imprimir referencias sensibles. [Comandos](docs/adr/092-saved-provider-sessions.md).
+
 ## PR-01: conversaciones y mensajes (v43)
 
 La prueba de CLI Linux guarda un chat con título, lo renombra, reenvía un mensaje sin duplicarlo, rechaza un reenvío con otro rol y comprueba el borrado. SQLx comprueba lectura tras reapertura, transacción de alta, rechazo de otros propietarios, borrado de las filas de título y texto y migración desde una v42 poblada. Ver [reproducción](docs/adr/091-conversation-title-replay.md).

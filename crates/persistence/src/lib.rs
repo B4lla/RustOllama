@@ -45,6 +45,7 @@ mod connector_metadata;
 mod connector_call;
 mod context_toolset;
 mod provider_metadata;
+mod provider_sessions;
 mod node_metadata;
 mod node_authority;
 mod credential_broker;
@@ -102,6 +103,7 @@ pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft
 pub use context_toolset::{ContextTool,ContextToolset,ContextToolSchema,ConnectorSchemaDraft,StoredContextToolSchema};
 pub use connector_call::ConnectorCallSpec;
 pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
+pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
 pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};
 pub use credential_broker::{GitBrokerHost,GitBrokerAccount,BrokerJob,BrokerPeer,BrokerRequest,BrokerReview,BrokerGrantDraft,BrokerGrantKey,BrokerGrantState,BrokerGrantStatus,BrokerResolution};
 pub use node_authority::{PairingChallenge,PairingReview,PairingOutcome,PairingRecord,RemoteWorkspaceDirection,RemoteWorkspaceGrantDraft,RemoteWorkspaceGrant,RemoteWorkspacePeer,RemoteWorkspaceClaim,RemoteWorkspaceClaimOutcome,RemoteWorkspaceGrantStatus};

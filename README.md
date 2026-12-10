@@ -6,6 +6,8 @@ Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de re
 
 ## Qué se ha hecho
 
+- PR-01: [sesiones de proveedores guardadas](docs/adr/092-saved-provider-sessions.md), con reenvío exacto del vínculo y consulta local tras reiniciar. Sin reconexión ni cambio de esquema.
+
 - PR-01: [conversaciones y mensajes](docs/adr/091-conversation-title-replay.md) con título persistente, lectura paginada, reenvío exacto sin duplicados y borrado lógico confirmado (v43).
 
 - PR-01: [catálogo local de proyectos](docs/adr/090-project-display-name.md) con nombre editable, referencias estables y retirada lógica. La migración v42 es explícita en bases existentes.
