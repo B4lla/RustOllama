@@ -14,6 +14,7 @@ pub mod auth_events;
 pub mod quota;
 pub mod approvals;
 pub mod file_changes;
+pub mod history_text;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -54,6 +55,9 @@ pub trait Host {
     /// Explicit validation of backend account/routing outside wire payload.
     fn quota_identity_verified(&mut self, identity: Digest, wire_account: Option<&str>) -> bool;
     fn quota_read_evidence(&mut self) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
+    /// Explicit local history import only; return sanitized text or None to
+    /// omit the item. Never send text to another provider or log it.
+    fn review_history_message(&mut self, _review: &history_text::Review, _view: history_text::MessageView<'_>) -> Result<Option<String>, Error> { Err(Error::Unsupported) }
     /// Independently review canonical effects, not provider commandActions/reason.
     /// Only stage redacted previews; this callback is not user authorization.
     fn review_approval(&mut self, _view: approvals::View<'_>) -> Result<approvals::EffectReview, Error> { Err(Error::Unsupported) }

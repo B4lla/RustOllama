@@ -78,11 +78,12 @@ pub struct Transport {
     verified_thread: Option<codex::wire_v2::threads::Verified>,
     stream: codex::wire_v2::events::Tracker,
     history: Option<codex::wire_v2::history::Pager>,
+    history_review: Option<codex::wire_v2::history_text::Review>,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None, history_review: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -149,6 +150,7 @@ impl Transport {
         self.thread_plan = None;
         self.verified_thread = None;
         self.history = None;
+        self.history_review = None;
         self.dispatch.quarantine(pool);
     }
     /// Encode the envelope ourselves: the caller cannot override id/method.
@@ -471,6 +473,30 @@ impl Transport {
             self.dispatch.session.native_thread(), policy, now) { return Err(Error::Correlation); }
         Ok(proof)
     }
+    /// Read-only digest of the current native revision for a local import review.
+    pub fn history_import_revision(&self) -> Option<Digest> {
+        if self.failed || self.phase() != codex::Phase::ThreadReady || self.terminal().is_some() { return None; }
+        let proof = self.verified_thread.as_ref()?;
+        if !proof.resumed() { return None; }
+        use sha2::{Digest as _, Sha256};
+        Some(Sha256::digest(proof.items_revision()?.as_bytes()).into())
+    }
+    /// Explicit import selection before starting the existing pager. No
+    /// automatic history copy when a conversation is opened.
+    pub(crate) fn enable_history_text(&mut self, pool: &mut Pool, now: u64,
+        review: codex::wire_v2::history_text::Review,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<(), Error> {
+        if self.history.is_some() || self.history_review.is_some() || self.pending().is_some()
+            || self.phase() != codex::Phase::ThreadReady || self.terminal().is_some() {
+            return Err(Error::Correlation);
+        }
+        let proof = self.verified_native(pool, now, account, negotiated, policy)?;
+        if !proof.resumed() { return Err(Error::Unsupported); }
+        review.check(&self.dispatch.lease, self.connection(), self.dispatch.session.thread(), proof, now)?;
+        self.history_review = Some(review);
+        Ok(())
+    }
     /// One explicitly requested page at a time; the cursor is owned by the
     /// pager, never an arbitrary IPC string. The first page is read only after
     /// verified resume, and a final read checks the revision again.
@@ -484,14 +510,28 @@ impl Transport {
         let proof = self.verified_native(pool, now, account, negotiated, policy)?;
         if !proof.resumed() { return Err(Error::Unsupported); }
         if self.history.is_none() {
-            let pager = codex::wire_v2::history::Pager::new(proof.wire_id(),
+            let mut pager = codex::wire_v2::history::Pager::new(proof.wire_id(),
                 proof.items_revision().ok_or(Error::Unsupported)?)?;
+            if let Some(review) = &self.history_review {
+                review.check(&self.dispatch.lease, self.connection(), self.dispatch.session.thread(), proof, now)?;
+                pager = pager.with_text();
+            }
             self.history = Some(pager);
         }
         self.history.as_mut().ok_or(Error::Correlation)?.next()
     }
     pub fn history(&self) -> Option<&codex::wire_v2::history::Snapshot> {
         self.history.as_ref()?.snapshot()
+    }
+    /// Only a complete rechecked revision is visible. The host must still
+    /// verify the exact local owner/session and commit atomically.
+    pub fn history_text(&self, now: u64) -> Option<(&codex::wire_v2::history_text::Review, &codex::wire_v2::history_text::Batch)> {
+        if self.failed || self.phase() != codex::Phase::ThreadReady || self.terminal().is_some() { return None; }
+        let review = self.history_review.as_ref()?;
+        if now >= review.expires_ms || now >= self.dispatch.lease.deadline_ms { return None; }
+        let snapshot = self.history()?;
+        if snapshot.revision() != review.revision { return None; }
+        Some((review, snapshot.text()?))
     }
     pub(crate) fn history_ready(&self) -> bool {
         self.verified_thread.as_ref().is_some_and(|p| !p.resumed() || self.history().is_some())
@@ -509,6 +549,7 @@ impl Transport {
         if connection != self.connection() { return Err(Error::Correlation); }
         self.check_pinned_auth(pool, now, decoder, host)?;
         let operation = self.pending().map(codex::Ticket::operation);
+        let history_review = self.history_review.clone();
         let plan = self.thread_plan.clone();
         let thread = self.dispatch.session.thread().clone();
         let run = self.dispatch.lease.run.clone();
@@ -523,7 +564,10 @@ impl Transport {
             }
             if matches!(incoming, codex::Incoming::Success(_)) {
                 if let Some(op @ (codex::Operation::HistoryTurns | codex::Operation::HistoryItems)) = operation {
-                    return codex::wire_v2::history::decode(op, line).map(Decoded::History);
+                    return match &history_review {
+                        Some(review) => codex::wire_v2::history::decode_text(op, line, review, now, host),
+                        None => codex::wire_v2::history::decode(op, line),
+                    }.map(Decoded::History);
                 }
             }
             decoder.decode(incoming, line, operation, &thread, &run, identity, now, host)

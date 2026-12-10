@@ -1,7 +1,7 @@
 //! Fresh, read-only recovery of native history after a verified resume.
 //! No historical tool execution, prompt replay, or provider-side mutation.
-//! Store public metadata and opaque keyed references, not private reasoning,
-//! commands, paths, prompts, tool outputs or credentials.
+//! Default is metadata only. Explicit history_text review can stage bounded
+//! sanitized text; never private reasoning, commands, paths or tool outputs.
 use super::{body, checked_id, Error, Operation};
 use crate::lifecycle::Digest;
 use serde::Deserialize;
@@ -51,11 +51,13 @@ pub struct Snapshot {
     revision: Digest,
     turns: Vec<TurnMeta>,
     items: Vec<ItemMeta>,
+    text: Option<super::history_text::Batch>,
 }
 impl Snapshot {
     pub fn revision(&self) -> Digest { self.revision }
     pub fn turns(&self) -> &[TurnMeta] { &self.turns }
     pub fn items(&self) -> &[ItemMeta] { &self.items }
+    pub(crate) fn text(&self) -> Option<&super::history_text::Batch> { self.text.as_ref() }
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -105,7 +107,7 @@ fn cursor(next: Option<String>, backwards: Option<String>, count: usize) -> Resu
 /// A typed page is created only by the decoder. Debug does not expose
 /// provider identifiers, opaque cursor or revision.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Page { data: Data, next: Option<String> }
+pub struct Page { data: Data, next: Option<String>, text: Option<super::history_text::Batch> }
 #[derive(Clone, PartialEq, Eq)]
 enum Data { Turns { revision: String, turns: Vec<TurnMeta> }, Items(Vec<ItemMeta>) }
 impl std::fmt::Debug for Page {
@@ -127,7 +129,7 @@ pub(crate) fn decode(op: Operation, line: &str) -> Result<Page, Error> {
                 turns.push(TurnMeta { key: id(&t.id)?, status: t.status,
                     started_unix_seconds: t.started_at, completed_unix_seconds: t.completed_at, duration_ms: t.duration_ms });
             }
-            Ok(Page { data: Data::Turns { revision, turns }, next })
+            Ok(Page { data: Data::Turns { revision, turns }, next, text: None })
         },
         Operation::HistoryItems => {
             let v: ItemsResponse = body(line, false)?;
@@ -138,10 +140,22 @@ pub(crate) fn decode(op: Operation, line: &str) -> Result<Page, Error> {
                 items.push(ItemMeta { key: id(&t.item.id)?, turn: id(&t.turn_id)?, kind: t.item.kind,
                     started_ms: t.started_at_ms, completed_ms: t.completed_at_ms });
             }
-            Ok(Page { data: Data::Items(items), next })
+            Ok(Page { data: Data::Items(items), next, text: None })
         },
         _ => Err(Error::Unsupported),
     }
+}
+/// Stage only the exact same correlated page as the metadata decoder.
+/// Publication is delayed until the final revision read succeeds.
+pub(crate) fn decode_text(op: Operation, line: &str, review: &super::history_text::Review,
+    now: u64, host: &mut impl super::Host) -> Result<Page, Error> {
+    let mut page = decode(op, line)?;
+    if now >= review.expires_ms { return Err(Error::Correlation); }
+    if op == Operation::HistoryItems {
+        let Data::Items(items) = &page.data else { return Err(Error::Correlation); };
+        page.text = Some(super::history_text::decode(line, review, items, host)?);
+    }
+    Ok(page)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase { Turns, Items, Verify, Complete }
@@ -152,6 +166,7 @@ pub(crate) struct Pager {
     item_keys: HashSet<(Digest, Digest)>, turns: Vec<TurnMeta>, items: Vec<ItemMeta>,
     first_turn_page: Option<(Vec<TurnMeta>, Option<String>)>,
     pages: usize, snapshot: Option<Snapshot>,
+    text: Option<super::history_text::Batch>,
 }
 impl Pager {
     pub(crate) fn new(raw_thread: &str, resume_revision: &str) -> Result<Self, Error> {
@@ -159,7 +174,11 @@ impl Pager {
         Ok(Self { raw_thread: raw_thread.into(), revision: resume_revision.into(), phase: Phase::Turns,
             next_cursor: None, pending: None, cursors: HashSet::new(), turn_keys: HashSet::new(),
             item_keys: HashSet::new(), turns: vec![], items: vec![], first_turn_page: None,
-            pages: 0, snapshot: None })
+            pages: 0, snapshot: None, text: None })
+    }
+    pub(crate) fn with_text(mut self) -> Self {
+        self.text = Some(super::history_text::Batch::default());
+        self
     }
     pub(crate) fn snapshot(&self) -> Option<&Snapshot> { self.snapshot.as_ref() }
     pub(crate) fn next(&mut self) -> Result<Option<(Operation, Map<String, Value>)>, Error> {
@@ -209,6 +228,11 @@ impl Pager {
                     if !self.turn_keys.contains(&i.turn) || self.item_keys.contains(&(i.turn, i.key))
                         || !keys.insert((i.turn, i.key)) { return Err(Error::Correlation); }
                 }
+                match (&mut self.text, page.text) {
+                    (Some(batch), Some(text)) => batch.extend(text)?,
+                    (None, None) => {},
+                    _ => return Err(Error::Correlation),
+                }
                 self.item_keys.extend(keys);
                 self.items.extend(items);
                 if page.next.is_none() { self.phase = Phase::Verify; self.cursors.clear(); }
@@ -222,7 +246,7 @@ impl Pager {
                 let known: HashMap<_, _> = self.turns.iter().map(|t| (t.key, t.status)).collect();
                 if self.items.iter().any(|i| !known.contains_key(&i.turn)) { return Err(Error::Correlation); }
                 self.snapshot = Some(Snapshot { revision: digest(&revision),
-                    turns: std::mem::take(&mut self.turns), items: std::mem::take(&mut self.items) });
+                    turns: std::mem::take(&mut self.turns), items: std::mem::take(&mut self.items), text: self.text.take() });
                 self.phase = Phase::Complete;
             },
             _ => return Err(Error::Correlation),
@@ -271,6 +295,20 @@ mod tests {
         p.accept(op, turns("rev", vec![turn("t1")], Some("next"))).unwrap();
         let s = p.snapshot().unwrap(); assert_eq!(s.turns().len(), 2); assert_eq!(s.items().len(), 1);
         assert!(p.next().unwrap().is_none());
+    }
+    #[test]
+    fn text_capture_is_not_published_before_final_revision() {
+        let mut p = Pager::new("thread", "rev").unwrap().with_text();
+        let (op, _) = p.next().unwrap().unwrap();
+        p.accept(op, turns("rev", vec![turn("t")], None)).unwrap();
+        let (op, _) = p.next().unwrap().unwrap();
+        let mut page = items("t", None);
+        page.text = Some(super::super::history_text::Batch::default());
+        p.accept(op, page).unwrap();
+        assert!(p.snapshot().is_none());
+        let (op, _) = p.next().unwrap().unwrap();
+        assert!(p.accept(op, turns("other", vec![turn("t")], None)).is_err());
+        assert!(p.snapshot().is_none());
     }
     #[test]
     fn revision_change_never_publishes_partial_history() {

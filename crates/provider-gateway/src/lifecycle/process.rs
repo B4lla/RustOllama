@@ -416,6 +416,17 @@ impl Process {
             Some(params), timeout_ms, clock).await
     }
 
+    /// Explicit local transcript capture; metadata-only remains default.
+    pub fn enable_history_text_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        now: u64, review: codex::wire_v2::history_text::Review,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+    ) -> Result<(), Error> {
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        transport.enable_history_text(pool, now, review, account, negotiated, policy)?;
+        Ok(())
+    }
+
     /// Send the next history page request; callers poll_pinned for the reply.
     /// No background pagination, replay, or implicit user message.
     pub async fn read_history_page_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
