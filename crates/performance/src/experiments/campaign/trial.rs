@@ -194,7 +194,7 @@ impl<A:Adapter> Supervisor<A>{
     pub fn new(journal:Journal,campaign:runner::Campaign,adapter:A,approval:Digest,pool_snapshot:Digest)
         ->Result<Self,Error>{
         if campaign.state()!=runner::State::Ready||!campaign.receipts().is_empty()
-            ||campaign.spec().manifest.key.scope!=journal.scope||!super::present(approval)
+            ||campaign.spec().manifest.key.scope!=journal.scope||approval!=campaign.approval()||!super::present(approval)
             ||!super::present(pool_snapshot){return Err(Error::Invalid);}
         Ok(Self{journal,campaign,adapter,approval,pool_snapshot,active:None,
             raw:Vec::new(),seen:BTreeSet::new(),uncertain:false})
@@ -251,7 +251,9 @@ impl<A:Adapter> Supervisor<A>{
             }
             Err(adapter::StartError::NoEffect)=>{
                 self.campaign.cancel().map_err(Error::Runner)?;
-                let Some(cleanup)=authority.no_effect(&r).filter(|d|super::present(*d)) else {
+                let Some(cleanup)=authority.no_effect(&r).filter(|d|super::present(*d)&&!self.seen.contains(d)) else {
+                    let next=r.transition(State::Unknown,None,None,None)?;
+                    self.journal.replace(&r,&next).await?;self.active=Some(next);
                     return Err(Error::Uncertain);
                 };
                 let next=r.transition(State::Cancelled,None,None,Some(cleanup))?;
@@ -286,17 +288,22 @@ impl<A:Adapter> Supervisor<A>{
                 if raw.receipt.step!=t.step||raw.actual_variant!=t.step.variant||!raw.receipt.cleanup_confirmed{
                     self.stop().await?;return Err(Error::Drift);
                 }
-                let digest=provenance::raw_digest(&raw).map_err(|_|Error::Invalid)?;
+                let digest=match provenance::raw_digest(&raw){
+                    Ok(d) if !self.seen.contains(&d)&&!self.seen.contains(&raw.receipt.trace)=>d,
+                    _=>{self.stop().await?;return Err(Error::Invalid);}
+                };
                 let Some(cleanup)=authority.finished(&r,t,&raw,digest).filter(|d|super::present(*d)
-                    &&!self.seen.contains(d)&&*d!=digest) else {
+                    &&!self.seen.contains(d)&&*d!=digest&&*d!=raw.receipt.trace) else {
                     self.stop().await?;return Err(Error::Unauthorized);
                 };
+                if let Err(e)=self.campaign.finish(raw.receipt,now){
+                    self.stop().await?;return Err(Error::Runner(e));
+                }
                 self.uncertain=true;
-                if let Err(e)=self.campaign.finish(raw.receipt,now){return Err(Error::Runner(e));}
                 let next=r.transition(State::Finished,Some(t.execution),Some(digest),Some(cleanup))?;
                 self.journal.replace(&r,&next).await?;
                 ledger.release(r.plan.job,true).map_err(Error::Ledger)?;
-                self.seen.insert(cleanup);self.raw.push(raw);self.active=None;self.uncertain=false;Ok(true)
+                self.seen.insert(cleanup);self.seen.insert(digest);self.seen.insert(raw.receipt.trace);self.raw.push(raw);self.active=None;self.uncertain=false;Ok(true)
             }
         }
     }
@@ -307,7 +314,7 @@ impl<A:Adapter> Supervisor<A>{
         };
         self.uncertain=true;
         if let Ok(t)=Self::ticket(&r){self.adapter.request_stop(t);}
-        self.campaign.cancel().map_err(Error::Runner)?;
+        if self.campaign.state()!=runner::State::Unknown{self.campaign.cancel().map_err(Error::Runner)?;}
         let next=r.transition(State::Unknown,r.execution,None,None)?;
         self.journal.replace(&r,&next).await?;self.active=Some(next);Ok(())
     }

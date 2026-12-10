@@ -86,9 +86,12 @@ impl Collected {
         if !super::fresh(self.oldest, now, budget.max_age.min(policy.comparison.max_age)) {
             return Err(Error::Evaluation(super::Error::Stale));
         }
-        super::assess(self.bundle.manifest, self.bundle.support, budget, policy,
+        let mut eligible=super::assess(self.bundle.manifest, self.bundle.support, budget, policy,
             self.baseline.ok_or(Error::Missing)?, self.candidate, self.warmup,
-            self.soak, &self.pairs, self.bundle.evidence, now).map_err(Error::Evaluation)
+            self.soak, &self.pairs, self.bundle.evidence, now).map_err(Error::Evaluation)?;
+        let expiry=self.oldest.checked_add(budget.max_age.min(policy.comparison.max_age)).ok_or(Error::Overflow)?;
+        eligible.valid_until=eligible.valid_until.min(expiry);
+        Ok(eligible)
     }
     pub fn assess_capacity(self, shortfall: capacity::LocalShortfall,
         quality: capacity::QualityReference, limits: capacity::Limits,
@@ -97,9 +100,11 @@ impl Collected {
         if !super::fresh(self.oldest, now, limits.max_age) {
             return Err(Error::Evaluation(super::Error::Stale));
         }
-        capacity::assess(self.bundle.manifest, self.bundle.support, shortfall, quality,
+        let mut eligible=capacity::assess(self.bundle.manifest, self.bundle.support, shortfall, quality,
             self.candidate, limits, domains, self.warmup, self.soak, &self.soak_peaks,
-            &self.runs, self.bundle.evidence, now).map_err(Error::Evaluation)
+            &self.runs, self.bundle.evidence, now).map_err(Error::Evaluation)?;
+        eligible.valid_until=eligible.valid_until.min(self.oldest.checked_add(limits.max_age).ok_or(Error::Overflow)?);
+        Ok(eligible)
     }
 }
 fn add(a: u64, b: u64) -> Result<u64, Error> { a.checked_add(b).ok_or(Error::Overflow) }
@@ -219,6 +224,7 @@ pub fn collect(campaign: &runner::Campaign, bundle: Bundle, raw: &[Raw],
     let mut strategy = None;
     let mut oldest = bundle.support.observed_at;
     let mut sample_count = 0usize;
+    let mut energy_measured:Option<bool>=None;
     for (r,expected) in raw.iter().zip(campaign.receipts()) {
         if r.receipt != *expected || r.actual_variant != expected.step.variant
             || !super::fresh(expected.observed_at,now,policy.max_age) {
@@ -250,6 +256,13 @@ pub fn collect(campaign: &runner::Campaign, bundle: Bundle, raw: &[Raw],
             _ => return Err(Error::Strategy),
         }
         if matches!(expected.step.phase,runner::Phase::Baseline(_) | runner::Phase::Candidate(_)) {
+            // Do not turn partial measured regressions into an unknown-energy
+            // comparison by dropping one run. Speed requires all-or-none.
+            if spec.manifest.goal==Goal::Speed {
+                let measured=r.energy_millijoules.is_some();
+                if energy_measured.is_some_and(|prior|prior!=measured){return Err(Error::Drift);}
+                energy_measured=Some(measured);
+            }
             if r.committed_tokens == 0 || r.prefill_micros == 0 || r.decode_micros == 0
                 || r.prefill_micros > expected.elapsed_micros || r.decode_micros > expected.elapsed_micros
                 || r.ttft_samples_micros.len() < policy.min_ttft_samples

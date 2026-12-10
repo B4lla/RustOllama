@@ -208,6 +208,7 @@ pub struct Eligible {
 impl Eligible {
     pub fn report(&self) -> Report { self.report }
     pub fn manifest(&self) -> Manifest { self.manifest }
+    pub fn valid_until(&self) -> u64 { self.valid_until }
 }
 fn check_totals(m: Measurement, samples: impl Iterator<Item = Sample>) -> Result<(), Error> {
     let (mut elapsed, mut tokens, mut bytes) = (0u64, 0u64, 0u64);

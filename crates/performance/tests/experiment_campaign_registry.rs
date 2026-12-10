@@ -444,10 +444,12 @@ fn raw_collector_preserves_unknown_energy() -> Result<(),String>{
     let idx=raw.iter().position(|r|r.receipt.step.phase==w::Phase::Candidate(0))
         .ok_or("missing candidate")?;
     raw[idx].energy_millijoules=None;
+    assert!(matches!(col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100),Err(col::Error::Drift)));
+    for r in &mut raw{r.energy_millijoules=None;}
     let collected=col::collect(&run,bundle(m),&raw,collection_policy(),&mut Verifier(true),100)
         .map_err(|e|format!("{e:?}"))?;
-    assert_eq!(collected.candidate().candidate.trial.energy_millijoules,None);
-    assert!(collected.assess_speed(budget(),speed_policy(),100).is_err());
+    let eligible=collected.assess_speed(budget(),speed_policy(),100).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(eligible.report().comparison.energy_millijoules,None);
     Ok(())
 }
 struct FixtureAdapter { unknown:bool, no_effect:bool, wrong:bool }
@@ -561,7 +563,10 @@ fn catalog_snapshot_preserves_exact_support_and_scope()->Result<(),String>{
     let bytes=cod::encode_catalog(&doc).map_err(|e|format!("{e:?}"))?;
     assert_eq!(cod::decode_catalog(m.key.scope,&bytes,cod::hash(&bytes)),Ok(doc.clone()));
     assert_eq!(cod::decode_catalog(d(99),&bytes,cod::hash(&bytes)),Err(cod::Error::Scope));
-    assert_eq!(doc.inspection_catalog().map_err(|e|format!("{e:?}"))?.capability(m.key),Some(support(m)));
+    let restored=doc.inspection_catalog().map_err(|e|format!("{e:?}"))?;
+    assert_eq!(restored.availability(m.key,100,20),i::Availability::Stale);
+    assert_eq!(restored.capability(m.key).map(|c|c.support),Some(Support::Unknown));
+    assert_eq!(doc.entries,vec![support(m)]);
     Ok(())
 }
 #[cfg(feature="sqlite-experiments")]
@@ -883,6 +888,17 @@ mod trial_supervisor_tests{
             catalog_revision:s.catalog_revision,settings_revision:s.settings_revision,approval:d(92),
             demands:vec![tr::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
     }
+
+    #[tokio::test]
+    async fn trial_supervisor_rejects_approval_substitution()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;
+        assert_eq!(run.approval(),d(92));
+        let j=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        assert!(matches!(tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(99),d(141)),
+            Err(tr::Error::Invalid)));
+        Ok(())
+    }
     #[tokio::test]
     async fn trial_supervisor_records_intent_and_releases_only_after_result()->Result<(),String>{
         let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
@@ -948,4 +964,30 @@ mod trial_supervisor_tests{
         assert_eq!(l.available(1),Ok(30));assert_eq!(sup.campaign().state(),w::State::Unknown);
         assert!(sup.raw().is_empty());Ok(())
     }
+}
+
+#[test]
+fn collector_expiry_includes_oldest_warmup_for_speed_and_capacity()->Result<(),String>{
+    for goal in [Goal::Speed,Goal::Capacity]{
+        let m=manifest(goal);let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let mut run=campaign(m,&c,&s)?;let mut raw=Vec::new();
+        while run.state()==w::State::Ready{
+            let at=if raw.is_empty(){100}else{101};
+            let step=run.dispatch(&c,&s,m,at,20).map_err(|e|format!("{e:?}"))?;
+            let r=raw_for(step,100+step.sequence as u8,at);
+            run.finish(r.receipt,at).map_err(|e|format!("{e:?}"))?;raw.push(r);
+        }
+        let mut b=bundle(m);b.support.observed_at=101;
+        let v=col::collect(&run,b,&raw,collection_policy(),&mut Verifier(true),110)
+            .map_err(|e|format!("{e:?}"))?;
+        let expiry=if goal==Goal::Speed{
+            v.assess_speed(budget(),speed_policy(),110).map_err(|e|format!("{e:?}"))?.valid_until()
+        }else{
+            let mut short=shortfall(m);short.observed_at=101;
+            let mut q=quality(m);q.observed_at=101;
+            v.assess_capacity(short,q,limits(),&domains(),110).map_err(|e|format!("{e:?}"))?.valid_until()
+        };
+        assert_eq!(expiry,120);
+    }
+    Ok(())
 }

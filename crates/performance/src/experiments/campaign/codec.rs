@@ -120,11 +120,14 @@ impl CatalogDocument {
         let doc=Self {scope,revision:catalog.revision(),entries:catalog.snapshot().to_vec()};
         doc.validate()?; Ok(doc)
     }
-    /// Catalog observations may use a previous boot's monotonic clock. For
-    /// inspection only until the host obtains new authenticated observations.
+    /// Historical observations stay in this document for inspection only.
+    /// A usable Catalog restored from disk carries Unknown for every key:
+    /// the host must obtain fresh authenticated observations in this boot.
     pub fn inspection_catalog(&self) -> Result<integration::Catalog, Error> {
         self.validate()?;
-        integration::Catalog::new(self.revision,self.entries.clone()).map_err(|_| Error::Invalid)
+        let entries=self.entries.iter().map(|c|Capability{key:c.key,support:super::Support::Unknown,
+            upstream:[0;32],physical:[0;32],observed_at:0}).collect();
+        integration::Catalog::new(self.revision,entries).map_err(|_| Error::Invalid)
     }
 }
 pub fn encode_catalog(doc: &CatalogDocument) -> Result<Vec<u8>, Error> {

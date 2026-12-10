@@ -72,6 +72,7 @@ pub struct Eligible {
 impl Eligible {
     pub fn report(&self) -> Report { self.report }
     pub fn manifest(&self) -> Manifest { self.manifest }
+    pub fn valid_until(&self) -> u64 { self.valid_until }
 }
 fn check_domains(limits: &BTreeMap<Digest, u64>, peaks: &[Limit]) -> Result<(), Error> {
     if peaks.len() != limits.len() { return Err(Error::WorkMismatch); }

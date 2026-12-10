@@ -36,3 +36,5 @@ Supervisor TrialOnly: 4 pruebas adicionales escritas, no ejecutadas. SQLite fixt
 F24 puente Instance/daemon: 4 pruebas escritas, no ejecutadas; migración fixture sólo en test, sin autenticación Windows, supervisor físico ni CAS de PR #1/#21. `cargo test -p ai-persistence --features f24-experiments f24::tests`; `cargo test -p ai-daemon --features f24-experiments`.
 
 F24 propuesta SQL owner-scope SHA-256 967f8aae60e54604f4783bf268e13434f073891f11497c921e0d433c7a2054a1: SQLite 3.46.1 en memoria, catálogo mínimo equivalente, 9 negativas y transiciones válidas; foreign_key_check limpio. No migración real ni compilación Rust. 2 tests Rust adicionales escritos. `cargo test -p ai-persistence --features f24-experiments f24::tests`.
+
+F24 coherencia D190 y recuperación: 4 pruebas Rust adicionales escritas, 2 existentes reforzadas, no ejecutadas; comparación de energía all-or-none, expiración warmup, catálogo Unknown, aprobación exacta. `cargo test -p ai-performance --test experiments`; `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.

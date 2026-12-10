@@ -48,6 +48,7 @@ pub enum Error { Invalid, Drift, Disabled, Expired, Busy, WrongState, Duplicate,
 
 pub struct Campaign {
     spec: Spec,
+    approval: Digest,
     steps: Vec<Step>,
     next: usize,
     receipts: Vec<Receipt>,
@@ -88,11 +89,12 @@ impl Campaign {
             if spec.manifest.goal == Goal::Speed && n % 2 != 0 { push(Phase::Baseline(n), baseline); }
         }
         push(Phase::Soak, candidate);
-        Ok(Self { spec, steps, next: 0, receipts: Vec::new(),
+        Ok(Self { spec, approval:review.approval, steps, next: 0, receipts: Vec::new(),
             seen: BTreeSet::new(), state: State::Ready, started_at: None, last_clock: now })
     }
     pub fn state(&self) -> State { self.state }
     pub fn spec(&self) -> Spec { self.spec }
+    pub fn approval(&self) -> Digest { self.approval }
     pub fn steps(&self) -> &[Step] { &self.steps }
     pub fn receipts(&self) -> &[Receipt] { &self.receipts }
     pub fn dispatch(&mut self, catalog: &Catalog, settings: &Settings,
