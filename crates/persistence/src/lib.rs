@@ -5,6 +5,7 @@ mod backup_rotation;
 mod backup_inventory;
 mod backup_content;
 mod backup_envelope;
+mod backup_vault;
 mod cas_metadata;
 mod physical_cas;
 mod cas_retention;
@@ -72,6 +73,7 @@ pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, Ro
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_content::BackupContentPreflight;
 pub use backup_envelope::{BackupEnvelopeError, BackupLabKey, OpenedLabBackup, MAX_LAB_BACKUP_BLOBS, MAX_LAB_BACKUP_BYTES, open_lab_backup, seal_lab_backup};
+pub use backup_vault::{BackupKeyVersion, BackupVaultError, LabBackupVault, open_versioned_lab_backup, rotate_lab_backup_key, seal_versioned_lab_backup};
 pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};
@@ -130,7 +132,7 @@ pub use test_lifecycle::{TestAttemptDraft,TestAttemptKey,TestStop,TestStopEviden
 pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{CURRENT_SCHEMA_VERSION, FixtureSnapshotReceipt, Instance, StartupState, Status, restore_new, restore_reviewed_fixture, restore_sealed_fixture_file, review_fixture_snapshot, review_sealed_fixture_file, seal_reviewed_fixture_file};
+pub use storage::{CURRENT_SCHEMA_VERSION, FixtureSnapshotReceipt, Instance, StartupState, Status, restore_new, restore_reviewed_fixture, restore_sealed_fixture_file, restore_versioned_fixture_file, review_fixture_snapshot, review_sealed_fixture_file, review_versioned_fixture_file, seal_reviewed_fixture_file, seal_versioned_fixture_file};
 
 use std::{error::Error, fmt, io};
 
@@ -183,6 +185,7 @@ pub enum StoreError {
     SourceChanged,
     SnapshotReceiptMismatch,
     BackupEnvelope(BackupEnvelopeError),
+    BackupVault(BackupVaultError),
     PublicationDurabilityUnknown(io::Error),
     RestoreAuditUnavailable,
     JobCheckFailed,
@@ -213,6 +216,7 @@ impl fmt::Display for StoreError {
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
             Self::BackupEnvelope(error) => fmt::Display::fmt(error, f),
+            Self::BackupVault(error) => fmt::Display::fmt(error, f),
             Self::SnapshotReceiptMismatch => f.write_str("snapshot receipt mismatch; candidate not published"),
             Self::SourceChanged => f.write_str("restore source changed; candidate not published"),
             Self::PublicationDurabilityUnknown(_) => f.write_str("file published; directory sync failed, durability unknown; inspect before retry"),

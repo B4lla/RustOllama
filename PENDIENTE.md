@@ -6,6 +6,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] PR-01: sobre v2 y rotación con contrato de vault y conservación de generaciones. Pendiente el adaptador nativo/durable y recuperación operativa de claves. [ADR-100](docs/adr/100-backup-key-generations.md).
+
 - [x] PR-01: restauración aislada de fixtures cifrados con cuarentena, sin pisar destinos. Todavía no restaura datos reales ni blobs CAS. [ADR-099](docs/adr/099-sealed-fixture-restore.md).
 
 - [x] PR-01: cifrado autenticado y publicación/validación de copias de laboratorio, sin extracción a disco. Guarda de datos reales intacto. [ADR-098](docs/adr/098-authenticated-backup-envelope.md).

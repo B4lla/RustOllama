@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: generaciones de claves de copia
+
+Cobertura: rotación y restauración previa, selector manipulado, ausencia sin fallback, formato anterior explícito, rotación obsoleta y confirmación perdida. [Comandos y límites](docs/adr/100-backup-key-generations.md).
+
 ## PR-01: restauración aislada de fixtures cifrados
 
 Cobertura: autenticación y recibo antes de staging, destino dedicado sin reemplazo, cuarentena SQL, fuente intacta, y rechazo de historial o CAS aun autenticados. [Comandos y límites](docs/adr/099-sealed-fixture-restore.md).

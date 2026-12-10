@@ -776,6 +776,23 @@ fn read_standalone_lab_file(source: &Path, max: usize) -> Result<zeroize::Zeroiz
 pub async fn seal_reviewed_fixture_file(
     source: &Path, destination: &Path, expected: FixtureSnapshotReceipt, key: &crate::BackupLabKey,
 ) -> Result<()> {
+    seal_reviewed_fixture_using(source, destination, expected,
+        |bytes| crate::seal_lab_backup(key, bytes, &[]).map_err(StoreError::BackupEnvelope)).await
+}
+
+/// As for the explicit-key fixture writer, but use the vault's active
+/// generation and store its authenticated selector in the envelope.
+pub async fn seal_versioned_fixture_file(
+    source: &Path, destination: &Path, expected: FixtureSnapshotReceipt, vault: &dyn crate::LabBackupVault,
+) -> Result<()> {
+    seal_reviewed_fixture_using(source, destination, expected,
+        |bytes| crate::seal_versioned_lab_backup(vault, bytes, &[])).await
+}
+
+async fn seal_reviewed_fixture_using(
+    source: &Path, destination: &Path, expected: FixtureSnapshotReceipt,
+    seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
     use std::io::Write;
     let _source_lease = trusted_fixture_source_lease(source)?;
     let source_dir = source.parent().ok_or(StoreError::UnsafePath)?;
@@ -798,7 +815,7 @@ pub async fn seal_reviewed_fixture_file(
     {
         return Err(StoreError::SnapshotReceiptMismatch);
     }
-    let sealed = crate::seal_lab_backup(key, &bytes, &[]).map_err(StoreError::BackupEnvelope)?;
+    let sealed = seal(&bytes)?;
     let mut pending = tempfile::NamedTempFile::new_in(destination_dir)?;
     pending.write_all(&sealed)?;
     pending.as_file().sync_all()?;
@@ -810,9 +827,21 @@ pub async fn seal_reviewed_fixture_file(
 /// Authenticate a sealed SQLite-only fixture and return the receipt without
 /// writing or opening its plaintext as a database. Not a restore command.
 pub fn review_sealed_fixture_file(source: &Path, key: &crate::BackupLabKey) -> Result<FixtureSnapshotReceipt> {
+    review_sealed_fixture_using(source, |bytes| crate::open_lab_backup(key, bytes).map_err(StoreError::BackupEnvelope))
+}
+
+pub fn review_versioned_fixture_file(
+    source: &Path, vault: &dyn crate::LabBackupVault,
+) -> Result<FixtureSnapshotReceipt> {
+    review_sealed_fixture_using(source, |bytes| crate::open_versioned_lab_backup(vault, bytes))
+}
+
+fn review_sealed_fixture_using(
+    source: &Path, open: impl FnOnce(&[u8]) -> Result<crate::OpenedLabBackup>,
+) -> Result<FixtureSnapshotReceipt> {
     let _source_lease = trusted_fixture_source_lease(source)?;
     let bytes = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
-    let opened = crate::open_lab_backup(key, &bytes).map_err(StoreError::BackupEnvelope)?;
+    let opened = open(&bytes)?;
     if opened.blobs().len() != 0 { return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload)); }
     Ok(FixtureSnapshotReceipt {
         schema: i64::from(opened.schema()), bytes: opened.sqlite_bytes().len() as u64,
@@ -947,6 +976,21 @@ pub async fn restore_reviewed_fixture(
 pub async fn restore_sealed_fixture_file(
     source: &Path, dir: &Path, expected: FixtureSnapshotReceipt, key: &crate::BackupLabKey,
 ) -> Result<()> {
+    restore_sealed_fixture_using(source, dir, expected,
+        |bytes| crate::open_lab_backup(key, bytes).map_err(StoreError::BackupEnvelope)).await
+}
+
+pub async fn restore_versioned_fixture_file(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt, vault: &dyn crate::LabBackupVault,
+) -> Result<()> {
+    restore_sealed_fixture_using(source, dir, expected,
+        |bytes| crate::open_versioned_lab_backup(vault, bytes)).await
+}
+
+async fn restore_sealed_fixture_using(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt,
+    open: impl FnOnce(&[u8]) -> Result<crate::OpenedLabBackup>,
+) -> Result<()> {
     use std::io::Write;
     let _lease = lease(dir)?;
     ensure_new_db(dir)?;
@@ -960,7 +1004,7 @@ pub async fn restore_sealed_fixture_file(
 
     let _source_lease = trusted_fixture_source_lease(source)?;
     let encrypted = read_standalone_lab_file(source, crate::MAX_LAB_BACKUP_BYTES + 128)?;
-    let opened = crate::open_lab_backup(key, &encrypted).map_err(StoreError::BackupEnvelope)?;
+    let opened = open(&encrypted)?;
     if opened.blobs().len() != 0 {
         return Err(StoreError::BackupEnvelope(crate::BackupEnvelopeError::Payload));
     }

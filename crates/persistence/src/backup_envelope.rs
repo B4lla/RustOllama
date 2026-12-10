@@ -11,7 +11,11 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"RAIBK\x01\0\0";
 const SALT_LEN: usize = 32;
-const HEADER: usize = MAGIC.len() + SALT_LEN + ring::aead::NONCE_LEN;
+const RANDOM_HEADER_LEN: usize = SALT_LEN + ring::aead::NONCE_LEN;
+#[cfg(test)]
+const HEADER: usize = MAGIC.len() + RANDOM_HEADER_LEN;
+pub(super) const VERSIONED_MAGIC: &[u8; 8] = b"RAIBK\x02\0\0";
+pub(super) const VERSIONED_PREFIX_LEN: usize = 8 + 8 + 16;
 const TAG: usize = ring::aead::MAX_TAG_LEN;
 const INNER_HEADER: usize = 12;
 const BLOB_HEADER: usize = 36;
@@ -89,14 +93,22 @@ impl OpenedLabBackup {
 }
 
 fn crypto(key: &BackupLabKey, header: &[u8]) -> Result<(LessSafeKey, Nonce), BackupEnvelopeError> {
-    let salt = Salt::new(HKDF_SHA256, &header[MAGIC.len()..MAGIC.len() + SALT_LEN]);
+    let salt_offset = header
+        .len()
+        .checked_sub(RANDOM_HEADER_LEN)
+        .ok_or(BackupEnvelopeError::Format)?;
+    let salt = Salt::new(HKDF_SHA256, &header[salt_offset..salt_offset + SALT_LEN]);
     let prk = salt.extract(&key.0[..]);
     let mut derived = Zeroizing::new([0; 32]);
-    let context = [b"RustOllama/lab-backup/v1/ChaCha20-Poly1305".as_slice()];
+    let context = if header.starts_with(VERSIONED_MAGIC) {
+        [b"RustOllama/lab-backup/v2/ChaCha20-Poly1305".as_slice()]
+    } else {
+        [b"RustOllama/lab-backup/v1/ChaCha20-Poly1305".as_slice()]
+    };
     prk.expand(&context, &CHACHA20_POLY1305)
         .and_then(|okm| okm.fill(&mut derived[..]))
         .map_err(|_| BackupEnvelopeError::Authentication)?;
-    let nonce = Nonce::try_assume_unique_for_key(&header[MAGIC.len() + SALT_LEN..])
+    let nonce = Nonce::try_assume_unique_for_key(&header[salt_offset + SALT_LEN..])
         .map_err(|_| BackupEnvelopeError::Format)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &derived[..])
         .map_err(|_| BackupEnvelopeError::Authentication)?;
@@ -132,6 +144,15 @@ pub fn seal_lab_backup(
     sqlite: &[u8],
     blobs: &[&[u8]],
 ) -> Result<Vec<u8>, BackupEnvelopeError> {
+    seal_with_prefix(key, sqlite, blobs, MAGIC)
+}
+
+pub(super) fn seal_with_prefix(
+    key: &BackupLabKey,
+    sqlite: &[u8],
+    blobs: &[&[u8]],
+    prefix: &[u8],
+) -> Result<Vec<u8>, BackupEnvelopeError> {
     if blobs.len() > MAX_LAB_BACKUP_BLOBS || sqlite.len() > MAX_LAB_BACKUP_BYTES {
         return Err(BackupEnvelopeError::Limit);
     }
@@ -155,10 +176,10 @@ pub fn seal_lab_backup(
     if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(BackupEnvelopeError::Payload);
     }
-    let mut header = [0; HEADER];
-    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    let mut header = vec![0; prefix.len() + RANDOM_HEADER_LEN];
+    header[..prefix.len()].copy_from_slice(prefix);
     SystemRandom::new()
-        .fill(&mut header[MAGIC.len()..])
+        .fill(&mut header[prefix.len()..])
         .map_err(|_| BackupEnvelopeError::RandomUnavailable)?;
     let (cipher, nonce) = crypto(key, &header)?;
     let mut body = Zeroizing::new(Vec::with_capacity(body_len + TAG));
@@ -172,9 +193,9 @@ pub fn seal_lab_backup(
         body.extend_from_slice(bytes);
     }
     cipher
-        .seal_in_place_append_tag(nonce, Aad::from(header), &mut *body)
+        .seal_in_place_append_tag(nonce, Aad::from(&header), &mut *body)
         .map_err(|_| BackupEnvelopeError::Authentication)?;
-    let mut output = Vec::with_capacity(HEADER + body.len());
+    let mut output = Vec::with_capacity(header.len() + body.len());
     output.extend_from_slice(&header);
     output.extend_from_slice(&body);
     Ok(output)
@@ -185,13 +206,33 @@ pub fn open_lab_backup(
     key: &BackupLabKey,
     input: &[u8],
 ) -> Result<OpenedLabBackup, BackupEnvelopeError> {
-    if input.len() > HEADER + MAX_LAB_BACKUP_BYTES + TAG {
+    open_with_prefix(key, input, MAGIC, MAGIC.len())
+}
+
+/// Validate shape and size before a vault backend is contacted.
+pub(super) fn check_shape(
+    input: &[u8],
+    magic: &[u8; 8],
+    prefix_len: usize,
+) -> Result<usize, BackupEnvelopeError> {
+    let header_len = prefix_len + RANDOM_HEADER_LEN;
+    if input.len() > header_len + MAX_LAB_BACKUP_BYTES + TAG {
         return Err(BackupEnvelopeError::Limit);
     }
-    if input.len() < HEADER + TAG || !input.starts_with(MAGIC) {
+    if input.len() < header_len + TAG || !input.starts_with(magic) {
         return Err(BackupEnvelopeError::Format);
     }
-    let (header, encrypted) = input.split_at(HEADER);
+    Ok(header_len)
+}
+
+pub(super) fn open_with_prefix(
+    key: &BackupLabKey,
+    input: &[u8],
+    magic: &[u8; 8],
+    prefix_len: usize,
+) -> Result<OpenedLabBackup, BackupEnvelopeError> {
+    let header_len = check_shape(input, magic, prefix_len)?;
+    let (header, encrypted) = input.split_at(header_len);
     let (cipher, nonce) = crypto(key, header)?;
     let mut data = Zeroizing::new(encrypted.to_vec());
     let size = cipher
