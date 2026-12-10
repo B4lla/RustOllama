@@ -81,3 +81,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+F06a: retención local opt-in de artefactos con recibos, recuperación y framing JSONL de stdout. No CAS de producto ni ejecución de procesos; 68 pruebas nuevas acumuladas escritas, no ejecutadas.

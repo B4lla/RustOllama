@@ -12,13 +12,14 @@ use ai_tool_broker::{Approval, Decision, Policy, Request};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
-const MAX_CHAT_LINE: usize = 6 * MAX_WIRE_BYTES + 1024;
+pub(crate) const MAX_CHAT_LINE: usize = 6 * MAX_WIRE_BYTES + 1024;
 
 #[derive(Debug)]
 pub enum DriverError {
     Journal(JournalError),
     InvalidConfiguration,
     Prompt(crate::prompt::PromptError),
+    Artifact(crate::artifacts::ArtifactError),
     StaleModel,
     StalePrompt,
     StaleTool,
@@ -400,6 +401,32 @@ impl<S: JournalSink> Driver<S> {
         let r = self.journal.authorize(now, wall_ms, policy, approval);
         self.settle(r)
     }
+    /// Explicit local retention only. Bytes are written before the accepted
+    /// receipt, never inferred from model data. Storage failures stop the
+    /// run; unreferenced bytes are not valid evidence.
+    pub fn complete_tool_retained(&mut self, now: u64, binding: CallBinding, revision: Revision,
+        evidence: EvidenceId, output: ToolOutput, store: &mut crate::artifacts::ArtifactStore) -> Result<Next> {
+        self.tick(now)?;
+        if self.harness().state() != RunState::RunningTool
+            || self.harness().call_binding().as_ref() != Some(&binding) {
+            return Err(DriverError::StaleTool);
+        }
+        let identity = crate::artifacts::identity(self.harness());
+        if let Err(error) = store.retain(&identity, &evidence, &output) {
+            // The effect may already have occurred. Keep the uncertain intent.
+            self.interrupt(now)?;
+            return Err(DriverError::Artifact(error));
+        }
+        self.complete_tool(now, binding, revision, evidence, output)
+    }
+
+    /// Access only accepted, receipt-bound artifacts; host must separately
+    /// enforce read permission and data export policy. No automatic prompt use.
+    pub fn retained_artifact(&self, store: &crate::artifacts::ArtifactStore,
+        evidence: &EvidenceId, index: usize) -> Result<Vec<u8>> {
+        store.load_live(self.harness(), evidence, index).map_err(DriverError::Artifact)
+    }
+
     pub fn complete_tool(&mut self, now: u64, binding: CallBinding, revision: Revision,
         evidence: EvidenceId, output: ToolOutput) -> Result<Next> {
         let r = self.journal.complete_tool(now, binding, revision, evidence, output);

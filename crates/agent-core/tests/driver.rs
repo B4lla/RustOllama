@@ -273,7 +273,7 @@ fn structured_turn_rejects_tool_not_offered_even_if_gate_open() {
     let req=d.begin_context(1,input,&mut counter).unwrap().request;
     d.native_delta(2,&req.binding,0,OutputKind::Tool,READ).unwrap();
     assert!(matches!(d.native_end(2,&req.binding,EndReason::Tool,usage()),
-        Err(DriverError::Journal(JournalError::Harness(Error::Terminal(Failure::InvalidTool(_)))))));
+        Err(DriverError::Journal(JournalError::Harness(Error::Terminal(Failure::InvalidTool(_))))));
     assert!(d.pending_request().is_none());
 }
 #[test]
@@ -329,4 +329,150 @@ fn duplicate_history_ids_rejected_before_tokenization() {
     assert!(matches!(d.begin_context(1,input,&mut c),
         Err(DriverError::Prompt(ai_agent_core::prompt::PromptError::InvalidInput))));
     assert_eq!(c.calls,0);
+}
+
+
+fn artifact_identity() -> ai_agent_core::journal::Identity {
+    ai_agent_core::journal::Identity { run:"run".into(),owner:"owner".into(),workspace:"workspace".into(),
+        project:Some("project".into()),conversation:Some("chat".into()) }
+}
+struct PrivateDir(std::path::PathBuf);
+impl PrivateDir {
+    fn new() -> Self {
+        let path=std::env::temp_dir().join(format!("rustollama-artifact-{}-{:?}",std::process::id(),std::thread::current().id()));
+        let mut builder=std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for PrivateDir {
+    fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn retained_output_is_readable_by_exact_receipt_and_scope() {
+    use ai_agent_core::artifacts::{ArtifactStore,ArtifactError};
+    let dir=PrivateDir::new();
+    let mut store=ArtifactStore::create(&dir.0,artifact_identity()).unwrap();
+    let mut d=driver(Mode::Structured,true);native_tool(&mut d,1);
+    let p=policy(&d,Decision::Allow);let g=live(&d);
+    let t=d.dispatch(2,2,&p,None,g).unwrap();
+    let data=vec![b'x';20000];
+    d.complete_tool_retained(3,t.binding,R,ev("large"),ToolOutput::Read(data.clone()),&mut store).unwrap();
+    assert_eq!(d.retained_artifact(&store,&ev("large"),0).unwrap(),data);
+    assert!(matches!(d.retained_artifact(&store,&ev("other"),0),Err(DriverError::Artifact(ArtifactError::MissingReceipt))));
+    assert!(d.retained_artifact(&store,&ev("large"),1).is_err());
+    drop(store);
+    let reopened=ArtifactStore::open(&dir.0,artifact_identity()).unwrap();
+    assert_eq!(d.retained_artifact(&reopened,&ev("large"),0).unwrap(),data);
+    let mut wrong=artifact_identity();wrong.owner="other".into();
+    assert!(matches!(ArtifactStore::open(&dir.0,wrong),Err(ArtifactError::Scope)));
+}
+#[test]
+fn artifact_tampering_is_rejected_by_hash_and_length() {
+    use ai_agent_core::artifacts::ArtifactStore;
+    let dir=PrivateDir::new();let mut store=ArtifactStore::create(&dir.0,artifact_identity()).unwrap();
+    let mut d=driver(Mode::Structured,true);native_tool(&mut d,1);
+    let p=policy(&d,Decision::Allow);let g=live(&d);let t=d.dispatch(2,2,&p,None,g).unwrap();
+    d.complete_tool_retained(3,t.binding,R,ev("read"),ToolOutput::Read(b"actual".to_vec()),&mut store).unwrap();
+    let blob=std::fs::read_dir(&dir.0).unwrap().map(|e|e.unwrap().path())
+        .find(|p|p.extension().is_some_and(|s|s=="blob")).unwrap();
+    std::fs::write(blob,b"forged").unwrap();
+    assert!(d.retained_artifact(&store,&ev("read"),0).is_err());
+}
+#[test]
+fn storage_scope_error_interrupts_and_preserves_uncertain_intent() {
+    use ai_agent_core::artifacts::ArtifactStore;
+    let dir=PrivateDir::new();let mut wrong=artifact_identity();wrong.workspace="other".into();
+    let mut store=ArtifactStore::create(&dir.0,wrong).unwrap();
+    let mut d=driver(Mode::Structured,true);native_tool(&mut d,1);
+    let p=policy(&d,Decision::Allow);let g=live(&d);let t=d.dispatch(2,2,&p,None,g).unwrap();
+    let binding=t.binding.clone();
+    assert!(d.complete_tool_retained(3,t.binding,R,ev("read"),ToolOutput::Read(vec![1]),&mut store).is_err());
+    assert_eq!(d.harness().state(),RunState::Interrupted);
+    assert_eq!(d.harness().unresolved_call(),Some(&binding));
+}
+#[test]
+fn failed_receipt_never_makes_retained_bytes_available() {
+    use ai_agent_core::artifacts::ArtifactStore;
+    let dir=PrivateDir::new();let mut store=ArtifactStore::create(&dir.0,artifact_identity()).unwrap();
+    let mut d=driver(Mode::Structured,true);native_tool(&mut d,1);
+    let p=policy(&d,Decision::Allow);let g=live(&d);let t=d.dispatch(2,2,&p,None,g).unwrap();
+    assert!(d.complete_tool_retained(3,t.binding,[9;32],ev("bad"),ToolOutput::Read(vec![1]),&mut store).is_err());
+    assert!(d.retained_artifact(&store,&ev("bad"),0).is_err());
+}
+#[test]
+fn recovered_journal_receipt_reopens_exact_artifact() {
+    use ai_agent_core::artifacts::ArtifactStore;
+    use ai_agent_core::journal::{recover,FileJournal};
+    let dir=PrivateDir::new();let artifacts=dir.0.join("artifacts");
+    let mut builder=std::fs::DirBuilder::new();
+    #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+    builder.create(&artifacts).unwrap();
+    let journal_path=dir.0.join("journal");
+    let file=FileJournal::create(&journal_path).unwrap();
+    let scope=Scope { owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("workspace").unwrap(),
+        project:Some(ProjectId::parse("project").unwrap()),conversation:Some(ConversationId::parse("chat").unwrap()) };
+    let h=Harness::new(RunId::parse("run").unwrap(),scope,R,
+        Limits { model_steps:20,tool_calls:20,total_tokens:2000,deadline_ms:1000,repeats:8 },
+        [ToolKind::Read].into_iter().collect(),Default::default(),false).unwrap();
+    let j=JournaledSession::new(h,ReviewPolicy { retry_budget:2,cycle_repeats:2,required_profiles:Default::default() },
+        file,RetryPolicy { initial_ms:10,max_ms:20,max_consecutive:3 },0).unwrap();
+    let mut d=Driver::new(j,pin(Mode::Structured),[ToolKind::Read].into_iter().collect()).unwrap();
+    let p=PreparedPrompt { model:d.model_pin().clone(),revision:R,feedback:None,text:"task".into(),prompt_tokens:10,max_output:10 };
+    let b=d.begin(1,p).unwrap().binding;
+    d.native_delta(1,&b,0,OutputKind::Tool,READ).unwrap();d.native_end(1,&b,EndReason::Tool,usage()).unwrap();
+    let req=d.pending_request().unwrap().1.clone();
+    let p=Policy::new(vec![Rule { scope:req.scope,action:req.action,decision:Decision::Allow,fingerprint:Some(req.fingerprint) }]);
+    let (binding,_)=d.pending_request().unwrap();
+    let t=d.dispatch(2,2,&p,None,LiveTool { revision:R,binding,profile_fingerprint:None,isolation_ready:true }).unwrap();
+    let mut store=ArtifactStore::create(&artifacts,artifact_identity()).unwrap();
+    d.complete_tool_retained(3,t.binding,R,ev("read"),ToolOutput::Read(b"observed".to_vec()),&mut store).unwrap();
+    d.interrupt(4).unwrap();drop(d);drop(store);
+    let recovery=recover(std::fs::File::open(journal_path).unwrap(),&artifact_identity()).unwrap();
+    let store=ArtifactStore::open(&artifacts,artifact_identity()).unwrap();
+    assert_eq!(store.load_recovered(&recovery,&ev("read"),0).unwrap(),b"observed");
+}
+#[test]
+fn chat_framer_handles_fragmented_utf8_and_multiple_lines() {
+    use ai_agent_core::chat_transport::ChatFramer;
+    let mut d=driver(Mode::ChatOnly,false);let b=begin(&mut d,1);
+    let mut f=ChatFramer::new(&d,b.clone()).unwrap();
+    let data=concat!("{\"type\":\"text\",\"content\":\"é\"}\r\n",
+        "{\"type\":\"finish\",\"reason\":\"stop\"}\n",
+        "{\"type\":\"usage\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n",
+        "{\"type\":\"done\"}\n").as_bytes();
+    for byte in data { f.push(&mut d,2,std::slice::from_ref(byte)).unwrap(); }
+    assert!(d.final_candidate().is_none());
+    f.finish(&mut d,3,true).unwrap();
+    assert_eq!(d.final_candidate().unwrap().1,"é");
+    assert!(f.finish(&mut d,3,true).is_err());
+}
+#[test]
+fn chat_framer_rejects_partial_or_oversized_lines_and_lost_transport() {
+    use ai_agent_core::chat_transport::ChatFramer;
+    for case in 0..3 {
+        let mut d=driver(Mode::ChatOnly,false);let b=begin(&mut d,1);
+        let mut f=ChatFramer::new(&d,b).unwrap();
+        match case {
+            0=>{f.push(&mut d,2,b"{\"type\":").unwrap();assert!(f.finish(&mut d,3,true).is_err());},
+            1=>assert!(f.push(&mut d,2,&vec![b'x';400000]).is_err()),
+            _=>f.lost(&mut d,2).unwrap(),
+        }
+        assert_eq!(d.harness().state(),RunState::Interrupted);
+    }
+}
+#[test]
+fn chat_framer_rejects_stale_binding_without_consuming_current_turn() {
+    use ai_agent_core::chat_transport::ChatFramer;
+    let mut d=driver(Mode::ChatOnly,false);let b=begin(&mut d,1);
+    let mut stale=b.clone();stale.prompt_hash=[9;32];
+    assert!(ChatFramer::new(&d,stale).is_err());
+    assert!(ChatFramer::new(&d,b).is_ok());
+    assert_eq!(d.phase(),Phase::Generating);
 }
