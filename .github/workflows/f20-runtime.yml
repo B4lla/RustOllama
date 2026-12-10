@@ -11,6 +11,7 @@ on:
       - 'crates/gguf-format/**'
       - 'scripts/validation/f20_*_fixture.py'
       - 'scripts/validation/f23_openssh*_fixture.py'
+      - 'scripts/validation/f23_route_campaign*.py'
       - 'scripts/validation/f22_arc_*_fixture.py'
       - 'scripts/validation/f22_*pci*.ps1'
 permissions:
@@ -33,6 +34,9 @@ jobs:
         run: cargo +1.85.1 clippy --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features --all-targets -- -D warnings
       - name: Build all runtime binaries
         run: cargo +1.85.1 build --locked -p ai-runtime -p ai-runtime-llamacpp --all-features --bins
+      - name: Validate route campaign contracts without networking
+        if: runner.os == 'Linux'
+        run: python3 -B scripts/validation/f23_route_campaign_test.py
       - name: Verify the Windows Intel PCI collector contract
         if: runner.os == 'Windows'
         shell: pwsh
@@ -73,14 +77,27 @@ jobs:
             "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f20_real_two_process_fixture.py \
             --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
             --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private" --transport-matrix
-      - name: Exercise pinned CPU RPC through isolated OpenSSH and verify denied forwards
+      - name: Build the reviewed iperf3 for the isolated transport campaign
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --fail --silent --show-error --max-time 60 \
+            https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o iperf-3.22.1.tar.gz
+          echo 'de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9  iperf-3.22.1.tar.gz' | sha256sum -c
+          tar --no-same-owner -xzf iperf-3.22.1.tar.gz
+          cd iperf-3.22.1
+          ./configure --disable-shared --enable-static
+          make -j 2
+      - name: Exercise isolated OpenSSH, link measurement and native RPC campaign
         run: |
           command -v sshd
+          command -v ip
           if [ ! -d /run/sshd ]; then sudo install -d -o root -g root -m 0755 /run/sshd; fi
+          "$RUNNER_TEMP/f20-python/bin/python" -B scripts/validation/f23_route_campaign_test.py
           PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \
             "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f23_openssh_fixture.py \
             --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
-            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private"
+            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private" \
+            --route-campaign-iperf "$RUNNER_TEMP/iperf-3.22.1/src/iperf3"
       - name: Check Arc gates with a mock backend and a real CPU reference
         run: |
           PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \

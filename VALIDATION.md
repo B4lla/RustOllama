@@ -215,3 +215,16 @@ intento en 2,05 s en la muestra local, sin salida parcial. Se verifican una sola
 autenticado de espera del hijo directo, salida mediante pidfd, retirada de
 la clave HTTP efímera y puertos de prueba cerrados. No acredita reintento,
 migración, recolección de descendientes ni comportamiento en LAN.
+
+
+## F23 — campaña de ruta e inferencia
+
+Siete pruebas offline validan alcance, identidad de ruta/MTU y contadores,
+respuestas iperf, paridad/recibo RPC y hash/duplicados. La campaña completa
+pasó localmente con iperf3 3.22.1 verificado por SHA-256, OpenSSH 10.0p2,
+llama.cpp CPU, GGUF sintético y un fixture de iproute2 (el sandbox impide
+consultar netlink). Dos rondas por sentido y dos perfiles RPC dieron
+paridad y cleanup, sin selección automática ni texto en el informe. CI
+repite con iproute2 real, pero siempre en loopback. Las tasas de loopback
+no son extrapolables; quedan pendientes la ruta, RTT, contabilidad y
+comportamiento en los dos equipos físicos.

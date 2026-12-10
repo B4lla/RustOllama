@@ -303,3 +303,7 @@ para recibir el recibo autenticado de espera del hijo directo. El fixture
 verifica además la salida del proceso mediante su descriptor y los puertos
 cerrados. No intenta migrar ni reanudar el trabajo. No acredita limpieza
 de un árbol remoto completo ni reemplaza la prueba sobre enlaces físicos.
+
+
+Para llevar las pruebas a un enlace autorizado entre dos equipos, ver la
+[campaña F23 de ruta e inferencia](transport-lab.md#campaña-de-ruta-e-inferencia-linux).

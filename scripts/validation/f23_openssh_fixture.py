@@ -20,6 +20,7 @@ import time
 from f20_real_two_process_fixture import COMMIT, artifact, free_ports, private_file, run_case, synthetic_model
 from f23_openssh_fault_fixture import verify_interruption
 from f23_openssh_worker_stall_fixture import verify_worker_stall
+from f23_route_campaign_fixture import verify_campaign
 
 
 def executable(name):
@@ -102,6 +103,8 @@ def main():
     parser.add_argument("--native-bin", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--route-campaign-iperf", type=Path)
+    parser.add_argument("--route-campaign-ip", type=Path)
     args = parser.parse_args()
     if os.getuid() == 0:
         raise SystemExit("use a non-root disposable fixture account")
@@ -194,6 +197,8 @@ def main():
                 "relay_generation_received_bytes": report["generation_response_bytes"],
                 "generation_phases": report["generation_phases"], "placement": "one_local_one_rpc",
             }))
+            if args.route_campaign_iperf:
+                verify_campaign(root, args, peer, args.route_campaign_iperf, args.route_campaign_ip)
         print("PASS: OpenSSH verified host/client identity, exact forwarding scope, native RPC parity and cleanup")
 
 
