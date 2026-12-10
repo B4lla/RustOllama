@@ -32,3 +32,7 @@ cargo clippy --locked -p ai-tool-broker --all-targets -- -D warnings
 ```
 
 Endurecimiento: Intent expone URL exacta y revalida approval expiry durante efecto; revalidate permite detectar revocación del broker antes de continuar. Browser revalidate comprueba modo/target y autoridad viva, conserva identidades de host retiradas dentro de pool y cuarentena ante reuse. Tres pruebas adicionales escritas, no ejecutadas. El adapter debe invocar revalidate y garantizar parada física/atomicidad de revocación con transporte; no garantía OS ni persistencia.
+
+## F11c — artefactos generados
+
+`browser::artifact::Gate` reutiliza `browser::Pool` y modo Artifact exclusivo. `review/open` requiere Ask + approval exacto, manifest ordenado y hash de paquete, origen/perfil separados y vigencia. `ready/revalidate` comprueba receipts host de aislamiento; no IPC privilegiado ni egress, recursos exactos por path/hash/MIME, sin fallback al disco o red. `inert_text` sólo UTF-8 para texto/Markdown/código. `touch` sólo actividad humana; `expire/close/exited` stop intent y cleanup físico atestiguado. No host real, CSP enforcement, DOM, sandbox, ejecución, store CAS, export, UI o auth. No usar con contenido no confiable hasta cerrar gates.

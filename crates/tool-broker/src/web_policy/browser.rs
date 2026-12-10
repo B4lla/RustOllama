@@ -1,6 +1,7 @@
 //! F11a/b browser host lifecycle and navigation history. This does not
 //! instantiate WebView2, sandbox it, intercept requests or grant egress.
 //! No privileged IPC, downloads, uploads, credentials or scripting surface.
+pub mod artifact;
 use super::RemotePolicy;
 use crate::Scope;
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
@@ -22,7 +23,7 @@ pub struct Preview {
     pub isolated_loopback:bool,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum Mode { Remote,Local(Preview) }
+pub enum Mode { Remote,Local(Preview),Artifact(artifact::Binding) }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Open {
     pub scope:Scope,pub profile:Hash,pub audience:Audience,pub mode:Mode,
@@ -94,6 +95,10 @@ impl Pool {
             if p.scope!=self.scope||!p.isolated_loopback||p.port==0||p.expires_ms<=now
                 ||![p.process,p.revision,p.evidence].into_iter().all(valid) { return Err(Error::Denied); }
         }
+        if matches!(&review.mode,Mode::Artifact(_)){return Err(Error::Denied);}
+        self.open_reviewed(review)
+    }
+    fn open_reviewed(&mut self,review:Open)->Result<Launch,Error>{
         // Separate profiles for every tab and audience; no sharing of
         // human cookies with agent or preview. Host enforces on disk.
         if self.profiles.contains(&review.profile) { return Err(Error::Denied); }
@@ -108,6 +113,10 @@ impl Pool {
     }
     pub fn ready(&mut self,now:u64,r:Ready)->Result<(),Error> {
         self.advance(now)?;
+        if matches!(&r.launch.review.mode,Mode::Artifact(_)){return Err(Error::Denied);}
+        self.ready_reviewed(r)
+    }
+    fn ready_reviewed(&mut self,r:Ready)->Result<(),Error>{
         let reused=self.hosts.contains(&r.host);
         let e=self.entries.get_mut(&r.launch.tab).ok_or(Error::Stale)?;
         if e.launch!=r.launch||e.phase!=Phase::Starting { return Err(Error::Stale); }
@@ -119,6 +128,7 @@ impl Pool {
     }
     fn target(scope:&Scope,e:&Entry,url:&str,remote:&RemotePolicy,preview:Option<&Preview>,now:u64)->Result<(),Error> {
         match &e.launch.review.mode {
+            Mode::Artifact(_)=>Err(Error::Denied),
             Mode::Remote=>remote.check_target(scope,url,0).map(|_|()).map_err(|_|Error::Denied),
             Mode::Local(p)=>{
                 if &p.scope!=scope||preview!=Some(p)||!p.isolated_loopback||now>=p.expires_ms { return Err(Error::Denied); }
@@ -164,6 +174,7 @@ impl Pool {
         if !matches!(e.phase,Phase::Ready|Phase::Navigating) { return Err(Error::State); }
         let target=e.pending.as_ref().map(|p|p.url.as_str()).or_else(||e.cursor.and_then(|i|e.history.get(i)).map(String::as_str));
         let mode_valid=match &e.launch.review.mode {
+            Mode::Artifact(_)=>false,
             Mode::Remote=>remote.enabled&&remote.scope==self.scope,
             Mode::Local(p)=>preview==Some(p)&&p.isolated_loopback&&now<p.expires_ms,
         };
@@ -213,6 +224,11 @@ impl Pool {
     /// actual host/controller/descendant exit, profile cleanup and no
     /// in-flight navigation. Closing a window alone does not prove this.
     pub fn exited(&mut self,launch:&Launch,evidence:Hash,resources_released:bool)->Result<(),Error> {
+        let e=self.entries.get(&launch.tab).ok_or(Error::Stale)?;
+        if matches!(&e.launch.review.mode,Mode::Artifact(_)){return Err(Error::Denied);}
+        self.exit_reviewed(launch,evidence,resources_released)
+    }
+    fn exit_reviewed(&mut self,launch:&Launch,evidence:Hash,resources_released:bool)->Result<(),Error>{
         let e=self.entries.get(&launch.tab).ok_or(Error::Stale)?;
         if &e.launch!=launch||!matches!(e.phase,Phase::Stopping|Phase::Unknown) { return Err(Error::State); }
         if !resources_released||!valid(evidence)||evidence==e.last_evidence { return Err(Error::Evidence); }

@@ -14,3 +14,5 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 F11/F11a/F11b fetch/browser: 16 pruebas Rust escritas, no ejecutadas. Sin dependencias ni migraciones nuevas. FSM y metadata, texto plain UTF-8 y citas exactas. No DNS, HTTP, TLS, browser, WebView2, OS isolation, IPC ni red. Ver `docs/evidence/f11-browser-fetch-lifecycle/closure.md`.
 
 Endurecimiento: Intent expone URL exacta y revalida approval expiry durante efecto; revalidate permite detectar revocación del broker antes de continuar. Browser revalidate comprueba modo/target y autoridad viva, conserva identidades de host retiradas dentro de pool y cuarentena ante reuse. Tres pruebas adicionales escritas, no ejecutadas. El adapter debe invocar revalidate y garantizar parada física/atomicidad de revocación con transporte; no garantía OS ni persistencia.
+
+F11c: 12 pruebas Rust nuevas escritas, no ejecutadas (28 acumuladas en PR #16). Sin nuevas dependencias/migraciones. No se ha ejecutado HTML/JS, navegador, IPC, red ni filesystem. Ver docs/evidence/f11c-artifact-preview/closure.md.

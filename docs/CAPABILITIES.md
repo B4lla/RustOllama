@@ -65,7 +65,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Skills / toolset lazy | Catálogos puros, selección exacta por scope, revisión/hash y gate de exposición, TTL tools | 14 tests escritos; fixture independiente; Rust no ejecutado |
 | Agent Skills YAML/Studio, AGENTS.md, comandos y MCP runtime | No integrado; no parsing, transporte ni efectos | N/D |
 | Política de acceso web | Laboratorio puro: Off, allowlist, DNS/GET separados, peer, redirects y caps | 10 tests escritos; fixture SHA-256 independiente; sin Rust, red ni SSRF real |
-| Search/fetch/preview localhost/WebView2 | Fetch supervisado y citas plain UTF-8, browser host lifecycle, historial y preview exacto; sin search/HTML/PDF | 16 pruebas escritas, no ejecutadas; sin DNS, HTTP, navegador o IPC |
+| Search/fetch/preview localhost/WebView2 | Fetch supervisado, browser lifecycle, preview localhost y contrato artefacto aislado | 28 pruebas escritas, no ejecutadas; sin DNS, HTTP, navegador, IPC o aislamiento efectivo |
 | Subagentes / delegación | Registro y DAG puro, presupuesto, revisión, lifecycle | 11 tests escritos; sin Rust, runners, scheduler físico ni permisos efectivos |
 | Memoria de agentes | Registros en memoria, scope exacto, TTL, opt-in y edición/borrado | 4 tests escritos; sin Rust, persistencia, retrieval ni borrado físico |
 | Programación / automatizaciones | Contrato puro de ocurrencias, leases y recuperación; experimento SQL aislado | 13 tests Rust escritos; SQLite independiente PASS; sin TZDB, daemon, ejecución, persistencia integrada ni notificaciones |
