@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Observación y drenaje de cola fija | Snapshot UTC, selección/claim atómicos, Idle tipado, inventario joined, lotes y supervisor con guard temporal de PR-04 | 30 tests Rust y tres SQL escritos/incorporados; sin ejecución ni scheduler de producto; integración definitiva pendiente |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Cargo metadata con lockfile y smoke de `doctor --json` aprobados en Windows y Linux. |
 | Contratos / framing IPC | Codec u32 BE, protobuf de diagnóstico, negociación y cursor en memoria | 6 tests de control nuevos escritos; bytes independientes comprobados; sin Rust |
 | Generador de fixtures UI | Escrito | Generación real y recuentos verificados en Windows. Prototipos y benchmark pendientes. |
