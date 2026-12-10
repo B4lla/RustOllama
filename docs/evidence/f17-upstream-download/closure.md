@@ -7,3 +7,7 @@ Feature download-http-lab: Hop opaco sin Debug/Clone, 3 redirects como máximo, 
 cargo test --locked -p ai-model-store --features download-http-lab --test upstream
 cargo test --locked -p ai-model-store --features download-http-lab --lib
 ```
+
+## Renovación y separación de vías
+
+Upstream exige open_upstream con cuota y ventana [issued,expires); open/open_with_quota, append e install legacy rechazan Spec upstream. renew_upstream conserva checkpoint sólo ante job/entry/origen/owner idénticos y ventana posterior, invalida rangos anteriores. Append upstream exclusivo del adapter comprueba ventana y cuota antes de escribir; install_upstream requiere autorización viva a través de copia y fence host hasta publicación, no promete revertir CAS inerte ante revocación tardía. Una prueba adicional escrita, no ejecutada. Sin retries automáticos.

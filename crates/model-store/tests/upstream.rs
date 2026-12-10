@@ -112,3 +112,28 @@ fn ollama_blob_origin_is_digest_not_tag(){
     let mut cat=Catalog::new([1;32],[2;32]).unwrap();let rev=cat.merge_upstream([1;32],0,&[c],4,true).unwrap();
     assert!(cat.upstream_download_spec([1;32],rev,a,h,100,true).is_err());
 }
+
+#[test]
+fn upstream_requires_quota_and_live_window_and_renewal_invalidates_old_range(){
+    use ai_model_store::{Store,download::{Session,Budget},volume_quota::Policy,marketplace::Catalog};
+    let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let mut store=Store::open(d.path()).unwrap();
+    let s=Plan::new([1;32],hf(),1,1_000_000,None,true).unwrap().accept(200,None,&body(false),None,2,true).unwrap();
+    let c=s.review([1;32],review(&s,"model.gguf"),3,true).unwrap();
+    let a=c.preview_download([1;32],4,true).unwrap();let b=c.preview_download([1;32],4,true).unwrap();
+    let renewed=c.preview_download([1;32],300_004,true).unwrap();
+    let mut cat=Catalog::new([1;32],[2;32]).unwrap();let rev=cat.merge_upstream([1;32],0,&[c],4,true).unwrap();
+    let h=a.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,a,h,5,true).unwrap();
+    let budget=Budget{reserved_bytes:8192,jobs:2,chunk_bytes:64};
+    assert!(Session::open(&mut store,spec,budget,true,|_|true).is_err());
+    let h=b.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,b,h,5,true).unwrap();
+    let quota=Policy{max_store_bytes:2*1024*1024,min_free_bytes:1,inventory_limit:100};
+    let mut session=Session::open_upstream(&mut store,spec,budget,quota,5,true,|_|true).unwrap();
+    let old=session.next().unwrap();let r=session.next().unwrap();
+    assert!(session.append(r,206,"bytes 0-63/100","\"v1\"",&[0;64],true,true).is_err());
+    let h=renewed.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,renewed,h,300_005,true).unwrap();
+    session.renew_upstream(spec,300_005,true).unwrap();
+    assert!(session.validate_range(&old).is_err());
+    assert_eq!(session.progress().received,0);
+}

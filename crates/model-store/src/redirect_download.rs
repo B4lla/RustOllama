@@ -132,7 +132,7 @@ pub async fn fetch<C:Future<Output=()>>(remote:&RemotePolicy,scope:&Scope,sessio
             remote.check_target(scope,&next.url,next.count).map_err(|_|Error::Denied)?;
             Ok(Outcome::Redirect(next))
         },
-        Received::Range(cr,etag,bytes)=>session.append(hop.range,206,&cr,&etag,&bytes,true,true)
+        Received::Range(cr,etag,bytes)=>session.append_upstream(hop.range,&cr,&etag,&bytes,next)
             .map(Outcome::Appended).map_err(|_|Error::Store),
     }
 }

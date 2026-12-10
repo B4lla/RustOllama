@@ -250,7 +250,7 @@ impl Catalog{
         let(entry,origin,provenance,expires)=review.consume(owner,confirmed,now).map_err(|_|Error::Denied)?;
         let(e,d)=self.entries.get(&entry.key).ok_or(Error::Missing)?;
         if e!=&entry{return Err(Error::Stale);}
-        crate::download::Spec::new_upstream(owner,entry,*d,&origin,provenance,expires.min(self.expires)).map_err(|_|Error::Denied)
+        crate::download::Spec::new_upstream(owner,entry,*d,&origin,provenance,now,expires.min(self.expires)).map_err(|_|Error::Denied)
     }
     /// An exact fresh catalog record and separately reviewed artifact URL.
     /// No default source inference, publisher proof or permission by hash.
