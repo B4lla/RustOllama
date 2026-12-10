@@ -5,10 +5,13 @@ use super::{Library, Result, Selection};
 use crate::skills::{Error, valid_name};
 use ai_tool_broker::Scope;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "skill-studio-storage")]
+use serde::{Deserialize, Serialize};
 
 const MAX_COMMANDS: usize = 128;
 const MAX_INPUT: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "skill-studio-storage", derive(Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct Definition {
     pub name: String,
     pub aliases: Vec<String>,
@@ -82,6 +85,33 @@ impl Commands {
         self.aliases.retain(|_, owner| owner != name);
         self.revision = revision;
         Ok(())
+    }
+
+    #[cfg(feature = "skill-studio-storage")]
+    pub(super) fn definitions(&self) -> impl Iterator<Item = &Definition> {
+        self.entries.values()
+    }
+    /// Remove links on edit/delete, including identical re-import after delete.
+    #[cfg(feature = "skill-studio-storage")]
+    pub(super) fn revoke_skill(&mut self, skill: &str) -> Result<()> {
+        if !self.entries.values().any(|d| d.skill == skill) { return Ok(()); }
+        let revision = self.next(self.revision)?;
+        self.entries.retain(|_, d| d.skill != skill);
+        self.aliases.retain(|_, name| self.entries.contains_key(name));
+        self.revision = revision;
+        Ok(())
+    }
+    #[cfg(feature = "skill-studio-storage")]
+    pub(super) fn restore_definitions(scope: Scope, library: &Library, revision: u64,
+                                      definitions: Vec<Definition>) -> Result<Self> {
+        if definitions.len() > MAX_COMMANDS || revision < definitions.len() as u64 { return Err(Error::Invalid); }
+        let mut commands = Self::new(scope)?;
+        for definition in definitions {
+            if commands.entries.contains_key(&definition.name) { return Err(Error::Collision); }
+            commands.put(library, commands.revision, definition)?;
+        }
+        commands.revision = revision;
+        Ok(commands)
     }
     /// Only commands whose exact reviewed skill is currently enabled.
     pub fn available<'a>(&'a self, library: &Library, scope: &Scope) -> Result<Vec<&'a Definition>> {

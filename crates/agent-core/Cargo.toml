@@ -15,11 +15,15 @@ sha2.workspace = true
 
 yaml-rust2 = { version = "=0.10.4", default-features = false, optional = true }
 
+sqlx = { workspace = true, optional = true }
+
 [features]
 skill-studio-lab = ["dep:yaml-rust2"]
+skill-studio-storage = ["skill-studio-lab", "dep:sqlx"]
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

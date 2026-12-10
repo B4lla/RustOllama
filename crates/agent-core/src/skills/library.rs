@@ -10,6 +10,8 @@ pub mod package_io;
 pub mod commands;
 pub mod scripts;
 pub mod instruction_io;
+#[cfg(feature = "skill-studio-storage")]
+pub mod store;
 
 const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ASSIGNMENTS: usize = 4096;

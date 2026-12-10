@@ -41,3 +41,11 @@ Registro de comandos/alias con CRUD en memoria y resolución explícita a skills
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-lab --test skill_commands_scripts
 ```
+
+## Persistencia transaccional SQLite (opt-in)
+
+Adaptador de base dedicada, esquema propio v1, instalación/reapertura explícita, payload de biblioteca y comandos con recibos SHA-256, CAS generación/digest, edición por lotes en staging de memoria, rollback en error, revocación de comandos al editar/eliminar, comprobación de membresía y restauración canónica. 6 pruebas Rust nuevas escritas, no ejecutadas. El host abre el pool privado, configura durabilidad, incorpora inventario/backups y autenticación; no se añade migración al esquema principal. Los objetivos CRUD/activación/asignación/comandos quedan implementados en el núcleo persistente, no en la UI.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-storage --test skill_store
+```
