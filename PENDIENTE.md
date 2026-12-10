@@ -1,16 +1,19 @@
 # Estado de fases
 
+- [x] F00a/F04 búsqueda directa desde archivo/editor: ámbito padre, semilla de selección válida, overlay visible por defecto desde borrador, cancelación no destructiva, parking/captura solo al confirmar y guardas de revisiones. 6 tests escritos, no ejecutados.
+- [ ] **Residual búsqueda desde editor:** atajo global específico, aceptación de foco/selección en ambos toolkits, índice/regex y permisos de producto.
+
 - [x] F00a/F04 overlay explícito de borradores retenidos en búsqueda global: captura acotada, sustitución de versión disco por buffer en rutas aceptadas, origen y recuentos separados, política compartida, activación sin E/S con selección segura, retorno conservando estado, resultados obsoletos no accionables y repetición explícita. 10 tests escritos, no ejecutados.
 - [ ] **Residual búsqueda con borradores:** rutas no listadas no se buscan; índice/regex/casefold completo, búsqueda global fuera de los límites existentes, prueba de foco/layout/selección y seguridad de producto pendientes.
 
 - [x] F00a/F04 búsqueda de directorio: opciones independientes de mayúsculas ASCII y límites Unicode de palabra, offsets originales, misma política en relectura, controles EN/ES por revisión y edición/repetición explícita con cancelación sin perder resultados previos. 5 tests escritos, no ejecutados.
-- [ ] **Residual opciones de búsqueda:** overlay de borradores, equivalencia Unicode completa, regex/índice persistente, evidencia de foco y controles de ambos toolkits, seguridad de producto. ADR-001 sigue abierta.
+- [ ] **Residual opciones de búsqueda:** equivalencia Unicode completa, regex/índice persistente, evidencia de foco y controles de ambos toolkits, seguridad de producto. ADR-001 sigue abierta.
 
 - [x] F00a/F04 búsqueda recursiva explícita en disco bajo directorio seleccionado: worker cancelable y presupuestos de recorrido/E/S/resultados; ruta/línea/offset/hash, paginación, relectura y navegación verificada, retorno conservando borrador, exclusiones F04 y guardas por revisión. 10 tests escritos, no ejecutados.
-- [ ] **Residual búsqueda real:** overlay de borradores sin guardar, regex/índice persistente, evidencia toolkits/Windows, permisos y seguridad de producción. La búsqueda de disco no representa una captura atómica ni cubre archivos excluidos.
+- [ ] **Residual búsqueda real:** regex/índice persistente, evidencia toolkits/Windows, permisos y seguridad de producción. La búsqueda de disco no representa una captura atómica ni cubre archivos excluidos.
 
 - [x] F00a/F04 búsqueda/reemplazo real y navegación: búsqueda literal por borrador, offsets acotados/recuento completo, selección consulta, revisión current/all y undo, invalidación por cambios, salto a línea, foco inicio de fila Unicode, sangría y columna vertical, ambos candidatos. 10 tests escritos, no ejecutados.
-- [ ] **Residual editor real:** búsqueda global de archivos no abiertos, selección pixel/IME y resaltado de sintaxis real, edición secundaria, recuperación durable y autorización de producto; evidencia de ambos toolkits. ADR-001 abierto.
+- [ ] **Residual editor real:** selección pixel/IME y resaltado de sintaxis real, edición secundaria, recuperación durable y autorización de producto; evidencia de ambos toolkits. ADR-001 abierto.
 
 - [x] F00a/F04 pestañas nativas de borradores reales con selección directa revisionada y panel secundario fijado de solo lectura (paginación independiente, sin duplicar buffer, GPUI/Floem). 4 tests escritos, no ejecutados.
 - [ ] **Residual split real:** segundo editor activo/IME/puntero, identidad durable, permisos y recuperación; validación layout/DPI/teclado de ambos candidatos. ADR-001 abierto.

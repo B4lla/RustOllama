@@ -248,6 +248,16 @@ impl Default for QueryInput{
 impl QueryInput{
     pub(crate) fn valid(&self)->bool{Search::validate_query(&self.input.draft).is_ok()}
     pub(crate) fn query(&self)->String{self.input.draft.clone()}
+    /// Seed only a valid single-line selection; never truncate or silently
+    /// transform text. Select the seed so typing can replace it.
+    pub(crate) fn from_editor_selection(selected:Option<&str>)->Self{
+        let mut input=Self::default();input.include_drafts=true;
+        if let Some(text)=selected.filter(|s|Search::validate_query(s).is_ok()){
+            input.input.draft=text.to_owned();
+            input.selection=Selection{anchor:0,head:text.len()};
+        }
+        input
+    }
     pub(crate) fn from_query(query:&Query)->Self{
         let mut input=Self::default();
         input.input.draft=query.text.clone();
@@ -485,5 +495,26 @@ mod overlay_tests{
         let mut next=QueryInput::from_query(&input.request());
         assert!(next.include_drafts());next.toggle_drafts();
         assert!(!next.include_drafts());assert!(input.include_drafts());
+    }
+}
+
+#[cfg(test)]
+mod editor_seed_tests{
+    use super::*;
+    #[test]
+    fn editor_seed_accepts_exact_unicode_and_replaces_selection(){
+        let mut input=QueryInput::from_editor_selection(Some("é needle"));
+        assert!(input.include_drafts());assert!(input.valid());
+        assert_eq!(input.selected().as_deref(),Some("é needle"));
+        assert!(input.key(Key::Insert("x")));assert_eq!(input.query(),"x");
+    }
+    #[test]
+    fn editor_seed_never_truncates_or_imports_multiline_selection(){
+        let long="x".repeat(crate::MAX_QUERY_BYTES+1);
+        for value in [None,Some(""),Some("a\nb"),Some("a\tb"),Some(long.as_str())]{
+            let input=QueryInput::from_editor_selection(value);
+            assert!(input.include_drafts());assert!(!input.valid());assert_eq!(input.query(),"");
+            assert!(input.selected().is_none());
+        }
     }
 }
