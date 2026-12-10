@@ -161,3 +161,9 @@ El cambio de terminal se aplicó sobre el workspace validado, conservando
 su lockfile y resolviendo sólo las dependencias opcionales de PTY y VT.
 La feature sigue deshabilitada por defecto. Los contratos locales
 no sustituyen el CI específico de ConPTY y sesión Linux.
+
+## F16 — Scheduler y checkpoints
+
+Candidato local separado a partir de PR-04. Quedan el dispatcher de producto, ejecución con la interfaz cerrada, autoridad y fencing de workers, y entrega real de notificaciones. [Guía del laboratorio](docs/scheduler-lab.md).
+
+Con Rust 1.85.1 en Windows x64, pasaron cargo check --offline --locked --workspace --all-targets --all-features y cargo test --locked -p ai-agent-core --all-features --no-fail-fast (151 pruebas). En Linux x64 pasaron los contratos F16 en el candidato conjunto con scheduler-lab-operator y linux-scheduler-notice-lab. Los diez validadores SQL nuevos de PR-05 pasaron en Windows tras cerrar la conexión del fixture.

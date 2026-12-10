@@ -1,5 +1,6 @@
 [package]
 name = "ai-daemon"
+default-run = "ai-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,14 +14,25 @@ ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["scheduler-lab-sqlite", "scheduler-lab-calendar"] }
+ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
+sqlx = { workspace = true, optional = true }
 fs2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Safe wrapper of QueryUnbiasedInterruptTimePrecise; Windows-only.
 suspend-time = "=0.1.2"
 
+[features]
+linux-scheduler-notice-lab = ["dep:ai-agent-core", "dep:ai-tool-broker", "dep:sqlx"]
+
 [dev-dependencies]
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "ai-daemon-notice-lab"
+path = "src/bin/notice_lab.rs"
+required-features = ["linux-scheduler-notice-lab"]

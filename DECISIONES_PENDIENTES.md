@@ -625,3 +625,7 @@ de identidad/egress y recuperación tras crash siguen abiertos.
 ## PR-04 — Recuperación y protección temporal del supervisor
 
 D125–D130, D227–D228 y D247 siguen abiertas para producto. El umbral de 2 s pertenece al supervisor fijo de laboratorio. Se conserva el timestamp de proyección al recuperar con UTC bloqueado y se deniega el arranque. La admisión local de runs exige el estado y la secuencia previos. Quedan la política de suspensión/reanudación y trabajos vencidos, autoridad de productores externos, fencing de efectos, integración del scheduler y la aceptación física. A1–A5 siguen vigentes.
+
+## F16 — Scheduler y checkpoints
+
+Quedan el dispatcher de producto, ejecución con la interfaz cerrada, autoridad y fencing de workers, y entrega real de notificaciones.
