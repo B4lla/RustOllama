@@ -144,14 +144,13 @@ fn missing_disk_never_recreates_file_and_keeps_buffer() {
 #[test]
 fn patch_guard_blocks_open_buffers() {
     let f = Fixture::new();
-    let w = Workspace::open(&f.root, &f.control).unwrap();
-    let revision = w.revision().unwrap().manifest_sha256;
+    let mut s = f.sessions(); let p = s.project_mut("p").unwrap();
+    let revision = p.revision().unwrap().manifest_sha256;
     let patch = Patch { path: "a".into(), expected_sha256: digest(b"abc\r\n"),
         edits: vec![RangeEdit { start: 0, end: 1, replacement: "A".into() }] };
-    let review = w.review_patch_at(&revision, &patch).unwrap();
-    drop(w);
-    let mut s = f.sessions(); let p = s.project_mut("p").unwrap();
+    let review = p.review_closed_patch(&revision, &patch).unwrap();
     p.open_buffer("a").unwrap();
+    assert!(p.review_closed_patch(&revision, &patch).is_err());
     assert!(p.apply_closed_patch(&revision, &patch, &review.approval_sha256, true).is_err());
     p.close_buffer("a", false).unwrap();
     p.apply_closed_patch(&revision, &patch, &review.approval_sha256, true).unwrap();

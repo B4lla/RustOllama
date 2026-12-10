@@ -1,7 +1,7 @@
 //! Local session adapter for F04/F04c. No independent persisted catalog:
 //! project identity/authorization must eventually come from F01.
 use super::{as_text, digest, merge_preview, private_dir, segments, EditResult, Error,
-    Listing, MergeInput, MergeOutcome, Patch, Result, TreeSearch, Workspace, MAX_FILE};
+    Listing, Manifest, MergeInput, MergeOutcome, Patch, Result, RevisionPatchReview, TreeSearch, Workspace, MAX_FILE};
 use serde::Serialize;
 use std::{collections::BTreeMap, fs, io, path::Path};
 
@@ -188,6 +188,12 @@ impl ProjectSession {
     fn step(&mut self, path: &str, expected: &str, undo: bool) -> Result<BufferView> {
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
         if digest(b.text.as_bytes()) != expected { return Err(Error::Conflict); }
+        let previous_len = if undo { b.undo.last() } else { b.redo.last() }
+            .ok_or(Error::Unsupported)?.len();
+        let history_bytes = b.undo.iter().chain(&b.redo).map(String::len).sum::<usize>();
+        if history_bytes - previous_len + b.text.len() > MAX_HISTORY_BYTES {
+            return Err(Error::Limit);
+        }
         let previous = if undo { b.undo.pop() } else { b.redo.pop() }.ok_or(Error::Unsupported)?;
         let old = std::mem::replace(&mut b.text, previous);
         if undo { b.redo.push(old); } else { b.undo.push(old); }
@@ -285,6 +291,15 @@ impl ProjectSession {
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
         b.base.clone_from(&b.text);
         Ok(Some(result))
+    }
+
+    pub fn revision(&self) -> Result<Manifest> { self.workspace.revision() }
+
+    pub fn review_closed_patch(&self, revision: &str, patch: &Patch) -> Result<RevisionPatchReview> {
+        if self.buffers.keys().any(|p| p.to_lowercase() == patch.path.to_lowercase()) {
+            return Err(Error::Conflict);
+        }
+        self.workspace.review_patch_at(revision, patch)
     }
 
     /// Agent changes cannot target any open buffer, clean or dirty.
