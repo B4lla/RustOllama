@@ -29,3 +29,5 @@ Snapshot/claim/boot-clock: dos tests unitarios Linux y tres de persistencia escr
 Windows/fence/drenaje: cinco tests escritos, no ejecutados (dos de reloj, dos de persistencia, uno de subprocess). Nueva dependencia exclusivamente Windows suspend-time =0.1.2; Cargo.lock no presente en esta rama, resolución y auditoría pendientes. No se acredita suspensión física ni fencing de efectos externos.
 
 RunWriter/CLI guardada: cuatro pruebas nuevas escritas, no ejecutadas. Verificar admisión única, rechazo de estados terminales, aislamiento de propietario, recovery al reiniciar, CLI manual y expiración. No se certifica ejecución remota.
+
+Gate común de recuperación: dos unitarios async, un test de persistencia y un subprocess escritos, no ejecutados. Comprobar rechazo antes de admisión, suelo durable posterior, ausencia de readiness ante reloj bloqueado y cancelación del drenaje. Sin evidencia de autoridad externa ni compatibilidad física.

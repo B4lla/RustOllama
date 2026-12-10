@@ -1,6 +1,8 @@
 use crate::{Instance, Result, StoreError};
 use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, SessionId, Version};
 
+const RECOVERY_FLOOR_SQL: &str = "SELECT max(t) FROM (SELECT max(last_ms) AS t FROM run UNION ALL SELECT max(updated_ms) FROM maintenance_job)";
+
 fn integer(value: u64) -> Result<i64> { i64::try_from(value).map_err(|_| StoreError::IntegerRange) }
 fn unsigned(value: i64) -> Result<u64> { u64::try_from(value).map_err(|_| StoreError::Integrity) }
 fn state_name(value: RunState) -> &'static str {
@@ -249,13 +251,28 @@ impl Instance {
         self.recover_interrupted_inner(sample, true).await
     }
 
+    /// Recheck both durable projections after recovery has committed and just
+    /// before a trusted daemon admits work. Take the sample after the read.
+    /// No state is mutated; this is not an authorization or dispatch grant.
+    pub async fn verify_recovery_clock(
+        &self, sample: impl FnOnce() -> Result<u64>,
+    ) -> Result<()> {
+        let floor: Option<i64> = sqlx::query_scalar(RECOVERY_FLOOR_SQL)
+            .fetch_one(&self.pool).await?;
+        let now = integer(sample()?)?;
+        if floor.is_some_and(|floor| floor > now) {
+            return Err(StoreError::MaintenanceClock);
+        }
+        Ok(())
+    }
+
     async fn recover_interrupted_inner(
         &self, sample: impl FnOnce() -> Result<u64>, guarded: bool,
     ) -> Result<GuardedRecovery> {
         let mut tx = self.pool.begin().await?;
         validate_recovery_preflight(&mut tx).await?;
         let floor: Option<i64> = if guarded {
-            sqlx::query_scalar("SELECT max(t) FROM (SELECT max(last_ms) AS t FROM run UNION ALL SELECT max(updated_ms) FROM maintenance_job)")
+            sqlx::query_scalar(RECOVERY_FLOOR_SQL)
                 .fetch_one(&mut *tx).await?
         } else { None };
         let (now, clock_blocked) = match sample().and_then(integer) {

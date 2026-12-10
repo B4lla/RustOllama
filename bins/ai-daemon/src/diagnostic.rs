@@ -99,8 +99,7 @@ fn record_rejection(log: &mut OperationalLog, last: &mut Option<Instant>, event:
 pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
     let mut signals = StopSignals::register()?;
     let dir = linux::checked_directory(dir)?;
-    let mut clock = super::maintenance_clock::ClockGuard::new();
-    let _ = clock.sample();
+    let mut startup = super::maintenance_clock::StartupRecovery::begin();
     let mut db = Instance::open(&dir).await?;
     let mut log = OperationalLog::new(&dir);
     log.record(Event::Starting);
@@ -111,19 +110,18 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         let listener = linux::Listener::bind(&dir)?;
-        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
-        let report = recovery.report;
-        if recovery.clock_blocked {
-            eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
-            return Err(ai_persistence::StoreError::MaintenanceClock.into());
-        }
+        let report = startup.recover(&mut db).await?;
         // Do not cancel a recovery transaction midway; finish it and then
         // observe stop before admitting a client.
         if signals.stop_pending().await {
             log.record(Event::Stopped);
             return Ok(());
         }
-        clock.sample()?;
+        startup.admit(&db).await?;
+        if signals.stop_pending().await {
+            log.record(Event::Stopped);
+            return Ok(());
+        }
         println!("ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
         log.record(Event::Ready);
         let stop = tokio::select! {

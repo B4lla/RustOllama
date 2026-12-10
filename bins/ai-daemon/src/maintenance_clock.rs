@@ -1,6 +1,6 @@
 //! Process-local clock discontinuity guard for daemon startup and fixed maintenance.
 //! No authoritative UTC source, suspend detection guarantee or product policy.
-use ai_persistence::StoreError;
+use ai_persistence::{Instance, RecoveryReport, StoreError};
 use std::time::{Duration, Instant};
 
 // Defensive laboratory allowance for sampling jitter and normal clock slewing.
@@ -107,6 +107,58 @@ impl ClockGuard {
         self.observe(now)?;
         Ok(now)
     }
+}
+
+/// Shared one-shot startup gate for foreground daemon, diagnostic IPC,
+/// supervised worker and explicit manual maintenance. A recovery commit is
+/// not readiness: the clock and combined durable floor are checked again.
+/// No admission after a failed or repeated attempt, no external authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupPhase { Fresh, Attempted, Recovered, Ready, Blocked }
+
+pub(crate) struct StartupRecovery {
+    clock: ClockGuard,
+    phase: StartupPhase,
+}
+
+impl StartupRecovery {
+    pub(crate) fn begin() -> Self {
+        let mut clock = ClockGuard::new();
+        // An invalid initial sample must not prevent classification of old
+        // claims. The guard remains latched; admission will be denied.
+        let _ = clock.sample();
+        Self { clock, phase: StartupPhase::Fresh }
+    }
+
+    pub(crate) async fn recover(&mut self, db: &mut Instance) -> Result<RecoveryReport, StoreError> {
+        if self.phase != StartupPhase::Fresh { return Err(StoreError::JobTransition); }
+        self.phase = StartupPhase::Attempted;
+        let result = db.recover_interrupted_guarded(|| self.clock.sample()).await?;
+        if result.clock_blocked {
+            self.phase = StartupPhase::Blocked;
+            eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}",
+                result.report.interrupted, result.report.unknown_maintenance_jobs);
+            return Err(StoreError::MaintenanceClock);
+        }
+        self.phase = StartupPhase::Recovered;
+        Ok(result.report)
+    }
+
+    pub(crate) async fn admit(&mut self, db: &Instance) -> Result<(), StoreError> {
+        if self.phase != StartupPhase::Recovered { return Err(StoreError::JobTransition); }
+        self.phase = StartupPhase::Blocked;
+        db.verify_recovery_clock(|| self.clock.sample()).await?;
+        self.clock.sample()?;
+        self.phase = StartupPhase::Ready;
+        Ok(())
+    }
+
+    pub(crate) fn clock(&mut self) -> Result<&mut ClockGuard, StoreError> {
+        if self.phase != StartupPhase::Ready { return Err(StoreError::JobTransition); }
+        Ok(&mut self.clock)
+    }
+
+    pub(crate) fn admitted(&self) -> bool { self.phase == StartupPhase::Ready }
 }
 
 // Linux /proc/uptime includes suspension, unlike CLOCK_MONOTONIC. Comparing
@@ -283,6 +335,55 @@ mod tests {
         clock.observe_at(10000, ms(1000))?;
         clock.observe_at(13000, ms(2000))?;
         assert!(matches!(clock.observe_at(13000, ms(1999)), Err(StoreError::MaintenanceClock)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::error::Error;
+
+    fn private_dir() -> std::io::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        #[cfg(unix)] {
+            use std::{fs, os::unix::fs::PermissionsExt};
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
+    }
+
+    #[tokio::test]
+    async fn gate_requires_recovery_before_admission_and_clock_access() -> Result<(), Box<dyn Error>> {
+        let dir = private_dir()?;
+        let mut db = Instance::initialize(dir.path()).await?;
+        let mut startup = StartupRecovery::begin();
+        assert!(matches!(startup.admit(&db).await, Err(StoreError::JobTransition)));
+        assert!(startup.clock().is_err());
+        startup.recover(&mut db).await?;
+        assert!(startup.clock().is_err());
+        startup.admit(&db).await?;
+        assert!(startup.admitted());
+        startup.clock()?.sample()?;
+        assert!(startup.admit(&db).await.is_err());
+        assert!(startup.recover(&mut db).await.is_err());
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gate_blocks_if_floor_changes_after_recovery() -> Result<(), Box<dyn Error>> {
+        let dir = private_dir()?;
+        let mut db = Instance::initialize(dir.path()).await?;
+        let mut startup = StartupRecovery::begin();
+        startup.recover(&mut db).await?;
+        db.queue_check_job(&ai_domain::JobId::parse("future")?, i64::MAX as u64).await?;
+        assert!(matches!(startup.admit(&db).await, Err(StoreError::MaintenanceClock)));
+        assert!(!startup.admitted());
+        assert!(startup.clock().is_err());
+        assert!(startup.admit(&db).await.is_err());
+        assert!(startup.recover(&mut db).await.is_err());
+        db.close().await;
         Ok(())
     }
 }

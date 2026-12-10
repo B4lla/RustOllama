@@ -277,21 +277,14 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
         [cmd, dir, flag] if cmd == "lab-maintenance-worker" && flag == "--wait-window" => supervisor::worker(Path::new(dir), true).await?,
         [cmd, dir] if cmd == "serve" => {
             let mut signals = stop_signals::StopSignals::register()?;
-            let mut clock = maintenance_clock::ClockGuard::new();
-            // A failed initial sample latches the guard; recovery must still
-            // classify prior claims without inventing timestamps.
-            let _ = clock.sample();
+            let mut startup = maintenance_clock::StartupRecovery::begin();
             let mut db = Instance::open(Path::new(dir)).await?;
             let result = async {
                 if signals.stop_pending().await { return Ok(()); }
-                let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
-                let report = recovery.report;
-                if recovery.clock_blocked {
-                    eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
-                    return Err(StoreError::MaintenanceClock);
-                }
+                let report = startup.recover(&mut db).await?;
                 if signals.stop_pending().await { return Ok(()); }
-                clock.sample()?;
+                startup.admit(&db).await?;
+                if signals.stop_pending().await { return Ok(()); }
                 println!("ready (no IPC); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
                 signals.wait().await;
                 Ok::<(), StoreError>(())

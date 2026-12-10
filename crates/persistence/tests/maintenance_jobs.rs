@@ -751,3 +751,23 @@ async fn run_writer_terminal_result_seals_writer_and_keeps_other_owner_queued() 
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn readiness_rechecks_combined_run_floor_after_recovery() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("future-run")?;
+    db.recover_interrupted_guarded(|| Ok(100)).await?;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse("corr")?,
+        version: Version::V1, sequence: 1, created_ms: 500, timestamp_ms: 500,
+        origin: Origin::Local, state: RunState::Queued,
+    })?).await?;
+    assert!(matches!(db.verify_recovery_clock(|| Ok(499)).await, Err(StoreError::MaintenanceClock)));
+    db.verify_recovery_clock(|| Ok(500)).await?;
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 1);
+    db.close().await;
+    Ok(())
+}
