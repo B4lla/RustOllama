@@ -19,18 +19,34 @@ impl Scope {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Theme { System, Light, Dark }
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Language { English, Spanish }
+pub enum Language {
+    English,
+    Spanish,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingKey { Theme, Language }
+pub enum SettingKey {
+    Theme,
+    Language,
+}
 impl SettingKey {
     pub(crate) fn name(self) -> &'static str {
-        match self { Self::Theme => "theme", Self::Language => "language" }
+        match self {
+            Self::Theme => "theme",
+            Self::Language => "language",
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Setting { Theme(Theme), Language(Language) }
+pub enum Setting {
+    Theme(Theme),
+    Language(Language),
+}
 impl Setting {
     pub(crate) fn parts(self) -> (SettingKey, &'static str) {
         match self {
@@ -57,24 +73,45 @@ impl Instance {
     pub async fn register_scope(&self, child: &Scope, parent: &Scope) -> Result<()> {
         let (kind, id) = child.key();
         let (pk, pi) = parent.key();
-        if kind == 0 || kind != pk + 1 { return Err(StoreError::InvalidScope); }
+        if kind == 0 || kind != pk + 1 {
+            return Err(StoreError::InvalidScope);
+        }
         let mut tx = self.pool.begin().await?;
-        let parent_exists: i64 = sqlx::query_scalar("SELECT count(*) FROM scope WHERE kind=? AND id=?")
-            .bind(pk).bind(pi).fetch_one(&mut *tx).await?;
-        if parent_exists != 1 { return Err(StoreError::InvalidScope); }
+        let parent_exists: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM scope WHERE kind=? AND id=?")
+                .bind(pk)
+                .bind(pi)
+                .fetch_one(&mut *tx)
+                .await?;
+        if parent_exists != 1 {
+            return Err(StoreError::InvalidScope);
+        }
         sqlx::query("INSERT INTO scope(kind,id,parent_kind,parent_id) VALUES(?,?,?,?) ON CONFLICT(kind,id) DO NOTHING")
             .bind(kind).bind(id).bind(pk).bind(pi).execute(&mut *tx).await?;
-        let actual: (i64, String) = sqlx::query_as("SELECT parent_kind,parent_id FROM scope WHERE kind=? AND id=?")
-            .bind(kind).bind(id).fetch_one(&mut *tx).await?;
-        if actual.0 != pk || actual.1 != pi { return Err(StoreError::InvalidScope); }
+        let actual: (i64, String) =
+            sqlx::query_as("SELECT parent_kind,parent_id FROM scope WHERE kind=? AND id=?")
+                .bind(kind)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if actual.0 != pk || actual.1 != pi {
+            return Err(StoreError::InvalidScope);
+        }
         tx.commit().await?;
         Ok(())
     }
     async fn require_scope(&self, scope: &Scope) -> Result<()> {
         let (kind, id) = scope.key();
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM scope WHERE kind=? AND id=?")
-            .bind(kind).bind(id).fetch_one(&self.pool).await?;
-        if n == 1 { Ok(()) } else { Err(StoreError::InvalidScope) }
+            .bind(kind)
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidScope)
+        }
     }
     pub async fn set_setting(&self, scope: &Scope, value: Setting) -> Result<()> {
         self.require_scope(scope).await?;
@@ -88,12 +125,20 @@ impl Instance {
         self.require_scope(scope).await?;
         let (kind, id) = scope.key();
         sqlx::query("DELETE FROM setting WHERE scope_kind=? AND scope_id=? AND key=?")
-            .bind(kind).bind(id).bind(key.name()).execute(&self.pool).await?;
+            .bind(kind)
+            .bind(id)
+            .bind(key.name())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
     /// Resolve session > project > workspace > global, with source depth.
     /// None means no explicit preference anywhere in the ancestor chain.
-    pub async fn resolve_setting(&self, scope: &Scope, key: SettingKey) -> Result<Option<(Setting, i64)>> {
+    pub async fn resolve_setting(
+        &self,
+        scope: &Scope,
+        key: SettingKey,
+    ) -> Result<Option<(Setting, i64)>> {
         self.require_scope(scope).await?;
         let (kind, id) = scope.key();
         let row: Option<(String, i64)> = sqlx::query_as(
@@ -104,14 +149,18 @@ impl Instance {
              SELECT t.value,c.kind FROM chain c JOIN setting t ON t.scope_kind=c.kind AND t.scope_id=c.id \
              WHERE t.key=? ORDER BY c.kind DESC LIMIT 1")
             .bind(kind).bind(id).bind(key.name()).fetch_optional(&self.pool).await?;
-        row.map(|(value, source)| Ok((Setting::parse(key, &value)?, source))).transpose()
+        row.map(|(value, source)| Ok((Setting::parse(key, &value)?, source)))
+            .transpose()
     }
 }
 
 /// F17 lab: only the two existing non-secret preferences are portable.
 /// No scope, credential reference, paths, policy or arbitrary key/value fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PortablePreferences { pub theme: Theme, pub language: Language }
+pub struct PortablePreferences {
+    pub theme: Theme,
+    pub language: Language,
+}
 impl PortablePreferences {
     pub fn export(self) -> String {
         let (_, theme) = Setting::Theme(self.theme).parts();
@@ -120,14 +169,30 @@ impl PortablePreferences {
     }
     /// Strict canonical preview only. Does not modify any scope or database.
     pub fn parse_preview(input: &str) -> Result<Self> {
-        if input.len() > 128 { return Err(StoreError::Integrity); }
+        if input.len() > 128 {
+            return Err(StoreError::Integrity);
+        }
         let mut lines = input.split('\n');
-        if lines.next() != Some("preferences-v1") { return Err(StoreError::Integrity); }
-        let theme = lines.next().and_then(|s| s.strip_prefix("theme=")).ok_or(StoreError::Integrity)?;
-        let language = lines.next().and_then(|s| s.strip_prefix("language=")).ok_or(StoreError::Integrity)?;
-        if lines.next() != Some("") || lines.next().is_some() { return Err(StoreError::Integrity); }
-        let Setting::Theme(theme) = Setting::parse(SettingKey::Theme, theme)? else { return Err(StoreError::Integrity); };
-        let Setting::Language(language) = Setting::parse(SettingKey::Language, language)? else { return Err(StoreError::Integrity); };
+        if lines.next() != Some("preferences-v1") {
+            return Err(StoreError::Integrity);
+        }
+        let theme = lines
+            .next()
+            .and_then(|s| s.strip_prefix("theme="))
+            .ok_or(StoreError::Integrity)?;
+        let language = lines
+            .next()
+            .and_then(|s| s.strip_prefix("language="))
+            .ok_or(StoreError::Integrity)?;
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(StoreError::Integrity);
+        }
+        let Setting::Theme(theme) = Setting::parse(SettingKey::Theme, theme)? else {
+            return Err(StoreError::Integrity);
+        };
+        let Setting::Language(language) = Setting::parse(SettingKey::Language, language)? else {
+            return Err(StoreError::Integrity);
+        };
         Ok(Self { theme, language })
     }
 }

@@ -1,37 +1,46 @@
 //! F01 storage foundation. Authentication belongs to the caller, not this crate.
 //! All calls are trusted in-process calls. The instance owns the database lease.
+mod backup_inventory;
 mod backup_manifest;
 mod backup_rotation;
-mod backup_inventory;
 mod catalog;
+mod cursors;
 mod events;
 mod history;
 mod local_owner;
 mod maintenance;
-mod cursors;
-mod product;
 mod owner_preferences;
+mod product;
 mod replay_grants;
 mod restore_audit;
 mod run_sessions;
-mod settings;
 mod sessions;
+mod settings;
 mod storage;
 
-pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
-pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
+pub use backup_manifest::{
+    BACKUP_MANIFEST_VERSION, BackupManifest, CasInventory, CiphertextReceipt,
+    MAX_BACKUP_MANIFEST_BYTES, ManifestError,
+};
+pub use backup_rotation::{
+    MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY, RotationEntry,
+    RotationError, RotationPreview, preview_lab_rotation,
+};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use events::{EventRecord, RecoveryReport};
-pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
+pub use history::{ConversationSummary, HistoryMessage, MAX_MESSAGE_BYTES, MessageRole};
 pub use local_owner::OwnerSummary;
-pub use maintenance::{CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckWindow};
-pub use product::ProductPreferences;
+pub use maintenance::{
+    CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState,
+    CheckJobSummary, CheckWindow,
+};
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
+pub use product::ProductPreferences;
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
-pub use restore_audit::{RestoreAudit, MAX_RESTORE_AUDIT_ROWS};
-pub use sessions::SessionSummary;
+pub use restore_audit::{MAX_RESTORE_AUDIT_ROWS, RestoreAudit};
 pub use run_sessions::RunSessionRef;
+pub use sessions::SessionSummary;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
 pub use storage::{Instance, Status, restore_new};
 
@@ -104,10 +113,14 @@ impl fmt::Display for StoreError {
 }
 impl Error for StoreError {}
 impl From<io::Error> for StoreError {
-    fn from(value: io::Error) -> Self { Self::Io(value) }
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
 }
 impl From<sqlx::Error> for StoreError {
-    fn from(value: sqlx::Error) -> Self { Self::Sql(value) }
+    fn from(value: sqlx::Error) -> Self {
+        Self::Sql(value)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

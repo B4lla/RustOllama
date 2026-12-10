@@ -1,13 +1,21 @@
 use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError};
-use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use std::{error::Error, path::Path};
 
 const MIGRATIONS: [&str; 12] = [
-    include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
-    include_str!("../migrations/0003_local_owner.sql"), include_str!("../migrations/0004_replay_grants.sql"),
-    include_str!("../migrations/0005_maintenance_jobs.sql"), include_str!("../migrations/0006_conversation_history.sql"),
-    include_str!("../migrations/0007_conversation_sessions.sql"), include_str!("../migrations/0008_project_catalog.sql"),
-    include_str!("../migrations/0009_run_session.sql"), include_str!("../migrations/0010_owner_preferences.sql"),
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_product_policy.sql"),
+    include_str!("../migrations/0003_local_owner.sql"),
+    include_str!("../migrations/0004_replay_grants.sql"),
+    include_str!("../migrations/0005_maintenance_jobs.sql"),
+    include_str!("../migrations/0006_conversation_history.sql"),
+    include_str!("../migrations/0007_conversation_sessions.sql"),
+    include_str!("../migrations/0008_project_catalog.sql"),
+    include_str!("../migrations/0009_run_session.sql"),
+    include_str!("../migrations/0010_owner_preferences.sql"),
     include_str!("../migrations/0011_maintenance_history.sql"),
     include_str!("../migrations/0012_maintenance_windows.sql"),
 ];
@@ -22,9 +30,14 @@ fn private_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 async fn connect(dir: &Path, create: bool) -> Result<SqlitePool, sqlx::Error> {
-    let opts = SqliteConnectOptions::new().filename(dir.join("state.sqlite3"))
-        .create_if_missing(create).foreign_keys(true);
-    SqlitePoolOptions::new().max_connections(1).connect_with(opts).await
+    let opts = SqliteConnectOptions::new()
+        .filename(dir.join("state.sqlite3"))
+        .create_if_missing(create)
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
 }
 async fn legacy(dir: &Path, version: usize) -> TestResult {
     let pool = connect(dir, true).await?;
@@ -32,8 +45,12 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
     for migration in &MIGRATIONS[..version] {
         sqlx::raw_sql(migration).execute(&mut *tx).await?;
     }
-    sqlx::query("INSERT INTO setting VALUES(0,'global','language','es')").execute(&mut *tx).await?;
-    sqlx::raw_sql(&format!("PRAGMA user_version={version}")).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO setting VALUES(0,'global','language','es')")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(&format!("PRAGMA user_version={version}"))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     pool.close().await;
     Ok(())
@@ -43,12 +60,18 @@ async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
     for version in 1..12 {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
-        assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
+        assert!(
+            matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64)
+        );
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
         assert_eq!(db.status().await?.schema_version, 12);
-        assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
+        assert_eq!(
+            db.resolve_setting(&Scope::Global, SettingKey::Language)
+                .await?,
+            Some((Setting::Language(Language::Spanish), 0))
+        );
         db.close().await;
     }
     Ok(())
@@ -59,16 +82,24 @@ async fn late_migration_conflict_rolls_back_intermediate_schema_and_version() ->
     legacy(dir.path(), 1).await?;
     let pool = connect(dir.path(), false).await?;
     // Synthetic legacy extension collides with migration 10, after 2–9 ran.
-    sqlx::query("CREATE TABLE owner_preference(sentinel TEXT)").execute(&pool).await?;
-    sqlx::query("INSERT INTO owner_preference VALUES('keep')").execute(&pool).await?;
+    sqlx::query("CREATE TABLE owner_preference(sentinel TEXT)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO owner_preference VALUES('keep')")
+        .execute(&pool)
+        .await?;
     pool.close().await;
     assert!(Instance::upgrade(dir.path()).await.is_err());
     let pool = connect(dir.path(), false).await?;
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&pool)
+        .await?;
     assert_eq!(version, 1);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name IN ('product_preference','run_session','owner_preference_scope')").fetch_one(&pool).await?;
     assert_eq!(count, 0);
-    let sentinel: String = sqlx::query_scalar("SELECT sentinel FROM owner_preference").fetch_one(&pool).await?;
+    let sentinel: String = sqlx::query_scalar("SELECT sentinel FROM owner_preference")
+        .fetch_one(&pool)
+        .await?;
     assert_eq!(sentinel, "keep");
     pool.close().await;
     Ok(())
@@ -81,14 +112,19 @@ async fn equal_job_projection_with_different_legacy_history_is_not_clear() -> Te
     let b = private_dir()?;
     legacy(a.path(), 10).await?;
     let pool = connect(a.path(), false).await?;
-    sqlx::query("INSERT INTO maintenance_job VALUES('job','integrity_check','cancelled',100,110,NULL)")
-        .execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO maintenance_job VALUES('job','integrity_check','cancelled',100,110,NULL)",
+    )
+    .execute(&pool)
+    .await?;
     pool.close().await;
     Instance::upgrade(a.path()).await?;
     let mut current = Instance::open(a.path()).await?;
     let mut candidate = Instance::initialize(b.path()).await?;
     let owner = OwnerId::parse("alice")?;
-    for db in [&mut current, &mut candidate] { db.bind_local_owner(42, &owner).await?; }
+    for db in [&mut current, &mut candidate] {
+        db.bind_local_owner(42, &owner).await?;
+    }
     let job = JobId::parse("job")?;
     candidate.queue_check_job(&job, 100).await?;
     candidate.cancel_check_job(&job, 110).await?;
