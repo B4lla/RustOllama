@@ -88,3 +88,34 @@ async fn hard_kill_releases_lease_and_daemon_recovers_exactly_once() -> TestResu
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn foreground_daemon_bootstraps_empty_directory() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    assert!(!dir.path().join("state.sqlite3").exists());
+    let mut daemon = ChildGuard(Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg("serve").arg(dir.path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?);
+    let stdout = daemon.0.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let _ = send.send(io::BufReader::new(stdout).read_line(&mut line).map(|_| line));
+    });
+    let line = receive.recv_timeout(Duration::from_secs(15))??;
+    assert!(line.contains("ready (no IPC); recovered=0"), "unexpected readiness: {line}");
+    assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::Busy)));
+    daemon.0.kill()?;
+    daemon.0.wait()?;
+    reader.join().map_err(|_| io::Error::other("readiness reader failed"))?;
+    Instance::check(dir.path()).await?;
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
+    db.close().await;
+    Ok(())
+}

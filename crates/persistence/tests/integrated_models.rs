@@ -10,7 +10,7 @@ fn name(h:[u8;32])->String{h.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>
 async fn fixture()->std::result::Result<(tempfile::TempDir,Instance),Box<dyn Error>>{
     let dir=tempfile::tempdir()?;
     #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?;}
-    let mut db=Instance::initialize(dir.path()).await?;db.bind_local_owner(UID,&OwnerId::parse("alice")?).await?;Ok((dir,db))
+    let db=Instance::initialize(dir.path()).await?;db.bind_local_owner(UID,&OwnerId::parse("alice")?).await?;Ok((dir,db))
 }
 fn gguf()->Vec<u8>{let mut b=b"GGUF".to_vec();b.extend_from_slice(&3u32.to_le_bytes());b.extend_from_slice(&1u64.to_le_bytes());b.extend_from_slice(&0u64.to_le_bytes());b.push(0);b}
 fn model(data:&[u8])->GgufImportDraft{GgufImportDraft{model_id:"model".into(),expected_revision:0,weights_ref:"weights-1".into(),manifest_ref:"manifest-1".into(),weights:blob(data),metadata_budget:1024}}

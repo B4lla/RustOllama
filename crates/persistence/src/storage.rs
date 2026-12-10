@@ -48,6 +48,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0041_cas_quota_retention.sql"),
 ];
 pub(crate) const SCHEMA: i64 = MIGRATIONS.len() as i64;
+/// Latest schema supported by this binary. A newer store is never opened for writing.
+pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA;
 const DATABASE: &str = "state.sqlite3";
 
 /// The local directory must be private and trusted by the operator. File locking
@@ -472,6 +474,12 @@ pub struct Status {
     pub interrupted_count: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupState {
+    Created,
+    Existing,
+}
+
 pub struct Instance {
     // Drop the pool before releasing the process lease. Prefer explicit close().
     pub(crate) pool: SqlitePool,
@@ -481,7 +489,22 @@ pub struct Instance {
 impl Instance {
     /// Explicitly initialize a NEW database in a pre-existing private directory.
     pub async fn initialize(dir: &Path) -> Result<Self> {
+        Self::initialize_locked(dir, lease(dir)?).await
+    }
+
+    /// Bootstrap an empty, already-private data directory or open the
+    /// existing current store. The same exclusive lease covers detection
+    /// and publication. Never upgrades, repairs or replaces an existing DB.
+    pub async fn open_or_initialize(dir: &Path) -> Result<(Self, StartupState)> {
         let lease = lease(dir)?;
+        if validate_db_files(dir)? {
+            Ok((Self::open_locked(dir, lease).await?, StartupState::Existing))
+        } else {
+            Ok((Self::initialize_locked(dir, lease).await?, StartupState::Created))
+        }
+    }
+
+    async fn initialize_locked(dir: &Path, lease: Lease) -> Result<Self> {
         ensure_new_db(dir)?;
         if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
         let path = dir.join(DATABASE);
@@ -512,7 +535,9 @@ impl Instance {
     }
     /// Open an existing database; refuse unknown schema instead of migrating blindly.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let lease = lease(dir)?;
+        Self::open_locked(dir, lease(dir)?).await
+    }
+    async fn open_locked(dir: &Path, lease: Lease) -> Result<Self> {
         if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
         // Inspect schema in read-only mode first, so an unsupported version is not
         // converted to WAL before it is rejected.

@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] PR-01: bootstrap del daemon y migraciones de creación bajo una única exclusión; upgrade explícito y verificación del registro. Ver [primer arranque](docs/persistence-bootstrap.md).
+
 - [x] F01 recuperación exacta del check fijo: preview de solo lectura y confirmación de job/marcas/secuencia, transición atómica a unknown con recibo, sin replay. Documentado en `docs/evidence/f01-exact-recovery/closure.md`.
 - [ ] **Validación F01 de recuperación exacta:** SQL aislado 5/5; faltan tres pruebas Rust/CLI, Cargo.lock y matriz Windows/Linux. No cierra el scheduler de producto.
 

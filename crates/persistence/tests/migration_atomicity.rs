@@ -1,6 +1,6 @@
 use ai_persistence::{Instance, Language, Scope, Setting, SettingKey, StoreError};
 use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
-use std::{error::Error, path::Path};
+use std::{error::Error, fs, path::Path};
 
 const MIGRATIONS: [&str; 41] = [
     include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_product_policy.sql"),
@@ -67,16 +67,35 @@ async fn legacy(dir: &Path, version: usize) -> TestResult {
     pool.close().await;
     Ok(())
 }
+#[test]
+fn migration_files_match_the_registered_sequence() -> TestResult {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut files = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "sql"));
+    files.sort_unstable();
+    assert_eq!(files.len(), MIGRATIONS.len());
+    assert_eq!(i64::try_from(files.len())?, ai_persistence::CURRENT_SCHEMA_VERSION);
+    for (index, (file, registered)) in files.iter().zip(MIGRATIONS).enumerate() {
+        let expected = format!("{:04}_", index + 1);
+        assert!(file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&expected)));
+        assert_eq!(fs::read_to_string(file)?.replace("\r\n", "\n"), registered.replace("\r\n", "\n"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_legacy_version_upgrades_and_preserves_data() -> TestResult {
-    for version in 1..41 {
+    assert_eq!(i64::try_from(MIGRATIONS.len())?, ai_persistence::CURRENT_SCHEMA_VERSION);
+    for version in 1..MIGRATIONS.len() {
         let dir = private_dir()?;
         legacy(dir.path(), version).await?;
         assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(v)) if v == version as i64));
         Instance::upgrade(dir.path()).await?;
         Instance::check(dir.path()).await?;
         let db = Instance::open(dir.path()).await?;
-        assert_eq!(db.status().await?.schema_version, 41);
+        assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
         assert_eq!(db.resolve_setting(&Scope::Global, SettingKey::Language).await?, Some((Setting::Language(Language::Spanish), 0)));
         db.close().await;
     }

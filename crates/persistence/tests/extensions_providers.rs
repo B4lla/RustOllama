@@ -182,7 +182,7 @@ fn flat_skill_profile_and_schema_guards()->TestResult{
         "---\nname: build-check\ndescription: Test\n---\n",
     ]{assert!(parse_flat_skill_document(invalid).is_err());}
     assert!(validate_schema_document(r#"{"type":"object","properties":{"id":{"type":"string"}}}"#).is_ok());
-    assert!(validate_schema_document(r#"{"$ref":"#/$defs/item"}"#).is_ok());
+    assert!(validate_schema_document(r##"{"$ref":"#/$defs/item"}"##).is_ok());
     for invalid in [r#"[]"#,r#"{"type":"object","type":"string"}"#,r#"{"a":{"x":1,"x":2}}"#,r#"{"$ref":"https://example.invalid/schema"}"#,r#"{"$dynamicRef":5}"#,r#"{"$id":"https://example.invalid/"}"#,r#"{} {}"#]{
         assert!(validate_schema_document(invalid).is_err());
     }
@@ -260,7 +260,7 @@ fn argument_profile_rejects_unimplemented_constraints_and_changed_bytes()->TestR
     for args in [r#"{"id":"","items":[1]}"#,r#"{"id":"a","items":[]}"#,r#"{"id":"a","items":[4]}"#,r#"{"id":"a","items":[1.0]}"#,r#"{"id":"a","items":[1],"extra":true}"#,r#"{"id":"a","id":"b","items":[1]}"#,r#"{"id":"a"}"#]{
         assert!(validate_tool_arguments(schema,args).is_err());
     }
-    for schema in [r#"{"type":"object"}"#,r#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","pattern":"x"}}}"#,r#"{"type":"object","additionalProperties":false,"properties":{"x":{"$ref":"#/x"}}}"#,r#"{"type":"object","additionalProperties":false,"properties":{},"required":["x"]}"#]{
+    for schema in [r#"{"type":"object"}"#,r#"{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","pattern":"x"}}}"#,r##"{"type":"object","additionalProperties":false,"properties":{"x":{"$ref":"#/x"}}}"##,r#"{"type":"object","additionalProperties":false,"properties":{},"required":["x"]}"#]{
         assert!(validate_tool_arguments(schema,"{}").is_err());
     }
     Ok(())

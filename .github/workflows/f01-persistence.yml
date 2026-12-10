@@ -1,0 +1,34 @@
+name: F01 persistence and migrations
+on:
+  push:
+    branches:
+      - 'feat/f01-maintenance-queue-snapshot'
+    paths:
+      - '.github/workflows/f01-persistence.yml'
+      - 'Cargo.lock'
+      - 'crates/persistence/**'
+      - 'bins/ai-daemon/**'
+  pull_request:
+    paths:
+      - '.github/workflows/f01-persistence.yml'
+      - 'Cargo.lock'
+      - 'crates/persistence/**'
+      - 'bins/ai-daemon/**'
+permissions:
+  contents: read
+jobs:
+  storage:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked -p ai-persistence
+      - run: cargo +1.85.1 test --locked -p ai-daemon --test smoke --test crash_recovery
+      - run: cargo +1.85.1 build --locked -p ai-daemon

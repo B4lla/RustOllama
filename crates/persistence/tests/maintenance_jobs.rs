@@ -101,7 +101,7 @@ async fn explicit_v4_upgrade_preserves_existing_data() -> TestResult {
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(4))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 26);
+    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
     assert!(db.product_preferences().await?.autostart_requested);
     assert!(db.check_job_status(&JobId::parse("a")?).await?.is_none());
     db.close().await;
@@ -508,7 +508,7 @@ async fn exact_recovery_is_observational_then_fenced_and_never_replays() -> Test
 #[tokio::test]
 async fn exact_recovery_rolls_back_if_its_receipt_cannot_be_written() -> TestResult {
     let dir = private_dir()?;
-    let mut db = Instance::initialize(dir.path()).await?;
+    let db = Instance::initialize(dir.path()).await?;
     let job = JobId::parse("reviewed")?;
     db.queue_check_job(&job, 100).await?;
     db.close().await;

@@ -75,7 +75,7 @@ async fn v2_upgrade_preserves_preferences_and_requires_new_binding() -> TestResu
     assert!(matches!(Instance::open(dir.path()).await, Err(StoreError::UnsupportedSchema(2))));
     Instance::upgrade(dir.path()).await?;
     let db = Instance::open(dir.path()).await?;
-    assert_eq!(db.status().await?.schema_version, 12);
+    assert_eq!(db.status().await?.schema_version, ai_persistence::CURRENT_SCHEMA_VERSION);
     assert!(db.product_preferences().await?.autostart_requested);
     assert_eq!(db.local_owner_summary(42).await?, None);
     db.close().await;

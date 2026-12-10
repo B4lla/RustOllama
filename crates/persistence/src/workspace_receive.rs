@@ -323,7 +323,14 @@ impl Instance{
         self.verify_receive_manifest(uid,p,s,root,&st.manifest).await?;
         self.verify_reuse(uid,s,&st.manifest,&st.plan).await?;
         private_directory(&self.directory)?;
-        let directory=tempfile::Builder::new().prefix("snapshot-").tempdir_in(&self.directory)?;
+        let mut staging = tempfile::Builder::new();
+        staging.prefix("snapshot-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staging.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let directory = staging.tempdir_in(&self.directory)?;
         private_directory(directory.path())?;
         let by_hash:BTreeMap<_,_>=st.plan.blobs.iter().map(|b|(b.hash,b)).collect();
         let chunks:BTreeMap<_,_>=st.chunks.iter().map(|c|((c.ordinal,c.index),c)).collect();
@@ -333,8 +340,18 @@ impl Instance{
             // output paths are derived inside this newly owned directory.
             let destination=directory.path().join(&f.path);
             let parent=destination.parent().ok_or(StoreError::UnsafePath)?;
-            fs::create_dir_all(parent)?;
-            let mut out=OpenOptions::new().write(true).create_new(true).open(&destination)?;
+            let mut parents = fs::DirBuilder::new();
+            parents.recursive(true);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                parents.mode(0o700);
+                options.mode(0o600);
+            }
+            parents.create(parent)?;
+            let mut out = options.open(&destination)?;
             let b=by_hash.get(&f.sha256).ok_or(StoreError::Integrity)?;
             if b.reuse{
                 let source=file(&st.manifest,b.ordinal)?;

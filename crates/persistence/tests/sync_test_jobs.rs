@@ -372,6 +372,12 @@ async fn receive_chunks_resume_deduplicate_and_materialize_private_copies()->Tes
     std::fs::remove_file(&original)?;
     let copy=db.materialize_workspace_receive(UID,&p,&s,&root,limits,plan.digest,111).await?;
     assert_eq!(copy.file_count,4);assert_eq!(copy.snapshot,plan.snapshot);
+    #[cfg(unix)] {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        assert_eq!(fs::metadata(copy.path())?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(copy.path().join("dir"))?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(copy.path().join("a.rs"))?.permissions().mode() & 0o777, 0o600);
+    }
     assert_eq!(std::fs::read(copy.path().join("a.rs"))?,b"abcdefg");
     assert_eq!(std::fs::read(copy.path().join("dir/c.rs"))?,b"abcdefg");
     assert_eq!(std::fs::read(copy.path().join("dir/b.rs"))?,b"reuse");

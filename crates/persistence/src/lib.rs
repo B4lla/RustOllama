@@ -120,7 +120,7 @@ pub use test_lifecycle::{TestAttemptDraft,TestAttemptKey,TestStop,TestStopEviden
 pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{Instance, Status, restore_new};
+pub use storage::{CURRENT_SCHEMA_VERSION, Instance, StartupState, Status, restore_new};
 
 use std::{error::Error, fmt, io};
 

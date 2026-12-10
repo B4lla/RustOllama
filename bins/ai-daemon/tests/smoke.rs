@@ -15,7 +15,7 @@ fn offline_commands_create_backup_restore_and_refuse_overwrite() -> io::Result<(
     assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
     let out = Command::new(exe).arg("status").arg(a.path()).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema=26 wal=true runs=0 interrupted=0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("schema={} wal=true runs=0 interrupted=0", ai_persistence::CURRENT_SCHEMA_VERSION)));
     assert!(Command::new(exe).arg("check").arg(a.path()).output()?.status.success());
     assert!(!Command::new(exe).arg("check").arg(c.path()).output()?.status.success());
     let preflight = Command::new(exe).arg("lab-backup-preflight").arg(a.path()).output()?;
@@ -193,5 +193,31 @@ fn offline_restore_audit_rejects_stale_and_does_not_authorize() -> Result<(), Bo
     assert!(!stale.status.success());
     assert!(String::from_utf8(stale.stdout)?.contains("missing_terminal=1"));
     assert!(!Command::new(exe).arg("lab-audit-restore").arg(authority.path()).arg(authority.path()).output()?.status.success());
+    Ok(())
+}
+
+#[test]
+fn bootstrap_creates_once_then_preserves_the_store() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let exe = env!("CARGO_BIN_EXE_ai-daemon");
+    let command = |name| Command::new(exe).arg(name).arg(dir.path()).output();
+    assert!(!command("status")?.status.success());
+    assert!(!dir.path().join("state.sqlite3").exists());
+
+    for expected in ["created", "opened"] {
+        let out = command("bootstrap")?;
+        assert!(out.status.success(), "bootstrap failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("storage={expected} schema={}", ai_persistence::CURRENT_SCHEMA_VERSION)
+        );
+    }
+    assert!(!command("init")?.status.success());
+    assert!(command("check")?.status.success());
     Ok(())
 }

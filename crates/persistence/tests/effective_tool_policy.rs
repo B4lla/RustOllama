@@ -1,10 +1,10 @@
 use ai_domain::{ConversationId,CorrelationId,Origin,OwnerId,RunEvent,RunEventInput,RunId,RunState,SessionId,Version};
 use ai_persistence::*;
 use std::error::Error;
-type TestResult=Result<(),Box<dyn Error>>;
+type TestResult=std::result::Result<(),Box<dyn Error>>;
 const UID:u32=42;
 const HASH:[u8;32]=[7;32];
-async fn fixture()->Result<(tempfile::TempDir,Instance),Box<dyn Error>> {
+async fn fixture()->std::result::Result<(tempfile::TempDir,Instance),Box<dyn Error>> {
     let dir=tempfile::tempdir()?;
     #[cfg(unix)] { use std::{fs,os::unix::fs::PermissionsExt};fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700))?; }
     let mut db=Instance::initialize(dir.path()).await?;
@@ -18,7 +18,7 @@ async fn fixture()->Result<(tempfile::TempDir,Instance),Box<dyn Error>> {
     db.append_session_start(UID,&session,&RunEvent::new(RunEventInput{owner,run:RunId::parse("run")?,correlation:CorrelationId::parse("corr")?,version:Version::V1,sequence:1,created_ms:102,timestamp_ms:103,origin:Origin::Local,state:RunState::Queued})?).await?;
     Ok((dir,db))
 }
-fn intent(id:&str)->Result<ToolIntent,Box<dyn Error>> {
+fn intent(id:&str)->std::result::Result<ToolIntent,Box<dyn Error>> {
     Ok(ToolIntent{call_id:id.into(),run:RunId::parse("run")?,session:SessionId::parse("session")?,idempotency_key:format!("key-{id}"),tool_id:"tool".into(),
         action:ToolAction::Write,schema_hash:HASH,args_hash:HASH,target_hash:HASH,policy_hash:HASH,workspace_revision:None,account_epoch:None,created_ms:110,deadline_ms:200})
 }

@@ -112,6 +112,8 @@ No se garantiza que esta primera resolución compile: registrar cualquier error 
 
 ### Daemon local (Linux, desde raíz)
 
+El primer arranque crea la base en un directorio ya privado. Para probarlo sin dejar el daemon residente, usa [bootstrap de persistencia](docs/persistence-bootstrap.md). Una base anterior requiere `upgrade` explícito.
+
 ```sh
 mkdir -m 700 .local-data .local-backups .local-restore
 cargo run --locked -p ai-daemon -- init .local-data
