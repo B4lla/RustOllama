@@ -1,9 +1,13 @@
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 internal static class Program
 {
+    private const string PreviewScheme = "rustollama-preview";
+    private const string PreviewUrl = PreviewScheme + "://local/source";
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -92,7 +96,14 @@ internal static class Program
                 watchdog.Start();
                 try
                 {
-                    var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+                    var scheme = new CoreWebView2CustomSchemeRegistration(PreviewScheme) {
+                        HasAuthorityComponent = true,
+                        TreatAsSecure = false,
+                    };
+                    var envOptions = new CoreWebView2EnvironmentOptions(
+                        allowSingleSignOnUsingOSPrimaryAccount: false,
+                        customSchemeRegistrations: new List<CoreWebView2CustomSchemeRegistration> { scheme });
+                    var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile, options: envOptions);
                     if (form.IsDisposed) return;
                     if (!Path.TrimEndingDirectorySeparator(Path.GetFullPath(env.UserDataFolder))
                         .Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(profile)), StringComparison.OrdinalIgnoreCase))
@@ -108,23 +119,36 @@ internal static class Program
                         throw new InvalidOperationException("InPrivate profile not granted.");
 
                     stage = "navigation";
-                    Configure(core, env);
+                    Configure(core);
+                    byte[] document = Encoding.UTF8.GetBytes(html);
                     bool pending = true;
+                    bool served = false;
                     ulong? permittedId = null;
                     core.NavigationStarting += (_, e) =>
                     {
-                        if (pending && e.Uri == "about:blank" && !e.IsUserInitiated && !e.IsRedirected)
+                        if (pending && e.Uri == PreviewUrl && !e.IsRedirected)
                         {
                             pending = false;
                             permittedId = e.NavigationId;
                         }
                         else e.Cancel = true;
                     };
+                    core.WebResourceRequested += (_, e) =>
+                    {
+                        if (!served && permittedId.HasValue && e.Request.Uri == PreviewUrl
+                            && e.Request.Method == "GET" && e.ResourceContext == CoreWebView2WebResourceContext.Document)
+                        {
+                            served = true;
+                            e.Response = env.CreateWebResourceResponse(new MemoryStream(document, writable: false),
+                                200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: " + Frame.Policy);
+                        }
+                        else e.Response = env.CreateWebResourceResponse(new MemoryStream(), 403, "Blocked", "Content-Length: 0");
+                    };
                     core.NavigationCompleted += (_, e) =>
                     {
                         if (permittedId != e.NavigationId) return;
                         watchdog.Stop();
-                        rendered = e.IsSuccess && core.Source == "about:blank";
+                        rendered = e.IsSuccess && served && core.Source == PreviewUrl;
                         if (rendered && !smoke)
                         {
                             view.Visible = true;
@@ -136,7 +160,8 @@ internal static class Program
                             form.Close();
                         }
                     };
-                    core.NavigateToString(html);
+                    view.Visible = true;
+                    core.Navigate(PreviewUrl);
                 }
                 catch (Exception error)
                 {
@@ -163,7 +188,7 @@ internal static class Program
         return result;
     }
 
-    private static void Configure(CoreWebView2 core, CoreWebView2Environment env)
+    private static void Configure(CoreWebView2 core)
     {
         var s = core.Settings;
         s.IsScriptEnabled = false;
@@ -183,11 +208,7 @@ internal static class Program
         core.LaunchingExternalUriScheme += (_, e) => e.Cancel = true;
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All,
             CoreWebView2WebResourceRequestSourceKinds.All);
-        core.WebResourceRequested += (_, e) =>
-        {
-            if (e.Request.Uri == "about:blank") return; // Local in-memory document, no transport.
-            e.Response = env.CreateWebResourceResponse(new MemoryStream(), 403, "Blocked", "Content-Length: 0");
-        };
+
     }
 
     private static bool TidyProfile(string root, int pid)

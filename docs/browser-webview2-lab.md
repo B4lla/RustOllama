@@ -37,9 +37,10 @@ sistema ni habilitar variaciones `WEBVIEW2_*` para este prototipo.
 
 - Frame UTF-8 acotado y con propiedades exactas; markup creado por el host,
   con CSP restrictiva, nada del documento entra como HTML ejecutable.
-- [`NavigateToString`](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.webview2.core.corewebview2.navigatetostring)
-  autoriza sólo una navegación iniciada por el host, a `about:blank`.
-  [Ajustes WebView2](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.webview2.core.corewebview2settings):
+- Una [ruta virtual WebView2](https://learn.microsoft.com/microsoft-edge/webview2/concepts/working-with-local-content)
+  atiende en memoria una sola navegación iniciada por el host usando
+  `rustollama-preview://local/source`. No es HTTP ni un sitio resoluble por
+  DNS. [Ajustes WebView2](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.webview2.core.corewebview2settings):
   sin scripts, mensajes web, objetos del host, menús o herramientas de desarrollo.
 - Las peticiones de contenido se deniegan en el controlador; también se
   deniegan permisos, ventanas nuevas, descargas, frames y esquemas externos.
