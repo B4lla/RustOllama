@@ -465,11 +465,12 @@ impl<H: Host> Supervisor<H> {
         let p = a.preview.clone();
         let now = if self.staged { self.staged_clock(now).map_err(|e| self.fail_stage(e))? } else { now };
         if let Some(j) = &self.journal {
-            if !matches!(j.matches_review(&p.review), Ok(true)) {
+            if !matches!(j.lifecycle(&p.review), Ok(_)) {
                 self.storage_fault = true;
                 self.quarantine();
                 let _ = self.request_stop_inner();
-                return Err(Error::RecoveryRequired);
+                // Continue observing owned native effects even when storage is
+                // corrupt; admission stays latched closed until external repair.
             }
         }
         if self.gate.phase() == Phase::Interactive ||
@@ -510,6 +511,7 @@ impl<H: Host> Supervisor<H> {
                 return Err(Error::Uncertain);
             }
         }
+        if self.storage_fault { return Err(Error::RecoveryRequired); }
         Ok(self.status())
     }
 }

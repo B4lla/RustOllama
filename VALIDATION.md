@@ -64,3 +64,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 two-stage supervisor
 
 8 additional tests written (77 total incl. platform variants/fixtures), not executed. No production Platform. Ver docs/evidence/f14-claude-staged-supervisor/closure.md.
+
+
+### F14 native staged fixture bridge
+
+3 additional Windows opt-in tests written, not run; 80 cumulative functions including variants/ignored fixtures. No production provider backend. Ver docs/evidence/f14-claude-native-supervisor-bridge/closure.md.

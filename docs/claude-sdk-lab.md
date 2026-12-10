@@ -65,3 +65,6 @@ F14 Windows JOB_LIST fixture and durable resume receipts written; product launch
 
 
 F14 two-stage durable supervisor and host adapters written; no production native backend, input or real Claude launch. Ver docs/evidence/f14-claude-staged-supervisor/closure.md.
+
+
+F14 Windows fixture Platform now composed with durable staged supervisor; no real Claude or terminal release proof. Ver docs/evidence/f14-claude-native-supervisor-bridge/closure.md.

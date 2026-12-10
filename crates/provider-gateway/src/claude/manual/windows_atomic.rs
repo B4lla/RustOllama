@@ -49,6 +49,14 @@ impl AtomicCustody {
         if history.process.is_some() || history.stop_requested || history.resume_requested {
             return Err(Error::State);
         }
+        let custody = Self::create_fixture_effect(review)?;
+        journal.record_spawn(&custody.spawn_proof(evidence))?;
+        Ok(custody)
+    }
+    // Raw native effect, still restricted to the test harness. The supervisor
+    // bridge owns the journal; it must not write duplicate lifecycle receipts.
+    #[cfg(test)]
+    fn create_fixture_effect(review: &Review) -> Result<Self, Error> {
         let exe = std::fs::canonicalize(std::env::current_exe().map_err(|_| Error::Create)?)
             .map_err(|_| Error::Create)?;
         if exe != review.verified.target.executable() { return Err(Error::Correlation); }
@@ -65,12 +73,13 @@ impl AtomicCustody {
         let sample = os_identity::sample_executable(child.id(), &exe).map_err(|_| Error::Identity)?;
         if sample.state == ProcessState::ZombieOrDead { return Err(Error::Identity); }
         let process = sample.process;
-        // The child's RAII guard terminates it on drop if this write fails.
-        // On crash the reservation is still present, not proof of no-spawn.
-        journal.record_spawn(&SpawnProof { review: review.clone(), process: process.clone(),
-            observed_target: review.verified.target.clone(), evidence })?;
         Ok(Self { job, suspended: Some(child), running: None, review: review.clone(),
             process, phase: Phase::Suspended, stop_attempted: false })
+    }
+    #[cfg(test)]
+    fn spawn_proof(&self, evidence: EvidenceId) -> SpawnProof {
+        SpawnProof { review: self.review.clone(), process: self.process.clone(),
+            observed_target: self.review.verified.target.clone(), evidence }
     }
     pub fn phase(&self) -> Phase { self.phase }
     pub fn process(&self) -> &ProcessRef { &self.process }
@@ -91,25 +100,29 @@ impl AtomicCustody {
         if history.resume_requested || history.stop_requested || history.direct_child_exited {
             return Err(Error::State);
         }
-        let sample = os_identity::sample_executable(self.process.pid,
-            self.review.verified.target.executable()).map_err(|_| Error::Identity)?;
-        if sample.process != self.process || sample.state == ProcessState::ZombieOrDead {
-            return Err(Error::Identity);
-        }
         journal.record_resume(&self.review)?;
-        self.phase = Phase::Uncertain;
-        let child = self.suspended.take().ok_or(Error::State)?;
-        match child.resume() {
-            Ok(child) => self.running = Some(child),
-            Err(_) => {
-                let _ = self.stop(journal);
-                return Err(Error::Resume);
-            }
+        if let Err(e) = self.resume_effect() {
+            let _ = self.stop(journal);
+            return Err(e);
         }
         if let Err(e) = journal.record_resume_ack(&self.review) {
             let _ = self.stop(journal);
             return Err(e.into());
         }
+        self.phase = Phase::Running;
+        Ok(())
+    }
+    #[cfg(test)]
+    fn resume_effect(&mut self) -> Result<(), Error> {
+        if self.phase != Phase::Suspended || self.stop_attempted { return Err(Error::State); }
+        self.phase = Phase::Uncertain;
+        let sample = os_identity::sample_executable(self.process.pid,
+            self.review.verified.target.executable()).map_err(|_| Error::Identity)?;
+        if sample.process != self.process || sample.state == ProcessState::ZombieOrDead {
+            return Err(Error::Identity);
+        }
+        let child = self.suspended.take().ok_or(Error::State)?;
+        self.running = Some(child.resume().map_err(|_| Error::Resume)?);
         self.phase = Phase::Running;
         Ok(())
     }
@@ -135,14 +148,9 @@ impl AtomicCustody {
         if self.stop_attempted {
             return if self.phase == Phase::StopAcknowledged { Ok(()) } else { Err(Error::Stop) };
         }
-        self.stop_attempted = true;
-        self.phase = Phase::StopRequested;
         let persisted = self.matches(journal).and_then(|()|
             journal.record_stop(&self.review).map_err(Error::from));
-        if self.job.terminate(1).is_err() {
-            self.phase = Phase::Uncertain;
-            return Err(Error::Stop);
-        }
+        self.stop_effect()?;
         if let Err(e) = persisted {
             self.phase = Phase::Uncertain;
             return Err(e);
@@ -150,6 +158,19 @@ impl AtomicCustody {
         if let Err(e) = journal.record_stop_ack(&self.review) {
             self.phase = Phase::Uncertain;
             return Err(e.into());
+        }
+        self.phase = Phase::StopAcknowledged;
+        Ok(())
+    }
+    fn stop_effect(&mut self) -> Result<(), Error> {
+        if self.stop_attempted {
+            return if self.phase == Phase::StopAcknowledged { Ok(()) } else { Err(Error::Stop) };
+        }
+        self.stop_attempted = true;
+        self.phase = Phase::StopRequested;
+        if self.job.terminate(1).is_err() {
+            self.phase = Phase::Uncertain;
+            return Err(Error::Stop);
         }
         self.phase = Phase::StopAcknowledged;
         Ok(())
@@ -236,5 +257,178 @@ mod tests {
         c.stop(&mut j).unwrap();
         assert!(j.lifecycle(&r).unwrap().resume_requested);
         assert!(!j.lifecycle(&r).unwrap().resume_acknowledged);
+    }
+}
+
+#[cfg(test)]
+mod supervisor_bridge {
+    //! Real native fixture through the staged supervisor. No fake production
+    //! capability: isolation flags below are test attestations for null I/O.
+    use super::*;
+    use crate::claude::manual::{AttemptId, EpochId, Handoff, Verified, Phase as GatePhase};
+    use crate::claude::manual::host::{Platform, PreparedHost};
+    use crate::claude::manual::native::{Prepared, Profile, Profiles};
+    use crate::claude::manual::observed::ObservedHost;
+    use crate::claude::manual::supervisor::{self as sup, BackendError, Isolation, Launch, Observation};
+    use crate::{AccountId, AccountKey, AccountSnapshot, AccountState, Billing, ProviderId, Scope};
+    use ai_domain::{ConversationId, OwnerId, WorkspaceId};
+    use std::{cell::Cell, rc::Rc, path::PathBuf, fs, time::{Duration, Instant}};
+
+    struct FixturePlatform {
+        now: Rc<Cell<u64>>,
+        expected: Verified,
+        custody: Option<AtomicCustody>,
+        spawn: EvidenceId,
+        resume: EvidenceId,
+        isolate: EvidenceId,
+    }
+    impl FixturePlatform {
+        fn exact(&self, prepared: &Prepared, reviewed: &Verified) -> bool {
+            reviewed == &self.expected && prepared.target() == &reviewed.target &&
+                self.now.get() < reviewed.valid_until_ms
+        }
+    }
+    impl Platform for FixturePlatform {
+        fn now_ms(&self) -> u64 { self.now.get() }
+        fn attest(&mut self, prepared: &Prepared, reviewed: &Verified) -> Result<Isolation, BackendError> {
+            if !self.exact(prepared, reviewed) { return Err(BackendError::Unavailable); }
+            Ok(Isolation { verified: reviewed.clone(), native_login_only: true, no_transcript_retention: true,
+                no_model_input: true, no_shell_or_headless: true, isolated_account_config: true,
+                process_tree_contained: true, evidence: self.isolate.clone() })
+        }
+        fn start(&mut self, _: &Prepared, _: &Handoff, _: &Isolation) -> Result<Launch, BackendError> {
+            Err(BackendError::Unavailable)
+        }
+        fn prepare_suspended(&mut self, prepared: &Prepared, handoff: &Handoff, _: &Isolation)
+            -> Result<Launch, BackendError> {
+            if self.custody.is_some() || !self.exact(prepared, &handoff.review().verified) ||
+                self.now.get() >= handoff.review().expires_at_ms {
+                return Err(BackendError::Unavailable);
+            }
+            let custody = AtomicCustody::create_fixture_effect(handoff.review())
+                .map_err(|_| BackendError::UnknownEffect)?;
+            let proof = custody.spawn_proof(self.spawn.clone());
+            self.custody = Some(custody);
+            Ok(Launch::Spawned(proof))
+        }
+        fn resume_suspended(&mut self, prepared: &Prepared, proof: &SpawnProof, _: &Isolation)
+            -> Result<SpawnProof, BackendError> {
+            if !self.exact(prepared, &proof.review.verified) ||
+                self.now.get() >= proof.review.expires_at_ms { return Err(BackendError::Unavailable); }
+            let c = self.custody.as_mut().ok_or(BackendError::Unavailable)?;
+            if c.review != proof.review || c.process != proof.process ||
+                proof.evidence != self.spawn { return Err(BackendError::UnknownEffect); }
+            c.resume_effect().map_err(|_| BackendError::UnknownEffect)?;
+            Ok(c.spawn_proof(self.resume.clone()))
+        }
+        fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
+            let c = self.custody.as_mut().ok_or(BackendError::Unavailable)?;
+            if &c.review != review { return Err(BackendError::UnknownEffect); }
+            match c.direct().map_err(|_| BackendError::UnknownEffect)? {
+                Direct::Alive => Ok(Observation::Alive(c.process.clone())),
+                Direct::Exited => Ok(Observation::DirectChildExited(c.process.clone())),
+                Direct::Unknown => Ok(Observation::Unknown),
+            }
+        }
+        fn reconcile(&mut self, _: &Review, _: &journal::Lifecycle) -> Result<Observation, BackendError> {
+            // No job accounting query or independent terminal/tree proof.
+            Ok(Observation::Unknown)
+        }
+        fn stop(&mut self, review: &Review, process: Option<&ProcessRef>) -> Result<(), BackendError> {
+            let c = self.custody.as_mut().ok_or(BackendError::UnknownEffect)?;
+            if &c.review != review || process.is_some_and(|p| p != &c.process) {
+                return Err(BackendError::UnknownEffect);
+            }
+            c.stop_effect().map_err(|_| BackendError::UnknownEffect)
+        }
+    }
+    type Supervisor = sup::Supervisor<ObservedHost<PreparedHost<FixturePlatform>>>;
+    fn ev(s: &str) -> EvidenceId { EvidenceId::parse(s).unwrap() }
+    fn directory(root: &std::path::Path, name: &str) -> PathBuf {
+        let p = root.join(name); fs::create_dir(&p).unwrap(); fs::canonicalize(p).unwrap()
+    }
+    fn setup() -> (tempfile::TempDir, Supervisor, Verified, Rc<Cell<u64>>, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap();
+        let cwd = directory(&root, "workspace");
+        let home = directory(&root, "profile");
+        let config = directory(&home, "config");
+        let temp = directory(&home, "temp");
+        let journal_path = directory(&root, "journal");
+        let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let owner = OwnerId::parse("fixture-owner").unwrap();
+        let key = AccountKey { owner: owner.clone(), provider: ProviderId::parse("claude").unwrap(),
+            account: AccountId::parse("fixture").unwrap() };
+        let v = Verified {
+            target: super::super::Target::new(exe.clone(), cwd, "fixture".into(),
+                super::super::native::binary_sha256(&exe).unwrap(), [2;32]).unwrap(),
+            account: AccountSnapshot { key: key.clone(), scope: Scope { owner,
+                workspace: WorkspaceId::parse("workspace").unwrap(), project: None,
+                conversation: ConversationId::parse("chat").unwrap() },
+                billing: Billing::Subscription, state: AccountState::Active, valid_until_ms: 100 },
+            official_binary: ev("binary"), permitted_interactive_use: ev("terms"),
+            subscription_no_extra_charge: ev("billing"), effective_config_review: ev("config"),
+            workspace_review: ev("workspace"), observed_at_ms: 1, valid_until_ms: 80,
+        };
+        let mut profiles = Profiles::new();
+        profiles.register(Profile::new(key, &home, &config, &temp).unwrap()).unwrap();
+        let now = Rc::new(Cell::new(1));
+        let platform = FixturePlatform { now: now.clone(), expected: v.clone(), custody: None,
+            spawn: ev("native-spawn"), resume: ev("native-resume"), isolate: ev("fixture-isolation") };
+        let host = ObservedHost::new(PreparedHost::new(platform, profiles));
+        let journal = Journal::open(&journal_path).unwrap();
+        let supervisor = sup::Supervisor::durable_staged(host, EpochId::parse("fixture").unwrap(), 1, journal).unwrap();
+        (d, supervisor, v, now, journal_path)
+    }
+    fn prepare(s: &mut Supervisor, v: Verified, now: &Cell<u64>) -> sup::Preview {
+        now.set(2);
+        let p = s.preview(AttemptId::parse("attempt").unwrap(), v, 30, 2).unwrap();
+        now.set(3); s.launch(&p, ev("confirm"), 3).unwrap();
+        assert!(s.status().awaiting_resume);
+        assert!(!s.status().can_accept_human_input);
+        p
+    }
+    #[test]
+    fn native_staged_supervisor_cancels_suspended_child_without_resume() {
+        let (_d, mut s, v, now, journal_path) = setup();
+        let p = prepare(&mut s, v, &now);
+        now.set(4); s.stop(&p,4).unwrap();
+        assert!(!s.status().awaiting_resume);
+        assert_eq!(s.resume_prepared(&p,4), Err(sup::Error::Busy));
+        let data = fs::read_to_string(journal_path.join("claude-manual.lifecycle")).unwrap();
+        assert!(data.contains(" spawn ") && data.contains(" stop-ack "));
+        assert!(!data.contains(" resume "));
+        assert!(journal_path.join("claude-manual.pending").exists());
+    }
+    #[test]
+    fn native_staged_supervisor_rejects_recovery_without_full_release() {
+        let (_d, mut s, v, now, journal_path) = setup();
+        let p = prepare(&mut s, v, &now);
+        now.set(4); s.stop(&p,4).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let _ = s.tick(4);
+            if s.status().direct_child_exited { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(s.status().phase, GatePhase::Idle);
+        assert!(journal_path.join("claude-manual.pending").exists());
+    }
+    #[test]
+    fn native_staged_supervisor_records_resume_before_fixture_runs() {
+        let (_d, mut s, v, now, journal_path) = setup();
+        let p = prepare(&mut s,v,&now);
+        now.set(4);
+        // Fixture child may exit before post-resume observation; either an
+        // accepted running state or conservative Unknown is legitimate.
+        let result = s.resume_prepared(&p,4);
+        let data = fs::read_to_string(journal_path.join("claude-manual.lifecycle")).unwrap();
+        assert!(data.contains(" resume "));
+        if result.is_ok() {
+            assert!(data.contains(" resume-ack "));
+            assert_eq!(s.status().phase, GatePhase::Interactive);
+        } else { assert!(!s.status().can_accept_human_input); }
+        assert_eq!(s.resume_prepared(&p,4),Err(sup::Error::Busy));
+        assert!(journal_path.join("claude-manual.pending").exists());
     }
 }

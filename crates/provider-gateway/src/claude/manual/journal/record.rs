@@ -55,7 +55,7 @@ impl Wire {
         fn id<K>(s: &str) -> Result<ai_domain::Id<K>, Error> {
             ai_domain::Id::parse(s).map_err(|_| Error::Corrupt)
         }
-        let owner = id(&self.owner)?;
+        let owner: ai_domain::OwnerId = id(&self.owner)?;
         let account = AccountSnapshot {
             key: AccountKey { owner: owner.clone(), provider: id(&self.provider)?, account: id(&self.account)? },
             scope: Scope { owner, workspace: id(&self.workspace)?,
