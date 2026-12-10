@@ -325,9 +325,7 @@ impl Pool {
             let other = w.review.binding.selection();
             (review.binding.billing() == Billing::Subscription && other.account == selection.account)
                 || other.scope == selection.scope
-        }) || self.retired.values().any(|r| r.reconciliation.is_none()
-            && ((review.binding.billing() == Billing::Subscription && r.account == selection.account)
-                || r.thread.binding().selection().scope == selection.scope)) {
+        }) {
             return Err(Error::State);
         }
         if self.workers.len() >= self.limits.workers { return Err(Error::Limit); }

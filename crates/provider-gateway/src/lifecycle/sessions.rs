@@ -57,19 +57,31 @@ pub struct ResumeReview{
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ChatView{
-    pub current:Segment,pub visible:bool,pub awaiting_context:bool,
+    pub current:Segment,pub visible:bool,pub awaiting_context:bool,pub awaiting_checkpoint:bool,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct PendingRun{pub segment:Segment,pub run:RunId,pub worker:WorkerId}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Checkpoint{
+    pub pending:PendingRun,pub history:Digest,pub workspace_revision:Digest,pub native:Option<NativeRef>,
+    pub terminal_evidence:EvidenceId,pub evidence:EvidenceId,pub history_verified:bool,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Recovery{
+    pub pending:PendingRun,pub history:Digest,pub workspace_revision:Digest,pub evidence:EvidenceId,
+    pub confirmed:bool,pub authoritative_history_verified:bool,
 }
 struct Chat{current:Segment,visible:bool}
 pub struct Book{
     epoch:Digest,now:u64,chats:BTreeMap<(String,String,String,String),Chat>,
     segments:BTreeMap<String,Segment>,pending:BTreeMap<String,Transfer>,
-    native:BTreeMap<String,NativeRef>,evidence:BTreeSet<String>,
+    native:BTreeMap<String,NativeRef>,runs:BTreeMap<String,PendingRun>,evidence:BTreeSet<String>,
 }
 impl Book{
     pub fn new(epoch:Digest,now:u64)->Result<Self,Error>{
         if !nonzero(epoch){return Err(Error::Invalid);}
         Ok(Self{epoch,now,chats:BTreeMap::new(),segments:BTreeMap::new(),pending:BTreeMap::new(),
-            native:BTreeMap::new(),evidence:BTreeSet::new()})
+            native:BTreeMap::new(),runs:BTreeMap::new(),evidence:BTreeSet::new()})
     }
     fn clock(&mut self,p:&mut Pool,now:u64)->Result<(),Error>{
         if p.epoch!=self.epoch{return Err(Error::Stale);}
@@ -112,7 +124,8 @@ impl Book{
     }
     pub fn view(&self,scope:&Scope)->Option<ChatView>{
         let c=self.chats.get(&key(scope))?;
-        Some(ChatView{current:c.current.clone(),visible:c.visible,awaiting_context:self.pending.contains_key(c.current.thread.id().as_str())})
+        Some(ChatView{current:c.current.clone(),visible:c.visible,awaiting_context:self.pending.contains_key(c.current.thread.id().as_str()),
+            awaiting_checkpoint:self.runs.contains_key(c.current.thread.id().as_str())})
     }
     /// Explicit segment change. Source history remains immutable and is
     /// not implicitly sent to the destination. Move is a new segment in
@@ -121,6 +134,7 @@ impl Book{
         self.clock(p,now)?;self.fresh(&r.evidence)?;
         if !r.confirmed||now>=r.expires_ms||r.expires_ms-now>MAX_TTL{return Err(Error::Denied);}
         if !self.current(&r.source)||self.pending.contains_key(r.source.thread.id().as_str())
+            ||self.runs.contains_key(r.source.thread.id().as_str())
             ||!Self::quiet(p,Self::scope(&r.source)){return Err(Error::State);}
         self.available(&r.target)?;
         let src=Self::scope(&r.source);let dst=Self::scope(&r.target);
@@ -176,15 +190,17 @@ impl Book{
     }
     /// Bind host-observed native session only to its exact running worker.
     /// No native ID string or account secret is retained.
-    pub fn bind_native(&mut self,p:&mut Pool,now:u64,s:&Segment,worker:WorkerId,n:NativeRef)->Result<(),Error>{
+    pub fn bind_native(&mut self,p:&mut Pool,now:u64,s:&Segment,lease:&super::Lease,n:NativeRef)->Result<(),Error>{
         self.clock(p,now)?;self.fresh(&n.evidence)?;
         if !self.current(s)||&n.thread!=s.thread.id()||n.history!=s.history
             ||![n.native,n.profile,n.identity,n.checkpoint].into_iter().all(nonzero){return Err(Error::Stale);}
-        let w=p.worker(worker)?;
-        if w.thread!=s.thread||!matches!(w.state,State::Running(_))||w.uncertain
+        let pending=self.runs.get(s.thread.id().as_str()).ok_or(Error::State)?;
+        if pending.worker!=lease.worker||pending.run!=lease.run||&pending.segment!=s{return Err(Error::Stale);}
+        let w=p.worker(lease.worker)?;
+        if w.thread!=s.thread||!matches!(&w.state,State::Running(current) if current==lease)||w.uncertain
             ||w.review.profile_root!=n.profile||w.review.native_identity!=n.identity{return Err(Error::Isolation);}
         if self.native.values().any(|old|old.thread!=n.thread&&old.native==n.native){return Err(Error::Isolation);}
-        if self.native.get(n.thread.as_str()).is_some_and(|old|old.native!=n.native||old.profile!=n.profile||old.identity!=n.identity){
+        if self.native.contains_key(n.thread.as_str()){
             return Err(Error::Isolation);
         }
         self.remember(n.evidence.clone());self.native.insert(n.thread.as_str().into(),n);Ok(())
@@ -196,6 +212,7 @@ impl Book{
         self.clock(p,now)?;
         if !self.current(s)||self.pending.contains_key(s.thread.id().as_str())||review.policy_revision!=s.policy_revision
             ||&review.binding!=s.thread.binding(){return Err(Error::Stale);}
+        if self.runs.contains_key(s.thread.id().as_str()){return Err(Error::State);}
         match (self.native.get(s.thread.id().as_str()),&resume){
             (Some(n),Some(r))=>{
                 self.fresh(&r.evidence)?;
@@ -213,8 +230,60 @@ impl Book{
             },
             _=>return Err(Error::Stale),
         }
-        let admission=p.admit(now,run,s.thread.clone(),review,account,negotiated,confirmed)?;
+        let admission=p.admit(now,run.clone(),s.thread.clone(),review,account,negotiated,confirmed)?;
+        let worker=match &admission{Admission::Start(s)=>s.worker,Admission::Reuse(l)=>l.worker};
+        self.runs.insert(s.thread.id().as_str().into(),PendingRun{segment:s.clone(),run,worker});
         if let Some(r)=resume{self.remember(r.evidence);}
         Ok(admission)
+    }
+    pub fn pending_run(&self,thread:&ThreadId)->Option<&PendingRun>{self.runs.get(thread.as_str())}
+    fn update_history(&mut self,pending:&PendingRun,history:Digest,revision:Digest)->Result<Segment,Error>{
+        let mut next=pending.segment.clone();next.history=history;next.workspace_revision=revision;
+        self.chats.get_mut(&key(Self::scope(&next))).ok_or(Error::State)?.current=next.clone();
+        self.segments.insert(next.thread.id().as_str().into(),next.clone());
+        self.runs.remove(next.thread.id().as_str());Ok(next)
+    }
+    /// After Pool has positively observed a clean terminal run, commit
+    /// the exact authoritative history/checkpoint. Never use an old
+    /// checkpoint for another run, even if the worker has become idle.
+    pub fn checkpoint(&mut self,p:&mut Pool,now:u64,r:Checkpoint)->Result<Segment,Error>{
+        self.clock(p,now)?;self.fresh(&r.evidence)?;
+        let s=&r.pending.segment;
+        if !self.current(s)||self.runs.get(s.thread.id().as_str())!=Some(&r.pending){return Err(Error::Stale);}
+        let w=p.worker(r.pending.worker)?;
+        if w.thread!=s.thread||w.last_run!=r.pending.run||w.uncertain||!matches!(w.state,State::Idle{..})
+            ||w.last_evidence.as_ref()!=Some(&r.terminal_evidence){return Err(Error::State);}
+        if !r.history_verified||!nonzero(r.history)||!nonzero(r.workspace_revision)||r.evidence==r.terminal_evidence{
+            return Err(Error::Evidence);
+        }
+        match (&r.native,self.native.get(s.thread.id().as_str())){
+            (Some(n),Some(old))=>{
+                self.fresh(&n.evidence)?;
+                if n.thread!=old.thread||n.native!=old.native||n.profile!=old.profile||n.identity!=old.identity
+                    ||n.history!=r.history||!nonzero(n.checkpoint)||n.evidence==r.evidence||n.evidence==r.terminal_evidence{
+                    return Err(Error::Evidence);
+                }
+                // A changed history must have a different checkpoint.
+                if r.history!=s.history&&n.checkpoint==old.checkpoint{return Err(Error::Stale);}
+            },
+            (None,None) if s.thread.binding().billing()==Billing::Local=>{},
+            _=>return Err(Error::State),
+        }
+        let next=self.update_history(&r.pending,r.history,r.workspace_revision)?;
+        if let Some(n)=r.native{self.remember(n.evidence.clone());self.native.insert(n.thread.as_str().into(),n);}
+        self.remember(r.evidence);Ok(next)
+    }
+    /// Explicit recovery after actual exit and any Pool reconciliation.
+    /// The host verifies authoritative history independently. Retire the
+    /// native mapping; only a new segment can resume provider activity.
+    /// No success attribution or replay of the uncertain run.
+    pub fn recover(&mut self,p:&mut Pool,now:u64,r:Recovery)->Result<Segment,Error>{
+        self.clock(p,now)?;self.fresh(&r.evidence)?;
+        let s=&r.pending.segment;
+        if !self.current(s)||self.runs.get(s.thread.id().as_str())!=Some(&r.pending){return Err(Error::Stale);}
+        if !r.confirmed||!r.authoritative_history_verified||!nonzero(r.history)||!nonzero(r.workspace_revision)
+            ||!Self::quiet(p,Self::scope(s)){return Err(Error::Denied);}
+        let next=self.update_history(&r.pending,r.history,r.workspace_revision)?;
+        self.native.remove(s.thread.id().as_str());self.remember(r.evidence);Ok(next)
     }
 }

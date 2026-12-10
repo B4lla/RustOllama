@@ -132,9 +132,13 @@ fn native_resume_binds_verified_profile_identity_history_and_ownership(){
     let lease=ready(&mut p,2,&st,&f);
     let n=s::NativeRef{thread:s.thread.id().clone(),native:[20;32],profile:f.1.profile_root,identity:f.1.native_identity,
         checkpoint:[21;32],history:s.history,evidence:ev("native")};
-    b.bind_native(&mut p,2,&s,st.worker,n.clone()).unwrap();
+    b.bind_native(&mut p,2,&s,&lease,n.clone()).unwrap();
     p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
-    assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::Stale));
+    assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::State));
+    let pending=b.pending_run(s.thread.id()).unwrap().clone();
+    let mut n=n;n.history=[22;32];n.checkpoint=[23;32];n.evidence=ev("native-new");
+    let s=b.checkpoint(&mut p,4,s::Checkpoint{pending,history:n.history,workspace_revision:[9;32],native:Some(n.clone()),
+        terminal_evidence:ev("obs-2"),evidence:ev("checkpoint"),history_verified:true}).unwrap();
     let mut r=s::ResumeReview{segment:s.clone(),native:n,evidence:ev("resume"),expires_ms:20,
         official_ownership_verified:false,no_unresolved_effects:true,confirmed:true};
     assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,Some(r.clone()),true),Err(l::Error::Denied));
@@ -147,4 +151,54 @@ fn missing_native_mapping_never_silently_reopens_session(){
     let l::Admission::Start(st)=b.admit(&mut p,1,&s,run("r1"),f.1.clone(),&f.2,&f.3,None,true).unwrap()else{panic!("start")};
     let lease=ready(&mut p,2,&st,&f);p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
     assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::State));
+}
+
+#[test]
+fn checkpoint_requires_exact_idle_run_and_new_native_checkpoint(){
+    let f=fixture();let mut p=pool();let (mut b,seg)=book(&mut p,&f);
+    let l::Admission::Start(st)=b.admit(&mut p,1,&seg,run("r1"),f.1.clone(),&f.2,&f.3,None,true).unwrap()else{panic!("start")};
+    let lease=ready(&mut p,2,&st,&f);
+    let n=s::NativeRef{thread:seg.thread.id().clone(),native:[20;32],profile:f.1.profile_root,identity:f.1.native_identity,
+        checkpoint:[21;32],history:seg.history,evidence:ev("native")};
+    b.bind_native(&mut p,2,&seg,&lease,n.clone()).unwrap();
+    let pending=b.pending_run(seg.thread.id()).unwrap().clone();
+    let mut next=n.clone();next.history=[22;32];next.evidence=ev("native-new");
+    let mut cp=s::Checkpoint{pending,history:next.history,workspace_revision:[9;32],native:Some(next.clone()),
+        terminal_evidence:ev("obs-2"),evidence:ev("checkpoint"),history_verified:true};
+    assert_eq!(b.checkpoint(&mut p,2,cp.clone()),Err(l::Error::State));
+    p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
+    assert_eq!(b.checkpoint(&mut p,3,cp.clone()),Err(l::Error::Stale));
+    next.checkpoint=[23;32];cp.native=Some(next);
+    let updated=b.checkpoint(&mut p,3,cp.clone()).unwrap();assert_eq!(updated.history,[22;32]);
+    assert!(b.checkpoint(&mut p,3,cp).is_err());assert!(!b.view(&f.2.scope).unwrap().awaiting_checkpoint);
+}
+#[test]
+fn unresolved_run_prevents_handoff_and_recovery_until_cleanup(){
+    let f=fixture();let mut p=pool();let (mut b,seg)=book(&mut p,&f);
+    let l::Admission::Start(st)=b.admit(&mut p,1,&seg,run("r1"),f.1.clone(),&f.2,&f.3,None,true).unwrap()else{panic!("start")};
+    ready(&mut p,2,&st,&f);p.disconnect(3,st.worker).unwrap();
+    let pending=b.pending_run(seg.thread.id()).unwrap().clone();
+    let r=s::Recovery{pending,history:[24;32],workspace_revision:[9;32],evidence:ev("recovery"),confirmed:true,authoritative_history_verified:true};
+    release(&mut p,4,st.worker);
+    assert_eq!(b.recover(&mut p,4,r.clone()),Err(l::Error::Denied));
+    p.reconcile(l::Reconcile{worker:st.worker,run:run("r1"),evidence:ev("reconciled"),effects_resolved:true},true).unwrap();
+    let g=inputs("b","chat","target",Billing::Subscription,7,8);
+    let dst=target(&g,&seg,2);
+    assert_eq!(b.handoff(&mut p,5,handoff(&seg,&dst,s::Kind::Switch)),Err(l::Error::State));
+    let updated=b.recover(&mut p,5,r).unwrap();
+    assert_eq!(b.admit(&mut p,5,&updated,run("retry"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::State));
+    let dst=target(&g,&updated,2);
+    assert_eq!(b.handoff(&mut p,6,handoff(&updated,&dst,s::Kind::Switch)),Ok(None));
+}
+#[test]
+fn fork_requires_explicit_cross_project_review(){
+    let f=fixture();let mut p=pool();let (mut b,seg)=book(&mut p,&f);
+    let mut g=inputs("b","fork","fork-thread",Billing::Subscription,7,8);
+    let mut selection=g.1.binding.selection().clone();selection.scope.project=Some(ProjectId::parse("different").unwrap());
+    g.2.scope=selection.scope.clone();
+    g.1.binding=Binding::admit(selection,&g.2,&g.3,0).unwrap();
+    let dst=target(&g,&seg,1);let mut r=handoff(&seg,&dst,s::Kind::Fork);
+    assert_eq!(b.handoff(&mut p,1,r.clone()),Err(l::Error::Denied));
+    r.cross_project_confirmed=true;b.handoff(&mut p,1,r).unwrap();
+    assert!(b.view(&f.2.scope).is_some());assert!(b.view(&g.2.scope).is_some());
 }
