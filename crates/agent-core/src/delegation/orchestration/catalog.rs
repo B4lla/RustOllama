@@ -270,7 +270,7 @@ fn read_only(tools: &BTreeSet<ToolKind>) -> bool {
         .all(|tool| matches!(tool, ToolKind::Read | ToolKind::Search))
 }
 
-fn scope_digest(scope: &Scope) -> Result<Digest, Error> {
+pub(super) fn scope_digest(scope: &Scope) -> Result<Digest, Error> {
     let project = scope.project.as_ref().ok_or(DagError::Scope)?;
     let conversation = scope.conversation.as_ref().ok_or(DagError::Scope)?;
     let mut sha = Sha256::new();

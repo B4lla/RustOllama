@@ -199,3 +199,142 @@ fn catalog_refuses_unsafe_targets_and_preserves_cooperative_concurrency() -> Tes
     assert_eq!(show(dir)?["revision"], 1);
     Ok(())
 }
+
+fn host_scope() -> Result<ai_tool_broker::Scope, Box<dyn Error>> {
+    use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
+    Ok(ai_tool_broker::Scope {
+        owner: OwnerId::parse("owner")?,
+        workspace: WorkspaceId::parse("workspace")?,
+        project: Some(ProjectId::parse("project")?),
+        conversation: Some(ConversationId::parse("chat")?),
+    })
+}
+
+fn capture(
+    epoch: u8,
+    token_budget: u64,
+) -> Result<ai_agent_core::delegation::orchestration::history::CapturedRun, Box<dyn Error>> {
+    use ai_agent_core::delegation::{
+        Access, Agent, Delegation, Limits, Model, Role, Task, orchestration::Coordinator,
+    };
+    use ai_domain::RunId;
+    use std::collections::BTreeSet;
+
+    let scope = host_scope()?;
+    let parent = RunId::parse("review-run")?;
+    let dag = Delegation::new(
+        scope.clone(),
+        parent.clone(),
+        Limits {
+            tasks: 4,
+            parallel: 2,
+            tokens: 100,
+            deadline_ms: 100,
+            result_bytes: 256,
+        },
+        BTreeSet::new(),
+        Access::ReadOnly,
+        vec![Agent {
+            id: "reader".into(),
+            role: Role::Reviewer,
+            model: Model::Local {
+                model: "fixture".into(),
+            },
+            tools: BTreeSet::new(),
+            access: Access::ReadOnly,
+        }],
+    )
+    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let mut coordinator =
+        Coordinator::new(dag, [epoch; 32]).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    coordinator
+        .submit_batch(
+            &scope,
+            &parent,
+            vec![Task {
+                id: "task".into(),
+                agent: "reader".into(),
+                goal: "private task text".into(),
+                acceptance: "private criteria".into(),
+                snapshot: [1; 32],
+                dependencies: Vec::new(),
+                tools: BTreeSet::new(),
+                access: Access::ReadOnly,
+                tokens: token_budget,
+                deadline_ms: 90,
+            }],
+        )
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    coordinator
+        .cancel_all(&scope, &parent)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    Ok(coordinator
+        .seal_history(&scope, &parent)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?)
+}
+
+#[test]
+fn archived_run_is_idempotent_and_visible_from_a_fresh_cli_process() -> TestResult {
+    use ai_daemon::agent_catalog::record_history;
+
+    let tmp = directory()?;
+    let dir = tmp.path();
+    good(result(dir, "init", "owner", &[], None)?)?;
+    assert_eq!(
+        good(result(dir, "history", "owner", &[], None)?)?.trim(),
+        r#"{"runs":[]}"#
+    );
+    let scope = host_scope()?;
+    let archive = capture(1, 10)?;
+    record_history(dir, &scope, &archive)?;
+    record_history(dir, &scope, &archive)?;
+    let conflict = capture(1, 12)?;
+    assert!(matches!(
+        record_history(dir, &scope, &conflict),
+        Err(ai_daemon::agent_catalog::Error::HistoryConflict)
+    ));
+    record_history(dir, &scope, &capture(2, 20)?)?;
+    let view = good(result(dir, "history", "owner", &[], None)?)?;
+    let json: Value = serde_json::from_str(&view)?;
+    assert_eq!(json["runs"].as_array().map(Vec::len), Some(2));
+    assert_ne!(json["runs"][0]["key"], json["runs"][1]["key"]);
+    assert_eq!(json["runs"][0]["tasks"][0]["outcome"], "cancelled");
+    assert_eq!(json["runs"][0]["tasks"][0]["token_budget"], 10);
+    assert!(json["runs"][0]["tasks"][0]["reported_tokens"].is_null());
+    assert!(!view.contains("private task text"));
+    assert!(!view.contains("private criteria"));
+    assert!(
+        !result(dir, "history", "other-owner", &[], None)?
+            .status
+            .success()
+    );
+
+    // Profile edits do not rewrite or replay the history.
+    good(result(dir, "create", "owner", &["0"], Some(PROFILE))?)?;
+    good(result(
+        dir,
+        "remove",
+        "owner",
+        &["1", "reader", "--confirm"],
+        None,
+    )?)?;
+    assert_eq!(good(result(dir, "history", "owner", &[], None)?)?, view);
+    Ok(())
+}
+
+#[test]
+fn corrupted_archive_is_not_silently_discarded_or_overwritten() -> TestResult {
+    use ai_daemon::agent_catalog::record_history;
+
+    let tmp = directory()?;
+    let dir = tmp.path();
+    let scope = host_scope()?;
+    good(result(dir, "init", "owner", &[], None)?)?;
+    record_history(dir, &scope, &capture(1, 10)?)?;
+    let path = dir.join("delegation-history.v1.json");
+    fs::write(&path, br#"{"version":50,"runs":[]}"#)?;
+    assert!(!result(dir, "history", "owner", &[], None)?.status.success());
+    assert!(record_history(dir, &scope, &capture(2, 10)?).is_err());
+    assert_eq!(fs::read(path)?, br#"{"version":50,"runs":[]}"#);
+    Ok(())
+}

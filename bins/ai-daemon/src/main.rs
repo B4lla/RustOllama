@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 mod diagnostic;
 #[cfg(target_os = "linux")]
-mod agent_catalog;
+use ai_daemon::agent_catalog;
 #[cfg(target_os = "linux")]
 mod operational_log;
 #[cfg(target_os = "linux")]

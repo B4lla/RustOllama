@@ -1,5 +1,13 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12: historial de delegaciones finalizadas
+
+Linux: 87 pruebas de ai-agent-core, 13 de daemon (1 omitida por la suite)
+y build de ai-daemon. Se verificó cierre solo tras liberar plaza y revisar
+resultados, lectura en otro proceso, deduplicación, conflicto y corrupción.
+[Comandos y límites](docs/adr/f15-terminal-delegation-history.md).
+
+
 ## PR-12: persistencia offline del catálogo F15
 
 Linux: 85 pruebas de ai-agent-core; 3 pruebas nuevas de comandos entre

@@ -239,3 +239,6 @@ fn advance_expires_reservation_even_without_expire_call() {
 
 #[path = "orchestration/catalog.rs"]
 mod catalog;
+
+#[path = "orchestration/history.rs"]
+mod history;

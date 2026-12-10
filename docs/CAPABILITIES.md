@@ -68,6 +68,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Search/fetch/preview localhost/WebView2 | No integrado; no DNS, HTTP, navegador o IPC | N/D |
 | Subagentes / delegación | DAG, fan-out atómico, router remote-first/manual, fences de reserva externa, exclusión por nodo, cancelación/release, artefactos y fan-in revisado | 15 pruebas nuevas escritas, no ejecutadas; sin runner, red, scheduler físico, persistencia ni permisos efectivos |
 | Catálogo y estado F15 | Perfiles de subagente en memoria: rol, modelo local, lectura/búsqueda, nodo fijo o automático y estado con tokens reportados | Núcleo y catálogo offline persistente probados en Linux; sin UI ni ejecución física |
+| Historial terminal F15 | Archivo versionado de runs cerrados, sin cuerpos ni handles; el host guarda y la CLI solo lee | Linux offline, no recupera ejecución activa ni sustituye el journal de producto |
 | Memoria de agentes | Registros en memoria, scope exacto, TTL, opt-in y edición/borrado | 4 tests escritos; sin Rust, persistencia, retrieval ni borrado físico |
 | Programación / automatizaciones | Contrato puro de ocurrencias, leases y recuperación; experimento SQL aislado | 13 tests Rust escritos; SQLite independiente PASS; sin TZDB, daemon, ejecución, persistencia integrada ni notificaciones |
 | Marketplace / preferencias | Contrato offline de conectores, ajuste por evidencia y formato tipado tema/idioma | 17 tests escritos; no Rust, UI, OAuth, MCP, instalación real ni importación persistente |

@@ -16,9 +16,10 @@ tokio.workspace = true
 fs2.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 ai-agent-core = { path = "../../crates/agent-core" }
 ai-tool-broker = { path = "../../crates/tool-broker" }
-tokio = { workspace = true, features = ["net"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

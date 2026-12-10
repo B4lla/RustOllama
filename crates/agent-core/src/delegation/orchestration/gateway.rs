@@ -153,6 +153,15 @@ impl Gateway {
             answered_intents:BTreeSet::new(),next_question:0,waits:BTreeMap::new(),resume_pending:BTreeMap::new()})
     }
     pub fn instance(&self)->u64{self.instance}
+    /// Host-only archive; no provider wire request can invoke it.
+    pub fn seal_history(&mut self, now: u64, live: &Live) -> Result<super::history::CapturedRun, Error> {
+        self.live(live, now)?;
+        if !self.questions.is_empty() || !self.resume_pending.is_empty() {
+            return Err(Error::Busy);
+        }
+        Ok(self.coordinator.seal_history(&self.session.scope, &self.session.parent)?)
+    }
+
     fn scope(&self)->&Scope{&self.session.scope}
     fn check(&self,live:&Live,now:u64)->Result<(),Error>{
         if self.closed||self.session.mode==Mode::Off{return Err(Error::Denied);}

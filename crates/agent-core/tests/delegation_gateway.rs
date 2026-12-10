@@ -230,3 +230,23 @@ fn blocking_surface_holds_unknown_until_cleanup(){
 
 #[path = "delegation_gateway/catalog_integration.rs"]
 mod catalog_integration;
+
+#[test]
+fn gateway_final_history_can_only_be_sealed_by_the_live_host_after_review() {
+    let session = session();
+    let mut gateway = gateway(session.clone());
+    let handles = send(&mut gateway, &session, "req", vec![spec("history", &[])]);
+    let dispatch = launch(&mut gateway, &session, &handles[0], 1);
+    let authority = live(&session);
+    assert!(gateway.seal_history(2, &authority).is_err());
+    gateway
+        .report(3, &authority, release(&dispatch, "history"), report("history"))
+        .unwrap();
+    assert!(gateway.seal_history(3, &authority).is_err());
+    gateway.review_result(4, &authority, review("history"), true).unwrap();
+    let mut foreign = authority.clone();
+    foreign.session.account = [91; 32];
+    assert!(gateway.seal_history(4, &foreign).is_err());
+    let done = gateway.seal_history(4, &authority).unwrap();
+    assert_eq!(done.history().tasks()[0].outcome, o::history::Outcome::Accepted);
+}

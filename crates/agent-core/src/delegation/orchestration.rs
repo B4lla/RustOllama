@@ -3,6 +3,7 @@
 //! observations, reservation receipts or reviews directly from a model.
 pub mod catalog;
 pub mod gateway;
+pub mod history;
 use catalog::NodePreference;
 use super::{Access, Completion, Delegation, Error as DagError, Model, Placement, ResultRecord, State, Task};
 use crate::{Revision, tools::ToolKind};

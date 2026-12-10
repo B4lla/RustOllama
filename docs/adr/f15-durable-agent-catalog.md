@@ -21,8 +21,9 @@ No se protege de un proceso hostil con el mismo UID, sustitución deliberada
 por versiones antiguas o almacenamiento remoto indebidamente configurado.
 No es un almacén de credenciales; no coloque secretos en campos libres. Un
 temporal huérfano no se abre como catálogo. No hay recuperación automática
-de tareas ni importación/exportación de historial, persistencia en el
-producto, ACL Windows o integración con el backup general todavía.
+de tareas, persistencia en el producto, ACL Windows o integración con el
+backup general todavía. El [historial terminal](f15-terminal-delegation-history.md)
+es un archivo separado y solo de consulta.
 
 Ejemplo de uso local y aislado:
 

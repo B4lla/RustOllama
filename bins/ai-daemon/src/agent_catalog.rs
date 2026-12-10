@@ -4,12 +4,14 @@ use ai_agent_core::{
     delegation::orchestration::{
         Error as CoreError,
         catalog::{AgentCatalog, AgentProfile, MAX_SNAPSHOT_BYTES},
+        history::{CapturedRun, RunHistory},
     },
     tools::ToolKind,
 };
 use ai_domain::Id;
 use ai_tool_broker::Scope;
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -21,19 +23,24 @@ use std::{
 };
 
 const DATA: &str = "agent-catalog.v1.json";
+const HISTORY: &str = "delegation-history.v1.json";
+const HISTORY_VERSION: u16 = 1;
+const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RUNS: usize = 128;
 const LOCK: &str = "agent-catalog.lock";
 const STAGING_PREFIX: &str = ".agent-catalog-stage-";
 const MAX_DIR_ENTRIES: usize = 64;
 const PROFILE_LIMIT: usize = 4096;
 const HELP: &str = "ai-daemon lab-agent-catalog init <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog show <private-dir> <owner> <workspace> <project> <chat>
+ai-daemon lab-agent-catalog history <private-dir> <owner> <workspace> <project> <chat>
 ai-daemon lab-agent-catalog create|update <private-dir> <owner> <workspace> <project> <chat> <expected-revision>
 ai-daemon lab-agent-catalog remove <private-dir> <owner> <workspace> <project> <chat> <expected-revision> <agent-id> --confirm
 create and update accept one AgentProfile JSON on stdin. Linux only; no tasks are started.
 ";
 
 #[derive(Debug)]
-pub(super) enum Error {
+pub enum Error {
     Invalid,
     UnsafePath,
     Busy,
@@ -41,6 +48,7 @@ pub(super) enum Error {
     Catalog(CoreError),
     Io(io::Error),
     PublicationUnknown,
+    HistoryConflict,
 }
 
 impl From<io::Error> for Error {
@@ -57,6 +65,9 @@ impl From<CoreError> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::HistoryConflict => {
+                f.write_str("history already contains a different record for this run")
+            }
             Self::Invalid => f.write_str("invalid catalog command or profile"),
             Self::UnsafePath => f.write_str("catalog needs a dedicated private local directory"),
             Self::Busy => f.write_str("catalog is busy"),
@@ -71,9 +82,8 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-fn kernel_uid() -> Result<u32, Error> {
-    let (a, _b) = tokio::net::UnixStream::pair()?;
-    Ok(a.peer_cred()?.uid())
+fn kernel_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 fn private_directory(path: &Path, uid: u32) -> Result<(), Error> {
@@ -138,6 +148,7 @@ fn check_layout(dir: &Path, uid: u32) -> Result<(), Error> {
         let entry = entry?;
         let name = entry.file_name();
         if name != DATA
+            && name != HISTORY
             && name != LOCK
             && !name.to_str().is_some_and(|s| s.starts_with(STAGING_PREFIX))
         {
@@ -181,25 +192,49 @@ fn bounded_read(reader: impl Read, max: usize) -> Result<Vec<u8>, Error> {
     Ok(result)
 }
 
-fn load(dir: &Path, uid: u32, scope: &Scope) -> Result<AgentCatalog, Error> {
-    let path = dir.join(DATA);
-    if !exists_private(&path, uid)? {
-        return Err(io::Error::from(io::ErrorKind::NotFound).into());
+fn read_private(path: &Path, uid: u32, max: usize) -> Result<Option<Vec<u8>>, Error> {
+    if !exists_private(path, uid)? {
+        return Ok(None);
     }
-    let file = File::open(&path)?;
-    let meta = verify_handle(&file, &path, uid)?;
-    if meta.len() > MAX_SNAPSHOT_BYTES as u64 {
+    let file = File::open(path)?;
+    let meta = verify_handle(&file, path, uid)?;
+    if meta.len() > max as u64 {
         return Err(Error::Limit);
     }
-    let bytes = bounded_read(&file, MAX_SNAPSHOT_BYTES)?;
-    let after = verify_handle(&file, &path, uid)?;
+    let bytes = bounded_read(&file, max)?;
+    let after = verify_handle(&file, path, uid)?;
     if after.len() != bytes.len() as u64
         || meta.modified()? != after.modified()?
         || meta.len() != after.len()
     {
         return Err(Error::UnsafePath);
     }
+    Ok(Some(bytes))
+}
+
+fn load(dir: &Path, uid: u32, scope: &Scope) -> Result<AgentCatalog, Error> {
+    let bytes = read_private(&dir.join(DATA), uid, MAX_SNAPSHOT_BYTES)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     Ok(AgentCatalog::decode(scope.clone(), ceiling(), &bytes)?)
+}
+
+fn publish(dir: &Path, path: &Path, uid: u32, bytes: &[u8], create: bool) -> Result<(), Error> {
+    let parent = File::open(dir)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempfile_in(dir)?;
+    verify_handle(temporary.as_file(), temporary.path(), uid)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    if create {
+        temporary.persist_noclobber(path).map_err(|e| e.error)?;
+    } else {
+        if !exists_private(path, uid)? {
+            return Err(Error::UnsafePath);
+        }
+        temporary.persist(path).map_err(|e| e.error)?;
+    }
+    parent.sync_all().map_err(|_| Error::PublicationUnknown)
 }
 
 fn save(
@@ -209,24 +244,67 @@ fn save(
     scope: &Scope,
     create: bool,
 ) -> Result<(), Error> {
-    let path = dir.join(DATA);
-    let bytes = catalog.encode(scope)?;
-    let parent = File::open(dir)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(STAGING_PREFIX)
-        .tempfile_in(dir)?;
-    verify_handle(temporary.as_file(), temporary.path(), uid)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
-    if create {
-        temporary.persist_noclobber(&path).map_err(|e| e.error)?;
-    } else {
-        if !exists_private(&path, uid)? {
-            return Err(Error::UnsafePath);
-        }
-        temporary.persist(&path).map_err(|e| e.error)?;
+    publish(dir, &dir.join(DATA), uid, &catalog.encode(scope)?, create)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryFile {
+    version: u16,
+    runs: Vec<RunHistory>,
+}
+
+fn read_history(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<HistoryFile>, Error> {
+    let Some(bytes) = read_private(&dir.join(HISTORY), uid, MAX_HISTORY_BYTES)? else {
+        return Ok(None);
+    };
+    let history: HistoryFile = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if history.version != HISTORY_VERSION || history.runs.len() > MAX_RUNS {
+        return Err(Error::Invalid);
     }
-    parent.sync_all().map_err(|_| Error::PublicationUnknown)
+    let mut keys = BTreeSet::new();
+    for run in &history.runs {
+        run.validate_for(scope)?;
+        if !keys.insert(run.key()) {
+            return Err(Error::HistoryConflict);
+        }
+    }
+    Ok(Some(history))
+}
+
+/// Trusted supervisor entry point. Newly submitted JSON cannot invoke this
+/// write. A completed record never becomes an executable job on reopen.
+pub fn record_history(dir: &Path, scope: &Scope, captured: &CapturedRun) -> Result<(), Error> {
+    let record = captured.history();
+    record.validate_for(scope)?;
+    let uid = kernel_uid();
+    let _lease = lock(dir, uid)?;
+    load(dir, uid, scope)?;
+    let stored = read_history(dir, uid, scope)?;
+    let create = stored.is_none();
+    let mut history = stored.unwrap_or_else(|| HistoryFile {
+        version: HISTORY_VERSION,
+        runs: Vec::new(),
+    });
+    if let Some(old) = history.runs.iter().find(|old| old.key() == record.key()) {
+        if old != record {
+            return Err(Error::HistoryConflict);
+        }
+        // A prior call may have published the same bytes but failed to sync
+        // the parent. Do not claim durable success without retrying its sync.
+        return File::open(dir)?
+            .sync_all()
+            .map_err(|_| Error::PublicationUnknown);
+    }
+    if history.runs.len() >= MAX_RUNS {
+        return Err(Error::Limit);
+    }
+    history.runs.push(record.clone());
+    let bytes = serde_json::to_vec(&history).map_err(|_| Error::Invalid)?;
+    if bytes.len() > MAX_HISTORY_BYTES {
+        return Err(Error::Limit);
+    }
+    publish(dir, &dir.join(HISTORY), uid, &bytes, create)
 }
 
 fn ceiling() -> BTreeSet<ToolKind> {
@@ -247,12 +325,13 @@ fn revision(raw: &OsStr) -> Result<u64, Error> {
 enum Change {
     Init,
     Show,
+    History,
     Create(u64, AgentProfile),
     Update(u64, AgentProfile),
     Remove(u64, String),
 }
 
-pub(super) fn run(args: &[OsString]) -> Result<bool, Error> {
+pub fn run(args: &[OsString]) -> Result<bool, Error> {
     let [cmd, rest @ ..] = args else {
         return Ok(false);
     };
@@ -278,6 +357,7 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, Error> {
     let change = match (action.to_str(), input) {
         (Some("init"), []) => Change::Init,
         (Some("show"), []) => Change::Show,
+        (Some("history"), []) => Change::History,
         (Some("create" | "update"), [expected]) => {
             let expected = revision(expected)?;
             let bytes = bounded_read(io::stdin().lock(), PROFILE_LIMIT)?;
@@ -296,9 +376,12 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, Error> {
         _ => return Err(Error::Invalid),
     };
 
-    let uid = kernel_uid()?;
+    let uid = kernel_uid();
     let _lease = lock(dir, uid)?;
     if matches!(change, Change::Init) {
+        if exists_private(&dir.join(HISTORY), uid)? {
+            return Err(Error::HistoryConflict);
+        }
         let catalog = AgentCatalog::new(scope.clone(), ceiling())?;
         save(dir, uid, &catalog, &scope, true)?;
         println!("revision=0");
@@ -312,6 +395,12 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, Error> {
                 "{}",
                 serde_json::json!({ "revision": revision, "profiles": profiles })
             );
+            return Ok(true);
+        }
+        Change::History => {
+            let history = read_history(dir, uid, &scope)?;
+            let runs = history.map(|stored| stored.runs).unwrap_or_default();
+            println!("{}", serde_json::json!({ "runs": runs }));
             return Ok(true);
         }
         Change::Create(expected, profile) => catalog.create(&scope, expected, profile)?,
