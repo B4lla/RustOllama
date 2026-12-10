@@ -98,6 +98,8 @@ pub struct ChunkRef {
     first_line: usize,
     last_line: usize,
     bytes: Range<usize>,
+    first_byte_column: usize,
+    last_byte_column_exclusive: usize,
 }
 
 impl ChunkRef {
@@ -110,16 +112,26 @@ impl ChunkRef {
         (self.first_line, self.last_line)
     }
 
-    /// Zero-based half-open range of original UTF-8 bytes.
+    /// One-based UTF-8 byte column of the first byte and exclusive end column
+    /// on the final physical line. Not display columns or original UTF-16 offsets.
+    pub fn byte_columns(&self) -> (usize, usize) {
+        (self.first_byte_column, self.last_byte_column_exclusive)
+    }
+
+    /// Zero-based half-open range of indexed UTF-8 bytes.
     pub fn byte_range(&self) -> Range<usize> {
         self.bytes.clone()
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chunking { WholeLines, SplitLongLines }
+
 struct Source {
     hash: Hash,
     text: String,
     chunks: Vec<ChunkRef>,
+    chunking: Chunking,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +237,15 @@ impl Index {
         admission: Admission,
         bytes: &[u8],
     ) -> Result<SourceRef, Error> {
+        self.upsert_with_chunking(scope, revision, label, admission, bytes, Chunking::WholeLines)
+    }
+
+    /// Explicit opt-in for oversized lines. No change to legacy whole-line
+    /// callers. Each fragment has exact nonoverlapping UTF-8 byte coordinates.
+    pub fn upsert_with_chunking(
+        &mut self, scope: &Scope, revision: u64, label: Label,
+        admission: Admission, bytes: &[u8], chunking: Chunking,
+    ) -> Result<SourceRef, Error> {
         self.check(scope, revision)?;
         if admission != Admission::ApprovedLocalText {
             return Err(Error::Denied);
@@ -239,7 +260,7 @@ impl Index {
         let old = self.sources.get(&label);
         let hash = content_hash(bytes);
         let reference = SourceRef { label: label.clone(), hash };
-        if old.is_some_and(|s| s.hash == hash && s.text == text) {
+        if old.is_some_and(|s| s.hash == hash && s.text == text && s.chunking == chunking) {
             return Ok(reference);
         }
         if old.is_none() && self.sources.len() >= self.limits.sources {
@@ -250,10 +271,10 @@ impl Index {
             return Err(Error::Capacity);
         }
         let remaining_chunks = self.limits.chunks - (self.chunks - old.map_or(0, |s| s.chunks.len()));
-        let chunks = split(text, &reference, self.limits, remaining_chunks)?;
+        let chunks = split(text, &reference, self.limits, remaining_chunks, chunking)?;
         let next_chunks = self.chunks - old.map_or(0, |s| s.chunks.len()) + chunks.len();
         let next_revision = self.revision.checked_add(1).ok_or(Error::Capacity)?;
-        self.sources.insert(label, Source { hash, text: text.to_owned(), chunks });
+        self.sources.insert(label, Source { hash, text: text.to_owned(), chunks, chunking });
         self.bytes = next_bytes;
         self.chunks = next_chunks;
         self.revision = next_revision;
@@ -381,7 +402,7 @@ impl Index {
         }
         ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x)
             .then_with(|| a.source.label.cmp(&b.source.label))
-            .then_with(|| a.first_line.cmp(&b.first_line)));
+            .then_with(|| a.bytes.start.cmp(&b.bytes.start)));
         for (chunk, _) in ranked {
             if cancelled() { return Err(Error::Cancelled); }
             let len = chunk.bytes.len();
@@ -419,7 +440,7 @@ impl Index {
             if source.hash != reference.source.hash {
                 return Err(Error::Stale);
             }
-            let pos = source.chunks.binary_search_by_key(&reference.first_line, |c| c.first_line)
+            let pos = source.chunks.binary_search_by_key(&reference.bytes.start, |c| c.bytes.start)
                 .map_err(|_| Error::Stale)?;
             if source.chunks.get(pos) != Some(reference) {
                 return Err(Error::Stale);
@@ -435,32 +456,51 @@ fn words(text: &str) -> impl Iterator<Item = &str> + '_ {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty())
 }
 
-fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize) -> Result<Vec<ChunkRef>, Error> {
+fn split(text: &str, source: &SourceRef, limits: Limits, cap: usize, mode: Chunking) -> Result<Vec<ChunkRef>, Error> {
     let mut chunks = Vec::new();
-    let (mut start, mut end, mut first, mut count) = (0, 0, 1, 0);
+    let (mut start, mut end, mut first, mut count, mut last_len) = (0, 0, 1, 0, 0);
     for line in text.split_inclusive('\n') {
         if line.len() > limits.chunk_bytes {
-            return Err(Error::Capacity);
+            if mode == Chunking::WholeLines { return Err(Error::Capacity); }
+            if count > 0 {
+                push(&mut chunks, source, start..end, first, count, (1,last_len+1), cap)?;
+                first += count;
+                count = 0;
+            }
+            let mut offset = 0;
+            while offset < line.len() {
+                let mut next = (offset + limits.chunk_bytes).min(line.len());
+                while next > offset && !line.is_char_boundary(next) { next -= 1; }
+                if next == offset { return Err(Error::Capacity); }
+                push(&mut chunks, source, (end+offset)..(end+next), first, 1,
+                    (offset+1,next+1), cap)?;
+                offset = next;
+            }
+            end += line.len();
+            start = end;
+            first += 1;
+            continue;
         }
         if count == limits.chunk_lines || end - start + line.len() > limits.chunk_bytes {
-            push(&mut chunks, source, start..end, first, count, cap)?;
+            push(&mut chunks, source, start..end, first, count, (1,last_len+1), cap)?;
             first += count;
             start = end;
             count = 0;
         }
         end += line.len();
+        last_len = line.len();
         count += 1;
     }
     if count > 0 {
-        push(&mut chunks, source, start..end, first, count, cap)?;
+        push(&mut chunks, source, start..end, first, count, (1,last_len+1), cap)?;
     }
     Ok(chunks)
 }
 
-fn push(chunks: &mut Vec<ChunkRef>, source: &SourceRef, bytes: Range<usize>, first: usize, count: usize, cap: usize) -> Result<(), Error> {
-    if chunks.len() >= cap {
-        return Err(Error::Capacity);
-    }
-    chunks.push(ChunkRef { source: source.clone(), first_line: first, last_line: first + count - 1, bytes });
+fn push(chunks: &mut Vec<ChunkRef>, source: &SourceRef, bytes: Range<usize>,
+    first: usize, count: usize, columns: (usize,usize), cap: usize) -> Result<(), Error> {
+    if chunks.len() >= cap { return Err(Error::Capacity); }
+    chunks.push(ChunkRef { source: source.clone(), first_line: first, last_line: first + count - 1,
+        bytes, first_byte_column: columns.0, last_byte_column_exclusive: columns.1 });
     Ok(())
 }

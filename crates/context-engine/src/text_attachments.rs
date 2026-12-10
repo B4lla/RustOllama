@@ -76,6 +76,12 @@ impl TextAttachment {
         index.upsert(&self.scope, index_revision, self.lineage.derivative.label.clone(),
             Admission::ApprovedLocalText, self.text.as_bytes()).map_err(Error::Index)
     }
+    /// Explicit opt-in split of oversized UTF-8 lines, retaining exact ranges.
+    pub fn index_fragmented(&self, g: &Grant<'_>, index: &mut Index, index_revision: u64) -> Result<SourceRef, Error> {
+        self.lineage(g)?;
+        index.upsert_with_chunking(&self.scope, index_revision, self.lineage.derivative.label.clone(),
+            Admission::ApprovedLocalText, self.text.as_bytes(), retrieval::Chunking::SplitLongLines).map_err(Error::Index)
+    }
     /// Preview whole physical LF-delimited lines. No implicit truncation,
     /// normalization of CRLF, or original-byte-range claim for converted text.
     pub fn preview(&self, g: &Grant<'_>, first: usize, last: usize, max_bytes: usize) -> Result<&str, Error> {

@@ -596,3 +596,8 @@ ADR-052 amplía D241–D247: la lease de copia usa el mismo `instance.lock`, tam
 ### 0.0.51 — Ventanas persistentes (ADR-053)
 
 D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. Ventanas one-shot UTC suministradas explícitamente, inicio inclusivo y expiración exclusiva, cancelación al materializar vencimiento, sin replay de IDs terminales. Límite 128 por sweep y una espera opt-in de hasta 60 s, defensivos de laboratorio, no políticas definitivas. El journal no distingue aún motivo manual/vencimiento; queda resolver ajuste/suspensión del reloj, missed manual, revisiones, recurrencia, fencing, identidad/grants y lifecycle completo. Guard conservador impide backups de fixture y auditoría con cualquier ventana hasta reconciliación autorizada y cifrado. D212–D247 siguen abiertas; decisiones A1–A5 intactas. Sin ejecución ni nuevos requisitos de producto.
+
+### F09 — decisiones de implementación aún abiertas
+
+- Selección y fijación de release Poppler/pdftotext, licencia/distribución por OS, aislamiento de proceso real, staging y pruebas adversarias; el adaptador manual candidato no autoriza entradas no confiables. No se resuelve por suposición D68/D73.
+- D71/D72: política de búsqueda a través de fronteras de fragmentos, visualización de columna Unicode, namespace reservado y mapeo durable por página/derivado; preservar columnas de byte hasta integrar editor. Ver `docs/evidence/f09-document-extraction/closure.md`.

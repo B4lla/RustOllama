@@ -18,3 +18,7 @@ Siete pruebas Rust escritas, no ejecutadas. Feature `image-lab` opt-in con depen
 ## F09 ingesta Unicode y retrieval
 
 Siete pruebas nuevas escritas, no ejecutadas; no se añade dependencia externa en este commit. Ver `docs/evidence/f09-text-retrieval/closure.md`. No se acredita FTS5, OCR, PDF ni tokenizer real.
+
+## F09 documentos y fragmentación
+
+Diez pruebas nuevas escritas, no ejecutadas; dos dependencias opcionales internas, adaptador externo pdftotext candidato no instalado. No existe sandbox ni extracción verificada. Ver `docs/evidence/f09-document-extraction/closure.md`.

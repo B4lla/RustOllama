@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod policy;
 pub mod retrieval;
 pub mod text_attachments;
+pub mod document_attachments;
+#[cfg(feature = "document-lab")]
+pub mod pdf_extractor;
 #[cfg(feature = "image-lab")]
 pub mod image_attachments;
 pub type Hash = [u8; 32];
