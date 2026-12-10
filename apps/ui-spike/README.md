@@ -410,3 +410,16 @@ cargo run --manifest-path apps/ui-spike/floem/Cargo.toml -- /path/to/fixtures --
 ```
 
 Only review successful complete captures from a repository the operator intends to inspect. Nine tests written (one Unix-only), including model integration separating fixture diff and capture, none executed. Native acceptance must cover view toggles, keyboard/pointer, layout for long escaped paths, filter/paging, cancellation and close, both toolkits and platforms. Live repository acquisition, snapshot correlation and authorized review/apply operations remain F08/F08a gates; no closure of F00a or ADR-001.
+
+
+## Native trusted-workspace source inspection (F00a / F04)
+
+Append `--workspace-view <absolute-root> <absolute-control-dir>` after fixture/session options, before optional Git capture and diagnostic options. Both directories must already exist, be separate/non-nested, trusted, private and quiescent as required by the existing F04 lab. In Explorer choose Inspect workspace, then Read location. Startup and entering the view do not access the workspace. Explicit reads use a transient single-flight worker and `ai-workspace::Workspace::open/list/read`; this can create/open the F04 cooperative lock in the external control directory. No source mutation, shell, search-index creation, provider context, clipboard, or product authority. Directory entries use F04 exclusions and limits, escaped names, 50-entry paging, parent/root navigation and exact revision-bound row actions. Existing UTF-8 files up to F04's 1 MiB cap display SHA-256 and exact byte chunks (160 bytes, escaped; line number and continuation marker), up to 32,768 preview rows with a clear partial indicator. File preview is deliberately read-only and separate from synthetic editable buffers, session persistence and Git captures. Cancellation is cooperative around F04 operations and while indexing, not preemptive I/O. Old values are discarded on read/cancel/leave; the cooperative lock is held only during a worker operation. F04 checks do not constitute an adversarial filesystem sandbox and observations are not live or atomic against external writers. No new external dependency; existing workspace crate linked. Seven tests written, none executed. Validate both frameworks, Windows paths/reparse points, lock lifetime, navigation, byte rendering, cancellation, and isolated child windows. Production workspace authorization, stable file identity, editable buffers, CAS, recovery and guarded write integration remain open.
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml workspace
+cargo check --manifest-path apps/ui-spike/gpui/Cargo.toml
+cargo check --manifest-path apps/ui-spike/floem/Cargo.toml
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml -- /path/to/fixtures --workspace-view /absolute/private/source /absolute/private/control
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml -- /path/to/fixtures --workspace-view /absolute/private/source /absolute/private/control
+```

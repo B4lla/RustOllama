@@ -55,6 +55,7 @@ impl ReadUi {
         self.pump();
         self.pump_diagnostic();
         self.pump_git_capture();
+        self.pump_workspace();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
             if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
         }
@@ -112,6 +113,23 @@ impl ReadUi {
     }
     fn pointer_end(self) {
         if self.model.with(Model::pointer_active) { self.model.update(|m| { m.pointer_end(); }); }
+    }
+    fn pump_workspace(self) {
+        if !self.model.with(Model::workspace_ready) { return; }
+        let mut request = None;
+        self.model.update(|m| request = m.take_workspace());
+        let Some(request) = request else { return; };
+        let revision = request.revision();
+        let delivery_scope = self.scope.create_child();
+        let notify = create_ext_action(delivery_scope, move |completion| {
+            self.model.update(|m| { let _ = m.complete_workspace(completion); });
+            delivery_scope.dispose();
+        });
+        if std::thread::Builder::new().name("workspace-view-read".into())
+            .spawn(move || notify(request.run())).is_err() {
+            delivery_scope.dispose();
+            self.model.update(|m| { let _ = m.workspace_start_failed(revision); });
+        }
     }
     fn pump_git_capture(self) {
         if !self.model.with(Model::git_capture_ready) { return; }
@@ -783,7 +801,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         dyn_stack(move ||model.with(Model::explorer_controls),|spec|*spec,move |spec|optional_control(spec,ui))
             .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
         label(move ||model.with(Model::explorer_status)),
-    )).style(move |s|if model.with(|m|m.display().panel==Panel::Explorer){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Explorer && !m.workspace_active()){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let tabs = dyn_stack(
         move || model.with(|m| if m.display().panel == Panel::Source { m.tabs() } else { Vec::new() }),
         |tab| tab.clone(),
@@ -1149,13 +1167,23 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move || model.with(Model::git_capture_summary), |line| line.clone(),
         |line| label(move || line.clone()),
     ).style(|s| s.row_gap(SPACE_SMALL as f64));
+    let workspace_controls = dyn_stack(
+        move || model.with(Model::workspace_controls), |spec| *spec,
+        move |spec| optional_control(spec, ui),
+    ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
+    let workspace_summary = dyn_stack(
+        move || model.with(Model::workspace_summary), |line| line.clone(),
+        |line| label(move || line.clone()),
+    ).style(|s| s.row_gap(SPACE_SMALL as f64));
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         diagnostic,
         diagnostic_controls,
         git_controls,
         git_summary,
-        toolbar.style(move |s| if model.with(Model::git_capture_active) { s.hide() } else { s }),
+        workspace_controls,
+        workspace_summary,
+        toolbar.style(move |s| if model.with(|m| m.git_capture_active() || m.workspace_active()) { s.hide() } else { s }),
         explorer_toolbar,
         chat_toolbar,
         settings_toolbar,

@@ -80,7 +80,7 @@ fn failure_text(locale: Locale, failure: Failure) -> &'static str {
 
 // Reversible ASCII byte escape, with an explicit bounded-preview suffix.
 // Controls, invalid UTF-8 and Unicode bidi controls cannot reach text rendering.
-fn escaped(raw: &[u8], cap: usize) -> String {
+pub(crate) fn escaped(raw: &[u8], cap: usize) -> String {
     use std::fmt::Write as _;
     let mut text = String::from("\"");
     for &b in raw.iter().take(cap) {

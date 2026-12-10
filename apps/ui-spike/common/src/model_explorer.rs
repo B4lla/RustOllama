@@ -4,7 +4,7 @@ use super::*;
 
 impl Model {
     pub fn explorer_token(&self)->Option<ExplorerToken>{
-        (self.display.panel==Panel::Explorer).then_some(ExplorerToken{revision:self.explorer_revision})
+        (self.display.panel==Panel::Explorer && !self.workspace_active()).then_some(ExplorerToken{revision:self.explorer_revision})
     }
     pub fn explorer_draft(&self)->&str{&self.explorer_draft}
     pub fn explorer_filter(&self)->ExplorerFilter{
@@ -14,7 +14,7 @@ impl Model {
         if self.explorer_plan.is_some(){self.explorer_result_start}else{self.explorer_start}
     }
     pub fn explorer_status(&self)->String{
-        if self.display.panel!=Panel::Explorer{return String::new();}
+        if self.display.panel!=Panel::Explorer || self.workspace_active(){return String::new();}
         self.explorer_plan.as_ref().map_or_else(String::new,|p|{
             if p.filter==ExplorerFilter::Content{
                 if self.display.loading{return self.text(Text::HistorySearching).into();}
@@ -129,7 +129,7 @@ impl Model {
     }
 
     pub(super) fn visible_action(&self, action: Action) -> bool {
-        self.display.panel == Panel::Explorer && self.display.error.is_none()
+        self.display.panel == Panel::Explorer && !self.workspace_active() && self.display.error.is_none()
             && self.display.rows.iter().any(|row| row.action == Some(action))
     }
 }

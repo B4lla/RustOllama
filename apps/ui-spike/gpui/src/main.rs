@@ -71,8 +71,18 @@ impl Shell {
             return true;
         }
         let changed = self.model.dispatch(action);
-        if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); cx.notify(); }
+        if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); self.pump_workspace(cx); cx.notify(); }
         changed
+    }
+    fn pump_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.model.take_workspace() else { return; };
+        let work = cx.background_executor().spawn(async move { request.run() });
+        cx.spawn(async move |entity, cx| {
+            let completion = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.model.complete_workspace(completion) { cx.notify(); }
+            });
+        }).detach();
     }
     fn pump_git_capture(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.model.take_git_capture() else { return; };
@@ -692,7 +702,7 @@ impl Render for Shell {
             }
         }
         let mut explorer_toolbar=div().flex().flex_col().gap(px(SPACE_SMALL));
-        if panel==Panel::Explorer {
+        if panel==Panel::Explorer && !self.model.workspace_active() {
             let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
             for spec in self.model.explorer_controls(){
                 controls=controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
@@ -911,7 +921,10 @@ impl Render for Shell {
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
             .children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx)))
-            .children((!self.model.git_capture_active()).then_some(toolbar))
+            .children((!self.model.git_capture_active() && !self.model.workspace_active()).then_some(toolbar))
+            .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.workspace_controls().into_iter().map(|spec|
+                optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
+            .children(self.model.workspace_summary().into_iter().map(|line| div().child(line)))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.git_capture_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
             .children(self.model.git_capture_summary().into_iter().map(|line| div().child(line)))

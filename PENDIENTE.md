@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 visor nativo de workspace real de confianza: apertura explícita, listado/lectura mediante ai-workspace, lock cooperativo externo por operación, paginación, navegación padre/raíz, preview UTF-8 por bytes escapados con hash y límites, cancelación y separación de fixtures. Siete tests escritos, no ejecutados.
+- [ ] **Residual workspace nativo:** pruebas GPUI/Floem y Windows, validación lock/paths, identidad y permisos de producto, buffers editables y escritura CAS/recuperación autorizadas. F04 no es sandbox, F00a/ADR-001 abiertos.
+
 - [x] F00a/F08 integración de visor Git: captura porcelain v2 offline explícita, parser ai-git-inspect existente, rama/HEAD/upstream y contadores por estado, filtros, páginas 50, selección con metadata rename/copy/submodule, paths escapados, worker single-flight y revisiones/cancelación; diff de ejemplo separado y recarga al regresar. Nueve tests escritos (uno Unix), incluido aislamiento entre diff y captura en el modelo, no ejecutados.
 - [ ] **Residual Git nativo:** validar ambos toolkits, límites/lectura/cancelación/disposición de ventana; adquisición Git real, correlación con snapshots y workspace, acciones autorizadas y evidencia F08/F08a pendientes. F00a/ADR-001 abiertos.
 

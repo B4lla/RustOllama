@@ -3467,3 +3467,35 @@
         assert!(!model.presentation_display().rows.iter().any(|row| row.text.contains("real-file.rs")));
         Ok(())
     }
+
+
+    #[test]
+    fn workspace_native_view_is_separate_from_fixture_explorer_and_child_window() -> io::Result<()> {
+        let temp=tempfile::tempdir()?;
+        let fixture=temp.path().join("fixture");let source=temp.path().join("source");let control=temp.path().join("control");
+        fs::create_dir(&fixture)?;fs::create_dir(&source)?;fs::create_dir(&control)?;
+        fs::write(fixture.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(source.join("private.txt"),"workspace text")?;
+        let mut model=Model::new(fixture)?;
+        model.workspace_view.configure(source,control);
+        assert!(model.dispatch(Action::Select(Panel::Explorer)));
+        let old=model.explorer_token().ok_or_else(||invalid("explorer token"))?;
+        let get=|m:&Model,id|m.workspace_controls().into_iter().find(|s|s.id==id)
+            .and_then(|s|s.action).ok_or_else(||invalid("workspace control"));
+        assert!(model.dispatch(get(&model,"workspace-open")?));
+        assert!(model.explorer_token().is_none());
+        assert!(!model.explorer_key(old,Key::Insert("old")));
+        assert!(!model.dispatch(Action::Refresh));
+        assert!(model.dispatch(get(&model,"workspace-load")?));
+        let request=model.take_workspace().ok_or_else(||invalid("workspace request"))?;
+        assert!(model.complete_workspace(request.run()));
+        assert!(model.presentation_display().rows.iter().any(|r|r.text.contains("private.txt")));
+        assert!(!model.display().rows.iter().any(|r|r.text.contains("private.txt")));
+        let mut child=model.fork_window()?;
+        assert!(child.dispatch(Action::Select(Panel::Explorer)));
+        assert!(child.workspace_controls().is_empty());
+        assert!(model.dispatch(get(&model,"workspace-close")?));
+        assert!(!model.workspace_active());
+        assert!(model.explorer_token().is_some());
+        Ok(())
+    }
