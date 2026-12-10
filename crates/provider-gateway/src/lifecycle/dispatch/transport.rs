@@ -55,6 +55,14 @@ impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false })
     }
+    pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
+    pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
+    pub(crate) fn check_active(&self, pool: &mut Pool, now: u64) -> Result<(), Error> {
+        self.healthy()?;
+        self.dispatch.active(pool, now)?;
+        Ok(())
+    }
+    pub(crate) fn mark_io_failure(&mut self, pool: &mut Pool) { self.poison(pool); }
     pub fn phase(&self) -> codex::Phase { self.dispatch.phase() }
     pub fn pending(&self) -> Option<&codex::Ticket> { self.dispatch.pending() }
     pub fn pending_bytes(&self) -> usize { self.decoder.pending_bytes() }

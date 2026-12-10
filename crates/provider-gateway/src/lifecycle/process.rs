@@ -1,0 +1,477 @@
+//! F13 supervised direct-child stdio laboratory.
+//! A reviewed executable and dedicated profile are not an OS sandbox.
+//! No authentication, account discovery, secret access or automatic launch.
+//! The caller owns the trusted clock, lifecycle serialization and process tree.
+use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
+use super::dispatch::transport::{Decoded, Error as WireError, Transport};
+use crate::{codex, AccountSnapshot, Negotiated};
+use ai_domain::EvidenceId;
+use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
+use std::{fs::{self, File}, io::Read, path::{Path, PathBuf}, process::Stdio, time::Duration};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout, Command}};
+
+const MAX_EXECUTABLE: u64 = 512 * 1024 * 1024;
+const MAX_IO_MS: u64 = 30_000;
+const READ_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Lifecycle(LifeError), Wire(WireError), Path, ChangedExecutable, Review,
+    State, Timeout, Io, Disconnected, Limit,
+}
+impl From<LifeError> for Error {
+    fn from(e: LifeError) -> Self { Self::Lifecycle(e) }
+}
+impl From<WireError> for Error {
+    fn from(e: WireError) -> Self { Self::Wire(e) }
+}
+
+fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {
+    if !path.is_absolute() { return Err(Error::Path); }
+    let metadata = fs::symlink_metadata(path).map_err(|_| Error::Path)?;
+    if metadata.file_type().is_symlink() || (file && !metadata.is_file()) || (!file && !metadata.is_dir()) {
+        return Err(Error::Path);
+    }
+    let path = fs::canonicalize(path).map_err(|_| Error::Path)?;
+    if path.to_str().is_none() { return Err(Error::Path); }
+    Ok(path)
+}
+fn hash_file(path: &Path) -> Result<Digest, Error> {
+    let mut file = File::open(path).map_err(|_| Error::Path)?;
+    let metadata = file.metadata().map_err(|_| Error::Path)?;
+    if !metadata.is_file() || metadata.len() > MAX_EXECUTABLE { return Err(Error::Limit); }
+    let mut buffer = [0; 65536];
+    let mut total = 0u64;
+    let mut hash = Sha256::new();
+    loop {
+        let n = file.read(&mut buffer).map_err(|_| Error::Io)?;
+        if n == 0 { break; }
+        total += n as u64;
+        if total > MAX_EXECUTABLE { return Err(Error::Limit); }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hash.finalize().into())
+}
+fn field(hash: &mut Sha256, data: &[u8]) {
+    hash.update((data.len() as u64).to_le_bytes());
+    hash.update(data);
+}
+fn overlap(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }
+
+/// Exact immutable launch intent. Never log paths or environment values.
+/// Profile and workspace must already exist and be disjoint.
+pub struct Prepared {
+    start: Start,
+    executable: PathBuf,
+    expected: Digest,
+    profile: PathBuf,
+    cwd: PathBuf,
+    system_root: Option<PathBuf>,
+    fingerprint: Digest,
+}
+impl Prepared {
+    pub fn new(start: Start, executable: &Path, expected: Digest, profile: &Path,
+        cwd: &Path, system_root: Option<&Path>) -> Result<Self, Error> {
+        if start.surface != Surface::CodexAppServer || expected == [0; 32] {
+            return Err(Error::Review);
+        }
+        let executable = canonical(executable, true)?;
+        #[cfg(windows)]
+        if !executable.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            return Err(Error::Path);
+        }
+        let profile = canonical(profile, false)?;
+        let cwd = canonical(cwd, false)?;
+        if overlap(&profile, &cwd) || executable.starts_with(&profile) || executable.starts_with(&cwd) {
+            return Err(Error::Path);
+        }
+        #[cfg(not(windows))]
+        if system_root.is_some() { return Err(Error::Path); }
+        #[cfg(windows)]
+        if system_root.is_none() { return Err(Error::Path); }
+        let system_root = system_root.map(|p| canonical(p, false)).transpose()?;
+        if system_root.as_ref().is_some_and(|p| overlap(p, &profile) || overlap(p, &cwd)) {
+            return Err(Error::Path);
+        }
+        if hash_file(&executable)? != expected { return Err(Error::ChangedExecutable); }
+        let mut h = Sha256::new();
+        field(&mut h, b"rust-ai/codex-launch/v1;app-server;env-clear;stdio;stderr-null");
+        field(&mut h, &start.worker.epoch);
+        field(&mut h, &start.worker.id.to_le_bytes());
+        field(&mut h, start.run.as_str().as_bytes());
+        field(&mut h, &start.deadline_ms.to_le_bytes());
+        field(&mut h, &start.release);
+        field(&mut h, &start.profile_root);
+        field(&mut h, &expected);
+        for p in [&executable, &profile, &cwd] {
+            field(&mut h, p.to_str().ok_or(Error::Path)?.as_bytes());
+        }
+        if let Some(p) = &system_root { field(&mut h, p.to_str().ok_or(Error::Path)?.as_bytes()); }
+        let fingerprint = h.finalize().into();
+        Ok(Self { start, executable, expected, profile, cwd, system_root, fingerprint })
+    }
+    pub fn fingerprint(&self) -> Digest { self.fingerprint }
+
+    fn verify_files(&self) -> Result<(), Error> {
+        if canonical(&self.executable, true)? != self.executable
+            || canonical(&self.profile, false)? != self.profile
+            || canonical(&self.cwd, false)? != self.cwd {
+            return Err(Error::Path);
+        }
+        if let Some(root) = &self.system_root {
+            if canonical(root, false)? != *root { return Err(Error::Path); }
+        }
+        if hash_file(&self.executable)? != self.expected { return Err(Error::ChangedExecutable); }
+        Ok(())
+    }
+}
+
+/// Authenticated host review of the exact launch fingerprint and account
+/// profile. These fields are metadata; the host must verify ACLs, canonical
+/// aliases, account ownership, distribution and release/binary association.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchReview {
+    pub fingerprint: Digest,
+    pub evidence: EvidenceId,
+    pub expires_ms: u64,
+    pub confirmed: bool,
+    pub release_verified: bool,
+    pub profile_verified: bool,
+}
+fn claim(pool: &mut Pool, now: u64, prepared: &Prepared, review: &LaunchReview,
+    account: &AccountSnapshot, negotiated: &Negotiated) -> Result<(), Error> {
+    pool.advance(now)?;
+    let w = pool.worker(prepared.start.worker)?;
+    if !matches!(&w.state, State::Starting(s) if s == &prepared.start) || w.launch_claimed {
+        return Err(Error::State);
+    }
+    if !review.confirmed || !review.release_verified || !review.profile_verified
+        || review.fingerprint != prepared.fingerprint || now >= review.expires_ms
+        || review.expires_ms > prepared.start.deadline_ms || w.review.evidence == review.evidence {
+        return Err(Error::Review);
+    }
+    w.review.check(&w.thread, account, negotiated, now, true)?;
+    pool.worker_mut(prepared.start.worker)?.launch_claimed = true;
+    Ok(())
+}
+fn quarantine_start(pool: &mut Pool, start: &Start) {
+    if let Ok(w) = pool.worker_mut(start.worker) {
+        if matches!(&w.state, State::Starting(s) if s == start) && w.launch_claimed {
+            Pool::quarantine(w, Uncertain::Ambiguous);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadProgress { Idle, Frames(usize) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectExit { pub worker: WorkerId, pub code: Option<i32> }
+
+/// Owns only the direct child and its pipes. kill_on_drop is best effort;
+/// no descendant/ACL/network isolation or authenticated recovery is implied.
+pub struct Process {
+    start: Start,
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Option<ChildStdout>,
+    connection: Option<codex::ConnectionId>,
+    interrupted_io: bool,
+    closed: bool,
+}
+impl Process {
+    /// Called within the host's Tokio runtime. Re-hash immediately before
+    /// claiming; clock is sampled afterwards to avoid a stale launch permit.
+    /// No PATH/API-key inheritance and no arbitrary argv or shell wrapper.
+    pub fn launch(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
+        account: &AccountSnapshot, negotiated: &Negotiated,
+        clock: impl FnOnce() -> u64) -> Result<Self, Error> {
+        prepared.verify_files()?;
+        claim(pool, clock(), &prepared, &review, account, negotiated)?;
+        let mut command = Command::new(&prepared.executable);
+        command.arg("app-server").current_dir(&prepared.cwd).env_clear()
+            .env("CODEX_HOME", &prepared.profile)
+            .env("HOME", &prepared.profile)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            command.env("USERPROFILE", &prepared.profile);
+            if let Some(root) = &prepared.system_root { command.env("SystemRoot", root); }
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => { quarantine_start(pool, &prepared.start); return Err(Error::Io); },
+        };
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            quarantine_start(pool, &prepared.start);
+            let _ = child.start_kill();
+            return Err(Error::Io);
+        };
+        Ok(Self { start: prepared.start, child, input: Some(input), output: Some(output),
+            connection: None, interrupted_io: false, closed: false })
+    }
+    pub fn worker(&self) -> WorkerId { self.start.worker }
+
+    /// This does not discover identity: host must independently observe it
+    /// and supply exact evidence. Pre-ready account handshake is not included.
+    pub fn ready(&mut self, pool: &mut Pool, now: u64, observation: Observation,
+        account: &AccountSnapshot, negotiated: &Negotiated) -> Result<Lease, Error> {
+        if self.closed || self.interrupted_io { return Err(Error::State); }
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            quarantine_start(pool, &self.start);
+            self.closed = true;
+            return Err(Error::Disconnected);
+        }
+        Ok(pool.ready(now, &self.start, observation, account, negotiated)?)
+    }
+
+    fn active(&mut self, pool: &mut Pool, now: u64, transport: &mut Transport) -> Result<(), Error> {
+        if transport.lease().worker != self.start.worker { return Err(Error::State); }
+        transport.check_active(pool, now)?;
+        if self.connection.as_ref().is_some_and(|c| c != transport.connection()) {
+            return Err(Error::State);
+        }
+        if self.closed || self.interrupted_io || !matches!(self.child.try_wait(), Ok(None)) {
+            transport.mark_io_failure(pool);
+            self.closed = true;
+            return Err(Error::Disconnected);
+        }
+        self.connection = Some(transport.connection().clone());
+        Ok(())
+    }
+
+    fn budget(deadline: u64, now: u64, requested: u64) -> Result<Duration, Error> {
+        if requested == 0 || requested > MAX_IO_MS { return Err(Error::Limit); }
+        let left = deadline.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Timeout)?;
+        Ok(Duration::from_millis(left.min(requested)))
+    }
+    fn io_failed(&mut self, pool: &mut Pool, transport: &mut Transport, error: Error) -> Error {
+        self.closed = true;
+        self.interrupted_io = false;
+        transport.mark_io_failure(pool);
+        error
+    }
+
+    async fn write_staged(&mut self, pool: &mut Pool, transport: &mut Transport,
+        bytes: &[u8], duration: Duration) -> Result<(), Error> {
+        if bytes.is_empty() || bytes.len() > crate::framing::MAX_FRAME_BYTES {
+            return Err(self.io_failed(pool, transport, Error::Limit));
+        }
+        // If this future is cancelled while waiting, the next operation
+        // observes interrupted_io; there is no resend of partial bytes.
+        self.interrupted_io = true;
+        let result = match self.input.as_mut() {
+            Some(input) => tokio::time::timeout(duration, async {
+                input.write_all(bytes).await?;
+                input.flush().await
+            }).await,
+            None => return Err(self.io_failed(pool, transport, Error::State)),
+        };
+        match result {
+            Ok(Ok(())) => { self.interrupted_io = false; Ok(()) },
+            Ok(Err(_)) => Err(self.io_failed(pool, transport, Error::Io)),
+            Err(_) => Err(self.io_failed(pool, transport, Error::Timeout)),
+        }
+    }
+
+    /// Stage only a dispatcher-generated frame, then perform bounded physical
+    /// write under the same mutable host ownership. Clock sampled again on
+    /// completion. Provider effects may still occur during a partial write.
+    pub async fn send(&mut self, pool: &mut Pool, transport: &mut Transport,
+        operation: codex::Operation, account: &AccountSnapshot, negotiated: &Negotiated,
+        policy: Digest, params: Option<Map<String, Value>>, timeout_ms: u64,
+        mut clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        self.active(pool, now, transport)?;
+        Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        let mut bytes = Vec::new();
+        let ticket = transport.send(pool, now, operation, account, negotiated, policy, params, &mut bytes)?;
+        let now = clock();
+        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        let duration = match Self::budget(transport.lease().deadline_ms, now, timeout_ms) {
+            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
+        };
+        self.write_staged(pool, transport, &bytes, duration).await?;
+        transport.check_active(pool, clock())?;
+        Ok(ticket)
+    }
+    pub async fn initialized(&mut self, pool: &mut Pool, transport: &mut Transport,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest, timeout_ms: u64,
+        mut clock: impl FnMut() -> u64) -> Result<(), Error> {
+        let now = clock();
+        self.active(pool, now, transport)?;
+        Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        let mut bytes = Vec::new();
+        transport.initialized(pool, now, account, negotiated, policy, &mut bytes)?;
+        let now = clock();
+        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        let duration = match Self::budget(transport.lease().deadline_ms, now, timeout_ms) {
+            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
+        };
+        self.write_staged(pool, transport, &bytes, duration).await?;
+        transport.check_active(pool, clock())?;
+        Ok(())
+    }
+
+    /// Read at most one fixed-size chunk; idle poll does not invent a
+    /// terminal or reset the lifecycle deadline. Decoder/sink remain trusted.
+    pub async fn poll(&mut self, pool: &mut Pool, transport: &mut Transport,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        decode: impl FnMut(codex::Incoming, &str) -> Result<Decoded, WireError>,
+        evidence: impl FnMut(EvidenceId) -> Result<(), WireError>) -> Result<ReadProgress, Error> {
+        let now = clock();
+        self.active(pool, now, transport)?;
+        let duration = Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        let mut bytes = [0; READ_BYTES];
+        self.interrupted_io = true;
+        let result = match self.output.as_mut() {
+            Some(output) => tokio::time::timeout(duration, output.read(&mut bytes)).await,
+            None => return Err(self.io_failed(pool, transport, Error::State)),
+        };
+        self.interrupted_io = false;
+        let now = clock();
+        transport.check_active(pool, now)?;
+        match result {
+            Err(_) => Ok(ReadProgress::Idle),
+            Ok(Ok(0)) => {
+                let _ = transport.disconnected(pool, now);
+                self.closed = true;
+                Err(Error::Disconnected)
+            },
+            Ok(Ok(n)) => {
+                let connection = transport.connection().clone();
+                match transport.receive(pool, now, &connection, &bytes[..n], decode, evidence) {
+                    Ok(n) => Ok(ReadProgress::Frames(n)),
+                    Err(e) => { self.closed = true; Err(e.into()) },
+                }
+            },
+            Ok(Err(_)) => Err(self.io_failed(pool, transport, Error::Io)),
+        }
+    }
+
+    /// Exact stop intent only. Reaping the direct child is NOT proof that
+    /// descendants or resources are gone; never calls Pool::exit itself.
+    pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
+        pool.advance(now)?;
+        if stop.worker != self.start.worker
+            || !matches!(&pool.worker(stop.worker)?.state, State::Stopping(current) if current == &stop) {
+            return Err(Error::State);
+        }
+        let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;
+        self.closed = true;
+        self.input.take();
+        self.output.take();
+        let status = match self.child.try_wait().map_err(|_| Error::Io)? {
+            Some(status) => status,
+            None => {
+                self.child.start_kill().map_err(|_| Error::Io)?;
+                tokio::time::timeout(duration, self.child.wait()).await
+                    .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?
+            },
+        };
+        Ok(DirectExit { worker: stop.worker, code: status.code() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{AccountKey, AccountId, AccountState, Billing, Binding, Capabilities, Mode,
+        ModelId, NegotiationId, ProviderId, Scope, Selection, ThreadBinding, ThreadId, ThreadOrigin};
+    use ai_domain::{ConversationId, OwnerId, RunId, Support, Version, WorkspaceId};
+    use super::super::{AccessReview, Admission, Limits};
+
+    fn fixture() -> (Pool, Start, AccountSnapshot, Negotiated) {
+        let owner = OwnerId::parse("owner").unwrap();
+        let scope = Scope { owner: owner.clone(), workspace: WorkspaceId::parse("workspace").unwrap(),
+            project: None, conversation: ConversationId::parse("chat").unwrap() };
+        let key = AccountKey { owner, provider: ProviderId::parse("codex").unwrap(), account: AccountId::parse("account").unwrap() };
+        let model = ModelId::parse("model").unwrap();
+        let a = AccountSnapshot { key: key.clone(), scope: scope.clone(), state: AccountState::Active,
+            billing: Billing::Subscription, valid_until_ms: 1000 };
+        let n = Negotiated { account: key.clone(), model: model.clone(), revision: NegotiationId::parse("rev").unwrap(),
+            contract: Version::V1, valid_until_ms: 1000, capabilities: Capabilities { agent: Support::Supported, ..Capabilities::default() }, efforts: vec![] };
+        let b = Binding::admit(Selection { scope, account: key, model, mode: Mode::NativeAgent, effort: None }, &a, &n, 0).unwrap();
+        let thread = ThreadBinding::new(ThreadId::parse("thread").unwrap(), b.clone(), ThreadOrigin::New).unwrap();
+        let review = AccessReview { binding: b, surface: Surface::CodexAppServer, release: [2;32], profile_root: [3;32],
+            native_identity: [4;32], policy_revision: [5;32], evidence: EvidenceId::parse("review").unwrap(),
+            reviewed_at_ms: 0, expires_at_ms: 100, distribution_authorized: true };
+        let mut p = Pool::new([1;32], Limits { workers: 1, startup_ms: 20, run_ms: 30, idle_ms: 10, stop_ms: 10 }, 0).unwrap();
+        let Admission::Start(start) = p.admit(1, RunId::parse("run").unwrap(), thread, review, &a, &n, true).unwrap()
+            else { panic!("start"); };
+        (p, start, a, n)
+    }
+    fn spec(start: Start) -> Prepared {
+        // Private unit fixture: tests the claim only, not executable or I/O.
+        Prepared { start, executable: PathBuf::from("fixture"), expected: [8;32],
+            profile: PathBuf::from("profile"), cwd: PathBuf::from("workspace"),
+            system_root: None, fingerprint: [9;32] }
+    }
+    fn review() -> LaunchReview {
+        LaunchReview { fingerprint: [9;32], evidence: EvidenceId::parse("launch").unwrap(),
+            expires_ms: 20, confirmed: true, release_verified: true, profile_verified: true }
+    }
+    #[test]
+    fn exact_launch_claim_is_single_use() {
+        let (mut p, start, a, n) = fixture();
+        let s = spec(start);
+        assert!(claim(&mut p, 2, &s, &review(), &a, &n).is_ok());
+        assert_eq!(claim(&mut p, 2, &s, &review(), &a, &n), Err(Error::State));
+    }
+    #[test]
+    fn launch_review_and_account_are_rechecked() {
+        let (mut p, start, mut a, n) = fixture();
+        let s = spec(start);
+        let mut r = review(); r.fingerprint = [1;32];
+        assert_eq!(claim(&mut p, 2, &s, &r, &a, &n), Err(Error::Review));
+        a.state = AccountState::Revoked;
+        assert!(claim(&mut p, 2, &s, &review(), &a, &n).is_err());
+        assert!(!p.worker(s.start.worker).unwrap().launch_claimed);
+    }
+    #[test]
+    fn old_or_overlong_review_never_claims() {
+        let (mut p, start, a, n) = fixture();
+        let s = spec(start);
+        let mut r = review(); r.expires_ms = 22;
+        assert_eq!(claim(&mut p, 2, &s, &r, &a, &n), Err(Error::Review));
+        assert_eq!(claim(&mut p, 20, &s, &review(), &a, &n), Err(Error::Review));
+    }
+    #[test]
+    fn file_hash_and_path_overlap_are_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("codex.exe");
+        fs::write(&binary, b"fixture").unwrap();
+        let profile = temp.path().join("profile"); fs::create_dir(&profile).unwrap();
+        let cwd = temp.path().join("cwd"); fs::create_dir(&cwd).unwrap();
+        let sys = temp.path().join("system"); fs::create_dir(&sys).unwrap();
+        let system = if cfg!(windows) { Some(sys.as_path()) } else { None };
+        let (_, start, _, _) = fixture();
+        let digest = hash_file(&binary).unwrap();
+        assert!(matches!(Prepared::new(start.clone(), &binary, digest, &profile, &profile, system), Err(Error::Path)));
+        assert!(matches!(Prepared::new(start.clone(), &binary, [99;32], &profile, &cwd, system), Err(Error::ChangedExecutable)));
+        let prepared = Prepared::new(start, &binary, digest, &profile, &cwd, system).unwrap();
+        fs::write(&binary, b"changed").unwrap();
+        assert_eq!(prepared.verify_files(), Err(Error::ChangedExecutable));
+    }
+    #[test]
+    fn io_budget_never_extends_lease() {
+        assert_eq!(Process::budget(10, 8, 30), Ok(Duration::from_millis(2)));
+        assert_eq!(Process::budget(10, 10, 30), Err(Error::Timeout));
+        assert_eq!(Process::budget(10, 8, 0), Err(Error::Limit));
+    }
+    #[test]
+    fn failed_launch_keeps_exact_worker_quarantined() {
+        let (mut p, start, a, n) = fixture();
+        let s = spec(start.clone());
+        claim(&mut p, 2, &s, &review(), &a, &n).unwrap();
+        quarantine_start(&mut p, &start);
+        assert_eq!(p.views()[0].phase, super::super::Phase::Quarantined);
+        assert!(p.views()[0].requires_reconciliation);
+    }
+}

@@ -3,6 +3,7 @@
 //! All observations and reviews must originate from a trusted host.
 pub mod sessions;
 pub mod dispatch;
+pub mod process;
 use crate::{AccountKey, AccountSnapshot, Billing, Binding, Mode, Negotiated, ThreadBinding};
 use ai_domain::{EvidenceId, RunId, Support};
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,6 +137,7 @@ struct Worker {
     uncertain: bool,
     maintenance: Option<u64>,
     dispatch_claimed: bool,
+    launch_claimed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -340,7 +342,7 @@ impl Pool {
         self.threads.insert(thread.id().as_str().to_owned(), thread.clone());
         self.workers.insert(worker.id, Worker {
             thread, review, state: State::Starting(start.clone()), last_run: run.clone(),
-            last_sequence: 0, last_evidence: None, uncertain: false, maintenance: None, dispatch_claimed: false,
+            last_sequence: 0, last_evidence: None, uncertain: false, maintenance: None, dispatch_claimed: false, launch_claimed: false,
         });
         self.seen_runs.insert(run.as_str().to_owned());
         Ok(Admission::Start(start))
