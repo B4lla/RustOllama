@@ -142,6 +142,7 @@ impl Process {
         }
         w.review.check(&w.thread, account, negotiated, now, true)?;
         if !matches!(self.child.try_wait(), Ok(None)) { return Err(Error::Disconnected); }
+        self.check_group()?;
         Ok(())
     }
     fn bootstrap_failed(&mut self, pool: &mut Pool) {

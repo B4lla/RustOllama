@@ -2,7 +2,7 @@
 //! arbitrary RPC, account switch, secret read, export or automatic login.
 //! The principal host must durably claim profile exclusivity before spawn
 //! and retain it across crashes, cancellation and ambiguous exit.
-use super::{canonical, field, hash_file, overlap, Error, READ_BYTES, MAX_IO_MS};
+use super::{canonical, field, hash_file, overlap, Error, READ_BYTES, MAX_IO_MS, auth_tree::Tree};
 use crate::{codex, framing};
 use crate::codex::wire_v2::{self, auth};
 use crate::codex::{checkpoint::Anchor, profile_journal::{Journal, AnchorStore, ActivationReview}};
@@ -164,6 +164,7 @@ pub struct LoginProcess {
     claim: EvidenceId,
     attempt: auth::Attempt,
     child: Child,
+    tree: Tree,
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
     frames: framing::Decoder,
@@ -176,8 +177,9 @@ pub struct LoginProcess {
 }
 impl LoginProcess {
     fn launch(prepared: Prepared, decoder: &wire_v2::Decoder, host: &mut impl Host,
-        mut clock: impl FnMut() -> u64) -> Result<Self, Error> {
+        mut tree: Tree, mut clock: impl FnMut() -> u64) -> Result<Self, Error> {
         prepared.verify_files()?;
+        tree.prepare(prepared.fingerprint())?;
         let now = clock();
         let attempt = auth::Attempt::new(prepared.review.clone(), decoder, wire_v2::SOURCE_COMMIT, now)
             .map_err(|_| Error::Review)?;
@@ -199,14 +201,16 @@ impl LoginProcess {
                 command.env("USERPROFILE", &prepared.profile);
                 if let Some(root) = &prepared.system_root { command.env("SystemRoot", root); }
             }
+            tree.prepare(prepared.fingerprint())?;
             let mut child = command.spawn().map_err(|_| Error::Io)?;
+            tree.attach(&mut child)?;
             let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
-                let _ = child.start_kill(); return Err(Error::Io);
+                let _ = tree.signal(&mut child); return Err(Error::Io);
             };
             Ok((child, input, output, now))
         })();
         match result {
-            Ok((child, input, output, last_now)) => Ok(Self { prepared, claim, attempt, child,
+            Ok((child, input, output, last_now)) => Ok(Self { prepared, claim, attempt, child, tree,
                 input: Some(input), output: Some(output), frames, last_now, initialized: false,
                 interrupted: false, failed: false, exit: None, handed_off: false }),
             Err(e) => { host.launch_uncertain(&prepared, &claim); Err(e) }
@@ -220,7 +224,7 @@ impl LoginProcess {
             self.attempt.fail();
             self.input.take();
             self.output.take();
-            let _ = self.child.start_kill();
+            let _ = self.tree.signal(&mut self.child);
             host.launch_uncertain(&self.prepared, &self.claim);
         }
         e
@@ -237,7 +241,7 @@ impl LoginProcess {
         if !host.check_claim(&self.prepared, &self.claim, now) || !host.revalidate(&self.prepared.review, now) {
             return Err(self.fail(host, Error::Review));
         }
-        if !matches!(self.child.try_wait(), Ok(None)) { return Err(self.fail(host, Error::Disconnected)); }
+        if let Err(e) = self.tree.check(&mut self.child) { return Err(self.fail(host, e)); }
         Ok(())
     }
     async fn write(&mut self, bytes: &[u8], duration: Duration, host: &mut impl Host) -> Result<(), Error> {
@@ -376,12 +380,9 @@ impl LoginProcess {
         if let Some(exit) = self.exit { return Ok(exit); }
         self.input.take(); self.output.take();
         self.interrupted = true;
-        if self.child.try_wait().map_err(|_| Error::Io)?.is_none() {
-            self.child.start_kill().map_err(|_| Error::Io)?;
-        }
-        let status = tokio::time::timeout(Duration::from_millis(timeout_ms), self.child.wait()).await
-            .map_err(|_| Error::Timeout)?.map_err(|_| Error::Io)?;
-        let exit = Exit { code: status.code() };
+        let wall = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let code = self.tree.stop(&mut self.child, wall).await?;
+        let exit = Exit { code };
         self.exit = Some(exit);
         self.interrupted = false;
         Ok(exit)
@@ -408,6 +409,7 @@ impl LoginProcess {
         let evidence = match host.verify_exit(&self.prepared, &self.claim, exit, true, now) {
             Ok(e) => e, Err(e) => return Err(self.fail(host, e)),
         };
+        if let Err(e) = self.tree.verify_empty() { return Err(self.fail(host, e)); }
         if evidence == self.claim || &evidence == receipt.evidence()
             || evidence == self.prepared.review.evidence { return Err(self.fail(host, Error::Review)); }
         // Never unlock here. Registration must atomically commit the exact
@@ -501,9 +503,23 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
     pub fn launch(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
         decoder: &wire_v2::Decoder, authority: &'a mut H, mut clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
+        Self::launch_tree(prepared, journal, store, decoder, authority, Tree::default(), &mut clock)
+    }
+    /// Dedicated Linux cgroup bound to the exact OAuth launch fingerprint.
+    /// No browser process is put in this group by the adapter.
+    #[cfg(target_os = "linux")]
+    pub fn launch_with_cgroup(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
+        decoder: &wire_v2::Decoder, authority: &'a mut H, group: super::cgroup::Group,
+        clock: impl FnMut() -> u64,
+    ) -> Result<Self, Error> {
+        Self::launch_tree(prepared, journal, store, decoder, authority, Tree::with_group(group), clock)
+    }
+    fn launch_tree(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
+        decoder: &wire_v2::Decoder, authority: &'a mut H, tree: Tree, mut clock: impl FnMut() -> u64,
+    ) -> Result<Self, Error> {
         let process = {
             let mut host = JournalAuthority { journal, store, host: authority, last_now: 0 };
-            LoginProcess::launch(prepared, decoder, &mut host, &mut clock)?
+            LoginProcess::launch(prepared, decoder, &mut host, tree, &mut clock)?
         };
         Ok(Self { process, journal, store, authority, blocked: false })
     }
@@ -559,6 +575,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
                 || !self.authority.revalidate(&self.process.prepared.review, now) {
                 return Err(Error::Review);
             }
+            self.process.tree.verify_empty()?;
             let evidence = register(&registration, now)?;
             let staged = self.journal.commit_registration(self.store, registration, &evidence, now)
                 .map_err(|_| Error::Review)?;
@@ -575,6 +592,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
             if final_now < observed || final_now >= self.process.prepared.review.expires_ms {
                 return Err(Error::Timeout);
             }
+            self.process.tree.verify_empty()?;
             self.journal.commit_activation(self.store, final_now, &activation)
                 .map_err(|_| Error::Review)?;
             Ok(())

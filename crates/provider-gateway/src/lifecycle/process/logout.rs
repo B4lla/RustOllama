@@ -1,12 +1,13 @@
 //! One dedicated physical Codex logout child, after durable revocation and
 //! independent cleanup of every inference/onboarding worker for that profile.
 //! Cancellation leaves the journal claim held; no implicit retry or re-login.
-use super::{canonical, hash_file, overlap, onboarding, Error as ProcessError, MAX_IO_MS, READ_BYTES};
+use super::{canonical, field, hash_file, overlap, onboarding, auth_tree::Tree, Error as ProcessError, MAX_IO_MS, READ_BYTES};
+use sha2::{Digest as _, Sha256};
 use crate::{codex::{profile_journal::{self, Journal, AnchorStore}, wire_v2::{self, auth::AccountView, logout::{self, Phase, Review, Sequence}}}, framing};
 use crate::lifecycle::Digest;
 use ai_domain::EvidenceId;
 use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{ChildStdin, ChildStdout, Command}, time::{Instant, timeout_at}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout, Command}, time::{Instant, timeout_at}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -56,6 +57,21 @@ impl Prepared {
     pub fn binary(&self) -> Digest { self.binary }
     pub fn profile(&self) -> &Path { &self.profile }
     pub fn cwd(&self) -> &Path { &self.cwd }
+    /// Domain-separated exact physical logout intent, not the login/run fingerprint.
+    pub fn fingerprint(&self) -> Result<Digest, Error> {
+        let mut h = Sha256::new();
+        field(&mut h, b"rust-ai/codex-logout-child/v1;app-server;env-clear;stdio");
+        for bytes in [&self.review.profile, &self.review.release, &self.review.schema, &self.review.policy,
+            &self.review.identity, &self.binary] { field(&mut h, bytes); }
+        for s in [self.review.account.owner.as_str(), self.review.account.provider.as_str(),
+            self.review.account.account.as_str(), self.review.evidence.as_str()] { field(&mut h, s.as_bytes()); }
+        for v in [self.review.generation, self.review.observed_ms, self.review.expires_ms] { field(&mut h, &v.to_le_bytes()); }
+        for path in [&self.executable, &self.profile, &self.cwd] {
+            field(&mut h, path.to_str().ok_or(ProcessError::Path)?.as_bytes());
+        }
+        if let Some(root) = &self.system_root { field(&mut h, root.to_str().ok_or(ProcessError::Path)?.as_bytes()); }
+        Ok(h.finalize().into())
+    }
     fn verify_files(&self) -> Result<(), Error> {
         if canonical(&self.executable, true)? != self.executable
             || canonical(&self.profile, false)? != self.profile
@@ -95,6 +111,8 @@ struct Guard<'a, H, C, S> {
     clock: &'a mut C,
     last: u64,
     wall: Instant,
+    child: Option<Child>,
+    tree: Tree,
 }
 impl<H: Host, C: FnMut() -> u64, S: AnchorStore> Guard<'_, H, C, S> {
     fn live(&mut self) -> Result<u64, Error> {
@@ -106,6 +124,7 @@ impl<H: Host, C: FnMut() -> u64, S: AnchorStore> Guard<'_, H, C, S> {
         self.journal.require_published(self.store)?;
         self.journal.check_logout(now, &self.prepared.review)?;
         if !self.host.revalidate(self.prepared, now) { return Err(ProcessError::Review.into()); }
+        if let Some(child) = &mut self.child { self.tree.check(child)?; }
         self.last = now;
         Ok(now)
     }
@@ -134,7 +153,20 @@ impl<H: Host, C: FnMut() -> u64, S: AnchorStore> Guard<'_, H, C, S> {
 /// clear it. No raw handles escape or are reused by the inference Pool.
 pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
     decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
+    clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
+    execute_tree(prepared, journal, store, decoder, host, timeout_ms, Tree::default(), clock).await
+}
+/// Linux dedicated cgroup path; direct legacy path remains independently reviewed.
+#[cfg(target_os = "linux")]
+pub async fn execute_with_cgroup(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
+    decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
+    group: super::cgroup::Group, clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
+    execute_tree(prepared, journal, store, decoder, host, timeout_ms, Tree::with_group(group), clock).await
+}
+async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
+    decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64, mut tree: Tree,
     mut clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
+    tree.prepare(prepared.fingerprint()?)?;
     if timeout_ms == 0 || timeout_ms > MAX_IO_MS { return Err(ProcessError::Limit.into()); }
     let now = clock();
     let mut seq = Sequence::new(&prepared.review, decoder, now)?;
@@ -142,7 +174,7 @@ pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl
     if !host.revalidate(&prepared, now) { return Err(ProcessError::Review.into()); }
     let wall = Instant::now() + Duration::from_millis(timeout_ms.min(prepared.review.expires_ms - now));
     journal.commit_begin_logout(store, now, &prepared.review)?;
-    let mut guard = Guard { prepared: &prepared, journal, store, host, clock: &mut clock, last: now, wall };
+    let mut guard = Guard { prepared: &prepared, journal, store, host, clock: &mut clock, last: now, wall, child: None, tree };
     prepared.verify_files()?;
     guard.live()?;
     let mut command = Command::new(&prepared.executable);
@@ -154,9 +186,12 @@ pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl
         command.env("USERPROFILE", &prepared.profile);
         if let Some(root) = &prepared.system_root { command.env("SystemRoot", root); }
     }
+    guard.tree.prepare(prepared.fingerprint()?)?;
     let mut child = command.spawn().map_err(|_| ProcessError::Io)?;
+    guard.tree.attach(&mut child)?;
     let mut input = child.stdin.take().ok_or(ProcessError::Io)?;
     let mut output = child.stdout.take().ok_or(ProcessError::Io)?;
+    guard.child = Some(child);
     let mut frames = framing::Decoder::new(framing::MAX_FRAME_BYTES).map_err(|_| ProcessError::Limit)?;
     let mut bytes = [0; READ_BYTES];
     guard.write(&mut input, &onboarding::initialize_frame()?).await?;
@@ -198,14 +233,12 @@ pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl
     guard.live()?;
     drop(input);
     drop(output);
-    if child.try_wait().map_err(|_| ProcessError::Io)?.is_none() {
-        child.start_kill().map_err(|_| ProcessError::Io)?;
-    }
-    let status = timeout_at(wall, child.wait()).await
-        .map_err(|_| ProcessError::Timeout)?.map_err(|_| ProcessError::Io)?;
+    let mut child = guard.child.take().ok_or(ProcessError::State)?;
+    let code = guard.tree.stop(&mut child, wall).await?;
     let now = guard.live()?;
-    let evidence = guard.host.verify_exit(&prepared, onboarding::Exit { code: status.code() }, now)?;
+    let evidence = guard.host.verify_exit(&prepared, onboarding::Exit { code }, now)?;
     let now = guard.live()?;
+    guard.tree.verify_empty()?;
     guard.journal.commit_finish_logout(guard.store, now, &prepared.review, &evidence)?;
     Ok(evidence)
 }

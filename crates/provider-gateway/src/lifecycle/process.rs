@@ -10,6 +10,7 @@ pub mod logout;
 pub mod retirement;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+mod auth_tree;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
 use crate::{codex, AccountSnapshot, Negotiated, ThreadBinding};
