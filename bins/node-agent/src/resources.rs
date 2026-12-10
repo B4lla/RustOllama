@@ -1,5 +1,7 @@
 //! F18/F19 local resource observation. No reservation, process launch or remote telemetry.
-use crate::inventory::{Limit, Memory, parse_limit, parse_meminfo};
+use crate::inventory::{Limit, Memory};
+#[cfg(target_os = "linux")]
+use crate::inventory::{parse_limit, parse_meminfo};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
