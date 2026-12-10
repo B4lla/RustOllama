@@ -38,3 +38,7 @@ Once pruebas nuevas escritas, no ejecutadas. Feature opt-in `syntax-lab` con cin
 ## F09 búsqueda combinada persistente
 
 Siete pruebas nuevas escritas, no ejecutadas; caché dedicada esquema 2, v1 requiere reconstrucción explícita. Sin dependencias nuevas. Ver `docs/evidence/f09-combined-retrieval/closure.md`. No se acredita embeddings, watcher, cuotas físicas ni autorización efectiva.
+
+## F09 watcher nativo y chunks AST
+
+Siete pruebas nuevas escritas, no ejecutadas. Feature `watcher-lab` con notify candidato; no smoke nativo ni escaneo real autorizado. Fragmentación AST integrada sin cambio de esquema. Ver `docs/evidence/f09-native-watcher/closure.md`.

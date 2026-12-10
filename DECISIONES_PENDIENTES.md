@@ -609,3 +609,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F09 símbolos y watcher — implementación candidata
 
 - D71: gramáticas fijadas opt-in (Rust/Python/JS/TS/TSX), catálogo sintáctico parcial explícito; selección de lenguajes final, MSRV/ABI/licencias/toolchain, símbolos estructurales persistentes y LSP opcional pendientes. Hints no son autoridad: definir adaptador OS, debounce, scan completo bajo ACL y transacción de aplicación/ACK; sin asumir que rename preserva identidad. Ver `docs/evidence/f09-structural-retrieval/closure.md`.
+
+### F09 watcher nativo candidato
+
+- notify 8.2.0 opt-in: revisar lockfile/licencias/advisories, backend Windows/Linux, raíces y ACL, límites físicos y estrategia de debounce/rescan antes de activar. Hints conservadores no sustituyen lectura autenticada ni prueba de cobertura. Ver `docs/evidence/f09-native-watcher/closure.md`.

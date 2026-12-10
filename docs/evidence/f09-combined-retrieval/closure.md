@@ -14,3 +14,5 @@ cargo test --locked -p ai-context-engine --all-features
 cargo clippy --locked -p ai-context-engine --all-targets --all-features -- -D warnings
 ```
 Siete pruebas nuevas escritas, no ejecutadas; incluye reapertura, invalidación, permisos, presupuesto, cancelación y rechazo de caché v1. Revisar SQLx/gramáticas, lockfile, corpus, cuotas y autorización antes de producción.
+
+La fragmentación por declaraciones y el watcher candidato se amplían en `docs/evidence/f09-native-watcher/closure.md`; no hay aún ciclo automático de escaneo autorizado en daemon.

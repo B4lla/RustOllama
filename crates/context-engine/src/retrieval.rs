@@ -595,3 +595,47 @@ fn push(chunks: &mut Vec<ChunkRef>, source: &SourceRef, bytes: Range<usize>,
         bytes, first_byte_column: columns.0, last_byte_column_exclusive: columns.1 });
     Ok(())
 }
+
+/// Prefer complete non-overlapping declarations that fit the existing caps.
+/// Oversized parents are skipped so fitting nested declarations can be used.
+/// Gaps and oversized declarations use normal UTF-8 fragmentation. No bytes
+/// are omitted or duplicated; coordinates remain absolute in the source.
+#[cfg(all(feature="fts-lab",feature="syntax-lab"))]
+pub(super) fn split_structured(text:&str,source:&SourceRef,limits:Limits,cap:usize,
+    mut ranges:Vec<Range<usize>>,mut cancelled:impl FnMut()->bool)->Result<Vec<ChunkRef>,Error>{
+    if !limits.valid()||ranges.len()>32768{return Err(Error::Capacity);}
+    ranges.sort_by(|a,b|a.start.cmp(&b.start).then_with(||b.end.cmp(&a.end)));
+    let mut result=Vec::new();
+    let(mut offset,mut line,mut column)=(0usize,1usize,1usize);
+    for range in ranges{
+        if cancelled(){return Err(Error::Cancelled);}
+        let body=text.get(range.clone()).ok_or(Error::Invalid)?;
+        if range.is_empty(){return Err(Error::Invalid);}
+        if range.start<offset||body.len()>limits.chunk_bytes
+            ||body.split_inclusive('\n').take(limits.chunk_lines+1).count()>limits.chunk_lines{continue;}
+        append_region(text,source,limits,cap,offset..range.start,&mut line,&mut column,&mut result)?;
+        append_region(text,source,limits,cap,range.clone(),&mut line,&mut column,&mut result)?;
+        offset=range.end;
+    }
+    append_region(text,source,limits,cap,offset..text.len(),&mut line,&mut column,&mut result)?;
+    if cancelled(){return Err(Error::Cancelled);}
+    Ok(result)
+}
+#[cfg(all(feature="fts-lab",feature="syntax-lab"))]
+fn append_region(text:&str,source:&SourceRef,limits:Limits,cap:usize,range:Range<usize>,
+    line:&mut usize,column:&mut usize,out:&mut Vec<ChunkRef>)->Result<(),Error>{
+    let region=text.get(range.clone()).ok_or(Error::Invalid)?;
+    let pieces=split(region,source,limits,cap.checked_sub(out.len()).ok_or(Error::Capacity)?,Chunking::SplitLongLines)?;
+    for mut piece in pieces{
+        let body=region.get(piece.bytes.clone()).ok_or(Error::Invalid)?;
+        piece.bytes=(range.start+piece.bytes.start)..(range.start+piece.bytes.end);
+        piece.first_line=*line;piece.first_byte_column=*column;
+        for b in body.bytes(){
+            piece.last_line=*line;
+            piece.last_byte_column_exclusive=*column+1;
+            if b==b'\n'{*line+=1;*column=1;}else{*column+=1;}
+        }
+        out.push(piece);
+    }
+    Ok(())
+}

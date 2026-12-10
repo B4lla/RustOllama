@@ -228,7 +228,16 @@ impl IndexDb{
         if text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){return Err(Error::Invalid);}
         if content_hash(text.as_bytes())!=r.indexed.hash{return Err(Error::Stale);}
         if cancelled(){return Err(Error::Cancelled);}
-        let chunks=retrieval::split(text,&r.indexed,self.limits,self.limits.chunks,chunking).map_err(Error::Retrieval)?;
+        // Structured mode uses declaration boundaries only when explicitly
+        // requested with SplitLongLines. WholeLines remains unchanged.
+        #[cfg(feature="syntax-lab")]
+        let chunks=if let Some(data)=syntax.as_ref().filter(|_|chunking==Chunking::SplitLongLines){
+            retrieval::split_structured(text,&r.indexed,self.limits,self.limits.chunks,
+                data.symbols.iter().map(|s|s.bytes.clone()).collect(),&mut cancelled)
+        }else{retrieval::split(text,&r.indexed,self.limits,self.limits.chunks,chunking)};
+        #[cfg(not(feature="syntax-lab"))]
+        let chunks=retrieval::split(text,&r.indexed,self.limits,self.limits.chunks,chunking);
+        let chunks=chunks.map_err(|e|if e==retrieval::Error::Cancelled{Error::Cancelled}else{Error::Retrieval(e)})?;
         let mut tx=self.conn.begin().await?;
         expect_revision(&mut tx,self.binding,expected).await?;
         let old=get(&mut tx,&r.indexed.label).await?;
@@ -284,6 +293,17 @@ impl IndexDb{
         }
         for r in refs{erase(&mut tx,&r.indexed.label).await?;}
         let next=bump(&mut tx,expected).await?;tx.commit().await?;Ok(next)
+    }
+    /// Trusted host inventory for reconciliation. No source text or FTS
+    /// contents; never expose this to a model as an authorization list.
+    pub async fn inventory(&mut self,scope:&Scope,expected:u64)->Result<Vec<Reference>>{
+        if scope!=&self.scope{return Err(Error::Denied);}
+        let mut tx=self.conn.begin().await?;expect_revision(&mut tx,self.binding,expected).await?;
+        let rows:Vec<SourceRow>=sqlx::query_as("SELECT label,hash,original_label,original_hash,provenance,bytes,chunking FROM f09_source ORDER BY label LIMIT ?")
+            .bind(num(self.limits.sources+1)?).fetch_all(&mut *tx).await?;
+        if rows.len()>self.limits.sources{return Err(Error::Integrity);}
+        let refs=rows.into_iter().map(|row|decode(row).map(|(r,_,_)|r)).collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;Ok(refs)
     }
     /// Withdraw every indexed derivative of an exact original snapshot in one
     /// transaction. A newer hash at the same original label is not removed.
