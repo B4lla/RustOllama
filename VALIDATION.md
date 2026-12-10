@@ -23,3 +23,16 @@ unión del reader. Con canario sintético no heredado. Se prueban además
 presupuesto de cierre, recibo pendiente y resultado estable. El workflow
 F05 valida Linux y Windows por separado. Sin árbol completo, aislamiento
 OS, rendimiento en el equipo del usuario ni integración del workbench.
+
+## F05 — Controlador manual para interfaz
+
+Rust 1.85.1 / Linux, lockfile intacto: terminal y broker sin feature
+(50 tests) y con `ai-terminal/pty-lab` (61 tests), 5 smokes PTY reales,
+Clippy estricto y build de ai-terminal opt-in. Los 3 smokes del controlador
+verifican recepción de entrada, resize y salida final, cierre al soltar
+el dueño y que dos sesiones activas no se afectan. Los contratos cubren
+cola llena, controles descartados, apertura denegada o modificada,
+cierre antes de abrir y espera del arranque. El workflow F05 repite
+los contratos y smokes con Windows y Ubuntu.
+Sin UI, hardware del usuario, cancelación de I/O en curso, aislamiento
+ni terminación de árboles. Comandos en [terminal-lab](docs/terminal-lab.md).

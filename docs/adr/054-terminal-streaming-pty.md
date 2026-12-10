@@ -1,6 +1,6 @@
 # ADR-054 — Terminal humana y streaming estructurado F05/F04a
 
-Estado: desarrollo de laboratorio sin ejecución; número concurrente con otras PR, reconciliar. F00/F01/F04 no aceptadas.
+Estado: laboratorio opt-in con smokes nativos y controlador manual; número concurrente con otras PR, reconciliar. F00/F01/F04 no aceptadas.
 
 - Candidato portable-pty =0.9.0, licencia upstream MIT y API cross-platform PTY/ConPTY (https://docs.rs/crate/portable-pty/0.9.0 y https://docs.rs/portable-pty/0.9.0/portable_pty/). Feature opt-in pty-lab; resolución, licencias transitivas, MSRV y pruebas OS pendientes. No nuevo unsafe en el proyecto; dependencia usa APIs nativas internamente.
 - PTY manual separada del ejecutor estructurado. Review SHA-256 liga binario absoluto/cwd/argv/hash/tamaño/capacidad y recheck antes de open; confirmación explícita no es credencial. No autostart, búsqueda PATH ni shell por defecto; CommandBuilder env_clear y TERM=dumb en Unix, comportamiento efectivo de backend no validado. No identidad OS, no sandbox ni protección ante TOCTOU, binarios/dependencias maliciosos o paths concurrentes.
@@ -8,3 +8,5 @@ Estado: desarrollo de laboratorio sin ejecución; número concurrente con otras 
 - Input humano <=16 KiB, ETX y resize 1..512, no tool injection. Poll de exit/reader independientes; kill directo sólo solicitud, no árbol ni confirmación de exit; release I/O explícita tras exit, puede perder salida pendiente y bloquear. Drop best-effort; reader nativo puede quedar bloqueado, no deadline de cleanup ni garantía de reap. Host debe conservar sesión y limitar workers; no usar en UI thread.
 - Ejecutor existente mantiene broker y captura agregada <=1 MiB. Streaming callback de bytes retenidos, secuencia de observación y offset por pipe, no cronología causal; si se supera cap se notifica prefijo, Outcome::OutputLimit domina callback cancel. Callback debe ser rápido; no spool/IPC. Cancel ya lista antes de spawn tras recheck; preflight no interruptible. Prioridad cancel/deadline, select de pipes sin orden fijo. JSON spawned explícito.
 - Sin migraciones, sin actividad externa en esta entrega. Gates: OS, árbol/huérfanos, identidad/sandbox, límites globales y cierre acotado, renderer/IME, cola y spool/IPC, integración F01/F04/F06. 9 pruebas ordinarias nuevas + smoke nativo opt-in y fixture, no ejecutadas.
+
+- El controlador de laboratorio añade worker dedicado, cola FIFO de ocho controles, recibos individuales, cierre fuera de la cola y monitor de sólo lectura. ConPTY no admite entrada hasta confirmar su consulta inicial. Sólo se cuantifica la cola por sesión, no una política global; el cierre no interrumpe una operación nativa ya iniciada. No conecta shell de producto, workbench ni herramientas.

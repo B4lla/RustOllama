@@ -199,3 +199,180 @@ fn native_pty_close_reaps_running_child_and_reader() {
     assert!(!status.exit.unwrap().success);
     assert_ne!(view.bounds().unwrap().1, ReaderState::Reading);
 }
+
+fn wait_worker<T>(mut sample: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(value) = sample() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "terminal worker timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_worker_output(monitor: &worker::Monitor, marker: &str) -> OutputView {
+    wait_worker(|| {
+        let phase = monitor.phase().unwrap();
+        assert!(!matches!(phase, worker::Phase::Finished(_)), "{phase:?}");
+        let view = monitor.output_view().unwrap()?;
+        let ready = matches!(phase, worker::Phase::Active(_))
+            && String::from_utf8_lossy(&view.page(0, 8192).unwrap().bytes).contains(marker);
+        ready.then_some(view)
+    })
+}
+
+fn wait_worker_close(monitor: &worker::Monitor, expected: worker::CloseReason) -> Status {
+    let finish = wait_worker(|| match monitor.phase().unwrap() {
+        worker::Phase::Finished(finish) => Some(finish),
+        _ => None,
+    });
+    let worker::Completion::Closed { reason, report } = finish else {
+        panic!("no native close receipt: {finish:?}");
+    };
+    assert_eq!(reason, expected);
+    assert_eq!(report.outcome, CloseOutcome::Confirmed, "{report:?}");
+    assert_eq!(monitor.phase().unwrap(), worker::Phase::Finished(finish));
+    let status = report.status.unwrap();
+    assert!(status.io_released && status.reader_joined);
+    status
+}
+
+#[test]
+#[ignore = "requires explicit Windows/Linux native PTY spike on disposable fixture"]
+fn native_pty_worker_interactive_and_auto_close() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".pty-fixture"), b"fixture").unwrap();
+    let spec = spec(&dir, Size { rows: 24, cols: 80 });
+    let review = spec.review_sha256();
+    let budget = CloseBudget::new(Duration::from_secs(6)).unwrap();
+    let handle = worker::Worker::launch(spec, review, true, budget).unwrap();
+    let monitor = handle.monitor();
+    let view = wait_worker_output(&monitor, "fixture-ready");
+
+    let size = Size {
+        rows: 36,
+        cols: 107,
+    };
+    let mut resize = handle.resize(size).unwrap();
+    assert_eq!(
+        wait_worker(|| resize.poll().unwrap()),
+        worker::ControlResult::Applied
+    );
+    let mut input = handle.input(b"hello\r\n").unwrap();
+    assert_eq!(
+        wait_worker(|| input.poll().unwrap()),
+        worker::ControlResult::Applied
+    );
+
+    let status = wait_worker_close(&monitor, worker::CloseReason::ChildExited);
+    assert!(status.exit.unwrap().success && !status.stop_requested);
+    assert_eq!(status.size, size);
+    let final_page = view.page(0, 8192).unwrap();
+    let text = String::from_utf8_lossy(&final_page.bytes);
+    assert!(text.contains("fixture-received") && text.contains("fixture-final-output"));
+    assert!(matches!(handle.input(b"late"), Err(Error::Closed)));
+}
+
+#[test]
+#[ignore = "requires explicit Windows/Linux native PTY spike on disposable fixture"]
+fn native_pty_worker_drop_closes_running_child() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".pty-fixture"), b"fixture").unwrap();
+    let spec = fixture_spec(&dir, Size { rows: 24, cols: 80 }, "wait_for_stop_fixture");
+    let review = spec.review_sha256();
+    let budget = CloseBudget::new(Duration::from_secs(6)).unwrap();
+    let handle = worker::Worker::launch(spec, review, true, budget).unwrap();
+    let monitor = handle.monitor();
+    let _ = wait_worker_output(&monitor, "fixture-stop-ready");
+
+    drop(handle);
+    let status = wait_worker_close(&monitor, worker::CloseReason::Requested);
+    assert!(status.stop_requested && !status.exit.unwrap().success);
+}
+
+#[test]
+fn worker_requires_review_and_detects_changes_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("not-a-real-executable.exe");
+    fs::write(&exe, b"reviewed").unwrap();
+    let make_spec = || {
+        ManualPtySpec::new(
+            &exe,
+            dir.path(),
+            vec![],
+            Sha256::digest(b"reviewed").into(),
+            Size { rows: 24, cols: 80 },
+            128,
+        )
+        .unwrap()
+    };
+    let budget = CloseBudget::new(Duration::from_secs(6)).unwrap();
+    let spec = make_spec();
+    let review = spec.review_sha256();
+    assert!(matches!(
+        worker::Worker::launch(spec, review, false, budget),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        worker::Worker::launch(make_spec(), [0; 32], true, budget),
+        Err(Error::Changed)
+    ));
+    let spec = make_spec();
+    fs::write(&exe, b"changed").unwrap();
+    let worker = worker::Worker::launch(spec, review, true, budget).unwrap();
+    let monitor = worker.monitor();
+    wait_worker(|| match monitor.phase().unwrap() {
+        worker::Phase::Finished(completion) => {
+            assert_eq!(completion, worker::Completion::OpenFailed(Error::Changed));
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(monitor.output_view().unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires explicit Windows/Linux native PTY spike on disposable fixture"]
+fn native_pty_workers_keep_sessions_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".pty-fixture"), b"fixture").unwrap();
+    let launch = || {
+        let spec = spec(&dir, Size { rows: 24, cols: 80 });
+        let review = spec.review_sha256();
+        worker::Worker::launch(
+            spec,
+            review,
+            true,
+            CloseBudget::new(Duration::from_secs(6)).unwrap(),
+        )
+        .unwrap()
+    };
+    let a = launch();
+    let b = launch();
+    let first = a.monitor();
+    let second = b.monitor();
+    let _ = wait_worker_output(&first, "fixture-ready");
+    let second_view = wait_worker_output(&second, "fixture-ready");
+    let mut input = a.input(b"hello\r\n").unwrap();
+    assert_eq!(
+        wait_worker(|| input.poll().unwrap()),
+        worker::ControlResult::Applied
+    );
+    assert!(
+        wait_worker_close(&first, worker::CloseReason::ChildExited)
+            .exit
+            .unwrap()
+            .success
+    );
+    assert!(matches!(
+        second.phase().unwrap(),
+        worker::Phase::Active(Status { exit: None, .. })
+    ));
+    assert!(
+        !String::from_utf8_lossy(&second_view.page(0, 8192).unwrap().bytes)
+            .contains("fixture-received")
+    );
+    b.close().unwrap();
+    assert!(wait_worker_close(&second, worker::CloseReason::Requested).stop_requested);
+}

@@ -88,3 +88,43 @@ El workflow de esta PR corre los dos smokes en Windows y Linux: entrada,
 resize aceptado y salida final, y cierre de un hijo que sigue activo. Usa
 los propios binarios de prueba sin shell ni acceso a credenciales. Son
 smokes del driver PTY, no una prueba de la ventana del producto.
+
+## Controlador manual para una futura interfaz nativa
+
+Con `pty-lab`, prepara y revisa `ManualPtySpec` fuera del hilo de UI
+(canonicaliza y lee el binario), y usa `pty::worker::Worker::launch` sólo
+tras confirmación humana. No lances nada para una pestaña vacía.
+El worker abre, opera y cierra su PTY; no ejecuta texto de agentes.
+`Monitor` es clonable y sólo lee fase y salida. Al ocultar una pestaña,
+deja de pedir páginas y conserva su cursor; al volver, si hay gap, descarta
+el estado parcial del futuro renderer y continúa desde `page.first`.
+
+- `Opening`: no admite controles. En Windows espera el saludo de ConPTY;
+  no pone bytes humanos en la misma tubería antes de responderlo. Si tras
+  abrir la PTY no se observa el saludo en 8 s, o el lector termina antes de
+  confirmarlo, solicita cierre sin habilitar la entrada.
+- `Active`: admite ocho operaciones pendientes más una en vuelo. El
+  máximo en cola son 128 KiB de entrada, más 16 KiB en vuelo. Si la cola
+  está llena, `Busy` significa que no se admitió el control. Un recibo
+  puede seguir pendiente, confirmar la aplicación, fallar o indicar
+  descarte antes de ejecutar; no repetir una escritura fallida a ciegas.
+- `Closing`: una solicitud de cierre o soltar el controlador descarta
+  lo que aún espera, sin unirse al worker desde la interfaz. También se
+  inicia el cierre al detectar la salida natural. Una llamada nativa ya
+  iniciada puede continuar bloqueada; no confundir cierre solicitado con
+  cierre confirmado. Mantén `Monitor` para observar el final.
+- `Finished`: se conserva la salida retenida y se informa el motivo.
+  Sólo `Closed` con `CloseOutcome::Confirmed` verifica salida del hijo
+  directo, liberación de I/O y unión del lector. `NotOpened` indica que no
+  se entró a la apertura; fallo de apertura o de worker no certifica
+  limpieza nativa.
+
+No es el panel gráfico, no limita globalmente el número de sesiones,
+no cancela I/O nativa en curso y no garantiza aislamiento ni cierre de
+descendientes. La UI, el emulador VT, el manejo de teclado/IME y los
+controles del OS quedan separados. Pruebas de interacción real del
+controlador (dos sesiones, input, resize, fin natural y cierre al soltar):
+
+~~~sh
+cargo test --locked -p ai-terminal --features pty-lab --test pty native_pty_worker -- --ignored --nocapture --test-threads=1
+~~~

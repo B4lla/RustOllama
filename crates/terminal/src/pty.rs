@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod worker;
+
 const MAX_INPUT: usize = 16 * 1024;
 const MAX_CLOSE_BUDGET: Duration = Duration::from_secs(15);
 const CLOSE_POLL: Duration = Duration::from_millis(10);
@@ -183,6 +185,8 @@ pub enum ReaderState {
 struct Shared {
     replay: ReplayBuffer,
     state: ReaderState,
+    #[cfg(windows)]
+    startup_ready: bool,
 }
 #[derive(Clone)]
 pub struct OutputView {
@@ -279,7 +283,9 @@ fn read_loop(
             Ok(0) => break ReaderState::Eof,
             Ok(n) => {
                 #[cfg(windows)]
-                if startup.observe(&buffer[..n]) {
+                let replied = startup.observe(&buffer[..n]);
+                #[cfg(windows)]
+                if replied {
                     let Some(writer) = input.upgrade() else {
                         break ReaderState::PeerClosed;
                     };
@@ -297,6 +303,10 @@ fn read_loop(
                 let Ok(mut s) = inner.lock() else {
                     return;
                 };
+                #[cfg(windows)]
+                if replied {
+                    s.startup_ready = true;
+                }
                 if s.replay.append(&buffer[..n]).is_err() {
                     break ReaderState::Failed;
                 }
@@ -447,6 +457,8 @@ impl Session {
             inner: Arc::new(Mutex::new(Shared {
                 replay: ReplayBuffer::new(spec.capacity)?,
                 state: ReaderState::Reading,
+                #[cfg(windows)]
+                startup_ready: false,
             })),
         };
         let mut cmd = CommandBuilder::new(executable);
@@ -526,10 +538,26 @@ impl Session {
             io_released: self.writer.is_none() && self.master.is_none(),
         })
     }
+    fn ready_for_controls(&self) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            let shared = self.view.inner.lock().map_err(|_| Error::Busy)?;
+            Ok(shared.startup_ready)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(true)
+        }
+    }
     fn writable(&mut self) -> Result<()> {
         self.update_exit()?;
         if self.exit.is_some() || self.stop_requested || self.master.is_none() {
             return Err(Error::Closed);
+        }
+        // Human bytes must not occupy the native writer while ConPTY is
+        // waiting for its initial cursor reply on that same stream.
+        if !self.ready_for_controls()? {
+            return Err(Error::Busy);
         }
         Ok(())
     }
