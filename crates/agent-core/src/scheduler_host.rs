@@ -6,6 +6,8 @@ mod local_dispatch;
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]
 mod local_recovery;
+#[path="bin/scheduler_probe/sealed_result.rs"]
+mod sealed_result;
 #[cfg(windows)]
 #[path="bin/scheduler_probe/windows_notice.rs"]
 mod windows_notice;
@@ -34,7 +36,13 @@ scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONF
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
 scheduler-probe service-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR
 scheduler-probe service-request ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR SESSION_SHA drain|cancel --confirm-stop
+scheduler-probe result-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- NEW_KEY --confirm-private-key
+scheduler-probe result-vault-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR KEY_FILE KEY_SHA --confirm-empty-vault
 scheduler-probe result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS
+scheduler-probe sealed-result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR KEY_FILE KEY_SHA JOB DUE_MS
+scheduler-probe sealed-result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR KEY_FILE KEY_SHA JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
+scheduler-probe sealed-recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR KEY_FILE KEY_SHA JOB DUE_MS quarantine|accept|fail|cancel
+scheduler-probe sealed-recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR KEY_FILE KEY_SHA JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
 scheduler-probe result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
 scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel
 scheduler-probe recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
@@ -228,19 +236,54 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("service-request",[control,sha,mode,confirm]) if confirm=="--confirm-stop"=>{
             service_control::request(Path::new(&a[1]),Path::new(control),&scope,sha,mode)?;
         },
+        ("result-key-create",[key,c]) if c=="--confirm-private-key"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            sealed_result::create_key(&root.path,Path::new(key))?;
+        },
+        ("result-vault-init",[results,key,sha,c]) if c=="--confirm-empty-vault"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let result_path=directory(Path::new(results))?;
+            if result_path.starts_with(&root.path)||root.path.starts_with(&result_path){return Err("distinct roots required".into());}
+            let results=Root::lock(&result_path)?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            // Confirm scope exists before binding a new result vault.
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=crate::scheduler::durable::recovery::RecoverySession::open(store,scope.clone()).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            sealed_result::init(&root,&results,&scope,&spec)?;
+        },
+        ("sealed-result-status",[results,key,sha,job,due])=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::status(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,Some(&spec)).await?;
+        },
+        ("sealed-result-export",[results,key,sha,job,due,expected,destination,c]) if c=="--confirm-export"=>{
+            digest(expected)?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::export(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,expected,Path::new(destination),Some(&spec)).await?;
+        },
+        ("sealed-recovery-preview",[results,key,sha,job,due,action])=>{
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,None,Some(&spec)).await?;
+        },
+        ("sealed-recovery-apply",[results,key,sha,job,due,action,expected,c]) if c=="--confirm-worker-exited"=>{
+            digest(expected)?;
+            let spec=sealed_result::KeySpec{path:PathBuf::from(key),sha256:sha.clone()};
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(expected),Some(&spec)).await?;
+        },
         ("result-status",[results,job,due])=>{
-            local_recovery::status(Path::new(&a[1]),scope,Path::new(results),job,n(due)?).await?;
+            local_recovery::status(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,None).await?;
         },
         ("result-export",[results,job,due,sha,destination,c]) if c=="--confirm-export"=>{
             digest(sha)?;
-            local_recovery::export(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,sha,Path::new(destination)).await?;
+            local_recovery::export(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,sha,Path::new(destination),None).await?;
         },
         ("recovery-preview",[results,job,due,action])=>{
-            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,None).await?;
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,None,None).await?;
         },
         ("recovery-apply",[results,job,due,action,sha,c]) if c=="--confirm-worker-exited"=>{
             digest(sha)?;
-            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(sha)).await?;
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(sha),None).await?;
         },
         #[cfg(any(windows,target_os="linux"))]
         ("notice-init",[confirm]) if confirm=="--confirm-private"=>{

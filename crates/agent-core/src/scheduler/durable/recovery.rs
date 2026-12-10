@@ -40,7 +40,7 @@ impl<S:CheckpointStore> RecoverySession<S>{
         let binding=job_binding(&self.scope,&e.job).map_err(|_|bad(Error::Denied))?;
         if r.attempt==0||r.state==State::Pending{return Err(bad(Error::State));}
         let (lease,retained_lease)=match &r.lease{
-            Some(l) if l.worker=="local-probe"=>(l.clone(),true),
+            Some(l) if matches!(l.worker.as_str(),"local-probe"|"local-probe-sealed")=>(l.clone(),true),
             Some(_)=>return Err(bad(Error::Denied)),
             None if matches!(r.state,State::Succeeded|State::Failed|State::Cancelled)=>
                 (Lease{job:job.into(),due_ms:due,attempt:r.attempt,worker:"local-probe".into()},false),

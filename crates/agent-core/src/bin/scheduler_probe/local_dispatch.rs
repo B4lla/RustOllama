@@ -7,6 +7,8 @@ use crate::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
 use serde::{Deserialize,Serialize};
 use sqlx::Connection;
 use super::service_control::{self,Session,Stage,Stop,Signals};
+use super::sealed_result::{Vault,KeySpec};
+use zeroize::Zeroizing;
 use std::sync::{Arc,atomic::AtomicBool};
 use sha2::{Digest,Sha256};
 use std::{path::PathBuf,process::Stdio,time::{Duration,SystemTime,UNIX_EPOCH},io::Write};
@@ -22,6 +24,8 @@ struct Config{
     startup_seconds:u64,generation_seconds:u64,max_runs:u32,
     #[serde(default)]
     control_dir:Option<PathBuf>,
+    #[serde(default)]
+    result_key:Option<KeySpec>,
     #[cfg(windows)]
     #[serde(default)]
     windows_notice:Option<super::windows_notice::NoticeConfig>,
@@ -65,7 +69,7 @@ pub(super) async fn review(root:&Root,scope:&Scope,path:&Path)->Result<()>{
     validate_binding(&c,&binding,now()?)?;
     output(&serde_json::json!({"config_sha256":sha,"binding":binding,"model_sha256":c.model_sha256,
         "backend":c.backend,"max_runs":c.max_runs,"valid_until_ms":c.valid_until_ms,
-        "runtime_files_verified":false,"authorization":"operator_review_only"}))?;
+        "runtime_files_verified":false,"sealed_results_requested":c.result_key.is_some(),"authorization":"operator_review_only"}))?;
     conn.close().await?;Ok(())
 }
 fn verify_file(p:&Path,expected:&str)->Result<PathBuf>{
@@ -116,19 +120,21 @@ fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<
     Ok(ResultRecord{lease:message.lease.clone(),revision:message.revision,text,prompt_tokens:p,completion_tokens:c,total_tokens:t,finish})
 }
 struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf,
-    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64}
+    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64,vault:Vault}
 impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
         let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
-        let raw=serde_json::to_vec(r)?;
+        if r.lease.worker!=self.vault.worker(){return Err("result worker mode mismatch".into());}
+        let raw=Zeroizing::new(serde_json::to_vec(r)?);
         if raw.len() as u64>MAX_OUTPUT*6{return Err("result cap".into());}
         let mut count=0;for f in std::fs::read_dir(&self.results)?{
             let f=f?;private_file(&f.path())?;
-            if f.file_name()=="scheduler-editor.lock"{continue;}
+            if f.file_name()=="scheduler-editor.lock"||f.file_name()=="result-vault.v1"{continue;}
             count+=1;if count>=512{return Err("result capacity".into());}
         }
-        let mut t=tempfile::NamedTempFile::new_in(&self.results)?;t.write_all(&raw)?;t.as_file().sync_all()?;
-        t.persist_noclobber(self.results.join(format!("{id}.json"))).map_err(|_|"result exists or publication failed")?;
+        let material=self.vault.encode(&id,&raw)?;
+        let mut t=tempfile::NamedTempFile::new_in(&self.results)?;t.write_all(&material)?;t.as_file().sync_all()?;
+        t.persist_noclobber(self.results.join(self.vault.filename(&id))).map_err(|_|"result exists or publication failed")?;
         #[cfg(unix)] File::open(&self.results)?.sync_all()?;
         Ok(())
     }
@@ -216,6 +222,15 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let dir=directory(&c.runtime_dir)?;let msg=directory(messages)?;
     let roots=[&root.path,&result_root.path,&dir,&msg];
     for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct roots required".into());}}}
+    if let Some(spec)=&c.result_key{
+        let parent=directory(spec.path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        if roots.iter().any(|r|parent.starts_with(r)||r.starts_with(&parent)){return Err("key directory overlaps data".into());}
+        if let Some(ctl)=&c.control_dir{
+            let ctl=directory(ctl)?;
+            if parent.starts_with(&ctl)||ctl.starts_with(&parent){return Err("key directory overlaps control".into());}
+        }
+    }
+    let vault=Vault::open(&root,&result_root,&scope,c.result_key.as_ref())?;
     let control=if let Some(path)=&c.control_dir{
         let ctl=directory(path)?;
         if roots.iter().any(|r|ctl.starts_with(r)||r.starts_with(&ctl)){return Err("control root overlaps data".into());}
@@ -224,7 +239,7 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let result:Result<()>=async{
     let messages=message_store(&root,&msg)?;
     let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
-    let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:"local-probe".into()};
+    let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:vault.worker().into()};
     let max_runs=c.max_runs;
     #[cfg(windows)]
     let mut notice=match &c.windows_notice{
@@ -239,7 +254,7 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     #[cfg(any(windows,target_os="linux"))]
     if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone(),
-        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0};
+        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0,vault};
     {
         let mut conn=root.connect(false,true).await?;
         let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;

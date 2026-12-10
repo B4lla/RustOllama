@@ -1,0 +1,160 @@
+//! Opt-in local result vault. XChaCha20-Poly1305 with random nonce and
+//! attempt identity as associated data. A key holder can forge records;
+//! this is not authenticated product identity, execution or release proof.
+use super::{Result,Root,Path,PathBuf,Scope,File,Read,directory,private_file,digest,output};
+use chacha20poly1305::{XChaCha20Poly1305,XNonce,aead::{Aead,KeyInit,Payload}};
+use serde::{Serialize,Deserialize};
+use sha2::{Sha256,Digest};
+use zeroize::Zeroizing;
+use std::{fs,io::{self,Write}};
+const MARKER:&str="result-vault.v1";
+const MAGIC:&[u8;8]=b"RSRES001";
+pub(super) const MAX_PLAIN:u64=6*1024*1024;
+pub(super) const MAX_SEALED:u64=MAX_PLAIN+8+24+16;
+pub(super) const SEALED_WORKER:&str="local-probe-sealed";
+pub(super) const LEGACY_WORKER:&str="local-probe";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct KeySpec{
+    pub(super) path:PathBuf,
+    pub(super) sha256:String,
+}
+#[derive(Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding{
+    version:u32,scheduler:PathBuf,results:PathBuf,owner:String,workspace:String,
+    project:Option<String>,conversation:Option<String>,key_sha256:String,
+}
+fn sha(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
+fn present(p:&Path)->Result<bool>{
+    match fs::symlink_metadata(p){
+        Ok(_)=>{private_file(p)?;Ok(true)},
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),
+        Err(e)=>Err(e.into()),
+    }
+}
+fn read(p:&Path,max:u64)->Result<Vec<u8>>{
+    let m=private_file(p)?;
+    if m.len()==0||m.len()>max{return Err("vault file size".into());}
+    let mut raw=Vec::new();File::open(p)?.take(max+1).read_to_end(&mut raw)?;
+    if raw.len() as u64!=m.len()||raw.len() as u64>max{return Err("vault file changed".into());}
+    Ok(raw)
+}
+fn exclusive_parent(p:&Path,roots:&[&Path])->Result<PathBuf>{
+    let parent=directory(p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    if roots.iter().any(|r|parent.starts_with(r)||r.starts_with(&parent)){return Err("key directory overlaps data".into());}
+    Ok(parent.join(p.file_name().ok_or("invalid key path")?))
+}
+fn publish(path:&Path,raw:&[u8])->Result<()>{
+    let parent=path.parent().ok_or("invalid vault path")?;
+    let mut t=tempfile::NamedTempFile::new_in(parent)?;
+    t.write_all(raw)?;t.as_file().sync_all()?;
+    t.persist_noclobber(path).map_err(|_|"vault publication failed or exists")?;
+    #[cfg(unix)] File::open(parent)?.sync_all()?;
+    Ok(())
+}
+fn key(spec:&KeySpec,roots:&[&Path])->Result<Zeroizing<[u8;32]>>{
+    digest(&spec.sha256)?;
+    let p=exclusive_parent(&spec.path,roots)?;
+    if private_file(&p)?.len()!=32{return Err("key must be exactly 32 random bytes".into());}
+    let mut k=Zeroizing::new([0_u8;32]);
+    let mut f=File::open(p)?;f.read_exact(k.as_mut())?;
+    let mut tail=[0_u8;1];if f.read(&mut tail)?!=0||sha(k.as_ref())!=spec.sha256{
+        return Err("result key mismatch".into());
+    }
+    Ok(k)
+}
+pub(super) fn create_key(root:&Path,path:&Path)->Result<()>{
+    let root=directory(root)?;
+    let p=exclusive_parent(path,&[root.as_path()])?;
+    let mut k=Zeroizing::new([0_u8;32]);
+    getrandom::fill(k.as_mut()).map_err(|_|"OS randomness unavailable")?;
+    publish(&p,k.as_ref())?;
+    output(&serde_json::json!({"key_sha256":sha(k.as_ref()),"created":true,"key_material_printed":false}))
+}
+fn binding(root:&Root,results:&Root,scope:&Scope,spec:&KeySpec)->Binding{
+    Binding{version:1,scheduler:root.path.clone(),results:results.path.clone(),owner:scope.owner.as_str().into(),
+        workspace:scope.workspace.as_str().into(),project:scope.project.as_ref().map(|p|p.as_str().into()),
+        conversation:scope.conversation.as_ref().map(|p|p.as_str().into()),key_sha256:spec.sha256.clone()}
+}
+pub(super) fn init(root:&Root,results:&Root,scope:&Scope,spec:&KeySpec)->Result<()>{
+    let _key=key(spec,&[root.path.as_path(),results.path.as_path()])?;
+    for entry in fs::read_dir(&results.path)?{
+        let entry=entry?;private_file(&entry.path())?;
+        if entry.file_name()!="scheduler-editor.lock"{return Err("sealed vault requires empty result directory".into());}
+    }
+    publish(&results.path.join(MARKER),&serde_json::to_vec(&binding(root,results,scope,spec))?)?;
+    output(&serde_json::json!({"sealed":true,"key_sha256":spec.sha256,"existing_results_migrated":false}))
+}
+pub(super) struct Vault{key:Option<Zeroizing<[u8;32]>>}
+impl Vault{
+    pub(super) fn open(root:&Root,results:&Root,scope:&Scope,spec:Option<&KeySpec>)->Result<Self>{
+        let marker=results.path.join(MARKER);
+        match (present(&marker)?,spec){
+            (false,None)=>Ok(Self{key:None}),
+            (true,Some(spec))=>{
+                let b:Binding=serde_json::from_slice(&read(&marker,16384)?).map_err(|_|"invalid vault binding")?;
+                if b!=binding(root,results,scope,spec){return Err("vault binding mismatch".into());}
+                Ok(Self{key:Some(key(spec,&[root.path.as_path(),results.path.as_path()])?)})
+            },
+            _=>Err("vault mode or key mismatch; no plaintext fallback".into()),
+        }
+    }
+    pub(super) fn worker(&self)->&'static str{if self.key.is_some(){SEALED_WORKER}else{LEGACY_WORKER}}
+    pub(super) fn sealed(&self)->bool{self.key.is_some()}
+    pub(super) fn filename(&self,id:&str)->String{
+        format!("{id}.{}",if self.sealed(){"sealed"}else{"json"})
+    }
+    pub(super) fn encode(&self,id:&str,raw:&[u8])->Result<Zeroizing<Vec<u8>>>{
+        if raw.is_empty()||raw.len() as u64>MAX_PLAIN{return Err("result size".into());}
+        digest(id)?;
+        let Some(k)=&self.key else{return Ok(Zeroizing::new(raw.to_vec()));};
+        let cipher=XChaCha20Poly1305::new_from_slice(k.as_ref()).map_err(|_|"invalid key")?;
+        let mut nonce=[0_u8;24];getrandom::fill(&mut nonce).map_err(|_|"OS randomness unavailable")?;
+        let aad=format!("rustollama-sealed-result-v1:{id}");
+        let ct=cipher.encrypt(XNonce::from_slice(&nonce),Payload{msg:raw,aad:aad.as_bytes()})
+            .map_err(|_|"result encryption failed")?;
+        let mut envelope=Zeroizing::new(Vec::with_capacity(32+ct.len()));
+        envelope.extend_from_slice(MAGIC);envelope.extend_from_slice(&nonce);envelope.extend_from_slice(&ct);
+        Ok(envelope)
+    }
+    pub(super) fn decode(&self,id:&str,raw:Vec<u8>)->Result<Zeroizing<Vec<u8>>>{
+        digest(id)?;
+        let raw=Zeroizing::new(raw);
+        let Some(k)=&self.key else{
+            if raw.is_empty()||raw.len() as u64>MAX_PLAIN{return Err("result size".into());}
+            return Ok(raw);
+        };
+        if raw.len()<49||raw.len() as u64>MAX_SEALED||&raw[..8]!=MAGIC{return Err("invalid sealed envelope".into());}
+        let cipher=XChaCha20Poly1305::new_from_slice(k.as_ref()).map_err(|_|"invalid key")?;
+        let aad=format!("rustollama-sealed-result-v1:{id}");
+        let plain=cipher.decrypt(XNonce::from_slice(&raw[8..32]),Payload{msg:&raw[32..],aad:aad.as_bytes()})
+            .map_err(|_|"sealed result authentication failed")?;
+        if plain.is_empty()||plain.len() as u64>MAX_PLAIN{return Err("result size".into());}
+        Ok(Zeroizing::new(plain))
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn encrypted_result_binds_attempt_and_rejects_tampering()->Result<()>{
+        let v=Vault{key:Some(Zeroizing::new([1;32]))};
+        let wrong=Vault{key:Some(Zeroizing::new([2;32]))};
+        let id="a".repeat(64);let other="b".repeat(64);
+        let a=v.encode(&id,b"private result")?;let b=v.encode(&id,b"private result")?;
+        assert_ne!(*a,*b);assert!(!a.windows(14).any(|s|s==b"private result"));
+        assert_eq!(&*v.decode(&id,a.to_vec())?,b"private result");
+        assert!(v.decode(&other,a.to_vec()).is_err());
+        assert!(wrong.decode(&id,a.to_vec()).is_err());
+        let mut changed=a.to_vec();let last=changed.len()-1;changed[last]^=1;
+        assert!(v.decode(&id,changed).is_err());
+        assert!(v.decode(&id,b"private result".to_vec()).is_err());Ok(())
+    }
+    #[test]
+    fn legacy_mode_is_not_sealed()->Result<()>{
+        let v=Vault{key:None};let id="a".repeat(64);
+        assert_eq!(v.worker(),LEGACY_WORKER);assert!(!v.sealed());
+        assert_eq!(&*v.decode(&id,v.encode(&id,b"legacy")?.to_vec())?,b"legacy");Ok(())
+    }
+}

@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Vault resultados F16 (lab) | XChaCha20-Poly1305, AAD intento, clave explícita, export/recovery verificado | 2 Rust escritas, no ejecutadas; sin keyring, cifrado prompt ni identidad de producto |
 | Host daemon scheduler F16 (lab) | Módulo común, entrada explícita daemon, config-review y binding modelo | 2 Rust escritas, no ejecutadas; no producto/IPC/autostart/validación física |
 | Fuente e identidad de notificaciones F16 (lab) | Binding único cooperante y MSI fuente per-user AUMID | 2 Rust escritas, no ejecutadas; sin prueba MSI/WinRT ni integración de producto |
 | Control servicio F16 (lab) | Mailbox privado sesión única, status/drain/cancel, kill/reap hijo directo y cuarentena durable | 3 Rust escritas, no ejecutadas; sin IPC autenticado, fence de árbol ni prueba física |
