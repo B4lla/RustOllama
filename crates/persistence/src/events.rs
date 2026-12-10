@@ -41,6 +41,18 @@ pub struct GuardedRecovery {
     pub clock_blocked: bool,
 }
 
+/// Shared preflight for recovery transactions, including post-reap recovery.
+/// An invalid active-run journal must not be bypassed by a fallback path.
+pub(crate) async fn validate_recovery_preflight(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
+        .fetch_one(&mut **tx).await?;
+    if bad != 0 { return Err(StoreError::Integrity); }
+    let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql"))
+        .fetch_one(&mut **tx).await?;
+    if bad != 0 { return Err(StoreError::Integrity); }
+    Ok(())
+}
+
 impl Instance {
     /// Commit metadata and projection together. This is not the F06 state machine:
     /// only storage invariants are enforced here. Interrupted is recovery-only.
@@ -146,11 +158,7 @@ impl Instance {
         &self, sample: impl FnOnce() -> Result<u64>, guarded: bool,
     ) -> Result<GuardedRecovery> {
         let mut tx = self.pool.begin().await?;
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
-            .fetch_one(&mut *tx).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
-        let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(&mut *tx).await?;
-        if bad != 0 { return Err(StoreError::Integrity); }
+        validate_recovery_preflight(&mut tx).await?;
         let floor: Option<i64> = if guarded {
             sqlx::query_scalar("SELECT max(t) FROM (SELECT max(last_ms) AS t FROM run UNION ALL SELECT max(updated_ms) FROM maintenance_job)")
                 .fetch_one(&mut *tx).await?

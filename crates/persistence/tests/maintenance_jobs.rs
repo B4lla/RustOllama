@@ -561,6 +561,8 @@ async fn guarded_startup_database_failure_never_commits_partial_recovery() -> Te
     }).await;
     assert!(matches!(result, Err(StoreError::Integrity)));
     assert!(!sampled);
+    // A parent-side or abnormal-exit fallback must not bypass preflight.
+    assert!(matches!(db.recover_check_jobs_preserving_timestamp().await, Err(StoreError::Integrity)));
     assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Running);
     db.close().await;
     Ok(())
