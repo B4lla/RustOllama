@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 from gguf import GGUFWriter
@@ -97,7 +98,7 @@ def free_ports(count=3):
             sock.close()
 
 
-def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, rejected=False):
+def prepare_case(root, args, blocker, profile="baseline", measured=False, ssh=None, max_output=4):
     if ssh is None:
         server, forward, worker = free_ports()
     else:
@@ -127,10 +128,28 @@ def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, 
         "model": artifact(root / "synthetic.gguf"), "private_dir": str(root),
         "server_port": server, "local_device": "CPU", "repeating_layers": 3 if blocker else 2,
         "relay_profile": profile, "measure_native_phases": measured,
-        "local_layers": 2 if blocker else 1, "context": 256, "max_output": 4,
+        "local_layers": 2 if blocker else 1, "context": 256, "max_output": max_output,
         "threads": 2, "startup_seconds": 25, "generation_seconds": 15,
         "ssh": transport,
     }))
+    return coordinator_config, ports
+
+
+def confirm_ports_closed(ports, wait_seconds=0):
+    until = time.monotonic() + wait_seconds
+    for number in ports:
+        while True:
+            with socket.socket() as verify:
+                verify.settimeout(.5)
+                if verify.connect_ex(("127.0.0.1", number)) != 0:
+                    break
+            if time.monotonic() >= until:
+                raise RuntimeError("fixture port remains open after cleanup")
+            time.sleep(.05)
+
+
+def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, rejected=False):
+    coordinator_config, ports = prepare_case(root, args, blocker, profile, measured, ssh)
     action = "rpc-chat" if blocker or rejected else "rpc-compare"
     before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
     result = subprocess.run(
@@ -184,12 +203,7 @@ def run_case(root, args, blocker, profile="baseline", measured=False, ssh=None, 
         if "local_layers=1 remote_layers=1" not in stderr \
                 or "remote_cleanup=direct_child_reaped" not in stderr:
             raise RuntimeError("layer observation or managed worker receipt absent")
-    for number in ports:
-        with socket.socket() as verify:
-            verify.settimeout(1)
-            if verify.connect_ex(("127.0.0.1", number)) == 0:
-                raise RuntimeError("fixture port remains open after cleanup")
-
+    confirm_ports_closed(ports)
     return sample
 
 

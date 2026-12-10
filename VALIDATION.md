@@ -183,3 +183,13 @@ la generación, junto con el recibo de cierre y los puertos cerrados. El
 cliente rechazó un pin de host falso y una clave de cliente no autorizada;
 sshd denegó el segundo destino sin conectar con él. No se usaron claves
 reales del usuario, host remoto, enlace físico, captura de paquetes ni RDMA.
+
+
+## F23 — corte de transporte durante generación
+
+El fixture corta OpenSSH real en loopback después del primer fragmento
+bufferizado, verifica salida cero, una sola conexión SSH, fallo de
+transporte junto con ausencia de recibo, puertos cerrados y limpieza de
+clave HTTP. La prueba inicia un intento nuevo, separado, y vuelve a
+obtener la salida de referencia. No se acredita reanudación, cierre físico
+remoto sin recibo, una caída silenciosa ni rendimiento LAN.

@@ -233,6 +233,7 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
 struct GenerationOptions {
     load_ms: u128,
     deterministic: bool,
+    report_buffered_rpc_progress: bool,
     require_phase_timings: bool,
 }
 
@@ -292,7 +293,12 @@ async fn generate(
         decoder.push(&chunk, |event| {
             match &event {
                 StreamEvent::Text { .. } if first_text_ms.is_none() => {
-                    first_text_ms = Some(started.elapsed().as_millis())
+                    first_text_ms = Some(started.elapsed().as_millis());
+                    if options.report_buffered_rpc_progress {
+                        // Metadata only: stdout remains uncommitted until the
+                        // stream and transport both pass their cleanup gates.
+                        eprintln!("rpc_first_text_buffered_v1");
+                    }
                 }
                 StreamEvent::Usage { usage: reported } => usage = Some(*reported),
                 _ => {}
@@ -377,7 +383,7 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
             timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms, deterministic: false, require_phase_timings: false }, &mut io::stdout())).await
+                GenerationOptions { load_ms, deterministic: false, require_phase_timings: false, report_buffered_rpc_progress: false }, &mut io::stdout())).await
                 .map_err(|_| failure("generation deadline exceeded"))?
         } => result,
     };

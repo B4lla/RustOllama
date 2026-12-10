@@ -17,6 +17,7 @@ import tempfile
 import time
 
 from f20_real_two_process_fixture import COMMIT, artifact, free_ports, private_file, run_case, synthetic_model
+from f23_openssh_fault_fixture import verify_interruption
 
 
 def executable(name):
@@ -172,6 +173,9 @@ def main():
             if report["ssh_loopback_fixture_requested"] is not True:
                 raise RuntimeError("the managed loopback safety gate was not observed")
             run_case(root, args, blocker=True, ssh=peer)
+            verify_interruption(root, args, peer, host)
+            run_case(root, args, blocker=False, ssh=peer, measured=True)
+            print("PASS: fresh reviewed invocation can run after fixture cleanup")
             print(json.dumps({
                 "schema": 1, "transport": "real_openssh_over_loopback_not_physical_lan",
                 "relay_generation_sent_bytes": report["generation_request_bytes"],

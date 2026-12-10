@@ -10,7 +10,7 @@ on:
       - 'crates/runtime-llamacpp/**'
       - 'crates/gguf-format/**'
       - 'scripts/validation/f20_*_fixture.py'
-      - 'scripts/validation/f23_openssh_fixture.py'
+      - 'scripts/validation/f23_openssh*_fixture.py'
       - 'scripts/validation/f22_arc_*_fixture.py'
       - 'scripts/validation/f22_*pci*.ps1'
 permissions:

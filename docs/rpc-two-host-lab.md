@@ -245,3 +245,21 @@ autenticado, generación y limpieza **en un host**, y rechaza el reparto de
 capas incorrecto incluso con las claves válidas. Los bytes se miden en el
 relay antes/después del cifrado, no en el cable. No acredita rendimiento o
 aislamiento en dos máquinas físicas, Wi-Fi, Ethernet ni RDMA.
+
+
+### Corte durante generación, salida y recuperación
+
+El mismo comando ejecuta un corte controlado del socket cifrado de OpenSSH
+después de observar el primer texto ya generado y **aún no publicado**.
+La señal de progreso en stderr no contiene texto ni secretos. La prueba
+exige cero bytes en stdout, un solo intento SSH y un diagnóstico que
+mantiene por separado la interrupción y la ausencia de recibo remoto.
+También comprueba cierre de los puertos del fixture y borrado de la clave
+HTTP efímera. Una invocación nueva e independiente funciona tras comprobar
+la limpieza del fixture; no se reintenta ni se reanuda automáticamente.
+
+Que el fixture vea los puertos cerrados no autoriza a RustOllama a
+declarar liberado el worker remoto: sin un recibo autenticado, la limpieza
+es desconocida. Sigue pendiente simular cortes silenciosos bajo carga y
+repetir en hosts físicos con mediciones de red. El socket de corte de
+prueba nunca decodifica el tráfico ni se integra en el producto.

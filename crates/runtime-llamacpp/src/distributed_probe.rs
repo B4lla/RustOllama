@@ -520,6 +520,17 @@ async fn finish_forward(
     }
 }
 
+fn after_remote_cleanup<T>(
+    work: io::Result<T>,
+    cleanup: io::Result<bool>,
+) -> io::Result<(T, bool)> {
+    match (work, cleanup) {
+        (Ok(work), Ok(reaped)) => Ok((work, reaped)),
+        (Err(work), Err(cleanup)) => Err(io::Error::other(format!("{work}; {cleanup}"))),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 fn private_model_command(config: &Config, key: &Path) -> Command {
     let mut cmd = config.command(key);
     cmd.env_remove("PATH")
@@ -596,7 +607,7 @@ async fn baseline(
             let load_ms = load_start.elapsed().as_millis();
             let gen_start = Instant::now();
             let phases = timeout(local.profile.generation_deadline, generate(client, &base, &key, &local, prompt,
-                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases, report_buffered_rpc_progress: false }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
             Ok((gen_start.elapsed().as_millis(), phases))
         } => result,
     };
@@ -817,7 +828,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             let gen_start = Instant::now();
             let load_ms = started.elapsed().as_millis();
             let phases = timeout(generation_limit, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases },
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: review.measure_native_phases, report_buffered_rpc_progress: true },
                 &mut output))
                 .await.map_err(|_| failure("generation timed out"))??;
             Ok(RunObservation {
@@ -846,8 +857,8 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
     let closed_forward = finish_forward(&mut forward, control, receipts).await;
     let removed = api_key.close();
     closed_model?;
-    let worker_reaped = closed_forward?;
     removed?;
+    let (run, worker_reaped) = after_remote_cleanup(run, closed_forward)?;
     let mut log_task = log_task;
     let logged = match timeout(Duration::from_secs(3), &mut log_task).await {
         Ok(result) => result.map_err(|_| failure("runtime trace task failed"))?,
@@ -863,7 +874,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
         load,
         complete,
         phases,
-    } = run?;
+    } = run;
     monitor?;
     if !proxy_live || model_alive?.is_some() || forward_alive?.is_some() {
         return Err(failure("one of the local children exited before cleanup"));
@@ -1047,6 +1058,21 @@ mod tests {
         peer.managed_worker.as_mut().unwrap().launcher = "/opt/w;id".to_owned();
         assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
         assert!(!safe_remote_path("/opt/../launcher"));
+    }
+
+    #[test]
+    fn preserves_interruption_and_unknown_remote_cleanup_without_publishing() {
+        let combined = after_remote_cleanup::<()>(
+            Err(failure("authenticated forwarding ended")),
+            Err(failure("remote worker cleanup remains unconfirmed")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            combined.to_string(),
+            "authenticated forwarding ended; remote worker cleanup remains unconfirmed"
+        );
+        assert_eq!(after_remote_cleanup(Ok(1), Ok(true)).unwrap(), (1, true));
+        assert!(after_remote_cleanup(Ok(1), Err(failure("unconfirmed"))).is_err());
     }
 
     #[test]
