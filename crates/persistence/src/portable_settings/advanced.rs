@@ -32,7 +32,7 @@ const FIELDS:[(Field,&str);27]=[
     (Field::ContinueJobsOnClose,"continue_jobs_on_close"),
     (Field::ShowUsage,"show_usage"),
 ];
-fn key(field:Field)->Result<&'static str>{FIELDS.iter().find(|(f,_)|*f==field).map(|(_,k)|*k).ok_or(Error::Invalid)}
+pub(super) fn key(field:Field)->Result<&'static str>{FIELDS.iter().find(|(f,_)|*f==field).map(|(_,k)|*k).ok_or(Error::Invalid)}
 pub(super) fn validate_field(field:Field,v:&str)->Result<()>{
     let valid=match field{
         Field::Density=>matches!(v,"compact"|"comfortable"),
@@ -92,7 +92,7 @@ pub(super) fn requested(p:&Profile)->Vec<(Field,String)>{
     if let Some(v)=p.show_usage{r.push((Field::ShowUsage,v.to_string()));}
     r
 }
-pub(super) async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,owner:&str)->Result<Snapshot>{
+pub(super) async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,owner:&str,skip:&[Field])->Result<Snapshot>{
     let objects:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE (type='table' AND name='owner_advanced_preference') OR (type='trigger' AND name IN ('owner_advanced_preference_insert_guard','owner_advanced_preference_update_guard'))")
         .fetch_one(&mut **tx).await?;
     let mut snapshot=Snapshot{supported:objects==3,values:Vec::new(),overrides:Vec::new()};
@@ -100,9 +100,10 @@ pub(super) async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&Preferenc
     if !snapshot.supported{return Err(Error::Invalid);}
     let(k,id)=scope.parts();
     for(field,name)in FIELDS{
-        let row:Option<(String,i64,String)>=sqlx::query_as("SELECT p.value,p.scope_kind,p.scope_id FROM owner_preference_scope s JOIN local_owner l USING(owner_id) JOIN owner_advanced_preference p ON p.owner_id=s.owner_id AND p.key=?4 AND ((p.scope_kind=0 AND p.scope_id='global') OR (p.scope_kind=1 AND p.scope_id=s.workspace_id) OR (p.scope_kind=2 AND p.scope_id=s.project_id) OR (p.scope_kind=3 AND s.kind=3 AND p.scope_id=s.id)) WHERE l.linux_uid=?1 AND s.kind=?2 AND s.id=?3 AND s.live=1 ORDER BY p.scope_kind DESC LIMIT 1")
-            .bind(i64::from(uid)).bind(k).bind(id).bind(name).fetch_optional(&mut **tx).await?;
+        let row:Option<(String,i64,String)>=sqlx::query_as("SELECT p.value,p.scope_kind,p.scope_id FROM owner_preference_scope s JOIN local_owner l USING(owner_id) JOIN owner_advanced_preference p ON p.owner_id=s.owner_id AND p.key=?4 AND ((p.scope_kind=0 AND p.scope_id='global') OR (p.scope_kind=1 AND p.scope_id=s.workspace_id) OR (p.scope_kind=2 AND p.scope_id=s.project_id) OR (p.scope_kind=3 AND s.kind=3 AND p.scope_id=s.id)) AND (?5=0 OR p.scope_kind<>?2 OR p.scope_id<>?3) WHERE l.linux_uid=?1 AND s.kind=?2 AND s.id=?3 AND s.live=1 ORDER BY p.scope_kind DESC LIMIT 1")
+            .bind(i64::from(uid)).bind(k).bind(id).bind(name).bind(i64::from(skip.contains(&field))).fetch_optional(&mut **tx).await?;
         if let Some((v,k,id))=row{validate_field(field,&v)?;snapshot.values.push(AdvancedValue{field,value:v,source:PreferenceScope::parse(k,&id)?});}
+        if skip.contains(&field){continue;}
         let row:Option<String>=sqlx::query_scalar("SELECT value FROM owner_advanced_preference WHERE owner_id=? AND scope_kind=? AND scope_id=? AND key=?")
             .bind(owner).bind(k).bind(id).bind(name).fetch_optional(&mut **tx).await?;
         if let Some(v)=row{validate_field(field,&v)?;snapshot.overrides.push((field,v));}

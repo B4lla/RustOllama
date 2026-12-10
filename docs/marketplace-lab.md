@@ -36,3 +36,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Preferencias de ejecución
 
 `portable_settings::execution` prepara parámetros locales y budgets contra baseline/ceilings admitidos, no ejecuta ni autoriza. Los nuevos campos requieren fragmento SQL coordinado. Ver `docs/evidence/f17-execution-settings/closure.md`.
+
+## Perfiles nombrados y reset
+
+`portable_settings::named_profiles` conserva perfiles versionados por owner, `portable_settings::reset` prepara retirada de overrides exactos con herencia. Ver `docs/evidence/f17-profiles-reset/closure.md`.

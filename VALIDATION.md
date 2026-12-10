@@ -26,3 +26,7 @@ Cinco pruebas nuevas escritas, no ejecutadas. Caché SQLite dedicada, restauraci
 ## F17 perfiles de ejecución
 
 Cinco pruebas nuevas escritas, no ejecutadas. Settings adicionales, SQL staged, mapping runtime condicionado a límites host, sampling bloqueado si no soportado; sin activación runtime/harness/scheduler/UI. Ver `docs/evidence/f17-execution-settings/closure.md`.
+
+## F17 perfiles nombrados y reset
+
+Seis pruebas nuevas escritas, no ejecutadas. Reset selectivo con preview heredado, perfiles owner-scoped y aplicación transaccional; schema de perfiles en fragmento no numerado, sin UI/IPC ni migración activa. Ver `docs/evidence/f17-profiles-reset/closure.md`.

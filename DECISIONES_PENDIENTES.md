@@ -612,3 +612,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 perfiles de ejecución
 
 - D19/D49/D72/D116/D129: 20 preferencias adicionales, fixed-point sampling, caps candidatos, baseline/ceilings de host y clasificación de impacto. Sin ampliar presupuesto API A2 ni cambiar política por import. Sampling bloqueado en Profile actual y 400k no aplicable a ventana local. Coordinar migración y adapters antes de activación. Ver `docs/evidence/f17-execution-settings/closure.md`.
+
+### F17 perfiles y restablecimiento
+
+- D19/D140: perfiles nombrados por propietario con ID estable, revisión y aplicación explícita; cap candidato 128 registros incluyendo tombstones. Reset sólo overrides seleccionados, no defaults inventados. Integrar fragmento con backup/restore/owner lifecycle, definir mantenimiento de tombstones y conectar UI/IPC. Ver `docs/evidence/f17-profiles-reset/closure.md`.

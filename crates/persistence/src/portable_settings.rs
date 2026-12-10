@@ -7,6 +7,8 @@ use sha2::{Digest,Sha256};
 use sqlx::{Sqlite,Transaction};
 mod advanced;
 pub mod execution;
+pub mod reset;
+pub mod named_profiles;
 pub use advanced::{AdvancedValue,AdvancedDiff};
 const MAX_JSON:usize=16*1024;
 #[derive(Debug)]
@@ -219,21 +221,28 @@ fn setting_hash(h:&mut Sha256,v:Option<Setting>){
 fn resolved_hash(h:&mut Sha256,v:&Option<ResolvedPreference>){
     if let Some(v)=v{h.update([1]);scope_hash(h,&v.source);setting_hash(h,Some(v.value));}else{h.update([0]);}
 }
-fn fingerprint(uid:u32,scope:&PreferenceScope,prior:&Snapshot,profile:&Profile)->Result<[u8;32]>{
-    let mut h=Sha256::new();h.update(b"f17-portable-settings-v2");h.update(uid.to_le_bytes());field(&mut h,prior.owner.as_bytes());scope_hash(&mut h,scope);
-    resolved_hash(&mut h,&prior.theme);resolved_hash(&mut h,&prior.language);setting_hash(&mut h,prior.theme_override);setting_hash(&mut h,prior.language_override);
+fn hash_snapshot(h:&mut Sha256,prior:&Snapshot){
+    field(h,prior.owner.as_bytes());
+    resolved_hash(h,&prior.theme);resolved_hash(h,&prior.language);setting_hash(h,prior.theme_override);setting_hash(h,prior.language_override);
     h.update([u8::from(prior.advanced.supported)]);
-    for v in &prior.advanced.values{h.update([1,v.field as u8]);scope_hash(&mut h,&v.source);field(&mut h,v.value.as_bytes());}
-    h.update([0]);for(f,v)in &prior.advanced.overrides{h.update([1,*f as u8]);field(&mut h,v.as_bytes());}h.update([0]);
+    for v in &prior.advanced.values{h.update([1,v.field as u8]);scope_hash(h,&v.source);field(h,v.value.as_bytes());}
+    h.update([0]);for(f,v)in &prior.advanced.overrides{h.update([1,*f as u8]);field(h,v.as_bytes());}h.update([0]);
+}
+fn fingerprint(uid:u32,scope:&PreferenceScope,prior:&Snapshot,profile:&Profile)->Result<[u8;32]>{
+    let mut h=Sha256::new();h.update(b"f17-portable-settings-v3");h.update(uid.to_le_bytes());scope_hash(&mut h,scope);hash_snapshot(&mut h,prior);
     field(&mut h,&profile.encode()?);Ok(h.finalize().into())
 }
-async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope)->Result<Snapshot>{
+async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope)->Result<Snapshot>{read_excluding(tx,uid,scope,&[]).await}
+async fn read_excluding(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,skip:&[Field])->Result<Snapshot>{
     let(k,id)=scope.parts();
     let owner:Option<String>=sqlx::query_scalar("SELECT s.owner_id FROM owner_preference_scope s JOIN local_owner l USING(owner_id) WHERE l.linux_uid=? AND s.kind=? AND s.id=? AND s.live=1")
         .bind(i64::from(uid)).bind(k).bind(id).fetch_optional(&mut **tx).await?;
     let owner=owner.ok_or(Error::Denied)?;
-    async fn resolve(tx:&mut Transaction<'_,Sqlite>,uid:u32,k:i64,id:&str,key:SettingKey)->Result<Option<ResolvedPreference>>{
-        let row:Option<(Option<String>,Option<i64>,Option<String>)>=sqlx::query_as(include_str!("../queries/owner_preference_resolve.sql"))
+    async fn resolve(tx:&mut Transaction<'_,Sqlite>,uid:u32,k:i64,id:&str,key:SettingKey,skip:bool)->Result<Option<ResolvedPreference>>{
+        let base=include_str!("../queries/owner_preference_resolve.sql");
+        let filtered;
+        let query=if skip{filtered=base.replace("WHERE l.linux_uid", "AND NOT (p.scope_kind=?2 AND p.scope_id=?3)\nWHERE l.linux_uid");filtered.as_str()}else{base};
+        let row:Option<(Option<String>,Option<i64>,Option<String>)>=sqlx::query_as(query)
             .bind(i64::from(uid)).bind(k).bind(id).bind(key.name()).fetch_optional(&mut **tx).await?;
         match row{
             Some((None,None,None))=>Ok(None),
@@ -246,11 +255,11 @@ async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope)->Re
             .bind(owner).bind(k).bind(id).bind(key.name()).fetch_optional(&mut **tx).await?;
         row.map(|v|Setting::parse(key,&v).map_err(Error::from)).transpose()
     }
-    let theme=resolve(tx,uid,k,id,SettingKey::Theme).await?;
-    let language=resolve(tx,uid,k,id,SettingKey::Language).await?;
-    let theme_override=direct(tx,&owner,k,id,SettingKey::Theme).await?;
-    let language_override=direct(tx,&owner,k,id,SettingKey::Language).await?;
-    let advanced=advanced::read(tx,uid,scope,&owner).await?;
+    let theme=resolve(tx,uid,k,id,SettingKey::Theme,skip.contains(&Field::Theme)).await?;
+    let language=resolve(tx,uid,k,id,SettingKey::Language,skip.contains(&Field::Language)).await?;
+    let theme_override=if skip.contains(&Field::Theme){None}else{direct(tx,&owner,k,id,SettingKey::Theme).await?};
+    let language_override=if skip.contains(&Field::Language){None}else{direct(tx,&owner,k,id,SettingKey::Language).await?};
+    let advanced=advanced::read(tx,uid,scope,&owner,skip).await?;
     Ok(Snapshot{owner,theme,language,theme_override,language_override,advanced})
 }
 fn effective(s:&Snapshot)->Result<Profile>{
@@ -265,6 +274,7 @@ pub struct EffectiveSettings{pub profile:Profile,pub sources:Vec<(Field,Preferen
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Impact{LiveUi,NextRun,RuntimeReload,NextDispatch}
 impl Field{
+    pub const ALL:[Self;29]=[Self::Theme,Self::Language,Self::Density,Self::ReducedMotion,Self::HighContrast,Self::EditorFont,Self::LineNumbers,Self::WrapLines,Self::Compaction,Self::ContextTokens,Self::MaxOutputTokens,Self::ContextMarginTokens,Self::Threads,Self::GpuLayers,Self::StartupTimeout,Self::GenerationTimeout,Self::Temperature,Self::TopP,Self::TopK,Self::Seed,Self::AgentModelSteps,Self::AgentToolCalls,Self::AgentTotalTokens,Self::AgentDeadline,Self::AgentRepeats,Self::ParallelChildren,Self::ParallelJobs,Self::ContinueJobsOnClose,Self::ShowUsage];
     pub fn impact(self)->Impact{match self{
         Self::Theme|Self::Language|Self::Density|Self::ReducedMotion|Self::HighContrast|Self::EditorFont|Self::LineNumbers|Self::WrapLines|Self::ShowUsage=>Impact::LiveUi,
         Self::Compaction|Self::MaxOutputTokens|Self::ContextMarginTokens|Self::GenerationTimeout|Self::Temperature|Self::TopP|Self::TopK|Self::Seed|Self::AgentModelSteps|Self::AgentToolCalls|Self::AgentTotalTokens|Self::AgentDeadline|Self::AgentRepeats|Self::ParallelChildren=>Impact::NextRun,
@@ -291,6 +301,19 @@ impl Instance{
     pub async fn preview_portable_settings(&self,uid:u32,scope:&PreferenceScope,raw:&[u8])->Result<Preview>{
         let profile=Profile::parse(raw)?;
         let mut tx=self.pool.begin().await?;let prior=read(&mut tx,uid,scope).await?;tx.commit().await?;
+        preview_from(uid,scope,prior,profile)
+    }
+    /// Trusted caller supplies authenticated UID and explicit approval of the
+    /// shown diff. Compare exact state again in the same write transaction.
+    /// No partial application if advanced fields are not supported.
+    pub async fn apply_portable_settings(&mut self,uid:u32,scope:&PreferenceScope,preview:Preview,confirmed:[u8;32],authorized:bool)->Result<Applied>{
+        let mut tx=self.pool.begin().await?;
+        let applied=apply_in(&mut tx,uid,scope,preview,confirmed,authorized).await?;
+        tx.commit().await?;Ok(applied)
+    }
+}
+
+fn preview_from(uid:u32,scope:&PreferenceScope,prior:Snapshot,profile:Profile)->Result<Preview>{
         let mut diffs=Vec::new();
         for requested in profile.settings(){
             let(key,_)=requested.parts();let(effective,over)=match key{SettingKey::Theme=>(prior.theme.clone(),prior.theme_override),SettingKey::Language=>(prior.language.clone(),prior.language_override)};
@@ -300,29 +323,24 @@ impl Instance{
         let advanced_diffs=advanced::diffs(&prior.advanced,&profile);
         let projected=effective(&prior)?.overlay(&profile);projected.validate_values()?;
         Ok(Preview{uid,scope:scope.clone(),prior,profile,projected,diffs,advanced_diffs,fingerprint})
-    }
-    /// Trusted caller supplies authenticated UID and explicit approval of the
-    /// shown diff. Compare exact state again in the same write transaction.
-    /// No partial application if advanced fields are not supported.
-    pub async fn apply_portable_settings(&mut self,uid:u32,scope:&PreferenceScope,preview:Preview,confirmed:[u8;32],authorized:bool)->Result<Applied>{
+}
+async fn apply_in(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope,preview:Preview,confirmed:[u8;32],authorized:bool)->Result<Applied>{
         if !authorized||uid!=preview.uid||scope!=&preview.scope{return Err(Error::Denied);}
         if confirmed!=preview.fingerprint{return Err(Error::Unreviewed);}
         if !preview.blocked().is_empty(){return Err(Error::Unsupported);}
-        let mut tx=self.pool.begin().await?;
-        let current=read(&mut tx,uid,scope).await?;
+        let current=read(tx,uid,scope).await?;
         if current!=preview.prior||fingerprint(uid,scope,&current,&preview.profile)?!=confirmed{return Err(Error::Stale);}
         let(k,id)=scope.parts();let mut changed=0;
         for d in preview.diffs{
             if d.previous_override==Some(d.requested){continue;}
             let(key,value)=d.requested.parts();
             let n=sqlx::query(include_str!("../queries/owner_preference_set.sql"))
-                .bind(i64::from(uid)).bind(k).bind(id).bind(key.name()).bind(value).execute(&mut *tx).await?.rows_affected();
+                .bind(i64::from(uid)).bind(k).bind(id).bind(key.name()).bind(value).execute(&mut **tx).await?.rows_affected();
             if n!=1{return Err(Error::Denied);}changed+=1;
         }
-        changed+=advanced::apply(&mut tx,uid,scope,preview.advanced_diffs).await?;
-        let final_state=read(&mut tx,uid,scope).await?;effective(&final_state)?.validate_values()?;
-        tx.commit().await?;Ok(Applied{changed,fingerprint:confirmed})
-    }
+        changed+=advanced::apply(tx,uid,scope,preview.advanced_diffs).await?;
+        let final_state=read(tx,uid,scope).await?;effective(&final_state)?.validate_values()?;
+        Ok(Applied{changed,fingerprint:confirmed})
 }
 
 #[cfg(test)]
@@ -371,5 +389,99 @@ mod execution_settings_tests{
         assert_eq!(settings.profile.context_tokens,Some(2048));assert_eq!(settings.profile.agent_tool_calls,Some(32));
         assert!(settings.sources.contains(&(Field::AgentToolCalls,global.clone())));assert!(settings.sources.contains(&(Field::Threads,target)));
         assert_eq!(db.effective_settings(42,&global).await.unwrap().profile.context_tokens,Some(4096));
+    }
+}
+
+#[cfg(test)]
+mod profile_reset_tests{
+    #![allow(clippy::unwrap_used,clippy::expect_used)]
+    use super::*;
+    use ai_domain::{OwnerId,WorkspaceId};
+    async fn fixture(staged:bool)->(tempfile::TempDir,Instance){
+        let d=tempfile::tempdir().unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let mut db=Instance::initialize(d.path()).await.unwrap();db.bind_local_owner(42,&OwnerId::parse("alice").unwrap()).await.unwrap();
+        if staged{sqlx::raw_sql(include_str!("../../../docs/evidence/f17-settings-cache/advanced_preferences.sql")).execute(&db.pool).await.unwrap();}
+        (d,db)
+    }
+    async fn set(db:&mut Instance,scope:&PreferenceScope,raw:&[u8]){
+        let p=db.preview_portable_settings(42,scope,raw).await.unwrap();let h=p.fingerprint();db.apply_portable_settings(42,scope,p,h,true).await.unwrap();
+    }
+    #[tokio::test]
+    async fn reset_only_selected_overrides_restores_parent_and_unset(){
+        let(_d,mut db)=fixture(true).await;
+        let g=PreferenceScope::Global;
+        set(&mut db,&g,br#"{"version":2,"settings":{"theme":"light","threads":4}}"#).await;
+        let w=WorkspaceId::parse("ws").unwrap();db.create_workspace(42,&w).await.unwrap();let w=PreferenceScope::Workspace(w);
+        set(&mut db,&w,br#"{"version":2,"settings":{"theme":"dark","threads":8,"language":"es","density":"compact"}}"#).await;
+        let p=db.preview_settings_reset(42,&w,&[Field::Threads,Field::Theme,Field::Density]).await.unwrap();
+        assert_eq!(p.projected().theme,Some(Appearance::Light));assert_eq!(p.projected().threads,Some(4));assert_eq!(p.projected().density,None);
+        assert_eq!(p.diffs()[0].next_effective,Some(("light".into(),g.clone())));
+        let h=p.fingerprint();assert_eq!(db.apply_settings_reset(42,&w,p,h,true).await.unwrap().changed,3);
+        let x=db.effective_settings(42,&w).await.unwrap();assert_eq!(x.profile.language,Some(Locale::Es));assert_eq!(x.profile.threads,Some(4));
+        let p=db.preview_settings_reset(42,&w,&[Field::Theme]).await.unwrap();let h=p.fingerprint();
+        assert_eq!(db.apply_settings_reset(42,&w,p,h,true).await.unwrap().changed,0);
+    }
+    #[tokio::test]
+    async fn reset_rejects_stale_inherited_parent_and_unconfirmed(){
+        let(_d,mut db)=fixture(true).await;let g=PreferenceScope::Global;
+        set(&mut db,&g,br#"{"version":2,"settings":{"theme":"light","threads":4}}"#).await;
+        let w=WorkspaceId::parse("ws").unwrap();db.create_workspace(42,&w).await.unwrap();let w=PreferenceScope::Workspace(w);
+        set(&mut db,&w,br#"{"version":2,"settings":{"theme":"dark","threads":8}}"#).await;
+        let p=db.preview_settings_reset(42,&w,&[Field::Theme,Field::Threads]).await.unwrap();let h=p.fingerprint();
+        set(&mut db,&g,br#"{"version":2,"settings":{"threads":6}}"#).await;
+        assert!(matches!(db.apply_settings_reset(42,&w,p,h,true).await,Err(Error::Stale)));
+        let p=db.preview_settings_reset(42,&w,&[Field::Theme]).await.unwrap();
+        assert!(matches!(db.apply_settings_reset(42,&w,p,[0;32],true).await,Err(Error::Unreviewed)));
+        assert_eq!(db.effective_settings(42,&w).await.unwrap().profile.theme,Some(Appearance::Dark));
+    }
+    #[tokio::test]
+    async fn reset_rejects_incompatible_inherited_combination(){
+        let(_d,mut db)=fixture(true).await;let g=PreferenceScope::Global;
+        set(&mut db,&g,br#"{"version":2,"settings":{"context_tokens":1024}}"#).await;
+        let w=WorkspaceId::parse("ws").unwrap();db.create_workspace(42,&w).await.unwrap();let w=PreferenceScope::Workspace(w);
+        set(&mut db,&w,br#"{"version":2,"settings":{"context_tokens":4096,"max_output_tokens":2048}}"#).await;
+        assert!(matches!(db.preview_settings_reset(42,&w,&[Field::ContextTokens]).await,Err(Error::Invalid)));
+        assert_eq!(db.effective_settings(42,&w).await.unwrap().profile.context_tokens,Some(4096));
+    }
+    #[tokio::test]
+    async fn profile_crud_review_application_and_tombstone(){
+        let(_d,mut db)=fixture(true).await;let g=PreferenceScope::Global;
+        let profile=Profile{theme:Some(Appearance::Dark),threads:Some(4),..Profile::default()};
+        let p=db.preview_save_settings_profile(42,"coding",0,"Coding",profile.clone()).await.unwrap();
+        let h=p.fingerprint();let r=db.apply_settings_profile_change(42,p,h,true).await.unwrap().unwrap();
+        assert_eq!(r.revision,1);assert_eq!(db.list_settings_profiles(42).await.unwrap().len(),1);
+        assert_eq!(db.effective_settings(42,&g).await.unwrap().profile.theme,None);
+        let app=db.preview_named_settings_application(42,"coding",1,&g).await.unwrap();let h=app.fingerprint();
+        assert_eq!(db.apply_named_settings_profile(42,&g,app,h,true).await.unwrap().changed,2);
+        let p=db.preview_save_settings_profile(42,"coding",1,"Coding v2",Profile{threads:Some(8),..profile}).await.unwrap();let h=p.fingerprint();
+        let r=db.apply_settings_profile_change(42,p,h,true).await.unwrap().unwrap();assert_eq!(r.revision,2);
+        assert_eq!(db.effective_settings(42,&g).await.unwrap().profile.threads,Some(4));
+        let p=db.preview_delete_settings_profile(42,"coding",2).await.unwrap();let h=p.fingerprint();
+        assert!(db.apply_settings_profile_change(42,p,h,true).await.unwrap().is_none());
+        assert!(db.settings_profile(42,"coding").await.unwrap().is_none());
+        assert!(matches!(db.preview_save_settings_profile(42,"coding",0,"Again",r.profile).await,Err(Error::Stale)));
+    }
+    #[tokio::test]
+    async fn named_application_rejects_changed_profile_and_foreign_owner(){
+        let(_d,mut db)=fixture(true).await;
+        db.bind_local_owner(43,&OwnerId::parse("bob").unwrap()).await.unwrap();
+        let g=PreferenceScope::Global;let p=Profile{theme:Some(Appearance::Dark),..Default::default()};
+        let c=db.preview_save_settings_profile(42,"p",0,"P",p.clone()).await.unwrap();let h=c.fingerprint();db.apply_settings_profile_change(42,c,h,true).await.unwrap();
+        assert!(db.settings_profile(43,"p").await.unwrap().is_none());
+        let plan=db.preview_named_settings_application(42,"p",1,&g).await.unwrap();let h=plan.fingerprint();
+        let c=db.preview_save_settings_profile(42,"p",1,"New",p).await.unwrap();let fp=c.fingerprint();db.apply_settings_profile_change(42,c,fp,true).await.unwrap();
+        assert!(matches!(db.apply_named_settings_profile(42,&g,plan,h,true).await,Err(Error::Stale)));
+        assert_eq!(db.effective_settings(42,&g).await.unwrap().profile.theme,None);
+    }
+    #[tokio::test]
+    async fn absent_schema_blocks_named_profiles_but_basic_reset_works(){
+        let(_d,mut db)=fixture(false).await;let g=PreferenceScope::Global;
+        set(&mut db,&g,b"preferences-v1\ntheme=dark\nlanguage=es\n").await;
+        assert!(matches!(db.list_settings_profiles(42).await,Err(Error::Unsupported)));
+        assert!(matches!(db.preview_settings_reset(42,&g,&[Field::Threads]).await,Err(Error::Unsupported)));
+        let p=db.preview_settings_reset(42,&g,&[Field::Theme]).await.unwrap();let h=p.fingerprint();
+        assert_eq!(db.apply_settings_reset(42,&g,p,h,true).await.unwrap().changed,1);
+        let x=db.effective_settings(42,&g).await.unwrap();assert_eq!(x.profile.theme,None);assert_eq!(x.profile.language,Some(Locale::Es));
     }
 }
