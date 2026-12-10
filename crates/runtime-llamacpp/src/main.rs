@@ -2,7 +2,7 @@
 use ai_runtime::{
     BackendRequest, MAX_PROMPT_BYTES, Profile, ReportedUsage, StreamEvent, validate_prompt,
 };
-use ai_runtime_llamacpp::{gguf, sse::Decoder};
+use ai_runtime_llamacpp::{gguf, phase_timings::PhaseTimings, sse::Decoder};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use std::{
@@ -233,6 +233,7 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
 struct GenerationOptions {
     load_ms: u128,
     deterministic: bool,
+    require_phase_timings: bool,
 }
 
 async fn generate(
@@ -243,13 +244,17 @@ async fn generate(
     prompt: &str,
     options: GenerationOptions,
     output: &mut impl Write,
-) -> io::Result<()> {
+) -> io::Result<Option<(PhaseTimings, u128)>> {
     let started = Instant::now();
     let mut request = json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
         "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output});
     if options.deterministic {
         request["temperature"] = json!(0);
         request["seed"] = json!(0);
+    }
+    if options.require_phase_timings {
+        request["cache_prompt"] = json!(false);
+        request["timings_per_token"] = json!(false);
     }
     let mut response = client
         .post(format!("{base}/v1/chat/completions"))
@@ -272,7 +277,7 @@ async fn generate(
     }) {
         return Err(failure("runtime did not return SSE"));
     }
-    let mut decoder = Decoder::default();
+    let mut decoder = if options.require_phase_timings { Decoder::with_pinned_timings() } else { Decoder::default() };
     let mut first_text_ms = None;
     let mut usage: Option<ReportedUsage> = None;
     while let Some(chunk) = response
@@ -294,14 +299,37 @@ async fn generate(
             output.flush()
         })?;
     }
-    decoder.finish()?;
+    let phases = if options.require_phase_timings {
+        let sample = decoder.finish_measured()?;
+        if sample.generated_tokens > u64::from(config.profile.max_output)
+            || sample.prompt_tokens + sample.generated_tokens > u64::from(config.profile.context) {
+            return Err(failure("native phase measurements exceed the reviewed benchmark budget"));
+        }
+        let visible = first_text_ms
+            .ok_or_else(|| failure("Arc laboratory comparison requires visible generated text"))?;
+        Some((sample, visible))
+    } else {
+        decoder.finish()?;
+        None
+    };
+    if let Some((sample, visible)) = phases {
+        eprintln!("{}", json!({
+            "measurement": "pinned_llama_cpp_reported_phases",
+            "backend_requested": config.profile.backend,
+            "prefill_ms": sample.prefill_ms,
+            "decode_ms": sample.decode_ms,
+            "prompt_tokens": sample.prompt_tokens,
+            "generated_tokens": sample.generated_tokens,
+            "first_visible_text_ms": visible,
+        }));
+    }
     eprintln!(
         "{}",
         json!({"backend_requested": config.profile.backend,"backend_effective":null,
         "load_and_auth_ms":options.load_ms,"first_text_ms":first_text_ms,"generation_ms":started.elapsed().as_millis(),
         "usage_reported":usage,"status":"stream_complete"})
     );
-    Ok(())
+    Ok(phases)
 }
 
 async fn stop(child: &mut Child) -> io::Result<()> {
@@ -339,7 +367,7 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
             timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms, deterministic: false }, &mut io::stdout())).await
+                GenerationOptions { load_ms, deterministic: false, require_phase_timings: false }, &mut io::stdout())).await
                 .map_err(|_| failure("generation deadline exceeded"))?
         } => result,
     };
@@ -348,7 +376,7 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
     let removed = key_file.close();
     stopped?;
     removed?;
-    result
+    result.map(|_| ())
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -8,10 +8,11 @@ use ai_runtime::native_probe::{Helper, read_reviewed_capture, reviewed_directory
 use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
 use ai_runtime_llamacpp::{
     arc_probe::{self, Backend, Capture},
+    phase_timings::PhaseTimings,
     rpc_layer_trace::{Trace, UPSTREAM_COMMIT},
 };
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -52,6 +53,7 @@ struct Manifest {
     threads: u32,
     startup_seconds: u64,
     generation_seconds: u64,
+    repetitions: Option<u8>,
 }
 
 struct Reviewed {
@@ -59,6 +61,7 @@ struct Reviewed {
     device: String,
     blocks: u16,
     binding: identity::Binding,
+    repetitions: u8,
 }
 
 fn allowed_device(name: &str) -> bool {
@@ -99,6 +102,12 @@ impl Reviewed {
         {
             return Err(failure(
                 "invalid pinned revision, Vulkan identity or loopback port",
+            ));
+        }
+        let repetitions = m.repetitions.unwrap_or(1);
+        if !(1..=5).contains(&repetitions) {
+            return Err(failure(
+                "Arc laboratory repetitions must be between 1 and 5",
             ));
         }
         let private_dir = reviewed_directory(m.private_dir.as_os_str())?;
@@ -165,6 +174,7 @@ impl Reviewed {
             device: m.device,
             blocks,
             binding,
+            repetitions,
         })
     }
 }
@@ -174,6 +184,8 @@ struct Sample {
     text: TextSummary,
     startup_ms: u128,
     generation_ms: u128,
+    phases: PhaseTimings,
+    first_visible_text_ms: u128,
 }
 
 async fn sample(
@@ -200,6 +212,7 @@ async fn sample(
             selection,
             "--fit",
             "off",
+            "--no-context-shift",
             "--no-agent",
             "--no-ui-mcp-proxy",
             "--no-log-jsonl",
@@ -222,7 +235,7 @@ async fn sample(
     let mut trace_task = tokio::spawn(collect(stderr, trace, send));
     let mut task_ended = false;
     let mut output = Capped(Vec::new());
-    let result: io::Result<(u128, u128)> = tokio::select! {
+    let result: io::Result<(u128, u128, PhaseTimings, u128)> = tokio::select! {
         biased;
         signal = tokio::signal::ctrl_c() => signal.and(Err(failure("Arc laboratory probe cancelled"))),
         trace = &mut trace_task => {
@@ -244,10 +257,11 @@ async fn sample(
             }).await.map_err(|_| failure("Arc placement or startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
             let generating = Instant::now();
-            timeout(config.profile.generation_deadline, generate(client, &base, &key, config, prompt,
-                GenerationOptions { load_ms, deterministic: true }, &mut output
-            )).await.map_err(|_| failure("Arc generation deadline exceeded"))??;
-            Ok((load_ms,generating.elapsed().as_millis()))
+            let (phases, visible) = timeout(config.profile.generation_deadline, generate(client, &base, &key, config, prompt,
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: true }, &mut output
+            )).await.map_err(|_| failure("Arc generation deadline exceeded"))??
+                .ok_or_else(|| failure("missing native Arc phase timings"))?;
+            Ok((load_ms,generating.elapsed().as_millis(),phases,visible))
         } => result,
     };
     let closed = stop(&mut child).await;
@@ -265,7 +279,7 @@ async fn sample(
     };
     closed?;
     key_removed?;
-    let (startup_ms, generation_ms) = result?;
+    let (startup_ms, generation_ms, phases, first_visible_text_ms) = result?;
     trace_closed?;
     let text = summarize(&output.0)?;
     if text.is_empty() {
@@ -278,13 +292,70 @@ async fn sample(
         output: output.0,
         startup_ms,
         generation_ms,
+        phases,
+        first_visible_text_ms,
+    })
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Metrics {
+    startup_ms: u128,
+    request_ms: u128,
+    first_visible_text_ms: u128,
+    prefill_ms: f64,
+    decode_ms: f64,
+    prefill_tokens_per_second: f64,
+    decode_tokens_per_second: Option<f64>,
+}
+
+impl From<&Sample> for Metrics {
+    fn from(sample: &Sample) -> Self {
+        Self {
+            startup_ms: sample.startup_ms,
+            request_ms: sample.generation_ms,
+            first_visible_text_ms: sample.first_visible_text_ms,
+            prefill_ms: sample.phases.prefill_ms,
+            decode_ms: sample.phases.decode_ms,
+            prefill_tokens_per_second: sample.phases.prefill_tokens_per_second(),
+            decode_tokens_per_second: sample.phases.decode_tokens_per_second(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Pair {
+    order: &'static str,
+    cpu: Metrics,
+    vulkan: Metrics,
+}
+
+fn median(values: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let mut values: Vec<_> = values.into_iter().collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 0 {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    })
+}
+
+fn medians(samples: impl Iterator<Item = Metrics> + Clone) -> serde_json::Value {
+    json!({
+        "startup_ms": median(samples.clone().map(|m| m.startup_ms as f64)),
+        "request_ms": median(samples.clone().map(|m| m.request_ms as f64)),
+        "first_visible_text_ms": median(samples.clone().map(|m| m.first_visible_text_ms as f64)),
+        "prefill_ms": median(samples.clone().map(|m| m.prefill_ms)),
+        "decode_ms": median(samples.clone().map(|m| m.decode_ms)),
+        "prefill_tokens_per_second": median(samples.clone().map(|m| m.prefill_tokens_per_second)),
+        "decode_tokens_per_second": median(samples.filter_map(|m| m.decode_tokens_per_second)),
     })
 }
 
 async fn compare(review: Reviewed, prompt: &str) -> io::Result<()> {
-    // Before even sending the prompt to the CPU baseline, both independent
-    // inventories must corroborate the current reviewed device binding.
-    review.binding.check_live().await?;
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -304,38 +375,76 @@ async fn compare(review: Reviewed, prompt: &str) -> io::Result<()> {
         },
     };
 
-    let cpu = sample(&cpu_config, "none", "CPU", review.blocks, prompt, &client).await?;
-    review.binding.check_live().await?;
-    let gpu = sample(
-        &config,
-        &review.device,
-        &review.device,
-        review.blocks,
-        prompt,
-        &client,
-    )
-    .await?;
-    let report = json!({
-        "measurement": "reviewed_layer_assignment_and_exact_text_not_operator_placement",
-        "device": review.device,
-        "repeating_layers": review.blocks,
-        "output_device": review.device,
-        "same_text": cpu.text.hash == gpu.text.hash,
-        "cpu_startup_ms": cpu.startup_ms,
-        "vulkan_startup_ms": gpu.startup_ms,
-        "cpu_generation_ms": cpu.generation_ms,
-        "vulkan_generation_ms": gpu.generation_ms,
-        "cpu_prompt_tokens": cpu.text.prompt_tokens,
-        "vulkan_prompt_tokens": gpu.text.prompt_tokens,
-        "cpu_completion_tokens": cpu.text.completion_tokens,
-        "vulkan_completion_tokens": gpu.text.completion_tokens,
-    });
-    eprintln!("{report}");
-    if cpu.text.hash != gpu.text.hash {
-        return Err(failure("Vulkan generation differs from CPU reference"));
+    let mut standard: Option<([u8; 32], PhaseTimings)> = None;
+    let mut trials = Vec::new();
+    let mut output = Vec::new();
+    for trial in 0..review.repetitions {
+        let cpu = || sample(&cpu_config, "none", "CPU", review.blocks, prompt, &client);
+        let gpu = || {
+            sample(
+                &config,
+                &review.device,
+                &review.device,
+                review.blocks,
+                prompt,
+                &client,
+            )
+        };
+        // Renew the live device/alias proof before each invocation, including
+        // the reference. Each sample starts a fresh process with no KV reuse.
+        review.binding.check_live().await?;
+        let (cpu, gpu, order) = if trial % 2 == 0 {
+            let a = cpu().await?;
+            review.binding.check_live().await?;
+            (a, gpu().await?, "cpu_then_vulkan")
+        } else {
+            let b = gpu().await?;
+            review.binding.check_live().await?;
+            (cpu().await?, b, "vulkan_then_cpu")
+        };
+        let same_text = cpu.text.hash == gpu.text.hash
+            && standard.is_none_or(|(hash, _)| hash == cpu.text.hash);
+        if !same_text {
+            eprintln!(
+                "{}",
+                json!({"measurement":"arc_benchmark_rejected","trial":trial+1,"same_text":false})
+            );
+            return Err(failure(
+                "Vulkan generation differs from CPU reference or earlier trials",
+            ));
+        }
+        if !cpu.phases.same_work(gpu.phases)
+            || standard.is_some_and(|(_, p)| !p.same_work(cpu.phases))
+        {
+            return Err(failure("CPU and Vulkan benchmark token counts differ"));
+        }
+        standard = Some((cpu.text.hash, cpu.phases));
+        trials.push(Pair {
+            order,
+            cpu: (&cpu).into(),
+            vulkan: (&gpu).into(),
+        });
+        output = gpu.output;
     }
+    let (_, work) = standard.ok_or_else(|| failure("no complete benchmark pair"))?;
+    eprintln!(
+        "{}",
+        json!({
+            "measurement": "pinned_llama_cpp_reported_phases_fresh_process",
+            "device": review.device,
+            "repeating_layers": review.blocks,
+            "output_device": review.device,
+            "same_text": true,
+            "prompt_tokens": work.prompt_tokens,
+            "generated_tokens": work.generated_tokens,
+            "decode_steps": work.generated_tokens - 1,
+            "cpu_median": medians(trials.iter().map(|trial| trial.cpu)),
+            "vulkan_median": medians(trials.iter().map(|trial| trial.vulkan)),
+            "trials": trials,
+        })
+    );
     // Never use the CPU baseline as a substitute for missing Vulkan output.
-    io::stdout().lock().write_all(&gpu.output)
+    io::stdout().lock().write_all(&output)
 }
 
 pub async fn entry(args: &[OsString]) -> Option<io::Result<()>> {

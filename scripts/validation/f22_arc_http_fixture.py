@@ -68,18 +68,26 @@ def main():
                 self.send(401)
                 return
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if req["messages"] != [{"role": "user", "content": "ab"}] or not req["stream"]:
+            if (req["messages"] != [{"role": "user", "content": "ab"}] or not req["stream"]
+                    or req.get("cache_prompt") is not False or req.get("timings_per_token") is not False):
                 self.send(400)
                 return
             with Path("received").open("a", encoding="ascii") as f:
                 f.write(selected + "\n")
-            content = "b" if mode == "different" and device != "none" else "a"
+            content = "bbb" if mode == "different" and device != "none" else "aaa"
             if mode == "empty" and device != "none":
                 content = ""
+            prompt_tokens = 2 if mode == "different-work" and device != "none" else 1
+            timing = {"cache_n": int(mode == "cached" and device != "none"), "prompt_n": prompt_tokens,
+                      "prompt_ms": 8.0, "predicted_n": 3, "predicted_ms": 4.0}
+            final = {"choices": [], "usage": {"prompt_tokens": prompt_tokens,
+                     "completion_tokens": 3, "total_tokens": prompt_tokens + 3}}
+            if mode != "missing-timings" or device == "none":
+                final["timings"] = timing
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]},
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
-                {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+                final,
             ]
             raw = "".join(f"data: {json.dumps(row)}\n\n" for row in chunks) + "data: [DONE]\n\n"
             self.send(200, raw.encode(), "text/event-stream")

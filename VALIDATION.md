@@ -136,3 +136,24 @@ físicos ni a Arc, SYCL, Vulkan o NPU.
 - El colector PnP tiene una prueba Windows con dispositivos simulados en CI;
   no se ha ejecutado el colector en hardware Intel. Las comprobaciones de
   identidad no son atestación del dispositivo, del driver ni de la ejecución.
+
+
+## F22 — mediciones nativas de prefill/decode
+
+- Rust 1.85.1 Linux: 185 pruebas de los tres crates, Clippy estricto y
+  compilación release. El decoder sólo admite el bloque final de timings
+  para el perfil Arc y rechaza caché, recuentos incongruentes, tiempos fuera
+  de rango y especulación en esa medición; la ruta HTTP habitual no requiere
+  esa extensión del protocolo.
+- Prueba Arc de release: tres pares simulados en orden alterno, tasas y
+  medianas comprobadas; se rechazan texto divergente, trabajo desigual,
+  tiempos ausentes o prompt reutilizado. llama.cpp CPU real de `1579b02`
+  suministra ambos tiempos nativos, y un binario CPU no puede sustituir
+  Vulkan. Fixture RPC de dos procesos CPU aprobado.
+- Sin cifras de rendimiento Arc o comparación física/energética. Las
+  mediciones repetidas no certifican calidad ni estabilidad en producción.
+
+En la ejecución Windows de `4f7720d`, Clippy encontró una importación usada
+sólo por tests Unix. Se eliminó del alcance general y se referencia la
+constante sólo en el test que la usa. Windows se comprueba por CI del nuevo
+commit, no mediante la ejecución Linux anterior.

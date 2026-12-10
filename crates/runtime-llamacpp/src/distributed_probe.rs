@@ -1,8 +1,6 @@
 //! Explicit two-host laboratory path. The operator owns both hosts, worker,
 //! SSH account and link; the application does not discover or enroll peers.
 use super::reviewed_probe::{Capped, TextSummary, collect, summarize};
-#[cfg(test)]
-use super::reviewed_probe::MAX_OUTPUT;
 use super::{Config, GenerationOptions, create_key, failure, generate, ready, stop};
 use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, validate_prompt};
 use ai_runtime_llamacpp::{
@@ -541,7 +539,7 @@ async fn baseline(
             let load_ms = load_start.elapsed().as_millis();
             let gen_start = Instant::now();
             timeout(local.profile.generation_deadline, generate(client, &base, &key, &local, prompt,
-                GenerationOptions { load_ms, deterministic: true }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
+                GenerationOptions { load_ms, deterministic: true, require_phase_timings: false }, &mut output)).await.map_err(|_| failure("local baseline generation timed out"))??;
             Ok(gen_start.elapsed().as_millis())
         } => result,
     };
@@ -758,7 +756,7 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             let after_load = totals.snapshot();
             let gen_start = Instant::now();
             timeout(generation_limit, generate(&client, &base, &key, &config, &prompt,
-                GenerationOptions { load_ms: started.elapsed().as_millis(), deterministic: true },
+                GenerationOptions { load_ms: started.elapsed().as_millis(), deterministic: true, require_phase_timings: false },
                 &mut output))
                 .await.map_err(|_| failure("generation timed out"))??;
             Ok((view, gen_start.elapsed().as_millis(), after_load, totals.snapshot()))
@@ -1029,7 +1027,7 @@ mod tests {
     #[test]
     fn output_is_bounded_and_comparison_ignores_stream_chunking() {
         let mut cap = Capped(Vec::new());
-        assert!(cap.write_all(&vec![0; MAX_OUTPUT + 1]).is_err());
+        assert!(cap.write_all(&vec![0; crate::reviewed_probe::MAX_OUTPUT + 1]).is_err());
         assert!(cap.0.is_empty());
         let a =
             summarize(b"{\"type\":\"text\",\"content\":\"ab\"}\n{\"type\":\"done\"}\n").unwrap();

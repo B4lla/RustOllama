@@ -69,7 +69,8 @@ archivos revisados. No reutilizar la captura AGP1 si cambia la configuración.
   "max_output": 64,
   "threads": 4,
   "startup_seconds": 120,
-  "generation_seconds": 120
+  "generation_seconds": 120,
+  "repetitions": 3
 }
 ```
 
@@ -84,15 +85,14 @@ Get-Content 'C:\Lab\private\prompt.txt' -Raw | .\target\debug\llama-probe.exe ar
 ## Qué acredita el resultado
 
 - La captura AGP1 pasa su comprobación matemática y coincide en revisión,
-  backend, alias e ID revisados. Antes de empezar y de nuevo al terminar
-  la referencia CPU, se consulta el inventario actual del helper y de
-  `llama-server --list-devices`. Se cotejan BDF, tipo y descripción del
-  helper, y alias y descripción del servidor. Si dos dispositivos Vulkan
+  backend, alias e ID revisados. Antes de cada muestra, se consulta el
+  inventario actual del helper y de `llama-server --list-devices`. Se cotejan
+  BDF, tipo y descripción del helper, y alias y descripción del servidor. Si dos dispositivos Vulkan
   tienen la misma descripción, rechaza en vez de adivinar.
 - El inventario del servidor no expone BDF; esta comprobación cruza dos
   observaciones y una captura PnP de confianza, no autentica el driver ni
-  prueba por sí sola el dispositivo físico. El servidor se inicia primero en CPU
-  (`--device none`) y después en un único `VulkanN`, con límite por fase,
+  prueba por sí sola el dispositivo físico. Cada par ejecuta CPU
+  (`--device none`) y un único `VulkanN`, con límite por fase,
   sin ajuste automático (`--fit off`), y una clave efímera distinta para
   cada proceso.
 - Antes de cada prompt exige autenticación y la traza de **todas** las capas
@@ -104,12 +104,26 @@ Get-Content 'C:\Lab\private\prompt.txt' -Raw | .\target\debug\llama-probe.exe ar
   Emite sólo el texto Vulkan si coincide exactamente con la referencia,
   después de cerrar y esperar al hijo directo. Una divergencia o backend
   no disponible devuelve error y no sustituye el resultado por el de CPU.
-- Informa tiempos de arranque/generación y uso de tokens si se reporta.
-  No separa prefill/decode, potencia o memoria pico. No es un benchmark de
-  calidad ni certifica que las dos salidas sean estadísticamente equivalentes.
+- Lee los tiempos nativos de procesamiento de prompt (prefill) y de
+  generación posterior al primer token (decode) en el bloque final de uso.
+  Desactiva reutilización de prompt y desplazamiento de contexto. Comprueba
+  caché de tokens cero y que los recuentos del tiempo coincidan con el uso,
+  los límites del manifiesto y todas las muestras CPU/Vulkan. Rechaza métricas
+  faltantes o no comparables. Los tiempos de proceso, petición y primer texto
+  visible se informan aparte para no confundirlos con prefill/decode.
+- `repetitions` es opcional, de 1 a 5 (1 por defecto). Cada muestra arranca
+  su propio proceso; el orden CPU→Vulkan y Vulkan→CPU se alterna por par.
+  Se publica JSON en stderr con las mediciones de cada par y las medianas.
+  La fórmula de decode usa `tokens generados - 1`: no hay tasa si se obtiene
+  un solo token. La salida JSONL en stdout es sólo la última generación
+  Vulkan, si todos los textos y recuentos coincidieron. Esto no es un estudio
+  estadístico, no separa potencia ni memoria pico y no acredita calidad.
+  El [formato nativo de timings](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/tools/server/README.md)
+  pertenece al commit upstream fijado.
 
 En CI, el caso positivo de Vulkan usa un servidor de prueba y una traza
-sintética. Se prueba también el inventario nativo de llama.cpp CPU y un recorrido con
-referencia CPU real y preflight simulado. No se usa una GPU real.
+sintética. Se prueba también el inventario nativo de llama.cpp CPU y sus tiempos de
+prefill/decode en un recorrido con preflight simulado. La muestra Vulkan
+comparable sigue siendo sintética; no se usa una GPU real.
 El script PnP tiene una prueba Windows con dispositivos simulados y no
 requiere el portátil Intel para probar el contrato.

@@ -37,7 +37,7 @@ def arc_graph(path):
     path.write_text("\n".join(lines + ["END", ""]), encoding="ascii")
 
 
-def invoke(root, args, helper, runtime_id="0000:00:02.0", vendor="8086", age=0):
+def invoke(root, args, helper, runtime_id="0000:00:02.0", vendor="8086", age=0, repetitions=1):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -54,7 +54,7 @@ def invoke(root, args, helper, runtime_id="0000:00:02.0", vendor="8086", age=0):
         "arc_helper": artifact(root / "fixture-server"), "pci_review": artifact(pci),
         "device": "Vulkan0", "runtime_id": runtime_id, "private_dir": str(root),
         "port": port, "context": 256, "max_output": 4, "threads": 2,
-        "startup_seconds": 10, "generation_seconds": 10,
+        "startup_seconds": 10, "generation_seconds": 10, "repetitions": repetitions,
     }), encoding="utf-8")
     manifest.chmod(0o600)
     result = subprocess.run(
@@ -99,11 +99,16 @@ def main():
         received = root / "received"
 
         mode.write_text("equal")
-        result = invoke(root, args, fake)
+        result = invoke(root, args, fake, repetitions=3)
         require(result.returncode == 0 and b'"same_text":true' in result.stderr, result)
-        require(received.read_text() == "CPU\nVulkan0\n", result)
+        require(received.read_text() == "CPU\nVulkan0\nVulkan0\nCPU\nCPU\nVulkan0\n", result)
+        report = json.loads(result.stderr.splitlines()[-1])
+        require([pair["order"] for pair in report["trials"]] ==
+                ["cpu_then_vulkan", "vulkan_then_cpu", "cpu_then_vulkan"], result)
+        require(report["cpu_median"]["decode_tokens_per_second"] == 500.0
+                and report["vulkan_median"]["prefill_ms"] == 8.0, result)
         chunks = [json.loads(row) for row in result.stdout.splitlines()]
-        require(any(row.get("content") == "a" for row in chunks), result)
+        require(any(row.get("content") == "aaa" for row in chunks), result)
 
         received.unlink()
         mode.write_text("wrong-output")
@@ -124,6 +129,17 @@ def main():
         require(result.returncode != 0 and not result.stdout and b"requires visible generated text" in result.stderr,
                 result)
         require(received.read_text() == "CPU\nVulkan0\n", result)
+
+        for scenario, reason in [
+            ("different-work", b"benchmark token counts differ"),
+            ("cached", b"native prefill/decode timings"),
+            ("missing-timings", b"invalid or unsupported chat stream"),
+        ]:
+            received.unlink()
+            mode.write_text(scenario)
+            result = invoke(root, args, fake)
+            require(result.returncode != 0 and not result.stdout and reason in result.stderr, result)
+            require(received.read_text() == "CPU\nVulkan0\n", result)
 
         received.unlink()
         result = invoke(root, args, fake, runtime_id="0000:00:03.0")
@@ -175,6 +191,10 @@ def main():
         require(result.returncode != 0 and not result.stdout, result)
         require(b'"backend_requested":"cpu"' in result.stderr and b'"status":"stream_complete"' in result.stderr,
                 result)
+        phases = [json.loads(row) for row in result.stderr.splitlines() if row.startswith(b"{")]
+        require(any(row.get("measurement") == "pinned_llama_cpp_reported_phases"
+                    and row.get("backend_requested") == "cpu"
+                    and row["prefill_ms"] > 0 and row["decode_ms"] > 0 for row in phases), result)
         require(b'"same_text":' not in result.stderr, result)
     print("PASS: mock Arc contract; real CPU reference, unavailable Vulkan blocked")
 
