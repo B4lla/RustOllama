@@ -1335,3 +1335,71 @@ mod config_review_tests {
     fn does_not_read_login_files(){let f=fixture();fs::write(f.home.join(".claude.json"),"invalid fixture").unwrap();
         fs::write(f.config.join(".credentials.json"),"invalid fixture").unwrap();assert!(c::Inventory::scan(&roots(&f)).is_ok());}
 }
+
+mod capability_policy_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::capability_policy as c;
+    fn obs(v:&Verified,f:c::Feature,s:ai_domain::Support)->c::NativeObservation{
+        c::NativeObservation{account:v.account.key.clone(),scope:v.account.scope.clone(),
+            release:v.target.release().into(),feature:f,support:s,evidence:evidence("observed"),
+            observed_at_ms:2,valid_until_ms:30}
+    }
+    #[test]
+    fn absence_is_unknown_not_unsupported(){
+        let cat=c::Catalog::new(verified(),3).unwrap();
+        assert_eq!(cat.row(c::Route::OfficialInteractiveCli,c::Feature::Mcp,3).availability,c::Availability::Unknown);
+        assert_eq!(cat.rows(c::Route::OfficialInteractiveCli,3).len(),16);
+    }
+    #[test]
+    fn native_support_never_enables_automation_or_quota(){
+        let v=verified();let mut cat=c::Catalog::new(v.clone(),3).unwrap();
+        cat.record(obs(&v,c::Feature::Compact,ai_domain::Support::Supported),3).unwrap();
+        let row=cat.row(c::Route::OfficialInteractiveCli,c::Feature::Compact,3);
+        assert_eq!(row.availability,c::Availability::NativeHumanOnly);
+        assert!(!row.rustollama_automation);assert!(!row.measured_telemetry);
+        assert_eq!(cat.row(c::Route::OfficialInteractiveCli,c::Feature::SubscriptionLimits,3).availability,c::Availability::Unknown);
+        assert_eq!(cat.row(c::Route::OfficialInteractiveCli,c::Feature::Compact,30).availability,c::Availability::Unknown);
+    }
+    #[test]
+    fn a2_blocks_sdk_headless_api_and_manual_structured_events(){
+        let v=verified();let mut cat=c::Catalog::new(v.clone(),3).unwrap();
+        cat.record(obs(&v,c::Feature::StructuredEvents,ai_domain::Support::Supported),3).unwrap();
+        for route in [c::Route::AgentSdk,c::Route::HeadlessCli,c::Route::BillableApi,c::Route::OfficialInteractiveCli]{
+            assert_eq!(cat.row(route,c::Feature::StructuredEvents,3).availability,c::Availability::BlockedByPolicy);
+            assert_eq!(cat.native_action(route,c::Feature::StructuredEvents,3),Err(c::Error::Blocked));
+        }
+    }
+    #[test]
+    fn foreign_scope_release_and_duplicate_evidence_rejected(){
+        let v=verified();let mut cat=c::Catalog::new(v.clone(),3).unwrap();
+        let mut o=obs(&v,c::Feature::Hooks,ai_domain::Support::Supported);o.release="different".into();
+        assert_eq!(cat.record(o,3),Err(c::Error::Scope));
+        let mut o=obs(&v,c::Feature::Hooks,ai_domain::Support::Supported);
+        o.scope.conversation=ConversationId::parse("other").unwrap();
+        assert_eq!(cat.record(o,3),Err(c::Error::Scope));
+        let o=obs(&v,c::Feature::Hooks,ai_domain::Support::Unsupported);
+        cat.record(o.clone(),3).unwrap();
+        assert_eq!(cat.row(c::Route::OfficialInteractiveCli,c::Feature::Hooks,3).availability,c::Availability::ProviderUnsupported);
+        assert_eq!(cat.record(o,3),Err(c::Error::Evidence));
+    }
+    #[test]
+    fn refresh_requires_newer_observation_and_evidence(){
+        let v=verified();let mut cat=c::Catalog::new(v.clone(),3).unwrap();
+        cat.record(obs(&v,c::Feature::Mcp,ai_domain::Support::Supported),3).unwrap();
+        let mut o=obs(&v,c::Feature::Mcp,ai_domain::Support::Unsupported);
+        o.evidence=evidence("new-observation");
+        assert_eq!(cat.record(o.clone(),3),Err(c::Error::Duplicate));
+        o.observed_at_ms=4;cat.record(o,4).unwrap();
+        assert_eq!(cat.row(c::Route::OfficialInteractiveCli,c::Feature::Mcp,4).availability,c::Availability::ProviderUnsupported);
+        assert_eq!(cat.row(c::Route::OfficialInteractiveCli,c::Feature::Mcp,3).availability,c::Availability::Unknown);
+    }
+    #[test]
+    fn invalidation_drops_observations_without_authorizing_actions(){
+        let v=verified();let mut cat=c::Catalog::new(v.clone(),3).unwrap();
+        cat.record(obs(&v,c::Feature::Subagents,ai_domain::Support::Supported),3).unwrap();
+        let mut changed=v.clone();changed.effective_config_review=evidence("changed");
+        assert_eq!(cat.invalidate(&changed,4),Err(c::Error::Scope));
+        assert_eq!(cat.native_action(c::Route::OfficialInteractiveCli,c::Feature::Subagents,4),Err(c::Error::Blocked));
+        assert!(cat.rows(c::Route::OfficialInteractiveCli,4).iter().all(|r|!r.rustollama_automation));
+    }
+}

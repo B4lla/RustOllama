@@ -128,3 +128,6 @@ F14 ephemeral terminal data plane written; no native transport, renderer or prod
 
 
 F14 configuration review inventory and optional preflight written; no real discovery, config mutation or provider invocation. See docs/evidence/f14-claude-config-review/closure.md. Nine tests written, not run.
+
+
+F14 A2 capability catalogue written: native human support vs unknown/unsupported/blocked, no automation or measured telemetry. Six tests written, not run. See docs/evidence/f14-claude-capability-policy/closure.md.

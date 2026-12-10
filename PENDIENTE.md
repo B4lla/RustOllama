@@ -350,3 +350,13 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 ### F14 configuración — validación
 
 - [ ] Nueve pruebas escritas, no ejecutadas; comprobar ACL/TOCTOU, configuración efectiva y facturación.
+
+
+### F14 capacidades — desarrollo
+
+- [x] Catálogo A2 de 16 capacidades con evidencia, expiración e invalidación, sin automatización.
+- [ ] Descubrimiento nativo autorizado, integración daemon/UI, dispatcher obligatorio y F12/F07/F10b.
+
+### F14 capacidades — validación
+
+- [ ] Seis pruebas escritas, no ejecutadas; validar soporte por release y cuenta real autorizada.

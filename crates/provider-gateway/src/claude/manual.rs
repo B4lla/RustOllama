@@ -341,3 +341,6 @@ pub mod live_surface;
 
 /// Read-only conservative local configuration review.
 pub mod config_review;
+
+/// A2 product policy and release-specific capability catalogue.
+pub mod capability_policy;
