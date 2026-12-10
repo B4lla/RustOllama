@@ -1,4 +1,5 @@
 mod browser_local;
+mod browser_loopback;
 
 use ai_domain::Version;
 use std::{
@@ -9,7 +10,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli browser session <absolute-root> <manifest-relative-path> <manifest-sha256>\n  ai-cli browser preview-frame <absolute-root> <manifest-relative-path> <manifest-sha256> <document> <start-line>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
+const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli browser session <absolute-root> <manifest-relative-path> <manifest-sha256>\n  ai-cli browser preview-frame <absolute-root> <manifest-relative-path> <manifest-sha256> <document> <start-line>\n  ai-cli browser localhost-session <port> <relative-route> <source-sha256>\n  ai-cli browser localhost-source-frame <port> <relative-route> <source-sha256> <start-line>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
 
 fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
     let protocol = ai_ipc::negotiate(Version::V1, Version::V1).map_err(io::Error::other)?;
@@ -32,10 +33,22 @@ fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
             protocol.minor()
         )
     } else {
-        writeln!(out, "ai-cli {} — F02 laboratory preparation", env!("CARGO_PKG_VERSION"))?;
+        writeln!(
+            out,
+            "ai-cli {} — F02 laboratory preparation",
+            env!("CARGO_PKG_VERSION")
+        )?;
         writeln!(out, "Target: {} / {}", env::consts::OS, env::consts::ARCH)?;
-        writeln!(out, "Local contract: {}.{}", protocol.major(), protocol.minor())?;
-        writeln!(out, "Daemon: foundation only (not probed); inference: standalone lab probe only (unvalidated); hardware: not probed")
+        writeln!(
+            out,
+            "Local contract: {}.{}",
+            protocol.major(),
+            protocol.minor()
+        )?;
+        writeln!(
+            out,
+            "Daemon: foundation only (not probed); inference: standalone lab probe only (unvalidated); hardware: not probed"
+        )
     }
 }
 
@@ -48,9 +61,7 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         }
         [command] if command == "doctor" => doctor(&mut out, false)?,
         [command, flag] if command == "doctor" && flag == "--json" => doctor(&mut out, true)?,
-        [command, subcommand, destination]
-            if command == "perf" && subcommand == "fixtures" =>
-        {
+        [command, subcommand, destination] if command == "perf" && subcommand == "fixtures" => {
             ai_performance::generate(Path::new(destination))?;
             writeln!(out, "Synthetic fixtures generated. No measurements taken.")?;
         }
@@ -61,6 +72,17 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
             if command == "browser" && sub == "preview-frame" =>
         {
             browser_local::preview_frame(root, manifest, sha, document, start, &mut out)?;
+        }
+        [command, sub, port, path, sha] if command == "browser" && sub == "localhost-session" => {
+            let review = browser_loopback::Review::new(port, path, sha)?;
+            browser_local::run_panel(review.capture()?, io::stdin().lock(), &mut out)?;
+        }
+        [command, sub, port, path, sha, start]
+            if command == "browser" && sub == "localhost-source-frame" =>
+        {
+            let review = browser_loopback::Review::new(port, path, sha)?;
+            let start = browser_local::preview_start(start)?;
+            browser_local::write_frame(review.capture()?, review.path(), start, &mut out)?;
         }
         _ => return Ok(false),
     }

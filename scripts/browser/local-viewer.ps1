@@ -1,11 +1,14 @@
 # Optional graphical laboratory client with a separate opt-in WebView2 preview.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Bundle')]
 param(
     [Parameter(Mandatory)][string]$Cli,
     [Parameter(Mandatory)][string]$CliSha256,
-    [Parameter(Mandatory)][string]$Root,
-    [Parameter(Mandatory)][string]$Manifest,
-    [Parameter(Mandatory)][string]$ManifestSha256,
+    [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Root,
+    [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Manifest,
+    [Parameter(Mandatory, ParameterSetName='Bundle')][string]$ManifestSha256,
+    [Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
+    [Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
+    [Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256,
     [string]$PreviewHost,
     [string]$PreviewHostSha256,
     [switch]$SmokeTest
@@ -24,7 +27,18 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$script:session = Start-LocalBrowserSession -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Manifest $Manifest -ManifestSha256 $ManifestSha256
+$fromLocalhost = $PSCmdlet.ParameterSetName -eq 'Localhost'
+$sessionArgs = @{ Cli = $Cli; CliSha256 = $CliSha256 }
+if ($fromLocalhost) {
+    $sessionArgs.LocalPort = $LocalPort
+    $sessionArgs.Route = $Route
+    $sessionArgs.SourceSha256 = $SourceSha256
+} else {
+    $sessionArgs.Root = $Root
+    $sessionArgs.Manifest = $Manifest
+    $sessionArgs.ManifestSha256 = $ManifestSha256
+}
+$script:session = Start-LocalBrowserSession @sessionArgs
 $script:form = $null
 $script:updating = $false
 $script:tab = $null
@@ -162,7 +176,7 @@ try {
     $split.Panel1.Controls.Add($left)
 
     $label = Control Label
-    $label.Text = 'Archivos revisados · offline'
+    $label.Text = if ($fromLocalhost) { 'Fuente revisada · localhost' } else { 'Archivos revisados · offline' }
     $label.TextAlign = 'MiddleLeft'
     $left.Controls.Add($label, 0, 0)
     $script:catalog = Control ListBox
@@ -276,7 +290,42 @@ try {
     })
     RefreshTabs
 
-    if ($SmokeTest) {
+    function TestOwnedPreview {
+        OpenPreview
+        if ($null -eq $script:preview -or $script:previewButton.Enabled) {
+            throw 'No se inició una única vista desde la pestaña activa.'
+        }
+        $pidBefore = $script:preview.Id
+        OpenPreview
+        if ($script:preview.Id -ne $pidBefore) { throw 'Se lanzó un segundo host.' }
+        $ready = $script:preview.StandardOutput.ReadLineAsync()
+        if (-not $ready.Wait(27000) -or $ready.Result -cne 'READY: owned WebView2 source rendered') {
+            throw 'El host no confirmó la carga de la página local.'
+        }
+        $ended = $script:preview
+        $script:preview = $null
+        if ((Stop-LocalPreviewHost $ended) -ne 0) { throw 'No se confirmó el cierre del perfil propio.' }
+        Write-Output 'PASS: native viewer to owned WebView2 and profile cleanup'
+    }
+
+    if ($SmokeTest -and $fromLocalhost) {
+        if ($script:catalog.Items.Count -ne 1 -or $script:catalog.Items[0] -cne $Route) {
+            throw 'El recorrido localhost requiere una única fuente revisada.'
+        }
+        $script:catalog.SelectedIndex = 0
+        MoveSource $true
+        if (-not $script:doc.Text.Contains('<script>') -or -not $script:doc.ReadOnly -or $script:doc.DetectUrls) {
+            throw 'No se mostró la captura HTTP como fuente inerte.'
+        }
+        $script:query.Text = 'preview-safe text'
+        FindSource
+        if ($script:hits.Items.Count -ne 1 -or [long]$script:hits.Items[0] -ne 2) {
+            throw 'La búsqueda no encontró la segunda línea de localhost.'
+        }
+        $script:hits.SelectedIndex = 0
+        TestOwnedPreview
+        Write-Output 'PASS: reviewed localhost source through WinForms and WebView2'
+    } elseif ($SmokeTest) {
         if ($script:catalog.Items.Count -lt 2) { throw 'El fixture necesita dos archivos.' }
         $script:catalog.SelectedIndex = 0
         MoveSource $true
@@ -301,21 +350,7 @@ try {
             MoveSource $false
             FindSource
             $script:hits.SelectedIndex = 0
-            OpenPreview
-            if ($null -eq $script:preview -or $script:previewButton.Enabled) {
-                throw 'No se inició una única vista desde la pestaña activa.'
-            }
-            $pidBefore = $script:preview.Id
-            OpenPreview
-            if ($script:preview.Id -ne $pidBefore) { throw 'Se lanzó un segundo host.' }
-            $ready = $script:preview.StandardOutput.ReadLineAsync()
-            if (-not $ready.Wait(27000) -or $ready.Result -cne 'READY: owned WebView2 source rendered') {
-                throw 'El host no confirmó la carga de la página local.'
-            }
-            $ended = $script:preview
-            $script:preview = $null
-            if ((Stop-LocalPreviewHost $ended) -ne 0) { throw 'No se confirmó el cierre del perfil propio.' }
-            Write-Output 'PASS: native viewer to owned WebView2 and profile cleanup'
+            TestOwnedPreview
         }
     } else {
         [System.Windows.Forms.Application]::Run($script:form)

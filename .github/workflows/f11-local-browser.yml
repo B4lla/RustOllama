@@ -54,3 +54,9 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/validation/f11_browser_gui_smoke.ps1 -PreviewHost ./native/browser-webview2/bin/Release/net8.0-windows/rustollama-browser-preview.exe
+      - name: Exercise loopback source from HTTP through WinForms and WebView2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RUSTOLLAMA_F11_LOOPBACK_HOST = (Resolve-Path -LiteralPath ./native/browser-webview2/bin/Release/net8.0-windows/rustollama-browser-preview.exe).Path
+          cargo +1.85.1 test --locked -p ai-cli --test browser_loopback windows_hosted_loopback_source_preview -- --ignored --nocapture

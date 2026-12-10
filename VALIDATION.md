@@ -73,3 +73,11 @@ La prueba Windows comprueba que la vista identifica el navegador asociado,
 confirma la salida del runtime antes de validar el borrado y distingue
 una medición parcial de una completa. Ubuntu no ejecuta WebView2. El
 registro de CI no mide reposo, carga pesada, Crashpad ni egress OS.
+
+## F11 — captura de fuente localhost
+
+`cargo test --locked -p ai-cli --test browser_loopback` usa un servidor TCP
+sintético de loopback y ejercita captura exacta, reutilización en sesión y
+rechazo de digest, destinos y respuestas fuera del contrato. CI Windows
+ejecuta además el flujo localhost a WinForms y WebView2 con runtime real.
+No hay prueba de HTML activo, navegador remoto ni autoridad de procesos.

@@ -75,7 +75,9 @@ Prueba automatizada sobre un lote sintético (requiere WebView2 instalado):
   deniegan permisos, ventanas nuevas, descargas, frames y esquemas externos.
   **Esto no garantiza el egress de todo el proceso WebView2 a nivel de OS**,
   la contención del árbol de procesos ni la ejecución segura de artefactos
-  activos. No abre localhost ni páginas externas. Esas capacidades siguen
+  activos. El motor no abre localhost ni páginas externas. El modo opcional
+  de [fuente localhost](browser-localhost-source.md) captura y verifica
+  los bytes en Rust, no en WebView2. El preview activo y el acceso web siguen
   condicionadas por F05/F09, controles OS, integración UI y evidencia real.
 - CI Windows compila y entrega un frame desde el CLI real; prueba la
   transformación inerte y el rechazo de un campo inesperado. Con Runtime

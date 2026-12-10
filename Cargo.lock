@@ -36,6 +36,7 @@ dependencies = [
  "ai-ipc",
  "ai-performance",
  "ai-tool-broker",
+ "httparse",
  "serde",
  "serde_json",
  "tempfile",

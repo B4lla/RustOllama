@@ -14,7 +14,7 @@ const MAX_MANIFEST: usize = 32 * 1024;
 const MAX_COMMAND: usize = 4096;
 const MAX_REQUESTS: u64 = 512;
 
-fn failure(message: &'static str) -> io::Error {
+pub(crate) fn failure(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
 
@@ -34,7 +34,7 @@ struct Entry {
     sha256: String,
 }
 
-fn sha(s: &str) -> io::Result<[u8; 32]> {
+pub(crate) fn sha(s: &str) -> io::Result<[u8; 32]> {
     if s.len() != 64
         || !s
             .bytes()
@@ -264,10 +264,17 @@ pub fn session(
     root: &OsStr,
     manifest: &OsStr,
     sha: &OsStr,
+    input: impl BufRead,
+    output: impl Write,
+) -> io::Result<()> {
+    run_panel(load(root, manifest, sha)?, input, output)
+}
+
+pub(crate) fn run_panel(
+    mut panel: Panel,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
-    let mut panel = load(root, manifest, sha)?;
     let mut line = Vec::new();
     for seq in 1..=MAX_REQUESTS {
         line.clear();
@@ -323,17 +330,30 @@ pub fn preview_frame(
     sha: &OsStr,
     document: &OsStr,
     start: &OsStr,
-    mut out: impl Write,
+    out: impl Write,
 ) -> io::Result<()> {
     let path = document
         .to_str()
         .ok_or_else(|| failure("invalid preview document"))?;
+    let start = preview_start(start)?;
+    write_frame(load(root, manifest, sha)?, path, start, out)
+}
+
+pub(crate) fn preview_start(start: &OsStr) -> io::Result<usize> {
     let start = start
         .to_str()
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .ok_or_else(|| failure("invalid preview line number"))?;
-    let mut panel = load(root, manifest, sha)?;
+    Ok(start)
+}
+
+pub(crate) fn write_frame(
+    mut panel: Panel,
+    path: &str,
+    start: usize,
+    mut out: impl Write,
+) -> io::Result<()> {
     let id = panel.open(path).map_err(|e| failure(e.code()))?;
     let page = panel.page(id, start, 32).map_err(|e| failure(e.code()))?;
     let frame = preview_value(page).map_err(failure)?;

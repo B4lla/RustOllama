@@ -3,18 +3,23 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Start-LocalBrowserSession {
+    [CmdletBinding(DefaultParameterSetName='Bundle')]
     param(
         [Parameter(Mandatory)][string]$Cli,
         [Parameter(Mandatory)][string]$CliSha256,
-        [Parameter(Mandatory)][string]$Root,
-        [Parameter(Mandatory)][string]$Manifest,
-        [Parameter(Mandatory)][string]$ManifestSha256
+        [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Root,
+        [Parameter(Mandatory, ParameterSetName='Bundle')][string]$Manifest,
+        [Parameter(Mandatory, ParameterSetName='Bundle')][string]$ManifestSha256,
+        [Parameter(Mandatory, ParameterSetName='Localhost')][ValidateRange(1024,65535)][int]$LocalPort,
+        [Parameter(Mandatory, ParameterSetName='Localhost')][string]$Route,
+        [Parameter(Mandatory, ParameterSetName='Localhost')][string]$SourceSha256
     )
     if (-not $IsWindows -or $PSVersionTable.PSVersion.Major -lt 7) {
         throw 'El visor gráfico de laboratorio requiere Windows y PowerShell 7.'
     }
+    $reviewedHash = if ($PSCmdlet.ParameterSetName -eq 'Localhost') { $SourceSha256 } else { $ManifestSha256 }
     if ($Cli -cnotmatch '^[A-Za-z]:[\\/]' -or $CliSha256 -cnotmatch '^[a-f0-9]{64}$' -or
-        $ManifestSha256 -cnotmatch '^[a-f0-9]{64}$') {
+        $reviewedHash -cnotmatch '^[a-f0-9]{64}$') {
         throw 'Indica la ruta local absoluta del CLI y los dos hashes SHA-256 revisados.'
     }
     $binary = Get-Item -LiteralPath $Cli
@@ -40,9 +45,13 @@ function Start-LocalBrowserSession {
         $value = [Environment]::GetEnvironmentVariable($name)
         if ($value) { $info.Environment[$name] = $value }
     }
-    foreach ($arg in @('browser','session',$Root,$Manifest,$ManifestSha256)) {
-        $info.ArgumentList.Add($arg)
+    $browserArgs = if ($PSCmdlet.ParameterSetName -eq 'Localhost') {
+        @('browser','localhost-session',$LocalPort.ToString([Globalization.CultureInfo]::InvariantCulture),$Route,$SourceSha256)
+    } else {
+        @('browser','session',$Root,$Manifest,$ManifestSha256)
     }
+    foreach ($arg in $browserArgs) { $info.ArgumentList.Add($arg) }
+
     $child = [Diagnostics.Process]::Start($info)
     if ($null -eq $child) { throw 'No se pudo iniciar el visor local de Rust.' }
     $child.StandardInput.AutoFlush = $true
