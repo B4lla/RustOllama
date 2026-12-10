@@ -12,6 +12,10 @@ pub mod scripts;
 pub mod instruction_io;
 #[cfg(feature = "skill-studio-storage")]
 pub mod store;
+#[cfg(feature = "skill-studio-storage")]
+pub mod transfer;
+#[cfg(feature = "skill-studio-provider")]
+pub mod provider;
 
 const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ASSIGNMENTS: usize = 4096;
@@ -100,6 +104,7 @@ impl Library {
         })
     }
     pub fn revision(&self) -> u64 { self.revision }
+    pub fn scope(&self) -> &Scope { &self.workspace }
     fn check_scope(&self, scope: &Scope) -> Result<()> {
         if scope.owner != self.workspace.owner || scope.workspace != self.workspace.workspace {
             return Err(Error::Unavailable);

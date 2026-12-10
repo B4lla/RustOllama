@@ -11,7 +11,7 @@ const MAX_SOURCE: usize = 256 * 1024;
 const MAX_RESOURCE: usize = 2 * 1024 * 1024;
 const MAX_PACKAGE: usize = 8 * 1024 * 1024;
 #[derive(Debug)]
-pub enum IoError { Io(io::Error), Skill(Error), UnsafePath, Changed }
+pub enum IoError { Io(io::Error), Skill(Error), UnsafePath, Changed, DestinationExists, PublishedDurabilityUnknown }
 impl From<io::Error> for IoError { fn from(e: io::Error) -> Self { Self::Io(e) } }
 impl From<Error> for IoError { fn from(e: Error) -> Self { Self::Skill(e) } }
 type Result<T> = std::result::Result<T, IoError>;
@@ -157,4 +157,54 @@ pub fn export_new(parent: &Path, package: &OwnedPackage, expected_review: &str) 
     let imported = import_directory(&root, &package.origin)?;
     if imported.with_package(studio::review_package)? != review { return Err(IoError::Changed); }
     Ok(root)
+}
+
+/// Publish a reviewed directory from same-filesystem staging. The caller holds
+/// an exclusive private parent lease throughout (including against external
+/// writers); std rename is not a portable no-replace directory primitive.
+#[cfg(feature = "skill-studio-storage")]
+pub(super) fn publish_directory(parent: &Path, package: &OwnedPackage, expected: &str) -> Result<std::path::PathBuf> {
+    ancestors(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if checked(parent)?.permissions().mode() & 0o077 != 0 { return Err(IoError::UnsafePath); }
+    }
+    let review = package.with_package(studio::review_package)?;
+    if review.review_sha256 != expected { return Err(Error::Stale.into()); }
+    let destination = parent.join(&package.name);
+    fn require_absent(path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Err(IoError::DestinationExists),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    require_absent(&destination)?;
+    let staging = tempfile::Builder::new().prefix(".skill-stage-").tempdir_in(parent)?;
+    let root = export_new(staging.path(), package, expected)?;
+    #[cfg(unix)]
+    {
+        // Sync the directory tree bottom-up, after individual file fsyncs.
+        fn sync_dirs(path: &Path) -> Result<()> {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                if checked(&entry.path())?.is_dir() { sync_dirs(&entry.path())?; }
+            }
+            fs::File::open(path)?.sync_all()?;
+            Ok(())
+        }
+        sync_dirs(&root)?;
+        fs::File::open(staging.path())?.sync_all()?;
+    }
+    require_absent(&destination)?;
+    fs::rename(&root, &destination)?;
+    #[cfg(unix)]
+    {
+        if fs::File::open(parent).and_then(|f| f.sync_all()).is_err() {
+            return Err(IoError::PublishedDurabilityUnknown);
+        }
+    }
+    // Windows directory fsync / ACL verification remains a host obligation.
+    Ok(destination)
 }

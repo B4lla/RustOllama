@@ -22,6 +22,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub struct Version { generation: i64, digest: [u8; 32] }
 impl Version {
     pub fn generation(self) -> i64 { self.generation }
+    pub fn fingerprint(self) -> [u8; 32] { self.digest }
 }
 pub struct State {
     version: Version,
@@ -114,6 +115,7 @@ fn workspace(scope: &Scope, membership: &impl Fn(&Scope) -> bool) -> Result<()> 
 }
 pub struct Store { pool: SqlitePool, scope: Scope }
 impl Store {
+    pub fn scope(&self) -> &Scope { &self.scope }
     /// Explicit install in a dedicated database. Host configures journaling,
     /// synchronous durability and private storage before opening the pool.
     pub async fn install(pool: SqlitePool, scope: Scope, membership: impl Fn(&Scope) -> bool) -> Result<(Self, State)> {

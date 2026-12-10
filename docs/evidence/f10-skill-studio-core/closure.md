@@ -49,3 +49,11 @@ Adaptador de base dedicada, esquema propio v1, instalación/reapertura explícit
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-storage --test skill_store
 ```
+
+## Transferencia autorizada y puente de contexto
+
+Importación física con aprobación Read seguida de Install ligada a revisión exacta y generación SQLite; captura de bytes sin relectura, CAS y revocación por colisión. Exportación ligada a aprobación Write, generación y destino, staging en mismo filesystem, sincronización Unix y rename bajo exclusividad de directorio; no se garantiza no-replace frente a escritores hostiles ni ACL/flush Windows. Puente opt-in al Binding real de ai-provider-gateway, texto de usuario separado de fragmentos no confiables, render/tokenización por host, límite de contexto, aprobación Network por bytes exactos, revalidación de identidad, biblioteca y AGENTS antes de callback. 5 pruebas escritas, no ejecutadas. El callback no es transporte real; integración daemon/adaptador, garantías de FS por handles y backup pendientes. No tocar las ramas proveedor/daemon.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-storage,skill-studio-provider --test skill_transfer --test skill_provider
+```
