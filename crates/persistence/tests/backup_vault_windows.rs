@@ -80,7 +80,7 @@ async fn dpapi_current_user_restores_combined_fixture_after_key_rotation()
         namespace: CasNamespace::Artifact,
         id: "dpapi-fixture".into(),
     };
-    let bytes = b"synthetic combined Windows fixture";
+    let bytes: &[u8] = b"synthetic combined Windows fixture";
     let blob = VerifiedBlob {
         hash: Sha256::digest(bytes).into(),
         bytes: bytes.len() as u64,
