@@ -14,6 +14,7 @@ mod git_capture;
 mod workspace_view;
 mod workspace_draft;
 mod workspace_write;
+mod workspace_conflict;
 pub use workspace_view::{WorkspaceCommand, WorkspaceRequest, WorkspaceCompletion};
 pub use git_capture::{GitCaptureCommand, GitCaptureRequest, GitCaptureCompletion, GitCaptureFilter};
 pub use diagnostic_queue::{DiagnosticRequest, DiagnosticCompletion};

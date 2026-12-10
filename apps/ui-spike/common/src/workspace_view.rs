@@ -4,6 +4,7 @@
 use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, git_capture::escaped};
 use crate::workspace_draft::{Draft, External};
 use crate::workspace_write::{self, Plan, Outcome, Status, Receipt, Rejection};
+use crate::{ConflictChoice, workspace_conflict::{self, Extra, Choice, Review}};
 use ai_workspace::{Workspace, Error, Listing, FileView, MAX_FILE};
 use std::{ffi::OsString, io, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -34,6 +35,8 @@ pub enum WorkspaceCommand {
     Open, Close, Load, Cancel, Parent, Root, Previous, Next, First, Last, Entry(usize),
     BeginDraft, ShowOriginal, ShowDraft, UndoDraft, RedoDraft, Recheck, ReviewDiscard, CancelDiscard, ConfirmDiscard,
     ReviewSave, ReviewRollback, CancelWrite, ConfirmWrite,
+    ShowObserved, ShowRecovery, ShowProposed, ReviewConflict(ConflictChoice), ReviewRecovery, ConfirmResolution, CancelResolution,
+    ReviewForgetRecovery, ConfirmForgetRecovery, CancelForgetRecovery,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Location { #[default] Root, Directory(String), File(String) }
@@ -151,6 +154,11 @@ pub(crate) struct WorkspaceView {
     running:Option<(u64,Arc<AtomicBool>)>,
     payload:Option<Payload>,
     draft:Option<Draft>,
+    observed:Option<Preview>,
+    recovery:Option<Preview>,
+    extra:Option<Extra>,
+    resolution:Option<Review>,
+    forget_recovery:bool,
     write_enabled:bool,
     write_review:Option<Plan>,
     write_running:bool,
@@ -163,7 +171,7 @@ pub(crate) struct WorkspaceView {
 impl Default for WorkspaceView{
     fn default()->Self{
         Self{config:None,active:false,revision:0,location:Location::Root,pending:None,running:None,
-            payload:None,draft:None,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
+            payload:None,draft:None,observed:None,recovery:None,extra:None,resolution:None,forget_recovery:false,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
     }
 }
 impl Drop for WorkspaceView{
@@ -178,14 +186,14 @@ impl WorkspaceView{
     fn save_plan(&self)->Option<Plan>{
         let draft=self.draft.as_ref()?;
         let Location::File(path)=&self.location else{return None;};
-        if !self.write_enabled||!draft.dirty()||draft.discard_review||self.write_status.uncertain()
+        if !self.write_enabled||self.extra.is_some()||self.resolution.is_some()||!draft.dirty()||draft.discard_review||self.write_status.uncertain()
             || matches!(draft.external,External::Changed(_)|External::Unavailable){return None;}
         Some(Plan::Save{path:path.clone(),before:draft.baseline_hash.clone(),after:draft.preview.file.sha256.clone(),text:draft.preview.file.text.clone()})
     }
     fn rollback_plan(&self)->Option<Plan>{
         let draft=self.draft.as_ref()?;let receipt=self.receipt.as_ref()?;
         let Location::File(path)=&self.location else{return None;};
-        if !self.write_enabled||draft.dirty()||draft.discard_review||self.write_status.uncertain()
+        if !self.write_enabled||self.extra.is_some()||self.resolution.is_some()||draft.dirty()||draft.discard_review||self.write_status.uncertain()
             ||matches!(draft.external,External::Changed(_)|External::Unavailable)
             ||receipt.path!=*path||receipt.after!=draft.baseline_hash{return None;}
         Some(Plan::Rollback(receipt.clone()))
@@ -197,7 +205,11 @@ impl WorkspaceView{
     }
     fn busy(&self)->bool{self.pending.is_some()||self.running.is_some()}
     fn cancelling(&self)->bool{self.running.as_ref().is_some_and(|(_,f)|f.load(Ordering::Acquire))}
+    fn base_preview(&self)->Option<&Preview>{match &self.payload{Some(Payload::File(p))=>Some(p),_=>None}}
     fn current_preview(&self)->Option<&Preview>{
+        if let Some(extra)=self.extra{
+            return match extra{Extra::Observed=>self.observed.as_ref(),Extra::Recovery=>self.recovery.as_ref(),Extra::Proposed=>self.resolution.as_ref().map(|r|&r.proposed)};
+        }
         if let Some(draft)=&self.draft {
             if !draft.show_original {return Some(&draft.preview);}
         }
@@ -206,9 +218,58 @@ impl WorkspaceView{
     fn total(&self)->usize{
         self.current_preview().map_or_else(||self.payload.as_ref().map_or(0,Payload::len),|p|p.spans.len())
     }
-    pub(crate) fn dirty_state(&self)->(u64,bool){self.draft.as_ref().map_or((0,false),|d|(self.revision,d.dirty()||self.write_status.uncertain()))}
+    pub(crate) fn dirty_state(&self)->(u64,bool){self.draft.as_ref().map_or((0,false),|d|(self.revision,d.dirty()||self.write_status.uncertain()||self.recovery.is_some()))}
+    fn clear_observation(&mut self){
+        self.observed=None;self.resolution=None;
+        if matches!(self.extra,Some(Extra::Observed|Extra::Proposed)){self.extra=None;self.start=0;}
+    }
+    fn close_resolution(&mut self){
+        self.resolution=None;
+        if self.extra==Some(Extra::Proposed){self.extra=None;self.start=0;}
+    }
+    fn proposed(&self,choice:Choice)->Option<Review>{
+        let draft=self.draft.as_ref()?;let base=self.base_preview()?;
+        if draft.discard_review||self.write_status.uncertain()||base.file.sha256!=draft.baseline_hash{return None;}
+        let target=match choice{
+            Choice::External(_)=>{
+                let observed=self.observed.as_ref()?;
+                if !matches!(&draft.external,External::Changed(hash) if *hash==observed.file.sha256){return None;}
+                observed
+            }
+            Choice::Restore=>base,
+        };
+        Review::build(choice,base,&draft.preview,target,self.recovery.as_ref())
+    }
+    fn resolution_current(&self)->bool{
+        let Some(review)=self.resolution.as_ref()else{return false;};
+        let Some(base)=self.base_preview()else{return false;};
+        let Some(draft)=self.draft.as_ref()else{return false;};
+        let target=match review.choice{Choice::External(_)=>self.observed.as_ref(),Choice::Restore=>Some(base)};
+        !self.write_status.uncertain()&&target.is_some_and(|p|review.matches(base,&draft.preview,p))
+    }
+    fn accept_resolution(&mut self)->bool{
+        if !self.resolution_current(){return false;}
+        let Some(review)=self.resolution.as_ref()else{return false;};
+        let Some(draft)=self.draft.as_ref()else{return false;};
+        let Some(base)=self.base_preview()else{return false;};
+        let external=matches!(review.choice,Choice::External(_));
+        let target=if external{let Some(observed)=self.observed.as_ref()else{return false;};observed}else{base};
+        let Some(mut next)=Draft::rebased(target,&review.proposed.file.text)else{return false;};
+        let Ok(recovery)=workspace_conflict::snapshot(&draft.preview.file.text)else{return false;};
+        if external{
+            let Some(observed)=self.observed.take()else{return false;};
+            self.payload=Some(Payload::File(observed));
+            self.receipt=None;self.write_status=Status::Idle;
+            next.external=External::Matches;
+        }else{
+            // Restoring an old local copy cannot erase a known conflict.
+            next.external=match &draft.external{External::Unknown=>External::Unknown,External::Matches=>External::Matches,
+                External::Changed(hash)=>External::Changed(hash.clone()),External::Unavailable=>External::Unavailable};
+        }
+        self.draft=Some(next);self.recovery=Some(recovery);self.resolution=None;self.extra=None;self.start=0;true
+    }
     pub(crate) fn draft_token(&self)->Option<u64>{
-        (self.active&&!self.busy()&&self.write_review.is_none()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
+        (self.active&&!self.busy()&&self.write_review.is_none()&&self.resolution.is_none()&&!self.forget_recovery&&self.extra.is_none()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
     }
     pub(crate) fn draft_input(&self)->String{
         if self.draft_token().is_none(){return String::new();}
@@ -238,6 +299,24 @@ impl WorkspaceView{
                 _=>false,
             };
         }
+        if self.forget_recovery{
+            return self.active&&!self.busy()&&match command{
+                ConfirmForgetRecovery|CancelForgetRecovery=>self.recovery.is_some(),
+                Previous|First=>self.start>0,Next|Last=>self.start<self.last(),
+                _=>false,
+            };
+        }
+        if self.resolution.is_some(){
+            return self.active&&!self.busy()&&match command{
+                CancelResolution=>true,ConfirmResolution=>self.resolution_current(),
+                ShowProposed=>self.extra!=Some(Extra::Proposed),
+                ShowObserved=>self.observed.is_some()&&self.extra!=Some(Extra::Observed),
+                ShowRecovery=>self.recovery.is_some()&&self.extra!=Some(Extra::Recovery),
+                ShowOriginal|ShowDraft=>true,
+                Previous|First=>self.start>0,Next|Last=>self.start<self.last(),
+                _=>false,
+            };
+        }
         let drafting=self.draft.is_some();
         match command{
             Open=>!self.active,
@@ -250,8 +329,8 @@ impl WorkspaceView{
             Entry(index)=>self.active&&!self.busy()&&!drafting&&index>=self.start&&index<self.start.saturating_add(PAGE)
                 &&matches!(&self.payload,Some(Payload::Directory(d)) if index<d.entries.len()),
             BeginDraft=>self.active&&!self.busy()&&!drafting&&matches!(&self.payload,Some(Payload::File(p)) if Draft::eligible(p)),
-            ShowOriginal=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review),
-            ShowDraft=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|d.show_original&&!d.discard_review),
+            ShowOriginal=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|(!d.show_original||self.extra.is_some())&&!d.discard_review),
+            ShowDraft=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|(d.show_original||self.extra.is_some())&&!d.discard_review),
             UndoDraft|RedoDraft=>self.draft_token().is_some()&&self.draft.as_ref().is_some_and(|d|d.can_history(command==UndoDraft)),
             Recheck=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
             ReviewDiscard=>self.active&&!self.busy()&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
@@ -259,6 +338,13 @@ impl WorkspaceView{
             ReviewSave=>self.active&&!self.busy()&&self.save_plan().is_some(),
             ReviewRollback=>self.active&&!self.busy()&&self.rollback_plan().is_some(),
             CancelWrite|ConfirmWrite=>false,
+            ShowObserved=>self.active&&!self.busy()&&self.observed.is_some()&&self.extra!=Some(Extra::Observed)&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
+            ShowRecovery=>self.active&&!self.busy()&&self.recovery.is_some()&&self.extra!=Some(Extra::Recovery)&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
+            ReviewConflict(choice)=>self.active&&!self.busy()&&self.proposed(Choice::External(choice)).is_some(),
+            ReviewRecovery=>self.active&&!self.busy()&&self.recovery.is_some()&&self.proposed(Choice::Restore).is_some(),
+            ShowProposed|ConfirmResolution|CancelResolution=>false,
+            ReviewForgetRecovery=>self.active&&!self.busy()&&self.recovery.is_some()&&self.draft.as_ref().is_some_and(|d|!d.discard_review),
+            ConfirmForgetRecovery|CancelForgetRecovery=>false,
         }
     }
     fn action(&self,command:WorkspaceCommand)->Option<Action>{
@@ -285,6 +371,24 @@ impl WorkspaceView{
         }else if matches!(&self.payload,Some(Payload::File(_))){
             result.push(spec("workspace-begin-draft",Text::WorkspaceBeginDraft,BeginDraft));
         }
+        if self.observed.is_some(){
+            result.extend([spec("workspace-observed",Text::ConflictObserved,ShowObserved),
+                spec("workspace-keep-local",Text::ConflictKeep,ReviewConflict(ConflictChoice::KeepLocal)),
+                spec("workspace-use-observed",Text::ConflictUse,ReviewConflict(ConflictChoice::UseObserved)),
+                spec("workspace-merge",Text::ConflictMerge,ReviewConflict(ConflictChoice::MergeDisjoint))]);
+        }
+        if self.recovery.is_some(){
+            result.extend([spec("workspace-recovery",Text::WorkspaceRecoveryView,ShowRecovery),
+                spec("workspace-restore-recovery",Text::WorkspaceRecoveryReview,ReviewRecovery),
+                spec("workspace-forget-recovery",Text::WorkspaceForgetRecovery,ReviewForgetRecovery)]);
+            if self.forget_recovery{result.extend([spec("workspace-cancel-forget",Text::CloseCancel,CancelForgetRecovery),
+                spec("workspace-confirm-forget",Text::WorkspaceConfirmForget,ConfirmForgetRecovery)]);}
+        }
+        if self.resolution.is_some(){
+            result.extend([spec("workspace-proposed",Text::WorkspaceProposed,ShowProposed),
+                spec("workspace-cancel-resolution",Text::CloseCancel,CancelResolution),
+                spec("workspace-confirm-resolution",Text::WorkspaceConfirmResolution,ConfirmResolution)]);
+        }
         if self.write_enabled&&self.draft.is_some(){
             result.extend([spec("workspace-review-save",Text::WorkspaceReviewSave,ReviewSave),
                 spec("workspace-review-rollback",Text::WorkspaceReviewRollback,ReviewRollback),
@@ -301,6 +405,8 @@ impl WorkspaceView{
     fn cancel(&mut self){
         if self.mutation_in_flight(){return;}
         self.write_review=None;
+        self.forget_recovery=false;
+        self.clear_observation();
         self.pending=None;
         if let Some((_,flag))=&self.running{flag.store(true,Ordering::Release);}
         if let Some(draft)=self.draft.as_mut(){
@@ -311,6 +417,8 @@ impl WorkspaceView{
     pub(crate) fn leave(&mut self){
         if self.mutation_in_flight(){return;}
         self.write_review=None;
+        self.forget_recovery=false;
+        self.close_resolution();
         if self.active{
             if self.busy(){self.cancel();}
             if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;}
@@ -323,6 +431,7 @@ impl WorkspaceView{
     fn enqueue(&mut self,location:Location)->bool{
         let Some((root,control))=self.config.clone()else{return false;};
         self.clear();self.failure=None;self.location=location.clone();self.receipt=None;self.write_status=Status::Idle;
+        self.clear_observation();self.recovery=None;self.extra=None;
         self.pending=Some(WorkspaceRequest{revision:self.revision,root,control,location,cancel:Arc::new(AtomicBool::new(false)),mutation:None});
         true
     }
@@ -363,7 +472,7 @@ impl WorkspaceView{
             }
             ShowOriginal|ShowDraft=>{
                 let Some(draft)=self.draft.as_mut()else{return false;};
-                draft.show_original=command==ShowOriginal;self.start=0;
+                draft.show_original=command==ShowOriginal;self.extra=None;self.start=0;
             }
             UndoDraft|RedoDraft=>{
                 let Some(draft)=self.draft.as_mut()else{return false;};
@@ -371,6 +480,7 @@ impl WorkspaceView{
                 self.start=0;
             }
             Recheck=>{
+                self.clear_observation();
                 let Some((root,control))=self.config.clone()else{return false;};
                 let Some(draft)=self.draft.as_mut()else{return false;};
                 draft.external=External::Unknown;self.failure=None;
@@ -383,9 +493,20 @@ impl WorkspaceView{
             ConfirmDiscard=>{
                 let must_reload=!matches!(self.write_status,Status::Idle|Status::Verified(_));
                 self.draft=None;self.start=0;self.failure=None;self.receipt=None;self.write_status=Status::Idle;
+                self.clear_observation();self.recovery=None;self.extra=None;
                 // Only a rejected or uncertain mutation invalidates the captured baseline.
                 if must_reload{self.payload=None;}
             }
+            ShowObserved|ShowRecovery|ShowProposed=>{
+                self.extra=Some(match command{ShowObserved=>Extra::Observed,ShowRecovery=>Extra::Recovery,_=>Extra::Proposed});self.start=0;
+            }
+            ReviewConflict(choice)=>{self.resolution=self.proposed(Choice::External(choice));self.extra=Some(Extra::Proposed);self.start=0;}
+            ReviewRecovery=>{self.resolution=self.proposed(Choice::Restore);self.extra=Some(Extra::Proposed);self.start=0;}
+            CancelResolution=>self.close_resolution(),
+            ConfirmResolution=>{if !self.accept_resolution(){return false;}}
+            ReviewForgetRecovery=>{self.forget_recovery=true;self.extra=Some(Extra::Recovery);self.start=0;}
+            CancelForgetRecovery=>{self.forget_recovery=false;self.extra=None;self.start=0;}
+            ConfirmForgetRecovery=>{self.forget_recovery=false;self.recovery=None;self.extra=None;self.start=0;}
             ReviewSave=>self.write_review=self.save_plan(),
             ReviewRollback=>self.write_review=self.rollback_plan(),
             CancelWrite=>self.write_review=None,
@@ -419,27 +540,34 @@ impl WorkspaceView{
                 Outcome::Verified{receipt,preview}=>{
                     if let Some(draft)=Draft::new(&preview){
                         self.payload=Some(Payload::File(preview));self.draft=Some(draft);self.start=0;
+                        self.clear_observation();self.extra=None;
                         self.receipt=Some(receipt.clone());self.write_status=Status::Verified(receipt);
                     }else{
                         self.receipt=None;self.write_status=Status::Uncertain(Some(receipt.checkpoint));
                     }
                 }
                 Outcome::Rejected(reason)=>{
-                    if reason==Rejection::Conflict{if let Some(draft)=self.draft.as_mut(){draft.external=External::Unavailable;}}
+                    if reason==Rejection::Conflict{self.clear_observation();if let Some(draft)=self.draft.as_mut(){draft.external=External::Unavailable;}}
                     self.write_status=Status::Rejected(reason);
                 }
                 Outcome::Uncertain{checkpoint}=>{
-                    self.receipt=None;self.write_status=Status::Uncertain(checkpoint);
+                    self.receipt=None;self.write_status=Status::Uncertain(checkpoint);self.clear_observation();
                     if let Some(draft)=self.draft.as_mut(){draft.external=External::Unknown;}
                 }
             }
             let _=self.advance();self.rebuild(locale);return true;
         }
-        if let Some(draft)=self.draft.as_mut(){
+        if self.draft.is_some(){
+            self.clear_observation();
+            let Some(draft)=self.draft.as_mut()else{return false;};
             draft.external=if cancelled{External::Unknown}
                 else if self.location!=result.location{External::Unavailable}
                 else{match result.result{
-                    Ok(Payload::File(observed))=>if observed.file.sha256==draft.baseline_hash {External::Matches} else {External::Changed(observed.file.sha256)},
+                    Ok(Payload::File(observed))=>if observed.file.sha256==draft.baseline_hash {External::Matches} else {
+                        let hash=observed.file.sha256.clone();
+                        if Draft::eligible(&observed)&&ai_workspace::digest(observed.file.text.as_bytes())==hash{self.observed=Some(observed);}
+                        External::Changed(hash)
+                    },
                     _=>External::Unavailable,
                 }};
             let _=self.advance();self.rebuild(locale);return true;
@@ -499,6 +627,20 @@ impl WorkspaceView{
         }
         if let Some(draft)=&self.draft{
             lines.extend(draft.summary(locale));
+            if let Some(extra)=self.extra{lines.push(format!("{}: {}",tr(locale,"Displayed version","Versión mostrada"),locale.text(match extra{
+                Extra::Observed=>Text::ConflictObserved,Extra::Recovery=>Text::WorkspaceRecoveryView,Extra::Proposed=>Text::WorkspaceProposed})));}
+            if let (Some(base),Some(observed))=(self.base_preview(),self.observed.as_ref()){
+                lines.extend(workspace_conflict::comparison(locale,base,observed));
+                if crate::editor::merge_disjoint(&base.file.text,&draft.preview.file.text,&observed.file.text).is_none(){
+                    lines.push(tr(locale,"Automatic conservative merge unavailable; choose local or observed explicitly.","Combinación conservadora automática no disponible; elige local u observado explícitamente.").into());
+                }
+            }else if matches!(draft.external,External::Changed(_)){
+                lines.push(tr(locale,"Observed text is outside editable limits; no resolution from this capture.","El texto observado excede los límites de edición; no se puede resolver desde esta captura.").into());
+            }
+            if self.recovery.is_some(){lines.push(tr(locale,"One previous local copy retained in memory; discarding the draft or closing the window loses it.","Una copia local anterior conservada en memoria; descartar el borrador o cerrar la ventana la elimina.").into());
+                if draft.discard_review{lines.push(tr(locale,"Discarding also removes the previous local copy.","Descartar también elimina la copia local anterior.").into());}}
+            if self.forget_recovery{lines.push(tr(locale,"Confirm removing only the previous volatile local copy. Current draft and disk are unchanged.","Confirma eliminar solo la copia local volátil anterior. El borrador actual y el disco no cambian.").into());}
+            if let Some(review)=&self.resolution{lines.extend(review.lines(locale,self.recovery.is_some()));}
             lines.extend(self.write_status.lines(locale));
             if let Some(plan)=&self.write_review{lines.extend(plan.lines(locale));}
             return lines;
@@ -738,5 +880,96 @@ mod write_startup_tests{
         assert!(split_startup_args(enabled).is_err());
         assert!(split_startup_args(vec![OsString::from("fixture"),OsString::from("--workspace-write-lab")]).is_err());
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod resolution_tests{
+    use super::*;
+    fn apply(v:&mut WorkspaceView,c:WorkspaceCommand)->bool{v.apply(v.revision,c,Locale::En)}
+    fn finish(v:&mut WorkspaceView)->io::Result<()>{
+        let r=v.take().ok_or_else(||io::Error::other("missing request"))?;assert!(v.complete(r.run(),Locale::En));Ok(())
+    }
+    fn setup(t:&tempfile::TempDir)->io::Result<(WorkspaceView,PathBuf)>{
+        let root=t.path().join("source");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        let path=root.join("a");std::fs::write(&path,"one\nmiddle\nlast\n")?;
+        let mut v=WorkspaceView::default();v.configure(root,control);v.enable_write_lab();
+        assert!(apply(&mut v,WorkspaceCommand::Open));assert!(apply(&mut v,WorkspaceCommand::Load));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(0)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));
+        let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
+        assert!(v.draft_key(token,Key::SelectAll,Locale::En));
+        let token=v.draft_token().ok_or_else(||io::Error::other("draft"))?;
+        assert!(v.draft_key(token,Key::Insert("ONE\nmiddle\nlast\n"),Locale::En));
+        std::fs::write(&path,"one\nmiddle\nLAST\n")?;
+        assert!(apply(&mut v,WorkspaceCommand::Recheck));finish(&mut v)?;
+        Ok((v,path))
+    }
+    #[test]
+    fn reviewed_merge_rebases_and_requires_new_disk_review()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t)?;
+        assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));
+        assert!(apply(&mut v,WorkspaceCommand::ShowObserved));assert!(v.draft_token().is_none());
+        assert!(apply(&mut v,WorkspaceCommand::ReviewConflict(ConflictChoice::MergeDisjoint)));
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::CancelResolution));
+        assert!(!v.apply(old,WorkspaceCommand::ConfirmResolution,Locale::En));
+        assert!(apply(&mut v,WorkspaceCommand::ReviewConflict(ConflictChoice::MergeDisjoint)));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="ONE\nmiddle\nLAST\n"));
+        assert!(apply(&mut v,WorkspaceCommand::ConfirmResolution));
+        assert_eq!(std::fs::read_to_string(&path)?,"one\nmiddle\nLAST\n");
+        assert!(v.draft.as_ref().is_some_and(|d|d.baseline_hash==ai_workspace::digest(b"one\nmiddle\nLAST\n")));
+        assert!(v.recovery.is_some());assert!(v.dirty_state().1);
+        assert!(apply(&mut v,WorkspaceCommand::ReviewSave));assert!(apply(&mut v,WorkspaceCommand::ConfirmWrite));finish(&mut v)?;
+        assert_eq!(std::fs::read_to_string(path)?,"ONE\nmiddle\nLAST\n");Ok(())
+    }
+    #[test]
+    fn use_observed_preserves_previous_draft_and_restore_is_memory_only()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t)?;
+        assert!(apply(&mut v,WorkspaceCommand::ReviewConflict(ConflictChoice::UseObserved)));
+        assert!(apply(&mut v,WorkspaceCommand::ConfirmResolution));
+        assert!(v.draft.as_ref().is_some_and(|d|!d.dirty()));assert!(v.dirty_state().1);
+        assert!(apply(&mut v,WorkspaceCommand::ShowRecovery));assert!(v.current_preview().is_some_and(|p|p.file.text=="ONE\nmiddle\nlast\n"));
+        assert!(apply(&mut v,WorkspaceCommand::ReviewRecovery));assert!(apply(&mut v,WorkspaceCommand::ConfirmResolution));
+        assert!(v.draft.as_ref().is_some_and(|d|d.dirty()));
+        assert_eq!(std::fs::read_to_string(path)?,"one\nmiddle\nLAST\n");Ok(())
+    }
+    #[test]
+    fn overlapping_and_oversized_external_changes_refuse_merge_or_resolution()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t)?;
+        std::fs::write(&path,"other\nmiddle\nlast\n")?;
+        assert!(apply(&mut v,WorkspaceCommand::Recheck));finish(&mut v)?;
+        assert!(!apply(&mut v,WorkspaceCommand::ReviewConflict(ConflictChoice::MergeDisjoint)));
+        assert!(v.can(WorkspaceCommand::ReviewConflict(ConflictChoice::KeepLocal)));
+        std::fs::write(&path,"a\n".repeat(crate::MAX_BUFFER_BYTES))?;
+        assert!(apply(&mut v,WorkspaceCommand::Recheck));finish(&mut v)?;
+        assert!(v.observed.is_none());assert!(!v.can(WorkspaceCommand::ReviewConflict(ConflictChoice::KeepLocal)));
+        assert!(!v.can(WorkspaceCommand::ReviewSave));assert!(v.dirty_state().1);Ok(())
+    }
+    #[test]
+    fn forgetting_recovery_is_reviewed_and_leaves_current_draft_unchanged()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t)?;
+        assert!(apply(&mut v,WorkspaceCommand::ReviewConflict(ConflictChoice::UseObserved)));
+        assert!(apply(&mut v,WorkspaceCommand::ConfirmResolution));
+        assert!(v.dirty_state().1);
+        assert!(apply(&mut v,WorkspaceCommand::ReviewForgetRecovery));
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::CancelForgetRecovery));
+        assert!(!v.apply(old,WorkspaceCommand::ConfirmForgetRecovery,Locale::En));
+        assert!(v.recovery.is_some());
+        assert!(apply(&mut v,WorkspaceCommand::ReviewForgetRecovery));
+        assert!(apply(&mut v,WorkspaceCommand::ConfirmForgetRecovery));
+        assert!(v.recovery.is_none());assert!(!v.dirty_state().1);
+        assert!(v.draft.as_ref().is_some_and(|d|d.preview.file.text=="one\nmiddle\nLAST\n"));
+        assert_eq!(std::fs::read_to_string(path)?,"one\nmiddle\nLAST\n");Ok(())
+    }
+    #[test]
+    fn leaving_cancels_pending_resolution_without_losing_draft()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,path)=setup(&t)?;
+        assert!(apply(&mut v,WorkspaceCommand::ReviewConflict(ConflictChoice::KeepLocal)));
+        let old=v.revision;v.leave();assert!(v.resolution.is_none());assert!(apply(&mut v,WorkspaceCommand::Open));
+        assert!(!v.apply(old,WorkspaceCommand::ConfirmResolution,Locale::En));
+        assert!(v.draft.as_ref().is_some_and(|d|d.preview.file.text=="ONE\nmiddle\nlast\n"));
+        assert_eq!(std::fs::read_to_string(path)?,"one\nmiddle\nLAST\n");Ok(())
     }
 }

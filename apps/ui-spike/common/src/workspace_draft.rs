@@ -37,6 +37,13 @@ impl Draft {
         Some(Self{buffer,selection:Selection::default(),baseline_hash:original.file.sha256.clone(),
             preview,show_original:false,discard_review:false,external:External::Unknown,rejected:false})
     }
+    pub(crate) fn rebased(base:&Preview,text:&str)->Option<Self>{
+        let mut next=Self::new(base)?;
+        let len=next.buffer.text().len();
+        if next.buffer.replace(0..len,text).is_err(){return None;}
+        if !next.refresh(){return None;}
+        Some(next)
+    }
     pub(crate) fn dirty(&self)->bool{self.buffer.dirty()}
     pub(crate) fn head(&self)->usize{self.selection.head}
     pub(crate) fn selected_text(&self)->Option<String>{
@@ -129,8 +136,8 @@ impl Draft {
             lines.push(format!("{}: {}",tr(locale,"After","Después"),escaped(replacement.as_bytes(),160)));
         }
         if self.rejected{lines.push(tr(locale,"Edit rejected by bounded editor","Edición rechazada por los límites del editor").into());}
-        if self.discard_review{lines.push(tr(locale,"Confirm discarding this memory-only draft; the source is unchanged.",
-            "Confirma descartar el borrador en memoria; el archivo original no se modifica.").into());}
+        if self.discard_review{lines.push(tr(locale,"Confirm discarding this memory-only draft; discarding does not write to disk.",
+            "Confirma descartar el borrador en memoria; el descarte no escribe en disco.").into());}
         lines
     }
 }

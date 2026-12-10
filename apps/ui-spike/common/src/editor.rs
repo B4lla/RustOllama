@@ -44,7 +44,7 @@ pub(crate) fn changed_span<'a>(base:&str,other:&'a str)->(Range<usize>,&'a str){
         .take_while(|(a,b)|a==b).map(|(c,_)|c.len_utf8()).sum::<usize>();
     (prefix..base.len()-suffix,&other[prefix..other.len()-suffix])
 }
-fn merge_disjoint(base:&str,local:&str,external:&str)->Option<String>{
+pub(crate) fn merge_disjoint(base:&str,local:&str,external:&str)->Option<String>{
     if local==external{return Some(local.to_owned());}
     if local==base{return Some(external.to_owned());}
     if external==base{return Some(local.to_owned());}

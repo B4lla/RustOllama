@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 conflictos de workspace: captura externa elegible, comparación original/local/observado, revisión y confirmación de conservar/usar/merge separado, rebase solo memoria, recuperación local volátil con restauración revisada, invalidación de receipt, eliminación revisada de copia anterior y guardas ante resultado de escritura incierto. 7 tests escritos, no ejecutados.
+- [ ] **Residual conflictos:** merge arbitrario/multifichero, recuperación durable entre reinicios, broker/identidad/CAS producto, evidencia Windows y aceptación GPUI/Floem. F00a/F04 siguen abiertos.
+
 - [x] F00a/F04 laboratorio de guardado opt-in: revisión/confirmación versionada de path y hashes, worker no cancelable, preflight y replace/checkpoint existentes, readback y receipt verificado, rollback del último receipt, bloqueo ante incertidumbre y cierre/navegación durante mutación. Default solo lectura. 8 tests escritos, no ejecutados.
 - [ ] **Residual guardado:** permisos/broker de producto, CAS atómico e identidad frente a escritores externos, recuperación durable/restart y cierre OS Floem, aceptación Windows/ambos candidatos. F04 laboratorio quiescente; no gate cerrado.
 
