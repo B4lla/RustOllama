@@ -4,6 +4,7 @@
 //! Parking is in-memory; after restart use ordinary explicit native recovery.
 use super::{Error, Process, Transport};
 use crate::{codex, AccountSnapshot, Negotiated};
+use crate::codex::wire_v2::{self, auth_events::{ActiveReview, Fault}};
 use crate::lifecycle::{Digest, Lease, Observation, Pool, State, Surface, Uncertain};
 use crate::lifecycle::dispatch::{CodexDispatch, NativeLink};
 use crate::lifecycle::sessions::{Book, Checkpoint, NativeRef, Segment};
@@ -71,7 +72,40 @@ pub(super) fn quarantine_exact(pool: &mut Pool, lease: &Lease) {
         }
     }
 }
+/// Revalidate the parked native connection against the new exact admitted
+/// run, not the old checkpoint or old permission.
+pub(super) fn review_parked_auth(pool: &Pool, lease: &Lease, parked: &Parked, now: u64,
+    decoder: &wire_v2::Decoder, host: &mut impl wire_v2::Host) -> Result<(), Error> {
+    let w = pool.worker(lease.worker)?;
+    if w.last_run != lease.run || w.thread != parked.segment.thread
+        || !matches!(&w.state, State::Running(current) if current == lease) {
+        return Err(Error::State);
+    }
+    let review = ActiveReview { lease, connection: parked.session.connection(),
+        thread: parked.session.thread(), identity: w.review.native_identity,
+        profile: w.review.profile_root, release: w.review.release,
+        policy: w.review.policy_revision, now_ms: now };
+    let fault = if now >= lease.deadline_ms { Some(Fault::LeaseInvalid) }
+        else if decoder.release() != w.review.release
+            || host.review_active_authentication(&review).is_err() { Some(Fault::HostReviewLost) }
+        else { None };
+    if let Some(fault) = fault {
+        let _ = host.fence_active_authentication(&review, fault);
+        return Err(Error::Review);
+    }
+    Ok(())
+}
+
 impl Process {
+    pub(super) fn discard_parked(&mut self, pool: &mut Pool, lease: &Lease) {
+        quarantine_exact(pool, lease);
+        self.closed = true;
+        self.parked.take();
+        self.input.take();
+        self.output.take();
+        let _ = self.child.start_kill();
+    }
+
     pub fn is_parked(&self) -> bool { self.parked.is_some() && !self.closed }
 
     /// The caller supplies independent terminal/idle and checkpoint evidence.
@@ -81,11 +115,16 @@ impl Process {
     /// frame buffer and proof are never carried to the next lease.
     pub fn park_pinned(&mut self, pool: &mut Pool, book: &mut Book, now: u64,
         mut transport: Transport, observation: Observation, checkpoint: Checkpoint,
+        decoder: &wire_v2::Decoder, host: &mut impl wire_v2::Host,
     ) -> Result<Segment, Error> {
         let previous = transport.lease().clone();
-        if previous.worker != self.start.worker { return Err(Error::State); }
+        if previous.worker != self.start.worker || self.parked.is_some()
+            || self.connection.as_ref() != Some(transport.connection())
+            || pool.worker(previous.worker)?.last_run != previous.run {
+            return Err(Error::State);
+        }
         let result = (|| {
-            self.active(pool, now, &mut transport)?;
+            self.revalidate_pinned_auth(pool, &mut transport, now, decoder, host)?;
             transport.parkable(now, &checkpoint, &observation)?;
             let mapping = checkpoint.native.clone().ok_or(Error::Review)?;
             let checkpoint_evidence = checkpoint.evidence.clone();
@@ -100,9 +139,7 @@ impl Process {
             Ok(segment)
         })();
         if result.is_err() {
-            quarantine_exact(pool, &previous);
-            self.closed = true;
-            self.parked.take();
+            self.discard_parked(pool, &previous);
         }
         result
     }
@@ -116,6 +153,7 @@ impl Process {
     pub fn reuse_pinned(&mut self, pool: &mut Pool, book: &Book, now: u64,
         lease: Lease, review: Review, account: &AccountSnapshot, negotiated: &Negotiated,
         policy: Digest, frame_limit: usize,
+        decoder: &wire_v2::Decoder, host: &mut impl wire_v2::Host,
     ) -> Result<Transport, Error> {
         pool.advance(now)?;
         if lease.worker != self.start.worker || self.parked.is_none()
@@ -147,6 +185,7 @@ impl Process {
                 || book.native_ref(w.thread.id()) != Some(&parked.mapping) {
                 return Err(Error::Review);
             }
+            review_parked_auth(pool, &lease, parked, now, decoder, host)?;
             let mut parked = self.parked.take().ok_or(Error::State)?;
             let protocol = parked.session.native_thread().ok_or(Error::State)?.clone();
             parked.session.prepare_resume().map_err(|_| Error::State)?;
@@ -161,9 +200,7 @@ impl Process {
             Ok(transport)
         })();
         if result.is_err() {
-            quarantine_exact(pool, &lease);
-            self.closed = true;
-            self.parked.take();
+            self.discard_parked(pool, &lease);
         }
         result
     }

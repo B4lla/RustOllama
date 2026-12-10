@@ -25,19 +25,6 @@ pub trait Host: wire_v2::Host {
         -> Result<FinalReview, Error>;
 }
 
-fn review_auth(pool: &Pool, lease: &Lease, parked: &Parked, now: u64,
-    decoder: &wire_v2::Decoder, host: &mut impl Host) -> Result<(), Error> {
-    let w = pool.worker(lease.worker)?;
-    if decoder.release() != w.review.release || now >= lease.deadline_ms {
-        return Err(Error::Review);
-    }
-    host.review_active_authentication(&wire_v2::auth_events::ActiveReview {
-        lease, connection: parked.session.connection(), thread: parked.session.thread(),
-        identity: w.review.native_identity, profile: w.review.profile_root, release: w.review.release,
-        policy: w.review.policy_revision, now_ms: now,
-    }).map_err(|_| Error::Review)
-}
-
 /// A separate maintenance lease must be explicitly admitted via Book.
 /// This never grants a second simultaneous lease or dispatch claim.
 impl Process {
@@ -59,12 +46,7 @@ impl Process {
             approval, account, negotiated, decoder, host, timeout_ms, &mut clock, &mut active).await;
         if result.is_err() {
             if let Some(ticket) = &active { let _ = gate.interrupt(clock(), pool, ticket); }
-            reuse::quarantine_exact(pool, &lease);
-            self.closed = true;
-            self.parked.take();
-            self.input.take();
-            self.output.take();
-            let _ = self.child.start_kill();
+            self.discard_parked(pool, &lease);
         }
         result
     }
@@ -103,7 +85,7 @@ impl Process {
             || pending.segment != parked.segment || book.native_ref(w.thread.id()) != Some(&parked.mapping) {
             return Err(Error::Review);
         }
-        review_auth(pool, lease, parked, now, decoder, host)?;
+        reuse::review_parked_auth(pool, lease, parked, now, decoder, host)?;
         let native = parked.session.native_thread().ok_or(Error::State)?.clone();
         let raw = host.wire_thread(&native)?;
         if host.thread(&raw)? != native { return Err(Error::Review); }
@@ -128,7 +110,7 @@ impl Process {
         let now = clock();
         if now >= deadline { return Err(Error::Timeout); }
         pool.revalidate(now, lease, account, negotiated, policy)?;
-        review_auth(pool, lease, &parked, now, decoder, host)?;
+        reuse::review_parked_auth(pool, lease, &parked, now, decoder, host)?;
         let input = self.input.as_mut().ok_or(Error::State)?;
         tokio::time::timeout_at(wall, async {
             input.write_all(&bytes).await?;
@@ -144,7 +126,7 @@ impl Process {
                 return Err(Error::State);
             }
             pool.revalidate(now, lease, account, negotiated, policy)?;
-            review_auth(pool, lease, &parked, now, decoder, host)?;
+            reuse::review_parked_auth(pool, lease, &parked, now, decoder, host)?;
             let mut chunk = [0; READ_BYTES];
             let out = self.output.as_mut().ok_or(Error::State)?;
             let n = tokio::time::timeout_at(wall, out.read(&mut chunk)).await
@@ -153,7 +135,7 @@ impl Process {
             let now = clock();
             if now >= deadline { return Err(Error::Timeout); }
             pool.revalidate(now, lease, account, negotiated, policy)?;
-            review_auth(pool, lease, &parked, now, decoder, host)?;
+            reuse::review_parked_auth(pool, lease, &parked, now, decoder, host)?;
             let mut ack = false;
             let mut cause = None;
             let result = frames.push(&chunk[..n], |line| {
@@ -181,7 +163,7 @@ impl Process {
         let now = clock();
         if now >= deadline { return Err(Error::Timeout); }
         pool.revalidate(now, lease, account, negotiated, policy)?;
-        review_auth(pool, lease, &parked, now, decoder, host)?;
+        reuse::review_parked_auth(pool, lease, &parked, now, decoder, host)?;
         if final_review.completion.ticket != ticket
             || final_review.completion.terminal != c::Terminal::Completed
             || final_review.checkpoint.pending != pending

@@ -9,8 +9,8 @@ pub mod onboarding;
 pub mod logout;
 use super::{Digest, Error as LifeError, Lease, Observation, Pool, Start, State, Stop, Surface, Uncertain, WorkerId};
 use super::dispatch::transport::{Decoded, Error as WireError, Transport};
-use crate::{codex, AccountSnapshot, Negotiated};
-use ai_domain::EvidenceId;
+use crate::{codex, AccountSnapshot, Negotiated, ThreadBinding};
+use ai_domain::{EvidenceId, RunId};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::{fs::{self, File}, io::Read, path::{Path, PathBuf}, process::Stdio, time::Duration};
@@ -172,6 +172,60 @@ fn quarantine_start(pool: &mut Pool, start: &Start) {
 pub enum ReadProgress { Idle, Frames(usize) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectExit { pub worker: WorkerId, pub code: Option<i32> }
+
+/// Exact stop incarnation for independent process-tree cleanup review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitScope {
+    pub stop: Stop,
+    pub run: RunId,
+    pub thread: ThreadBinding,
+    pub release: Digest,
+    pub profile: Digest,
+    pub identity: Digest,
+    pub policy: Digest,
+}
+impl ExitScope {
+    fn current(pool: &Pool, stop: Stop) -> Result<Self, Error> {
+        let w = pool.worker(stop.worker)?;
+        if !matches!(&w.state, State::Stopping(current) if current == &stop)
+            || w.review.surface != Surface::CodexAppServer {
+            return Err(Error::State);
+        }
+        Ok(Self { stop, run: w.last_run.clone(), thread: w.thread.clone(),
+            release: w.review.release, profile: w.review.profile_root,
+            identity: w.review.native_identity, policy: w.review.policy_revision })
+    }
+}
+
+/// Trusted host observation after direct exit. The host must actually
+/// verify its OS job/process group and every outstanding callback/handle.
+/// Cleanup is deliberately separate from effects reconciliation.
+pub struct ExitReview {
+    pub scope: ExitScope,
+    pub direct: DirectExit,
+    pub evidence: EvidenceId,
+    pub observed_ms: u64,
+    pub expires_ms: u64,
+    pub process_tree_gone: bool,
+    pub handles_released: bool,
+    pub callbacks_drained: bool,
+}
+impl ExitReview {
+    fn accept(self, pool: &mut Pool, scope: &ExitScope, direct: DirectExit,
+        exited_ms: u64, now: u64) -> Result<(), Error> {
+        pool.advance(now)?;
+        if &self.scope != scope || self.direct != direct || direct.worker != scope.stop.worker
+            || ExitScope::current(pool, scope.stop)? != *scope
+            || self.observed_ms < exited_ms || self.observed_ms > now || now >= self.expires_ms
+            || self.expires_ms > scope.stop.deadline_ms
+            || !self.process_tree_gone || !self.handles_released || !self.callbacks_drained {
+            return Err(Error::Review);
+        }
+        pool.exit(now, super::Exit { worker: direct.worker, resources_released: true,
+            evidence: self.evidence })?;
+        Ok(())
+    }
+}
 
 /// Owns only the direct child and its pipes. kill_on_drop is best effort;
 /// no descendant/ACL/network isolation or authenticated recovery is implied.
@@ -596,8 +650,7 @@ impl Process {
             Err(_) => Ok(ReadProgress::Idle),
             Ok(Ok(0)) => {
                 let _ = transport.disconnected(pool, now);
-                self.closed = true;
-                Err(Error::Disconnected)
+                Err(self.io_failed(pool, transport, Error::Disconnected))
             },
             Ok(Ok(n)) => {
                 let connection = transport.connection().clone();
@@ -700,8 +753,7 @@ impl Process {
             Err(_) => Ok(ReadProgress::Idle),
             Ok(Ok(0)) => {
                 let _ = transport.disconnected(pool, now);
-                self.closed = true;
-                Err(Error::Disconnected)
+                Err(self.io_failed(pool, transport, Error::Disconnected))
             },
             Ok(Ok(n)) => {
                 let connection = transport.connection().clone();
@@ -716,6 +768,29 @@ impl Process {
 
     /// Exact stop intent only. Reaping the direct child is NOT proof that
     /// descendants or resources are gone; never calls Pool::exit itself.
+    /// Stop the exact child, then require independent process-tree cleanup.
+    /// On absent/expired/mismatched evidence the Pool retains ownership;
+    /// no journal release, reconciliation, or automatic retry is implied.
+    pub async fn stop_reviewed(&mut self, pool: &mut Pool, stop: Stop,
+        mut clock: impl FnMut() -> u64,
+        review: impl FnOnce(&ExitScope, DirectExit, u64) -> Result<ExitReview, Error>,
+    ) -> Result<DirectExit, Error> {
+        let now = clock();
+        pool.advance(now)?;
+        if stop.worker != self.start.worker { return Err(Error::State); }
+        let scope = ExitScope::current(pool, stop)?;
+        if scope.release != self.start.release || scope.profile != self.start.profile_root {
+            return Err(Error::Review);
+        }
+        let direct = self.stop(pool, now, stop).await?;
+        let exited_ms = clock();
+        pool.advance(exited_ms)?;
+        if exited_ms < now || exited_ms >= stop.deadline_ms { return Err(Error::Timeout); }
+        let receipt = review(&scope, direct, exited_ms)?;
+        receipt.accept(pool, &scope, direct, exited_ms, clock())?;
+        Ok(direct)
+    }
+
     pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
         pool.advance(now)?;
         if stop.worker != self.start.worker
@@ -777,6 +852,40 @@ mod tests {
     fn review() -> LaunchReview {
         LaunchReview { fingerprint: [9;32], evidence: EvidenceId::parse("launch").unwrap(),
             expires_ms: 20, confirmed: true, release_verified: true, profile_verified: true }
+    }
+    #[test]
+    fn cleanup_requires_exact_stop_and_independent_tree_evidence() {
+        let (mut pool, start, _, _) = fixture();
+        let stop = pool.stop(2, start.worker).unwrap();
+        let scope = ExitScope::current(&pool, stop).unwrap();
+        let direct = DirectExit { worker: start.worker, code: Some(0) };
+        let receipt = |tree, attempt| {
+            let mut observed = scope.clone();
+            observed.stop.attempt = attempt;
+            ExitReview { scope: observed, direct, evidence: EvidenceId::parse("cleanup").unwrap(),
+                observed_ms: 3, expires_ms: stop.deadline_ms, process_tree_gone: tree,
+                handles_released: true, callbacks_drained: true }
+        };
+        assert!(receipt(false, stop.attempt).accept(&mut pool, &scope, direct, 3, 3).is_err());
+        assert!(receipt(true, stop.attempt + 1).accept(&mut pool, &scope, direct, 3, 3).is_err());
+        assert_eq!(pool.views().len(), 1);
+        receipt(true, stop.attempt).accept(&mut pool, &scope, direct, 3, 3).unwrap();
+        assert!(pool.views().is_empty());
+        assert_eq!(pool.retired().count(), 1);
+        assert!(pool.retired().next().unwrap().reconciliation.is_none());
+        assert!(receipt(true, stop.attempt).accept(&mut pool, &scope, direct, 3, 3).is_err());
+    }
+    #[test]
+    fn cleanup_evidence_cannot_extend_stop_deadline() {
+        let (mut pool, start, _, _) = fixture();
+        let stop = pool.stop(2, start.worker).unwrap();
+        let scope = ExitScope::current(&pool, stop).unwrap();
+        let direct = DirectExit { worker: start.worker, code: None };
+        let review = ExitReview { scope: scope.clone(), direct, evidence: EvidenceId::parse("cleanup").unwrap(),
+            observed_ms: 3, expires_ms: stop.deadline_ms + 1, process_tree_gone: true,
+            handles_released: true, callbacks_drained: true };
+        assert!(review.accept(&mut pool, &scope, direct, 3, 3).is_err());
+        assert_eq!(pool.views().len(), 1);
     }
     #[test]
     fn exact_launch_claim_is_single_use() {
