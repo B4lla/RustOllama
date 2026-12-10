@@ -104,3 +104,41 @@ async fn explicit_v5_upgrade_preserves_preferences_and_jobs() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_batch_is_atomic_scoped_and_persists_after_reopen() -> TestResult {
+    use ai_domain::SessionId;
+    use ai_persistence::ImportMessage;
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("alice")?;
+    let chat = ConversationId::parse("chat")?;
+    let session = SessionId::parse("native")?;
+    db.bind_local_owner(42, &owner).await?;
+    db.create_conversation(42, &chat, 100).await?;
+    db.create_session(42, &session, &chat, 100).await?;
+    let rows = [
+        ImportMessage { id: MessageId::parse("codex-a")?, role: MessageRole::User, body: "Hola".into(), created_ms: 101 },
+        ImportMessage { id: MessageId::parse("codex-b")?, role: MessageRole::Assistant, body: "Respuesta".into(), created_ms: 102 },
+    ];
+    assert!(db.import_reviewed_messages(43, &owner, &chat, &session, 0, &rows).await.is_err());
+    assert!(db.import_reviewed_messages(42, &OwnerId::parse("foreign")?, &chat, &session, 0, &rows).await.is_err());
+    assert!(db.import_reviewed_messages(42, &owner, &chat, &SessionId::parse("foreign")?, 0, &rows).await.is_err());
+    assert_eq!(db.import_reviewed_messages(42, &owner, &chat, &session, 0, &rows).await?, 2);
+    assert!(db.import_reviewed_messages(42, &owner, &chat, &session, 0, &rows).await.is_err());
+    let partial = [
+        ImportMessage { id: MessageId::parse("codex-new")?, role: MessageRole::User, body: "new".into(), created_ms: 103 },
+        ImportMessage { id: MessageId::parse("codex-b")?, role: MessageRole::Assistant, body: "conflict".into(), created_ms: 104 },
+    ];
+    assert!(db.import_reviewed_messages(42, &owner, &chat, &session, 2, &partial).await.is_err());
+    db.close_session(42, &session, 200).await?;
+    assert!(db.import_reviewed_messages(42, &owner, &chat, &session, 2, &partial[..1]).await.is_err());
+    db.close().await;
+    let db = Instance::open(dir.path()).await?;
+    let saved = db.read_messages(42, &chat, 0, 16).await?;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].body, "Hola");
+    assert_eq!(saved[1].body, "Respuesta");
+    db.close().await;
+    Ok(())
+}

@@ -6,12 +6,32 @@ use serde_json::Value;
 
 const MAX_LINE_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method { TextDelta, TurnCompleted, Unknown }
+pub enum Method { TextDelta, ThreadStarted, ThreadStatus, PlanDelta, ReasoningDelta, ReasoningSummaryDelta, ReasoningPart, TurnStarted, TurnCompleted, ItemStarted, ItemCompleted, CommandOutput, FileOutput, CommandApproval, FileApproval, RequestResolved, TokenUsage, RateLimitsUpdated, ContextCompacted, AccountUpdated, ProviderError, TurnDiff, Unknown }
 impl Method {
     fn classify(name: &str) -> Self {
         match name {
             "item/agentMessage/delta" => Self::TextDelta,
+            "thread/started" => Self::ThreadStarted,
+            "thread/status/changed" => Self::ThreadStatus,
+            "item/plan/delta" => Self::PlanDelta,
+            "item/reasoning/textDelta" => Self::ReasoningDelta,
+            "item/reasoning/summaryTextDelta" => Self::ReasoningSummaryDelta,
+            "item/reasoning/summaryPartAdded" => Self::ReasoningPart,
+            "turn/started" => Self::TurnStarted,
             "turn/completed" => Self::TurnCompleted,
+            "item/started" => Self::ItemStarted,
+            "item/completed" => Self::ItemCompleted,
+            "item/commandExecution/outputDelta" => Self::CommandOutput,
+            "item/fileChange/outputDelta" => Self::FileOutput,
+            "item/commandExecution/requestApproval" => Self::CommandApproval,
+            "item/fileChange/requestApproval" => Self::FileApproval,
+            "serverRequest/resolved" => Self::RequestResolved,
+            "thread/tokenUsage/updated" => Self::TokenUsage,
+            "account/rateLimits/updated" => Self::RateLimitsUpdated,
+            "account/updated" => Self::AccountUpdated,
+            "error" => Self::ProviderError,
+            "turn/diff/updated" => Self::TurnDiff,
+            "thread/compacted" => Self::ContextCompacted,
             _ => Self::Unknown,
         }
     }

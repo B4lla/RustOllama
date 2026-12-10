@@ -2,6 +2,9 @@
 //! Decoded references must be supplied by a trusted future host; never infer
 //! authorization from JSON, a response, or a provider notification.
 mod envelope;
+pub mod wire_v2;
+pub mod profile_journal;
+pub mod checkpoint;
 pub use envelope::{classify_line, Incoming, Method};
 
 use crate::{AccountSnapshot, Binding, Failure, Mode, Negotiated, ThreadBinding};
@@ -32,7 +35,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
-    Initialize, Models, Account, RateLimits, StartThread, ResumeThread, StartTurn, Interrupt,
+    Initialize, Models, Account, RateLimits, StartThread, ResumeThread, StartTurn, Interrupt, HistoryTurns, HistoryItems, CompactContext,
 }
 impl Operation {
     /// Documented method names only, not a versioned request serializer.
@@ -40,6 +43,8 @@ impl Operation {
         match self {
             Self::Initialize => "initialize", Self::Models => "model/list",
             Self::Account => "account/read", Self::RateLimits => "account/rateLimits/read",
+            Self::CompactContext => "thread/compact/start",
+            Self::HistoryTurns => "thread/turns/list", Self::HistoryItems => "thread/items/list",
             Self::StartThread => "thread/start", Self::ResumeThread => "thread/resume",
             Self::StartTurn => "turn/start", Self::Interrupt => "turn/interrupt",
         }
@@ -91,6 +96,8 @@ impl Session {
             interrupt_requested: false, last_outcome: None, last_failure: None })
     }
     pub fn phase(&self) -> Phase { self.phase }
+    pub fn thread(&self) -> &ThreadBinding { &self.thread }
+    pub fn connection(&self) -> &ConnectionId { &self.connection }
     pub fn binding(&self) -> &Binding { self.thread.binding() }
     pub fn native_thread(&self) -> Option<&NativeThreadRef> { self.native_thread.as_ref() }
     pub fn native_turn(&self) -> Option<&NativeTurnRef> { self.native_turn.as_ref() }
@@ -112,6 +119,7 @@ impl Session {
         let allowed = match operation {
             Operation::Initialize => self.phase == Phase::Cold,
             Operation::Models | Operation::Account | Operation::RateLimits => matches!(self.phase, Phase::Ready | Phase::ThreadReady),
+            Operation::HistoryTurns | Operation::HistoryItems | Operation::CompactContext => self.phase == Phase::ThreadReady && self.native_thread.is_some(),
             Operation::StartThread => self.phase == Phase::Ready && self.native_thread.is_none(),
             Operation::ResumeThread => self.phase == Phase::Ready && self.native_thread.is_some(),
             Operation::StartTurn => self.phase == Phase::ThreadReady && self.native_thread.is_some(),
@@ -119,7 +127,8 @@ impl Session {
         };
         if !allowed { return Err(Error::State); }
         let capabilities = self.binding().capabilities();
-        if (operation == Operation::RateLimits && capabilities.rate_windows != Support::Supported)
+        if (operation == Operation::CompactContext && capabilities.compaction != Support::Supported)
+            || (operation == Operation::RateLimits && capabilities.rate_windows != Support::Supported)
             || (operation == Operation::ResumeThread && capabilities.resume != Support::Supported)
             || (operation == Operation::Interrupt && capabilities.cancellation != Support::Supported) {
             return Err(Error::Unsupported);
@@ -152,7 +161,7 @@ impl Session {
         let failure = match &reply { Reply::Error(error) => Some(*error), _ => None };
         match (ticket.operation, reply) {
             (Operation::Initialize, Reply::Initialized) => self.phase = Phase::AwaitInitialized,
-            (Operation::Models | Operation::Account | Operation::RateLimits, Reply::Read) => {},
+            (Operation::Models | Operation::Account | Operation::RateLimits | Operation::HistoryTurns | Operation::HistoryItems | Operation::CompactContext, Reply::Read) => {},
             (Operation::StartThread, Reply::Thread(id)) => {
                 self.native_thread = Some(id);
                 self.phase = Phase::ThreadReady;
@@ -198,6 +207,31 @@ impl Session {
         self.interrupt_requested = false;
         self.last_outcome = Some(outcome);
         if outcome == Outcome::Unknown { self.disconnect(); } else { self.phase = Phase::ThreadReady; }
+        Ok(())
+    }
+    /// A maintenance turn is not a user turn. Preserve the previous user
+    /// outcome and reserve the native turn ID against later replay.
+    pub(crate) fn record_compaction_turn(&mut self, turn: NativeTurnRef) -> Result<(), Error> {
+        if self.phase != Phase::ThreadReady || self.pending.is_some()
+            || self.native_turn.is_some() || self.seen_turns.len() >= MAX_TURNS {
+            return Err(Error::State);
+        }
+        if !self.seen_turns.insert(turn) { return Err(Error::Correlation); }
+        Ok(())
+    }
+
+    /// Re-enter verified resume on the same connection. Never reset RPC IDs
+    /// or previously seen turn IDs. Only the supervised reuse path calls this.
+    pub(crate) fn prepare_resume(&mut self) -> Result<(), Error> {
+        if self.phase != Phase::ThreadReady || self.pending.is_some() || self.native_turn.is_some()
+            || self.native_thread.is_none() || self.interrupt_requested
+            || !matches!(self.last_outcome, Some(Outcome::Completed | Outcome::Interrupted | Outcome::Failed))
+            || self.binding().capabilities().resume != Support::Supported {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Ready;
+        self.last_outcome = None;
+        self.last_failure = None;
         Ok(())
     }
     pub fn disconnect(&mut self) {
