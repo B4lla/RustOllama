@@ -4,6 +4,7 @@
 //! The host owns authenticated release/identity mapping and evidence redaction.
 pub mod startup;
 pub mod requests;
+pub mod threads;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -38,6 +39,10 @@ pub trait Host {
     fn telemetry_evidence(&mut self, method: Method) -> Result<EvidenceId, Error>;
     /// Explicit validation of backend account/routing outside wire payload.
     fn quota_identity_verified(&mut self, identity: Digest, wire_account: Option<&str>) -> bool;
+    /// Independent effective configuration/ownership review, not a wire assertion.
+    fn verify_thread(&mut self, _review: &threads::Review, _view: threads::View<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
+    /// Reverse mapping is checked again by the forward mapper before dispatch.
+    fn wire_turn(&mut self, _turn: &NativeTurnRef) -> Result<String, Error> { Err(Error::Unsupported) }
 }
 
 #[derive(Deserialize)]

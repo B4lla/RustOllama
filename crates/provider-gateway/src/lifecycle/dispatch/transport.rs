@@ -33,6 +33,7 @@ impl From<framing::Error> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decoded {
     Reply(codex::Reply),
+    VerifiedThread(codex::wire_v2::threads::Verified),
     Text {
         thread: codex::NativeThreadRef,
         turn: codex::NativeTurnRef,
@@ -60,11 +61,13 @@ pub struct Transport {
     failed: bool,
     approvals: Gate,
     telemetry: crate::telemetry::Ledger,
+    thread_plan: Option<codex::wire_v2::threads::Plan>,
+    verified_thread: Option<codex::wire_v2::threads::Verified>,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -89,6 +92,8 @@ impl Transport {
     fn poison(&mut self, pool: &mut Pool) {
         self.failed = true;
         self.telemetry.invalidate_quota();
+        self.thread_plan = None;
+        self.verified_thread = None;
         self.dispatch.quarantine(pool);
     }
     /// Encode the envelope ourselves: the caller cannot override id/method.
@@ -165,6 +170,8 @@ impl Transport {
         let dispatch = &mut self.dispatch;
         let approvals = &mut self.approvals;
         let telemetry = &mut self.telemetry;
+        let thread_plan = &mut self.thread_plan;
+        let verified_thread = &mut self.verified_thread;
         let mut cause = None;
         let result = self.decoder.push(chunk, |line| {
             let frame = (|| -> Result<(), Error> {
@@ -179,6 +186,16 @@ impl Transport {
                 }
                 let decoded = decode(envelope, line)?;
                 match (envelope, decoded) {
+                    (codex::Incoming::Success(_), Decoded::VerifiedThread(proof)) => {
+                        let plan = thread_plan.as_ref().ok_or(Error::Correlation)?;
+                        if !proof.matches(plan, now)
+                            || dispatch.pending().map(codex::Ticket::operation) != Some(plan.operation()) {
+                            return Err(Error::Correlation);
+                        }
+                        dispatch.reply(pool, now, connection, envelope, codex::Reply::Thread(proof.native().clone()))?;
+                        *verified_thread = Some(proof);
+                        *thread_plan = None;
+                    },
                     (codex::Incoming::Success(_), Decoded::RateLimits(snapshot))
                         if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::RateLimits) => {
                         let w = pool.worker(dispatch.lease.worker).map_err(|_| Error::Correlation)?;
@@ -189,6 +206,10 @@ impl Transport {
                         if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::RateLimits) {
                             if !matches!(&reply, codex::Reply::Error(_)) { return Err(Error::Decode); }
                             telemetry.invalidate_quota();
+                        }
+                        if thread_plan.is_some() && dispatch.pending().is_some_and(|t| matches!(t.operation(), codex::Operation::StartThread | codex::Operation::ResumeThread)) {
+                            // A generic reply cannot bypass the pinned configuration review.
+                            return Err(Error::Correlation);
                         }
                         dispatch.reply(pool, now, connection, envelope, reply)?;
                     },
@@ -257,6 +278,42 @@ impl Transport {
         }
     }
 
+    /// Bind a typed thread operation to this exact lease and live worker.
+    /// The plan is latched before I/O, so a failed attempt is not replayable.
+    pub(crate) fn prepare_thread(&mut self, pool: &mut Pool, now: u64,
+        review: codex::wire_v2::threads::Review,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<(codex::Operation, Map<String, Value>), Error> {
+        self.healthy()?;
+        self.dispatch.check(pool, now, account, negotiated, policy)?;
+        if self.thread_plan.is_some() || self.verified_thread.is_some() || self.pending().is_some()
+            || self.phase() != codex::Phase::Ready || self.approvals.unresolved() {
+            return Err(Error::Correlation);
+        }
+        let worker = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
+        let plan = codex::wire_v2::threads::Plan::new(review, &self.dispatch.lease, self.connection(),
+            self.dispatch.session.thread(), self.dispatch.session.native_thread(),
+            worker.review.release, worker.review.native_identity, policy, now)?;
+        let operation = plan.operation();
+        let params = plan.params()?;
+        self.thread_plan = Some(plan);
+        Ok((operation, params))
+    }
+
+    /// Check the exact native thread configuration before a new effect.
+    /// A transport reconstructed for a new run does not inherit this proof.
+    pub(crate) fn verified_native<'a>(&'a self, pool: &mut Pool, now: u64,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<&'a codex::wire_v2::threads::Verified, Error> {
+        self.healthy()?;
+        self.dispatch.check(pool, now, account, negotiated, policy)?;
+        let proof = self.verified_thread.as_ref().ok_or(Error::Unsupported)?;
+        if !proof.current(&self.dispatch.lease, self.connection(), self.dispatch.session.thread(),
+            self.dispatch.session.native_thread(), policy, now) { return Err(Error::Correlation); }
+        Ok(proof)
+    }
+    pub(crate) fn native_turn(&self) -> Option<&codex::NativeTurnRef> { self.dispatch.session.native_turn() }
+
     /// Pinned projection for a deliberately narrow set of v2 messages.
     /// No fallback to a permissive decoder for unimplemented messages.
     /// Host must have verified the running release against the source pin.
@@ -266,12 +323,18 @@ impl Transport {
         evidence: impl FnMut(EvidenceId) -> Result<(), Error>,
     ) -> Result<usize, Error> {
         let operation = self.pending().map(codex::Ticket::operation);
+        let plan = self.thread_plan.clone();
         let thread = self.dispatch.session.thread().clone();
         let run = self.dispatch.lease.run.clone();
         let worker = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
         if decoder.release() != worker.review.release { return Err(Error::Unsupported); }
         let identity = worker.review.native_identity;
         self.receive(pool, now, connection, chunk, |incoming, line| {
+            if let Some(plan) = &plan {
+                if matches!(incoming, codex::Incoming::Success(_)) && operation == Some(plan.operation()) {
+                    return codex::wire_v2::threads::decode(plan, line, now, host).map(Decoded::VerifiedThread);
+                }
+            }
             decoder.decode(incoming, line, operation, &thread, &run, identity, now, host)
         }, evidence)
     }
