@@ -2,6 +2,9 @@
 //! Source commit is immutable; this is NOT complete JSON Schema validation.
 //! Never expose private reasoning, raw native identifiers or errors as events.
 //! The host owns authenticated release/identity mapping and evidence redaction.
+pub mod startup;
+pub mod requests;
+
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
 use crate::lifecycle::{Digest, dispatch::transport::{Decoded, Error, approval::RequestId}};

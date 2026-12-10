@@ -210,7 +210,28 @@ impl Process {
         }
     }
 
-    /// The only Process path to Ready. All bootstrap requests stay on the
+    /// Typed pinned startup: no arbitrary request params and no fallback to
+    /// a host-defined decoder. Host verifies the binary/profile and entitlement.
+    pub async fn bootstrap_pinned(
+        &mut self, pool: &mut Pool, review: Review, connection: codex::ConnectionId,
+        resume: Option<codex::NativeThreadRef>, account: &AccountSnapshot, negotiated: &Negotiated,
+        decoder: &mut codex::wire_v2::startup::Decoder,
+        host: &mut impl codex::wire_v2::startup::Host,
+        observation: Observation, timeout_ms: u64, clock: impl FnMut() -> u64,
+    ) -> Result<(Lease, codex::Session), Error> {
+        if decoder.release() != self.start.release || decoder.schema() != review.schema {
+            return Err(Error::Review);
+        }
+        let params = codex::wire_v2::requests::initialize(env!("CARGO_PKG_VERSION"))
+            .map_err(|_| Error::Review)?;
+        let models = codex::wire_v2::requests::model_list().map_err(|_| Error::Review)?;
+        self.bootstrap(pool, review, connection, resume, account, negotiated, params,
+            Some(models), observation, timeout_ms, clock, |step, line, schema| {
+                decoder.decode(step, line, schema, negotiated, host)
+            }).await
+    }
+
+    /// Low-level reviewed bootstrap (laboratory API). All bootstrap requests stay on the
     /// same physical connection and Session, preserving RPC ID monotonicity.
     /// Caller supplies reviewed initialize/model params for the pinned schema.
     /// No account login, fallback, token read or automatic refresh requested.
@@ -239,8 +260,7 @@ impl Process {
             if gate.review.evidence == w.review.evidence { return Err(Error::Review); }
             self.bootstrap_live(pool, now, &gate, account, negotiated)?;
             let mut session = codex::Session::new(connection.clone(), thread, resume).map_err(|_| Error::Review)?;
-            let mut account_params = Map::new();
-            account_params.insert("refreshToken".to_owned(), Value::Bool(false));
+            let account_params = codex::wire_v2::requests::account_read().map_err(|_| Error::Review)?;
             for (step, params) in [
                 (Step::Initialize, Some(initialize_params)),
                 (Step::Account, Some(account_params)),
