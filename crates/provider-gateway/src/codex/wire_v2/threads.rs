@@ -70,7 +70,7 @@ impl WriteReview {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Plan { review: Review, write: Option<WriteReview> }
+pub(crate) struct Plan { review: Review, write: Option<WriteReview>, auto: Option<super::auto_compact::Review> }
 
 impl Plan {
     pub(crate) fn new(review: Review, lease: &Lease, connection: &ConnectionId,
@@ -98,7 +98,7 @@ impl Plan {
             },
             _ => return Err(Error::Correlation),
         }
-        Ok(Self { review, write: None })
+        Ok(Self { review, write: None, auto: None })
     }
     pub(crate) fn with_write(mut self, review: WriteReview, now: u64) -> Result<Self, Error> {
         review.check(&self.review, now)?;
@@ -108,18 +108,33 @@ impl Plan {
         self.write = Some(review);
         Ok(self)
     }
+    pub(crate) fn with_auto(mut self, review: super::auto_compact::Review, now: u64) -> Result<Self, Error> {
+        review.check(&self.review, now)?;
+        self.auto = Some(review);
+        Ok(self)
+    }
+    pub(crate) fn current(&self, now: u64) -> bool {
+        now < self.review.expires_ms && self.write.as_ref().is_none_or(|w| now < w.expires_ms)
+            && self.auto.as_ref().is_none_or(|a| now < a.expires_ms)
+    }
     pub(crate) fn operation(&self) -> Operation {
         if self.review.resume.is_some() { Operation::ResumeThread } else { Operation::StartThread }
     }
     pub(crate) fn params(&self) -> Result<Map<String, Value>, Error> {
         let r = &self.review;
         let write = self.write.is_some();
+        let threshold = self.auto.as_ref().map(|r| r.expected().map(|e| e.threshold)).transpose()?;
+        let config = (write || threshold.is_some()).then_some(ThreadConfig {
+            sandbox_workspace_write: self.write.as_ref().map(|_| WorkspaceConfig {
+                writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true,
+            }),
+            model_auto_compact_token_limit: threshold,
+            model_auto_compact_token_limit_scope: threshold.map(|_| "total"),
+        });
         let base = Configuration { model: &r.model, model_provider: "openai", cwd: &r.cwd,
             approval_policy: if write { "on-request" } else { "never" }, approvals_reviewer: "user",
             sandbox: if write { "workspace-write" } else { "read-only" },
-            config: self.write.as_ref().map(|_| WriteConfig { sandbox_workspace_write: WorkspaceConfig {
-                writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true,
-            } }) };
+            config };
         let v = if let Some((_, raw)) = &r.resume {
             serde_json::to_value(Resume { config: base, thread_id: raw, exclude_turns: true })
         } else {
@@ -134,10 +149,17 @@ struct Configuration<'a> {
     model: &'a str, model_provider: &'static str, cwd: &'a str,
     approval_policy: &'static str, approvals_reviewer: &'static str, sandbox: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    config: Option<WriteConfig>,
+    config: Option<ThreadConfig>,
 }
 #[derive(Serialize)]
-struct WriteConfig { sandbox_workspace_write: WorkspaceConfig }
+struct ThreadConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_workspace_write: Option<WorkspaceConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_auto_compact_token_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_auto_compact_token_limit_scope: Option<&'static str>,
+}
 #[derive(Serialize)]
 struct WorkspaceConfig { writable_roots: [(); 0], network_access: bool, exclude_slash_tmp: bool, exclude_tmpdir_env_var: bool }
 #[derive(Serialize)]
@@ -195,7 +217,7 @@ pub struct WriteView<'a> {
 /// Private provenance cannot be fabricated by constructing a Decoded value.
 /// Raw thread ID never appears in Debug. Not a durable credential or grant.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Verified { plan: Plan, native: NativeThreadRef, raw: String, evidence: EvidenceId, items_revision: Option<String> }
+pub struct Verified { plan: Plan, native: NativeThreadRef, raw: String, evidence: EvidenceId, items_revision: Option<String>, auto: Option<super::auto_compact::Profile> }
 impl std::fmt::Debug for Verified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("VerifiedThread(redacted)") }
 }
@@ -206,19 +228,24 @@ impl Verified {
     pub(crate) fn resumed(&self) -> bool { self.plan.review.resume.is_some() }
     pub(crate) fn items_revision(&self) -> Option<&str> { self.items_revision.as_deref() }
     pub(crate) fn matches(&self, plan: &Plan, now: u64) -> bool {
-        &self.plan == plan && now < plan.review.expires_ms
-            && plan.write.as_ref().is_none_or(|w| now < w.expires_ms)
+        &self.plan == plan && plan.current(now)
     }
     pub(crate) fn write_current(&self, now: u64) -> bool {
         self.plan.write.as_ref().is_some_and(|w| now < w.expires_ms)
     }
     pub fn write_review(&self) -> Option<&WriteReview> { self.plan.write.as_ref() }
+    pub fn auto_compaction(&self) -> Option<&super::auto_compact::Profile> { self.auto.as_ref() }
+    pub(crate) fn revalidate_auto(&self, now: u64, host: &mut impl Host) -> Result<(), Error> {
+        if let Some(profile) = &self.auto {
+            profile.revalidate(&self.native, &self.raw, &self.evidence, now, host)?;
+        }
+        Ok(())
+    }
     pub(crate) fn current(&self, lease: &Lease, connection: &ConnectionId, binding: &ThreadBinding,
         native: Option<&NativeThreadRef>, policy: Digest, now: u64) -> bool {
         let r = &self.plan.review;
         &r.lease == lease && &r.connection == connection && &r.binding == binding
-            && native == Some(&self.native) && r.policy_revision == policy && now < r.expires_ms
-            && self.plan.write.as_ref().is_none_or(|w| now < w.expires_ms)
+            && native == Some(&self.native) && r.policy_revision == policy && self.plan.current(now)
     }
 }
 fn check_response<'a>(plan: &Plan, v: &'a Response) -> Result<View<'a>, Error> {
@@ -252,7 +279,7 @@ fn sandbox_matches(plan: &Plan, v: &Response) -> bool {
     }
 }
 pub(crate) fn decode(plan: &Plan, line: &str, now: u64, host: &mut impl Host) -> Result<Verified, Error> {
-    if now >= plan.review.expires_ms { return Err(Error::Correlation); }
+    if !plan.current(now) { return Err(Error::Correlation); }
     let v: Response = body(line, false)?;
     let view = check_response(plan, &v)?;
     let evidence = host.verify_thread(&plan.review, view)?;
@@ -272,7 +299,11 @@ pub(crate) fn decode(plan: &Plan, line: &str, now: u64, host: &mut impl Host) ->
         return Err(Error::Correlation);
     }
     if let Some(revision) = &v.items_revision { super::history::opaque(revision)?; }
-    Ok(Verified { plan: plan.clone(), native, raw: v.thread.id, evidence, items_revision: v.items_revision })
+    let auto = plan.auto.as_ref().map(|review| {
+        let expected = review.check(&plan.review, now)?;
+        super::auto_compact::Profile::verify(review, expected, &native, &v.thread.id, &evidence, now, host)
+    }).transpose()?;
+    Ok(Verified { plan: plan.clone(), native, raw: v.thread.id, evidence, items_revision: v.items_revision, auto })
 }
 
 #[cfg(test)]
@@ -349,6 +380,39 @@ mod tests {
             root: p.review.cwd.clone(), expected_extra_roots: vec![], containment_revision: [7;32],
             evidence: EvidenceId::parse("write").unwrap(), expires_ms: 80, confirmed: true, containment_verified: true };
         p.with_write(w, 1).unwrap()
+    }
+    #[test]
+    fn native_auto_parameters_do_not_override_model_window_or_global_config() {
+        use crate::compaction as c;
+        use ai_domain::Observation;
+        let mut p = plan(false);
+        let selection = p.review.binding.binding().selection().clone();
+        let a = AccountSnapshot { key: selection.account.clone(), scope: selection.scope.clone(),
+            state: AccountState::Active, billing: Billing::Subscription, valid_until_ms: 1000 };
+        let n = Negotiated { account: selection.account.clone(), model: selection.model.clone(),
+            revision: NegotiationId::parse("rev").unwrap(), contract: Version::V1, valid_until_ms: 1000,
+            capabilities: Capabilities { agent: Support::Supported, compaction: Support::Supported, ..Capabilities::default() }, efforts: vec![] };
+        let b = Binding::admit(selection, &a, &n, 0).unwrap();
+        p.review.binding = ThreadBinding::new(ThreadId::parse("thread").unwrap(), b, ThreadOrigin::New).unwrap();
+        let obs = |value| Observation::Reported { value, evidence: EvidenceId::parse("window").unwrap() };
+        let r = super::super::auto_compact::Review { thread_review: p.review.evidence.clone(), lease: p.review.lease.clone(),
+            connection: p.review.connection.clone(), thread: p.review.binding.id().clone(), release: p.review.release,
+            policy_revision: p.review.policy_revision, policy: c::Policy {
+                mode: c::Mode::Automatic { owner: c::Owner::Native, threshold: c::Threshold::Percent(80) },
+                reserve_output: 10_000, reserve_tools: 10_000, cooldown_ms: 1000, min_reduction: 1000, max_attempts: 2 },
+            maximum: obs(500_000), configured: obs(420_000), evidence: EvidenceId::parse("auto-review").unwrap(),
+            observed_ms: 1, expires_ms: 80, confirmed: true, native_threshold_verified: true };
+        let mut bad = r.clone();
+        bad.connection = ConnectionId::parse("foreign").unwrap();
+        assert!(p.clone().with_auto(bad, 1).is_err());
+        assert!(p.clone().with_auto(r.clone(), 80).is_err());
+        let p = p.with_auto(r, 2).unwrap();
+        let v = p.params().unwrap();
+        assert_eq!(v["config"]["model_auto_compact_token_limit"], 320_000);
+        assert_eq!(v["config"]["model_auto_compact_token_limit_scope"], "total");
+        assert_eq!(v["config"].as_object().unwrap().len(), 2);
+        assert_eq!(v["sandbox"], "read-only");
+        assert!(!p.current(80));
     }
     #[test]
     fn write_is_explicit_and_requests_only_bounded_workspace() {

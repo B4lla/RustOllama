@@ -51,6 +51,7 @@ pub enum Decoded {
     Approval(Proposal),
     PinnedApproval(codex::wire_v2::approvals::Checked),
     TurnDiff { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, evidence: EvidenceId },
+    ContextCompacted { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef },
     Resolved { thread: codex::NativeThreadRef, request: RequestId },
     TokenUsage { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, snapshot: crate::telemetry::TokenSnapshot },
     RateLimits(crate::telemetry::QuotaSnapshot),
@@ -120,6 +121,9 @@ impl Transport {
         if self.verified_thread.as_ref().is_some_and(|proof| proof.write_review().is_some() && !proof.write_current(now)) {
             return Err(self.interrupt_provider(pool, Fault::HostReviewLost));
         }
+        if self.verified_thread.as_ref().is_some_and(|proof| proof.revalidate_auto(now, host).is_err()) {
+            return Err(self.interrupt_provider(pool, Fault::HostReviewLost));
+        }
         if self.approvals.expired(now) { self.poison(pool); return Err(Error::Correlation); }
         Ok(())
     }
@@ -138,6 +142,16 @@ impl Transport {
     pub fn codex_quota(&self, now: u64) -> Option<&codex::wire_v2::quota::Snapshot> {
         if self.failed { return None; }
         self.codex_quota.as_ref().filter(|q| q.fresh(now))
+    }
+
+    /// Per-lease observations; legacy notifications are never counted.
+    pub fn auto_compaction(&self) -> Option<&codex::wire_v2::auto_compact::Profile> {
+        if self.failed { return None; }
+        self.verified_thread.as_ref()?.auto_compaction()
+    }
+    pub fn compaction_observations(&self) -> Option<codex::wire_v2::auto_compact::Observations> {
+        if self.failed || self.verified_thread.is_none() { return None; }
+        Some(self.stream.compaction_observations())
     }
 
     fn healthy(&self) -> Result<(), Error> {
@@ -180,8 +194,24 @@ impl Transport {
         account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
         params: Option<Map<String, Value>>, writer: &mut impl Write,
     ) -> Result<codex::Ticket, Error> {
+        self.send_inner(pool, now, operation, account, negotiated, policy, params, writer, false)
+    }
+    fn send_inner(&mut self, pool: &mut Pool, now: u64, operation: codex::Operation,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        params: Option<Map<String, Value>>, writer: &mut impl Write, auto_reviewed: bool,
+    ) -> Result<codex::Ticket, Error> {
         self.healthy()?;
         if self.approvals.unresolved() || operation == codex::Operation::CompactContext { return Err(Error::Unsupported); }
+        if matches!(operation, codex::Operation::StartThread | codex::Operation::ResumeThread) {
+            if let Some(plan) = &self.thread_plan {
+                if operation != plan.operation() || !plan.current(now) || params.as_ref() != Some(&plan.params()?) {
+                    return Err(Error::Correlation);
+                }
+            }
+        }
+        if operation == codex::Operation::StartTurn && self.auto_compaction().is_some() && !auto_reviewed {
+            return Err(Error::Unsupported);
+        }
         if operation == codex::Operation::RateLimits {
             let proof = self.verified_native(pool, now, account, negotiated, policy)?;
             let expected = codex::wire_v2::requests::rate_limits(proof.wire_id())?;
@@ -194,6 +224,20 @@ impl Transport {
             |ticket| Self::write_frame(writer, limit, ticket.operation().method(), Some(ticket.id()), params));
         if matches!(&result, Err(DispatchError::Transport)) { self.failed = true; }
         result.map_err(Into::into)
+    }
+
+    /// Only typed text under the current reviewed native configuration can
+    /// enter the auto-owned path. Generic send cannot bypass this check.
+    pub(crate) fn send_auto_text(&mut self, pool: &mut Pool, now: u64,
+        text: &str, account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        writer: &mut impl Write,
+    ) -> Result<codex::Ticket, Error> {
+        self.check_pinned_auth(pool, now, decoder, host)?;
+        let proof = self.verified_native(pool, now, account, negotiated, policy)?;
+        if proof.auto_compaction().is_none() || !self.history_ready() { return Err(Error::Unsupported); }
+        let params = codex::wire_v2::requests::start_text(proof.wire_id(), text)?;
+        self.send_inner(pool, now, codex::Operation::StartTurn, account, negotiated, policy, Some(params), writer, true)
     }
 
     pub fn initialized(&mut self, pool: &mut Pool, now: u64, account: &AccountSnapshot,
@@ -345,6 +389,10 @@ impl Transport {
                         dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
                         evidence(reference).map_err(|_| Error::Sink)?;
                     },
+                    (codex::Incoming::Notification(codex::Method::ContextCompacted), Decoded::ContextCompacted { thread, turn }) => {
+                        dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
+                        stream.note_compaction()?;
+                    },
                     (codex::Incoming::Notification(codex::Method::TurnDiff), Decoded::TurnDiff { thread, turn, evidence: reference }) => {
                         dispatch.session.check_turn(connection, &thread, &turn).map_err(|_| Error::Correlation)?;
                         evidence(reference).map_err(|_| Error::Sink)?;
@@ -444,6 +492,13 @@ impl Transport {
         review: codex::wire_v2::threads::Review, write: Option<codex::wire_v2::threads::WriteReview>,
         account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
     ) -> Result<(codex::Operation, Map<String, Value>), Error> {
+        self.prepare_thread_options(pool, now, review, write, None, account, negotiated, policy)
+    }
+    pub(crate) fn prepare_thread_options(&mut self, pool: &mut Pool, now: u64,
+        review: codex::wire_v2::threads::Review, write: Option<codex::wire_v2::threads::WriteReview>,
+        auto: Option<codex::wire_v2::auto_compact::Review>,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<(codex::Operation, Map<String, Value>), Error> {
         self.healthy()?;
         self.dispatch.check(pool, now, account, negotiated, policy)?;
         if self.thread_plan.is_some() || self.verified_thread.is_some() || self.pending().is_some()
@@ -455,6 +510,7 @@ impl Transport {
             self.dispatch.session.thread(), self.dispatch.session.native_thread(),
             worker.review.release, worker.review.native_identity, policy, now)?;
         if let Some(write) = write { plan = plan.with_write(write, now)?; }
+        if let Some(auto) = auto { plan = plan.with_auto(auto, now)?; }
         let operation = plan.operation();
         let params = plan.params()?;
         self.thread_plan = Some(plan);

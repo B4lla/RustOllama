@@ -172,6 +172,7 @@ pub(crate) struct Tracker {
     turn_notice: Option<NativeTurnRef>,
     confirmed_turn: Option<NativeTurnRef>,
     items: HashMap<Key, (Kind, Stage)>,
+    legacy_compaction_observed: bool,
 }
 impl Tracker {
     pub(crate) fn notice_thread(&mut self, key: Key) -> Result<(), Error> {
@@ -220,6 +221,19 @@ impl Tracker {
                 if self.items.get(&key) != Some(&(kind, Stage::Started)) { return Err(Error::Correlation); }
                 Ok(evidence)
             },
+        }
+    }
+    pub(crate) fn note_compaction(&mut self) -> Result<(), Error> {
+        if self.confirmed_turn.is_none() { return Err(Error::Correlation); }
+        // No ID in the legacy event; never count repeated notices as items.
+        self.legacy_compaction_observed = true;
+        Ok(())
+    }
+    pub(crate) fn compaction_observations(&self) -> super::auto_compact::Observations {
+        super::auto_compact::Observations {
+            completed_items: self.items.values().filter(|(kind, stage)|
+                *kind == Kind::ContextCompaction && *stage == Stage::Completed).count(),
+            legacy_notice_seen: self.legacy_compaction_observed,
         }
     }
     pub(crate) fn finish(&self, embedded: &[(Key, Kind)]) -> Result<(), Error> {
@@ -289,5 +303,27 @@ mod tests {
         let headers: Vec<Header> = serde_json::from_str(r#"[{"type":"agentMessage","id":"a"},{"type":"agentMessage","id":"a"}]"#).unwrap();
         assert_eq!(terminal_items(headers), Err(Error::Correlation));
         assert!(serde_json::from_str::<Header>(r#"{"type":"unknown","id":"a"}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod auto_compaction_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn legacy_notice_does_not_count_as_completed_item() {
+        let mut tracker = Tracker::default();
+        assert!(tracker.note_compaction().is_err());
+        tracker.confirm_turn(&NativeTurnRef::parse("turn").unwrap()).unwrap();
+        tracker.note_compaction().unwrap();
+        tracker.note_compaction().unwrap();
+        assert_eq!(tracker.compaction_observations().completed_items, 0);
+        let key = Key::new("compact").unwrap();
+        tracker.accept(Event::Lifecycle { key, kind: Kind::ContextCompaction, stage: Stage::Started, evidence: None }).unwrap();
+        assert_eq!(tracker.compaction_observations().completed_items, 0);
+        tracker.accept(Event::Lifecycle { key, kind: Kind::ContextCompaction, stage: Stage::Completed, evidence: None }).unwrap();
+        assert_eq!(tracker.compaction_observations().completed_items, 1);
+        assert!(tracker.compaction_observations().legacy_notice_seen);
+        tracker.finish(&[(key, Kind::ContextCompaction)]).unwrap();
     }
 }

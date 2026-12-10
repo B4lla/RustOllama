@@ -387,6 +387,71 @@ impl Process {
         }
     }
 
+    /// Explicit native-owned automatic compaction configuration at start
+    /// or resume. No global setting change; normal read-only default remains.
+    pub async fn open_thread_auto_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        review: codex::wire_v2::threads::Review, write: Option<codex::wire_v2::threads::WriteReview>,
+        auto: codex::wire_v2::auto_compact::Review,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let deadline = transport.lease().deadline_ms.min(auto.expires_ms).min(review.expires_ms)
+            .min(write.as_ref().map_or(u64::MAX, |r| r.expires_ms));
+        Self::budget(deadline, now, timeout_ms)?;
+        let (operation, params) = transport.prepare_thread_options(pool, now, review, write, Some(auto),
+            account, negotiated, policy)?;
+        // Bound both staging and actual write to the reviewed expiry.
+        let mut bytes = Vec::new();
+        let ticket = match transport.send(pool, now, operation, account, negotiated, policy, Some(params), &mut bytes) {
+            Ok(ticket) => ticket,
+            Err(e) => return Err(self.reject_dispatch(pool, transport, e.into())),
+        };
+        let now = clock();
+        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let duration = match Self::budget(deadline, now, timeout_ms) {
+            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
+        };
+        self.write_staged(pool, transport, &bytes, duration).await?;
+        self.revalidate_pinned_auth(pool, transport, clock(), decoder, host)?;
+        Ok(ticket)
+    }
+    /// Typed auto-owned turn, with fresh effective profile and identity
+    /// before both staging and physical write. No manual auto RPC loop.
+    pub async fn send_text_auto_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        text: &str, account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let expires = transport.auto_compaction().ok_or(Error::Review)?.expires_ms();
+        let deadline = transport.lease().deadline_ms.min(expires);
+        Self::budget(deadline, now, timeout_ms)?;
+        let mut bytes = Vec::new();
+        let ticket = match transport.send_auto_text(pool, now, text, account, negotiated, policy,
+            decoder, host, &mut bytes) {
+            Ok(ticket) => ticket,
+            Err(e) => return Err(self.reject_dispatch(pool, transport, e.into())),
+        };
+        let now = clock();
+        if let Err(e) = pool.revalidate(now, transport.lease(), account, negotiated, policy) {
+            return Err(self.io_failed(pool, transport, e.into()));
+        }
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        let duration = match Self::budget(deadline, now, timeout_ms) {
+            Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
+        };
+        self.write_staged(pool, transport, &bytes, duration).await?;
+        self.revalidate_pinned_auth(pool, transport, clock(), decoder, host)?;
+        Ok(ticket)
+    }
+
     /// No arbitrary thread id, provider, tier or policy override. This
     /// proof still does not replace Book::bind_native or effect review.
     pub async fn send_text_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,

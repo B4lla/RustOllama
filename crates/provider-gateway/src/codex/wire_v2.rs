@@ -8,6 +8,7 @@ pub mod threads;
 pub mod events;
 pub mod history;
 pub mod compact;
+pub mod auto_compact;
 pub mod auth;
 pub mod logout;
 pub mod auth_events;
@@ -55,6 +56,11 @@ pub trait Host {
     /// Explicit validation of backend account/routing outside wire payload.
     fn quota_identity_verified(&mut self, identity: Digest, wire_account: Option<&str>) -> bool;
     fn quota_read_evidence(&mut self) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
+    /// The thread response does not attest effective auto-compaction config.
+    /// Independently observe exact live thread, release, threshold and scope.
+    fn observe_auto_compaction(&mut self, _review: &auto_compact::Review,
+        _expected: auto_compact::Expected, _native: &NativeThreadRef, _wire_id: &str,
+        _now: u64) -> Result<auto_compact::Effective, Error> { Err(Error::Unsupported) }
     /// Explicit local history import only; return sanitized text or None to
     /// omit the item. Never send text to another provider or log it.
     fn review_history_message(&mut self, _review: &history_text::Review, _view: history_text::MessageView<'_>) -> Result<Option<String>, Error> { Err(Error::Unsupported) }
@@ -181,6 +187,7 @@ impl Decoder {
                 approvals::decode(method, line, now, host).map(Decoded::PinnedApproval)
             },
             Incoming::Notification(Method::TurnDiff) => approvals::diff(line, host),
+            Incoming::Notification(Method::ContextCompacted) => auto_compact::notice(line, host),
             Incoming::Notification(method @ (Method::ThreadStarted | Method::ThreadStatus |
                 Method::ItemStarted | Method::ItemCompleted | Method::ReasoningDelta |
                 Method::ReasoningSummaryDelta | Method::ReasoningPart)) => {

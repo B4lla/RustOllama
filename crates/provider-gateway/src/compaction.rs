@@ -50,14 +50,23 @@ impl Policy {
         }
     }
     pub fn input_limit(self,context:&Context)->Result<Option<u64>,Error>{
+        self.input_limit_for_windows(&context.maximum,&context.configured)
+    }
+    /// Model maximum and independently observed configured window, not
+    /// cumulative billing or a model catalogue estimate.
+    pub fn input_limit_for_windows(self,maximum:&Observation<u64>,configured:&Observation<u64>)->Result<Option<u64>,Error>{
         self.validate()?;
-        let (Some(max),Some(configured))=(reported(&context.maximum),reported(&context.configured)) else{return Ok(None);};
-        if max==0||configured==0||configured>max{return Err(Error::Invalid);}
+        let (Some(max),Some(configured))=(reported(maximum),reported(configured)) else{return Ok(None);};
+        if max==0||max>MAX_TOKENS||configured==0||configured>max{return Err(Error::Invalid);}
         let limit=configured.checked_sub(self.reserve_output).and_then(|n|n.checked_sub(self.reserve_tools)).filter(|n|*n>0).ok_or(Error::Limit)?;
         Ok(Some(limit))
     }
     pub fn threshold(self,context:&Context)->Result<Option<u64>,Error>{
-        let Some(limit)=self.input_limit(context)? else{return Ok(None);};
+        self.threshold_for_windows(&context.maximum,&context.configured)
+    }
+    /// The same budget/percentage semantics used by Gate and configuration.
+    pub fn threshold_for_windows(self,maximum:&Observation<u64>,configured:&Observation<u64>)->Result<Option<u64>,Error>{
+        let Some(limit)=self.input_limit_for_windows(maximum,configured)? else{return Ok(None);};
         let n=match self.mode{
             Mode::Automatic{threshold:Threshold::Absolute(n),..}=>n,
             Mode::Automatic{threshold:Threshold::Percent(p),..}=>limit*u64::from(p)/100,

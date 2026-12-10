@@ -1,6 +1,7 @@
 //! Codex-only, exclusive, manually approved native compaction of a parked
 //! process. The shared compaction Gate remains unchanged for other adapters.
-//! No automatic compaction/config changes, credentials or subscription rotation.
+//! Native-owned auto configuration lives in thread open/resume, not here.
+//! No host automatic RPC loop, credentials or subscription rotation.
 use super::{Error, Process, READ_BYTES, reuse::{self, Parked}};
 use crate::{codex, compaction as c, framing, AccountSnapshot, Negotiated};
 use crate::codex::wire_v2::{self, compact::{Wire, Progress}};
@@ -22,6 +23,19 @@ pub trait Host: wire_v2::Host {
     fn acknowledgement_evidence(&mut self, ticket: &c::Ticket) -> Result<EvidenceId, Error>;
     fn completion_review(&mut self, ticket: &c::Ticket, native_turn: &codex::NativeTurnRef)
         -> Result<FinalReview, Error>;
+}
+
+fn review_auth(pool: &Pool, lease: &Lease, parked: &Parked, now: u64,
+    decoder: &wire_v2::Decoder, host: &mut impl Host) -> Result<(), Error> {
+    let w = pool.worker(lease.worker)?;
+    if decoder.release() != w.review.release || now >= lease.deadline_ms {
+        return Err(Error::Review);
+    }
+    host.review_active_authentication(&wire_v2::auth_events::ActiveReview {
+        lease, connection: parked.session.connection(), thread: parked.session.thread(),
+        identity: w.review.native_identity, profile: w.review.profile_root, release: w.review.release,
+        policy: w.review.policy_revision, now_ms: now,
+    }).map_err(|_| Error::Review)
 }
 
 /// A separate maintenance lease must be explicitly admitted via Book.
@@ -48,6 +62,9 @@ impl Process {
             reuse::quarantine_exact(pool, &lease);
             self.closed = true;
             self.parked.take();
+            self.input.take();
+            self.output.take();
+            let _ = self.child.start_kill();
         }
         result
     }
@@ -86,6 +103,7 @@ impl Process {
             || pending.segment != parked.segment || book.native_ref(w.thread.id()) != Some(&parked.mapping) {
             return Err(Error::Review);
         }
+        review_auth(pool, lease, parked, now, decoder, host)?;
         let native = parked.session.native_thread().ok_or(Error::State)?.clone();
         let raw = host.wire_thread(&native)?;
         if host.thread(&raw)? != native { return Err(Error::Review); }
@@ -107,6 +125,10 @@ impl Process {
             .map_err(|_| Error::Review)?;
         let mut wire = Wire::new(&raw, rpc.id())?;
         let bytes = wire.request()?;
+        let now = clock();
+        if now >= deadline { return Err(Error::Timeout); }
+        pool.revalidate(now, lease, account, negotiated, policy)?;
+        review_auth(pool, lease, &parked, now, decoder, host)?;
         let input = self.input.as_mut().ok_or(Error::State)?;
         tokio::time::timeout_at(wall, async {
             input.write_all(&bytes).await?;
@@ -122,6 +144,7 @@ impl Process {
                 return Err(Error::State);
             }
             pool.revalidate(now, lease, account, negotiated, policy)?;
+            review_auth(pool, lease, &parked, now, decoder, host)?;
             let mut chunk = [0; READ_BYTES];
             let out = self.output.as_mut().ok_or(Error::State)?;
             let n = tokio::time::timeout_at(wall, out.read(&mut chunk)).await
@@ -130,6 +153,7 @@ impl Process {
             let now = clock();
             if now >= deadline { return Err(Error::Timeout); }
             pool.revalidate(now, lease, account, negotiated, policy)?;
+            review_auth(pool, lease, &parked, now, decoder, host)?;
             let mut ack = false;
             let mut cause = None;
             let result = frames.push(&chunk[..n], |line| {
@@ -156,6 +180,8 @@ impl Process {
         let final_review = host.completion_review(&ticket, &native_turn)?;
         let now = clock();
         if now >= deadline { return Err(Error::Timeout); }
+        pool.revalidate(now, lease, account, negotiated, policy)?;
+        review_auth(pool, lease, &parked, now, decoder, host)?;
         if final_review.completion.ticket != ticket
             || final_review.completion.terminal != c::Terminal::Completed
             || final_review.checkpoint.pending != pending
