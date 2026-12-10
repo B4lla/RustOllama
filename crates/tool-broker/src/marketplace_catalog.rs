@@ -90,7 +90,7 @@ fn part(s:&str)->bool{
 fn text(s:&str,max:usize)->bool{!s.trim().is_empty()&&s.len()<=max&&!s.chars().any(char::is_control)}
 /// Narrow metadata-only HTTPS grammar: no query, fragment, credentials,
 /// non-default ports or encoded path. Not DNS validation or egress authority.
-fn url(s:&str)->bool{
+pub(super) fn url(s:&str)->bool{
     if s.len()>512{return false;}
     let Some(rest)=s.strip_prefix("https://")else{return false;};
     let (host,path)=rest.split_once('/').unwrap_or((rest,""));
@@ -208,6 +208,41 @@ impl Catalog{
         }
         let next=if more{cards.last().map(|c|Cursor{scope:scope.clone(),epoch:self.epoch,revision:expected,filter,after:c.entry.key.clone()})}else{None};
         self.observed=now;Ok(Page{cards,next,total})
+    }
+    /// Apply a complete bounded Registry search and explicitly reviewed
+    /// records. Never remove unobserved versions or replace curated/imported
+    /// entries. Invalidate connections for observed stale installed versions.
+    pub fn reconcile_registry(&mut self,scope:&Scope,expected:u64,snapshot:&crate::registry_sync::Snapshot,
+        reviewed:Vec<crate::registry_sync::ReviewedRemote>,manager:&mut ConnectorManager,now:u64)->Result<u64,Error>{
+        use crate::registry_sync::Status;
+        self.check(scope,expected,now)?;
+        snapshot.check(scope,now).map_err(|_|Error::Stale)?;
+        if manager.scope()!=scope||reviewed.len()>MAX_ENTRIES{return Err(Error::Denied);}
+        let mut next_entries=self.entries.clone();let mut affected=BTreeSet::new();
+        // An observed registry version must be re-reviewed if it is
+        // changed, withdrawn, unknown, or no longer a simple endpoint.
+        // Conservatively withdraw old review of every observed version.
+        for record in snapshot.records(scope).map_err(|_|Error::Denied)?{
+            let key=Key{id:record.connector_id(),version:record.key.version.clone()};
+            if next_entries.get(&key).is_some_and(|(e,_,_)|e.source==Origin::Registry){
+                next_entries.remove(&key);
+                if self.installed.get(&key.id).is_some_and(|i|i.key==key){affected.insert(key.id.clone());}
+            }
+            if record.status!=Status::Active&&self.installed.get(&key.id).is_some_and(|i|i.key==key){affected.insert(key.id);}
+        }
+        let mut seen=BTreeSet::new();
+        for review in reviewed{
+            if review.snapshot!=snapshot.digest()||review.evidence==[0;32]||entry_digest(&review.entry)?!=review.digest
+                ||!seen.insert(review.entry.key.clone())||next_entries.contains_key(&review.entry.key){return Err(Error::Stale);}
+            let key=review.entry.key.clone();
+            next_entries.insert(key,(review.entry,review.digest,Trust::PublisherReviewed));
+        }
+        if next_entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
+        let next=self.next()?;
+        // Never extend a pre-existing catalog TTL based on a partial search.
+        let expires=if self.entries.is_empty(){snapshot.expires()}else{self.expires.min(snapshot.expires())};
+        manager.invalidate_connectors(&affected).map_err(|_|Error::Manager)?;
+        self.entries=next_entries;self.expires=expires;self.revision=next;self.observed=now;Ok(next)
     }
     pub fn installed(&self,scope:&Scope)->Result<Vec<Installed>,Error>{
         if scope!=&self.scope{return Err(Error::Denied);}Ok(self.installed.values().cloned().collect())

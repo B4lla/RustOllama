@@ -30,3 +30,7 @@ Cinco pruebas nuevas escritas, no ejecutadas. Settings adicionales, SQL staged, 
 ## F17 perfiles nombrados y reset
 
 Seis pruebas nuevas escritas, no ejecutadas. Reset selectivo con preview heredado, perfiles owner-scoped y aplicación transaccional; schema de perfiles en fragmento no numerado, sin UI/IPC ni migración activa. Ver `docs/evidence/f17-profiles-reset/closure.md`.
+
+## F17 Registry y artefactos
+
+Ocho pruebas nuevas escritas, no ejecutadas. Adaptador HTTPS opt-in y staging de bytes, sin red ejecutada ni firma real/instalador/sandbox. Ver `docs/evidence/f17-registry-artifacts/closure.md`.

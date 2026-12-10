@@ -10,6 +10,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| F17 Registry y artefactos | Búsqueda acotada, revisión y conciliación; HTTPS opt-in; staging SHA256 local | Ocho pruebas escritas; sin red ejecutada, firma/instalador/sandbox |
 | F17 perfiles y reset | CRUD por owner, revisión de aplicación a scope, reset selectivo con valores heredados | Seis pruebas escritas; schema staged, sin UI/IPC |
 | F17 settings de ejecución | 20 campos adicionales, preview heredado, mapper runtime y budgets host | Cinco pruebas escritas; sin activación del schema, sampling, UI ni scheduler |
 | F17 caché y settings avanzados | Cache SQLite TTL/generación y marks; adapter avanzado con fragmento de migración pendiente | Cinco pruebas escritas; no migración de producto ni host integrado |

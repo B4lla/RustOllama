@@ -2,6 +2,10 @@
 pub mod toolset;
 pub mod connectors;
 pub mod marketplace_catalog;
+pub mod registry_sync;
+pub mod connector_artifact;
+#[cfg(feature="registry-http-lab")]
+pub mod registry_http;
 pub mod web_policy;
 
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};

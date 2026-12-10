@@ -616,3 +616,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 perfiles y restablecimiento
 
 - D19/D140: perfiles nombrados por propietario con ID estable, revisión y aplicación explícita; cap candidato 128 registros incluyendo tombstones. Reset sólo overrides seleccionados, no defaults inventados. Integrar fragmento con backup/restore/owner lifecycle, definir mantenimiento de tombstones y conectar UI/IPC. Ver `docs/evidence/f17-profiles-reset/closure.md`.
+
+### F17 Registry y artefactos
+
+- D133/D136/D139: API pública v0.1, búsqueda acotada, TTL de snapshot candidato 24 h, review externo por versión y endpoint, no trust por listing. registry-http-lab reutiliza reqwest/tokio con TLS/net; verificar lock/advisories y TLS. Artefacto local cap 256 MiB y firma atestiguada, staging sin ejecución; falta verificador firma, journal/refcounts, ACL/sandbox, paquetes y UI. Ver `docs/evidence/f17-registry-artifacts/closure.md`.
