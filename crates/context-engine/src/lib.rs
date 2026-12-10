@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod policy;
 pub mod retrieval;
+#[cfg(feature = "image-lab")]
+pub mod image_attachments;
 pub type Hash = [u8; 32];
 pub const MAX_ITEMS: usize = 4096;
 

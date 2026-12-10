@@ -4,6 +4,10 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F09 (rama independiente): decodificación PNG/JPEG/WebP opt-in, límites explícitos, hash/scope/revisión, miniaturas lazy autorizadas y ruta multimodal local candidata; siete pruebas escritas, no ejecutadas.
+- [ ] F09 residual: CAS/ACL autenticado, revocación y retención, sandbox y cuotas reales, PDF/UTF16, OCR/captioning, FTS5/Tree-sitter, tokenizer, selector/UI y transferencia autorizada; ver `docs/evidence/f09-image-attachments/closure.md`.
+- [ ] F09 validación diferida: resolver lockfile, licencias/advisories y ejecutar pruebas de feature, corpus y límites Windows/Linux. No se declara F09 cerrada.
+
 - [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).
 - [ ] **Desarrollo residual 0.0.51:** scheduler de producto (recurrencia/TZDB/DST, revisión/ocurrencia/attempt, autorización, fencing, pausa, motivos de vencimiento, reloj/suspensión, integración con daemon, leases y productores reales), identidad OS/app y autorización IPC/ACK, procesos huérfanos y árbol, UI/tray/autostart, ACL Windows y endurecimiento de almacenamiento/TOCTOU/sidecars, cifrado/vault/CAS, inventario autenticado y rotación automática, reconciliación autenticada y limpieza de staging huérfano, integración F02–F25. El timer fijo no es un servicio residente ni una autorización de agentes. Las ventanas bloquean copias de laboratorio incluso si terminales. F00a/F00b y dependencias del plan siguen abiertas.
 - [ ] **Validación 0.0.51 diferida:** toda compilación, ejecución, SQL y pruebas; resolver lockfile/toolchain y seguir `docs/evidence/f01-maintenance-windows/closure.md`. No se declaran fases cerradas.
