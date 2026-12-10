@@ -4,6 +4,8 @@ pub mod connectors;
 pub mod marketplace_catalog;
 pub mod registry_sync;
 pub mod connector_artifact;
+#[cfg(feature="signed-package-lab")]
+pub mod signed_package;
 pub mod connector_oauth;
 pub mod oauth_discovery;
 #[cfg(feature="oauth-loopback-lab")]

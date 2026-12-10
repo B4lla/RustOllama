@@ -80,3 +80,7 @@ F17 fence remoto e invalidación de conector: tres pruebas adicionales escritas,
 ## F17 cierre MCP legacy
 
 Cinco pruebas Rust escritas, no ejecutadas. Ningún DELETE remoto realizado. Ver `docs/evidence/f17-mcp-session-close/closure.md`.
+
+## F17 firma paquetes propios
+
+Seis pruebas Rust escritas, no ejecutadas. ed25519-dalek 2.2.0 opcional pendiente de lockfile/MSRV/auditoría. Ver `docs/evidence/f17-signed-packages/closure.md`.

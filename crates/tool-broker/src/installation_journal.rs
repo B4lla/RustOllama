@@ -58,6 +58,20 @@ impl Plan{
             manifest_ref:manifest_ref.into(),permissions,review_ref:review_ref.into(),fingerprint:h.finalize().into()};
         Ok(Self{scope:scope.clone(),step,prior:head,entry})
     }
+    /// Stronger own-package path: revalidate signature trust revision and
+    /// staged bytes, bind signed permissions and evidence into journal intent.
+    /// Legacy bool-based laboratory prepare does not provide this guarantee.
+    #[cfg(feature="signed-package-lab")]
+    pub fn prepare_signed(scope:&Scope,change:&Change,head:Option<Head>,rollback:Option<Version>,
+        manifest_ref:&str,permissions:Hash,review_ref:&str,artifact:&crate::signed_package::InstalledArtifact,
+        trust:&crate::signed_package::TrustBook,now:u64,cancelled:impl FnMut()->bool)->Result<Self,Error>{
+        let entry=change.entry().ok_or(Error::Missing)?;
+        if entry.channel!=Channel::LocalStdio||artifact.manifest().permissions!=permissions{return Err(Error::Denied);}
+        artifact.verify(trust,scope,entry,now,cancelled).map_err(|_|Error::Denied)?;
+        let mut plan=Self::prepare(scope,change,head,rollback,manifest_ref,permissions,review_ref,true)?;
+        let mut h=Sha256::new();h.update(b"f17-signed-install-journal-v1");h.update(plan.step.fingerprint);h.update(artifact.evidence());
+        plan.step.fingerprint=h.finalize().into();Ok(plan)
+    }
     pub fn step(&self)->&JournalStep{&self.step}
     pub fn entry(&self)->Option<&Entry>{self.entry.as_ref()}
     pub fn prior(&self)->Option<&Head>{self.prior.as_ref()}

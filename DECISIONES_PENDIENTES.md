@@ -664,3 +664,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 cierre MCP legacy
 
 - TTL candidato 60 s. Cierre sólo de sesión observada; 404 y 405 no equivalen a revocación OAuth. Sin retry tras incertidumbre; reconciliación y coordinación de invocaciones y cierre de discovery incompleto pendientes.
+
+### F17 firma de paquetes propios
+
+- Candidato formato v1 canónico RawStdio sin scripts/args/deps; Ed25519 estricto y trust roots revisados, cap 256 claves y tombstones. Pendiente aprobar formato de distribución, procedencia de claves, rotación durable y sandbox OS. No equiparar firma a permiso de ejecución. No cambio de A2/A3.

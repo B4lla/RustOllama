@@ -1,0 +1,103 @@
+#![cfg(feature="signed-package-lab")]
+#![allow(clippy::unwrap_used,clippy::expect_used)]
+use ai_tool_broker::{Scope,Policy,Rule,Decision,Request,marketplace_catalog as c,signed_package as s,installation_journal as j};
+use ai_domain::{OwnerId,WorkspaceId,ConversationId};
+use ed25519_dalek::{SigningKey,Signer};
+use sha2::{Sha256,Digest};
+fn scope()->Scope{Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("ws").unwrap(),project:None,conversation:Some(ConversationId::parse("chat").unwrap())}}
+fn hash(b:&[u8])->[u8;32]{Sha256::digest(b).into()}
+fn ask(r:&Request)->Policy{Policy::new(vec![Rule{scope:r.scope.clone(),action:r.action,decision:Decision::Ask,fingerprint:Some(r.fingerprint)}])}
+fn manifest()->s::Manifest{s::Manifest{version:1,connector:"fixture".into(),release:"1".into(),publisher:"Publisher".into(),
+    license:"Apache-2.0".into(),artifact_sha256:hash(b"fixture"),bytes:7,platform:s::Platform::LinuxX86_64,
+    permissions:[3;32],format:s::Format::RawStdio,not_before_ms:1,expires_ms:1000}}
+fn entry(m:&s::Manifest)->c::Entry{c::Entry{key:c::Key{id:m.connector.clone(),version:m.release.clone()},publisher:m.publisher.clone(),
+    license:m.license.clone(),source:c::Origin::Curated,homepage:None,endpoint:None,channel:c::Channel::LocalStdio,risk:c::Risk::Unknown,
+    protocol:"mcp".into(),artifact_sha256:Some(m.artifact_sha256),manifest_sha256:hash(&m.encode().unwrap()),capabilities:vec![]}}
+fn key(sign:&SigningKey)->s::Key{s::Key{public:sign.verifying_key().to_bytes(),publisher:"Publisher".into(),connector:"fixture".into(),not_before_ms:1,expires_ms:1000}}
+fn update(book:&mut s::TrustBook,scope:&Scope,keys:Vec<s::Key>,revoked:Vec<[u8;32]>,now:u64){
+    let change=book.preview(scope,book.revision(),keys,revoked,now,1000,true).unwrap();
+    let p=ask(change.request());let a=p.approve(change.request(),now,1000).unwrap();
+    book.apply(change,&p,a,now,true).unwrap();
+}
+fn fixture()->(Scope,s::TrustBook,SigningKey,s::Manifest,c::Entry){
+    let scope=scope();let signing=SigningKey::from_bytes(&[7;32]);let mut trust=s::TrustBook::new(scope.clone(),[2;32]).unwrap();
+    update(&mut trust,&scope,vec![key(&signing)],vec![],2);let m=manifest();let e=entry(&m);(scope,trust,signing,m,e)
+}
+fn verify(trust:&mut s::TrustBook,scope:&Scope,k:&SigningKey,m:&s::Manifest,e:&c::Entry,now:u64)->s::Verified{
+    let sig=k.sign(&m.signing_bytes().unwrap()).to_bytes();
+    trust.verify(scope,e,&m.encode().unwrap(),key(k).id(),&sig,m.platform,now).unwrap()
+}
+#[test]
+fn real_signature_exact_manifest_and_platform(){
+    let(scope,mut trust,sign,m,e)=fixture();
+    let p=verify(&mut trust,&scope,&sign,&m,&e,3);
+    assert_eq!(p.catalog_evidence(&trust,&scope,&e,4).unwrap().trust,c::Trust::SignatureVerified);
+    let mut sig=sign.sign(&m.signing_bytes().unwrap()).to_bytes();sig[0]^=1;
+    assert_eq!(trust.verify(&scope,&e,&m.encode().unwrap(),key(&sign).id(),&sig,m.platform,4).err(),Some(s::Error::Signature));
+    let sig=sign.sign(&m.signing_bytes().unwrap()).to_bytes();
+    assert_eq!(trust.verify(&scope,&e,&m.encode().unwrap(),key(&sign).id(),&sig,s::Platform::WindowsX86_64,4).err(),Some(s::Error::Unsupported));
+    let mut changed=e.clone();changed.publisher="Imposter".into();
+    assert!(trust.verify(&scope,&changed,&m.encode().unwrap(),key(&sign).id(),&sig,m.platform,4).is_err());
+    let mut changed=m.clone();changed.permissions=[9;32];let e2=entry(&changed);
+    assert_eq!(trust.verify(&scope,&e2,&changed.encode().unwrap(),key(&sign).id(),&sig,m.platform,4).err(),Some(s::Error::Signature));
+}
+#[test]
+fn canonical_payload_rejects_duplicate_unknown_and_noncanonical(){
+    let raw=manifest().encode().unwrap();let mut extra=raw.clone();extra.push(b' ');
+    assert!(s::Manifest::parse(&extra).is_err());
+    let mut text=String::from_utf8(raw).unwrap();text.pop();text.push_str(",\"command\":\"shell\"}");
+    assert!(s::Manifest::parse(text.as_bytes()).is_err());
+    let raw=manifest().encode().unwrap();let mut text=String::from_utf8(raw).unwrap();text.pop();text.push_str(",\"version\":1}");
+    assert!(s::Manifest::parse(text.as_bytes()).is_err());
+}
+#[test]
+fn key_removal_retires_and_invalidates_verified_proof(){
+    let(scope,mut trust,sign,m,e)=fixture();let p=verify(&mut trust,&scope,&sign,&m,&e,3);
+    update(&mut trust,&scope,vec![],vec![],4);
+    assert!(p.check(&trust,&scope,&e,5).is_err());
+    assert!(trust.preview(&scope,trust.revision(),vec![key(&sign)],vec![],5,1000,true).is_err());
+    let sig=sign.sign(&m.signing_bytes().unwrap()).to_bytes();
+    assert!(trust.verify(&scope,&e,&m.encode().unwrap(),key(&sign).id(),&sig,m.platform,5).is_err());
+}
+#[test]
+fn trust_change_requires_ask_and_exact_incarnation_revision(){
+    let(scope,mut trust,sign,_,_)=fixture();
+    let a=trust.preview(&scope,1,vec![],vec![],4,1000,true).unwrap();
+    let b=trust.preview(&scope,1,vec![],vec![],4,1000,true).unwrap();
+    let p=ask(a.request());let approval=p.approve(a.request(),4,100).unwrap();
+    trust.apply(a,&p,approval,4,true).unwrap();
+    let p=ask(b.request());let approval=p.approve(b.request(),4,100).unwrap();
+    assert_eq!(trust.apply(b,&p,approval,5,true),Err(s::Error::Stale));
+    let mut weak=key(&sign);weak.public=[0;32];
+    assert!(trust.preview(&scope,2,vec![weak],vec![],5,1000,true).is_err());
+}
+#[test]
+fn signed_staging_rehash_and_journal_bind_permissions(){
+    let(scope,mut trust,sign,m,e)=fixture();let proof=verify(&mut trust,&scope,&sign,&m,&e,3);
+    let raw=c::encode(vec![e.clone()]).unwrap();let mut cat=c::Catalog::new(scope.clone(),[8;32]).unwrap();
+    let ev=proof.catalog_evidence(&trust,&scope,&e,4).unwrap();
+    let rev=cat.load(&scope,0,&raw,hash(&raw),&[ev],4,900).unwrap();
+    let change=cat.prepare(&scope,rev,c::Operation::Install,&e.key,[9;32],5).unwrap();
+    let d=tempfile::tempdir().unwrap();let root=d.path().join("store");std::fs::create_dir(&root).unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&root,std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let file=d.path().join("pkg");std::fs::write(&file,b"fixture").unwrap();
+    let plan=proof.prepare_stage(&trust,&scope,&e,&file,&root,[5;32],5,true).unwrap();
+    let p=ask(plan.request());let review=plan.approve(&p,5,100,true).unwrap();
+    let installed=plan.execute(&trust,&scope,&e,review,&p,6,||Some(7),||false).unwrap();
+    assert!(j::Plan::prepare_signed(&scope,&change,None,None,"manifest",[9;32],"review",&installed,&trust,8,||false).is_err());
+    let j=j::Plan::prepare_signed(&scope,&change,None,None,"manifest",m.permissions,"review",&installed,&trust,8,||false).unwrap();
+    assert_eq!(j.step().permissions,m.permissions);
+    let blob=std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(blob,b"tamper!").unwrap();
+    assert!(installed.verify(&trust,&scope,&e,9,||false).is_err());
+}
+#[test]
+fn signature_does_not_transfer_to_another_scope_or_incarnation(){
+    let(scope,mut trust,sign,m,e)=fixture();let p=verify(&mut trust,&scope,&sign,&m,&e,3);
+    let mut other=scope.clone();other.conversation=Some(ConversationId::parse("different").unwrap());
+    assert!(p.check(&trust,&other,&e,4).is_err());
+    let mut next=s::TrustBook::new(scope.clone(),[8;32]).unwrap();
+    update(&mut next,&scope,vec![key(&sign)],vec![],4);
+    assert!(p.check(&next,&scope,&e,5).is_err());
+    assert!(p.check(&trust,&scope,&e,1000).is_err());
+}
