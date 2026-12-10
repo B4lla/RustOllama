@@ -67,9 +67,12 @@ internal static class Program
     private static int RunWindow(string html, bool smoke, Task<int>? owner)
     {
         string profile = Directory.CreateTempSubdirectory("RustOllama.WebView2.").FullName;
-        int browserPid = 0;
-        bool rendered = false;
+        uint browserPid = 0;
+        var startup = Stopwatch.StartNew();
+        var shutdown = new Stopwatch();
+        bool rendered = false, releaseProven = false, profileRemoved = false;
         int result = 1;
+        PreviewSample? sample = null;
         try
         {
             Application.EnableVisualStyles();
@@ -87,35 +90,81 @@ internal static class Program
             using var view = new WebView2 { Dock = DockStyle.Fill, Visible = false, AllowExternalDrop = false };
             form.Controls.Add(view);
             using var watchdog = new System.Windows.Forms.Timer { Interval = 20_000 };
-            using var ownership = new System.Windows.Forms.Timer { Interval = 100 };
-            if (owner is not null)
-            {
-                ownership.Tick += (_, _) =>
-                {
-                    if (!owner.IsCompleted) return;
-                    ownership.Stop();
-                    // This pipe is a lifetime signal only, never a command channel.
-                    result = owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1;
-                    form.Close();
-                };
-                ownership.Start();
-            }
+            using var lifetime = new System.Windows.Forms.Timer { Interval = 100 };
+            bool closing = false, canExit = false, initializing = false, controllerAttempted = false;
+            bool viewReleased = false;
+            CoreWebView2Environment? liveEnvironment = null;
+            uint? exitPid = null;
+            bool normalExit = false;
             string stage = "environment";
+
+            void RequestClose(int code)
+            {
+                if (closing)
+                {
+                    if (code != 0 && result == 0) result = code;
+                    return;
+                }
+                result = code;
+                closing = true;
+                shutdown.Start();
+                watchdog.Stop();
+                lifetime.Start();
+            }
+
+            form.FormClosing += (_, e) =>
+            {
+                if (canExit) return;
+                e.Cancel = true;
+                RequestClose(rendered ? 0 : 1);
+            };
+
+            lifetime.Tick += (_, _) =>
+            {
+                if (!closing && owner?.IsCompleted == true)
+                    RequestClose(owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1);
+                if (!closing) return;
+
+                if (!initializing && !viewReleased)
+                {
+                    try
+                    {
+                        view.Dispose();
+                        viewReleased = true;
+                    }
+                    catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException)
+                    {
+                        Console.Error.WriteLine("WebView2 controller release was not confirmed.");
+                        result = 4;
+                    }
+                }
+                // A failed or interrupted controller initialization may have
+                // started a browser even when no PID was returned. Preserve
+                // the profile unless the owning environment confirms exit.
+                releaseProven = viewReleased && !initializing
+                    && (!controllerAttempted || (browserPid != 0 && exitPid == browserPid));
+                if (!releaseProven && result != 4 && shutdown.ElapsedMilliseconds < 5000) return;
+                if (!releaseProven) result = 4;
+                else if (controllerAttempted && !normalExit && result == 0) result = 1;
+                lifetime.Stop();
+                canExit = true;
+                form.Close();
+            };
+            if (owner is not null) lifetime.Start();
             watchdog.Tick += (_, _) =>
             {
-                watchdog.Stop();
                 Console.Error.WriteLine($"WebView2 timed out during {stage}.");
-                form.Close();
+                RequestClose(1);
             };
             form.Shown += async (_, _) =>
             {
                 if (owner?.IsCompleted == true)
                 {
-                    result = owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1;
-                    form.Close();
+                    RequestClose(owner.IsCompletedSuccessfully && owner.Result == -1 ? 0 : 1);
                     return;
                 }
                 watchdog.Start();
+                initializing = true;
                 try
                 {
                     var scheme = new CoreWebView2CustomSchemeRegistration(PreviewScheme) {
@@ -126,17 +175,26 @@ internal static class Program
                         allowSingleSignOnUsingOSPrimaryAccount: false,
                         customSchemeRegistrations: new List<CoreWebView2CustomSchemeRegistration> { scheme });
                     var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile, options: envOptions);
-                    if (form.IsDisposed) return;
+                    if (form.IsDisposed || closing) return;
                     if (!Path.TrimEndingDirectorySeparator(Path.GetFullPath(env.UserDataFolder))
                         .Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(profile)), StringComparison.OrdinalIgnoreCase))
                         throw new InvalidOperationException("Effective profile root differs.");
+                    liveEnvironment = env;
+                    env.BrowserProcessExited += (_, e) =>
+                    {
+                        exitPid = checked((uint)e.BrowserProcessId);
+                        normalExit = e.BrowserProcessExitKind == CoreWebView2BrowserProcessExitKind.Normal;
+                        if (!closing) RequestClose(1);
+                    };
                     var options = env.CreateCoreWebView2ControllerOptions();
                     options.IsInPrivateModeEnabled = true;
                     stage = "controller";
+                    controllerAttempted = true;
                     await view.EnsureCoreWebView2Async(env, options);
                     if (form.IsDisposed) return;
                     var core = view.CoreWebView2 ?? throw new InvalidOperationException("Missing WebView2.");
-                    browserPid = checked((int)core.BrowserProcessId);
+                    browserPid = checked((uint)core.BrowserProcessId);
+                    if (closing) return;
                     if (!core.Profile.IsInPrivateModeEnabled)
                         throw new InvalidOperationException("InPrivate profile not granted.");
 
@@ -168,20 +226,20 @@ internal static class Program
                     };
                     core.NavigationCompleted += (_, e) =>
                     {
-                        if (permittedId != e.NavigationId) return;
+                        if (closing || permittedId != e.NavigationId) return;
                         watchdog.Stop();
                         rendered = e.IsSuccess && served && core.Source == PreviewUrl;
-                        if (rendered && smoke && owner is not null)
-                            Console.WriteLine("READY: owned WebView2 source rendered");
-                        if (rendered && !smoke)
+                        if (rendered && smoke)
                         {
-                            view.Visible = true;
-                            result = 0;
+                            sample = PreviewSample.Capture(env, browserPid, startup.ElapsedMilliseconds);
+                            if (owner is not null) Console.WriteLine("READY: owned WebView2 source rendered");
+                            else RequestClose(0);
                         }
-                        else if (!(smoke && rendered && owner is not null))
+                        else if (rendered) view.Visible = true;
+                        else
                         {
-                            if (!rendered) Console.Error.WriteLine($"WebView2 local navigation did not complete: {e.WebErrorStatus}.");
-                            form.Close();
+                            Console.Error.WriteLine($"WebView2 local navigation did not complete: {e.WebErrorStatus}.");
+                            RequestClose(1);
                         }
                     };
                     view.Visible = true;
@@ -192,23 +250,30 @@ internal static class Program
                     // Event callbacks must not fall through to a partially
                     // configured renderer or expose native exception paths.
                     Console.Error.WriteLine($"WebView2 failed during {stage}: {error.GetType().Name}.");
-                    if (!form.IsDisposed) form.Close();
+                    if (!form.IsDisposed) RequestClose(1);
                 }
+                finally { initializing = false; }
             };
             Application.Run(form);
-            if (smoke && owner is null && rendered) result = 0;
-            if (smoke && !rendered) result = 1;
+            GC.KeepAlive(liveEnvironment);
+            if (smoke && !rendered && result == 0) result = 1;
         }
         finally
         {
-            if (!TidyProfile(profile, browserPid))
+            profileRemoved = releaseProven && TidyProfile(profile);
+            if (!profileRemoved)
             {
                 Console.Error.WriteLine("Temporary WebView2 profile cleanup was not confirmed.");
                 result = 4;
             }
+            shutdown.Stop();
         }
 
-        if (result == 0 && smoke) Console.WriteLine("PASS: one in-memory WebView2 navigation with restrictive settings");
+        if (result == 0 && smoke && sample is not null)
+        {
+            Console.WriteLine("METRICS: " + sample.ToJson(shutdown.ElapsedMilliseconds, profileRemoved));
+            Console.WriteLine("PASS: one in-memory WebView2 navigation with restrictive settings");
+        }
         else if (result == 1) Console.Error.WriteLine("The restricted WebView2 view could not be opened.");
         return result;
     }
@@ -236,18 +301,8 @@ internal static class Program
 
     }
 
-    private static bool TidyProfile(string root, int pid)
+    private static bool TidyProfile(string root)
     {
-        if (pid > 0)
-        {
-            try
-            {
-                using var process = Process.GetProcessById(pid);
-                _ = process.WaitForExit(1800);
-            }
-            catch (Exception e) when (e is ArgumentException or InvalidOperationException
-                or System.ComponentModel.Win32Exception) { }
-        }
         for (int i = 0; i < 8; i++)
         {
             try

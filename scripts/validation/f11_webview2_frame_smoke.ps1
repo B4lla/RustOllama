@@ -40,8 +40,27 @@ try {
     if ($runtimeExit -eq 5) { Write-Output 'SKIP: WebView2 runtime is not preinstalled; frame verification passed.' }
     elseif ($runtimeExit -ne 0) { throw "No se pudo comprobar el runtime WebView2: $runtimeExit" }
     else {
-        $frame | & $hostPath --render-smoke
+        $result = @($frame | & $hostPath --render-smoke)
         if ($LASTEXITCODE -ne 0) { throw "Falló el render y cierre del WebView2: $LASTEXITCODE" }
+        $measurements = @($result | Where-Object { $_ -clike 'METRICS: *' })
+        if ($measurements.Count -ne 1) { throw 'Falta una medición de ciclo de vida exacta.' }
+        $sample = $measurements[0].Substring(9) | ConvertFrom-Json -AsHashtable
+        if ($sample.schema -ne 1 -or $sample.runtime_exit_confirmed -ne $true -or
+            $sample.profile_removed -ne $true -or $sample.browser_observed -ne $true -or
+            $sample.ready_ms -lt 1 -or $sample.close_ms -lt 1 -or
+            $sample.host_private_bytes -le 0 -or $sample.host_cpu_ms -lt 0 -or
+            $sample.runtime_reported -lt 1 -or $sample.runtime_measured -lt 0 -or
+            $sample.runtime_measured -gt $sample.runtime_reported) {
+            throw 'El runtime no acreditó su identidad, salida, medida o perfil.'
+        }
+        if ($sample.runtime_measured -eq $sample.runtime_reported) {
+            if ($sample.runtime_private_bytes -le 0 -or $null -eq $sample.runtime_cpu_ms -or $sample.runtime_cpu_ms -lt 0) {
+                throw 'No hay métricas válidas del conjunto medido.'
+            }
+        } elseif ($null -ne $sample.runtime_private_bytes -or $null -ne $sample.runtime_cpu_ms) {
+            throw 'Una medición parcial no puede presentarse como total.'
+        }
+        $result | Write-Output
     }
 } finally {
     foreach ($name in @('source.html','bundle.json')) {

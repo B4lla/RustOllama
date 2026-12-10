@@ -66,3 +66,10 @@ relee archivos borrados y rechaza rutas adicionales y pestañas cerradas.
 CI Windows ejecuta la carga real de WebView2 desde los controles nativos,
 rechaza un SHA incorrecto, comprueba un solo hijo y exige salida limpia al
 cerrar la tubería. No incluye revisión visual ni egress OS.
+
+## F11 — cierre y coste del visor WebView2
+
+La prueba Windows comprueba que la vista identifica el navegador asociado,
+confirma la salida del runtime antes de validar el borrado y distingue
+una medición parcial de una completa. Ubuntu no ejecuta WebView2. El
+registro de CI no mide reposo, carga pesada, Crashpad ni egress OS.

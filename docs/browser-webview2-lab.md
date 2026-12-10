@@ -81,3 +81,25 @@ Prueba automatizada sobre un lote sintético (requiere WebView2 instalado):
   transformación inerte y el rechazo de un campo inesperado. Con Runtime
   preinstalado, también verifica carga y cierre de la vista. No sustituye una
   revisión visual local ni prueba permisos de navegador de producción.
+
+## Medir arranque, cierre y recursos del laboratorio
+
+```powershell
+.\scripts\validation\f11_webview2_frame_smoke.ps1 -HostExe $preview
+```
+
+El fixture reporta una línea `METRICS:` JSON v1 sin rutas, PID ni fuente.
+`ready_ms` mide desde el arranque del controlador de ventana hasta que carga
+la vista (excluye inicio del proceso y validación del frame). `close_ms`
+incluye el cierre normal confirmado y el borrado del perfil. El host no
+borra el perfil si se agota el plazo sin confirmar el fin del runtime
+(código 4). Un cierre anormal confirmado se distingue del éxito.
+
+El consumo se mide una vez, al quedar lista la vista: bytes privados
+comprometidos y tiempo de CPU acumulado en milisegundos, separados entre
+host y procesos reportados por el SDK. No son RAM residente ni porcentaje
+de CPU en reposo. Si falta un proceso de la muestra, la suma es `null`.
+[GetProcessInfos y BrowserProcessExited](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model)
+describen el alcance de procesos de un perfil; no se mide Crashpad ni se
+afirma contención OS de todo el árbol. No se guarda telemetría ni se envía
+fuera del fixture. Un resultado de CI no representa el consumo en tu PC.
