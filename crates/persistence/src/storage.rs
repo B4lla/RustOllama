@@ -627,9 +627,14 @@ impl Instance {
         pool.close().await;
         result
     }
-    /// UNENCRYPTED laboratory snapshot for non-sensitive fixtures only. Not the A4 backup service.
-    /// Standalone consistent SQLite snapshot, not a copy of the live main file.
+    /// Unencrypted SQLite snapshot for non-sensitive fixtures only.
     pub async fn backup(&self, destination: &Path) -> Result<()> {
+        self.export_fixture_snapshot(destination).await.map(|_| ())
+    }
+
+    /// Export a validated, standalone fixture and return the exact published bytes'
+    /// receipt. This does not bypass the fixture guard or approve product backup.
+    pub async fn export_fixture_snapshot(&self, destination: &Path) -> Result<FixtureSnapshotReceipt> {
         if crate::physical_cas::cas_layout_present(&self.directory)? { return Err(StoreError::HistorySnapshotBlocked); }
         // Even if the DB is temporarily missing, do not allow reserved names
         // in the instance directory as backup destinations.
@@ -640,7 +645,10 @@ impl Instance {
         // Use the same nonblocking lease in the destination directory: a
         // restore or another cooperating writer cannot race publication.
         let _destination_lease = lease(parent)?;
-        prepare_snapshot(&self.pool, destination, false).await?.publish(destination)
+        let prepared = prepare_snapshot(&self.pool, destination, false).await?;
+        let receipt = receipt_from_seal(prepared.schema, &seal_source(prepared.temporary.as_ref())?);
+        prepared.publish(destination)?;
+        Ok(receipt)
     }
     pub async fn close(self) { self.pool.close().await; }
 }
@@ -669,7 +677,50 @@ async fn fixture_snapshot_guard(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// An integrity comparison for trusted local test fixtures. Not authentication,
+/// encryption, permission to copy user data, or proof of provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixtureSnapshotReceipt {
+    pub schema: i64,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+fn receipt_from_seal(schema: i64, seal: &SourceSeal) -> FixtureSnapshotReceipt {
+    FixtureSnapshotReceipt { schema, bytes: seal.stamp.len, sha256: seal.digest }
+}
+
+fn trusted_fixture_source_lease(source: &Path) -> Result<Lease> {
+    let parent = source.parent().ok_or(StoreError::UnsafePath)?;
+    let source_lease = lease(parent)?;
+    if crate::physical_cas::cas_layout_present(parent)? {
+        return Err(StoreError::HistorySnapshotBlocked);
+    }
+    if !regular_if_exists(source)? {
+        return Err(StoreError::MissingDatabase);
+    }
+    Ok(source_lease)
+}
+
+/// Review a trusted standalone fixture under its directory lease, without
+/// altering its SQLite content or creating a restore destination.
+pub async fn review_fixture_snapshot(source: &Path) -> Result<FixtureSnapshotReceipt> {
+    let _source_lease = trusted_fixture_source_lease(source)?;
+    let seal = seal_source(source)?;
+    let pool = connect(source, true).await?;
+    let result = async {
+        fixture_snapshot_guard(&pool).await?;
+        integrity(&pool).await?;
+        schema_version(&pool).await
+    }.await;
+    pool.close().await;
+    let schema = result?;
+    verify_source(source, &seal)?;
+    Ok(receipt_from_seal(schema, &seal))
+}
+
 struct PreparedSnapshot {
+    schema: i64,
     // Drop the temporary file before its owned directory on error.
     temporary: tempfile::TempPath,
     _staging: tempfile::TempDir,
@@ -750,10 +801,10 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
     let result = async {
         fixture_snapshot_guard(&check).await?;
         integrity(&check).await?;
-        Ok::<(), StoreError>(())
+        schema_version(&check).await
     }.await;
     check.close().await;
-    result?;
+    let schema = result?;
     // All SQLite pools are closed before publication. A surviving companion
     // or unknown file means the copy is not proven standalone.
     require_no_companions(path)?;
@@ -763,12 +814,26 @@ async fn prepare_snapshot(pool: &SqlitePool, destination: &Path, revoke_grants: 
     }
     if !regular_if_exists(path)? { return Err(StoreError::Integrity); }
     OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
-    Ok(PreparedSnapshot { temporary, _staging: staging })
+    Ok(PreparedSnapshot { schema, temporary, _staging: staging })
 }
 
 /// Restore only into an empty, private, leased directory; never replace a DB.
 /// Source must be a trusted standalone snapshot; no untrusted import API.
 pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
+    restore_fixture(source, dir, None).await
+}
+
+/// As for restore_new, with an explicit receipt and a dedicated target directory.
+/// A mismatch never publishes a candidate or changes the original fixture.
+pub async fn restore_reviewed_fixture(
+    source: &Path, dir: &Path, expected: FixtureSnapshotReceipt,
+) -> Result<()> {
+    restore_fixture(source, dir, Some(expected)).await
+}
+
+async fn restore_fixture(
+    source: &Path, dir: &Path, expected: Option<FixtureSnapshotReceipt>,
+) -> Result<()> {
     let _lease = lease(dir)?;
     ensure_new_db(dir)?;
     if crate::physical_cas::cas_layout_present(dir)? { return Err(StoreError::HistorySnapshotBlocked); }
@@ -777,13 +842,26 @@ pub async fn restore_new(source: &Path, dir: &Path) -> Result<()> {
     if fs::canonicalize(source_parent)? == fs::canonicalize(dir)? {
         return Err(StoreError::UnsafePath);
     }
-    let _source_lease = lease(source_parent)?;
-    if crate::physical_cas::cas_layout_present(source_parent)? { return Err(StoreError::HistorySnapshotBlocked); }
-    if !regular_if_exists(source)? { return Err(StoreError::MissingDatabase); }
+    if expected.is_some() {
+        for entry in fs::read_dir(dir)? {
+            if entry?.file_name() != "instance.lock" {
+                return Err(StoreError::UnsafePath);
+            }
+        }
+    }
+    let _source_lease = trusted_fixture_source_lease(source)?;
     let seal = seal_source(source)?;
+    if expected.is_some_and(|receipt| receipt.bytes != seal.stamp.len || receipt.sha256 != seal.digest) {
+        return Err(StoreError::SnapshotReceiptMismatch);
+    }
     let source_pool = connect(source, true).await?;
     let destination = dir.join(DATABASE);
     let result = async {
+        if let Some(expected) = expected {
+            if schema_version(&source_pool).await? != expected.schema {
+                return Err(StoreError::SnapshotReceiptMismatch);
+            }
+        }
         integrity(&source_pool).await?;
         prepare_snapshot(&source_pool, &destination, true).await
     }.await;

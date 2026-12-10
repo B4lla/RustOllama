@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: copias revisadas y reinicio
+
+Casos: exportación, revisión y restauración de la misma copia, recibo erróneo sin publicación, destino con otro archivo, conservación del origen y cuarentena. La prueba con procesos reales comprueba el historial y la configuración después del reinicio. [Comandos y límites](docs/adr/095-reviewed-fixture-snapshots.md).
+
 ## PR-01: modelos instalados y referencias a archivos
 
 Pruebas con pesos GGUF sintéticos, adjuntos reales y un manifiesto gestionado. Comprueban paginación, reopen, exclusión de modelos sin pesos vinculados, rechazo de ámbito ajeno, revocación y rechazo de raíz o revisión distinta. El smoke Linux mira sólo metadatos. [Reproducción](docs/adr/094-persisted-model-and-file-inventory.md).

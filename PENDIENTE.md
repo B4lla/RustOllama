@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] PR-01: exportación y restauración revisada de fixtures, y recuperación del estado persistente tras matar el daemon. [ADR-095](docs/adr/095-reviewed-fixture-snapshots.md).
+- [ ] Copias de datos reales: definir cifrado y claves, incluir SQLite y CAS con un inventario consistente y reconciliar supresiones antes de habilitar una restauración operativa.
+
 - [x] PR-01: inventarios paginados de modelos, adjuntos y manifiestos, aislados por propietario y ámbito; conservación de referencias tras reabrir. [ADR-094](docs/adr/094-persisted-model-and-file-inventory.md).
 
 - [x] PR-01: guardar tema e idioma de forma atómica y recuperar su valor efectivo con fuente y herencia, global o por proyecto. [ADR-093](docs/adr/093-owner-preference-snapshots.md).

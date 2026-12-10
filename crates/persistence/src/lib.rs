@@ -124,7 +124,7 @@ pub use test_lifecycle::{TestAttemptDraft,TestAttemptKey,TestStop,TestStopEviden
 pub use test_metadata::{TestOs,TestArch,TestProfileDraft,TestProfileRecord,TestJobDraft,TestJobState,TestJobRecord,TestJobPage,TestResultRecord,TestRecovery};
 pub use run_sessions::RunSessionRef;
 pub use settings::{Language, PortablePreferences, Scope, Setting, SettingKey, Theme};
-pub use storage::{CURRENT_SCHEMA_VERSION, Instance, StartupState, Status, restore_new};
+pub use storage::{CURRENT_SCHEMA_VERSION, FixtureSnapshotReceipt, Instance, StartupState, Status, restore_new, restore_reviewed_fixture, review_fixture_snapshot};
 
 use std::{error::Error, fmt, io};
 
@@ -175,6 +175,7 @@ pub enum StoreError {
     HistorySnapshotBlocked,
     BackupInventoryUnavailable,
     SourceChanged,
+    SnapshotReceiptMismatch,
     PublicationDurabilityUnknown(io::Error),
     RestoreAuditUnavailable,
     JobCheckFailed,
@@ -204,6 +205,7 @@ impl fmt::Display for StoreError {
             Self::InvalidSessionPage => f.write_str("invalid session page limit"),
             Self::InvalidHistory => f.write_str("invalid history input or page limit"),
             Self::RestoreAuditUnavailable => f.write_str("restore metadata audit unavailable or incomplete"),
+            Self::SnapshotReceiptMismatch => f.write_str("snapshot receipt mismatch; candidate not published"),
             Self::SourceChanged => f.write_str("restore source changed; candidate not published"),
             Self::PublicationDurabilityUnknown(_) => f.write_str("file published; directory sync failed, durability unknown; inspect before retry"),
             Self::BackupInventoryUnavailable => f.write_str("backup schema inventory unavailable or unrecognized"),
