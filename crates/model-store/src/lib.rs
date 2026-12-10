@@ -6,6 +6,7 @@ pub mod download;
 pub mod storage;
 pub mod gc_marks;
 pub mod volume_quota;
+pub mod versioned_tags;
 #[cfg(feature="download-http-lab")]
 pub mod download_http;
 
@@ -265,8 +266,7 @@ impl Store {
         publish(temp, &path)
     }
     pub fn resolve_tag(&self, tag: &str) -> Result<String> {
-        let bytes = read_record(&self.tag_path(tag)?)?;
-        let id = String::from_utf8(bytes).map_err(|_| Error::InvalidId)?;
+        let id = versioned_tags::resolve(self, tag)?;
         self.inspect(&id)?;
         Ok(id)
     }

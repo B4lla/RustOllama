@@ -676,3 +676,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F03/F17 cuota de volumen
 
 - Candidato headroom metadata 256 KiB por operación, margen OS y límite lógico configurables; validar cuota física, identidad estable de volumen y reservas compartidas antes de producción. No considerar longitudes de archivos como bloques físicos.
+
+### F03/F17 tags versionados
+
+- Candidatos historial máximo 64 revisiones, review 5 min y retirada terminal; no descartar history refs automáticamente. Integrar CAS general, owner lifecycle y leases antes de producción.

@@ -96,6 +96,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
 | F03/F17 mark/sweep modelos | Journal de marcas, gracia 24 h, preview y revalidación | Cinco pruebas escritas; sin unlink ni autoridad runtime |
+| F03/F17 etiquetas versionadas | Adopción legacy, actualización, rollback y retirada con refs históricas | Cuatro pruebas escritas; sin GC destructivo ni autoridad durable |
 | F03/F17 cuota de modelos | Admisión lógica por volumen, margen libre real y revalidación descarga | Seis pruebas escritas; sin cuota física ni daemon |
 | Sync distribuido / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |

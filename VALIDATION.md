@@ -94,3 +94,7 @@ Cinco pruebas Rust escritas, no ejecutadas. Sin GC destructivo. Ver `docs/eviden
 ## F03/F17 cuota de modelos
 
 Seis pruebas Rust escritas, no ejecutadas; sin cuota física OS, shared reservations ni descarga real. Ver `docs/evidence/f17-volume-quota/closure.md`.
+
+## F03/F17 etiquetas versionadas
+
+Cuatro pruebas Rust escritas, no ejecutadas. Sin GC destructivo ni integración CAS autoritativo. Ver `docs/evidence/f17-versioned-tags/closure.md`.

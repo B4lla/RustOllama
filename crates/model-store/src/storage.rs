@@ -39,7 +39,7 @@ impl Store{
     /// every blob hash unless audit_blobs is explicitly requested.
     pub fn storage_inventory(&self,max:usize,mut cancelled:impl FnMut()->bool)->Result<Inventory>{
         if !(1..=MAX_ITEMS).contains(&max){return Err(Error::Limit);}
-        let mut count=0;let mut blobs=BTreeMap::new();let mut manifests=BTreeMap::new();
+        let mut count=0;let mut blobs=BTreeMap::new();let mut manifests=BTreeMap::new();let mut tag_digests=BTreeMap::new();let mut tag_refs=0usize;
         let mut u=Usage{committed:0,manifest_bytes:0,tag_bytes:0,staging_bytes:0,download_bytes:0,download_reserved:0,available:0};
         walk(&self.root.join("blobs"),&mut count,max,&mut cancelled,|_,id,n|{
             super::require_id(id)?;add(&mut u.committed,n)?;
@@ -53,8 +53,11 @@ impl Store{
         })?;
         walk(&self.root.join("tags"),&mut count,max,&mut cancelled,|_,name,n|{
             let tag=name.strip_prefix("tag-").ok_or(Error::InvalidTag)?;
-            let id=self.resolve_tag(tag)?;
-            manifests.get_mut(&id).ok_or(Error::Integrity)?.tags.push(tag.into());add(&mut u.tag_bytes,n)
+            let(refs,digest)=super::versioned_tags::references(self,tag)?;
+            tag_refs=tag_refs.checked_add(refs.len()).ok_or(Error::Limit)?;
+            if tag_refs>max{return Err(Error::Limit);}
+            for(id,label)in refs{manifests.get_mut(&id).ok_or(Error::Integrity)?.tags.push(label);}
+            tag_digests.insert(tag.to_owned(),digest);add(&mut u.tag_bytes,n)
         })?;
         walk(&self.root.join("staging"),&mut count,max,&mut cancelled,|_,_,n|add(&mut u.staging_bytes,n))?;
         let root=self.root.join("downloads");
@@ -79,7 +82,8 @@ impl Store{
         for b in blobs.values_mut(){b.manifests.sort();}
         for m in manifests.values_mut(){m.tags.sort();}
         u.available=fs2::available_space(&self.root)?;
-        let mut h=Sha256::new();h.update(b"f17-storage-inventory-v1");
+        let mut h=Sha256::new();h.update(b"f17-storage-inventory-v2");
+        for(tag,digest)in tag_digests{field(&mut h,tag.as_bytes());h.update(digest);}
         for b in blobs.values(){field(&mut h,b.id.as_bytes());h.update(b.bytes.to_le_bytes());}
         for m in manifests.values(){field(&mut h,m.id.as_bytes());field(&mut h,m.blob.as_bytes());for t in &m.tags{field(&mut h,t.as_bytes());}h.update([0]);}
         for n in [u.committed,u.manifest_bytes,u.tag_bytes,u.staging_bytes,u.download_bytes,u.download_reserved]{h.update(n.to_le_bytes());}

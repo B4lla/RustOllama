@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03/F17 D28 tags versionados con adopción legacy, preview, update/rollback/retirada terminal, protección de historia en inventario; cuatro pruebas escritas no ejecutadas. Sin borrado físico ni CAS autoritativo PR #1. Ver `docs/evidence/f17-versioned-tags/closure.md`.
+
 - [x] F03/F17 D28/D30 admisión conservadora por volumen, reserva de partial/copia staging, margen OS, checks antes de import/descarga/resume/append/install; seis pruebas escritas, no ejecutadas. Sin cuota de bloques físicos ni shared reservations, settings persistente o host. Ver `docs/evidence/f17-volume-quota/closure.md`.
 
 - [x] F03/F17 D28 journal mark de orphan blobs con CAS, persistencia, gracia 24 h, reset cobertura/pin y dry-run sweep revalidable; cinco pruebas escritas, no ejecutadas. Sin unlink ni leases runtime/autoridad durable; ver `docs/evidence/f17-model-gc/closure.md`.
