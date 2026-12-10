@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a bandeja nativa de notificaciones por ventana: severidades, contador, 32 entradas, coalescencia, paginación/filtros, lectura y limpieza revisionadas; productores locales tipados, resultados inciertos y sin payload sensible. 6 tests escritos, no ejecutados.
+- [ ] **Residual notificaciones:** conexión a eventos reales de producto, persistencia/retención, bandeja OS y aceptación de ambos toolkits; no sustituye errores inline ni auditoría.
+
 - [x] F00a/F04 vista de código real .rs opt-in: léxico Rust, spans de selección/búsqueda, pliegues revisionados y por lote, navegación física con salto de páginas ocultas, revelado del cursor y fallback escapado. 5 tests escritos, no ejecutados.
 - [x] F00a/F04 vista léxica multilenguaje opt-in: Python, JSON, TOML y SQL además de Rust; detección por extensión, conservación al editar, plegado JSON, fallback acotado y controles localizados. 7 tests escritos, no ejecutados.
 - [x] F00a/F04 vista léxica JS/TS opt-in: extensiones JS/TS, palabras reservadas/contextuales, comentarios, números, cadenas y templates anidados opacos, pliegues de llaves/arrays seguros y aviso localizado de proyección limitada. 7 tests escritos, 1 ampliado, no ejecutados.

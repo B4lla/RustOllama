@@ -939,6 +939,23 @@ impl Render for Shell {
             .child(control("new-window", locale.text(Text::NewWindow), Action::NewWindow, true, false, palette, cx))
             .child(control("close-window",locale.text(Text::CloseWindow),Action::RequestClose(CloseScope::Window),true,false,palette,cx))
             .child(self.model.window_notice());
+        let mut notice_controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for spec in self.model.notification_controls(){
+            notice_controls=notice_controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
+        }
+        let mut notification_view=div().flex().flex_col().gap(px(SPACE_SMALL))
+            .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).child(self.model.notification_summary()).child(notice_controls));
+        if self.model.notifications_visible(){
+            let rows=self.model.notification_rows();
+            notification_view=notification_view.child(locale.text(Text::NoticeLocalOnly));
+            if rows.is_empty(){notification_view=notification_view.child(locale.text(Text::NoticeEmpty));}
+            for row in rows{
+                let spec=row.control;
+                notification_view=notification_view.child(div().flex().flex_wrap().gap(px(SPACE_SMALL))
+                    .child(div().text_color(rgb(if row.read{palette.muted}else{row.severity.foreground(palette)})).child(row.text))
+                    .child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx)));
+            }
+        }
         let mut close_review = div().flex().flex_col().gap(px(SPACE_SMALL));
         if self.model.close_review_scope().is_some() {
             let mut controls=div().flex().flex_wrap().gap(px(SPACE_SMALL));
@@ -1032,7 +1049,7 @@ impl Render for Shell {
                 if event.pressed_button != Some(MouseButton::Left) { this.model.pointer_end(); }
             }))
             .child(div().p(px(PADDING)).border_b_1().border_color(rgb(palette.border))
-                .child(locale.text(Text::GpuiTitle)).child(settings).child(layout_tools).child(close_review))
+                .child(locale.text(Text::GpuiTitle)).child(settings).child(notification_view).child(layout_tools).child(close_review))
             .child(workspace)
             .child(div().p(px(SPACE)).border_t_1().border_color(rgb(palette.border))
                 .child(if panel == Panel::Terminal { locale.text(Text::TerminalOnly) } else { locale.text(Text::Offline) }))

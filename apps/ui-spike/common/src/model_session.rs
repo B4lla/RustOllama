@@ -42,6 +42,7 @@ impl Model {
                     Err(_) => Text::SessionFailed,
                 }
             };
+        self.notify(self.display.panel,notifications::Kind::Session(self.session_status));
         self.settings.clear_checkpoints();
         self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
         true
@@ -101,6 +102,7 @@ impl Model {
             _ => 0,
         };
         self.session_status = if partial { Text::SessionPartial } else { Text::SessionRestored };
+        if partial{self.notify(panel,notifications::Kind::Session(Text::SessionPartial));}
         self.update_display(panel, start, false);
         Ok(())
     }

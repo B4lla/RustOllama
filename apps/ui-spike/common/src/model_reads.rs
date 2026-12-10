@@ -31,7 +31,13 @@ impl Model {
         }
         true
     }
-    pub fn complete_read(&mut self, mut result: ReadCompletion) -> bool {
+    pub fn complete_read(&mut self, result:ReadCompletion)->bool{
+        let before=self.failed_pages();
+        let accepted=self.complete_read_inner(result);
+        if accepted{self.observe_failed_pages(before);}
+        accepted
+    }
+    fn complete_read_inner(&mut self, mut result: ReadCompletion) -> bool {
         if !self.reads.complete(&result) { return false; }
         if let Some((key, outcome)) = result.history.take() { return self.complete_history(key, outcome); }
         if let ReadStore::Source(work, index) = &result.store {
@@ -61,7 +67,12 @@ impl Model {
         true
     }
     /// Allows the native adapter to recover if spawning a worker fails.
-    pub fn read_start_failed(&mut self, generation: u64) -> bool {
+    pub fn read_start_failed(&mut self,generation:u64)->bool{
+        let accepted=self.read_start_failed_inner(generation);
+        if accepted{self.notify(self.display.panel,notifications::Kind::WorkerFailed);}
+        accepted
+    }
+    fn read_start_failed_inner(&mut self, generation: u64) -> bool {
         if !self.reads.finish(generation) { return false; }
         if let Some(key) = self.history_pending.take() {
             match key {

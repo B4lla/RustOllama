@@ -126,6 +126,12 @@ impl DiagnosticQueue {
         let _ = self.advance();
         true
     }
+    pub(crate) fn failed(&self)->bool{
+        use crate::diagnostic_view::{DiagnosticSnapshot,Observation};
+        self.phase==Phase::WorkerFailed||matches!(self.snapshot,
+            Some(DiagnosticSnapshot::Observed{storage:Observation::Failed(_),..})|
+            Some(DiagnosticSnapshot::Observed{owner:Observation::Failed(_),..}))
+    }
     pub(crate) fn lines(&self, locale: Locale) -> Vec<String> {
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines(locale); }

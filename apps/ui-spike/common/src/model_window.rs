@@ -179,6 +179,6 @@ impl Model {
         }
         true
     }
-    pub fn report_window_failure(&mut self) { self.window_notice = Some(Text::WindowFailed); }
+    pub fn report_window_failure(&mut self) { self.window_notice = Some(Text::WindowFailed);self.notify(self.display.panel,notifications::Kind::WindowFailed); }
     pub fn clear_window_notice(&mut self) { self.window_notice = None; }
 }

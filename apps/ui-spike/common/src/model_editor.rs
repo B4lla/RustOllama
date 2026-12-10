@@ -328,7 +328,7 @@ impl Model {
         self.composition_cancel();
         match self.apply_keyboard(token, key) {
             Ok(handled) => { self.notice = None; handled }
-            Err(error) => { self.notice = Some(Notice::EditRejected(error)); true }
+            Err(error) => { self.set_notice(Notice::EditRejected(error)); true }
         }
     }
     pub(super) fn apply_keyboard(&mut self, token: SourceToken, key: Key<'_>) -> Result<bool, EditError> {
@@ -466,7 +466,7 @@ impl Model {
         let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
         match tab.apply_replacement(token,all){
             Ok(line)=>{self.notice=None;self.update_display(Panel::Source,(line-1)/PAGE_SIZE*PAGE_SIZE,false);true}
-            Err(error)=>{self.notice=Some(Notice::EditRejected(error));true}
+            Err(error)=>{self.set_notice(Notice::EditRejected(error));true}
         }
     }
     pub fn conflict_token(&self)->Option<ConflictToken>{

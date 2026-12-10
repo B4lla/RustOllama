@@ -332,6 +332,7 @@ impl GitCapture {
         self.rebuild(locale);
         true
     }
+    pub(crate) fn failed(&self)->bool{self.active&&self.failure.is_some_and(|f|f!=Failure::Cancelled)}
     pub(crate) fn start_failed(&mut self, revision: u64, locale: Locale) -> bool {
         self.complete(GitCaptureCompletion { revision, result:Err(Failure::Worker) }, locale)
     }

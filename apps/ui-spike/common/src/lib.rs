@@ -69,6 +69,8 @@ mod explorer;
 mod model_terminal;
 mod model_diff_projection;
 mod model_window;
+mod notifications;
+pub use notifications::{NotificationCommand,NotificationFilter,NotificationRow,NotificationSeverity};
 mod model_session;
 mod model_reads;
 mod model_panels;
@@ -275,6 +277,7 @@ pub enum Action {
     SetSplit(SplitAxis),
     Split { generation: u64, command: SplitCommand },
     SetLocale(Locale), SetTheme(Theme), SaveSession,
+    Notifications { revision:u64, command:NotificationCommand },
     Layout(LayoutCommand), NewWindow,
     SetChatMode(ChatMode),
     Settings { revision: u64, command: SettingsCommand },
@@ -381,6 +384,7 @@ pub struct Model {
     source: Source,
     tabs: Tabs,
     notice: Option<Notice>,
+    notifications: notifications::Inbox,
     split: Option<Split>,
     split_page: Option<Display>,
     split_generation: u64,
@@ -472,7 +476,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -517,10 +521,18 @@ impl Model {
     pub fn workspace_ready(&self) -> bool { self.workspace_view.ready() }
     pub fn take_workspace(&mut self) -> Option<WorkspaceRequest> { self.workspace_view.take() }
     pub fn complete_workspace(&mut self, completion: WorkspaceCompletion) -> bool {
-        let locale = self.locale(); self.workspace_view.complete(completion, locale)
+        let was_write=self.workspace_view.mutation_in_flight();
+        let locale = self.locale();
+        let accepted=self.workspace_view.complete(completion, locale);
+        if accepted{if let Some(kind)=self.workspace_view.completion_notice(was_write){self.notify(Panel::Explorer,kind);}}
+        accepted
     }
     pub fn workspace_start_failed(&mut self, revision: u64) -> bool {
-        let locale = self.locale(); self.workspace_view.start_failed(revision, locale)
+        let was_write=self.workspace_view.mutation_in_flight();
+        let locale = self.locale();
+        let accepted=self.workspace_view.start_failed(revision, locale);
+        if accepted{if let Some(kind)=self.workspace_view.completion_notice(was_write){self.notify(Panel::Explorer,kind);}}
+        accepted
     }
     pub fn git_capture_active(&self) -> bool { self.display.panel == Panel::Changes && self.git_capture.active() }
     pub fn git_capture_controls(&self) -> Vec<ControlSpec> {
@@ -532,15 +544,29 @@ impl Model {
     pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
     pub fn take_git_capture(&mut self) -> Option<GitCaptureRequest> { self.git_capture.take() }
     pub fn complete_git_capture(&mut self, completion: GitCaptureCompletion) -> bool {
-        let locale = self.locale(); self.git_capture.complete(completion, locale)
+        let locale = self.locale();
+        let accepted=self.git_capture.complete(completion, locale);
+        if accepted&&self.git_capture.failed(){self.notify(Panel::Changes,notifications::Kind::GitReadFailed);}
+        accepted
     }
     pub fn git_capture_start_failed(&mut self, revision: u64) -> bool {
-        let locale = self.locale(); self.git_capture.start_failed(revision, locale)
+        let locale = self.locale();
+        let accepted=self.git_capture.start_failed(revision, locale);
+        if accepted&&self.git_capture.failed(){self.notify(Panel::Changes,notifications::Kind::GitReadFailed);}
+        accepted
     }
     pub fn diagnostic_ready(&self) -> bool { self.diagnostic.ready() }
     pub fn take_diagnostic(&mut self) -> Option<DiagnosticRequest> { self.diagnostic.take() }
-    pub fn complete_diagnostic(&mut self, result: DiagnosticCompletion) -> bool { self.diagnostic.complete(result) }
-    pub fn diagnostic_start_failed(&mut self, revision: u64) -> bool { self.diagnostic.start_failed(revision) }
+    pub fn complete_diagnostic(&mut self, result: DiagnosticCompletion) -> bool {
+        let accepted=self.diagnostic.complete(result);
+        if accepted&&self.diagnostic.failed(){self.notify(Panel::Overview,notifications::Kind::DiagnosticFailed);}
+        accepted
+    }
+    pub fn diagnostic_start_failed(&mut self, revision: u64) -> bool {
+        let accepted=self.diagnostic.start_failed(revision);
+        if accepted&&self.diagnostic.failed(){self.notify(Panel::Overview,notifications::Kind::DiagnosticFailed);}
+        accepted
+    }
     /// A derived page for native rendering only; original rows and page offsets remain authoritative.
     pub fn presentation_display(&self) -> &Display {
         match self.display.panel {
@@ -561,12 +587,23 @@ impl Model {
     /// Returns false for a boundary no-op; errors clear the previous page so
     /// another panel's contents cannot be mistaken for the requested one.
     pub fn dispatch(&mut self, action: Action) -> bool {
+        if let Action::Notifications{revision,command}=action{
+            // Presentation-only: no navigation, pointer/composition changes or I/O.
+            return self.notifications.apply(revision,command);
+        }
+        let before=self.failed_pages();
+        let changed=self.dispatch_inner(action);
+        if changed{self.observe_failed_pages(before);}
+        changed
+    }
+    fn dispatch_inner(&mut self, action: Action) -> bool {
          self.pointer_end();
         self.composition_cancel();
         if self.workspace_view.mutation_in_flight() && !matches!(action,Action::SetLocale(_)|Action::SetTheme(_)){return false;}
         if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         if self.workspace_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::ToggleFolder(_) | Action::OpenFile { .. } | Action::ExplorerFilter { .. } | Action::ExplorerClear { .. } | Action::ExplorerEdge { .. } | Action::ExplorerOpen { .. } | Action::ExplorerContentOpen { .. }) { return false; }
         let (panel, start) = match action {
+            Action::Notifications{..}=>return false,
             Action::WorkspaceView { revision, command } => {
                 if self.display.panel != Panel::Explorer { return false; }
                 let locale = self.locale();
@@ -597,7 +634,7 @@ impl Model {
             Action::ReturnNavigation{revision}=>{
                 if self.library_return_action()!=Some(Action::ReturnNavigation{revision}){return false;}
                 let Some(origin)=self.navigation_origin.take()else{return false;};
-                return self.dispatch(Action::Select(origin));
+                return self.dispatch_inner(Action::Select(origin));
             }
             Action::Audit {revision,command}=>{
                 if self.audit_action(command)!=Some(Action::Audit{revision,command}){return false;}
@@ -640,7 +677,7 @@ impl Model {
                 if !self.library_navigation_active(){self.navigation_origin=None;}
                 if let LibraryCommand::Open(panel)=command {
                     // Same fixture root and existing navigation semantics; no project switch.
-                    return self.dispatch(Action::Select(panel));
+                    return self.dispatch_inner(Action::Select(panel));
                 }
                 self.rebuild_library();return true;
             }
@@ -671,7 +708,7 @@ impl Model {
                 if self.open_toolset_action()!=Some(Action::OpenToolset(token)) {return false;}
                 self.update_display(Panel::Studio,0,false);
                 return self.studio_action(StudioCommand::Section(StudioSection::Toolset))
-                    .is_some_and(|action|self.dispatch(action));
+                    .is_some_and(|action|self.dispatch_inner(action));
             }
             Action::Studio { revision,command } => return self.apply_studio(revision,command),
             Action::Settings { revision,command } => return self.apply_settings(revision,command),
@@ -787,7 +824,7 @@ impl Model {
                 if self.conflict_resolve_action(choice)!=Some(action){return false;}
                 let Some(tab)=self.tabs.get_mut(self.source)else{return false;};
                 if let Err(error)=tab.resolve_conflict(token,choice){
-                    self.notice=Some(Notice::EditRejected(error));return true;
+                    self.set_notice(Notice::EditRejected(error));return true;
                 }
                 self.close_review=None;
                 (Panel::Source,0)
@@ -852,7 +889,7 @@ impl Model {
                     }
                     Ok(_) => (Panel::Source, self.display.start),
                     Err(EditError::Dirty) => {
-                        self.notice = Some(Notice::DirtyClose);
+                        self.set_notice(Notice::DirtyClose);
                         return self.begin_close(CloseScope::Tab(id));
                     }
                     Err(_) => return false,
@@ -869,7 +906,7 @@ impl Model {
                     Ok(true) => (Panel::Source, 0),
                     Ok(false) | Err(EditError::Stale) => return false,
                     Err(error) => {
-                        self.notice = Some(Notice::EditRejected(error));
+                        self.set_notice(Notice::EditRejected(error));
                         return true;
                     }
                 }
@@ -891,7 +928,7 @@ impl Model {
                 if !self.visible_action(action) || self.display.loading || self.display.start!=start{return false;}
                 let Some(plan)=self.explorer_plan.as_ref().filter(|p|p.revision==revision)else{return false;};
                 let Some(hit)=plan.hit(index).cloned()else{return false;};
-                if !self.tabs.can_open(hit.source){self.notice=Some(Notice::TabLimit);return true;}
+                if !self.tabs.can_open(hit.source){self.set_notice(Notice::TabLimit);return true;}
                 let query=plan.query.clone();
                 self.source=hit.source;
                 self.explorer_landing=Some((hit,query));
@@ -907,7 +944,7 @@ impl Model {
                     ExplorerNode::File(folder,file)=>{
                         if folder>=FOLDER_COUNT||file>=FILES_PER_FOLDER{return false;}
                         let source=Source::File{folder,file};
-                        if !self.tabs.can_open(source){self.notice=Some(Notice::TabLimit);return true;}
+                        if !self.tabs.can_open(source){self.set_notice(Notice::TabLimit);return true;}
                         self.source=source;
                         (Panel::Source,self.tabs.get(source).map_or(0,|t|t.start))
                     }
@@ -930,7 +967,7 @@ impl Model {
                 && folder < FOLDER_COUNT && file < FILES_PER_FOLDER => {
                 let source = Source::File { folder, file };
                 if !self.tabs.can_open(source) {
-                    self.notice = Some(Notice::TabLimit);
+                    self.set_notice(Notice::TabLimit);
                     return true;
                 }
                 self.source = source;

@@ -1288,6 +1288,25 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
             control(Text::CloseWindow, Action::RequestClose(CloseScope::Window), ui),
             label(move || model.with(Model::window_notice)),
         )).style(|s| s.padding(PADDING as f64).flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64)),
+        v_stack((
+            label(move ||model.with(Model::notification_summary)),
+            dyn_stack(move ||model.with(Model::notification_controls),|spec|*spec,
+                move |spec|optional_control(spec,ui))
+                .style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64)),
+            v_stack((
+                label(move ||model.with(|m|m.text(Text::NoticeLocalOnly))),
+                label(move ||model.with(|m|if m.notification_rows().is_empty(){m.text(Text::NoticeEmpty)}else{""})),
+                dyn_stack(move ||model.with(Model::notification_rows),|row|row.clone(),
+                    move |row|{
+                        let severity=row.severity;let read=row.read;let spec=row.control;let text=row.text;
+                        h_stack((
+                            label(move ||text.clone()).style(move |s|s.color(color(model.with(|m|
+                                if read{m.palette().muted}else{severity.foreground(m.palette())})))),
+                            optional_control(spec,ui),
+                        )).style(|s|s.flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64))
+                    }),
+            )).style(move |s|if model.with(Model::notifications_visible){s}else{s.hide()}),
+        )).style(|s|s.padding(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64)),
         label(move ||model.with(|m|m.text(Text::CloseSystemWarning))).style(|s|s.padding(SPACE_SMALL as f64)),
         v_stack((
             label(move ||model.with(Model::close_review_summary)),

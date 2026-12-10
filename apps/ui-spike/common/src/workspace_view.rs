@@ -1190,6 +1190,23 @@ impl WorkspaceView{
         }
         let _=self.advance();self.rebuild(locale);true
     }
+    pub(crate) fn completion_notice(&self,was_write:bool)->Option<crate::notifications::Kind>{
+        use crate::notifications::Kind;
+        if was_write{
+            return match &self.write_status{
+                Status::Verified(_)=>Some(Kind::WorkspaceWriteVerified),
+                Status::Rejected(_)=>Some(Kind::WorkspaceWriteRejected),
+                Status::Uncertain(_)=>Some(Kind::WorkspaceWriteUncertain),Status::Idle=>None,
+            };
+        }
+        if !self.active{return None;}
+        if self.failure.is_some_and(|f|f!=Failure::Cancelled){return Some(Kind::WorkspaceReadFailed);}
+        if self.draft.as_ref().is_some_and(|d|matches!(d.external,External::Changed(_)|External::Unavailable)){
+            return Some(Kind::WorkspaceExternalChanged);
+        }
+        if matches!(&self.hit_status,Some(HitStatus::Changed)){return Some(Kind::WorkspaceExternalChanged);}
+        None
+    }
     pub(crate) fn start_failed(&mut self,revision:u64,locale:Locale)->bool{
         let result=if self.write_running{Ok(Payload::Mutation(Outcome::rejected_before_dispatch()))}else{Err(Failure::Worker)};
         self.complete(WorkspaceCompletion{revision,location:self.location.clone(),result},locale)
