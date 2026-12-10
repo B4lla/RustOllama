@@ -5,6 +5,7 @@
 use super::{canonical, field, hash_file, overlap, Error, READ_BYTES, MAX_IO_MS};
 use crate::{codex, framing};
 use crate::codex::wire_v2::{self, auth};
+use crate::codex::profile_journal::{Journal, AnchorStore};
 use crate::lifecycle::Digest;
 use ai_domain::EvidenceId;
 use serde::Deserialize;
@@ -92,6 +93,10 @@ pub trait Host: auth::Host {
     fn check_claim(&mut self, prepared: &Prepared, claim: &EvidenceId, now: u64) -> bool;
     /// Record the physical outcome as uncertain; retain the durable claim.
     fn launch_uncertain(&mut self, prepared: &Prepared, claim: &EvidenceId);
+    /// Fresh host-generated evidence for an exact ambiguous claim. The
+    /// local durable hold remains locked even when this is unavailable.
+    fn uncertainty_evidence(&mut self, _prepared: &Prepared, _claim: &EvidenceId,
+        _now: u64) -> Result<EvidenceId, Error> { Err(Error::Review) }
     fn verify_initialized(&mut self, prepared: &Prepared, response: &wire_v2::startup::InitializeResponse) -> bool;
     /// Verify the entire child tree/resources and durable native profile
     /// after actual exit. Must not register/release the profile here.
@@ -164,7 +169,7 @@ pub struct LoginProcess {
     handed_off: bool,
 }
 impl LoginProcess {
-    pub fn launch(prepared: Prepared, decoder: &wire_v2::Decoder, host: &mut impl Host,
+    fn launch(prepared: Prepared, decoder: &wire_v2::Decoder, host: &mut impl Host,
         mut clock: impl FnMut() -> u64) -> Result<Self, Error> {
         prepared.verify_files()?;
         let now = clock();
@@ -411,6 +416,161 @@ impl LoginProcess {
         if self.handed_off { return Err(Error::State); }
         self.fail(host, Error::State);
         self.stop_child(timeout_ms).await
+    }
+}
+
+/// One journal-bound onboarding owner. The raw child cannot be launched
+/// independently of this adapter. Registry authority is separate from the
+/// local journal; a failed step never clears either reservation.
+/// The owner must use the same local journal and anchor store throughout.
+pub struct JournalLogin<'a, H: Host, S: AnchorStore> {
+    process: LoginProcess,
+    journal: &'a mut Journal,
+    store: &'a mut S,
+    authority: &'a mut H,
+    blocked: bool,
+}
+struct JournalAuthority<'a, H, S> {
+    journal: &'a mut Journal,
+    store: &'a mut S,
+    host: &'a mut H,
+    last_now: u64,
+}
+impl<H: Host, S: AnchorStore> auth::Host for JournalAuthority<'_, H, S> {
+    fn revalidate(&mut self, review: &auth::Review, now: u64) -> bool {
+        if now < self.last_now { return false; }
+        self.last_now = now;
+        self.journal.require_published(self.store).is_ok() && self.host.revalidate(review, now)
+    }
+    fn verify_oauth_url(&mut self, url: &str, review: &auth::Review) -> bool {
+        self.journal.require_published(self.store).is_ok() && self.host.verify_oauth_url(url, review)
+    }
+    fn open_browser(&mut self, url: &str) -> Result<(), auth::Error> {
+        self.journal.require_published(self.store).map_err(|_| auth::Error::Review)?;
+        self.host.open_browser(url)
+    }
+    fn verify_account(&mut self, review: &auth::Review, account: auth::AccountView<'_>)
+        -> Result<auth::Verification, auth::Error> {
+        self.journal.require_published(self.store).map_err(|_| auth::Error::Review)?;
+        self.host.verify_account(review, account)
+    }
+}
+impl<H: Host, S: AnchorStore> Host for JournalAuthority<'_, H, S> {
+    fn claim_launch(&mut self, prepared: &Prepared, now: u64) -> Result<EvidenceId, Error> {
+        self.journal.require_published(self.store).map_err(|_| Error::Review)?;
+        let claim = self.host.claim_launch(prepared, now)?;
+        // Central reservation precedes the local append. If publication
+        // fails, preserve the central reservation and report uncertainty.
+        if self.journal.commit_onboarding(self.store, prepared, &claim, now).is_err() {
+            self.launch_uncertain(prepared, &claim);
+            return Err(Error::Review);
+        }
+        Ok(claim)
+    }
+    fn check_claim(&mut self, prepared: &Prepared, claim: &EvidenceId, now: u64) -> bool {
+        if now < self.last_now { return false; }
+        self.last_now = now;
+        self.journal.require_published(self.store).is_ok()
+            && self.journal.check_onboarding(prepared, claim, now).is_ok()
+            && self.host.check_claim(prepared, claim, now)
+    }
+    fn launch_uncertain(&mut self, prepared: &Prepared, claim: &EvidenceId) {
+        if let Ok(evidence) = self.host.uncertainty_evidence(prepared, claim, self.last_now) {
+            let _ = self.journal.commit_onboarding_uncertain(self.store, prepared, claim,
+                self.last_now, &evidence);
+        }
+        // Even if local publication is uncertain, notify the central host.
+        self.host.launch_uncertain(prepared, claim);
+    }
+    fn verify_initialized(&mut self, prepared: &Prepared, response: &wire_v2::startup::InitializeResponse) -> bool {
+        self.journal.require_published(self.store).is_ok() && self.host.verify_initialized(prepared, response)
+    }
+    fn verify_exit(&mut self, prepared: &Prepared, claim: &EvidenceId,
+        exit: Exit, successful_login: bool, now: u64) -> Result<EvidenceId, Error> {
+        if !self.check_claim(prepared, claim, now) { return Err(Error::Review); }
+        self.host.verify_exit(prepared, claim, exit, successful_login, now)
+    }
+}
+impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
+    pub fn launch(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
+        decoder: &wire_v2::Decoder, authority: &'a mut H, mut clock: impl FnMut() -> u64,
+    ) -> Result<Self, Error> {
+        let process = {
+            let mut host = JournalAuthority { journal, store, host: authority, last_now: 0 };
+            LoginProcess::launch(prepared, decoder, &mut host, &mut clock)?
+        };
+        Ok(Self { process, journal, store, authority, blocked: false })
+    }
+    pub fn phase(&self) -> auth::Phase { self.process.phase() }
+    pub fn initialized(&self) -> bool { !self.blocked && self.process.initialized() }
+    pub async fn initialize(&mut self, timeout_ms: u64, clock: impl FnMut() -> u64) -> Result<(), Error> {
+        if self.blocked { return Err(Error::State); }
+        let mut host = JournalAuthority { journal: self.journal, store: self.store,
+            host: self.authority, last_now: self.process.last_now };
+        self.process.initialize(&mut host, timeout_ms, clock).await
+    }
+    pub async fn send(&mut self, action: Action, timeout_ms: u64, clock: impl FnMut() -> u64)
+        -> Result<(), Error> {
+        if self.blocked { return Err(Error::State); }
+        let mut host = JournalAuthority { journal: self.journal, store: self.store,
+            host: self.authority, last_now: self.process.last_now };
+        self.process.send(action, &mut host, timeout_ms, clock).await
+    }
+    pub fn open_confirmed_browser(&mut self, now: u64, confirmed: bool) -> Result<(), Error> {
+        if self.blocked { return Err(Error::State); }
+        let mut host = JournalAuthority { journal: self.journal, store: self.store,
+            host: self.authority, last_now: self.process.last_now };
+        self.process.open_confirmed_browser(&mut host, now, confirmed)
+    }
+    pub async fn poll(&mut self, timeout_ms: u64, clock: impl FnMut() -> u64) -> Result<Progress, Error> {
+        if self.blocked { return Err(Error::State); }
+        let mut host = JournalAuthority { journal: self.journal, store: self.store,
+            host: self.authority, last_now: self.process.last_now };
+        self.process.poll(&mut host, timeout_ms, clock).await
+    }
+    /// The non-clone receipt never leaves the owner until independently
+    /// verified exit and both stores have recorded registration. Central
+    /// authority must keep the account non-admissible until local publication.
+    pub async fn finish(&mut self, timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        register: impl FnOnce(&Registration, u64) -> Result<EvidenceId, Error>,
+    ) -> Result<(), Error> {
+        if self.blocked { return Err(Error::State); }
+        let registration = {
+            let mut host = JournalAuthority { journal: self.journal, store: self.store,
+                host: self.authority, last_now: self.process.last_now };
+            self.process.finish(&mut host, timeout_ms, &mut clock).await?
+        };
+        self.blocked = true;
+        let now = clock();
+        let result = (|| {
+            if now < self.process.last_now || now >= self.process.prepared.review.expires_ms {
+                return Err(Error::Timeout);
+            }
+            self.journal.require_published(self.store).map_err(|_| Error::Review)?;
+            self.journal.check_onboarding(&self.process.prepared, &registration.claim, now)
+                .map_err(|_| Error::Review)?;
+            if !self.authority.check_claim(&self.process.prepared, &registration.claim, now)
+                || !self.authority.revalidate(&self.process.prepared.review, now) {
+                return Err(Error::Review);
+            }
+            let evidence = register(&registration, now)?;
+            self.journal.commit_registration(self.store, registration, &evidence, now)
+                .map_err(|_| Error::Review)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let mut host = JournalAuthority { journal: self.journal, store: self.store,
+                host: self.authority, last_now: now.max(self.process.last_now) };
+            host.launch_uncertain(&self.process.prepared, &self.process.claim);
+        }
+        result
+    }
+    pub async fn abort(&mut self, timeout_ms: u64) -> Result<Exit, Error> {
+        if self.process.handed_off { return Err(Error::State); }
+        self.blocked = true;
+        let mut host = JournalAuthority { journal: self.journal, store: self.store,
+            host: self.authority, last_now: self.process.last_now };
+        self.process.abort(&mut host, timeout_ms).await
     }
 }
 

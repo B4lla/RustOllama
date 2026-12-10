@@ -438,6 +438,23 @@ impl Journal {
         }
         Ok(())
     }
+    /// Fence the exact onboarding claim, including after its deadline.
+    /// No generic profile-level fence from a stale browser or child event.
+    pub fn commit_onboarding_uncertain(&mut self, store: &mut impl AnchorStore,
+        p: &Prepared, claim: &EvidenceId, now: u64, evidence: &EvidenceId,
+    ) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        let key = Key::from(&p.review().account);
+        let slot = self.state.profiles.get(&key).ok_or(Error::State)?;
+        if slot.status != Status::Enrolling || slot.fingerprint != p.fingerprint()
+            || slot.hold.as_deref() != Some(claim.as_str()) || evidence == claim {
+            return Err(Error::Stale);
+        }
+        let generation = slot.generation;
+        self.append(now, evidence, Change::Fence { key, generation })?;
+        self.publish_current(store, previous)
+    }
+
     /// Requires the actual non-clone receipt from LoginProcess::finish and
     /// independent central registry commit evidence. This local row alone
     /// cannot authorize any provider use. Cross-store atomicity belongs to
@@ -954,6 +971,23 @@ mod tests {
         j.append(2, &ev("registry"), Change::Register { key: Key::from(k), generation: 1,
             claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
             identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+    }
+    #[test]
+    fn onboarding_fence_retains_claim_and_prevents_reenrollment() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("profiles.log");
+        let account = key("a");
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        j.append(1, &ev("claim"), enroll(&account, [1;32])).unwrap();
+        j.fence(2, &account, 1, &ev("uncertain")).unwrap();
+        let anchor = j.anchor().unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        assert_eq!(j.anchor().unwrap(), anchor);
+        let view = j.view(&account).unwrap().unwrap();
+        assert_eq!(view.status, Status::Uncertain);
+        assert!(view.held);
+        assert!(j.append(3, &ev("another"), enroll(&account, [2;32])).is_err());
     }
     #[test]
     fn run_fence_does_not_target_a_different_hold_and_survives_reopen() {
