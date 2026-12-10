@@ -235,12 +235,12 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
             return Err(ai_persistence::StoreError::MaintenanceClock);
         }
-        println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         // Recovery is safe even if a previous process recorded a later time:
         // it marks unknown, never replays. Dispatch and expiry must wait for
         // the wall clock to reach the durable maintenance timestamp floor.
         let now = clock.sample()?;
         db.ensure_check_clock_floor(now).await?;
+        println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         let mut completed = 0;
         let mut waited = false;
         let mut expired = 0u64;
@@ -290,11 +290,12 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             completed += 1;
         }
         let now = clock.sample()?;
-        let pending = db.next_check_job_at(now).await?.is_some();
+        let snapshot = db.check_queue_snapshot(now).await?;
+        let pending = snapshot.dispatch_available();
         let stopped = stop.load(Ordering::Acquire);
-        let future = db.next_check_window_start(now).await?;
-        let expired_remaining = db.has_expired_check_windows(now).await?;
-        let queued_total = db.summarize_check_jobs().await?.queued;
+        let future = snapshot.next_window_ms;
+        let expired_remaining = snapshot.expired > 0;
+        let queued_total = snapshot.queued;
         println!("maintenance completed={completed} pending={pending} stop_requested={stopped}");
         println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", future.map_or_else(|| "none".to_owned(), |v| v.to_string()));
         Ok::<bool, ai_persistence::StoreError>(stopped)

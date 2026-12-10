@@ -605,3 +605,5 @@ D125–D130, D227–D228 y D247: guard local de discontinuidades con margen defe
 Incrementos ADR-054: suelo durable de proyección, rechazo de expiración tras discontinuidad, margen de despertar tardío y recovery unknown preservando timestamp. Decisiones de producto no resueltas: detección OS de suspensión, missed-run, reloj de auditoría, fencing y reconciliación de ejecuciones generales. No se cambia A1–A5 ni se cierran D212+.
 
 ADR-054: recuperación general de metadatos con timestamp de proyección conservado cuando UTC no es fiable; denegación de readiness y recuperación post-reap sólo de mantenimiento fijo. Sin política de reanudación externa, fencing físico, identidad autenticada ni detección OS de suspensión. D212+ abiertas.
+
+ADR-054: señal adicional Linux /proc/uptime e Instant, margen defensivo existente; sin requisito nuevo de producto ni política de suspensión Windows. Snapshot temporal no concede autoridad. D212+ abiertas.

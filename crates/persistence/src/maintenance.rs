@@ -49,6 +49,21 @@ pub struct CheckJobSummary {
     pub queued: u64, pub running: u64, pub passed: u64,
     pub failed: u64, pub cancelled: u64, pub unknown: u64,
 }
+/// Consistent read-only projection of the fixed queue at a supplied UTC time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckQueueSnapshot {
+    pub at_ms: u64,
+    pub queued: u64,
+    pub eligible: u64,
+    pub future: u64,
+    pub expired: u64,
+    pub running: u64,
+    pub next_window_ms: Option<u64>,
+}
+impl CheckQueueSnapshot {
+    pub fn dispatch_available(self) -> bool { self.running == 0 && self.eligible > 0 }
+}
+
 /// A legacy snapshot records only the last state visible at migration, not an
 /// execution event. Recorded time is the durable projection time, not an audit clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +230,30 @@ impl Instance {
         Ok(summary)
     }
 
+    /// One SQLite statement: counts and nearest future window share a snapshot.
+    /// Eligibility is temporal only and does not authorize or claim execution.
+    pub async fn check_queue_snapshot(&self, at_ms: u64) -> Result<CheckQueueSnapshot> {
+        let (queued, eligible, future, expired, running, next): (i64, i64, i64, i64, i64, Option<i64>) =
+            sqlx::query_as("SELECT \
+                count(CASE WHEN j.state='queued' THEN 1 END), \
+                count(CASE WHEN j.state='queued' AND (w.job_id IS NULL OR (w.not_before_ms<=?1 AND ?1<w.expires_ms)) THEN 1 END), \
+                count(CASE WHEN j.state='queued' AND w.not_before_ms>?1 THEN 1 END), \
+                count(CASE WHEN j.state='queued' AND w.expires_ms<=?1 THEN 1 END), \
+                count(CASE WHEN j.state='running' THEN 1 END), \
+                min(CASE WHEN j.state='queued' AND w.not_before_ms>?1 THEN w.not_before_ms END) \
+                FROM maintenance_job j LEFT JOIN maintenance_window w ON w.job_id=j.job_id")
+                .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
+        let snapshot = CheckQueueSnapshot { at_ms, queued: unsigned(queued)?, eligible: unsigned(eligible)?,
+            future: unsigned(future)?, expired: unsigned(expired)?, running: unsigned(running)?,
+            next_window_ms: next.map(unsigned).transpose()? };
+        if snapshot.running > 1
+            || snapshot.eligible.checked_add(snapshot.future).and_then(|n| n.checked_add(snapshot.expired)) != Some(snapshot.queued)
+            || (snapshot.future == 0) != snapshot.next_window_ms.is_none() {
+            return Err(StoreError::Integrity);
+        }
+        Ok(snapshot)
+    }
+
     /// Only queued jobs may be cancelled. There is no interrupt claim for the
     /// SQLite worker: an in-flight check cannot be reported as cancelled.
     pub async fn cancel_check_job(&self, id: &JobId, at_ms: u64) -> Result<()> {
@@ -271,7 +310,7 @@ impl Instance {
     /// explicit recovery as unknown; a terminal ID cannot be executed again.
     /// Exclusive &mut self prevents same-instance recovery while this runs.
     pub async fn run_check_job(&mut self, id: &JobId) -> Result<CheckJobState> {
-        self.run_check_job_guarded(id, |_| Ok(())).await
+        self.run_check_job_inner(id, |_| Ok(()), false).await
     }
 
     /// The trusted supervisor may reject the actual wall-clock sample immediately
@@ -279,11 +318,21 @@ impl Instance {
     /// before claim rolls back; after claim it leaves the job running for
     /// conservative recovery as unknown. This is not a permission grant.
     pub async fn run_check_job_guarded(
-        &mut self, id: &JobId, mut observe: impl FnMut(u64) -> Result<()>,
+        &mut self, id: &JobId, observe: impl FnMut(u64) -> Result<()>,
+    ) -> Result<CheckJobState> {
+        self.run_check_job_inner(id, observe, true).await
+    }
+
+    async fn run_check_job_inner(
+        &mut self, id: &JobId, mut observe: impl FnMut(u64) -> Result<()>, guarded: bool,
     ) -> Result<CheckJobState> {
         let mut tx = self.pool.begin().await?;
+        let floor: Option<i64> = if guarded {
+            sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job").fetch_one(&mut *tx).await?
+        } else { None };
         let claim_ms = now_ms()?;
         observe(unsigned(claim_ms)?)?;
+        if floor.is_some_and(|floor| floor > claim_ms) { return Err(StoreError::MaintenanceClock); }
         let result = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
             .bind(claim_ms).bind(id.as_str()).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
@@ -291,11 +340,14 @@ impl Instance {
             .bind(id.as_str()).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         let state = if integrity(&self.pool).await.is_ok() { CheckJobState::Passed } else { CheckJobState::Failed };
+        let mut finish = self.pool.begin().await?;
         let finish_ms = now_ms()?;
         observe(unsigned(finish_ms)?)?;
+        if guarded && finish_ms < started { return Err(StoreError::MaintenanceClock); }
         let result = sqlx::query(include_str!("../queries/finish_check_job.sql"))
-            .bind(state.as_str()).bind(finish_ms).bind(id.as_str()).bind(started).execute(&self.pool).await?;
+            .bind(state.as_str()).bind(finish_ms).bind(id.as_str()).bind(started).execute(&mut *finish).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        finish.commit().await?;
         Ok(state)
     }
 }

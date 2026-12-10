@@ -28,3 +28,10 @@ El guard compara cada muestra con la anterior y con la primera del batch, inclui
 - Cinco tests escritos (tres de persistencia, dos de subprocess). Sin ejecución, migraciones ni dependencias. La detección de suspensión OS, fencing físico, autoridad de proveedores/nodos y reconciliación con #1/#5 siguen pendientes.
 
 La recuperación post-reap/abnormal-exit comparte el preflight de journal y sesiones con la recuperación general, dentro de su propia transacción; si falla, no cambia el claim. La prueba de corrupción verifica también ese camino.
+
+## Incremento: señal de suspensión Linux, snapshot y guard de claim
+
+- En Linux, /proc/uptime incluye tiempo suspendido (https://man7.org/linux/man-pages/man5/proc_uptime.5.html). Se compara su avance con Instant por muestra y ancla; fuente ausente o inválida bloquea. Lectura acotada, sin FFI unsafe, dependencia o polling residente. No es detección universal; Windows mantiene UTC/monotónico y despertar tardío.
+- Snapshot de cola de una sentencia: queued, eligible, future, expired, running y próxima ventana, sin mutar ni autorizar. El resumen del supervisor consume esa proyección, distingue elegibilidad y disponibilidad.
+- Claim supervisado valida suelo durable dentro de transacción; finish usa una transacción y rechaza hora inferior al inicio. API offline conserva contrato previo. Cinco tests añadidos, no ejecutados.
+- Checks de PR: estado temporal, detección local y recuperación tras reinicio implementados a nivel de persistencia/daemon de esta rama. No equivalen a ejecución/reconciliación de proveedores, scheduler de producto ni aceptación física.

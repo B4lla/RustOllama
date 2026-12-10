@@ -567,3 +567,62 @@ async fn guarded_startup_database_failure_never_commits_partial_recovery() -> Te
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_snapshot_partitions_temporal_states_without_mutating_history() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let immediate = JobId::parse("immediate")?;
+    let scheduled = JobId::parse("scheduled")?;
+    db.queue_check_job(&immediate, 100).await?;
+    db.schedule_check_job(&scheduled, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    let before = db.check_job_history(&scheduled).await?;
+    for (time, eligible, future, expired, next) in [
+        (199, 1, 1, 0, Some(200)),
+        (200, 2, 0, 0, None),
+        (299, 2, 0, 0, None),
+        (300, 1, 0, 1, None),
+    ] {
+        let snapshot = db.check_queue_snapshot(time).await?;
+        assert_eq!((snapshot.at_ms, snapshot.queued, snapshot.eligible, snapshot.future, snapshot.expired, snapshot.next_window_ms),
+            (time, 2, eligible, future, expired, next));
+        assert!(snapshot.dispatch_available());
+    }
+    assert_eq!(db.check_job_history(&scheduled).await?, before);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_snapshot_distinguishes_eligible_from_available_while_running() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.queue_check_job(&JobId::parse("active")?, 100).await?;
+    db.queue_check_job(&JobId::parse("queued")?, 100).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_check_job.sql")).bind(110_i64).bind("active").execute(&pool).await?;
+    pool.close().await;
+    let db = Instance::open(dir.path()).await?;
+    let snapshot = db.check_queue_snapshot(120).await?;
+    assert_eq!((snapshot.queued, snapshot.eligible, snapshot.running), (1, 1, 1));
+    assert!(!snapshot.dispatch_available());
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_claim_rejects_future_floor_without_changing_history() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("normal")?;
+    db.queue_check_job(&job, 100).await?;
+    db.queue_check_job(&JobId::parse("future")?, i64::MAX as u64).await?;
+    let before = db.check_job_history(&job).await?;
+    assert!(matches!(db.run_check_job_guarded(&job, |_| Ok(())).await, Err(StoreError::MaintenanceClock)));
+    assert_eq!(db.check_job_history(&job).await?, before);
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}

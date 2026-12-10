@@ -1,4 +1,4 @@
-//! Process-local clock discontinuity guard for the fixed maintenance worker.
+//! Process-local clock discontinuity guard for daemon startup and fixed maintenance.
 //! No authoritative UTC source, suspend detection guarantee or product policy.
 use ai_persistence::StoreError;
 use std::time::{Duration, Instant};
@@ -13,15 +13,27 @@ pub struct ClockGuard {
     anchor: Option<(u64, Duration)>,
     last: Option<(u64, Duration)>,
     blocked: bool,
+    #[cfg(target_os = "linux")]
+    boot: BootGuard,
 }
 
 impl ClockGuard {
     pub fn new() -> Self {
-        Self { epoch: Instant::now(), anchor: None, last: None, blocked: false }
+        Self { epoch: Instant::now(), anchor: None, last: None, blocked: false, #[cfg(target_os = "linux")] boot: BootGuard::default() }
     }
 
     pub fn observe(&mut self, utc_ms: u64) -> Result<(), StoreError> {
-        self.observe_at(utc_ms, self.epoch.elapsed())
+        let monotonic = self.epoch.elapsed();
+        #[cfg(target_os = "linux")]
+        {
+            if self.blocked { return Err(StoreError::MaintenanceClock); }
+            let boot = read_boot_time().and_then(|boot| self.boot.observe(boot, monotonic));
+            if let Err(error) = boot {
+                self.blocked = true;
+                return Err(error);
+            }
+        }
+        self.observe_at(utc_ms, monotonic)
     }
 
     fn observe_at(&mut self, utc_ms: u64, monotonic: Duration) -> Result<(), StoreError> {
@@ -65,10 +77,88 @@ impl ClockGuard {
     }
 }
 
+// Linux /proc/uptime includes suspension, unlike CLOCK_MONOTONIC. Comparing
+// these two clocks gives a third independent signal without unsafe FFI or a
+// background polling thread. A missing/malformed source fails closed on Linux.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct BootGuard {
+    first: Option<(Duration, Duration)>,
+    last: Option<(Duration, Duration)>,
+}
+
+#[cfg(target_os = "linux")]
+impl BootGuard {
+    fn observe(&mut self, boot: Duration, mono: Duration) -> Result<(), StoreError> {
+        for (prior_boot, prior_mono) in [self.first, self.last].into_iter().flatten() {
+            let boot_delta = boot.checked_sub(prior_boot).ok_or(StoreError::MaintenanceClock)?;
+            let mono_delta = mono.checked_sub(prior_mono).ok_or(StoreError::MaintenanceClock)?;
+            if boot_delta.as_millis().abs_diff(mono_delta.as_millis()) > MAX_SKEW_MS {
+                return Err(StoreError::MaintenanceClock);
+            }
+        }
+        self.first.get_or_insert((boot, mono));
+        self.last = Some((boot, mono));
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_boot_time(text: &str) -> Result<Duration, StoreError> {
+    let invalid = || StoreError::MaintenanceClock;
+    let field = text.split_ascii_whitespace().next().ok_or_else(invalid)?;
+    let (seconds, fraction) = field.split_once('.').ok_or_else(invalid)?;
+    if seconds.is_empty() || fraction.len() != 2
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let seconds: u64 = seconds.parse().map_err(|_| invalid())?;
+    let centis: u32 = fraction.parse().map_err(|_| invalid())?;
+    Ok(Duration::new(seconds, centis * 10_000_000))
+}
+
+#[cfg(target_os = "linux")]
+fn read_boot_time() -> Result<Duration, StoreError> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open("/proc/uptime").map_err(|_| StoreError::MaintenanceClock)?
+        .take(128).read_to_string(&mut text).map_err(|_| StoreError::MaintenanceClock)?;
+    parse_boot_time(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn ms(value: u64) -> Duration { Duration::from_millis(value) }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_clock_parser_is_integer_and_rejects_malformed_input() -> Result<(), StoreError> {
+        assert_eq!(parse_boot_time("123.45 88.00\n")?, ms(123450));
+        assert_eq!(parse_boot_time("0.00 0.00")?, ms(0));
+        for value in ["", "-1.00 0.00", "1.2", "1.234", "NaN", "18446744073709551616.00", "1.xx"] {
+            assert!(parse_boot_time(value).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_clock_detects_suspend_and_cumulative_discontinuity() -> Result<(), StoreError> {
+        let mut boot = BootGuard::default();
+        boot.observe(ms(100000), ms(0))?;
+        boot.observe(ms(102000), ms(1000))?;
+        boot.observe(ms(104000), ms(2000))?;
+        assert!(boot.observe(ms(105001), ms(3000)).is_err());
+        let mut suspended = BootGuard::default();
+        suspended.observe(ms(100000), ms(0))?;
+        assert!(suspended.observe(ms(110000), ms(1000)).is_err());
+        let mut reversed = BootGuard::default();
+        reversed.observe(ms(100000), ms(1000))?;
+        assert!(reversed.observe(ms(99999), ms(1001)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn normal_progress_and_small_slew_are_accepted() -> Result<(), StoreError> {

@@ -17,3 +17,5 @@ Resolver lockfile y toolchain F00 previamente; ejecutar scripts de validación d
 Añadir casos de deriva acumulada, suelo durable futuro, despertar tardío con relojes concordantes, rechazo de expiración sin cambio en journal y recuperación inmediata sin hora fiable. Verificar los dos tests nuevos de subprocess. Simular crash real aparte; el fixture de rechazo de finish no equivale a matar el proceso.
 
 Validar recovery general con reloj rechazado, suelo combinado, preflight corrupto, negativa de readiness y reap del hijo. Probar kill real y contención del lease en Windows/Linux; los fixtures no certifican procesos huérfanos ni efectos externos.
+
+Validar /proc/uptime en Linux normal, contenedor y suspensión real; fuente ausente debe bloquear. Comprobar snapshot en límites inclusivo/exclusivo, running y suelo de claim. Windows sólo guard existente.
