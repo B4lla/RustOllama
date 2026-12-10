@@ -621,3 +621,7 @@ D40–D46, incremento Linux: se prueba limpieza por sesión con pidfds,
 como capacidad manual opt-in, no como decisión de sandbox. Contención
 de procesos que salgan de la sesión, Job Objects en Windows, políticas
 de identidad/egress y recuperación tras crash siguen abiertos.
+
+## F10/F10a — núcleo Skill Studio y resolución de instrucciones (ADR-055)
+
+D75–D82: candidato yaml-rust2 =0.10.4 opt-in sin default features; revisar resolución, licencias, MSRV y seguridad antes de producto. Parser por eventos limitado (16 KiB frontmatter, 512 eventos, profundidad 12), mapa sin duplicados/aliases/tags/merge keys, campos portables validados, ASCII y límites byte conservadores; extensiones preservadas en bytes originales sin interpretar. Paquetes suministrados por host (128 recursos/2 MiB cada uno/8 MiB paquete), rutas portables y hashes, actualización comparativa sin publicación, elección explícita nombre/origen/review y modo Off. AGENTS.md broad-to-specific de candidatos autorizados por host, sin descubrimiento FS, sin resolución semántica ni concatenación automática; hash liga scope y target, ambigüedad de nivel bloquea. No conceder permiso por allowed-tools o texto, scripts inspección solamente. Pendientes instalación, export, permisos, provider native dedup, comandos, MCP, persistencia, integración y gates.
