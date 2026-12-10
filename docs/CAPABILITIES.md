@@ -97,3 +97,5 @@ Diagnóstico Linux de CPU/RAM/red y deltas; series de benchmark con repetición,
 PTY humana y ANSI opt-in, cola de entrada acotada y recibo de cierre. Cierre por sesión Linux experimental; sin panel de producto, sandbox ni prueba global del árbol.
 
 F06a: 68 pruebas nuevas escritas, no ejecutadas; retención local opt-in de artefactos, recuperación y framing JSONL de stdout. No CAS de producto ni ejecución de procesos.
+
+F06a: puente opt-in a Pool F02 y HTTP/SSE loopback de llama-server ya aprovisionado; admisión, correlación y cancelación lógica. 75 pruebas nuevas acumuladas escritas, no ejecutadas; sin lanzamiento, tokenizer o validación física.

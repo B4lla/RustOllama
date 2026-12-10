@@ -346,6 +346,12 @@ impl<S: JournalSink> Driver<S> {
         }
     }
     pub fn chat_exit(&mut self, now: u64, binding: &ModelBinding, success: bool) -> Result<()> {
+        self.chat_response_end(now, binding, success)
+    }
+    /// Resident transport calls this only after verified SSE EOF and a
+    /// separate supervisor observation that the request is no longer active.
+    /// Unlike chat_exit, it does not assert that a resident process exited.
+    pub(crate) fn chat_response_end(&mut self, now: u64, binding: &ModelBinding, success: bool) -> Result<()> {
         self.tick(now)?;
         if self.pin.mode != Mode::ChatOnly { return Err(DriverError::UnsupportedMode); }
         let a = self.active(binding)?;

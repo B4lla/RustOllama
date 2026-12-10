@@ -24,6 +24,7 @@ ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
 reqwest = { workspace = true, optional = true }
 
 [features]
+agent-resident-lab = ["dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]
 skill-studio-lab = ["dep:yaml-rust2"]
 skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile", "dep:tokio"]
 skill-studio-provider = ["skill-studio-lab", "dep:ai-provider-gateway"]

@@ -476,3 +476,101 @@ fn chat_framer_rejects_stale_binding_without_consuming_current_turn() {
     assert!(ChatFramer::new(&d,b).is_ok());
     assert_eq!(d.phase(),Phase::Generating);
 }
+
+
+#[cfg(feature="agent-resident-lab")]
+mod resident_tests {
+    use super::*;
+    use ai_agent_core::resident::{self as bridge, ResidentTurn, State};
+    use ai_runtime::{BackendRequest,resident as pool};
+    fn pool() -> pool::Pool {
+        let mut p=pool::Pool::new([8;32],pool::Policy { max_runners:2,max_queue:4,budget_max_age_ms:500,
+            health_max_age_ms:500,age_after_ms:100,stop_timeout_ms:100 },100).unwrap();
+        p.update_budget(100,pool::Budget { evidence:[6;32],observed_ms:100,ram:1000,dedicated_vram:Default::default() }).unwrap();
+        p
+    }
+    fn scope()->Scope {
+        Scope { owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("workspace").unwrap(),
+            project:Some(ProjectId::parse("project").unwrap()),conversation:Some(ConversationId::parse("chat").unwrap()) }
+    }
+    fn admission(d:&Driver<Sink>)->pool::Request {
+        let pin=d.model_pin();
+        pool::Request { key:pool::Key { isolation_scope:bridge::isolation_scope(&scope()),model:pin.model,
+            runtime:pin.runtime,configuration:bridge::configuration(pin,[7;32]),backend:BackendRequest::Cpu,device:None },
+            memory:pool::Memory { ram:100,vram:0 },reservation_evidence:[5;32],priority:pool::Priority::Interactive,
+            queue_deadline_ms:500,startup_timeout_ms:100,lease_ms:200,keep_alive_ms:100 }
+    }
+    fn enqueue(d:&mut Driver<Sink>,p:&mut pool::Pool)->ResidentTurn {
+        let a=admission(d);let input=prompt(d);let req=d.begin(1,input).unwrap();
+        ResidentTurn::enqueue(d,p,101,100,req,[7;32],a).unwrap()
+    }
+    fn start(d:&mut Driver<Sink>,p:&mut pool::Pool,t:&mut ResidentTurn)->pool::Start {
+        let event=p.dispatch(102).unwrap();t.accept_dispatch(d,p,102,&event).unwrap();
+        let State::Starting(start)=t.state() else { panic!("expected start"); };
+        start
+    }
+    fn health(s:pool::Start,seq:u64)->pool::Health {
+        pool::Health { runner:s.runner,effective_key:s.key,measured:s.reservation,sequence:seq,evidence:[seq as u8;32] }
+    }
+    #[test]
+    fn exact_scope_and_runtime_pin_required() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);
+        let mut a=admission(&d);a.key.isolation_scope=[0;32];let input=prompt(&d);let req=d.begin(1,input).unwrap();
+        assert!(matches!(ResidentTurn::enqueue(&mut d,&mut p,101,100,req,[7;32],a),Err(bridge::Error::Invalid)));
+        assert_eq!(p.queued(),0);
+    }
+    #[test]
+    fn queued_cancel_removes_only_matching_request() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);let mut t=enqueue(&mut d,&mut p);
+        assert_eq!(p.queued(),1);
+        assert!(t.abort(&mut d,&mut p,102).unwrap().is_none());
+        assert_eq!(p.queued(),0);assert_eq!(d.harness().state(),RunState::Interrupted);
+    }
+    #[test]
+    fn start_and_lease_are_validated_by_pool_and_cancel_keeps_reservation() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);let mut t=enqueue(&mut d,&mut p);
+        let s=start(&mut d,&mut p,&mut t);
+        t.ready(&mut d,&mut p,103,health(s,1)).unwrap();
+        let State::Leased(lease)=t.state() else { panic!("expected lease"); };
+        assert_eq!(lease.request_id,t.request_id());
+        assert!(p.check_lease(103,lease,s.key).is_ok());
+        let mut forged=lease;forged.deadline_ms+=1;
+        assert!(p.check_lease(103,forged,s.key).is_err());
+        let stop=t.abort(&mut d,&mut p,104).unwrap().unwrap();
+        assert_eq!(stop.runner,s.runner);assert_eq!(p.reserved().unwrap().ram,100);
+        assert!(p.check_lease(104,lease,s.key).is_err());
+        assert_eq!(t.state(),State::Stopping(stop));
+        p.report_exit(105,pool::Exit { runner:s.runner,resources_released:true,evidence:[4;32] }).unwrap();
+        assert_eq!(p.reserved().unwrap().ram,0);
+    }
+    #[test]
+    fn expired_lease_can_be_stopped_but_not_reused() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);let mut t=enqueue(&mut d,&mut p);
+        let s=start(&mut d,&mut p,&mut t);t.ready(&mut d,&mut p,103,health(s,1)).unwrap();
+        let stop=t.abort(&mut d,&mut p,304).unwrap().unwrap();
+        assert_eq!(stop.runner,s.runner);assert_eq!(p.reserved().unwrap().ram,100);
+    }
+    #[test]
+    fn mismatched_pool_event_cannot_consume_job() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);let mut t=enqueue(&mut d,&mut p);
+        assert!(matches!(t.accept_dispatch(&mut d,&mut p,102,&pool::Dispatch::Expired { request_id:999 }),Err(bridge::Error::Stale)));
+        assert_eq!(t.state(),State::Queued);
+    }
+    #[test]
+    fn no_completion_without_drained_stream_and_health() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);let mut t=enqueue(&mut d,&mut p);
+        let s=start(&mut d,&mut p,&mut t);t.ready(&mut d,&mut p,103,health(s,1)).unwrap();
+        assert!(matches!(t.complete(&mut d,&mut p,104,health(s,2)),Err(bridge::Error::State)));
+        assert!(d.final_candidate().is_none());
+    }
+    #[tokio::test]
+    async fn cancellation_before_http_send_retains_resources() {
+        let mut p=pool();let mut d=driver(Mode::ChatOnly,false);let mut t=enqueue(&mut d,&mut p);
+        let s=start(&mut d,&mut p,&mut t);t.ready(&mut d,&mut p,103,health(s,1)).unwrap();
+        let endpoint=bridge::Endpoint::new(s.runner,s.key,12345,"local".into(),"a".repeat(64)).unwrap();
+        let result=t.send(&mut d,&mut p,&endpoint,||104,||true,std::future::ready(())).await;
+        assert!(matches!(result,Err(bridge::Error::Cancelled)));
+        assert!(matches!(t.state(),State::Stopping(_)));
+        assert_eq!(p.reserved().unwrap().ram,100);
+    }
+}
