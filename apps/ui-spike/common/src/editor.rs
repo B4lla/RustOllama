@@ -89,6 +89,7 @@ pub(crate) fn supported(text: &str) -> bool {
 
 /// A bounded line-start index of the current text only. History retains
 /// strings, not extra indices. Every successful mutation rebuilds this once.
+#[derive(Clone)]
 struct LineMap { starts: Vec<u32> }
 impl LineMap {
     fn build(text:&str)->Self{
@@ -116,6 +117,7 @@ impl LineMap {
         Some((start,raw.strip_suffix('\r').unwrap_or(raw)))
     }
 }
+#[derive(Clone)]
 pub(crate) struct Buffer {
     original: String,
     text: String,

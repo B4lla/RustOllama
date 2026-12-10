@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 reemplazo multifichero revisado en memoria: capturas editables acotadas, selección explícita, recálculo de coincidencias según política, recuentos/hash/extractos, preflight conjunto, commit de borradores por movimientos tras staging, undo individual y sin escritura de disco. 9 tests escritos, no ejecutados.
+- [ ] **Residual reemplazo multifichero:** reobservación de disco al revisar, diff completo, regex/índice, undo global y transacción durable autorizada, seguridad y aceptación nativa.
+
 - [x] F00a/F04 búsqueda directa desde archivo/editor: ámbito padre, semilla de selección válida, overlay visible por defecto desde borrador, cancelación no destructiva, parking/captura solo al confirmar y guardas de revisiones. 6 tests escritos, no ejecutados.
 - [ ] **Residual búsqueda desde editor:** atajo global específico, aceptación de foco/selección en ambos toolkits, índice/regex y permisos de producto.
 

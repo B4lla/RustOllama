@@ -44,6 +44,31 @@ impl Query{
         exact&&Self::accepts(self.boundaries(line).as_deref(),start,end)
     }
     pub(crate) fn bytes(&self)->usize{self.text.len()}
+    /// Recompute all nonoverlapping matches against one exact captured buffer,
+    /// not merely the retained hit page. Never grow past the editor cap.
+    fn replacement(&self,text:&str,value:&str)->Option<(String,usize,usize)>{
+        if Search::validate_query(&self.text).is_err()||!crate::editor::supported(text)
+            ||value.len()>crate::MAX_QUERY_BYTES||value.chars().any(char::is_control){return None;}
+        let needle=self.normalized(&self.text);
+        let mut next=String::new();let mut count=0usize;let mut changed=0usize;
+        for line in text.split_inclusive('\n'){
+            let normalized=self.normalized(line);
+            let boundaries=self.boundaries(line);
+            let mut last=0;
+            for (at,m) in normalized.match_indices(needle.as_ref()){
+                let end=at+m.len();
+                if !Self::accepts(boundaries.as_deref(),at,end){continue;}
+                let added=at-last+value.len();
+                if added>crate::editor::MAX_BUFFER_BYTES.saturating_sub(next.len()){return None;}
+                next.push_str(&line[last..at]);next.push_str(value);
+                count+=1;if &line[at..end]!=value{changed+=1;}last=end;
+            }
+            if line.len()-last>crate::editor::MAX_BUFFER_BYTES.saturating_sub(next.len()){return None;}
+            next.push_str(&line[last..]);
+        }
+        if changed==0||!crate::editor::supported(&next){return None;}
+        Some((next,count,changed))
+    }
     pub(crate) fn mode_label(&self,locale:Locale)->String{
         format!("{} · {}",if self.ignore_ascii_case{tr(locale,"Ignore ASCII case","Ignorar mayúsculas ASCII")}
             else{tr(locale,"Case sensitive","Distinguir mayúsculas")},
@@ -57,6 +82,36 @@ pub(crate) enum Origin{Disk,Draft}
 /// A bounded copy of an already retained in-memory document, not a permission grant.
 pub(crate) struct DraftSnapshot{pub(crate) path:String,pub(crate) file:FileView}
 pub(crate) struct ScanRequest{pub(crate) query:Query,pub(crate) drafts:Vec<DraftSnapshot>}
+
+/// Exact observed editable file, retained only for an explicit batch review.
+pub(crate) struct ReplaceCapture{pub(crate) path:String,pub(crate) file:FileView,pub(crate) origin:Origin}
+pub(crate) struct Replacement{
+    pub(crate) slot:usize,pub(crate) before:String,pub(crate) after:String,
+    pub(crate) text:String,pub(crate) matches:usize,pub(crate) changed:usize,
+}
+impl ReplaceCapture{
+    pub(crate) fn review(&self,slot:usize,query:&Query,value:&str)->Option<Replacement>{
+        if self.file.offset!=0||self.file.total_bytes!=self.file.text.len()
+            ||ai_workspace::digest(self.file.text.as_bytes())!=self.file.sha256{return None;}
+        let (text,matches,changed)=query.replacement(&self.file.text,value)?;
+        Some(Replacement{slot,before:self.file.sha256.clone(),after:ai_workspace::digest(text.as_bytes()),text,matches,changed})
+    }
+}
+/// Batch selection has no authority until a separate confirm action.
+pub(crate) struct Batch{
+    pub(crate) input:QueryInput,pub(crate) selected:Vec<usize>,
+    pub(crate) review:Option<Vec<Replacement>>,pub(crate) rejected:bool,pub(crate) return_start:usize,
+}
+impl Batch{
+    pub(crate) fn new(return_start:usize)->Self{
+        Self{input:QueryInput::default(),selected:Vec::new(),review:None,rejected:false,return_start}
+    }
+    pub(crate) fn toggle(&mut self,slot:usize){
+        if let Some(i)=self.selected.iter().position(|&s|s==slot){self.selected.remove(i);}
+        else{self.selected.push(slot);self.selected.sort_unstable();}
+        self.rejected=false;
+    }
+}
 
 #[derive(Clone,Debug)]
 pub(crate) struct Hit{
@@ -85,6 +140,8 @@ pub(crate) struct Landing{pub(crate) hit:Hit,pub(crate) query:Query}
 pub(crate) struct Results{
     pub(crate) query:Query,
     pub(crate) hits:Vec<Hit>,
+    pub(crate) captures:Vec<ReplaceCapture>,
+    capture_omitted:usize,
     directories:usize,
     entries:usize,
     attempted:usize,
@@ -99,6 +156,14 @@ pub(crate) struct Results{
 fn tr(locale:Locale,en:&'static str,es:&'static str)->&'static str{match locale{Locale::En=>en,Locale::Es=>es}}
 fn check(flag:&AtomicBool)->Result<(),Failure>{if flag.load(Ordering::Acquire){Err(Failure::Cancelled)}else{Ok(())}}
 impl Results{
+    fn capture(&mut self,path:&str,file:&FileView,origin:Origin){
+        if self.captures.len()>=crate::MAX_TABS||!crate::editor::supported(&file.text)
+            ||file.offset!=0||file.total_bytes!=file.text.len(){
+            self.capture_omitted+=1;return;
+        }
+        self.captures.push(ReplaceCapture{path:path.to_owned(),origin,file:FileView{
+            offset:0,total_bytes:file.total_bytes,text:file.text.clone(),sha256:file.sha256.clone()}});
+    }
     pub(crate) fn summary(&self,locale:Locale)->Vec<String>{
         vec![
             format!("{}: {} · {} {}",if self.query.include_drafts{
@@ -106,6 +171,8 @@ impl Results{
             }else{tr(locale,"Disk-only literal search","Búsqueda literal solo en disco")},escaped(self.query.text.as_bytes(),256),
                 self.hits.len(),tr(locale,"retained matches","coincidencias retenidas")),
             self.query.mode_label(locale),
+            format!("{}: {} · {}: {}",tr(locale,"Captured editable replacement candidates","Candidatos de reemplazo editables capturados"),
+                self.captures.len(),tr(locale,"Other matched files not captured","Otros archivos con coincidencias no capturados"),self.capture_omitted),
             format!("{}: {} · {}: {} · {}: {} / {} · {}: {}",
                 tr(locale,"Directories","Directorios"),self.directories,tr(locale,"Entries","Entradas"),self.entries,
                 tr(locale,"Readable / attempted files","Archivos legibles / intentados"),self.files,self.attempted,
@@ -177,7 +244,7 @@ pub(crate) fn scan_with_drafts(workspace:&Workspace,scope:Option<&str>,request:&
     }
     let needle=query.normalized(&query.text).into_owned();
     let draft_captures=request.drafts.iter().filter(|d|in_scope(&d.path,scope)).count();
-    let mut result=Results{query,hits:Vec::new(),directories:0,entries:0,attempted:0,files:0,bytes:0,skipped:0,limited:false,
+    let mut result=Results{query,hits:Vec::new(),captures:Vec::new(),capture_omitted:0,directories:0,entries:0,attempted:0,files:0,bytes:0,skipped:0,limited:false,
         draft_captures,draft_files:0,draft_bytes:0};
     let mut queue=VecDeque::from([(scope.map(str::to_owned),0usize)]);
     'scan:while let Some((directory,depth))=queue.pop_front(){
@@ -216,7 +283,10 @@ pub(crate) fn scan_with_drafts(workspace:&Workspace,scope:Option<&str>,request:&
             if let Some(draft)=request.drafts.iter().find(|d|d.path==path){
                 result.draft_files+=1;
                 result.draft_bytes+=draft.file.total_bytes;
-                if !collect_hits(&mut result,&path,&draft.file,Origin::Draft,&needle,flag)?{break 'scan;}
+                let before=result.hits.len();
+                let more=collect_hits(&mut result,&path,&draft.file,Origin::Draft,&needle,flag)?;
+                if result.hits.len()>before{result.capture(&path,&draft.file,Origin::Draft);}
+                if !more{break 'scan;}
                 continue;
             }
             if entry.bytes.map_or(true,|bytes|bytes>MAX_FILE as u64){result.skipped+=1;continue;}
@@ -229,7 +299,10 @@ pub(crate) fn scan_with_drafts(workspace:&Workspace,scope:Option<&str>,request:&
             };
             check(flag)?;
             result.files+=1;result.bytes+=file.total_bytes;
-            if !collect_hits(&mut result,&path,&file,Origin::Disk,&needle,flag)?{break 'scan;}
+            let before=result.hits.len();
+            let more=collect_hits(&mut result,&path,&file,Origin::Disk,&needle,flag)?;
+            if result.hits.len()>before{result.capture(&path,&file,Origin::Disk);}
+            if !more{break 'scan;}
         }
         if result.entries>=MAX_ENTRIES&&!queue.is_empty(){result.limited=true;break;}
     }
@@ -516,5 +589,49 @@ mod editor_seed_tests{
             assert!(input.include_drafts());assert!(!input.valid());assert_eq!(input.query(),"");
             assert!(input.selected().is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests{
+    use super::*;
+    #[test]
+    fn replacement_obeys_case_word_and_original_crlf(){
+        let mut q=Query::from("needle");q.ignore_ascii_case=true;q.whole_word=true;
+        assert_eq!(q.replacement("é NEEDLE needle_x\r\nneedle!","X"),
+            Some(("é X needle_x\r\nX!".into(),2,2)));
+        assert_eq!(q.replacement("NEEDLE needle","needle"),Some(("needle needle".into(),2,1)));
+        assert_eq!(q.replacement("needle needle",""),Some((" ".into(),2,2)));
+        assert!(q.replacement("needle_x","x").is_none());
+    }
+    #[test]
+    fn replacement_rejects_noop_control_and_overflow(){
+        let q=Query::from("x");
+        assert!(q.replacement("x","x").is_none());
+        assert!(q.replacement("x","\n").is_none());
+        assert!(q.replacement("x",&"a".repeat(crate::MAX_QUERY_BYTES+1)).is_none());
+        let text="x\n".repeat(crate::MAX_BUFFER_BYTES/2);
+        assert!(q.replacement(&text,"xx").is_none());
+        assert!(q.replacement(&"x".repeat(crate::MAX_LINE_BYTES),"xx").is_none());
+    }
+    #[test]
+    fn capture_budget_and_full_file_replacement_independent_of_hit_cap()->Result<(),Box<dyn std::error::Error>>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        std::fs::write(root.join("a"),"x\n".repeat(MAX_HITS+1))?;
+        let w=Workspace::open(&root,&control)?;
+        let results=scan(&w,None,Query::from("x"),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert!(results.limited);assert_eq!(results.hits.len(),MAX_HITS);assert_eq!(results.captures.len(),1);
+        let plan=results.captures[0].review(0,&results.query,"y").ok_or("missing plan")?;
+        assert_eq!(plan.changed,MAX_HITS+1);assert_eq!(plan.text,"y\n".repeat(MAX_HITS+1));Ok(())
+    }
+    #[test]
+    fn replacement_candidates_bound_retained_text_and_report_omissions()->Result<(),Box<dyn std::error::Error>>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        for i in 0..crate::MAX_TABS+2{std::fs::write(root.join(format!("{i:02}")),"needle")?;}
+        let w=Workspace::open(&root,&control)?;
+        let results=scan(&w,None,Query::from("needle"),&AtomicBool::new(false)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(results.captures.len(),crate::MAX_TABS);assert_eq!(results.capture_omitted,2);Ok(())
     }
 }

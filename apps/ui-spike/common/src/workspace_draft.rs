@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum External { Unknown, Matches, Changed(String), Unavailable }
+/// Complete staged edit including its single undo entry and preview.
+pub(crate) struct PreparedBatch{buffer:Buffer,preview:Preview}
 pub(crate) struct Draft {
     buffer:Buffer,
     selection:Selection,
@@ -50,6 +52,20 @@ impl Draft {
         Some(next)
     }
     pub(crate) fn dirty(&self)->bool{self.buffer.dirty()}
+    pub(crate) fn prepare_batch(&self,before:&str,after:&str,text:&str)->Option<PreparedBatch>{
+        if self.input_active()||self.discard_review||self.preview.file.sha256!=before
+            ||digest(self.buffer.text().as_bytes())!=before||digest(text.as_bytes())!=after{return None;}
+        let mut buffer=self.buffer.clone();
+        let len=buffer.text().len();
+        if buffer.replace(0..len,text)!=Ok(true){return None;}
+        let preview=preview(&buffer)?;
+        Some(PreparedBatch{buffer,preview})
+    }
+    pub(crate) fn install_batch(&mut self,prepared:PreparedBatch){
+        self.buffer=prepared.buffer;self.preview=prepared.preview;
+        self.selection=Selection::default();self.preferred_column=None;self.show_original=false;
+        self.clear_search();
+    }
     pub(crate) fn head(&self)->usize{self.selection.head}
     pub(crate) fn selected_text(&self)->Option<String>{
         let (text,selection)=if self.input_active(){(self.input.draft.as_str(),self.query_selection)}else{(self.buffer.text(),self.selection)};

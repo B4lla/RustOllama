@@ -2,8 +2,8 @@
 //! Only the F04 cooperative lock may be created in the explicitly supplied control dir.
 //! Default read-only. Explicit F04 laboratory opt-in allows reviewed mutations, not product authority.
 use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, InputMode, git_capture::escaped};
-use crate::workspace_draft::{Draft, External};
-use crate::workspace_search::{self, QueryInput, Results as GlobalResults, Landing, Origin, DraftSnapshot, ScanRequest};
+use crate::workspace_draft::{Draft, External, PreparedBatch};
+use crate::workspace_search::{self, QueryInput, Results as GlobalResults, Landing, Origin, DraftSnapshot, ScanRequest, Batch, ReplaceCapture, Replacement};
 use crate::workspace_write::{self, Plan, Outcome, Status, Receipt, Rejection};
 use crate::{ConflictChoice, workspace_conflict::{self, Extra, Choice, Review}};
 use ai_workspace::{Workspace, Error, Listing, FileView, MAX_FILE};
@@ -44,10 +44,11 @@ pub enum WorkspaceCommand {
     PinDraft(usize), PinPrevious, PinNext, UnpinDraft,
     FindDraft, GotoDraft, ReplaceDraft, SubmitInput, CancelInput, SearchNext, SearchPrevious, ClearSearch, ReplaceOne, ReplaceAll, FocusSpan(usize),
     BeginGlobalSearch, SubmitGlobalSearch, CancelGlobalSearch, ToggleGlobalAsciiCase, ToggleGlobalWholeWord, ToggleGlobalDrafts, OpenSearchHit(usize), BackToSearch,
+    BeginBatch, ToggleBatchFile(usize), PrepareBatch, EditBatch, ConfirmBatch, CancelBatch,
 }
 impl WorkspaceCommand{
     pub fn focuses_editor(self)->bool{
-        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord|Self::ToggleGlobalDrafts)
+        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_)|Self::BeginGlobalSearch|Self::ToggleGlobalAsciiCase|Self::ToggleGlobalWholeWord|Self::ToggleGlobalDrafts|Self::BeginBatch|Self::EditBatch)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -193,6 +194,8 @@ pub(crate) struct WorkspaceView {
     running:Option<(u64,Arc<AtomicBool>)>,
     payload:Option<Payload>,
     global_input:Option<QueryInput>,
+    batch:Option<Batch>,
+    batch_applied:Option<(usize,usize)>,
     search_running:bool,
     pending_hit:Option<Landing>,
     hit_status:Option<HitStatus>,
@@ -220,7 +223,7 @@ pub(crate) struct WorkspaceView {
 impl Default for WorkspaceView{
     fn default()->Self{
         Self{config:None,active:false,revision:0,location:Location::Root,pending:None,running:None,
-            payload:None,global_input:None,search_running:false,pending_hit:None,hit_status:None,back_results:None,draft:None,parked:Vec::new(),pinned:None,pinned_view:None,draft_list:false,browse_location:Location::Root,observed:None,recovery:None,extra:None,resolution:None,forget_recovery:false,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
+            payload:None,global_input:None,batch:None,batch_applied:None,search_running:false,pending_hit:None,hit_status:None,back_results:None,draft:None,parked:Vec::new(),pinned:None,pinned_view:None,draft_list:false,browse_location:Location::Root,observed:None,recovery:None,extra:None,resolution:None,forget_recovery:false,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
     }
 }
 impl Drop for WorkspaceView{
@@ -266,6 +269,9 @@ impl WorkspaceView{
         match &self.payload{Some(Payload::File(p))=>Some(p),_=>None}
     }
     fn total(&self)->usize{
+        if self.batch.is_some(){
+            return self.search_results().map_or(0,|r|r.captures.len());
+        }
         if self.draft_list{return self.parked.len();}
         self.current_preview().map_or_else(||self.payload.as_ref().map_or(0,Payload::len),|p|p.spans.len())
     }
@@ -291,6 +297,79 @@ impl WorkspaceView{
             Origin::Draft=>self.parked_index(&hit.path).and_then(|i|self.parked.get(i))
                 .is_some_and(|d|d.draft.preview.file.sha256==hit.hash),
         }
+    }
+    fn search_results(&self)->Option<&GlobalResults>{
+        match &self.payload{Some(Payload::GlobalSearch(results))=>Some(results),_=>None}
+    }
+    fn batch_available(&self,capture:&ReplaceCapture)->bool{
+        match capture.origin{
+            Origin::Disk=>self.parked_index(&capture.path).is_none()&&self.open_count()<MAX_OPEN_DRAFTS,
+            Origin::Draft=>self.parked_index(&capture.path).and_then(|i|self.parked.get(i)).is_some_and(|d|
+                d.draft.preview.file.sha256==capture.file.sha256&&!d.status.uncertain()
+                &&!d.draft.input_active()&&!d.draft.discard_review
+                &&!matches!(d.draft.external,External::Changed(_)|External::Unavailable)),
+        }
+    }
+    fn batch_capacity(&self,slots:&[usize])->bool{
+        let Some(results)=self.search_results()else{return false;};
+        let mut new=0;
+        for (i,&slot) in slots.iter().enumerate(){
+            let Some(capture)=results.captures.get(slot)else{return false;};
+            if slots[..i].contains(&slot)||!self.batch_available(capture){return false;}
+            if capture.origin==Origin::Disk{new+=1;}
+        }
+        !slots.is_empty()&&self.open_count()+new<=MAX_OPEN_DRAFTS
+    }
+    fn batch_review(&self)->Option<Vec<Replacement>>{
+        let batch=self.batch.as_ref()?;let results=self.search_results()?;
+        if batch.input.rejected()||!self.batch_capacity(&batch.selected){return None;}
+        let value=batch.input.query();
+        batch.selected.iter().map(|&slot|results.captures.get(slot)?.review(slot,&results.query,&value)).collect()
+    }
+    /// Stage every edit and new draft first. No existing draft is mutated until
+    /// every captured hash, replacement, capacity and editor limit is accepted.
+    fn commit_batch(&mut self)->Option<(usize,usize)>{
+        let batch=self.batch.as_ref()?;let review=batch.review.as_ref()?;
+        if !self.batch_capacity(&batch.selected)||review.len()!=batch.selected.len(){return None;}
+        let results=self.search_results()?;
+        let mut staged:Vec<Option<PreparedBatch>>=(0..self.parked.len()).map(|_|None).collect();
+        let mut new=Vec::new();let mut count=0usize;
+        let value=batch.input.query();
+        for (&slot,plan) in batch.selected.iter().zip(review){
+            if slot!=plan.slot{return None;}
+            let capture=results.captures.get(slot)?;
+            let expected=capture.review(slot,&results.query,&value)?;
+            if expected.before!=plan.before||expected.after!=plan.after||expected.text!=plan.text
+                ||expected.changed!=plan.changed||expected.matches!=plan.matches{return None;}
+            match capture.origin{
+                Origin::Draft=>{
+                    let index=self.parked_index(&capture.path)?;
+                    let doc=self.parked.get(index)?;
+                    *staged.get_mut(index)?=Some(doc.draft.prepare_batch(&plan.before,&plan.after,&plan.text)?);
+                }
+                Origin::Disk=>{
+                    let file=&capture.file;
+                    let base=Preview::build(FileView{offset:0,total_bytes:file.total_bytes,text:file.text.clone(),
+                        sha256:file.sha256.clone()},&AtomicBool::new(false)).ok()?;
+                    let mut draft=Draft::new(&base)?;
+                    let prepared=draft.prepare_batch(&plan.before,&plan.after,&plan.text)?;
+                    draft.install_batch(prepared);
+                    new.push(ParkedDraft{path:capture.path.clone(),base,draft,observed:None,recovery:None,
+                        status:Status::Idle,receipt:None,extra:None,start:0});
+                }
+            }
+            count+=plan.changed;
+        }
+        let files=review.len();
+        // These are infallible moves; every fallible check is above.
+        for (doc,prepared) in self.parked.iter_mut().zip(staged){
+            if let Some(prepared)=prepared{
+                doc.draft.install_batch(prepared);doc.extra=None;doc.start=0;
+                if let Some(pin)=self.pinned.as_mut().filter(|pin|pin.path==doc.path){pin.start=0;}
+            }
+        }
+        self.parked.extend(new);
+        Some((files,count))
     }
     fn capture_search_drafts(&self)->Vec<DraftSnapshot>{
         self.parked.iter().map(|d|{
@@ -424,11 +503,11 @@ impl WorkspaceView{
         self.draft=Some(next);self.recovery=Some(recovery);self.resolution=None;self.extra=None;self.start=0;true
     }
     pub(crate) fn draft_token(&self)->Option<u64>{
-        if self.active&&!self.busy()&&self.global_input.is_some()&&self.revision<u64::MAX{return Some(self.revision);}
+        if self.active&&!self.busy()&&(self.global_input.is_some()||self.batch.as_ref().is_some_and(|b|b.review.is_none()))&&self.revision<u64::MAX{return Some(self.revision);}
         (self.active&&!self.busy()&&self.write_review.is_none()&&self.resolution.is_none()&&!self.forget_recovery&&self.extra.is_none()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
     }
     pub(crate) fn draft_hint(&self)->Text{
-        if self.global_input.is_some(){Text::WorkspaceGlobalHint}else{self.draft.as_ref().map_or(Text::WorkspaceInput,Draft::input_hint)}
+        if self.batch.is_some(){Text::WorkspaceBatchHint}else if self.global_input.is_some(){Text::WorkspaceGlobalHint}else{self.draft.as_ref().map_or(Text::WorkspaceInput,Draft::input_hint)}
     }
     fn caret_span(&self)->Option<usize>{
         let draft=self.draft.as_ref()?;
@@ -441,7 +520,7 @@ impl WorkspaceView{
         self.start=self.caret_span().map_or_else(||self.last(),|i|i/PAGE*PAGE);
     }
     pub(crate) fn focus_row(&self)->Option<usize>{
-        if !self.active||self.busy()||self.global_input.is_some(){return None;}
+        if !self.active||self.busy()||self.global_input.is_some()||self.batch.is_some(){return None;}
         let row=if self.draft.is_none(){
             match self.hit_status.as_ref(){Some(HitStatus::Verified{row:Some(row),..})=>*row,_=>return None}
         }else{
@@ -452,16 +531,28 @@ impl WorkspaceView{
     }
     pub(crate) fn draft_input(&self)->String{
         if self.draft_token().is_none(){return String::new();}
+        if let Some(batch)=&self.batch{return batch.input.caption();}
         if let Some(input)=&self.global_input{return input.caption();}
         self.draft.as_ref().map_or_else(String::new,Draft::input_caption)
     }
     pub(crate) fn draft_selection(&self,revision:u64)->Option<String>{
         if self.draft_token()!=Some(revision){return None;}
+        if let Some(batch)=&self.batch{return batch.input.selected();}
         if let Some(input)=&self.global_input{return input.selected();}
         self.draft.as_ref()?.selected_text()
     }
     pub(crate) fn draft_key(&mut self,revision:u64,key:Key<'_>,locale:Locale)->bool{
         if self.draft_token()!=Some(revision){return false;}
+        if self.batch.is_some(){
+            match key{
+                Key::Enter=>return self.apply(revision,WorkspaceCommand::PrepareBatch,locale),
+                Key::Escape=>return self.apply(revision,WorkspaceCommand::CancelBatch,locale),
+                _=>{},
+            }
+            let Some(batch)=self.batch.as_mut()else{return false;};
+            if !batch.input.key(key){return false;}
+            batch.rejected=false;let _=self.advance();self.rebuild(locale);return true;
+        }
         if self.global_input.is_some(){
             match key{
                 Key::Enter=>return self.apply(revision,WorkspaceCommand::SubmitGlobalSearch,locale),
@@ -480,6 +571,18 @@ impl WorkspaceView{
     fn can(&self,command:WorkspaceCommand)->bool{
         use WorkspaceCommand::*;
         if self.config.is_none()||self.revision==u64::MAX||self.mutation_in_flight(){return false;}
+        if let Some(batch)=&self.batch{
+            if !self.active||self.busy(){return false;}
+            return match command{
+                CancelBatch=>true,
+                EditBatch=>batch.review.is_some(),
+                ConfirmBatch=>batch.review.is_some()&&self.batch_capacity(&batch.selected),
+                PrepareBatch=>batch.review.is_none()&&!batch.input.rejected()&&self.batch_capacity(&batch.selected),
+                ToggleBatchFile(slot)=>batch.review.is_none()&&self.search_results().is_some_and(|r|
+                    r.captures.get(slot).is_some_and(|c|batch.selected.contains(&slot)||self.batch_available(c))),
+                _=>false,
+            };
+        }
         if let Some(input)=&self.global_input{
             return self.active&&!self.busy()&&match command{
                 SubmitGlobalSearch=>input.valid()&&self.can_park(),CancelGlobalSearch|ToggleGlobalAsciiCase|ToggleGlobalWholeWord|ToggleGlobalDrafts=>true,_=>false,
@@ -580,6 +683,9 @@ impl WorkspaceView{
             FocusSpan(index)=>self.draft_token().is_some()&&index>=self.start&&index<self.start.saturating_add(PAGE)
                 &&self.draft.as_ref().is_some_and(|d|index<d.preview.spans.len()),
             SubmitInput|CancelInput|ReplaceOne|ReplaceAll=>false,
+            BeginBatch=>self.active&&!self.busy()&&!drafting&&self.search_results().is_some_and(|r|
+                r.captures.iter().any(|c|self.batch_available(c))),
+            ToggleBatchFile(_)|PrepareBatch|EditBatch|ConfirmBatch|CancelBatch=>false,
             BeginGlobalSearch=>self.active&&!self.busy()&&if matches!(self.location,Location::File(_)){
                 self.base_preview().is_some()&&self.can_park()
             }else{!drafting},
@@ -598,6 +704,16 @@ impl WorkspaceView{
         let spec=|id,label,command|ControlSpec{id,label,action:self.action(command),selected:false};
         if !self.active{return vec![spec("workspace-open",if self.open_count()>0{Text::WorkspaceResume}else{Text::WorkspaceOpen},Open)];}
         if self.draft_list{return vec![spec("workspace-close",Text::WorkspaceClose,Close),spec("workspace-browse",Text::WorkspaceBrowse,BrowseFiles)];}
+        if let Some(batch)=&self.batch{
+            return if batch.review.is_some(){
+                vec![spec("workspace-batch-confirm",Text::WorkspaceBatchConfirm,ConfirmBatch),
+                    spec("workspace-batch-edit",Text::WorkspaceBatchEdit,EditBatch),
+                    spec("workspace-batch-cancel",Text::CloseCancel,CancelBatch)]
+            }else{
+                vec![spec("workspace-batch-prepare",Text::WorkspaceBatchPrepare,PrepareBatch),
+                    spec("workspace-batch-cancel",Text::CloseCancel,CancelBatch)]
+            };
+        }
         if let Some(input)=&self.global_input{
             let mut ascii=spec("workspace-global-ascii",Text::WorkspaceGlobalAsciiCase,ToggleGlobalAsciiCase);
             ascii.selected=input.ignore_ascii_case();
@@ -624,6 +740,9 @@ impl WorkspaceView{
             else if matches!(&self.payload,Some(Payload::GlobalSearch(_))){Text::WorkspaceGlobalEdit}
             else{Text::WorkspaceGlobalFind};
         result.push(spec("workspace-global-find",search_label,BeginGlobalSearch));
+        if self.search_results().is_some(){
+            result.push(spec("workspace-batch-open",Text::WorkspaceBatchOpen,BeginBatch));
+        }
         if self.draft.is_some(){
             result.push(spec("workspace-browse",Text::WorkspaceBrowse,BrowseFiles));
             result.extend([
@@ -671,7 +790,7 @@ impl WorkspaceView{
         }
         result
     }
-    fn clear(&mut self){self.payload=None;self.start=0;self.hit_status=None;self.pending_hit=None;}
+    fn clear(&mut self){self.payload=None;self.start=0;self.hit_status=None;self.pending_hit=None;self.batch=None;self.batch_applied=None;}
     fn cancel(&mut self){
         if self.mutation_in_flight(){return;}
         self.write_review=None;
@@ -688,7 +807,7 @@ impl WorkspaceView{
         if self.mutation_in_flight(){return;}
         self.write_review=None;
         self.forget_recovery=false;
-        self.close_resolution();self.global_input=None;self.back_results=None;
+        self.close_resolution();self.global_input=None;self.back_results=None;self.batch=None;self.batch_applied=None;
         if self.active{
             if self.busy(){self.cancel();}
             if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;draft.cancel_input();}
@@ -737,6 +856,32 @@ impl WorkspaceView{
                 self.active=false;self.failure=None;self.back_results=None;
             }
             Cancel=>self.cancel(),
+            BeginBatch=>{
+                self.batch=Some(Batch::new(self.start));self.start=0;self.batch_applied=None;
+            }
+            ToggleBatchFile(slot)=>{
+                let Some(batch)=self.batch.as_mut()else{return false;};batch.toggle(slot);
+            }
+            PrepareBatch=>{
+                let review=self.batch_review();
+                let Some(batch)=self.batch.as_mut()else{return false;};
+                batch.rejected=review.is_none();batch.review=review;
+            }
+            EditBatch=>{
+                let Some(batch)=self.batch.as_mut()else{return false;};
+                batch.review=None;batch.rejected=false;
+            }
+            CancelBatch=>{
+                let Some(batch)=self.batch.take()else{return false;};self.start=batch.return_start;
+            }
+            ConfirmBatch=>{
+                if let Some(applied)=self.commit_batch(){
+                    self.clear();self.batch_applied=Some(applied);self.back_results=None;
+                    self.draft_list=true;self.browse_location=self.location.clone();self.start=0;
+                }else if let Some(batch)=self.batch.as_mut(){
+                    batch.review=None;batch.rejected=true;
+                }
+            }
             BeginGlobalSearch=>{
                 self.global_input=Some(if self.draft.is_some(){
                     let selection=if self.draft_token().is_some(){self.draft.as_ref().and_then(Draft::selected_text)}else{None};
@@ -996,7 +1141,25 @@ impl WorkspaceView{
             if !view.loading{view.error=self.failure.map(|e|failure(locale,e).into());}
             let end=self.start.saturating_add(PAGE).min(self.total());
             let row=|index,text,action|Row{index,text,action,diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None};
-            let rows=if self.draft_list{
+            let rows=if let (Some(batch),Some(results))=(&self.batch,self.search_results()){
+                results.captures.iter().enumerate().map(|(i,c)|{
+                    let selected=batch.selected.contains(&i);
+                    let origin=match c.origin{Origin::Disk=>tr(locale,"disk capture","captura de disco"),Origin::Draft=>tr(locale,"retained draft","borrador retenido")};
+                    let state=if self.batch_available(c){""}else{tr(locale," · unavailable"," · no disponible")};
+                    let mut text=format!("{} {} · {origin}{state}",if selected{"[x]"}else{"[ ]"},escaped(c.path.as_bytes(),256));
+                    if let Some(plan)=batch.review.as_ref().and_then(|plans|plans.iter().find(|p|p.slot==i)){
+                        text.push_str(&format!(" · {} {} / {} · {} → {} bytes · SHA-256 {} → {}",
+                            tr(locale,"changed","cambiadas"),plan.changed,plan.matches,c.file.total_bytes,plan.text.len(),plan.before,plan.after));
+                        let at=c.file.text.bytes().zip(plan.text.bytes()).take_while(|(a,b)|a==b).count();
+                        let lo=at.saturating_sub(40);
+                        let old_end=at.saturating_add(100).min(c.file.text.len());
+                        let new_end=at.saturating_add(100).min(plan.text.len());
+                        text.push_str(&format!(" · - {} · + {}",escaped(&c.file.text.as_bytes()[lo..old_end],140),
+                            escaped(&plan.text.as_bytes()[lo..new_end],140)));
+                    }
+                    row(i,text,self.action(WorkspaceCommand::ToggleBatchFile(i)))
+                }).collect()
+            }else if self.draft_list{
                 self.parked.iter().enumerate().map(|(i,d)|{
                     let state=if d.status.uncertain(){tr(locale,"Uncertain write","Escritura incierta")}
                         else if matches!(d.draft.external,External::Changed(_)|External::Unavailable){tr(locale,"External change / unavailable","Cambio externo / no disponible")}
@@ -1056,6 +1219,25 @@ impl WorkspaceView{
         }
         lines.push(format!("{}: {}/{} · {}: {}",tr(locale,"Open drafts","Borradores abiertos"),self.open_count(),MAX_OPEN_DRAFTS,
             tr(locale,"Need preservation","Requieren conservación"),self.attention_count()));
+        if let Some(batch)=&self.batch{
+            lines.push(tr(locale,"Select captured files explicitly. Replace all matches in selected captures only; not all workspace files. Empty replacement deletes matching text.",
+                "Selecciona archivos capturados explícitamente. Reemplaza todas las coincidencias solo en las capturas elegidas, no en todo el workspace. El reemplazo vacío elimina el texto.").into());
+            lines.push(format!("{}: {} · {}: {}",tr(locale,"Selected files","Archivos seleccionados"),batch.selected.len(),
+                tr(locale,"Replacement","Reemplazo"),escaped(batch.input.query().as_bytes(),256)));
+            if batch.review.is_some(){
+                lines.push(tr(locale,"Review counts, hashes and first changed excerpts. Confirmation creates/edits memory drafts only; undo individually in each tab. Disk captures are earlier observations, not live files.",
+                    "Revisa recuentos, hashes y primeros extractos cambiados. Confirmar solo crea/edita borradores en memoria; deshaz individualmente en cada pestaña. Las capturas de disco son observaciones previas, no archivos en vivo.").into());
+            }
+            if !batch.selected.is_empty()&&!self.batch_capacity(&batch.selected){
+                lines.push(tr(locale,"Selected files exceed remaining draft slots or are no longer available.",
+                    "Los archivos seleccionados exceden las pestañas libres o ya no están disponibles.").into());
+            }
+            if batch.rejected||batch.input.rejected(){
+                lines.push(tr(locale,"Review rejected: stale capture, unchanged text, invalid input or editor limit. No drafts changed.",
+                    "Revisión rechazada: captura obsoleta, texto sin cambios, entrada inválida o límite del editor. No se modificaron borradores.").into());
+            }
+            return lines;
+        }
         if let Some(input)=&self.global_input{
             let scope=self.search_scope();
             lines.push(format!("{}: {} · {}",tr(locale,"Search scope","Ámbito de búsqueda"),
@@ -1076,6 +1258,10 @@ impl WorkspaceView{
             return lines;
         }
         if self.draft_list{
+            if let Some((files,changes))=self.batch_applied{
+                lines.push(format!("{}: {files} · {}: {changes} · {}",tr(locale,"Drafts changed","Borradores modificados"),
+                    tr(locale,"Replacements","Reemplazos"),tr(locale,"No disk writes","Sin escrituras en disco")));
+            }
             lines.push(tr(locale,"Select an open file to resume its retained draft. No disk read or write is performed.","Selecciona un archivo abierto para continuar su borrador conservado. No se lee ni escribe en disco.").into());return lines;
         }
         if let Some(draft)=&self.draft{
@@ -1913,6 +2099,90 @@ mod global_search_view_tests{
         assert!(apply(&mut v,WorkspaceCommand::CancelInput));
         assert!(apply(&mut v,WorkspaceCommand::BeginGlobalSearch));
         assert!(key(&mut v,Key::Escape));assert!(v.dirty_state().1);Ok(())
+    }
+    #[test]
+    fn batch_review_creates_multiple_drafts_with_individual_undo_and_no_writes()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        search(&mut v,"needle")?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginBatch));
+        assert!(!apply(&mut v,WorkspaceCommand::PrepareBatch));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(0)));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(2)));
+        assert!(key(&mut v,Key::Paste("changed")));
+        assert!(apply(&mut v,WorkspaceCommand::PrepareBatch));
+        assert!(v.parked.is_empty());assert!(v.batch.as_ref().is_some_and(|b|b.review.is_some()));
+        assert!(!apply(&mut v,WorkspaceCommand::OpenSearchHit(0)));
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::ConfirmBatch));
+        assert!(!v.apply(old,WorkspaceCommand::ConfirmBatch,Locale::En));assert!(!v.ready());
+        assert_eq!(v.batch_applied,Some((2,2)));assert!(v.draft_list);
+        assert!(v.parked.iter().all(|d|d.draft.dirty()&&d.draft.preview.file.text.contains("changed")));
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(apply(&mut v,WorkspaceCommand::UndoDraft));
+        assert!(v.draft.as_ref().is_some_and(|d|!d.dirty()));
+        assert!(v.parked[0].draft.dirty());
+        assert_eq!(std::fs::read_to_string(root.join("outside.txt"))?,"needle outside");
+        assert_eq!(std::fs::read_to_string(root.join("src/b.txt"))?,"needle two");Ok(())
+    }
+    #[test]
+    fn batch_mixes_retained_draft_and_disk_and_preserves_prior_undo()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        make_retained_draft(&mut v)?;overlay_search(&mut v,"needle")?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginBatch));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(0)));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(1)));
+        assert!(key(&mut v,Key::Paste("new")));
+        assert!(key(&mut v,Key::Enter));assert!(apply(&mut v,WorkspaceCommand::ConfirmBatch));
+        assert_eq!(v.batch_applied,Some((2,2)));
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="é DRAFT new"));
+        assert!(apply(&mut v,WorkspaceCommand::UndoDraft));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="é DRAFT needle"));
+        assert!(apply(&mut v,WorkspaceCommand::UndoDraft));
+        assert!(v.current_preview().is_some_and(|p|p.file.text.ends_with("needle\n")&&!p.file.text.contains("DRAFT")));Ok(())
+    }
+    #[test]
+    fn batch_cancel_and_edit_review_keep_exact_result_page()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        std::fs::write(root.join("outside.txt"),"needle\n".repeat(PAGE+1))?;
+        search(&mut v,"needle")?;assert!(apply(&mut v,WorkspaceCommand::Next));
+        assert_eq!(v.start,PAGE);
+        assert!(apply(&mut v,WorkspaceCommand::BeginBatch));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(0)));
+        assert!(apply(&mut v,WorkspaceCommand::PrepareBatch));
+        assert!(v.batch.as_ref().is_some_and(|b|b.review.is_some()));
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::EditBatch));
+        assert!(!v.apply(old,WorkspaceCommand::ConfirmBatch,Locale::En));
+        assert!(key(&mut v,Key::Escape));assert_eq!(v.start,PAGE);assert!(v.parked.is_empty());
+        assert!(matches!(v.payload,Some(Payload::GlobalSearch(_))));Ok(())
+    }
+    #[test]
+    fn batch_rejects_entire_review_when_one_file_would_exceed_limits()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        std::fs::write(root.join("src/b.txt"),"x\n".repeat(crate::MAX_BUFFER_BYTES/2))?;
+        std::fs::write(root.join("outside.txt"),"x")?;
+        search(&mut v,"x")?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginBatch));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(0)));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(1)));
+        assert!(key(&mut v,Key::Paste("xx")));
+        assert!(apply(&mut v,WorkspaceCommand::PrepareBatch));
+        assert!(v.batch.as_ref().is_some_and(|b|b.rejected&&b.review.is_none()));
+        assert!(!apply(&mut v,WorkspaceCommand::ConfirmBatch));assert!(v.parked.is_empty());Ok(())
+    }
+    #[test]
+    fn batch_disk_capture_is_not_a_live_claim_and_save_remains_separate()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        search(&mut v,"needle")?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginBatch));assert!(apply(&mut v,WorkspaceCommand::ToggleBatchFile(0)));
+        assert!(key(&mut v,Key::Paste("new")));assert!(key(&mut v,Key::Enter));
+        std::fs::write(root.join("outside.txt"),"external")?;
+        assert!(apply(&mut v,WorkspaceCommand::ConfirmBatch));
+        assert_eq!(std::fs::read_to_string(root.join("outside.txt"))?,"external");
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="new outside"));
+        assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));
+        assert!(apply(&mut v,WorkspaceCommand::Recheck));finish(&mut v)?;
+        assert!(v.draft.as_ref().is_some_and(|d|matches!(d.external,External::Changed(_))));Ok(())
     }
     #[test]
     fn results_pagination_rejects_nonvisible_indices_and_uses_same_scope()->io::Result<()>{
