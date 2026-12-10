@@ -4,6 +4,10 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F22 helper C++17 OpenVINO opt-in con CMake SDK exacto suministrado por operador, inventario de IDs CPU/GPU/NPU, inferencia de grafo ReLU o IR estático f32, verificación de dispositivo efectivo, warmup + cinco repeticiones, protocolo OVP1, lector Rust/CLI y comparación numérica CPU. 12 pruebas Rust escritas, no ejecutadas.
+- [ ] F22 residual del probe: SDK/driver/licencias/hashes, compilación física y ejecución Intel, identidad/pool, modelos auxiliares reales/tokenizer, conversión/caché, supervisor OS, timeout/cancelación y reservas comunes. Helper manual no es adapter de producto ni certifica compatibilidad, calidad o limpieza; gates F18/F21 abiertos.
+- [ ] Validación diferida: cargo test -p ai-runtime --test openvino_probe; build CMake con SDK revisado y capturas CPU/GPU/NPU.
+
 - [x] F20/F21/F22 incremento independiente: búsqueda acotada de placements contiguos con costes por capa, KV, scratch, pools compartidos, rutas direccionales calibradas y top-K estimado; contraste con rangos observados. Coordinador F22 de intentos exactos, deadline acumulado, fallback explícito único y cuarentena ante limpieza incierta. 21 pruebas Rust escritas, no ejecutadas; sin dependencias nuevas.
 - [ ] F20/F21/F22 residual: colector real de placement/costes/tráfico y claves canónicas, upstream fijado, RPC seguro y supervisado, reserva física común, persistencia, adaptadores Intel/OpenVINO y detección real, compilación/caché, conversión y calidad, matriz física. Los candidatos son estimaciones, no recibos medidos. F02/F18/F19/F20 gates abiertos; no habilitar producto.
 - [ ] Validación diferida: cargo test -p ai-runtime-llamacpp --test placement_search y -p ai-runtime --test accelerator_session; evidencia física y gates pendientes.

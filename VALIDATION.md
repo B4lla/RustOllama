@@ -14,3 +14,7 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ## F20/F21/F22 independiente
 
 21 pruebas nuevas escritas (10 placement_search, 11 accelerator_session), sin ejecución, compilación ni medición física. No RPC, SDK Intel ni detección real. Sin fases cerradas. Ver docs/distributed-inference-lab.md y docs/accelerator-lab.md.
+
+## F22 — probe nativo OpenVINO
+
+Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12 pruebas Rust escritas, no ejecutadas. Sin SDK instalado, versión seleccionada, compilación C++/Rust, ejecución, mediciones, CI ni compatibilidad física. Ver native/openvino-probe/README.md. No se declaran fases cerradas.

@@ -45,3 +45,7 @@ cargo test --locked -p ai-runtime --test accelerator_session
 cargo test --locked -p ai-runtime --test accelerator
 ```
 11 pruebas nuevas escritas, no ejecutadas. No inicia runtimes, no detecta Intel, no convierte modelos ni afirma que una tarea esté soportada. Pendiente integración física, adapter y caché, exclusión F21 y autoridad de sesión.
+
+## F22 — probe nativo OpenVINO
+
+`native/openvino-probe` contiene helper C++17 opt-in y protocolo OVP1. Usa APIs oficiales documentadas de enumeración, compilación e inferencia; grafo ReLU sintético o IR local f32 estático y acotado, sin AUTO, sin fallback silencioso, sin descarga. `ai-runtime::openvino_probe` y `ov-capture` validan capturas completas, tiempos, salidas y comparación numérica explícita. No es OpenVINO GenAI, no ejecuta tareas reales de lenguaje ni se integra con supervisor; no hay detección física ejecutada ni SDK/driver certificado. Ver `native/openvino-probe/README.md`. Doce pruebas Rust escritas, no ejecutadas.

@@ -85,3 +85,7 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 ## F20/F21/F22 — planificación e intentos
 
 Enumeración de placements estimados contiguos con costes por capa, pools físicos y calibración de tráfico por segmento, top-K acotado y contraste de rangos; lifecycle F22 puro con fallback único y bloqueo de limpieza incierta. Código escrito, 21 tests no ejecutados. Sin lanzamiento, integración de reservas, telemetría ni hardware real.
+
+## F22 — diagnóstico OpenVINO nativo
+
+Fuente C++17 opt-in de enumeración CPU/GPU/NPU e inferencia grafo sintético/IR estático f32, medición por repetición y comprobación de dispositivo efectivo, lector OVP1 y CLI Rust: escritos, no compilados ni ejecutados. Sin SDK fijado, identidad física, adapter de producto, calidad o reserva/limpieza real.

@@ -600,3 +600,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ## F20/F21/F22 — búsqueda e intentos
 
 D162/D172/D173/D182/D183 avanzan parcialmente. Caps de búsqueda, orden por suma de tiempos estimados y scratch conservador son decisiones defensivas de laboratorio, no SLA ni modelo de coste físico validado; no inferir tráfico por frontera ni usar predicciones como medición. El contrato de intento permite un único fallback explícito tras limpieza, exige mismo pool y no crea leases globales. Pendiente evidencia auténtica de picos/calibración, compatibilidad de runtime y versiones, reservas distribuidas, conversión/compilación/caché y supervisor OS. D160–D186 permanecen abiertas; sin cambio A1–A5.
+
+## F22 — diagnóstico OpenVINO manual
+
+D178–D184: API pública 2025 revisada, SDK exacto y hashes/licencias aún por verificar. CMake exige selección explícita sin descarga; el helper manual limita IDs, IR f32 estático, dimensiones y repeticiones, rechaza aliases de dispositivo efectivo no mapeados. Límites 4096 elementos, 32 IDs y seis inferencias son defensivos; tolerancias numéricas las proporciona revisor, no hay criterio de calidad de producto. No se supone CPU/GPU/NPU disponible por enumeración ni se elige modelo auxiliar. Quedan supervisión OS, conversión, caché, memoria, integración y evidencia física. Sin cambio A1–A5.
