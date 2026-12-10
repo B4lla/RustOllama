@@ -59,6 +59,20 @@ impl Instance {
     pub async fn append_event(&self, event: &RunEvent) -> Result<()> {
         self.append_event_inner(event, None).await
     }
+    /// Existing-run completion/update only. A stale worker must not recreate
+    /// a deleted or unknown run, nor update a run after recovery. The expected
+    /// predecessor is checked inside the same transaction as the append.
+    /// This is a local metadata fence, not authority to execute external effects.
+    pub async fn append_event_if_current(
+        &self, event: &RunEvent, expected_sequence: u64, expected_state: RunState,
+    ) -> Result<()> {
+        if expected_sequence == 0 || expected_sequence.checked_add(1) != Some(event.sequence())
+            || terminal(expected_state) {
+            return Err(StoreError::InvalidEvent);
+        }
+        self.append_event_with_fence(event, None, Some((expected_sequence, expected_state))).await
+    }
+
     /// Offline trusted caller: atomically create the first queued event and bind its session.
     /// UID must be obtained by the caller, never accepted as an IPC claim.
     pub async fn append_session_start(&mut self, uid: u32, session: &SessionId, event: &RunEvent) -> Result<()> {
@@ -66,6 +80,13 @@ impl Instance {
         self.append_event_inner(event, Some((uid, session))).await
     }
     async fn append_event_inner(&self, event: &RunEvent, binding: Option<(u32, &SessionId)>) -> Result<()> {
+        self.append_event_with_fence(event, binding, None).await
+    }
+
+    async fn append_event_with_fence(
+        &self, event: &RunEvent, binding: Option<(u32, &SessionId)>,
+        fence: Option<(u64, RunState)>,
+    ) -> Result<()> {
         if event.version() != Version::V1 || event.state() == RunState::Interrupted { return Err(StoreError::InvalidEvent); }
         let seq = integer(event.sequence())?;
         let created = integer(event.created_ms())?;
@@ -80,6 +101,7 @@ impl Instance {
             .bind(owner).bind(run).fetch_optional(&mut *tx).await?;
         match existing {
             None => {
+                if fence.is_some() { return Err(StoreError::InvalidEvent); }
                 if seq != 1 || event.state() != RunState::Queued { return Err(StoreError::InvalidEvent); }
                 sqlx::query("INSERT INTO run(owner_id,run_id,correlation_id,created_ms,last_ms,last_seq,state) VALUES(?,?,?,?,?,?,?)")
                     .bind(owner).bind(run).bind(correlation).bind(created).bind(timestamp).bind(seq).bind(state)
@@ -92,6 +114,11 @@ impl Instance {
                 }
             }
             Some((prior_correlation, prior_created, last, last_ms, prior_state)) => {
+                if let Some((expected_sequence, expected_state)) = fence {
+                    if integer(expected_sequence)? != last || state_name(expected_state) != prior_state {
+                        return Err(StoreError::InvalidEvent);
+                    }
+                }
                 if binding.is_some() || prior_correlation != correlation || prior_created != created || last.checked_add(1) != Some(seq)
                     || timestamp < last_ms || terminal(parse_state(&prior_state)?) || event.state() == RunState::Queued {
                     return Err(StoreError::InvalidEvent);

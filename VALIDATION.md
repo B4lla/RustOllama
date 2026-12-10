@@ -25,3 +25,5 @@ No se ha cambiado el esquema ni el lockfile. La recuperación de salida conserva
 Recuperación general guardada y reap: 3 pruebas Rust de persistencia y 2 de subprocess escritas, no ejecutadas. No se acredita kill físico, suspensión OS ni integración de proveedores; comprobar salida real y lease ocupado.
 
 Snapshot/claim/boot-clock: dos tests unitarios Linux y tres de persistencia escritos, no ejecutados. Validar disponibilidad de procfs, suspensión real, límite temporal y Windows sin fuente nativa.
+
+Windows/fence/drenaje: cinco tests escritos, no ejecutados (dos de reloj, dos de persistencia, uno de subprocess). Nueva dependencia exclusivamente Windows suspend-time =0.1.2; Cargo.lock no presente en esta rama, resolución y auditoría pendientes. No se acredita suspensión física ni fencing de efectos externos.

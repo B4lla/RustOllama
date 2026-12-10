@@ -607,3 +607,5 @@ Incrementos ADR-054: suelo durable de proyección, rechazo de expiración tras d
 ADR-054: recuperación general de metadatos con timestamp de proyección conservado cuando UTC no es fiable; denegación de readiness y recuperación post-reap sólo de mantenimiento fijo. Sin política de reanudación externa, fencing físico, identidad autenticada ni detección OS de suspensión. D212+ abiertas.
 
 ADR-054: señal adicional Linux /proc/uptime e Instant, margen defensivo existente; sin requisito nuevo de producto ni política de suspensión Windows. Snapshot temporal no concede autoridad. D212+ abiertas.
+
+ADR-054: wrapper suspend-time fijado exclusivamente Windows por restricción unsafe_code=forbid y necesidad de contador awake; revisar dependencia, licencia, MSRV y lockfile antes de aceptación. Fencing de metadatos local no sustituye leases de productores/proveedores ni autoriza efectos. D212+ abiertas.

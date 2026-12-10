@@ -113,7 +113,7 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     }
     // This is the daemon's own fixed worker, not a generic subprocess logger.
     // Drain concurrently with wait and cap output even if the child misbehaves.
-    let drain = tokio::spawn(async move {
+    let mut drain = tokio::spawn(async move {
         let mut bytes = Vec::new();
         output.take(MAX_WORKER_OUTPUT + 1).read_to_end(&mut bytes).await?;
         if bytes.len() as u64 > MAX_WORKER_OUTPUT {
@@ -121,6 +121,9 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         }
         Ok::<_, io::Error>(bytes)
     });
+    // A failed output drain is also a supervisor failure, not a reason
+    // to wait out the entire run budget. Successful EOF may precede wait.
+    let mut early_output = None;
     let outcome = tokio::select! {
         biased;
         _ = signals.wait() => {
@@ -131,13 +134,30 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         }
         _ = tokio::time::sleep(RUN_LIMIT) => None,
         status = child.wait() => Some(status),
+        output = &mut drain => {
+            match output {
+                Ok(Ok(bytes)) => {
+                    early_output = Some(bytes);
+                    tokio::select! {
+                        biased;
+                        _ = signals.wait() => None,
+                        status = timeout(REAP_LIMIT, child.wait()) => status.ok(),
+                    }
+                }
+                Ok(Err(error)) => Some(Err(error)),
+                Err(_) => Some(Err(io::Error::other("worker output drain failed"))),
+            }
+        },
     };
     drop(control);
     match outcome {
         Some(Ok(status)) if status.success() => {
-            let bytes = timeout(REAP_LIMIT, drain).await
-                .map_err(|_| io::Error::other("worker output drain timed out"))?
-                .map_err(|_| io::Error::other("worker output drain failed"))??;
+            let bytes = match early_output {
+                Some(bytes) => bytes,
+                None => timeout(REAP_LIMIT, drain).await
+                    .map_err(|_| io::Error::other("worker output drain timed out"))?
+                    .map_err(|_| io::Error::other("worker output drain failed"))??,
+            };
             acknowledge(WAITING)?;
             acknowledge(PREPARED)?;
             acknowledge(&bytes)

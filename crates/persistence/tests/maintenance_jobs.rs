@@ -626,3 +626,64 @@ async fn guarded_claim_rejects_future_floor_without_changing_history() -> TestRe
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_run_completion_cannot_cross_recovery_fence_or_recreate_run() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("active")?;
+    let missing = RunId::parse("missing")?;
+    let correlation = CorrelationId::parse("corr")?;
+    let event = |run: &RunId, sequence, timestamp_ms, state| RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: correlation.clone(), version: Version::V1,
+        sequence, created_ms: 100, timestamp_ms, origin: Origin::ExternalProvider, state,
+    });
+    let start = event(&run, 1, 100, RunState::Queued)?;
+    let running = event(&run, 2, 200, RunState::Model)?;
+    let finish = event(&run, 3, 300, RunState::Completed)?;
+    db.append_event(&start).await?;
+    assert!(matches!(db.append_event_if_current(&running, 1, RunState::Preparing).await, Err(StoreError::InvalidEvent)));
+    db.append_event_if_current(&running, 1, RunState::Queued).await?;
+    assert!(matches!(db.append_event_if_current(&running, 1, RunState::Queued).await, Err(StoreError::InvalidEvent)));
+    let missing_finish = event(&missing, 2, 200, RunState::Completed)?;
+    assert!(matches!(db.append_event_if_current(&missing_finish, 1, RunState::Queued).await, Err(StoreError::InvalidEvent)));
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let recovery = db.recover_interrupted_guarded(|| Ok(250)).await?;
+    assert_eq!(recovery.report.interrupted, 1);
+    assert!(matches!(db.append_event_if_current(&finish, 2, RunState::Model).await, Err(StoreError::InvalidEvent)));
+    assert!(matches!(db.append_event(&finish).await, Err(StoreError::InvalidEvent)));
+    let after = db.events_after(&owner, &run, 0, 10).await?;
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[2].event.state(), RunState::Interrupted);
+    assert!(db.events_after(&owner, &missing, 0, 10).await?.is_empty());
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_run_update_is_scoped_to_owner_and_exact_predecessor() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let a = OwnerId::parse("owner-a")?;
+    let b = OwnerId::parse("owner-b")?;
+    let run = RunId::parse("same-run")?;
+    let correlation = CorrelationId::parse("corr")?;
+    let event = |owner: &OwnerId, sequence, timestamp_ms, state| RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: correlation.clone(), version: Version::V1,
+        sequence, created_ms: 100, timestamp_ms, origin: Origin::Local, state,
+    });
+    for owner in [&a, &b] {
+        db.append_event(&event(owner, 1, 100, RunState::Queued)?).await?;
+    }
+    db.append_event_if_current(&event(&a, 2, 200, RunState::Model)?, 1, RunState::Queued).await?;
+    db.append_event_if_current(&event(&a, 3, 300, RunState::Completed)?, 2, RunState::Model).await?;
+    assert!(matches!(db.append_event_if_current(&event(&b, 3, 300, RunState::Completed)?, 2, RunState::Model).await, Err(StoreError::InvalidEvent)));
+    assert_eq!(db.events_after(&a, &run, 0, 10).await?.len(), 3);
+    assert_eq!(db.events_after(&b, &run, 0, 10).await?.len(), 1);
+    db.close().await;
+    Ok(())
+}

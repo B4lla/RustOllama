@@ -287,6 +287,7 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     return Err(StoreError::MaintenanceClock);
                 }
                 if signals.stop_pending().await { return Ok(()); }
+                clock.sample()?;
                 println!("ready (no IPC); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
                 signals.wait().await;
                 Ok::<(), StoreError>(())

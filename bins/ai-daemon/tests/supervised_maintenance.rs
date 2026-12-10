@@ -287,3 +287,26 @@ async fn normal_daemon_refuses_readiness_when_durable_clock_floor_is_future() ->
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn two_supervisors_never_duplicate_a_durable_check() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let id = JobId::parse("one-attempt")?;
+    db.queue_check_job(&id, 100).await?;
+    db.close().await;
+    let (a, b) = tokio::join!(
+        daemon("lab-supervise-maintenance", dir.path()),
+        daemon("lab-supervise-maintenance", dir.path()),
+    );
+    let (a, b) = (a?, b?);
+    assert!(a.status.success() || b.status.success());
+    let db = Instance::open(dir.path()).await?;
+    let state = db.check_job_status(&id).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(state.state, CheckJobState::Passed);
+    let events = db.check_job_history(&id).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(events.iter().filter(|event| event.state == CheckJobState::Running).count(), 1);
+    assert_eq!(events.len(), 3);
+    db.close().await;
+    Ok(())
+}

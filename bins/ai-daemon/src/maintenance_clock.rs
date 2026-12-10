@@ -13,13 +13,27 @@ pub struct ClockGuard {
     anchor: Option<(u64, Duration)>,
     last: Option<(u64, Duration)>,
     blocked: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     boot: BootGuard,
+    #[cfg(windows)]
+    awake_epoch: suspend_time::SuspendUnawareInstant,
+    #[cfg(windows)]
+    awake_last: suspend_time::SuspendUnawareInstant,
 }
 
 impl ClockGuard {
     pub fn new() -> Self {
-        Self { epoch: Instant::now(), anchor: None, last: None, blocked: false, #[cfg(target_os = "linux")] boot: BootGuard::default() }
+        #[cfg(windows)]
+        let awake = suspend_time::SuspendUnawareInstant::now();
+        Self {
+            epoch: Instant::now(), anchor: None, last: None, blocked: false,
+            #[cfg(any(target_os = "linux", windows))]
+            boot: BootGuard::default(),
+            #[cfg(windows)]
+            awake_epoch: awake,
+            #[cfg(windows)]
+            awake_last: awake,
+        }
     }
 
     pub fn observe(&mut self, utc_ms: u64) -> Result<(), StoreError> {
@@ -32,6 +46,24 @@ impl ClockGuard {
                 self.blocked = true;
                 return Err(error);
             }
+        }
+        #[cfg(windows)]
+        {
+            if self.blocked { return Err(StoreError::MaintenanceClock); }
+            // QPC (std Instant) includes sleep on Windows. The unbiased
+            // interrupt clock excludes it. Check ordering before subtraction,
+            // since the wrapper saturates reversed subtraction to zero.
+            let awake = suspend_time::SuspendUnawareInstant::now();
+            let checked = if awake < self.awake_last || awake < self.awake_epoch {
+                Err(StoreError::MaintenanceClock)
+            } else {
+                self.boot.observe(monotonic, awake - self.awake_epoch)
+            };
+            if let Err(error) = checked {
+                self.blocked = true;
+                return Err(error);
+            }
+            self.awake_last = awake;
         }
         self.observe_at(utc_ms, monotonic)
     }
@@ -80,14 +112,14 @@ impl ClockGuard {
 // Linux /proc/uptime includes suspension, unlike CLOCK_MONOTONIC. Comparing
 // these two clocks gives a third independent signal without unsafe FFI or a
 // background polling thread. A missing/malformed source fails closed on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, test))]
 #[derive(Debug, Default)]
 struct BootGuard {
     first: Option<(Duration, Duration)>,
     last: Option<(Duration, Duration)>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, test))]
 impl BootGuard {
     fn observe(&mut self, boot: Duration, mono: Duration) -> Result<(), StoreError> {
         for (prior_boot, prior_mono) in [self.first, self.last].into_iter().flatten() {
@@ -143,7 +175,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn boot_clock_detects_suspend_and_cumulative_discontinuity() -> Result<(), StoreError> {
         let mut boot = BootGuard::default();
@@ -157,6 +188,29 @@ mod tests {
         let mut reversed = BootGuard::default();
         reversed.observe(ms(100000), ms(1000))?;
         assert!(reversed.observe(ms(99999), ms(1001)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn paired_clock_detects_sleep_with_both_clock_directions() -> Result<(), StoreError> {
+        // Linux: boot advances while Instant pauses. Windows: Instant
+        // advances while the unbiased interrupt clock pauses.
+        for (elapsed_including, elapsed_awake) in [(10000, 1000), (1000, 10000)] {
+            let mut pair = BootGuard::default();
+            pair.observe(ms(0), ms(0))?;
+            pair.observe(ms(1000), ms(1000))?;
+            assert!(matches!(pair.observe(ms(elapsed_including + 1000), ms(elapsed_awake + 1000)),
+                Err(StoreError::MaintenanceClock)));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_clock_can_be_sampled() -> Result<(), StoreError> {
+        let mut clock = ClockGuard::new();
+        clock.sample()?;
+        clock.sample()?;
         Ok(())
     }
 

@@ -123,6 +123,7 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
             log.record(Event::Stopped);
             return Ok(());
         }
+        clock.sample()?;
         println!("ready (Linux diagnostic IPC only); recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
         log.record(Event::Ready);
         let stop = tokio::select! {

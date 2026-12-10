@@ -19,3 +19,5 @@ Añadir casos de deriva acumulada, suelo durable futuro, despertar tardío con r
 Validar recovery general con reloj rechazado, suelo combinado, preflight corrupto, negativa de readiness y reap del hijo. Probar kill real y contención del lease en Windows/Linux; los fixtures no certifican procesos huérfanos ni efectos externos.
 
 Validar /proc/uptime en Linux normal, contenedor y suspensión real; fuente ausente debe bloquear. Comprobar snapshot en límites inclusivo/exclusivo, running y suelo de claim. Windows sólo guard existente.
+
+Resolver dependencia Windows y lockfile antes de --locked; ejecutar test nativo de reloj y suspensión real, dos tests de fencing de eventos y concurrencia de supervisores. Revisar drenaje EOF/error/timeout; no certificar compatibilidad sin ejecución.
