@@ -9,6 +9,8 @@ use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Seek,
 use tempfile::NamedTempFile;
 
 mod migration;
+mod files;
+pub use files::{FileImportReview, FileExportReceipt, QuotaReview};
 mod maintenance;
 mod recovery;
 mod catalog;

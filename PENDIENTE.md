@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F03 (ADR-093): preview/import/export de archivos generales, comprobación de hash y revisión, no overwrite, cuota de pico, CLI opt-in y cuatro pruebas escritas (una Unix-only), no ejecutadas. Objetivos locales de hash/dedup/cuota implementados; F03 producto sigue abierto.
+
 - [x] F16 (ADR-092): binding local UID/dev/inode de DB fuente y journal, sidecar create_new/sync y comprobación antes/después de abrir SQLite. Dos pruebas escritas, no ejecutadas; sin rebind automático ni prueba de autenticidad.
 
 - [x] F16 (ADR-091): ejecutable Linux opt-in separado, init/status/receipts/drain/resolve, lease cooperante y rutas privadas, lectura scheduler read-only y sink local notify-send acotado. Tres pruebas escritas, no ejecutadas.

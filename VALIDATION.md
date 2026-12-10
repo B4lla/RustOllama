@@ -88,3 +88,5 @@ F16 inspección/drenado (ADR-090): dos pruebas Rust escritas, no ejecutadas. Mis
 F16 host Linux (ADR-091): tres pruebas escritas, no ejecutadas. `cargo test --locked -p ai-daemon --features linux-scheduler-notice-lab --bin ai-daemon-notice-lab`; sin prueba de sesión D-Bus ni de crash físico. Aristas Cargo locales opcionales y SQLx ya fijado; lockfile pendiente.
 
 F16 binding local (ADR-092): dos pruebas escritas, no ejecutadas; reemplazo de archivos y recorrido de fixture persistente. Mismo comando ADR-091; sin validación física de crash ni identidad autenticada.
+
+F03 archivos generales (ADR-093): cuatro pruebas escritas (una Unix-only), no ejecutadas; `cargo test --locked -p ai-model-store --features shared-cas-lab --test shared_files --test store`. CLI opt-in, sin esquema nuevo ni dependencias externas.

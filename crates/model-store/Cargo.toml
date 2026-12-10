@@ -1,5 +1,6 @@
 [package]
 name = "ai-model-store"
+default-run = "model-store-probe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,6 +22,7 @@ zeroize = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 
 [features]
+shared-cas-cli = ["shared-cas-lab", "dep:tokio"]
 shared-cas-lab = ["dep:sqlx"]
 remote-http-lab = ["dep:reqwest"]
 remote-worker-lab = ["shared-cas-lab", "remote-http-lab", "dep:tokio"]
@@ -35,3 +37,8 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "shared-cas-probe"
+path = "src/bin/shared_cas_probe.rs"
+required-features = ["shared-cas-cli"]
