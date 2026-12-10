@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-092): binding local UID/dev/inode de DB fuente y journal, sidecar create_new/sync y comprobación antes/después de abrir SQLite. Dos pruebas escritas, no ejecutadas; sin rebind automático ni prueba de autenticidad.
+
 - [x] F16 (ADR-091): ejecutable Linux opt-in separado, init/status/receipts/drain/resolve, lease cooperante y rutas privadas, lectura scheduler read-only y sink local notify-send acotado. Tres pruebas escritas, no ejecutadas.
 - [ ] F16 host: Windows nativo, autoridad/IPC de producto, retención, autenticidad, exclusión de child huérfano y validación física D-Bus/ACL/crash; integración del daemon principal sigue gated.
 

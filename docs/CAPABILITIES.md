@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Binding local F16 (lab Linux) | UID/dev/inode de ambos DB, sidecar durable y rechazo de sustitución | 2 Rust escritas, no ejecutadas; no autenticidad ni rebind |
 | Host Linux F16 (lab opt-in) | Binario separado, lease cooperante, operaciones explícitas y sink notify-send local | 3 Rust escritas, no ejecutadas; sin prueba D-Bus, IPC, Windows ni producto |
 | Inspección y drenado F16 (lab) | Cursor confirmado, recibos paginados, prefijo fijo, máximo ocho lotes por evento y parada conservadora | 2 Rust escritas, no ejecutadas; sin timer/daemon/IPC/OS |
 | Consumidor F16 de notificaciones (lab) | Cursor durable, intent y recibo host, revisión exacta sin replay, journal SQLite separado acotado | 4 Rust escritas, no ejecutadas; sin exclusión física, daemon, IPC ni entrega OS |

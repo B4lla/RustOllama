@@ -8,7 +8,7 @@ use ai_agent_core::scheduler::durable::StoreFailure;
 use ai_domain::{ConversationId, OwnerId, ProjectId, WorkspaceId};
 use ai_tool_broker::Scope;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
-use std::{env, ffi::OsString, fs::{self, File, OpenOptions}, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{env, ffi::OsString, fs::{self, File, OpenOptions}, io::{self, Read, Write}, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 const HELP: &str = "F16 Linux notification laboratory (private disposable DB only)
 usage:
@@ -108,6 +108,32 @@ impl Roots {
         if (path.dev(), path.ino()) != (handle.dev(), handle.ino()) { return Err(LabError::Path); }
         Ok(f)
     }
+    /// Bind the two physical local file identities before any consumer effect.
+    /// This detects accidental copies/replacements, not inode reuse or a
+    /// hostile same-UID writer. Restore requires a new reviewed journal.
+    fn binding(&self, install: bool) -> Result<()> {
+        let s=checked_file(&self.source.join("scheduler.sqlite3"),self.uid)?;
+        let j=checked_file(&self.journal.join("notice-delivery.sqlite3"),self.uid)?;
+        if (s.dev(),s.ino())==(j.dev(),j.ino()) {return Err(LabError::Path);}
+        let expected=format!("rustollama-notice-binding-v1\nuid={}\nsource={}:{}\njournal={}:{}\n",
+            self.uid,s.dev(),s.ino(),j.dev(),j.ino());
+        let path=self.journal.join("binding.v1");
+        if install {
+            let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+            f.write_all(expected.as_bytes())?;
+            f.sync_all()?;
+            File::open(&self.journal)?.sync_all()?;
+        }
+        let before=checked_file(&path,self.uid)?;
+        if before.len()!=expected.len() as u64 {return Err(LabError::Path);}
+        let f=File::open(&path)?;
+        let opened=f.metadata()?;
+        if (before.dev(),before.ino())!=(opened.dev(),opened.ino()) {return Err(LabError::Path);}
+        let mut bytes=Vec::new();
+        f.take(256).read_to_end(&mut bytes)?;
+        if bytes!=expected.as_bytes() {return Err(LabError::Path);}
+        Ok(())
+    }
     async fn connections(&self, install: bool) -> Result<(SqliteConnection, SqliteConnection)> {
         let path = self.journal.join("notice-delivery.sqlite3");
         if install {
@@ -115,6 +141,7 @@ impl Roots {
             OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
         }
         checked_file(&path, self.uid)?;
+        self.binding(install)?;
         let source = SqliteConnectOptions::new().filename(self.source.join("scheduler.sqlite3"))
             .read_only(true).create_if_missing(false).foreign_keys(true).busy_timeout(Duration::from_secs(2));
         let journal = SqliteConnectOptions::new().filename(path)
@@ -122,6 +149,7 @@ impl Roots {
             .synchronous(sqlx::sqlite::SqliteSynchronous::Full);
         let source = SqliteConnection::connect_with(&source).await.map_err(|_| LabError::Sql)?;
         let journal = SqliteConnection::connect_with(&journal).await.map_err(|_| LabError::Sql)?;
+        self.binding(false)?;
         Ok((source, journal))
     }
 }
@@ -224,11 +252,12 @@ pub async fn main() -> ExitCode {
     }
 }
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     #[test]
     fn commands_require_confirmation_and_bounds() {
-        let args=|v:&[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let args=|v:&[&str]| v.iter().map(|&s|OsString::from(s)).collect::<Vec<_>>();
         assert!(command(&"drain".into(),&args(&["8","--confirm-notify"])).is_ok());
         assert!(command(&"drain".into(),&args(&["9","--confirm-notify"])).is_err());
         assert!(command(&"drain".into(),&args(&["1"])).is_err());
@@ -244,5 +273,55 @@ mod tests {
         assert!(matches!(roots.lock(),Err(LabError::Busy)));
         drop(first);
         assert!(roots.lock().is_ok());
+    }
+    #[tokio::test]
+    async fn binding_rejects_replaced_source_and_journal() {
+        let tmp=tempfile::tempdir().unwrap();
+        let uid=ai_ipc::linux::local_uid().unwrap();
+        let roots=Roots{source:tmp.path().join("source"),journal:tmp.path().join("journal"),uid};
+        fs::create_dir(&roots.source).unwrap();fs::create_dir(&roots.journal).unwrap();
+        let sp=roots.source.join("scheduler.sqlite3");
+        let jp=roots.journal.join("notice-delivery.sqlite3");
+        for p in [&sp,&jp] {OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap();}
+        roots.binding(true).unwrap();roots.binding(false).unwrap();
+        fs::rename(&sp,roots.source.join("old")).unwrap();
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&sp).unwrap();
+        assert!(matches!(roots.binding(false),Err(LabError::Path)));
+        fs::remove_file(&sp).unwrap();fs::rename(roots.source.join("old"),&sp).unwrap();
+        roots.binding(false).unwrap();
+        fs::rename(&jp,roots.journal.join("old")).unwrap();
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&jp).unwrap();
+        assert!(matches!(roots.binding(false),Err(LabError::Path)));
+    }
+    #[tokio::test]
+    async fn persistent_fixture_status_does_not_change_scheduler_generation() {
+        use ai_agent_core::scheduler::durable::DurableScheduler;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir().unwrap();
+        let src=tmp.path().join("source");let dst=tmp.path().join("journal");
+        for p in [&src,&dst] {
+            fs::create_dir(p).unwrap();
+            fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sp=src.join("scheduler.sqlite3");
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&sp).unwrap();
+        let opts=SqliteConnectOptions::new().filename(&sp).foreign_keys(true);
+        let mut db=SqliteConnection::connect_with(&opts).await.unwrap();
+        let store=SqliteCheckpointStore::install(&mut db).await.unwrap();
+        let scope=Scope{owner:OwnerId::parse("o").unwrap(),workspace:WorkspaceId::parse("w").unwrap(),project:None,conversation:None};
+        let q=DurableScheduler::initialize(store,scope,0,1).await.unwrap();
+        assert_eq!(q.generation().unwrap(),1);
+        drop(q);db.close().await.unwrap();
+        let args=|name:&str,tail:&[&str]|{
+            let mut a=vec![name.into(),src.as_os_str().to_owned(),dst.as_os_str().to_owned(),"o".into(),"w".into(),"-".into(),"-".into()];
+            a.extend(tail.iter().map(|&v|OsString::from(v)));a
+        };
+        run(&args("init",&["--confirm-private"])).await.unwrap();
+        run(&args("status",&[])).await.unwrap();
+        run(&args("receipts",&["-","1","32"])).await.unwrap();
+        assert!(run(&args("init",&["--confirm-private"])).await.is_err());
+        let mut db=SqliteConnection::connect_with(&opts).await.unwrap();
+        let g:i64=sqlx::query_scalar("SELECT max(generation) FROM scheduler_lab_generation").fetch_one(&mut db).await.unwrap();
+        assert_eq!(g,1);
     }
 }
