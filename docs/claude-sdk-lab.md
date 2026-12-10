@@ -34,3 +34,7 @@ Revisar lockfile/MSRV antes de usar `--locked`. 14 tests Rust escritos: admisió
 ## Modo humano CLI (separado de SDK)
 
 Ver `docs/evidence/f14-claude-manual/closure.md`. No se abre una ruta de SDK de suscripción; API facturable bloqueada por A2. El handoff explícito no ejecuta el binario, no captura login ni autoriza acciones por sí mismo.
+
+
+
+F14: supervisor host-side de terminal humana con aislamiento requerido, stop y release exactos. Backend físico y UI pendientes. Ver docs/evidence/f14-claude-supervisor/closure.md.

@@ -158,3 +158,119 @@ fn clock_regression_invalidates_preview_before_launch() {
     assert_eq!(g.confirm(c.clone(), &v, 1), Err(Error::Clock));
     assert_eq!(g.confirm(c, &v, 3), Err(Error::Correlation));
 }
+
+
+mod supervisor_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::supervisor as s;
+    use std::{cell::RefCell, rc::Rc};
+    struct Shared {
+        isolation: s::Isolation,
+        launches: usize,
+        stops: usize,
+        lost_launch: bool,
+        lost_stop: bool,
+        observation: s::Observation,
+        last: Option<Review>,
+    }
+    struct Host(Rc<RefCell<Shared>>);
+    impl s::Host for Host {
+        fn inspect(&mut self, _: &Verified) -> Result<s::Isolation, s::BackendError> {
+            Ok(self.0.borrow().isolation.clone())
+        }
+        fn launch(&mut self, h: &Handoff, _: &s::Isolation) -> Result<s::Launch, s::BackendError> {
+            let mut x = self.0.borrow_mut(); x.launches += 1; x.last = Some(h.review().clone());
+            if x.lost_launch { return Err(s::BackendError::UnknownEffect); }
+            Ok(s::Launch::Spawned(SpawnProof { review: h.review().clone(), process: process(),
+                observed_target: h.target().clone(), evidence: evidence("spawn") }))
+        }
+        fn observe(&mut self, _: &Review) -> Result<s::Observation, s::BackendError> {
+            Ok(self.0.borrow().observation.clone())
+        }
+        fn stop(&mut self, _: &Review, _: Option<&ProcessRef>) -> Result<(), s::BackendError> {
+            let mut x = self.0.borrow_mut(); x.stops += 1;
+            if x.lost_stop { Err(s::BackendError::UnknownEffect) } else { Ok(()) }
+        }
+    }
+    fn setup() -> (s::Supervisor<Host>, Rc<RefCell<Shared>>) {
+        let shared = Rc::new(RefCell::new(Shared {
+            isolation: s::Isolation { verified: verified(), native_login_only: true,
+                no_transcript_retention: true, no_model_input: true, no_shell_or_headless: true,
+                isolated_account_config: true, process_tree_contained: true, evidence: evidence("isolation") },
+            launches: 0, stops: 0, lost_launch: false, lost_stop: false,
+            observation: s::Observation::Alive(process()), last: None,
+        }));
+        (s::Supervisor::new(Host(Rc::clone(&shared)), EpochId::parse("epoch").unwrap(), 1), shared)
+    }
+    fn preview(sup: &mut s::Supervisor<Host>) -> s::Preview {
+        sup.preview(AttemptId::parse("attempt").unwrap(), verified(), 20, 2).unwrap()
+    }
+    #[test]
+    fn denies_recorded_terminal_or_uncontained_process() {
+        let (mut sup, h) = setup();
+        h.borrow_mut().isolation.no_transcript_retention = false;
+        assert_eq!(sup.preview(AttemptId::parse("attempt").unwrap(), verified(), 20, 2), Err(s::Error::Isolation));
+        h.borrow_mut().isolation.no_transcript_retention = true;
+        h.borrow_mut().isolation.process_tree_contained = false;
+        assert_eq!(sup.preview(AttemptId::parse("attempt").unwrap(), verified(), 20, 2), Err(s::Error::Isolation));
+        assert_eq!(h.borrow().launches, 0);
+    }
+    #[test]
+    fn review_drift_prevents_spawn() {
+        let (mut sup, h) = setup(); let p = preview(&mut sup);
+        h.borrow_mut().isolation.isolated_account_config = false;
+        assert_eq!(sup.launch(&p, evidence("confirm"), 3), Err(s::Error::Isolation));
+        assert_eq!(h.borrow().launches, 0);
+    }
+    #[test]
+    fn child_exit_retains_slot_until_tree_release() {
+        let (mut sup, h) = setup(); let p = preview(&mut sup);
+        sup.launch(&p, evidence("confirm"), 3).unwrap();
+        assert!(sup.status().can_accept_human_input);
+        h.borrow_mut().observation = s::Observation::DirectChildExited(process());
+        let status = sup.tick(4).unwrap(); assert!(status.direct_child_exited);
+        assert!(!status.can_accept_human_input); assert_eq!(h.borrow().stops, 1);
+        assert_eq!(sup.preview(AttemptId::parse("new").unwrap(), verified(), 20, 5), Err(s::Error::Busy));
+        h.borrow_mut().observation = s::Observation::Released(release(&p.review));
+        assert_eq!(sup.tick(6).unwrap().phase, Phase::Idle);
+    }
+    #[test]
+    fn unknown_stop_never_replayed_and_needs_reconciliation() {
+        let (mut sup, h) = setup(); let p = preview(&mut sup);
+        sup.launch(&p, evidence("confirm"), 3).unwrap(); h.borrow_mut().lost_stop = true;
+        assert_eq!(sup.stop(&p, 4), Err(s::Error::Uncertain));
+        sup.stop(&p, 5).unwrap(); assert_eq!(h.borrow().stops, 1);
+        h.borrow_mut().observation = s::Observation::Released(release(&p.review));
+        assert!(sup.tick(6).is_err());
+        let mut proof = release(&p.review); proof.reconciliation = Some(evidence("reconcile"));
+        h.borrow_mut().observation = s::Observation::Released(proof);
+        assert_eq!(sup.tick(7).unwrap().phase, Phase::Idle);
+    }
+    #[test]
+    fn lost_launch_cannot_repeat_or_adopt_pid() {
+        let (mut sup, h) = setup(); let p = preview(&mut sup); h.borrow_mut().lost_launch = true;
+        assert_eq!(sup.launch(&p, evidence("confirm"), 3), Err(s::Error::Uncertain));
+        assert_eq!(sup.launch(&p, evidence("confirm"), 4), Err(s::Error::Busy));
+        assert!(sup.tick(5).is_err()); assert_eq!(h.borrow().launches, 1);
+        let mut proof = release(&p.review); proof.reconciliation = Some(evidence("reconcile"));
+        h.borrow_mut().observation = s::Observation::Released(proof);
+        assert_eq!(sup.tick(6).unwrap().phase, Phase::Idle);
+    }
+    #[test]
+    fn live_revocation_blocks_input_and_requests_stop() {
+        let (mut sup, h) = setup(); let p = preview(&mut sup);
+        sup.launch(&p, evidence("confirm"), 3).unwrap();
+        h.borrow_mut().isolation.verified.account.state = AccountState::Revoked;
+        assert_eq!(sup.tick(4).unwrap().phase, Phase::StopRequired);
+        assert!(!sup.status().can_accept_human_input);
+        sup.tick(5).unwrap(); assert_eq!(h.borrow().stops, 1);
+    }
+    #[test]
+    fn foreign_process_observation_quarantines() {
+        let (mut sup, h) = setup(); let p = preview(&mut sup);
+        sup.launch(&p, evidence("confirm"), 3).unwrap();
+        h.borrow_mut().observation = s::Observation::Alive(ProcessRef { pid: 7, start_identity: 11 });
+        assert_eq!(sup.tick(4), Err(s::Error::Correlation));
+        assert_eq!(sup.status().phase, Phase::Uncertain);
+    }
+}

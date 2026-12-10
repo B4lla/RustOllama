@@ -85,3 +85,7 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 ### F14 CLI humano (laboratorio)
 
 Handoff y lifecycle host-side escritos, no ejecutados. Autenticación nativa del usuario, permisos nativos y gasto adicional cero requieren verificación externa antes de lanzar. Eventos estructurados, control programático de sesión/compactación y cuota: no disponibles en este modo del laboratorio. No se acredita soporte del proveedor.
+
+
+
+F14: supervisor host-side de terminal humana con aislamiento requerido, stop y release exactos. Backend físico y UI pendientes. Ver docs/evidence/f14-claude-supervisor/closure.md.

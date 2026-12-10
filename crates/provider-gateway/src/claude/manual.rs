@@ -286,3 +286,6 @@ impl Gate {
         Ok(())
     }
 }
+
+/// Dedicated host boundary for native human terminal lifecycle.
+pub mod supervisor;
