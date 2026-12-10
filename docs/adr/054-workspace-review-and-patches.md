@@ -40,3 +40,6 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 
 ## Incremento: transporte de LSP
 - EditorLsp liga proyecto local, buffer abierto, URI canónica codificada y hash sincronizado; rechaza consultas/diagnósticos obsoletos y server requests. Transporte inyectado; ChildLspTransport consume hijo autorizado, colas/hilos acotados, plazos de I/O y abort directo, sin selección/ejecución de binario ni control del árbol. Host F05 conserva autoridad, stderr, job objects, deadlines totales, reintento y permisos. Sin servidor real validado ni UI.
+
+## Incremento: adaptador CAS
+- Integración fuente contra API SharedCas de #5 5aa5e9d, paquete Cargo separado hasta reconciliar. Cada intento usa refs Revision bajo scope proyecto, 255 objetos únicos + manifiesto; snapshot durable con referencias transaccionales y handle explícito. Restore valida snapshot activo, membresía, manifest y blobs. No limpieza automática de intentos ni persistencia del handle; F01/F03 deben reconciliar. Sin merge ni lockfile generado; compilar ambas ramas antes de activar. No implica cifrado de CAS vivo ni autorización producto.

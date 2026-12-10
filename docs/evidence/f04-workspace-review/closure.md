@@ -46,3 +46,7 @@ Nueve pruebas escritas en checkpoint.rs, no ejecutadas: captura deduplicada y re
 ## Incremento: transporte LSP conectado a buffers
 
 Cinco pruebas nuevas escritas en lsp_transport.rs, no ejecutadas: URI/UTF-16/lifecycle, deriva de buffer, aislamiento raíz, rechazo server edits, timeout vs fallo. Implementado adaptador de pipes de Child ya autorizado, sin lanzamiento, sin job object/árbol de procesos y sin prueba real. Pendiente supervisor F05, deadlines totales y UI.
+
+## Incremento: adaptador SharedCas
+
+Código de integración separado contra #5 5aa5e9d; cinco pruebas escritas con SharedCas real: captura/reapertura/retry/restore, scope/handle, límite de miembros sin refs, dirty/confirmación y snapshot released. No compiladas ni ejecutadas: feature shared-cas-lab sólo está en #5 abierta. Sin merge ni duplicar CAS. Ver integrations/workspace-cas/README.md.
