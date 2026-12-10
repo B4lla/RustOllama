@@ -6,6 +6,10 @@ mod backup_inventory;
 mod backup_content;
 mod backup_envelope;
 mod backup_vault;
+#[cfg(any(windows, test))]
+mod backup_vault_disk;
+#[cfg(windows)]
+mod backup_vault_windows;
 mod cas_metadata;
 mod physical_cas;
 mod cas_retention;
@@ -74,6 +78,8 @@ pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_content::BackupContentPreflight;
 pub use backup_envelope::{BackupEnvelopeError, BackupLabKey, OpenedLabBackup, MAX_LAB_BACKUP_BLOBS, MAX_LAB_BACKUP_BYTES, open_lab_backup, seal_lab_backup};
 pub use backup_vault::{BackupKeyVersion, BackupVaultError, LabBackupVault, open_versioned_lab_backup, rotate_lab_backup_key, seal_versioned_lab_backup};
+#[cfg(windows)]
+pub use backup_vault_windows::WindowsDpapiBackupVault;
 pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};

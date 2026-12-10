@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: almacén Windows DPAPI
+
+Linux valida el journal y sus guardas con protector de prueba. Windows Actions debe validar DPAPI para el usuario del runner y restaurar una copia hecha antes de rotar; el equipo del usuario no se ha probado. [Comandos y límites](docs/adr/101-windows-dpapi-backup-vault.md).
+
 ## PR-01: generaciones de claves de copia
 
 Cobertura: rotación y restauración previa, selector manipulado, ausencia sin fallback, formato anterior explícito, rotación obsoleta y confirmación perdida. [Comandos y límites](docs/adr/100-backup-key-generations.md).

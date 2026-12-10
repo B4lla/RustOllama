@@ -56,7 +56,7 @@ const DATABASE: &str = "state.sqlite3";
 
 /// The local directory must be private and trusted by the operator. File locking
 /// prevents cooperating processes from racing; it is NOT user authentication.
-struct Lease { _file: File }
+pub(super) struct Lease { _file: File }
 
 fn reject_link(meta: &fs::Metadata) -> Result<()> {
     if meta.file_type().is_symlink() { return Err(StoreError::UnsafePath); }
@@ -152,7 +152,7 @@ pub(super) fn regular_if_exists(path: &Path) -> Result<bool> {
         Err(err) => Err(err.into()),
     }
 }
-fn lease(dir: &Path) -> Result<Lease> {
+pub(super) fn lease(dir: &Path) -> Result<Lease> {
     private_directory(dir)?;
     let path = dir.join("instance.lock");
     regular_if_exists(&path)?;

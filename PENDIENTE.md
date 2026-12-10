@@ -6,6 +6,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] PR-01: adaptador offline de claves de copia usando DPAPI por usuario en Windows y journal sin sobrescritura. Siguen pendientes ACL/puesta en marcha de producto, recuperación de claves, Linux y copia de datos reales. [ADR-101](docs/adr/101-windows-dpapi-backup-vault.md).
+
 - [x] PR-01: sobre v2 y rotación con contrato de vault y conservación de generaciones. Pendiente el adaptador nativo/durable y recuperación operativa de claves. [ADR-100](docs/adr/100-backup-key-generations.md).
 
 - [x] PR-01: restauración aislada de fixtures cifrados con cuarentena, sin pisar destinos. Todavía no restaura datos reales ni blobs CAS. [ADR-099](docs/adr/099-sealed-fixture-restore.md).
