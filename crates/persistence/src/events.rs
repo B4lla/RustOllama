@@ -41,6 +41,47 @@ pub struct GuardedRecovery {
     pub clock_blocked: bool,
 }
 
+/// Non-cloneable local writer for a durably admitted run. Borrows the
+/// exclusive instance mutably, so recovery cannot run while the writer lives.
+/// No authorization for remote execution is implied. Dropping it does not
+/// retry, complete or cancel the run; startup recovery handles uncertainty.
+#[must_use]
+pub struct RunWriter<'a> {
+    instance: &'a mut Instance,
+    owner: OwnerId,
+    run: RunId,
+    correlation: CorrelationId,
+    created_ms: u64,
+    sequence: u64,
+    state: RunState,
+    last_ms: u64,
+}
+
+impl RunWriter<'_> {
+    pub fn state(&self) -> RunState { self.state }
+    pub fn sequence(&self) -> u64 { self.sequence }
+
+    /// The caller supplies only observation metadata, never a new identity or
+    /// sequence. Failure is fail closed: do not infer that an external effect
+    /// failed, and do not replay it. Interrupted is reserved for recovery.
+    pub async fn record(&mut self, timestamp_ms: u64, origin: Origin, state: RunState) -> Result<()> {
+        if terminal(self.state) || matches!(state, RunState::Queued | RunState::Interrupted)
+            || timestamp_ms < self.last_ms {
+            return Err(StoreError::InvalidEvent);
+        }
+        let sequence = self.sequence.checked_add(1).ok_or(StoreError::IntegerRange)?;
+        let event = RunEvent::new(RunEventInput {
+            run: self.run.clone(), owner: self.owner.clone(), correlation: self.correlation.clone(),
+            version: Version::V1, sequence, created_ms: self.created_ms, timestamp_ms, origin, state,
+        }).map_err(|_| StoreError::InvalidEvent)?;
+        self.instance.append_event_if_current(&event, self.sequence, self.state).await?;
+        self.sequence = sequence;
+        self.state = state;
+        self.last_ms = timestamp_ms;
+        Ok(())
+    }
+}
+
 /// Shared preflight for recovery transactions, including post-reap recovery.
 /// An invalid active-run journal must not be bypassed by a fallback path.
 pub(crate) async fn validate_recovery_preflight(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
@@ -59,6 +100,33 @@ impl Instance {
     pub async fn append_event(&self, event: &RunEvent) -> Result<()> {
         self.append_event_inner(event, None).await
     }
+    /// Admit a previously queued run exactly once, recording Preparing
+    /// before returning a writer. The caller must independently obtain all
+    /// permissions before starting effects. This does not resume a live or
+    /// interrupted run; queued is the sole admissible predecessor.
+    pub async fn admit_run_writer(
+        &mut self, owner: &OwnerId, run: &RunId, timestamp_ms: u64,
+    ) -> Result<RunWriter<'_>> {
+        let row: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT correlation_id,created_ms,last_seq,last_ms,state FROM run WHERE owner_id=? AND run_id=?")
+            .bind(owner.as_str()).bind(run.as_str()).fetch_optional(&self.pool).await?;
+        let (correlation, created, sequence, last, state) = row.ok_or(StoreError::InvalidEvent)?;
+        if state != "queued" || sequence != 1 || timestamp_ms < unsigned(last)? {
+            return Err(StoreError::InvalidEvent);
+        }
+        let correlation = CorrelationId::parse(&correlation).map_err(|_| StoreError::Integrity)?;
+        let created_ms = unsigned(created)?;
+        let event = RunEvent::new(RunEventInput {
+            run: run.clone(), owner: owner.clone(), correlation: correlation.clone(), version: Version::V1,
+            sequence: 2, created_ms, timestamp_ms, origin: Origin::Local, state: RunState::Preparing,
+        }).map_err(|_| StoreError::InvalidEvent)?;
+        self.append_event_if_current(&event, 1, RunState::Queued).await?;
+        Ok(RunWriter {
+            instance: self, owner: owner.clone(), run: run.clone(), correlation, created_ms,
+            sequence: 2, state: RunState::Preparing, last_ms: timestamp_ms,
+        })
+    }
+
     /// Existing-run completion/update only. A stale worker must not recreate
     /// a deleted or unknown run, nor update a run after recovery. The expected
     /// predecessor is checked inside the same transaction as the append.

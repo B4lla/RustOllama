@@ -687,3 +687,67 @@ async fn fenced_run_update_is_scoped_to_owner_and_exact_predecessor() -> TestRes
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn run_writer_admits_once_and_cannot_resume_after_drop_or_recovery() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("run")?;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse("corr")?,
+        version: Version::V1, sequence: 1, created_ms: 100, timestamp_ms: 100,
+        origin: Origin::Local, state: RunState::Queued,
+    })?).await?;
+    {
+        let mut writer = db.admit_run_writer(&owner, &run, 110).await?;
+        assert_eq!(writer.state(), RunState::Preparing);
+        assert_eq!(writer.sequence(), 2);
+        assert!(matches!(writer.record(109, Origin::Local, RunState::Model).await, Err(StoreError::InvalidEvent)));
+        writer.record(120, Origin::ExternalProvider, RunState::Model).await?;
+        assert!(matches!(writer.record(130, Origin::Local, RunState::Interrupted).await, Err(StoreError::InvalidEvent)));
+        assert_eq!(writer.sequence(), 3);
+    }
+    assert!(matches!(db.admit_run_writer(&owner, &run, 130).await, Err(StoreError::InvalidEvent)));
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    let report = db.recover_interrupted_guarded(|| Ok(140)).await?;
+    assert_eq!(report.report.interrupted, 1);
+    assert!(matches!(db.admit_run_writer(&owner, &run, 150).await, Err(StoreError::InvalidEvent)));
+    let events = db.events_after(&owner, &run, 0, 10).await?;
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].event.state(), RunState::Interrupted);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_writer_terminal_result_seals_writer_and_keeps_other_owner_queued() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let a = OwnerId::parse("a")?;
+    let b = OwnerId::parse("b")?;
+    let run = RunId::parse("same")?;
+    for owner in [&a, &b] {
+        db.append_event(&RunEvent::new(RunEventInput {
+            run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse("corr")?,
+            version: Version::V1, sequence: 1, created_ms: 100, timestamp_ms: 100,
+            origin: Origin::Local, state: RunState::Queued,
+        })?).await?;
+    }
+    {
+        let mut writer = db.admit_run_writer(&a, &run, 110).await?;
+        writer.record(120, Origin::Local, RunState::Model).await?;
+        writer.record(130, Origin::RemoteNode, RunState::Completed).await?;
+        assert!(matches!(writer.record(140, Origin::RemoteNode, RunState::Completed).await, Err(StoreError::InvalidEvent)));
+        assert_eq!(writer.sequence(), 4);
+    }
+    assert!(matches!(db.admit_run_writer(&a, &run, 150).await, Err(StoreError::InvalidEvent)));
+    assert_eq!(db.events_after(&a, &run, 0, 10).await?.len(), 4);
+    assert_eq!(db.events_after(&b, &run, 0, 10).await?.len(), 1);
+    assert_eq!(db.recover_interrupted_guarded(|| Ok(150)).await?.report.interrupted, 0);
+    db.close().await;
+    Ok(())
+}

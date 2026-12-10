@@ -125,10 +125,12 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             println!("state=queued scheduled=true; no dispatch");
         }
         [cmd, dir] if cmd == "lab-expire-check-windows" => {
-            let db = Instance::open(Path::new(dir)).await?;
+            let mut clock = maintenance_clock::ClockGuard::new();
+            clock.sample()?;
+            let mut db = Instance::open(Path::new(dir)).await?;
             let result = async {
-                let now = now_ms()?;
-                let count = db.expire_check_windows(now).await?;
+                let count = db.expire_check_windows_guarded(|utc| clock.observe(utc)).await?;
+                let now = clock.sample()?;
                 let remaining = db.has_expired_check_windows(now).await?;
                 Ok::<_, StoreError>((count, remaining))
             }.await;
@@ -136,7 +138,13 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             let (count, remaining) = result?;
             println!("expired_cancelled={count} expired_remaining={remaining}");
         }
-        [cmd, dir, job] if cmd == "queue-check-job" || cmd == "run-check-job"
+        [cmd, dir, job] if cmd == "run-check-job" => {
+            let id: JobId = parse_id(job)?;
+            let state = supervisor::run_single_check(Path::new(dir), &id).await?;
+            println!("state={}", state.as_str());
+            if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed.into()); }
+        }
+        [cmd, dir, job] if cmd == "queue-check-job"
             || cmd == "check-job-status" || cmd == "cancel-check-job" => {
             let id: JobId = parse_id(job)?;
             let mut db = Instance::open(Path::new(dir)).await?;
@@ -144,10 +152,6 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                 if cmd == "queue-check-job" {
                     db.queue_check_job(&id, now_ms()?).await?;
                     println!("state=queued");
-                } else if cmd == "run-check-job" {
-                    let state = db.run_check_job(&id).await?;
-                    println!("state={}", state.as_str());
-                    if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed); }
                 } else if cmd == "cancel-check-job" {
                     db.cancel_check_job(&id, now_ms()?).await?;
                     println!("state=cancelled");

@@ -27,3 +27,5 @@ Recuperación general guardada y reap: 3 pruebas Rust de persistencia y 2 de sub
 Snapshot/claim/boot-clock: dos tests unitarios Linux y tres de persistencia escritos, no ejecutados. Validar disponibilidad de procfs, suspensión real, límite temporal y Windows sin fuente nativa.
 
 Windows/fence/drenaje: cinco tests escritos, no ejecutados (dos de reloj, dos de persistencia, uno de subprocess). Nueva dependencia exclusivamente Windows suspend-time =0.1.2; Cargo.lock no presente en esta rama, resolución y auditoría pendientes. No se acredita suspensión física ni fencing de efectos externos.
+
+RunWriter/CLI guardada: cuatro pruebas nuevas escritas, no ejecutadas. Verificar admisión única, rechazo de estados terminales, aislamiento de propietario, recovery al reiniciar, CLI manual y expiración. No se certifica ejecución remota.

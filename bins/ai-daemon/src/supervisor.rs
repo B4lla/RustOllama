@@ -69,6 +69,29 @@ async fn reconcile_reaped_worker(dir: &Path) {
     }
 }
 
+/// Explicit single fixed check, using the same clock, durable recovery and
+/// error reconciliation as the supervised batch. Never execute another ID.
+pub async fn run_single_check(dir: &Path, id: &ai_domain::JobId) -> Result<CheckJobState, ai_persistence::StoreError> {
+    use ai_persistence::StoreError;
+    let mut clock = ClockGuard::new();
+    let _ = clock.sample();
+    let mut db = Instance::open(dir).await?;
+    let mut recovered = false;
+    let result = async {
+        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
+        recovered = true;
+        if recovery.clock_blocked { return Err(StoreError::MaintenanceClock); }
+        db.run_check_job_guarded(id, |utc| clock.observe(utc)).await
+    }.await;
+    if recovered && result.is_err() {
+        if let Err(error) = db.recover_check_jobs_preserving_timestamp().await {
+            eprintln!("maintenance recovery deferred: {error}");
+        }
+    }
+    db.close().await;
+    result
+}
+
 /// The child owns the storage lease, not the supervisor. There is no PID-file
 /// based killing or automatic restart. Closing the pipe requests a drain, also
 /// when the supervisor itself dies. Only a directly spawned child is signalled.

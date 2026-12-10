@@ -21,3 +21,5 @@ Validar recovery general con reloj rechazado, suelo combinado, preflight corrupt
 Validar /proc/uptime en Linux normal, contenedor y suspensión real; fuente ausente debe bloquear. Comprobar snapshot en límites inclusivo/exclusivo, running y suelo de claim. Windows sólo guard existente.
 
 Resolver dependencia Windows y lockfile antes de --locked; ejecutar test nativo de reloj y suspensión real, dos tests de fencing de eventos y concurrencia de supervisores. Revisar drenaje EOF/error/timeout; no certificar compatibilidad sin ejecución.
+
+Validar RunWriter y consumidores run-check-job/lab-expire-check-windows. La admisión durable sólo permite escritura local; ejecutar pruebas de integración de productores una vez reconciliadas las ramas #1/#2/#5.

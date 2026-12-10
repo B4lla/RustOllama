@@ -609,3 +609,5 @@ ADR-054: recuperación general de metadatos con timestamp de proyección conserv
 ADR-054: señal adicional Linux /proc/uptime e Instant, margen defensivo existente; sin requisito nuevo de producto ni política de suspensión Windows. Snapshot temporal no concede autoridad. D212+ abiertas.
 
 ADR-054: wrapper suspend-time fijado exclusivamente Windows por restricción unsafe_code=forbid y necesidad de contador awake; revisar dependencia, licencia, MSRV y lockfile antes de aceptación. Fencing de metadatos local no sustituye leases de productores/proveedores ni autoriza efectos. D212+ abiertas.
+
+ADR-054: escritor local no clonable, admisión queued->preparing antes de efectos y fence de secuencia/estado. No se introduce política de reanudación ni permiso de ejecución externa. D212+ abiertas.
