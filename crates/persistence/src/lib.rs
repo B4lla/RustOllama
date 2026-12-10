@@ -14,6 +14,7 @@ mod events;
 mod history;
 mod local_owner;
 mod maintenance;
+mod maintenance_recovery;
 mod cursors;
 mod product;
 mod owner_preferences;
@@ -74,6 +75,7 @@ pub use revision_metadata::{ModelRevisionRecord, ModelRevisionPage, ModelTagTarg
 pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
+pub use maintenance_recovery::{CheckRecoveryPreview, CheckRecoveryReceipt};
 pub use maintenance::{CheckCancelReason, CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueSnapshot, CheckWindow};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
@@ -170,6 +172,7 @@ pub enum StoreError {
     RestoreAuditUnavailable,
     JobCheckFailed,
     MaintenanceClock,
+    CheckRecoveryStale,
     InvalidEvent,
     IntegerRange,
     Integrity,
@@ -187,6 +190,7 @@ impl fmt::Display for StoreError {
             Self::UnsupportedSchema(v) => write!(f, "unsupported schema version: {v}"),
             Self::OwnerBinding => f.write_str("local owner already bound to another principal or owner"),
             Self::JobCheckFailed => f.write_str("maintenance integrity check did not succeed"),
+            Self::CheckRecoveryStale => f.write_str("maintenance recovery no longer matches; preview the same directory and job again"),
             Self::MaintenanceClock => f.write_str("maintenance clock discontinuity; stop and inspect durable job status"),
             Self::HistoryUnavailable => f.write_str("conversation unavailable or duplicate identity"),
             Self::SessionUnavailable => f.write_str("session transition unavailable"),

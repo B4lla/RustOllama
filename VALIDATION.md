@@ -5,3 +5,7 @@ Desarrollo sin ejecución. v41 añade cuotas y recibos, preflight físico, candi
 ## Incremento F01: cola y reloj reconciliados
 
 Base: `fa440f9b269545e2cdca64b42f0c46f78327d5f7` (0.0.87/v41). Ocho pruebas escritas; Rust y CI no ejecutados. Para el alcance, los casos y los comandos, ver `docs/evidence/f01-maintenance-reconciliation/closure.md`. El manifiesto se actualiza sólo para archivos del incremento; la comprobación global del árbol sigue pendiente.
+
+## F01: recuperación exacta del check fijo
+
+`python3 scripts/validation/f01_exact_check_recovery.py -v`: 5/5 sobre SQLite 3.53.1 en memoria. Tres pruebas Rust escritas, no ejecutadas. Sin cambios de migraciones ni dependencias. Ver `docs/evidence/f01-exact-recovery/closure.md`.

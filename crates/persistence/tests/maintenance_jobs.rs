@@ -456,3 +456,76 @@ async fn rejected_finish_clock_is_recovered_as_unknown_without_replay() -> TestR
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn exact_recovery_is_observational_then_fenced_and_never_replays() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("reviewed")?;
+    let untouched = JobId::parse("untouched")?;
+    db.queue_check_job(&job, 100).await?;
+    db.queue_check_job(&untouched, 100).await?;
+    assert_eq!(db.preview_check_recovery(&job).await?, None);
+    let mut samples = 0;
+    let interrupted = db.run_check_job_guarded(&job, |_| {
+        samples += 1;
+        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await;
+    assert!(matches!(interrupted, Err(StoreError::MaintenanceClock)));
+    let before = db.check_job_history(&job).await?.ok_or(StoreError::Integrity)?;
+    let preview = db.preview_check_recovery(&job).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(preview.history_seq, 2);
+    assert_eq!(db.check_job_history(&job).await?, Some(before.clone()));
+    assert_eq!(db.preview_check_recovery(&untouched).await?, None);
+    db.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    let mut stale = preview.clone();
+    stale.updated_ms += 1;
+    assert!(matches!(db.recover_check_job_exact(&stale, 0).await, Err(StoreError::CheckRecoveryStale)));
+    stale = preview.clone();
+    stale.history_seq -= 1;
+    assert!(matches!(db.recover_check_job_exact(&stale, 0).await, Err(StoreError::CheckRecoveryStale)));
+    assert_eq!(db.check_job_history(&job).await?, Some(before.clone()));
+
+    let receipt = db.recover_check_job_exact(&preview, 0).await?;
+    assert_eq!(receipt.history_seq, 3);
+    assert_eq!(receipt.recorded_ms, preview.updated_ms);
+    assert!(matches!(db.recover_check_job_exact(&preview, 0).await, Err(StoreError::CheckRecoveryStale)));
+    assert!(matches!(db.run_check_job(&job).await, Err(StoreError::JobTransition)));
+    db.close().await;
+
+    let db = Instance::open(dir.path()).await?;
+    let after = db.check_job_history(&job).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.as_slice().get(..before.len()), Some(before.as_slice()));
+    assert_eq!(after.last().map(|event| event.state), Some(CheckJobState::Unknown));
+    assert_eq!(db.check_job_status(&untouched).await?.map(|status| status.state), Some(CheckJobState::Queued));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_recovery_rolls_back_if_its_receipt_cannot_be_written() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("reviewed")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_check_job.sql"))
+        .bind(110_i64).bind(job.as_str()).execute(&pool).await?;
+    sqlx::query("CREATE TRIGGER test_fail_unknown BEFORE INSERT ON maintenance_history
+        WHEN NEW.state = 'unknown' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")
+        .execute(&pool).await?;
+    pool.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    let preview = db.preview_check_recovery(&job).await?.ok_or(StoreError::Integrity)?;
+    let before = db.check_job_history(&job).await?;
+    assert!(matches!(db.recover_check_job_exact(&preview, 120).await, Err(StoreError::Sql(_))));
+    assert_eq!(db.preview_check_recovery(&job).await?, Some(preview));
+    assert_eq!(db.check_job_history(&job).await?, before);
+    db.close().await;
+    Ok(())
+}

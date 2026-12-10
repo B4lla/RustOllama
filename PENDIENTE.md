@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] F01 recuperación exacta del check fijo: preview de solo lectura y confirmación de job/marcas/secuencia, transición atómica a unknown con recibo, sin replay. Documentado en `docs/evidence/f01-exact-recovery/closure.md`.
+- [ ] **Validación F01 de recuperación exacta:** SQL aislado 5/5; faltan tres pruebas Rust/CLI, Cargo.lock y matriz Windows/Linux. No cierra el scheduler de producto.
+
 - [x] F01 mantenimiento fijo: protección UTC/monotónica en el daemon, antes de reclamar y cerrar el check; conciliados los casos de reloj (#4) y cola ordinaria (#2) con el contrato de salida de #1. Sin cambios SQL, de versión o dependencias. Ver `docs/evidence/f01-maintenance-reconciliation/closure.md`.
 - [ ] **Validación F01 de este incremento:** lockfile del árbol final, ocho pruebas nuevas aún sin ejecutar, matriz Windows/Linux y comprobación del manifiesto global. Sigue pendiente el scheduler de producto; el supervisor fijo no admite jobs arbitrarios.
 

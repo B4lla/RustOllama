@@ -2,6 +2,8 @@
 
 **Entrega 0.0.87 · cuotas CAS, retención y huérfanos, sobre F00–F25 parciales.** F00 sigue abierta; no es una aplicación de chat utilizable. `PLAN.md` V6 se conserva íntegro. El contenido de F00 se mantiene, salvo actualización de versión, diagnóstico y scripts de resolución.
 
+Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de recuperación exacta F01](docs/evidence/f01-exact-recovery/closure.md).
+
 ## Qué se ha hecho
 
 - 0.0.87 F01/F03/F09/D17/D28/D70: v41 cuotas revisadas persistentes, cargo lógico por referencia y global/exact scope, límites físicos de pico committed+staging y espacio libre mediante fs2, preflight integrado en publicación CAS y trigger metadata, receipts de tombstones, review/retire exacto de candidatos, dry-run de huérfanos, mark con gracia 24 h, sweep intent durable y recheck antes de unlink de archivos nunca registrados, receipt de ausencia observada y reconcile sin replay, auditoría de sweeps pendientes. Ocho tests escritos, no ejecutados; ADR-089. No GC de blobs registrados, staging cleanup ni backup cifrado.
