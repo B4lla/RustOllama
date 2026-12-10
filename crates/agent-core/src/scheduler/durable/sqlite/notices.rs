@@ -7,14 +7,16 @@ use sqlx::Connection;
 
 pub const MAX_NOTICE_GENERATIONS: u64 = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoticeCount {
     pub generation: u64,
     pub notice: Notice,
     pub count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoticeBatch {
     pub through_generation: u64,
     /// Advance even when no events matched. Persist only after the caller
@@ -96,5 +98,24 @@ impl SqliteCheckpointStore<'_> {
         }
         tx.commit().await.map_err(unavailable)?;
         Ok(NoticeBatch { through_generation: through, scanned_through: end, records })
+    }
+}
+
+impl SqliteCheckpointStore<'_> {
+    /// Digest of an existing committed generation; no inferred identity.
+    pub(super) async fn notice_anchor(&mut self, scope: &Scope, at: Option<u64>)
+        -> Result<(u64, [u8; 32]), StoreFailure> {
+        let mut tx = self.conn.begin().await.map_err(unavailable)?;
+        verify_scope(&mut tx, scope).await?;
+        let row: (i64, Vec<u8>) = match at {
+            Some(g) => sqlx::query_as("SELECT generation,digest FROM scheduler_lab_generation WHERE generation=?")
+                .bind(signed(g)?).fetch_optional(&mut *tx).await.map_err(unavailable)?
+                .ok_or(StoreFailure::Invalid)?,
+            None => sqlx::query_as("SELECT generation,digest FROM scheduler_lab_generation ORDER BY generation DESC LIMIT 1")
+                .fetch_one(&mut *tx).await.map_err(unavailable)?,
+        };
+        let result = (unsigned(row.0)?, row.1.try_into().map_err(|_| StoreFailure::Invalid)?);
+        tx.commit().await.map_err(unavailable)?;
+        Ok(result)
     }
 }

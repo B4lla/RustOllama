@@ -80,3 +80,5 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 F03/F19 recuperación local de transferencias (ADR-087): 3 pruebas Rust escritas, no ejecutadas; inventario acotado, verificación física y revalidación del destino, estado terminal distinto de ACK. Sin migración, dependencia nueva, replay, red ni cierre de F03/F19. Ver `docs/evidence/f03-cas-transfer-recovery/closure.md`.
 
 F16 notificaciones (ADR-088): tres pruebas Rust escritas, no ejecutadas. `cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_notices`. Proyección de historial; sin entrega OS ni migración/dependencia nueva.
+
+F16 consumidor durable (ADR-089): cuatro pruebas Rust escritas, no ejecutadas. `cargo test --locked -p ai-agent-core --features scheduler-lab-sqlite --test scheduler_notice_delivery --test scheduler_notices`. SQLite separado v1, no migración F01; sin OS ni crash físico.

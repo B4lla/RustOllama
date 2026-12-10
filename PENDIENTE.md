@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-089): journal SQLite separado de notificaciones, anclas de generación, cursor durable, intent previo al sink, recuperación sin replay, estados aceptado/no efecto/revisión y límite de 4096 lotes. Cuatro pruebas escritas, no ejecutadas.
+- [ ] F16 consumidor real: exclusión física al resolver, identidad autenticada y ACL, integración daemon/IPC/tray, sink Windows/Linux, retención/rotación y validación de crash/concurrencia. El registro no acredita entrega OS.
+
 - [x] F16 (ADR-088): lectura acotada del historial durable para notificaciones genéricas opt-in; prefijo fijo, conteos por generación, exclusión de primera observación/baseline y avance de páginas vacías. Tres pruebas escritas, no ejecutadas.
 - [ ] F16 notificaciones: consumidor daemon/IPC autenticado, persistencia de cursor y recibos, política ante entrega incierta, retención y tray/OS. Validar baseline migrado, recovery Unknown y rendimiento; no declarar entrega real.
 

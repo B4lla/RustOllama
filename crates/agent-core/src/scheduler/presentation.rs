@@ -191,7 +191,7 @@ impl Scheduler{
 /// A notification is only a generic local presentation message, not delivery.
 /// No model, account, job ID, workspace, prompt, output, path or worker identity.
 /// Deduplication/delivery receipt belongs to the host, not this function.
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub enum Notice { Completed, Failed, Skipped, Expired, Cancelled, NeedsReview }
 pub fn notice(enabled:bool,previous:State,current:State)->Option<Notice>{
     if !enabled||previous==current||terminal(previous){return None;}
