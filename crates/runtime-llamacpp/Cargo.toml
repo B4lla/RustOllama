@@ -29,7 +29,7 @@ sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 # In-memory ephemeral test certificates only, never production CA issuance.
-rcgen = { version = "=0.13.3", default-features = false, features = ["ring", "crypto"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }
 
 [[bin]]
 name = "llama-probe"

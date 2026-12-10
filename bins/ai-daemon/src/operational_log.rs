@@ -137,8 +137,8 @@ mod tests {
         f.write_all(content)?;
         Ok(f)
     }
-    #[test]
-    fn schema_and_private_append() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn schema_and_private_append() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, store) = fixture()?;
         let now = SystemTime::now();
         store.append(Event::Starting, now)?;
@@ -149,8 +149,8 @@ mod tests {
         assert!(!store.paths[1].exists());
         Ok(())
     }
-    #[test]
-    fn size_and_slots_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn size_and_slots_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, store) = fixture()?;
         for _ in 0..5 {
             if store.paths[0].exists() { fs::remove_file(&store.paths[0])?; }
@@ -160,8 +160,8 @@ mod tests {
         for path in &store.paths { assert!(fs::metadata(path)?.len() <= MAX_BYTES); }
         Ok(())
     }
-    #[test]
-    fn expiry_and_daily_rotation() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn expiry_and_daily_rotation() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, store) = fixture()?;
         let now = SystemTime::now();
         let active = private_file(&store.paths[0], b"previous\n")?;
@@ -173,8 +173,8 @@ mod tests {
         assert!(!store.paths[2].exists());
         Ok(())
     }
-    #[test]
-    fn incomplete_tail_is_not_extended() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn incomplete_tail_is_not_extended() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, store) = fixture()?;
         private_file(&store.paths[0], b"partial")?;
         store.append(Event::Ready, SystemTime::now())?;
@@ -182,8 +182,8 @@ mod tests {
         assert!(fs::read(&store.paths[0])?.ends_with(b"\n"));
         Ok(())
     }
-    #[test]
-    fn oversized_slot_disables_sink_without_touching_existing_files() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn oversized_slot_disables_sink_without_touching_existing_files() -> Result<(), Box<dyn std::error::Error>> {
         let (dir, store) = fixture()?;
         private_file(&store.paths[0], b"keep\n")?;
         let oversized = private_file(&store.paths[1], b"")?;
@@ -196,8 +196,8 @@ mod tests {
         assert_eq!(fs::read(&store.paths[0])?, b"keep\n");
         Ok(())
     }
-    #[test]
-    fn rejects_symlinks_hardlinks_and_unsafe_modes_before_mutation() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn rejects_symlinks_hardlinks_and_unsafe_modes_before_mutation() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         let (dir, store) = fixture()?;
         let target = dir.path().join("unrelated");

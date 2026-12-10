@@ -101,6 +101,16 @@ Device exact(const std::vector<Device>& all,const std::string& backend,const std
     });
     require(it!=all.end());return *it;
 }
+bool exact_buffer_type(ggml_backend_buffer_type_t buffer_type,const Device& selected){
+    if(!buffer_type)return false;
+    const auto owner=ggml_backend_buft_get_device(buffer_type);
+    if(owner==selected.dev)return true;
+    // The pinned GGML exposes its canonical CPU host buffer with no owner.
+    // Accept only this exact buffer type for a verified CPU backend; do not
+    // use a host buffer as evidence of allocation on an accelerator.
+    return selected.backend=="CPU"&&owner==nullptr&&
+        buffer_type==ggml_backend_cpu_buffer_type()&&ggml_backend_buft_is_host(buffer_type);
+}
 template<class T,void(*Free)(T)>
 using owner=std::unique_ptr<std::remove_pointer_t<T>,decltype(Free)>;
 std::string graph(const Device& selected){
@@ -114,7 +124,7 @@ std::string graph(const Device& selected){
         owner<ggml_backend_t,ggml_backend_free> backend(ggml_backend_dev_init(selected.dev,nullptr),ggml_backend_free);
         require(backend&&ggml_backend_get_device(backend.get())==selected.dev);
         const auto buft=ggml_backend_get_default_buffer_type(backend.get());
-        require(buft&&ggml_backend_buft_get_device(buft)==selected.dev);
+        require(exact_buffer_type(buft,selected));
         ggml_init_params params{};
         params.mem_size=ggml_tensor_overhead()*3+ggml_graph_overhead_custom(16,false)+4096;
         params.no_alloc=true;
@@ -153,7 +163,7 @@ std::string graph(const Device& selected){
             ggml_backend_synchronize(backend.get());
             const auto download=ns(begin);
             require(ggml_backend_get_device(backend.get())==selected.dev&&
-                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer.get()))==selected.dev);
+                exact_buffer_type(ggml_backend_buffer_get_type(buffer.get()),selected));
             result<<"T\t"<<t<<'\t'<<upload<<'\t'<<compute<<'\t'<<download;
             for(float value:cv){
                 require(std::isfinite(value));

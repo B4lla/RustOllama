@@ -102,7 +102,7 @@ void effective(ov::CompiledModel& model,const std::string& requested) {
     // No ambiguous GPU/GPU.0 aliases or silent CPU fallback.
     require(devices.size()==1&&devices.front()==requested);
 }
-std::string bits(const ov::Tensor& tensor,const ov::Shape& expected) {
+std::string bits(ov::Tensor tensor,const ov::Shape& expected) {
     require(tensor.get_element_type()==ov::element::f32&&tensor.get_shape()==expected);
     const auto n=elements(expected);
     require(tensor.get_size()==n);

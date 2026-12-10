@@ -4,9 +4,10 @@
 aislado para D151/D157/D161/D165, no habilitado en el daemon. Usa Rustls
 TLS1.3 con provider ring explícito y Tokio. Versiones directas fijadas
 rustls 0.23.48, tokio-rustls 0.26.6; sha2 ya está en workspace. rcgen
-0.13.3 genera sólo certificados efímeros en tests. No hay resolución de
-lockfile, compilación ni auditoría de dependencias; revisar transitivas,
-MSRV 1.85, licencias y advisories. No se declara seguridad validada.
+0.13.2 genera sólo certificados efímeros en tests; 0.13.3 fue retirada del
+índice. El lockfile está resuelto con Rust 1.85.1 y los tests Rust en Linux
+se ejecutaron; no sustituyen auditoría de licencias/advisories ni pruebas
+en LAN. Se mantiene el provider clásico ring en este perfil experimental.
 
 ## Frontera de confianza
 
@@ -81,4 +82,4 @@ fijado, wire overhead y matriz de nodos. No habilitar hasta F19a/F20 gates.
 - https://docs.rs/rustls/latest/rustls/server/struct.ParsedCertificate.html
 - https://docs.rs/rustls/latest/rustls/server/struct.ServerConfig.html
 - https://docs.rs/rustls/latest/rustls/client/struct.Resumption.html
-- https://docs.rs/crate/rcgen/0.13.3
+- https://docs.rs/crate/rcgen/0.13.2

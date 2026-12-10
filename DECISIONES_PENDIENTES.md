@@ -619,7 +619,7 @@ D157/D161/D164/D165 avanzan parcialmente con data pump async, conexión loopback
 
 ## F19a/F20 — TLS dedicado
 
-D151/D157/D161/D165 avanzan parcialmente con TLS1.3, rustls 0.23.48 (candidato estable consultado 2026-12-10), tokio-rustls 0.26.6, provider ring explícito, rcgen 0.13.3 dev-only compatible candidato con MSRV workspace. Versiones fijadas para laboratorio opt-in, no auditadas ni resueltas; revisar transitivas/MSRV/advisories/licencias antes de ejecución. SPKI SHA-256, CA privada, nombre, ALPN y pin exacto, binding digest y exporter, issuer acotado en memoria. No CA/vault/pairing/CRL durable, ni autenticación de ruta/NIC o autorización durable; caps 4096 admissions, 30s handshake, 8 certs/64KiB son defensivos. TLS no certifica seguridad de RPC upstream ni ausencia física. D151/D157/D161/D165 abiertas, A1–A5 sin cambio.
+D151/D157/D161/D165 avanzan parcialmente con TLS1.3, rustls 0.23.48 (candidato estable consultado 2026-12-10), tokio-rustls 0.26.6, provider ring explícito, rcgen 0.13.2 dev-only compatible candidato con MSRV workspace. Versiones fijadas para laboratorio opt-in, no auditadas ni resueltas; revisar transitivas/MSRV/advisories/licencias antes de ejecución. SPKI SHA-256, CA privada, nombre, ALPN y pin exacto, binding digest y exporter, issuer acotado en memoria. No CA/vault/pairing/CRL durable, ni autenticación de ruta/NIC o autorización durable; caps 4096 admissions, 30s handshake, 8 certs/64KiB son defensivos. TLS no certifica seguridad de RPC upstream ni ausencia física. D151/D157/D161/D165 abiertas, A1–A5 sin cambio.
 
 ## F22 — Arc direct backend
 

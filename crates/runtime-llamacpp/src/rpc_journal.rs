@@ -72,7 +72,10 @@ pub enum Event<'a> {
     Heartbeat(Pulse),
     Renew(Renewal),
     Placement(Placement),
-    Finished { receipt: &'a RunReceipt, quality: Quality },
+    Finished {
+        receipt: &'a RunReceipt,
+        quality: Quality,
+    },
     Cancel,
     LaunchFailed(Fence),
     Disconnected(Fence),
@@ -104,11 +107,21 @@ pub struct DriveReport {
     pub view: View,
 }
 
+struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Release the open-file-description lock even if a concurrent fork
+        // briefly inherited a CLOEXEC descriptor before that child execs.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 /// One run per private directory. The lock is held for this object's lifetime.
 /// Do not delete the lock or reuse the directory for a different incarnation.
 pub struct Journal {
     root: PathBuf,
-    _lease: File,
+    _lease: Lease,
     supervisor: Supervisor,
     revision: u64,
     quarantined: bool,
@@ -186,13 +199,19 @@ impl Journal {
         let mut observations = Vec::new();
         for intent in batch.intents {
             let disposition = dispatch(intent);
-            observations.push(DispatchObservation { intent, disposition });
+            observations.push(DispatchObservation {
+                intent,
+                disposition,
+            });
             if let (Intent::Start { participant, .. }, Err(_)) = (intent, disposition) {
                 self.event(Event::LaunchFailed(participant.fence), now)?;
                 let cleanup = self.poll(now)?;
                 for intent in cleanup.intents {
                     let disposition = dispatch(intent);
-                    observations.push(DispatchObservation { intent, disposition });
+                    observations.push(DispatchObservation {
+                        intent,
+                        disposition,
+                    });
                 }
                 break;
             }
@@ -267,12 +286,17 @@ fn open_lock(path: &Path) -> Result<File, Error> {
     }
 }
 
-fn lock(root: &Path, create: bool) -> Result<(PathBuf, File), Error> {
+fn lock(root: &Path, create: bool) -> Result<(PathBuf, Lease), Error> {
     validate_private_root(root)?;
     let root = root.canonicalize()?;
     let path = root.join(LOCK);
     let handle = if create {
-        match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open_lock(&path)?,
             Err(error) => return Err(error.into()),
@@ -284,7 +308,7 @@ fn lock(root: &Path, create: bool) -> Result<(PathBuf, File), Error> {
         return Err(Error::UnsafeDirectory);
     }
     match FileExt::try_lock_exclusive(&handle) {
-        Ok(()) => Ok((root, handle)),
+        Ok(()) => Ok((root, Lease(handle))),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
             Err(Error::Busy)
         }

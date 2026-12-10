@@ -163,8 +163,8 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    #[test]
-    fn repeated_rejections_share_one_rate_limit() -> Result<(), Box<dyn Error>> {
+    #[tokio::test]
+    async fn repeated_rejections_share_one_rate_limit() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir_in("/tmp")?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let mut log = OperationalLog::new(dir.path());

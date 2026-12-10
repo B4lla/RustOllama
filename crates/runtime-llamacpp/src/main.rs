@@ -1,5 +1,7 @@
 //! Explicit one-shot F00c probe, not the product daemon or a service API.
-use ai_runtime::{BackendRequest, MAX_PROMPT_BYTES, Profile, ReportedUsage, StreamEvent, validate_prompt};
+use ai_runtime::{
+    BackendRequest, MAX_PROMPT_BYTES, Profile, ReportedUsage, StreamEvent, validate_prompt,
+};
 use ai_runtime_llamacpp::{gguf, sse::Decoder};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
@@ -14,7 +16,10 @@ use std::{
     process::{ExitCode, Stdio},
     time::{Duration, Instant},
 };
-use tokio::{process::{Child, Command}, time::{sleep, timeout}};
+use tokio::{
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
 
 #[cfg(feature = "rpc-lab-runner")]
 mod distributed_probe;
@@ -27,7 +32,9 @@ fn failure(message: &'static str) -> io::Error {
 }
 
 fn number<T: std::str::FromStr>(arg: &OsString) -> io::Result<T> {
-    arg.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| failure("invalid numeric argument"))
+    arg.to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| failure("invalid numeric argument"))
 }
 
 struct Config {
@@ -40,7 +47,21 @@ struct Config {
 
 impl Config {
     fn parse(args: &[OsString]) -> io::Result<Self> {
-        let [command, executable, model, dir, backend, port, context, output, threads, layers, startup, generation] = args else {
+        let [
+            command,
+            executable,
+            model,
+            dir,
+            backend,
+            port,
+            context,
+            output,
+            threads,
+            layers,
+            startup,
+            generation,
+        ] = args
+        else {
             return Err(failure("invalid arguments; use --help"));
         };
         if command != "chat" {
@@ -59,7 +80,9 @@ impl Config {
             gpu_layers: number(layers)?,
             startup_deadline: Duration::from_secs(number(startup)?),
             generation_deadline: Duration::from_secs(number(generation)?),
-        }.validate().map_err(io::Error::other)?;
+        }
+        .validate()
+        .map_err(io::Error::other)?;
         let port = number(port)?;
         if port < 1024 {
             return Err(failure("choose a non-privileged loopback port"));
@@ -74,30 +97,62 @@ impl Config {
         {
             use std::os::unix::fs::PermissionsExt;
             if private_dir.metadata()?.permissions().mode() & 0o077 != 0 {
-                return Err(failure("private directory must not grant group or other permissions"));
+                return Err(failure(
+                    "private directory must not grant group or other permissions",
+                ));
             }
         }
         // Windows ACL and trusted parent-directory checks are manual F00c requirements.
         gguf::read_header(File::open(&model)?)?;
-        Ok(Self { executable, model, private_dir, port, profile })
+        Ok(Self {
+            executable,
+            model,
+            private_dir,
+            port,
+            profile,
+        })
     }
 
     fn command(&self, key_file: &Path) -> Command {
         let mut command = Command::new(&self.executable);
         command
-            .arg("--model").arg(&self.model)
-            .args(["--host", "127.0.0.1", "--port"]).arg(self.port.to_string())
-            .args(["--alias", ALIAS, "--parallel", "1", "--no-webui", "--api-key-file"]).arg(key_file)
-            .arg("--ctx-size").arg(self.profile.context.to_string())
-            .arg("--threads").arg(self.profile.threads.to_string())
-            .arg("--n-gpu-layers").arg(self.profile.gpu_layers.to_string())
+            .arg("--model")
+            .arg(&self.model)
+            .args(["--host", "127.0.0.1", "--port"])
+            .arg(self.port.to_string())
+            .args([
+                "--alias",
+                ALIAS,
+                "--parallel",
+                "1",
+                "--no-webui",
+                "--api-key-file",
+            ])
+            .arg(key_file)
+            .arg("--ctx-size")
+            .arg(self.profile.context.to_string())
+            .arg("--threads")
+            .arg(self.profile.threads.to_string())
+            .arg("--n-gpu-layers")
+            .arg(self.profile.gpu_layers.to_string())
             .current_dir(&self.private_dir)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
         // Do not allow inherited llama option overrides or cloud tokens in this probe.
         // Preserve only variables necessary for native loader and local OS operation.
         command.env_clear();
-        for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"] {
+        for name in [
+            "PATH",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "LD_LIBRARY_PATH",
+            "CUDA_VISIBLE_DEVICES",
+        ] {
             if let Some(value) = env::var_os(name) {
                 command.env(name, value);
             }
@@ -113,7 +168,9 @@ fn create_key(dir: &Path) -> io::Result<(tempfile::NamedTempFile, String)> {
     for byte in random {
         write!(&mut token, "{byte:02x}").map_err(|_| failure("cannot format key"))?;
     }
-    let mut file = tempfile::Builder::new().prefix("llama-probe-key-").tempfile_in(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("llama-probe-key-")
+        .tempfile_in(dir)?;
     writeln!(file, "{token}")?;
     file.flush()?;
     Ok((file, token))
@@ -122,9 +179,15 @@ fn create_key(dir: &Path) -> io::Result<(tempfile::NamedTempFile, String)> {
 async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io::Result<()> {
     loop {
         if child.try_wait()?.is_some() {
-            return Err(failure("runtime exited before readiness; inspect upstream separately"));
+            return Err(failure(
+                "runtime exited before readiness; inspect upstream separately",
+            ));
         }
-        let response = client.get(format!("{base}/health")).timeout(Duration::from_secs(2)).send().await;
+        let response = client
+            .get(format!("{base}/health"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
         match response {
             Ok(response) if response.status() == StatusCode::OK => {
                 // Health and model listings may be public in some versions. Challenge
@@ -133,10 +196,21 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
                     .timeout(Duration::from_secs(2))
                     .json(&json!({"model":ALIAS,"messages":[{"role":"user","content":"auth probe"}],"max_tokens":1,"stream":false}))
                     .send().await.map_err(|_| failure("auth probe failed"))?;
-                if !matches!(denied.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                    return Err(failure("runtime does not enforce expected generation authentication"));
+                if !matches!(
+                    denied.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) {
+                    return Err(failure(
+                        "runtime does not enforce expected generation authentication",
+                    ));
                 }
-                let allowed = client.get(format!("{base}/v1/models")).timeout(Duration::from_secs(2)).bearer_auth(key).send().await.map_err(|_| failure("model discovery failed"))?;
+                let allowed = client
+                    .get(format!("{base}/v1/models"))
+                    .timeout(Duration::from_secs(2))
+                    .bearer_auth(key)
+                    .send()
+                    .await
+                    .map_err(|_| failure("model discovery failed"))?;
                 if allowed.status() != StatusCode::OK || child.try_wait()?.is_some() {
                     return Err(failure("authenticated model endpoint not ready"));
                 }
@@ -151,35 +225,61 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
     }
 }
 
+struct GenerationOptions {
+    load_ms: u128,
+    deterministic: bool,
+}
+
 async fn generate(
-    client: &Client, base: &str, key: &str, config: &Config, prompt: &str,
-    load_ms: u128, deterministic: bool, output: &mut impl Write,
+    client: &Client,
+    base: &str,
+    key: &str,
+    config: &Config,
+    prompt: &str,
+    options: GenerationOptions,
+    output: &mut impl Write,
 ) -> io::Result<()> {
     let started = Instant::now();
     let mut request = json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
         "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output});
-    if deterministic {
+    if options.deterministic {
         request["temperature"] = json!(0);
         request["seed"] = json!(0);
     }
-    let mut response = client.post(format!("{base}/v1/chat/completions"))
+    let mut response = client
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(key)
         .json(&request)
-        .send().await.map_err(|_| failure("chat transport failed"))?;
+        .send()
+        .await
+        .map_err(|_| failure("chat transport failed"))?;
     if !response.status().is_success() {
         return Err(failure("runtime rejected chat request"));
     }
-    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-    if !content_type.is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))) {
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    if !content_type.is_some_and(|v| {
+        v.split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
+    }) {
         return Err(failure("runtime did not return SSE"));
     }
     let mut decoder = Decoder::default();
     let mut first_text_ms = None;
     let mut usage: Option<ReportedUsage> = None;
-    while let Some(chunk) = response.chunk().await.map_err(|_| failure("stream transport interrupted"))? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| failure("stream transport interrupted"))?
+    {
         decoder.push(&chunk, |event| {
             match &event {
-                StreamEvent::Text { .. } if first_text_ms.is_none() => first_text_ms = Some(started.elapsed().as_millis()),
+                StreamEvent::Text { .. } if first_text_ms.is_none() => {
+                    first_text_ms = Some(started.elapsed().as_millis())
+                }
                 StreamEvent::Usage { usage: reported } => usage = Some(*reported),
                 _ => {}
             }
@@ -190,9 +290,12 @@ async fn generate(
         })?;
     }
     decoder.finish()?;
-    eprintln!("{}", json!({"backend_requested": config.profile.backend,"backend_effective":null,
-        "load_and_auth_ms":load_ms,"first_text_ms":first_text_ms,"generation_ms":started.elapsed().as_millis(),
-        "usage_reported":usage,"status":"stream_complete"}));
+    eprintln!(
+        "{}",
+        json!({"backend_requested": config.profile.backend,"backend_effective":null,
+        "load_and_auth_ms":options.load_ms,"first_text_ms":first_text_ms,"generation_ms":started.elapsed().as_millis(),
+        "usage_reported":usage,"status":"stream_complete"})
+    );
     Ok(())
 }
 
@@ -200,14 +303,19 @@ async fn stop(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_none() {
         child.start_kill()?;
     }
-    timeout(Duration::from_secs(5), child.wait()).await
+    timeout(Duration::from_secs(5), child.wait())
+        .await
         .map_err(|_| failure("runtime cleanup timeout"))??;
     Ok(())
 }
 
 async fn run(config: Config, prompt: String) -> io::Result<()> {
-    let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2)).build().map_err(|_| failure("HTTP client init failed"))?;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|_| failure("HTTP client init failed"))?;
     // Fail on occupied port; a bind race remains until child takes ownership (lab gate).
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
     let (key_file, key) = create_key(&config.private_dir)?;
@@ -225,7 +333,8 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
             timeout(config.profile.startup_deadline, ready(&mut child, &client, &base, &key)).await
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
-            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt, load_ms, false, &mut io::stdout())).await
+            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt,
+                GenerationOptions { load_ms, deterministic: false }, &mut io::stdout())).await
                 .map_err(|_| failure("generation deadline exceeded"))?
         } => result,
     };
@@ -259,10 +368,14 @@ async fn main() -> ExitCode {
     let result = async {
         let config = Config::parse(&args)?;
         let mut prompt = String::new();
-        io::stdin().lock().take((MAX_PROMPT_BYTES + 1) as u64).read_to_string(&mut prompt)?;
+        io::stdin()
+            .lock()
+            .take((MAX_PROMPT_BYTES + 1) as u64)
+            .read_to_string(&mut prompt)?;
         validate_prompt(&prompt).map_err(io::Error::other)?;
         run(config, prompt).await
-    }.await;
+    }
+    .await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

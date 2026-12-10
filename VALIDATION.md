@@ -46,3 +46,12 @@ Nueve pruebas Rust escritas, no ejecutadas. Sin toolchain Cargo/Rust en el entor
 ## F20/F20a — ejecución de dos hosts
 
 Perfil opt-in `rpc-lab-runner`. Doce pruebas Rust escritas, no ejecutadas; checkout no compilado, toolchain y lockfile aún pendientes. Contrato de CLI/trazas contrastado con el código fuente del commit upstream fijado y revisión estática del diff. No se descargaron binarios/modelos ni se iniciaron procesos de inferencia/SSH. Gates físicos y de producto abiertos. Ver `docs/rpc-two-host-lab.md`.
+
+## PR #21 — validación reproducible con Rust 1.85.1
+
+- Cargo.lock conciliado desde el lockfile F00; rcgen 0.13.3 no resolvía porque crates.io lo retiró, sustituido por 0.13.2 sólo en desarrollo.
+- `cargo test --locked -p ai-runtime -p ai-runtime-llamacpp --all-features`: 164 pruebas aprobadas en Linux. Repetición posterior de `rpc_supervisor`: 5/5 pasadas (25 pruebas por pasada). Clippy estricto de ambos crates y build de binarios aprobados.
+- Sin cambios de contrato del IPC ni del esquema: los tests de log que necesitan reactor usan Tokio, y el test de repetición de migración toma la versión del esquema que realmente acaba de abrir.
+- `cargo test --locked --workspace --all-features --no-fail-fast`: 601 aprobadas, 2 ignoradas de fixtures, 8 fallos de diagnóstico dependientes de AF_UNIX en la sandbox (creación de sockets Unix rechazada con EPERM). El formato global tiene diferencias heredadas, no se reescriben crates ajenos.
+- El helper GGML de la revisión 1579b02 y OpenVINO SDK 2025.4.0 compilaron con CMake 3.31.6. AGP1 CPU aceptó su grafo a través de `arc-probe`; OVP1 CPU inventarió, ejecutó ReLU y coincidió exactamente con la referencia en warmup y cinco repeticiones. No son pruebas de GPU Arc, Vulkan, SYCL o NPU.
+- El workflow F20 exige lockfile y comprueba todas las features en Ubuntu y Windows; el runner físico en dos nodos y el soporte operacional Windows siguen fuera de la evidencia local.
