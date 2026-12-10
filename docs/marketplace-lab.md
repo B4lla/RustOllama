@@ -64,3 +64,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Discovery OAuth
 
 `oauth_discovery` y `connector_http::fetch_metadata` preparan y adquieren los dos documentos well-known sin enviar credenciales. Ver `docs/evidence/f17-oauth-discovery/closure.md`.
+
+## Compatibilidad MCP 2025
+
+`mcp_legacy` y `connector_http::fetch_legacy` implementan handshake y descubrimiento explícitos Streamable HTTP 2025, sin downgrade. Ver `docs/evidence/f17-mcp-legacy/closure.md`.

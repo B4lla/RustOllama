@@ -9,6 +9,7 @@ pub mod oauth_discovery;
 #[cfg(feature="oauth-loopback-lab")]
 pub mod oauth_loopback;
 pub mod mcp_discovery;
+pub mod mcp_legacy;
 #[cfg(feature="mcp-http-lab")]
 pub mod mcp_sse;
 #[cfg(feature="mcp-http-lab")]

@@ -14,12 +14,17 @@ struct Message{
 }
 pub struct Decoder{
     expected:u64,cap:usize,seen:usize,events:usize,line:Vec<u8>,data:Vec<u8>,
-    event:Option<String>,first:bool,cr:bool,done:bool,failed:bool,
+    event:Option<String>,first:bool,cr:bool,done:bool,failed:bool,legacy:bool,
 }
 impl Decoder{
     pub fn new(expected:u64,cap:usize)->Result<Self,Error>{
         if expected==0||!(1..=MAX_STREAM).contains(&cap){return Err(Error::Invalid);}
-        Ok(Self{expected,cap,seen:0,events:0,line:Vec::new(),data:Vec::new(),event:None,first:true,cr:false,done:false,failed:false})
+        Ok(Self{expected,cap,seen:0,events:0,line:Vec::new(),data:Vec::new(),event:None,first:true,cr:false,done:false,failed:false,legacy:false})
+    }
+    /// Handshake-era streams may contain event IDs. Ignore them; never
+    /// retain a reconnect cursor or issue a resume request.
+    pub fn legacy(expected:u64,cap:usize)->Result<Self,Error>{
+        let mut d=Self::new(expected,cap)?;d.legacy=true;Ok(d)
     }
     /// Feed arbitrary chunk boundaries, including split UTF-8 or CRLF.
     /// Returned bytes contain only the matching final response. Other
@@ -85,6 +90,8 @@ impl Decoder{
             "event"=>{if self.event.is_some()||v!="message"{return Err(Error::Unsupported);}self.event=Some(v.into());},
             // Modern MCP does not resume a broken request. Refuse legacy
             // reconnect directives rather than silently act on them.
+            "id" if self.legacy&&v.len()<=256&&!v.chars().any(char::is_control)=>{},
+            "retry" if self.legacy&&v.len()<=10&&v.bytes().all(|b|b.is_ascii_digit())=>{},
             "id"|"retry"=>return Err(Error::Unsupported),
             _=>return Err(Error::Unsupported),
         }

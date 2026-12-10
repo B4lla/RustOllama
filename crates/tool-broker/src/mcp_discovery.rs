@@ -21,13 +21,13 @@ fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.updat
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Target{pub scope:Scope,pub binding:Binding,pub account_epoch:u64,pub endpoint:String,pub authorization:Hash,pub manifest:Manifest}
 impl Target{
-    fn valid(&self)->bool{
+    pub(super) fn valid(&self)->bool{
         self.scope.conversation.is_some()&&self.account_epoch>0&&self.authorization!=[0;32]
             &&self.binding.manifest_sha256==self.manifest.manifest_sha256&&self.binding.key.connector==self.manifest.connector
             &&self.manifest.transport==Transport::RemoteHttp&&crate::marketplace_catalog::url(&self.endpoint)
             &&self.binding.policy_revision>0&&self.binding.target_sha256!=[0;32]
     }
-    fn feed(&self,h:&mut Sha256){
+    pub(super) fn feed(&self,h:&mut Sha256){
         for s in [self.scope.owner.as_str(),self.scope.workspace.as_str(),self.scope.project.as_ref().map_or("",|p|p.as_str()),
             self.scope.conversation.as_ref().map_or("",|c|c.as_str()),&self.binding.key.connector,&self.binding.key.account,
             &self.manifest.version,&self.endpoint]{field(h,s.as_bytes());}
@@ -178,4 +178,15 @@ impl Snapshot{
 pub fn approve_page(page:&Page,policy:&Policy,now:u64,expires:u64,confirmed:bool)->Result<Approval,Error>{
     if !confirmed||policy.decide(page.request())!=Decision::Ask||expires.checked_sub(now).is_none_or(|n|n==0||n>60_000){return Err(Error::Denied);}
     policy.approve(page.request(),now,expires).map_err(|_|Error::Denied)
+}
+
+/// Shared reviewed publication path, after explicit legacy handshake.
+/// Legacy session and protocol are included in the snapshot digest.
+pub(super) fn legacy_snapshot(target:Target,session:Hash,expires:u64,observed:u64,raw:BTreeMap<String,(Option<String>,Vec<u8>)>)->Snapshot{
+    let mut h=Sha256::new();h.update(b"f17-mcp-legacy-discovery-v1");target.feed(&mut h);h.update(session);h.update(expires.to_le_bytes());
+    let tools=raw.into_iter().map(|(name,(description,schema))|{
+        let digest=hash(&schema);field(&mut h,name.as_bytes());h.update(digest);field(&mut h,description.as_deref().unwrap_or("").as_bytes());
+        (name.clone(),Tool{name,description,schema,digest})
+    }).collect();
+    Snapshot{target,expires,observed,tools,digest:h.finalize().into()}
 }

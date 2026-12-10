@@ -226,3 +226,94 @@ pub async fn fetch_metadata<C:Future<Output=()>>(remote:&RemotePolicy,session:&m
     let Some(now)=current()else{session.abort_transport();return Err(Error::Denied);};
     match session.accept(fetch,&raw,scope,now,true){Ok(())=>Ok(()),Err(_)=>{session.abort_transport();Err(Error::Invalid)}}
 }
+
+/// Explicit legacy POST plan. It cannot be reused for a modern request,
+/// another step or a changed session. No arbitrary RPC methods.
+pub fn legacy_dns(policy:&RemotePolicy,page:&crate::mcp_legacy::Page,live:&mcp::Target,token:&oauth::Token,now:u64)->Result<Dns,Error>{
+    legacy_bearer(page,live,token,now)?;dns(policy,&live.scope,page.endpoint())
+}
+fn legacy_bearer<'a>(page:&crate::mcp_legacy::Page,live:&mcp::Target,token:&'a oauth::Token,now:u64)->Result<&'a str,Error>{
+    if page.target()!=live||token.authorization_id()!=live.authorization{return Err(Error::Stale);}
+    token.bearer(&token_binding(live),page.endpoint(),now).map_err(Error::OAuth)
+}
+pub fn legacy_post(policy:&RemotePolicy,page:&crate::mcp_legacy::Page,live:&mcp::Target,token:&oauth::Token,now:u64,answers:&[IpAddr],selected:Ipv4Addr)->Result<Request,Error>{
+    legacy_bearer(page,live,token,now)?;
+    let hop=policy.plan_hop(&live.scope,page.endpoint(),0,answers,selected).map_err(|_|Error::Denied)?;
+    let mut h=Sha256::new();h.update(b"f17-mcp-legacy-https-post-v1");h.update(page.request().fingerprint);h.update(hop.request().fingerprint);
+    h.update(digest(page.body()));h.update((MCP_CAP as u64).to_le_bytes());
+    Ok(Request{scope:live.scope.clone(),action:Action::Network,fingerprint:h.finalize().into()})
+}
+struct LegacyReply{status:u16,session:Option<String>,body:Vec<u8>}
+async fn legacy_send<C:Future<Output=()>>(remote:&RemotePolicy,hop:&HopPlan<'_>,page:&crate::mcp_legacy::Page,access:&str,cancel:C)->Result<LegacyReply,Error>{
+    use crate::mcp_legacy::Step;
+    let client=reqwest::Client::builder().use_rustls_tls().https_only(true).no_proxy()
+        .redirect(reqwest::redirect::Policy::none()).referer(false).http1_only()
+        .no_gzip().no_brotli().no_deflate().no_zstd()
+        .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
+        .resolve(hop.target().domain(),hop.peer()).build().map_err(|_|Error::Transport)?;
+    let mut bearer=reqwest::header::HeaderValue::from_str(&format!("Bearer {access}")).map_err(|_|Error::Invalid)?;
+    bearer.set_sensitive(true);
+    let mut builder=client.post(page.endpoint()).header(reqwest::header::AUTHORIZATION,bearer)
+        .header("Accept","application/json, text/event-stream").header("Content-Type","application/json")
+        .header("Accept-Encoding","identity").body(page.body().to_vec());
+    if page.step()!=Step::Initialize{builder=builder.header("MCP-Protocol-Version",page.version().as_str());}
+    if let Some(s)=page.session(){
+        let mut value=reqwest::header::HeaderValue::from_str(s).map_err(|_|Error::Invalid)?;
+        value.set_sensitive(true);builder=builder.header("Mcp-Session-Id",value);
+    }
+    let get=async{
+        let mut response=builder.send().await.map_err(|_|Error::Transport)?;
+        hop.check_peer(response.remote_addr().ok_or(Error::Transport)?).map_err(|_|Error::Denied)?;
+        if response.url().as_str()!=page.endpoint(){return Err(Error::Denied);}
+        let status=response.status().as_u16();
+        if matches!(status,401|403){return Err(Error::Reauthorize);}
+        if status==404{return Err(Error::Stale);}
+        if (page.step()==Step::Initialized&&status!=202)||(page.step()!=Step::Initialized&&status!=200){return Err(Error::Unsupported);}
+        let mut headers=response.headers().get_all("mcp-session-id").iter();
+        let session=headers.next().map(|v|v.to_str().map(str::to_owned).map_err(|_|Error::Invalid)).transpose()?;
+        if headers.next().is_some(){return Err(Error::Invalid);}
+        if session.as_ref().is_some_and(|s|s.is_empty()||s.len()>256||!s.bytes().all(|b|(33..=126).contains(&b))){return Err(Error::Invalid);}
+        if response.headers().get("content-encoding").is_some_and(|v|v.as_bytes()!=b"identity"){return Err(Error::Unsupported);}
+        let mut budget=remote.body_budget();
+        let media=response.headers().get("content-type").and_then(|v|v.to_str().ok()).and_then(|v|v.split(';').next()).map(str::trim);
+        let mut sse=if status==202{None}else{match media{
+            Some("application/json")=>None,
+            Some("text/event-stream")=>Some(crate::mcp_sse::Decoder::legacy(page.id().ok_or(Error::Invalid)?,MCP_CAP).map_err(|_|Error::Invalid)?),
+            _=>return Err(Error::Unsupported),
+        }};
+        if response.content_length().is_some_and(|n|n>MCP_CAP as u64||(status==202&&n!=0)){return Err(Error::Capacity);}
+        let mut received=0usize;let mut bytes=Vec::new();
+        while let Some(chunk)=response.chunk().await.map_err(|_|Error::Transport)?{
+            let n=chunk.len();budget.charge(n as u64,n as u64).map_err(|_|Error::Capacity)?;
+            received=received.checked_add(n).ok_or(Error::Capacity)?;
+            if received>MCP_CAP||(status==202&&received!=0){return Err(Error::Capacity);}
+            if let Some(d)=sse.as_mut(){
+                match d.feed(&chunk){
+                    Ok(Some(body))=>return Ok(LegacyReply{status,session,body}),
+                    Ok(None)=>{},Err(crate::mcp_sse::Error::Capacity)=>return Err(Error::Capacity),Err(_)=>return Err(Error::Unsupported),
+                }
+            }else{bytes.extend_from_slice(&chunk);}
+        }
+        if sse.is_some(){return Err(Error::Transport);}
+        Ok(LegacyReply{status,session,body:bytes})
+    };
+    tokio::select!{biased; _=cancel=>Err(Error::Cancelled),r=get=>r}
+}
+pub async fn fetch_legacy<C:Future<Output=()>>(remote:&RemotePolicy,session:&mut crate::mcp_legacy::Session,page:crate::mcp_legacy::Page,
+    live:&mcp::Target,token:&oauth::Token,answers:&[IpAddr],selected:Ipv4Addr,policy:&Policy,step_approval:Approval,
+    post_approval:Approval,mut current:impl FnMut()->Option<u64>,cancel:C)->Result<bool,Error>{
+    let now=current().ok_or(Error::Denied)?;
+    session.validate_page(&page,live,now).map_err(|_|Error::Stale)?;
+    let request=legacy_post(remote,&page,live,token,now,answers,selected)?;
+    authorize(page.request(),policy,step_approval,now)?;authorize(&request,policy,post_approval,now)?;
+    let access=legacy_bearer(&page,live,token,now)?;
+    let hop=remote.plan_hop(&live.scope,page.endpoint(),0,answers,selected).map_err(|_|Error::Denied)?;
+    let raw=legacy_send(remote,&hop,&page,access,cancel).await;
+    drop(hop);
+    let raw=match raw{Ok(r)=>r,Err(e)=>{session.abort_transport();return Err(e);}};
+    let Some(now)=current()else{session.abort_transport();return Err(Error::Denied);};
+    if let Err(e)=legacy_bearer(&page,live,token,now){session.abort_transport();return Err(e);}
+    match session.accept(page,raw.status,raw.session.as_deref(),&raw.body,live,now,true){
+        Ok(done)=>Ok(done),Err(_)=>{session.abort_transport();Err(Error::Unsupported)}
+    }
+}

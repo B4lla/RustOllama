@@ -54,3 +54,7 @@ Cuatro pruebas unitarias escritas, no ejecutadas. Decoder incremental y transpor
 ## F17 discovery OAuth
 
 Cuatro pruebas escritas, no ejecutadas. Well-known resource/issuer y GET HTTPS opt-in sin credenciales. Ver `docs/evidence/f17-oauth-discovery/closure.md`.
+
+## F17 MCP legacy
+
+Cinco pruebas escritas, no ejecutadas. Handshake explícito 2025 y transporte restringido tools/list JSON/SSE; sin invocación, cierre remoto ni GET SSE histórico. Ver `docs/evidence/f17-mcp-legacy/closure.md`.

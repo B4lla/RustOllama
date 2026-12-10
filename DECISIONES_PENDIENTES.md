@@ -640,3 +640,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 discovery OAuth
 
 - D133/D136/D139: rutas well-known RFC 9728/8414, selección explícita de issuer, GET con autorizaciones separadas y cap 64 KiB. No fallback OIDC ni discovery por header, no vault. Ver `docs/evidence/f17-oauth-discovery/closure.md`.
+
+### F17 MCP legacy
+
+- D133/D136/D139: selección explícita de 2025-06-18/2025-11-25; handshake, sesión y descubrimiento sin fallback ni reconexión. TTL local candidato 5 min, falta cierre remoto, invocación e integración. Ver `docs/evidence/f17-mcp-legacy/closure.md`.
