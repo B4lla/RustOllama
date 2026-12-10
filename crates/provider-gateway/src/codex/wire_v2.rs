@@ -6,6 +6,7 @@ pub mod startup;
 pub mod requests;
 pub mod threads;
 pub mod events;
+pub mod history;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};

@@ -34,6 +34,7 @@ impl From<framing::Error> for Error {
 pub enum Decoded {
     Reply(codex::Reply),
     VerifiedThread(codex::wire_v2::threads::Verified),
+    History(codex::wire_v2::history::Page),
     ThreadNotice(codex::wire_v2::events::Key),
     ThreadStatus { thread: codex::NativeThreadRef, status: codex::wire_v2::events::Status },
     StreamItem { thread: codex::NativeThreadRef, turn: codex::NativeTurnRef, event: codex::wire_v2::events::Event },
@@ -68,11 +69,12 @@ pub struct Transport {
     thread_plan: Option<codex::wire_v2::threads::Plan>,
     verified_thread: Option<codex::wire_v2::threads::Verified>,
     stream: codex::wire_v2::events::Tracker,
+    history: Option<codex::wire_v2::history::Pager>,
 }
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None, stream: Default::default() })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, approvals: Gate::default(), telemetry, thread_plan: None, verified_thread: None, stream: Default::default(), history: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -99,6 +101,7 @@ impl Transport {
         self.telemetry.invalidate_quota();
         self.thread_plan = None;
         self.verified_thread = None;
+        self.history = None;
         self.dispatch.quarantine(pool);
     }
     /// Encode the envelope ourselves: the caller cannot override id/method.
@@ -178,6 +181,7 @@ impl Transport {
         let thread_plan = &mut self.thread_plan;
         let verified_thread = &mut self.verified_thread;
         let stream = &mut self.stream;
+        let history = &mut self.history;
         let mut cause = None;
         let result = self.decoder.push(chunk, |line| {
             let frame = (|| -> Result<(), Error> {
@@ -192,6 +196,11 @@ impl Transport {
                 }
                 let decoded = decode(envelope, line)?;
                 match (envelope, decoded) {
+                    (codex::Incoming::Success(_), Decoded::History(page)) => {
+                        let operation = dispatch.pending().map(codex::Ticket::operation).ok_or(Error::Correlation)?;
+                        history.as_mut().ok_or(Error::Correlation)?.accept(operation, page)?;
+                        dispatch.reply(pool, now, connection, envelope, codex::Reply::Read)?;
+                    },
                     (codex::Incoming::Success(_), Decoded::VerifiedThread(proof)) => {
                         let plan = thread_plan.as_ref().ok_or(Error::Correlation)?;
                         if !proof.matches(plan, now)
@@ -213,6 +222,9 @@ impl Transport {
                         if dispatch.pending().is_some_and(|t| t.operation() == codex::Operation::RateLimits) {
                             if !matches!(&reply, codex::Reply::Error(_)) { return Err(Error::Decode); }
                             telemetry.invalidate_quota();
+                        }
+                        if dispatch.pending().is_some_and(|t| matches!(t.operation(), codex::Operation::HistoryTurns | codex::Operation::HistoryItems)) {
+                            return Err(Error::Correlation);
                         }
                         if thread_plan.is_some() && dispatch.pending().is_some_and(|t| matches!(t.operation(), codex::Operation::StartThread | codex::Operation::ResumeThread)) {
                             // A generic reply cannot bypass the pinned configuration review.
@@ -356,6 +368,31 @@ impl Transport {
             self.dispatch.session.native_thread(), policy, now) { return Err(Error::Correlation); }
         Ok(proof)
     }
+    /// One explicitly requested page at a time; the cursor is owned by the
+    /// pager, never an arbitrary IPC string. The first page is read only after
+    /// verified resume, and a final read checks the revision again.
+    pub(crate) fn prepare_history(&mut self, pool: &mut Pool, now: u64,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<Option<(codex::Operation, Map<String, Value>)>, Error> {
+        if self.pending().is_some() || self.phase() != codex::Phase::ThreadReady
+            || self.terminal().is_some() || self.approvals.unresolved() {
+            return Err(Error::Correlation);
+        }
+        let proof = self.verified_native(pool, now, account, negotiated, policy)?;
+        if !proof.resumed() { return Err(Error::Unsupported); }
+        if self.history.is_none() {
+            let pager = codex::wire_v2::history::Pager::new(proof.wire_id(),
+                proof.items_revision().ok_or(Error::Unsupported)?)?;
+            self.history = Some(pager);
+        }
+        self.history.as_mut().ok_or(Error::Correlation)?.next()
+    }
+    pub fn history(&self) -> Option<&codex::wire_v2::history::Snapshot> {
+        self.history.as_ref()?.snapshot()
+    }
+    pub(crate) fn history_ready(&self) -> bool {
+        self.verified_thread.as_ref().is_some_and(|p| !p.resumed() || self.history().is_some())
+    }
     pub(crate) fn native_turn(&self) -> Option<&codex::NativeTurnRef> { self.dispatch.session.native_turn() }
 
     /// Pinned projection for a deliberately narrow set of v2 messages.
@@ -377,6 +414,11 @@ impl Transport {
             if let Some(plan) = &plan {
                 if matches!(incoming, codex::Incoming::Success(_)) && operation == Some(plan.operation()) {
                     return codex::wire_v2::threads::decode(plan, line, now, host).map(Decoded::VerifiedThread);
+                }
+            }
+            if matches!(incoming, codex::Incoming::Success(_)) {
+                if let Some(op @ (codex::Operation::HistoryTurns | codex::Operation::HistoryItems)) = operation {
+                    return codex::wire_v2::history::decode(op, line).map(Decoded::History);
                 }
             }
             decoder.decode(incoming, line, operation, &thread, &run, identity, now, host)

@@ -110,6 +110,7 @@ struct Response {
     thread: Thread, model: String, model_provider: String, cwd: String,
     service_tier: Option<String>, approval_policy: String, approvals_reviewer: String,
     sandbox: Sandbox, reasoning_effort: Option<String>,
+    #[serde(default)] items_revision: Option<String>,
 }
 /// Only borrowed identity/config metadata; no history, path on disk or
 /// thread content. The host checks ownership and effective policy outside JSON.
@@ -124,7 +125,7 @@ pub struct View<'a> {
 /// Private provenance cannot be fabricated by constructing a Decoded value.
 /// Raw thread ID never appears in Debug. Not a durable credential or grant.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Verified { plan: Plan, native: NativeThreadRef, raw: String, evidence: EvidenceId }
+pub struct Verified { plan: Plan, native: NativeThreadRef, raw: String, evidence: EvidenceId, items_revision: Option<String> }
 impl std::fmt::Debug for Verified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("VerifiedThread(redacted)") }
 }
@@ -132,6 +133,8 @@ impl Verified {
     pub fn native(&self) -> &NativeThreadRef { &self.native }
     pub fn evidence(&self) -> &EvidenceId { &self.evidence }
     pub(crate) fn wire_id(&self) -> &str { &self.raw }
+    pub(crate) fn resumed(&self) -> bool { self.plan.review.resume.is_some() }
+    pub(crate) fn items_revision(&self) -> Option<&str> { self.items_revision.as_deref() }
     pub(crate) fn matches(&self, plan: &Plan, now: u64) -> bool {
         &self.plan == plan && now < plan.review.expires_ms
     }
@@ -172,7 +175,8 @@ pub(crate) fn decode(plan: &Plan, line: &str, now: u64, host: &mut impl Host) ->
     if plan.review.resume.as_ref().is_some_and(|(expected, _)| expected != &native) {
         return Err(Error::Correlation);
     }
-    Ok(Verified { plan: plan.clone(), native, raw: v.thread.id, evidence })
+    if let Some(revision) = &v.items_revision { super::history::opaque(revision)?; }
+    Ok(Verified { plan: plan.clone(), native, raw: v.thread.id, evidence, items_revision: v.items_revision })
 }
 
 #[cfg(test)]

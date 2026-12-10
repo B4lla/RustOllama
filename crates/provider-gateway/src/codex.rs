@@ -33,7 +33,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
-    Initialize, Models, Account, RateLimits, StartThread, ResumeThread, StartTurn, Interrupt,
+    Initialize, Models, Account, RateLimits, StartThread, ResumeThread, StartTurn, Interrupt, HistoryTurns, HistoryItems,
 }
 impl Operation {
     /// Documented method names only, not a versioned request serializer.
@@ -41,6 +41,7 @@ impl Operation {
         match self {
             Self::Initialize => "initialize", Self::Models => "model/list",
             Self::Account => "account/read", Self::RateLimits => "account/rateLimits/read",
+            Self::HistoryTurns => "thread/turns/list", Self::HistoryItems => "thread/items/list",
             Self::StartThread => "thread/start", Self::ResumeThread => "thread/resume",
             Self::StartTurn => "turn/start", Self::Interrupt => "turn/interrupt",
         }
@@ -115,6 +116,7 @@ impl Session {
         let allowed = match operation {
             Operation::Initialize => self.phase == Phase::Cold,
             Operation::Models | Operation::Account | Operation::RateLimits => matches!(self.phase, Phase::Ready | Phase::ThreadReady),
+            Operation::HistoryTurns | Operation::HistoryItems => self.phase == Phase::ThreadReady && self.native_thread.is_some(),
             Operation::StartThread => self.phase == Phase::Ready && self.native_thread.is_none(),
             Operation::ResumeThread => self.phase == Phase::Ready && self.native_thread.is_some(),
             Operation::StartTurn => self.phase == Phase::ThreadReady && self.native_thread.is_some(),
@@ -155,7 +157,7 @@ impl Session {
         let failure = match &reply { Reply::Error(error) => Some(*error), _ => None };
         match (ticket.operation, reply) {
             (Operation::Initialize, Reply::Initialized) => self.phase = Phase::AwaitInitialized,
-            (Operation::Models | Operation::Account | Operation::RateLimits, Reply::Read) => {},
+            (Operation::Models | Operation::Account | Operation::RateLimits | Operation::HistoryTurns | Operation::HistoryItems, Reply::Read) => {},
             (Operation::StartThread, Reply::Thread(id)) => {
                 self.native_thread = Some(id);
                 self.phase = Phase::ThreadReady;

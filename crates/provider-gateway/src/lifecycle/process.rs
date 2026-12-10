@@ -346,9 +346,29 @@ impl Process {
         let now = clock();
         self.active(pool, now, transport)?;
         let proof = transport.verified_native(pool, now, account, negotiated, policy)?;
+        if !transport.history_ready() { return Err(Error::Review); }
         let params = codex::wire_v2::requests::start_text(proof.wire_id(), text)?;
         self.send(pool, transport, codex::Operation::StartTurn, account, negotiated, policy,
             Some(params), timeout_ms, clock).await
+    }
+
+    /// Send the next history page request; callers poll_pinned for the reply.
+    /// No background pagination, replay, or implicit user message.
+    pub async fn read_history_page_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest, timeout_ms: u64,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<Option<codex::Ticket>, Error> {
+        let now = clock();
+        self.active(pool, now, transport)?;
+        Self::budget(transport.lease().deadline_ms, now, timeout_ms)?;
+        let Some((operation, params)) = transport.prepare_history(pool, now, account, negotiated, policy)? else {
+            return Ok(None);
+        };
+        match self.send(pool, transport, operation, account, negotiated, policy,
+            Some(params), timeout_ms, clock).await {
+            Ok(ticket) => Ok(Some(ticket)),
+            Err(error) => Err(self.io_failed(pool, transport, error)),
+        }
     }
 
     /// Reverse lookup must round-trip to the active native turn; no caller
