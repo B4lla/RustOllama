@@ -19,3 +19,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 supervisor humano
 
 7 pruebas adicionales escritas (19 acumuladas), no ejecutadas. Sin backend nativo ni cuenta. Ver docs/evidence/f14-claude-supervisor/closure.md.
+
+
+### F14 preflight físico
+
+8 pruebas escritas (27 acumuladas), no ejecutadas; una Unix-only. Sin spawn o login, lockfile pendiente. Ver docs/evidence/f14-claude-native-preflight/closure.md.

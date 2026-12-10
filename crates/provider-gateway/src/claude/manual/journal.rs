@@ -1,0 +1,142 @@
+//! Crash-conservative local reservation marker. No credentials, paths, prompts
+//! or native session IDs are serialized. OS lock is cooperative, not sandbox.
+//! A trusted host owns a private directory on a local filesystem. Directory
+//! durability on Windows and ACL/reparse checks need independent validation.
+use super::{End, ReleaseProof, Review};
+use fs2::FileExt;
+use sha2::{Digest, Sha256};
+use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
+
+const MAGIC: &[u8] = b"rust-ai-claude-reservation-v1\n";
+const SIZE: usize = MAGIC.len() + 65;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error { Io, Path, Busy, Pending, Corrupt, Correlation, Reconciliation }
+
+/// Length-prefixed fields avoid concatenation ambiguity. Account/scope IDs
+/// never appear in plaintext on disk; digest is a correlation key, not auth.
+fn review_digest(review: &Review) -> [u8; 32] {
+    let mut h = Sha256::new();
+    fn field(h: &mut Sha256, data: &[u8]) {
+        h.update((data.len() as u64).to_le_bytes()); h.update(data);
+    }
+    let a = &review.verified.account;
+    field(&mut h, MAGIC);
+    for value in [review.epoch.as_str(), review.attempt.as_str(), a.key.owner.as_str(),
+        a.key.provider.as_str(), a.key.account.as_str(), a.scope.workspace.as_str(),
+        a.scope.conversation.as_str(), review.verified.target.release()] {
+        field(&mut h, value.as_bytes());
+    }
+    field(&mut h, a.scope.project.as_ref().map_or(b"".as_slice(), |p| p.as_str().as_bytes()));
+    field(&mut h, &review.serial.to_le_bytes());
+    field(&mut h, &review.expires_at_ms.to_le_bytes());
+    field(&mut h, &review.verified.target.executable_sha256);
+    field(&mut h, &review.verified.target.effective_config_sha256);
+    field(&mut h, review.verified.target.executable().as_os_str().as_encoded_bytes());
+    field(&mut h, review.verified.target.workspace().as_os_str().as_encoded_bytes());
+    field(&mut h, &review.verified.observed_at_ms.to_le_bytes());
+    field(&mut h, &review.verified.valid_until_ms.to_le_bytes());
+    field(&mut h, &a.valid_until_ms.to_le_bytes());
+    for id in [&review.verified.official_binary, &review.verified.permitted_interactive_use,
+        &review.verified.subscription_no_extra_charge, &review.verified.effective_config_review,
+        &review.verified.workspace_review] { field(&mut h, id.as_str().as_bytes()); }
+    h.finalize().into()
+}
+fn encode(digest: [u8; 32]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = MAGIC.to_vec();
+    for b in digest { out.push(HEX[(b >> 4) as usize]); out.push(HEX[(b & 15) as usize]); }
+    out.push(b'\n'); out
+}
+fn checked_file(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(Error::Path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Io),
+    }
+}
+pub struct Journal {
+    root: PathBuf,
+    marker: PathBuf,
+    // Retained for entire owner lifetime; OS unlocks on drop. Marker stays.
+    _lock: File,
+    owned: Option<[u8; 32]>,
+}
+impl Journal {
+    pub fn open(root: &Path) -> Result<Self, Error> {
+        if !root.is_absolute() || fs::canonicalize(root).map_err(|_| Error::Path)? != root ||
+            !fs::symlink_metadata(root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }
+        let lock_path = root.join("claude-manual.lock");
+        let marker = root.join("claude-manual.pending");
+        checked_file(&lock_path)?; checked_file(&marker)?;
+        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(&lock_path).map_err(|_| Error::Io)?;
+        FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;
+        Ok(Self { root: root.into(), marker, _lock: lock, owned: None })
+    }
+    fn check_root(&self) -> Result<(), Error> {
+        if fs::canonicalize(&self.root).map_err(|_| Error::Path)? != self.root ||
+            !fs::symlink_metadata(&self.root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }
+        checked_file(&self.marker)
+    }
+    fn sync_parent(&self) -> Result<(), Error> {
+        #[cfg(unix)]
+        { File::open(&self.root).and_then(|f| f.sync_all()).map_err(|_| Error::Io) }
+        #[cfg(not(unix))]
+        { Ok(()) } // directory flush not established on Windows
+    }
+    /// Unknown or partial marker never permits a new launch.
+    pub fn pending(&self) -> Result<bool, Error> {
+        self.check_root()?;
+        match File::open(&self.marker) {
+            Ok(f) => {
+                let mut bytes = Vec::new();
+                f.take((SIZE + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                if bytes.len() != MAGIC.len() + 65 || !bytes.starts_with(MAGIC) ||
+                    bytes.last() != Some(&b'\n') ||
+                    !bytes[MAGIC.len()..bytes.len()-1].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+                    return Err(Error::Corrupt);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::Io),
+        }
+    }
+    /// Call AFTER consuming authenticated review and BEFORE native spawn.
+    /// create_new prevents replacing an unresolved marker. Sync failure is
+    /// uncertain: caller must not launch or remove the marker automatically.
+    pub fn reserve(&mut self, review: &Review) -> Result<(), Error> {
+        if self.owned.is_some() || self.pending()? { return Err(Error::Pending); }
+        let digest = review_digest(review);
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&self.marker)
+            .map_err(|_| Error::Io)?;
+        f.write_all(&encode(digest)).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
+        self.sync_parent()?;
+        self.owned = Some(digest);
+        Ok(())
+    }
+    /// Call only after supervisor accepts physical-release proof. On restart
+    /// ownership is lost; independent reconciliation is mandatory. Proof
+    /// authentication and tree/terminal absence are the host's responsibility.
+    pub fn clear_after_release(&mut self, proof: &ReleaseProof) -> Result<(), Error> {
+        if !self.pending()? { return Err(Error::Correlation); }
+        if !matches!((&proof.end, &proof.process), (End::NoSpawn, None) |
+            (End::ProcessTreeReleased, Some(_))) { return Err(Error::Correlation); }
+        let digest = review_digest(&proof.review);
+        if self.owned != Some(digest) && proof.reconciliation.is_none() {
+            return Err(Error::Reconciliation);
+        }
+        if proof.reconciliation.as_ref() == Some(&proof.evidence) {
+            return Err(Error::Reconciliation);
+        }
+        let mut bytes = Vec::new();
+        File::open(&self.marker).map_err(|_| Error::Io)?
+            .take((SIZE + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+        if bytes != encode(digest) { return Err(Error::Correlation); }
+        fs::remove_file(&self.marker).map_err(|_| Error::Io)?;
+        self.sync_parent()?;
+        self.owned = None;
+        Ok(())
+    }
+}

@@ -1,0 +1,169 @@
+//! Physical preflight primitives for a future contained native terminal.
+//! Never reads Claude configuration contents, credentials, or environment.
+//! No process starts here. The native host must enforce isolation and review
+//! effective managed/project configuration and entitlement independently.
+use super::{Target, Verified};
+use crate::{AccountKey, AccountState, Billing};
+use sha2::{Digest, Sha256};
+use std::{fs::{self, File}, io::Read, path::{Path, PathBuf}};
+
+const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PROFILES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error { Path, Io, Changed, Limit, Account, Overlap, Platform }
+
+fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {
+    if !path.is_absolute() || path.as_os_str().len() > 4096 ||
+        path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(Error::Path);
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
+    if metadata.file_type().is_symlink() || (file && !metadata.is_file()) ||
+        (!file && !metadata.is_dir()) { return Err(Error::Path); }
+    let actual = fs::canonicalize(path).map_err(|_| Error::Io)?;
+    // Reject noncanonical paths and traversed aliases. Host still needs
+    // ACL/reparse/hardlink checks and atomic open/exec against replacement.
+    if actual != path { return Err(Error::Path); }
+    Ok(actual)
+}
+fn overlap(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }
+
+/// Streaming hash of an existing explicitly reviewed native executable.
+/// No PATH lookup or invocation. Recheck size and path after reading.
+/// This is integrity observation, not signature or publisher verification.
+pub fn binary_sha256(path: &Path) -> Result<[u8; 32], Error> {
+    let path = canonical(path, true)?;
+    #[cfg(windows)]
+    if !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
+        return Err(Error::Platform);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&path).map_err(|_| Error::Io)?.permissions().mode() & 0o111 == 0 {
+            return Err(Error::Platform);
+        }
+    }
+    let mut file = File::open(&path).map_err(|_| Error::Io)?;
+    let before = file.metadata().map_err(|_| Error::Io)?;
+    if before.len() == 0 || before.len() > MAX_BINARY_BYTES { return Err(Error::Limit); }
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|_| Error::Io)?;
+        if n == 0 { break; }
+        total = total.checked_add(n as u64).ok_or(Error::Limit)?;
+        if total > MAX_BINARY_BYTES { return Err(Error::Limit); }
+        hash.update(&buf[..n]);
+    }
+    let after = file.metadata().map_err(|_| Error::Io)?;
+    let current = fs::metadata(canonical(&path, true)?).map_err(|_| Error::Io)?;
+    if total != before.len() || before.len() != after.len() || after.len() != current.len() ||
+        before.modified().map_err(|_| Error::Io)? != after.modified().map_err(|_| Error::Io)? ||
+        after.modified().map_err(|_| Error::Io)? != current.modified().map_err(|_| Error::Io)? {
+        return Err(Error::Changed);
+    }
+    Ok(hash.finalize().into())
+}
+
+/// Native config directories must be preprovisioned by the trusted host.
+/// No copying or creation of credentials; the official CLI owns its login.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Profile {
+    account: AccountKey,
+    home: PathBuf,
+    config: PathBuf,
+    temp: PathBuf,
+}
+impl Profile {
+    pub fn new(account: AccountKey, home: &Path, config: &Path, temp: &Path) -> Result<Self, Error> {
+        let home = canonical(home, false)?;
+        let config = canonical(config, false)?;
+        let temp = canonical(temp, false)?;
+        if home == config || home == temp || !config.starts_with(&home) ||
+            !temp.starts_with(&home) || overlap(&config, &temp) {
+            return Err(Error::Overlap);
+        }
+        Ok(Self { account, home, config, temp })
+    }
+    pub fn account(&self) -> &AccountKey { &self.account }
+    fn check(&self) -> Result<(), Error> {
+        let current = Self::new(self.account.clone(), &self.home, &self.config, &self.temp)?;
+        if &current != self { return Err(Error::Changed); }
+        Ok(())
+    }
+}
+
+/// Exact account-to-directory registry for one daemon incarnation.
+/// Overlapping directories are denied even for distinct accounts.
+pub struct Profiles { values: Vec<Profile> }
+impl Default for Profiles {
+    fn default() -> Self { Self::new() }
+}
+impl Profiles {
+    pub fn new() -> Self { Self { values: Vec::new() } }
+    pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
+        profile.check()?;
+        if self.values.iter().any(|p| p.account == profile.account) { return Err(Error::Account); }
+        if self.values.iter().any(|p| overlap(&p.home, &profile.home)) { return Err(Error::Overlap); }
+        if self.values.len() >= MAX_PROFILES { return Err(Error::Limit); }
+        self.values.push(profile);
+        Ok(())
+    }
+    pub fn select(&self, account: &AccountKey) -> Result<&Profile, Error> {
+        let p = self.values.iter().find(|p| &p.account == account).ok_or(Error::Account)?;
+        p.check()?;
+        Ok(p)
+    }
+}
+
+/// Reviewed native process specification. No general env map or caller-supplied
+/// arguments. This is intentionally not a spawn capability. Host must supply
+/// required OS variables from independently reviewed platform configuration,
+/// never from arbitrary inherited environment or secret-bearing overrides.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Prepared {
+    target: Target,
+    profile: Profile,
+}
+impl Prepared {
+    pub fn verify(verified: &Verified, profiles: &Profiles, now_ms: u64) -> Result<Self, Error> {
+        if verified.account.state != AccountState::Active ||
+            verified.account.billing != Billing::Subscription ||
+            verified.account.key.owner != verified.account.scope.owner ||
+            verified.observed_at_ms > now_ms || now_ms >= verified.valid_until_ms ||
+            now_ms >= verified.account.valid_until_ms ||
+            verified.valid_until_ms > verified.account.valid_until_ms {
+            return Err(Error::Account);
+        }
+        let profile = profiles.select(&verified.account.key)?;
+        let exe = canonical(verified.target.executable(), true)?;
+        let cwd = canonical(verified.target.workspace(), false)?;
+        if overlap(&profile.home, &cwd) || exe.starts_with(&cwd) || exe.starts_with(&profile.home) {
+            return Err(Error::Overlap);
+        }
+        if binary_sha256(&exe)? != verified.target.executable_sha256 {
+            return Err(Error::Changed);
+        }
+        Ok(Self { target: verified.target.clone(), profile: profile.clone() })
+    }
+    pub fn executable(&self) -> &Path { self.target.executable() }
+    pub fn cwd(&self) -> &Path { self.target.workspace() }
+    pub fn args(&self) -> &[&str] { &[] }
+    pub fn account(&self) -> &AccountKey { self.profile.account() }
+    /// Allowlist only; caller MUST clear inherited env first. These variables
+    /// are config path candidates, not proof of OS credential-store isolation.
+    pub fn environment(&self) -> Vec<(&'static str, &Path)> {
+        #[cfg(windows)]
+        { vec![("USERPROFILE", &self.profile.home), ("CLAUDE_CONFIG_DIR", &self.profile.config),
+            ("TEMP", &self.profile.temp), ("TMP", &self.profile.temp)] }
+        #[cfg(not(windows))]
+        { vec![("HOME", &self.profile.home), ("CLAUDE_CONFIG_DIR", &self.profile.config),
+            ("TMPDIR", &self.profile.temp)] }
+    }
+    pub fn revalidate(&self, verified: &Verified, profiles: &Profiles, now_ms: u64) -> Result<(), Error> {
+        if &Self::verify(verified, profiles, now_ms)? != self { return Err(Error::Changed); }
+        Ok(())
+    }
+}

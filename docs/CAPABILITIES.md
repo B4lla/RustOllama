@@ -89,3 +89,6 @@ Handoff y lifecycle host-side escritos, no ejecutados. Autenticación nativa del
 
 
 F14: supervisor host-side de terminal humana con aislamiento requerido, stop y release exactos. Backend físico y UI pendientes. Ver docs/evidence/f14-claude-supervisor/closure.md.
+
+
+F14 preflight físico y reserva local: I/O escrito, sin spawn ni credenciales. Aislamiento OS real y conexión a supervisor pendientes. Ver docs/evidence/f14-claude-native-preflight/closure.md.

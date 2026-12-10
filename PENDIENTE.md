@@ -292,3 +292,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 supervisor host-side: admisión revisada, aislamiento exigido, stop sin replay, polling y conciliación de árbol/terminal escritos. 7 tests adicionales sin ejecutar.
 - [ ] F14 backend físico: terminal no capturada, containment Windows/Linux, configuración efectiva de login y facturación, journal durable y daemon/UI. PR #8 pendiente de reconciliación.
+
+
+- [x] F14 preflight físico: hash streaming, rutas y perfiles, allowlist de entorno sin secretos y reserva local con lock/marker; 8 tests escritos.
+- [ ] F14 preflight: validar ACL/TOCTOU/identidad OS, lockfile, durabilidad Windows, conectar Journal al supervisor y backend PTY/containment; prueba oficial de login/entitlement/gasto.

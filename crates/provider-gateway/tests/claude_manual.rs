@@ -274,3 +274,119 @@ mod supervisor_tests {
         assert_eq!(sup.status().phase, Phase::Uncertain);
     }
 }
+
+
+mod native_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{native as n, journal as j};
+    use std::{fs, path::Path};
+    fn directory(root: &Path, name: &str) -> PathBuf {
+        let path = root.join(name); fs::create_dir(&path).unwrap(); fs::canonicalize(path).unwrap()
+    }
+    fn profile(root: &Path, name: &str, key: AccountKey) -> n::Profile {
+        let home = directory(root, name);
+        let config = directory(&home, "config"); let temp = directory(&home, "temp");
+        n::Profile::new(key, &home, &config, &temp).unwrap()
+    }
+    fn local() -> (tempfile::TempDir, Verified, n::Profiles) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let exe = root.join(if cfg!(windows) { "fixture.exe" } else { "fixture" });
+        fs::write(&exe, b"not a real executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let exe = fs::canonicalize(exe).unwrap();
+        let cwd = directory(&root, "workspace");
+        let mut v = verified();
+        v.target = Target::new(exe.clone(), cwd, "fixture-release".into(), n::binary_sha256(&exe).unwrap(), [2;32]).unwrap();
+        let mut profiles = n::Profiles::new();
+        profiles.register(profile(&root, "account-a", v.account.key.clone())).unwrap();
+        (dir, v, profiles)
+    }
+    #[test]
+    fn preflight_reads_binary_and_constructs_only_path_environment() {
+        let (_dir, v, profiles) = local();
+        let p = n::Prepared::verify(&v, &profiles, 10).unwrap();
+        assert_eq!(p.account(), &v.account.key); assert!(p.args().is_empty());
+        assert_eq!(p.executable(), v.target.executable());
+        let env = p.environment();
+        assert!(env.iter().any(|(k, _)| *k == "CLAUDE_CONFIG_DIR"));
+        assert!(!env.iter().any(|(k, _)| k.contains("API") || k.contains("TOKEN") || *k == "PATH"));
+        p.revalidate(&v, &profiles, 11).unwrap();
+        fs::write(p.executable(), b"changed").unwrap();
+        assert_eq!(p.revalidate(&v, &profiles, 12), Err(n::Error::Changed));
+    }
+    #[test]
+    fn other_account_and_expiry_do_not_select_profile() {
+        let (_dir, mut v, profiles) = local();
+        assert!(matches!(n::Prepared::verify(&v, &profiles, 80), Err(n::Error::Account)));
+        v.account.key.account = AccountId::parse("other").unwrap();
+        assert!(matches!(n::Prepared::verify(&v, &profiles, 10), Err(n::Error::Account)));
+    }
+    #[test]
+    fn profile_overlap_is_denied_even_for_different_accounts() {
+        let dir = tempfile::tempdir().unwrap(); let root = fs::canonicalize(dir.path()).unwrap();
+        let home = directory(&root, "home"); let config = directory(&home, "config");
+        let temp = directory(&home, "temp");
+        let mut profiles = n::Profiles::new();
+        let mut key = verified().account.key;
+        profiles.register(n::Profile::new(key.clone(), &home, &config, &temp).unwrap()).unwrap();
+        key.account = AccountId::parse("second").unwrap();
+        assert_eq!(profiles.register(n::Profile::new(key, &home, &config, &temp).unwrap()), Err(n::Error::Overlap));
+    }
+    #[test]
+    fn profile_config_and_temp_cannot_overlap() {
+        let dir = tempfile::tempdir().unwrap(); let root = fs::canonicalize(dir.path()).unwrap();
+        let home = directory(&root, "home"); let config = directory(&home, "config");
+        assert!(matches!(n::Profile::new(verified().account.key, &home, &config, &config), Err(n::Error::Overlap)));
+    }
+    #[test]
+    fn journal_retains_marker_after_drop_and_requires_reconciliation() {
+        let dir = tempfile::tempdir().unwrap(); let root = fs::canonicalize(dir.path()).unwrap();
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        {
+            let mut j = j::Journal::open(&root).unwrap();
+            j.reserve(&r).unwrap(); assert!(j.pending().unwrap());
+            assert!(matches!(j::Journal::open(&root), Err(j::Error::Busy)));
+        }
+        let mut j = j::Journal::open(&root).unwrap();
+        assert_eq!(j.reserve(&r), Err(j::Error::Pending));
+        let mut proof = release(&r);
+        assert_eq!(j.clear_after_release(&proof), Err(j::Error::Reconciliation));
+        proof.reconciliation = Some(evidence("recovery"));
+        j.clear_after_release(&proof).unwrap();
+        assert!(!j.pending().unwrap());
+    }
+    #[test]
+    fn journal_rejects_mismatched_review_and_corrupt_marker() {
+        let dir = tempfile::tempdir().unwrap(); let root = fs::canonicalize(dir.path()).unwrap();
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        let mut j = j::Journal::open(&root).unwrap(); j.reserve(&r).unwrap();
+        let mut other = release(&r); other.review.serial += 1;
+        other.reconciliation = Some(evidence("recovery"));
+        assert_eq!(j.clear_after_release(&other), Err(j::Error::Correlation));
+        fs::write(root.join("claude-manual.pending"), b"partial").unwrap();
+        assert_eq!(j.pending(), Err(j::Error::Corrupt));
+        assert_eq!(j.clear_after_release(&release(&r)), Err(j::Error::Corrupt));
+    }
+    #[test]
+    fn journal_clean_release_and_no_plaintext_account() {
+        let dir = tempfile::tempdir().unwrap(); let root = fs::canonicalize(dir.path()).unwrap();
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        let mut j = j::Journal::open(&root).unwrap(); j.reserve(&r).unwrap();
+        let bytes = fs::read(root.join("claude-manual.pending")).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(v.account.key.account.as_str()));
+        j.clear_after_release(&release(&r)).unwrap(); assert!(!j.pending().unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn executable_symlink_is_rejected() {
+        let (dir, v, _) = local();
+        let alias = fs::canonicalize(dir.path()).unwrap().join("alias");
+        std::os::unix::fs::symlink(v.target.executable(), &alias).unwrap();
+        assert_eq!(n::binary_sha256(&alias), Err(n::Error::Path));
+    }
+}

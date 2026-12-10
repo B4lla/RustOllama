@@ -289,3 +289,8 @@ impl Gate {
 
 /// Dedicated host boundary for native human terminal lifecycle.
 pub mod supervisor;
+
+/// Local filesystem preflight, without spawning or reading credentials.
+pub mod native;
+/// Cooperative crash-conservative reservation marker.
+pub mod journal;
