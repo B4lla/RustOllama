@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-100): consulta/export de resultado, revisión de cuarentena y resolución offline de intento local exacto por CAS, digest y confirmación de salida. Tres pruebas escritas, no ejecutadas.
+- [ ] F16 producto: fencing real, cancelación de árbol de procesos, notificaciones Windows, autenticación de material, cifrado/retención, IPC y autorización.
+
 - [x] F16 (ADR-099): dispatcher local standalone, aprobación por binding y config SHA, Claim/Start durable, llama-probe foreground, resultado inmutable y cuarentena de incertidumbre. Tres tests fixture escritos, no ejecutados.
 - [ ] F16 producto: IPC, autorización/broker, fencing físico, cancelación/recuperación de procesos y resultados, proveedores, cifrado/retención, ACL y validación. Sin autostart ni edición concurrente.
 

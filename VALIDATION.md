@@ -102,3 +102,5 @@ F16 editor durable (ADR-097): cuatro pruebas escritas, no ejecutadas. `cargo tes
 F16 mensajes (ADR-098): tres pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_messages`. Sin llamada proveedor, dispatch real, cifrado/ACL validada ni pruebas de crash.
 
 F16 dispatcher local (ADR-099): tres pruebas fixture escritas, no ejecutadas; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch`. No llamada runtime ni proveedor, no prueba de hardware, fencing o ACL. Cargo.lock/compilación pendientes.
+
+F16 recuperación local (ADR-100): tres pruebas escritas, no ejecutadas. `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_recovery`; `cargo test -p ai-agent-core --features scheduler-lab-operator --bin scheduler-probe`. No ejecución física ni prueba de fencing/ACL. Cargo.lock/compilación pendientes.

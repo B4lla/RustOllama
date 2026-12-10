@@ -19,6 +19,8 @@ pub mod editor;
 pub mod messages;
 #[cfg(feature = "scheduler-lab-operator")]
 pub mod dispatch;
+#[cfg(feature = "scheduler-lab-operator")]
+pub mod recovery;
 
 const LEGACY_VERSION: u32 = 1;
 const TIMELINE_VERSION: u32 = 2;

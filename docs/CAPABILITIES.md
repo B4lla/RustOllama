@@ -4,6 +4,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 
 | Componente | Código | Evidencia actual |
 |---|---|---|
+| Recuperación de resultado F16 (lab) | Consulta/export, cuarentena y resolución explícita por digest y CAS | 3 Rust escritas, no ejecutadas; sin prueba de release físico, autenticación de material ni IPC |
 | Dispatcher local F16 (lab) | Grant exacto, llama-probe foreground, resultado y Unknown durable | 3 fixture escritas, no ejecutadas; sin prueba runtime, autorización producto, fence físico ni IPC |
 | Material mensaje F16 (lab) | Store privado inmutable, digest, editor y resolución tras Start CAS | 3 Rust escritas, no ejecutadas; texto en claro, sin dispatch, cifrado ni ACL validada |
 | Editor scheduler (lab) | CLI de programación/recurrencia/edición/control e historial con revisión CAS | 4 Rust escritas, no ejecutadas; sin ejecución/permiso/prompt real |

@@ -2,6 +2,8 @@
 //! product DB. Use a disposable private directory and cooperating writers.
 #[path="scheduler_probe/local_dispatch.rs"]
 mod local_dispatch;
+#[path="scheduler_probe/local_recovery.rs"]
+mod local_recovery;
 use ai_agent_core::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},messages::{MessageStore,MAX_MESSAGE_BYTES,prompt_digest},sqlite::SqliteCheckpointStore};
 use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
 use ai_tool_broker::Scope;
@@ -18,6 +20,10 @@ scheduler-probe message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT
 scheduler-probe message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
+scheduler-probe result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS
+scheduler-probe result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
+scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel
+scheduler-probe recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
 scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
 scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe occurrences ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB AFTER_DUE|- LIMIT
@@ -188,6 +194,20 @@ async fn run(a:&[String])->Result<()>{
         ("serve-local",[messages,results,config,sha,c]) if c=="--confirm-local"=>{
             digest(sha)?;
             local_dispatch::serve(Path::new(&a[1]),scope,Path::new(messages),Path::new(results),Path::new(config),sha).await?;
+        },
+        ("result-status",[results,job,due])=>{
+            local_recovery::status(Path::new(&a[1]),scope,Path::new(results),job,n(due)?).await?;
+        },
+        ("result-export",[results,job,due,sha,destination,c]) if c=="--confirm-export"=>{
+            digest(sha)?;
+            local_recovery::export(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,sha,Path::new(destination)).await?;
+        },
+        ("recovery-preview",[results,job,due,action])=>{
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,None).await?;
+        },
+        ("recovery-apply",[results,job,due,action,sha,c]) if c=="--confirm-worker-exited"=>{
+            digest(sha)?;
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(sha)).await?;
         },
         ("jobs",[after,limit])=>{
             let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;

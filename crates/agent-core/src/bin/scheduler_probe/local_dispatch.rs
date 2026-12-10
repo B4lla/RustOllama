@@ -57,9 +57,13 @@ enum Event{Text{content:String},Finish{reason:String},Usage{usage:Usage},Done}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Usage{prompt_tokens:Option<u64>,completion_tokens:Option<u64>,total_tokens:Option<u64>}
-#[derive(Serialize)]
-struct ResultRecord{lease:ai_agent_core::scheduler::Lease,revision:[u8;32],text:String,
-    prompt_tokens:u64,completion_tokens:u64,total_tokens:u64,finish:String}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResultRecord{pub(super) lease:ai_agent_core::scheduler::Lease,pub(super) revision:[u8;32],pub(super) text:String,
+    pub(super) prompt_tokens:u64,pub(super) completion_tokens:u64,pub(super) total_tokens:u64,pub(super) finish:String}
+pub(super) fn result_id(binding:&str,lease:&ai_agent_core::scheduler::Lease,revision:[u8;32])->Result<String>{
+    Ok(hash(&serde_json::to_vec(&("rustollama-local-result-v1",binding,lease,revision))?))
+}
 fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<ResultRecord>{
     if raw.len() as u64>MAX_OUTPUT{return Err("output cap".into());}
     let mut text=String::new();let mut finish=None;let mut usage=None;let mut done=false;
@@ -81,7 +85,7 @@ fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<
 struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf}
 impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
-        let id=hash(&serde_json::to_vec(&("rustollama-local-result-v1",&self.c.binding_sha256,&r.lease,r.revision))?);
+        let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
         let raw=serde_json::to_vec(r)?;
         if raw.len() as u64>MAX_OUTPUT*6{return Err("result cap".into());}
         let mut count=0;for f in std::fs::read_dir(&self.results)?{
