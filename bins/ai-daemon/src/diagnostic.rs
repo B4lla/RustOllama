@@ -99,7 +99,9 @@ fn record_rejection(log: &mut OperationalLog, last: &mut Option<Instant>, event:
 pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
     let mut signals = StopSignals::register()?;
     let dir = linux::checked_directory(dir)?;
-    let db = Instance::open(&dir).await?;
+    let mut clock = super::maintenance_clock::ClockGuard::new();
+    let _ = clock.sample();
+    let mut db = Instance::open(&dir).await?;
     let mut log = OperationalLog::new(&dir);
     log.record(Event::Starting);
     let result: Result<(), Box<dyn Error>> = async {
@@ -109,7 +111,12 @@ pub async fn serve(dir: &Path) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         let listener = linux::Listener::bind(&dir)?;
-        let report = db.recover_interrupted(super::now_ms()?).await?;
+        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
+        let report = recovery.report;
+        if recovery.clock_blocked {
+            eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", report.interrupted, report.unknown_maintenance_jobs);
+            return Err(ai_persistence::StoreError::MaintenanceClock.into());
+        }
         // Do not cancel a recovery transaction midway; finish it and then
         // observe stop before admitting a client.
         if signals.stop_pending().await {

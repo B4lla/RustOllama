@@ -243,3 +243,47 @@ async fn supervisor_reopens_interrupted_claim_without_retry() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn blocked_supervisor_recovers_unknown_claim_but_does_not_dispatch() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let running = JobId::parse("interrupted")?;
+    let future = JobId::parse("future")?;
+    db.queue_check_job(&running, 100).await?;
+    let mut samples = 0;
+    assert!(matches!(db.run_check_job_guarded(&running, |_| {
+        samples += 1;
+        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await, Err(StoreError::MaintenanceClock)));
+    let prior = db.check_job_status(&running).await?.ok_or(StoreError::Integrity)?;
+    db.queue_check_job(&future, i64::MAX as u64).await?;
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("clock blocked"));
+    let db = Instance::open(dir.path()).await?;
+    let status = db.check_job_status(&running).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(status.state, CheckJobState::Unknown);
+    assert_eq!(status.updated_ms, prior.updated_ms);
+    assert_eq!(db.check_job_status(&future).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn normal_daemon_refuses_readiness_when_durable_clock_floor_is_future() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("future")?;
+    db.queue_check_job(&job, i64::MAX as u64).await?;
+    db.close().await;
+    let output = daemon("serve", dir.path()).await?;
+    assert!(!output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("ready"));
+    assert!(String::from_utf8(output.stderr)?.contains("clock blocked"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}

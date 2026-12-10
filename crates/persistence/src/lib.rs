@@ -22,7 +22,7 @@ pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, Ro
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
 pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
-pub use events::{EventRecord, RecoveryReport};
+pub use events::{EventRecord, GuardedRecovery, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
 pub use maintenance::{CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckWindow};

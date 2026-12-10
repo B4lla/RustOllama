@@ -21,3 +21,5 @@ La evidencia 0.0.51 se conserva en `docs/evidence/f01-maintenance-clock/validati
 | Reinicio y suelo durable desde supervisor real | 2 pruebas de subprocess escritas, no ejecutadas |
 
 No se ha cambiado el esquema ni el lockfile. La recuperación de salida conserva proyección y no afirma un resultado físico. Los límites de detección de suspensión y las políticas de producto siguen abiertos. No se certifica integración con #1/#5.
+
+Recuperación general guardada y reap: 3 pruebas Rust de persistencia y 2 de subprocess escritas, no ejecutadas. No se acredita kill físico, suspensión OS ni integración de proveedores; comprobar salida real y lease ocupado.

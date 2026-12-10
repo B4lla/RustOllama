@@ -33,6 +33,14 @@ pub struct EventRecord { pub event: RunEvent }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport { pub interrupted: u64, pub unknown_maintenance_jobs: u64 }
 
+/// Startup recovery may succeed without a trustworthy UTC observation.
+/// A blocked clock prohibits readiness/dispatch, not classification of old claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardedRecovery {
+    pub report: RecoveryReport,
+    pub clock_blocked: bool,
+}
+
 impl Instance {
     /// Commit metadata and projection together. This is not the F06 state machine:
     /// only storage invariants are enforced here. Interrupted is recovery-only.
@@ -119,13 +127,42 @@ impl Instance {
     /// Called only on startup, while holding the exclusive lease, before any work
     /// is admitted. No tool/action is replayed. Queued work is left untouched.
     pub async fn recover_interrupted(&self, now_ms: u64) -> Result<RecoveryReport> {
-        let now = integer(now_ms)?;
+        Ok(self.recover_interrupted_inner(|| Ok(now_ms), false).await?.report)
+    }
+
+    /// Trusted daemon startup, under the exclusive lease, before admitting any
+    /// clients or workers. The caller samples its guarded UTC clock only after
+    /// the preflight and durable floor have been read in the transaction.
+    /// On invalid UTC, preserve each projection timestamp, classify interrupted
+    /// runs and unknown fixed jobs, then require the caller to refuse readiness.
+    /// Database errors are never converted to successful recovery.
+    pub async fn recover_interrupted_guarded(
+        &mut self, sample: impl FnOnce() -> Result<u64>,
+    ) -> Result<GuardedRecovery> {
+        self.recover_interrupted_inner(sample, true).await
+    }
+
+    async fn recover_interrupted_inner(
+        &self, sample: impl FnOnce() -> Result<u64>, guarded: bool,
+    ) -> Result<GuardedRecovery> {
         let mut tx = self.pool.begin().await?;
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/recovery_preflight.sql"))
             .fetch_one(&mut *tx).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
         let bad: i64 = sqlx::query_scalar(include_str!("../queries/run_session_integrity.sql")).fetch_one(&mut *tx).await?;
         if bad != 0 { return Err(StoreError::Integrity); }
+        let floor: Option<i64> = if guarded {
+            sqlx::query_scalar("SELECT max(t) FROM (SELECT max(last_ms) AS t FROM run UNION ALL SELECT max(updated_ms) FROM maintenance_job)")
+                .fetch_one(&mut *tx).await?
+        } else { None };
+        let (now, clock_blocked) = match sample().and_then(integer) {
+            Ok(now) if guarded && floor.is_some_and(|floor| floor > now) => (0, true),
+            Ok(now) => (now, false),
+            Err(StoreError::MaintenanceClock | StoreError::IntegerRange) if guarded => (0, true),
+            Err(error) => return Err(error),
+        };
+        // With now=0 the existing max() projections preserve each row's time.
+        // The journal remains an ordering projection, not evidence of wall time.
         let insert = sqlx::query("INSERT INTO run_event(owner_id,run_id,seq,timestamp_ms,version_major,version_minor,origin,state) \
             SELECT owner_id,run_id,last_seq+1,max(last_ms,?),1,0,'local','interrupted' FROM run \
             WHERE state IN ('preparing','model','tool_request','approval','running_tool')")
@@ -137,6 +174,9 @@ impl Instance {
         let jobs = sqlx::query(include_str!("../queries/recover_check_jobs.sql"))
             .bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(RecoveryReport { interrupted: update.rows_affected(), unknown_maintenance_jobs: jobs.rows_affected() })
+        Ok(GuardedRecovery {
+            report: RecoveryReport { interrupted: update.rows_affected(), unknown_maintenance_jobs: jobs.rows_affected() },
+            clock_blocked,
+        })
     }
 }

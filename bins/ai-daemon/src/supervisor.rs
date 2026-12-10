@@ -51,6 +51,24 @@ async fn stop_and_reap(child: &mut Child) -> io::Result<()> {
     Ok(())
 }
 
+/// Best effort after an authorized worker has definitely exited. Reacquire the
+/// cooperative lease once; never kill, wait for or mutate another live owner.
+/// A remaining fixed claim is unknown, not attributable to a particular PID.
+/// If the lease/storage is unavailable, the next normal startup recovers it.
+async fn reconcile_reaped_worker(dir: &Path) {
+    match Instance::open(dir).await {
+        Ok(mut db) => {
+            let result = db.recover_check_jobs_preserving_timestamp().await;
+            db.close().await;
+            match result {
+                Ok(count) => eprintln!("maintenance post-exit recovery; unknown_maintenance_jobs={count}"),
+                Err(error) => eprintln!("maintenance post-exit recovery deferred: {error}"),
+            }
+        }
+        Err(error) => eprintln!("maintenance post-exit recovery deferred: {error}"),
+    }
+}
+
 /// The child owns the storage lease, not the supervisor. There is no PID-file
 /// based killing or automatic restart. Closing the pipe requests a drain, also
 /// when the supervisor itself dies. Only a directly spawned child is signalled.
@@ -108,6 +126,7 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
         _ = signals.wait() => {
             drop(control);
             stop_and_reap(&mut child).await?;
+            reconcile_reaped_worker(dir).await;
             return Err(io::Error::other("supervisor stopped; inspect durable job status"));
         }
         _ = tokio::time::sleep(RUN_LIMIT) => None,
@@ -123,13 +142,18 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
             acknowledge(PREPARED)?;
             acknowledge(&bytes)
         },
-        Some(Ok(_)) => Err(io::Error::other("maintenance worker failed; inspect durable job status")),
+        Some(Ok(_)) => {
+            reconcile_reaped_worker(dir).await;
+            Err(io::Error::other("maintenance worker failed; inspect durable job status"))
+        },
         Some(Err(error)) => {
             stop_and_reap(&mut child).await?;
+            reconcile_reaped_worker(dir).await;
             Err(error)
         }
         None => {
             stop_and_reap(&mut child).await?;
+            reconcile_reaped_worker(dir).await;
             Err(io::Error::other("maintenance supervisor timed out; inspect durable job status"))
         }
     }
@@ -188,7 +212,7 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         return Err(io::Error::other("worker stopped before opening storage").into());
     }
     let mut clock = ClockGuard::new();
-    clock.sample()?;
+    let _ = clock.sample();
     let mut db = Instance::open(dir).await?;
     let mut startup_recovered = false;
     let result = async {
@@ -204,9 +228,13 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             }
         }
         if stop.load(Ordering::Acquire) { return Ok(true); }
-        let recovery_time = clock.sample()?;
-        let recovered = db.recover_interrupted(recovery_time).await?;
+        let recovery = db.recover_interrupted_guarded(|| clock.sample()).await?;
         startup_recovered = true;
+        let recovered = recovery.report;
+        if recovery.clock_blocked {
+            eprintln!("startup recovery completed; clock blocked; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
+            return Err(ai_persistence::StoreError::MaintenanceClock);
+        }
         println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
         // Recovery is safe even if a previous process recorded a later time:
         // it marks unknown, never replays. Dispatch and expiry must wait for
