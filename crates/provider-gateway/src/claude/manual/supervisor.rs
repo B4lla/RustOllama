@@ -233,6 +233,9 @@ impl<H: Host> Supervisor<H> {
         self.recovery_required = false;
         Ok(())
     }
+    pub(super) fn owns_preview(&self, preview: &Preview) -> bool {
+        self.active.as_ref().is_some_and(|a| &a.preview == preview)
+    }
     pub fn status(&self) -> Status {
         let recovery_required = self.recovery_required || self.storage_fault;
         let phase = if recovery_required { Phase::Uncertain } else { self.gate.phase() };
@@ -550,14 +553,20 @@ impl<H: Host> Supervisor<H> {
         }
     }
     pub fn stop(&mut self, preview: &Preview, now: u64) -> Result<(), Error> {
-        self.clock(now)?;
         if self.active.as_ref().map(|a| &a.preview) != Some(preview) { return Err(Error::Correlation); }
+        if let Err(e) = self.clock(now) {
+            // Clock failure must not block owned-handle emergency cleanup.
+            let _ = self.request_stop_inner(); return Err(e);
+        }
         self.request_stop_inner()
     }
     /// Revocation, expiry or changed configuration stops new input; a direct
     /// exit alone still retains ownership and cannot open another account.
     pub fn tick(&mut self, now: u64) -> Result<Status, Error> {
-        self.clock(now)?;
+        if let Err(e) = self.clock(now) {
+            if self.active.is_some() { let _ = self.request_stop_inner(); }
+            return Err(e);
+        }
         let Some(a) = &self.active else { return Ok(self.status()); };
         let p = a.preview.clone();
         let mut now = if self.staged { self.staged_clock(now).map_err(|e| self.fail_stage(e))? } else { now };

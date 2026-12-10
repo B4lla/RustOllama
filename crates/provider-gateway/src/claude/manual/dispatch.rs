@@ -62,6 +62,7 @@ impl<H:Host> Dispatcher<H>{
     }
     pub fn status(&self)->Status{self.supervisor.status()}
     pub fn selected(&self)->&AccountKey{&self.pin.verified().account.key}
+    pub fn selected_scope(&self)->&Scope{&self.pin.verified().account.scope}
     fn check_request(&self,request:&Request)->Result<(),Error>{
         if request.route!=Route::OfficialInteractiveCli||request.origin!=Origin::LocalHuman{
             return Err(Error::Policy);
@@ -103,7 +104,7 @@ impl<H:Host> Dispatcher<H>{
         // fails, never reuse the same confirmation/preview on this boundary.
         self.pending=None;
         let result=self.supervisor.launch(&ticket.preview,confirmation,now);
-        if self.supervisor.status().phase!=Phase::Idle||self.supervisor.status().recovery_required{
+        if self.supervisor.owns_preview(&ticket.preview){
             self.active=Some(ticket.clone());
         }else if result.is_err(){
             let _=self.supervisor.withdraw(&ticket.preview);
@@ -144,3 +145,6 @@ impl<H:Host> Dispatcher<H>{
 
 #[cfg(test)]
 mod tests;
+
+/// Trusted daemon-worker session control; no IPC transport or UI.
+pub mod control;

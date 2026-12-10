@@ -90,3 +90,6 @@ F14 A2 capability catalogue written: native human support vs unknown/unsupported
 F14 account authorization pin and strict route dispatcher written; no actual authority, physical terminal, provider calls or product router. Eight account tests written, not run. See docs/evidence/f14-claude-authorization-dispatch/closure.md.
 
 F14: replay acotado del dispatcher, revocación durante creación suspendida y catálogo invalidado de forma irreversible por worker; diez pruebas adicionales escritas, no ejecutadas.
+
+
+F14 daemon-worker session control written; seven additional tests not run. No IPC/daemon registration or real terminal. See docs/evidence/f14-claude-daemon-session-control/closure.md.

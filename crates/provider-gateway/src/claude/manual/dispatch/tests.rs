@@ -176,3 +176,94 @@ fn replay_history_is_bounded_and_fails_closed(){
     assert!(matches!(f.dispatcher.preview(request("new"),attempt("a"),20,2),Err(Error::Limit)));
     assert_eq!(f.state.borrow().inspects,0);
 }
+
+mod daemon_control{
+    use super::*;
+    use super::super::control::{self as c,Control,Principal,Stage};
+    type Controller=Control<AuthorizedHost<Mock,Source>>;
+    fn principal()->Principal{Principal{owner:account().verified.account.key.owner,connection:ev("connection")}}
+    fn controller()->(tempfile::TempDir,Controller,Rc<Cell<u64>>,Rc<RefCell<State>>){
+        let f=setup();let control=Control::new(f.dispatcher,EpochId::parse("daemon-epoch").unwrap(),1).unwrap();
+        (f._d,control,f.now,f.state)
+    }
+    fn open(c:&mut Controller,now:&Cell<u64>,p:&Principal,evidence:&str)->c::SessionKey{
+        now.set(2);c.open(p.clone(),account().verified.account.scope,attempt("attempt"),ev(evidence),20,2).unwrap()
+    }
+    #[test]
+    fn isolated_client_and_epoch_keys(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        let mut other=p.clone();other.connection=ev("other-connection");
+        assert_eq!(c.snapshot(&other),Err(c::Error::Busy));
+        assert_eq!(c.confirm(&other,&key,1,ev("confirm"),2),Err(c::Error::Principal));
+        let mut wrong=p.clone();wrong.owner=OwnerId::parse("other").unwrap();
+        assert_eq!(c.snapshot(&wrong),Err(c::Error::Principal));
+        assert_eq!(state.borrow().prepare,0);
+        assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Review);
+    }
+    #[test]
+    fn redacted_status_and_ordered_confirm_resume(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        let snapshot=c.snapshot(&p).unwrap();assert!(snapshot.can_confirm);assert!(!snapshot.human_input_observed);
+        now.set(3);c.confirm(&p,&key,1,ev("confirm"),3).unwrap();
+        assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Suspended);
+        assert_eq!(c.resume_prepared(&p,&key,1,3),Err(c::Error::Sequence));
+        now.set(4);c.resume_prepared(&p,&key,2,4).unwrap();
+        assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Interactive);
+        assert!(c.snapshot(&p).unwrap().human_input_observed);
+        assert_eq!(state.borrow().resume,1);
+        let redacted=format!("{:?}",c.snapshot(&p).unwrap());
+        for hidden in ["fixture","platform","native-login","pid","surface","workspace"]{assert!(!redacted.contains(hidden));}
+    }
+    #[test]
+    fn disconnect_during_review_withdraws_without_effect(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        now.set(3);c.disconnected(&p,3).unwrap();
+        assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Idle);
+        assert_eq!(c.confirm(&p,&key,1,ev("confirm"),3),Err(c::Error::Session));
+        assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn disconnect_after_prepare_stops_and_never_adopts(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        now.set(3);c.confirm(&p,&key,1,ev("confirm"),3).unwrap();
+        now.set(4);c.disconnected(&p,4).unwrap();
+        let s=c.snapshot(&p).unwrap();assert_eq!(s.stage,Stage::Stopping);assert!(s.disconnected);assert!(!s.can_resume);
+        assert_eq!(c.resume_prepared(&p,&key,2,4),Err(c::Error::Principal));
+        let mut next=p.clone();next.connection=ev("reconnected");
+        assert_eq!(c.snapshot(&next),Err(c::Error::Busy));
+        c.poll(4).unwrap();
+        assert_eq!(state.borrow().stop,1);assert_eq!(state.borrow().revoke,1);
+        assert_eq!(state.borrow().resume,0);
+    }
+    #[test]
+    fn expired_review_is_withdrawn_and_key_never_reused(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        now.set(20);c.poll(20).unwrap();assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Idle);
+        let next=c.open(p.clone(),account().verified.account.scope,attempt("second"),ev("new-request"),40,20).unwrap();
+        assert_ne!(key,next);assert!(next.serial()>key.serial());
+        assert_eq!(c.confirm(&p,&key,1,ev("confirm"),20),Err(c::Error::Session));
+        assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn disconnect_and_poll_after_release_never_reopen_old_ticket(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        now.set(3);c.confirm(&p,&key,1,ev("confirm"),3).unwrap();
+        now.set(4);c.disconnected(&p,4).unwrap();
+        let review=match state.borrow().surface.clone().unwrap(){t::Observation::Bound{binding,..}=>binding.review,_=>panic!("fixture")};
+        {let mut s=state.borrow_mut();s.release=Some(ReleaseProof{review:review.clone(),process:Some(process()),end:End::ProcessTreeReleased,
+            evidence:ev("released"),reconciliation:Some(ev("reconciled"))});
+         s.surface=Some(t::Observation::Absent{review,evidence:ev("terminal-absent")});}
+        now.set(5);c.poll(5).unwrap();
+        assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Idle);
+        assert_eq!(c.resume_prepared(&p,&key,2,5),Err(c::Error::Session));
+    }
+    #[test]
+    fn rollback_requests_cleanup_and_blocks_future_admission(){
+        let (_d,mut c,now,state)=controller();let p=principal();let key=open(&mut c,&now,&p,"request");
+        now.set(3);c.confirm(&p,&key,1,ev("confirm"),3).unwrap();
+        assert_eq!(c.poll(2),Err(c::Error::Clock));
+        assert_eq!(state.borrow().stop,1);
+        assert!(!c.snapshot(&p).unwrap().human_input_observed);
+        assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Uncertain);
+    }
+}

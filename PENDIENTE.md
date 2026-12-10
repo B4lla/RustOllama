@@ -372,3 +372,13 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] Dieciocho pruebas de autorización/dispatcher/catálogo escritas, no ejecutadas; login, coste, aislamiento y revocación real pendientes.
 
 F14: replay acotado del dispatcher, revocación durante creación suspendida y catálogo invalidado de forma irreversible por worker; diez pruebas adicionales escritas, no ejecutadas.
+
+
+### F14 control de sesiones — desarrollo
+
+- [x] Control de sesiones local, propietario/conexión, clave por epoch, secuencia, desconexión, caducidad y estados redacted.
+- [ ] IPC autenticado y registro en daemon, integración de broker/terminal y cliente nativo.
+
+### F14 control de sesiones — validación
+
+- [ ] Siete pruebas escritas, no ejecutadas; validar aislamiento, limpieza y reloj real.
