@@ -4,13 +4,20 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
-- [x] F18/F19/F21 incremento independiente: diagnóstico Linux de cpu.max/cpuset, memory.max/high y headroom visible, contadores CPU/red, deltas por epoch y tiempo; series de benchmarks con warmup, repeticiones, fallos, calidad/cleanup, picos y comparación conservadora. 20 pruebas Rust escritas, no ejecutadas. Sin nuevas dependencias.
-- [ ] F18/F19/F21 residual: Windows APIs nativas, GPU/NPU, drivers/IDs físicos, disco/energía/sensores, cobertura real LXC, muestreo/retención, autenticación e integración de telemetría, colector real de runtime, claves canónicas, CAS/DB, matriz física y reservas efectivas/placement. F02/F18a/F19/F20 gates abiertos; no anunciar capacidad reservable.
-- [ ] Validación diferida: cargo test -p ai-node-agent --test resources y -p ai-performance --test series; capturas de tres hosts y matriz física pendientes.
+- [x] F18/F19/F21 de laboratorio: recursos CPU/RAM/red de Linux one-shot y series comparables de benchmarks.
+- [ ] F18/F19/F21 residual: Windows, GPU/NPU, LXC y medidas físicas, identidad, telemetría y reserva efectiva.
 
-- [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas; inventario v12. 4 tests Rust nuevos y 3 pruebas SQL independientes escritos, no ejecutados (ADR-053).
+- [x] F08a de laboratorio: correlación name-status/numstat, índice por etapas y hunks textuales, con CLI offline. Sin mutaciones.
+- [ ] F08a de producto: captura autenticada y no atómica, correlación por revisión, worktrees, rollback, PR y UI; gates F04/F06/F05/F01 abiertos.
+
+- [x] **F00, resolución base:** generado `Cargo.lock` con las dependencias actuales, verificados metadatos y árbol de features en modo offline y ejecutado `cargo check` de `ai-domain` en Windows x64. Resultados y límites en ADR-044 y `VALIDATION.md`.
+- [x] **F00, formato:** corregidas las diferencias de rustfmt en un cambio mecánico y verificado `cargo fmt --all -- --check`.
+- [x] **F00, build y smoke locales:** los scripts oficiales completaron lockfile, formato, Clippy, pruebas Rust, build release, árbol de features y `doctor --json` en Windows x64 y Linux x64 bajo WSL2. CI remota pendiente. Evidencia en `VALIDATION.md`.
+- [x] **F00a, fixtures:** generación real con `ai-cli perf fixtures` y verificación de tamaños y recuentos en Windows. Prototipos y mediciones pendientes.
+
+- [x] F01 ventanas persistentes: migración 12, alta atómica job/ventana, selección y claim en intervalo UTC, trigger y chequeo semántico, cancelación durable de vencidos, estado y CLI offline. Scheduler fijo supervisado con espera opt-in de una ventana próxima (hasta 60 s), señal/EOF y revalidación de UTC. Guard de backup/restore/audit con ventanas e inventario v12. Las pruebas Rust/SQLx y las comprobaciones SQL independientes pasaron (ADR-053).
 - [ ] **Desarrollo residual 0.0.51:** scheduler de producto (recurrencia/TZDB/DST, revisión/ocurrencia/attempt, autorización, fencing, pausa, motivos de vencimiento, reloj/suspensión, integración con daemon, leases y productores reales), identidad OS/app y autorización IPC/ACK, procesos huérfanos y árbol, UI/tray/autostart, ACL Windows y endurecimiento de almacenamiento/TOCTOU/sidecars, cifrado/vault/CAS, inventario autenticado y rotación automática, reconciliación autenticada y limpieza de staging huérfano, integración F02–F25. El timer fijo no es un servicio residente ni una autorización de agentes. Las ventanas bloquean copias de laboratorio incluso si terminales. F00a/F00b y dependencias del plan siguen abiertas.
-- [ ] **Validación 0.0.51 diferida:** toda compilación, ejecución, SQL y pruebas; resolver lockfile/toolchain y seguir `docs/evidence/f01-maintenance-windows/closure.md`. No se declaran fases cerradas.
+- [ ] **Validación de producto 0.0.51:** migraciones, recuperación tras matar el daemon, supervisor fijo y copias de fixtures validados con Rust/SQLx en Windows y Linux. Quedan la aceptación de shell/UI, identidad y ACL de producto, restauración cifrada y pruebas de fallos OS de `docs/evidence/f01-maintenance-windows/closure.md`.
 
 - [x] F01 backup/restore: leases cooperativas en ambos directorios (no bloqueantes), huella SHA-256 streaming de fuente standalone antes y después, verificación de metadatos, preparación aislada y publicación sólo después de cerrar conexiones de origen y comparar huellas. Sync del padre Linux en init/snapshot y error tipado si ya se publicó pero sync falla. Dos tests Rust nuevos y uno ampliado, sin ejecutar.
 - [x] F01 supervisor fijo: handshake de dos fases S/R y confirmaciones exactas, deadline común, apertura de almacenamiento antes de R, recuperación y claim sólo tras R, salida stdout acotada y señales durante espera de R. Una prueba de subproceso nueva, no ejecutada (ADR-052).
@@ -97,7 +104,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F01-R1: comprobación semántica de journal para diagnóstico offline y backup/restore; replay valida versión y continuidad de página; preflight de recuperación activa; cinco tests Rust escritos, seis tests SQL independientes ejecutados. Sin migración, nuevos deps, IPC ni aceptación de F01.
 
 - [x] F00: primer workspace, contratos iniciales y pruebas de contrato escritas; CLI de diagnóstico y fixtures; CI definida, scripts, documentación y matriz inicial.
-- [ ] F00: verificar y ajustar toolchain/lockfile (resolver nuevas dependencias F01), finalizar alcance de contratos y feature flags con los consumidores reales. Completar protobuf de eventos/requests de producto, negociación y transporte autenticado sobre framing u32 BE de R2/R3; resolver y verificar dependencias; el diagnóstico Linux no cierra el protocolo.
+- [ ] F00: completar revisión de dependencias y licencias y finalizar contratos y feature flags con consumidores reales. Quedan protobuf de eventos/requests de producto, negociación y transporte autenticado sobre framing u32 BE de R2/R3.
 - [ ] F00a: implementar dos prototipos comparables GPUI/Floem bajo commits y licencias verificados; si fallan, evaluar alternativas nativas. Usar `docs/performance/UI_SPIKE.md` y fixtures; ADR-001 sigue abierta.
 - [ ] F00b: inspeccionar proyectos/versiones/licencias del plan, incluyendo issues, dependencias transitivas y redistribución; registrar evidencia individual y decisiones. El índice de investigación no equivale a auditoría.
 - [ ] F00c: seleccionar versión upstream tras investigación; spike llama.cpp CPU/CUDA/Arc y RPC aislado. Evaluar PTY nativa, secretos OS, WebView2 separado y modalidades oficiales Codex/Claude en F00.
@@ -242,9 +249,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Próximo incremento recomendado
 
-1. Resolver F00: instalar toolchain autorizado, `cargo generate-lockfile` y revisar/persistir el lockfile, ejecutar `cargo metadata --locked --format-version 1`, `cargo test --locked -p ai-ipc -p ai-persistence -p ai-daemon`, `scripts/validate.ps1` en Windows y `scripts/validate.sh` en Linux; corregir y registrar evidencia. Generar fixtures y verificar salida/recursos.
-2. F00a/F00b: fijar candidatos/versiones, implementar y medir el mismo spike; completar auditoría upstream. En paralelo F00c de runtime/proveedor según acceso.
-3. Compilar y probar F01 parcial, resolver los gates de F00 y terminar F01 con autenticación y UI antes de F02. No integrar F02 en el producto sin dependencias necesarias. El probe aislado de F00c no modifica el orden de gates. Registrar excepciones explícitas solo para bloqueos opcionales conforme al plan.
+1. F00a/F00b. Fijar candidatos y licencias, implementar y medir el mismo spike con los fixtures verificados y completar auditoría upstream.
+2. F00c. Completar los spikes de runtime y proveedor según acceso, dentro de las condiciones de PLAN.md.
+3. Terminar la aceptación de F00 y continuar F01 con autenticación, UI y restauración de producto antes de integrar F02. Registrar las excepciones opcionales definidas en el plan.
 
 4. Ejecutar `cargo test --locked -p ai-gguf-format -p ai-model-store`, seguir `docs/model-store-lab.md`, validar con hardware/archivos reales y cerrar gates anteriores antes de integrar F03.
 

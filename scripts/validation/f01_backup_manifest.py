@@ -89,8 +89,10 @@ class Contract(unittest.TestCase):
     def test_no_operational_path(self):
         for forbidden in ('std::fs', 'std::process', 'File::', 'Instance::', 'sqlx::', 'OpenOptions', 'unsafe {'):
             self.assertNotIn(forbidden, SOURCE)
-        for guard in ('MAX_BACKUP_MANIFEST_BYTES: usize = 4096', 'crate::storage::SCHEMA', 'CasInventory::Unknown => return Err', 'checked_add(receipt.bytes)', 'Sha256::digest(candidate)', 'deny_unknown_fields', 'backup_authorized(&self) -> bool { false }', 'restore_authorized(&self) -> bool { false }'):
+        for guard in ('MAX_BACKUP_MANIFEST_BYTES: usize = 4096', 'crate::storage::SCHEMA', 'CasInventory::Unknown => return Err', 'checked_add(receipt.bytes)', 'Sha256::digest(candidate)', 'deny_unknown_fields'):
             self.assertIn(guard, SOURCE)
+        for operation in ('backup', 'restore'):
+            self.assertRegex(SOURCE, rf'fn {operation}_authorized\(&self\) -> bool \{{\s*false\s*\}}')
         self.assertNotIn('BackupManifest', (ROOT / 'bins/ai-daemon/src/main.rs').read_text())
         self.assertNotIn('BackupManifest', (ROOT / 'crates/persistence/src/storage.rs').read_text())
 

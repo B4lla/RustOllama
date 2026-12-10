@@ -28,7 +28,7 @@
 
 ## Cómo probar
 
-Requiere Rust/rustup, linker C (MSVC Build Tools y Windows SDK en Windows) y dependencias de compilación de SQLite incluidas por SQLx según resolución. El pin es candidato. No hay Cargo.lock vigente: generar con Cargo y revisar versiones, features, licencias y MSRV antes de versionarlo. El anterior se conserva como referencia en `docs/evidence/f00/Cargo.lock.reference`.
+Requiere Rust 1.85.1, compilador C y enlazador. En Windows x64 se necesitan MSVC Build Tools con el componente C++ x64 y Windows SDK. Usar el `Cargo.lock` del repositorio con `--locked`. La revisión inicial de la resolución figura en ADR-044 y el estado de compilación en `VALIDATION.md`. El lockfile histórico se conserva en `docs/evidence/f00/Cargo.lock.reference`.
 
 ```sh
 rustup toolchain install 1.85.1 --profile minimal --component rustfmt --component clippy

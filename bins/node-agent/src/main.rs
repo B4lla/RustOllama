@@ -1,17 +1,28 @@
 //! Explicit one-shot diagnostics. No listeners, subprocesses or service installation.
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len()!=1 {
+    if args.len() != 1 {
         eprintln!("Usage: ai-node-agent inventory|resources");
         return std::process::ExitCode::from(2);
     }
-    let json=match args[0].to_str() {
-        Some("inventory")=>serde_json::to_string_pretty(&ai_node_agent::inventory::local_inventory()),
-        Some("resources")=>serde_json::to_string_pretty(&ai_node_agent::resources::observe()),
-        _=>{eprintln!("Usage: ai-node-agent inventory|resources");return std::process::ExitCode::from(2);}
+    let json = match args[0].to_str() {
+        Some("inventory") => {
+            serde_json::to_string_pretty(&ai_node_agent::inventory::local_inventory())
+        }
+        Some("resources") => serde_json::to_string_pretty(&ai_node_agent::resources::observe()),
+        _ => {
+            eprintln!("Usage: ai-node-agent inventory|resources");
+            return std::process::ExitCode::from(2);
+        }
     };
     match json {
-        Ok(json)=>{println!("{json}");std::process::ExitCode::SUCCESS}
-        Err(error)=>{eprintln!("Inventory serialization failed: {error}");std::process::ExitCode::FAILURE}
+        Ok(json) => {
+            println!("{json}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Inventory serialization failed: {error}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
