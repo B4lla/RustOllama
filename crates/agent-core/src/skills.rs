@@ -3,6 +3,8 @@
 //! No file access, script execution, automatic activation, or authority changes.
 #[cfg(feature = "skill-studio-lab")]
 pub mod studio;
+#[cfg(feature = "skill-studio-lab")]
+pub mod library;
 pub mod instructions;
 
 use ai_tool_broker::Scope;
