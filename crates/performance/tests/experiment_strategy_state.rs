@@ -297,3 +297,101 @@ fn pipeline_loss_retains_credits_until_authenticated_release()->Result<(),Error>
     assert_eq!(p.credit(0),Some((0,0)));assert_eq!(p.state(),pipe::State::Released);
     Ok(())
 }
+
+use ai_performance::experiments::strategy_state::{kv_execution as ke,spec_execution as se,moe_routing as mr};
+#[test]
+fn kv_execution_accounts_pending_before_physical_allocation()->Result<(),Error>{
+    let l=layout();let mut c=ke::Controller::new(l,d(100))?;
+    let a=c.allocate(0,64)?;let b=c.allocate(1,64)?;
+    assert_eq!(c.reserved_bytes()?,128);assert_eq!(c.allocate(2,64),Err(Error::Budget));
+    c.allocated(ke::Allocated{request:a,page:page(0),receipt:d(101)})?;
+    assert_eq!(c.reserved_bytes()?,128);c.allocation_absent(b,d(102))?;
+    let e=c.evict(0)?;assert_eq!(c.lookup(0),Err(Error::Busy));assert_eq!(c.reserved_bytes()?,64);
+    c.evicted(e,d(103))?;assert_eq!(c.reserved_bytes()?,0);Ok(())
+}
+#[test]
+fn kv_execution_quarantines_ambiguous_allocation_and_requires_release()->Result<(),Error>{
+    let l=layout();let mut c=ke::Controller::new(l,d(100))?;let a=c.allocate(0,64)?;
+    let mut p=page(0);p.allocated_bytes=65;
+    assert_eq!(c.allocated(ke::Allocated{request:a,page:p,receipt:d(101)}),Err(Error::Drift));
+    assert_eq!(c.state(),ke::State::Unknown);assert_eq!(c.reserved_bytes()?,64);
+    assert_eq!(c.release(l.session,d(100),d(102),false),Err(Error::Unconfirmed));
+    c.release(l.session,d(100),d(102),true)?;assert_eq!(c.reserved_bytes()?,0);Ok(())
+}
+#[test]
+fn kv_execution_rebuild_requires_replayed_history_and_new_generation()->Result<(),Error>{
+    let l=layout();let mut c=ke::Controller::new(l,d(100))?;c.stop()?;
+    c.release(l.session,d(100),d(101),true)?;
+    let mut next=l;next.session.generation+=1;next.history=d(104);
+    let r=c.rebuild(next,d(105),d(106),10,100,120)?;
+    assert_eq!(c.lookup(0),Err(Error::Busy));
+    let a=c.allocate(0,64)?;c.allocated(ke::Allocated{request:a,page:page(0),receipt:d(107)})?;
+    c.rebuilt(ke::Rebuilt{request:r,history:next.history,replayed_tokens:10,elapsed_micros:50,
+        receipt:d(108),quality_receipt:d(109)},110)?;
+    assert_eq!(c.state(),ke::State::Open);assert_eq!(c.lookup(0)?,Some(page(0)));Ok(())
+}
+struct SpecAuthority(bool);
+impl se::Authority for SpecAuthority{
+    fn draft(&mut self,_:&se::Draft)->bool{self.0}
+    fn target(&mut self,_:&se::Target)->bool{self.0}
+    fn resync(&mut self,_:&se::Resync)->bool{self.0}
+}
+#[test]
+fn speculative_cycle_releases_only_after_target_and_draft_resync()->Result<(),Error>{
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),3,100,120)?;
+    let mut auth=SpecAuthority(true);let r=c.begin(100)?;assert_eq!(r.max_proposal,2);
+    let mut p=proposal();p.tokens.truncate(2);
+    c.drafted(se::Draft{request:r,proposal:p,receipt:d(101)},&mut auth,101)?;
+    let v=verification();c.target(se::Target{request:r,verification:v,terminal:false,target_receipt:d(102)},&mut auth,102)?;
+    assert_eq!(c.state(),se::State::Resyncing);assert_eq!(c.begin(103),Err(Error::Busy));
+    let output=c.resynced(se::Resync{request:r,target_receipt:d(102),history:v.next_history,receipt:d(103)},&mut auth,103)?;
+    assert_eq!(output.tokens,vec![10,11,19]);assert_eq!(c.state(),se::State::Complete);Ok(())
+}
+
+#[test]
+fn speculative_cycle_rejects_untrusted_target_and_output_overrun()->Result<(),Error>{
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),1,100,120)?;
+    let mut auth=SpecAuthority(true);let r=c.begin(100)?;let mut p=proposal();p.tokens.truncate(1);
+    c.drafted(se::Draft{request:r,proposal:p,receipt:d(101)},&mut auth,101)?;
+    let mut v=verification();v.accepted_prefix=1;
+    assert_eq!(c.target(se::Target{request:r,verification:v,terminal:false,target_receipt:d(102)},&mut auth,102),Err(Error::Unconfirmed));
+    assert_eq!(c.state(),se::State::Unknown);Ok(())
+}
+#[test]
+fn speculative_cycle_lost_resync_cannot_replay_or_release()->Result<(),Error>{
+    let mut c=se::Cycle::new(configuration(),d(27),d(100),4,100,120)?;
+    let mut auth=SpecAuthority(true);let r=c.begin(100)?;
+    c.drafted(se::Draft{request:r,proposal:proposal(),receipt:d(101)},&mut auth,101)?;
+    c.target(se::Target{request:r,verification:verification(),terminal:false,target_receipt:d(102)},&mut auth,102)?;
+    auth.0=false;
+    assert_eq!(c.resynced(se::Resync{request:r,target_receipt:d(102),history:d(30),receipt:d(103)},&mut auth,103),Err(Error::Unconfirmed));
+    assert_eq!(c.state(),se::State::Unknown);assert_eq!(c.begin(104),Err(Error::Busy));Ok(())
+}
+struct RouterAuthority(bool);
+impl mr::Authority for RouterAuthority{
+    fn verify(&mut self,_:mr::Context,_:&[mr::Route],_:&[mr::Route],_:&[moe::Observation])->bool{self.0}
+}
+fn routes()->Vec<mr::Route>{
+    (0..10).map(|token|mr::Route{token,layer:2,input:d(100+token as u8),
+        selected:vec![mr::Selected{expert:if token<8{0}else{1},gate_bits:1f32.to_bits()}]}).collect()
+}
+fn route_context()->mr::Context{
+    let c=moe_config();mr::Context{session:c.session,router:c.router,placement:c.actual_placement,
+        corpus:d(110),reference_receipt:d(111),candidate_receipt:d(112)}
+}
+#[test]
+fn moe_token_routes_detect_swaps_with_identical_aggregate_counts()->Result<(),Error>{
+    let p=moe::Plan::new(moe_config(),&layers(),&pools(),&experts())?;
+    let r=routes();let mut c=r.clone();
+    c[0].selected[0].expert=1;c[8].selected[0].expert=0;
+    assert_eq!(mr::compare(&p,route_context(),10,&r,&c,&observations(),&mut RouterAuthority(true)),Err(Error::Routing));
+    let s=mr::compare(&p,route_context(),10,&r,&r,&observations(),&mut RouterAuthority(true))?;
+    assert_eq!(s.distinct_activated_experts,2);assert_eq!(s.report.activations,10);Ok(())
+}
+#[test]
+fn moe_token_routes_require_original_gate_values_and_authentication()->Result<(),Error>{
+    let p=moe::Plan::new(moe_config(),&layers(),&pools(),&experts())?;
+    let r=routes();let mut c=r.clone();c[0].selected[0].gate_bits=0.5f32.to_bits();
+    assert_eq!(mr::compare(&p,route_context(),10,&r,&c,&observations(),&mut RouterAuthority(true)),Err(Error::Routing));
+    assert_eq!(mr::compare(&p,route_context(),10,&r,&r,&observations(),&mut RouterAuthority(false)),Err(Error::Unconfirmed));Ok(())
+}

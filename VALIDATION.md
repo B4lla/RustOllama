@@ -28,3 +28,5 @@ Coordinador backend async y binding durable de reservas: 4 pruebas adicionales e
 F24 procedencia y dispatch durable: 6 tests adicionales escritos, no ejecutados; Source/LaunchAuthority son límites del host, no prueba de autenticación o runtime. Cargo.lock no presente en esta rama al revisar. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
 
 D198 scheduler de etapas densas: 5 pruebas adicionales escritas, no ejecutadas; sin prueba de transporte, tensor, residencia física, target sampling ni rendimiento. `cargo test -p ai-performance --test experiment_strategy_state pipeline_`.
+
+D199–D201: 8 pruebas adicionales escritas, no ejecutadas; coordinación KV, draft/target/resync y comparación MoE por token con fixtures, no prueba de ejecución upstream física. `cargo test -p ai-performance --test experiment_strategy_state`.

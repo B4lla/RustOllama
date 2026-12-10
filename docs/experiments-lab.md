@@ -109,3 +109,14 @@ Se reserva contabilidad antes de commit, no se autoriza ejecución física antes
 Es un scheduler host-side, no un motor de tensores ni transporte. El executor upstream debe resolver y autenticar residencia, payload binario, exactitud de resultados/commit target y liberar leases físicos; no se habilita custom pipeline si falta gate F23a. No modifica PR #21, UI, daemon ni migraciones. 5 pruebas adicionales escritas, no ejecutadas.
 
 `cargo test -p ai-performance --test experiment_strategy_state pipeline_`
+
+## D199–D201 coordinación de ejecución y validación por token
+
+`strategy_state::kv_execution` reserva crédito máximo por página antes de allocation upstream, contabiliza pendientes junto con páginas confirmadas, impide acceso durante evicción y no libera por timeout. Recibos exactos y no reutilizados; incertidumbre mantiene capacidad. Release cubre también operaciones pendientes y reserva física; rebuild requiere nueva generación, reserva distinta, autorización de history y replay upstream con número de tokens y calidad verificados. El KV nuevo no se expone hasta confirmación. No implementa formato de tensor ni reconstrucción física.
+
+`strategy_state::spec_execution` añade ciclo Drafting → Verifying → Resyncing. Límite de output y propuesta, identidad de sesión, historial y reserva; target verifica prefijo/corrección mediante Coordinator existente. Sólo tras resync del draft autenticado se entrega Verified; incertidumbre detiene sin replay. El host debe autenticar los recibos y medir coordinación extremo a extremo; no realiza sampling, no sustituye algoritmos upstream.
+
+`strategy_state::moe_routing` compara rutas de referencia y candidato por token/capa, input y selección ordenada con coeficientes IEEE-754 exactos (normalización acordada por host), cobertura top-k y recuentos por experto frente a Plan::observe. Detecta swaps que conservan histogramas. Presupuesto de observaciones, tráfico de pesos separado y gate 1GbE heredado. Authority verifica trazas reales del router original y placement; no decide expertos ni altera pesos.
+
+8 pruebas escritas, no ejecutadas. Sin cambios UI, transporte, daemon, migraciones o hardware. Estos módulos preparan los adaptadores upstream, no prueban soporte ni rendimiento físico.
+`cargo test -p ai-performance --test experiment_strategy_state`.

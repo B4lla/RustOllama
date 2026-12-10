@@ -399,6 +399,7 @@ pub mod moe {
             }
             Ok(Self { config, layers: layer_map, experts: assignments, weight_bytes: used })
         }
+        pub(super) fn routing_layers(&self) -> Vec<Layer> { self.layers.values().copied().collect() }
         pub fn weight_bytes(&self, pool: Digest) -> Option<u64> {
             self.weight_bytes.get(&pool).copied()
         }
@@ -445,3 +446,10 @@ pub mod moe {
 
 /// Bounded dense-stage scheduler for D198, gated by F23a failure evidence.
 pub mod pipeline;
+
+/// D199 pre-allocation and reconstruction coordinator.
+pub mod kv_execution;
+/// D200 target-verified draft/target cycle.
+pub mod spec_execution;
+/// D201 token-level routing comparison.
+pub mod moe_routing;
