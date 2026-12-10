@@ -1,6 +1,7 @@
 //! Single in-memory workspace draft, separate from fixture tabs and source writes.
 //! The baseline is the captured hash, not an authorization or live filesystem claim.
-use crate::{Key, Locale, Selection, EditCommand, editor::{self, Buffer, Loaded},
+use crate::{Key, Locale, Selection, EditCommand, InputMode, Motion, Text, editor::{self, Buffer, Loaded},
+    input::{self, Input, ReplacementReview}, search::Search,
     git_capture::escaped, unicode, workspace_view::Preview};
 use ai_workspace::{digest, FileView};
 use std::sync::atomic::AtomicBool;
@@ -10,6 +11,10 @@ pub(crate) enum External { Unknown, Matches, Changed(String), Unavailable }
 pub(crate) struct Draft {
     buffer:Buffer,
     selection:Selection,
+    preferred_column:Option<usize>,
+    input:Input,
+    query_selection:Selection,
+    search:Option<Search>,
     pub(crate) baseline_hash:String,
     pub(crate) preview:Preview,
     pub(crate) show_original:bool,
@@ -34,7 +39,7 @@ impl Draft {
         let Loaded::Text(text)=editor::classify(original.file.text.as_bytes().to_vec())else{return None;};
         let buffer=Buffer::new(text);
         let preview=preview(&buffer)?;
-        Some(Self{buffer,selection:Selection::default(),baseline_hash:original.file.sha256.clone(),
+        Some(Self{buffer,selection:Selection::default(),preferred_column:None,input:Input::default(),query_selection:Selection::default(),search:None,baseline_hash:original.file.sha256.clone(),
             preview,show_original:false,discard_review:false,external:External::Unknown,rejected:false})
     }
     pub(crate) fn rebased(base:&Preview,text:&str)->Option<Self>{
@@ -47,25 +52,161 @@ impl Draft {
     pub(crate) fn dirty(&self)->bool{self.buffer.dirty()}
     pub(crate) fn head(&self)->usize{self.selection.head}
     pub(crate) fn selected_text(&self)->Option<String>{
-        let range=self.selection.range();
+        let (text,selection)=if self.input_active(){(self.input.draft.as_str(),self.query_selection)}else{(self.buffer.text(),self.selection)};
+        let range=selection.range();
         if range.is_empty(){return None;}
-        self.buffer.text().get(range).map(str::to_owned)
+        text.get(range).map(str::to_owned)
+    }
+    pub(crate) fn input_active(&self)->bool{self.input.mode!=InputMode::Edit}
+    pub(crate) fn input_hint(&self)->Text{
+        match self.input.mode{
+            InputMode::Edit=>Text::WorkspaceInput,
+            InputMode::Find=>Text::WorkspaceFindHint,
+            InputMode::Line=>Text::WorkspaceLineHint,
+            InputMode::Replace=>Text::ReplaceHint,
+        }
+    }
+    pub(crate) fn can_open_input(&self,mode:InputMode)->bool{
+        match mode{
+            InputMode::Edit=>false,
+            InputMode::Replace=>self.search.as_ref().and_then(Search::current).is_some(),
+            _=>true,
+        }
+    }
+    pub(crate) fn open_input(&mut self,mode:InputMode)->bool{
+        if !self.can_open_input(mode){return false;}
+        self.input.open(mode);self.query_selection=Selection::default();self.rejected=false;
+        if mode==InputMode::Find{
+            if let Some(search)=&self.search{
+                if self.input.insert(&search.query).is_ok(){
+                    self.query_selection=Selection{anchor:0,head:self.input.draft.len()};
+                }
+            }
+        }
+        true
+    }
+    pub(crate) fn cancel_input(&mut self){
+        self.input.reset();self.query_selection=Selection::default();self.rejected=false;
+    }
+    fn select_found(&mut self){
+        let Some(found)=self.search.as_ref().and_then(Search::current)else{return;};
+        let Some(start)=self.buffer.line_start(found.line)else{return;};
+        let text=self.buffer.text();
+        let range=start+found.start..start+found.end;
+        if text.get(range.clone()).is_none(){return;}
+        // Literal search is byte-exact. Normal cut/delete must not select
+        // half a grapheme; explicit replacement still uses the exact match.
+        self.selection=if unicode::boundary(text,range.start)&&unicode::boundary(text,range.end){
+            Selection{anchor:range.start,head:range.end}
+        }else{Selection::collapsed(unicode::floor(text,range.start))};
+        self.preferred_column=None;
+    }
+    pub(crate) fn search_has_results(&self)->bool{self.search.is_some()}
+    pub(crate) fn can_step(&self)->bool{self.search.as_ref().is_some_and(|s|s.matches.len()>1)}
+    pub(crate) fn search_step(&mut self,forward:bool)->bool{
+        if self.input_active(){return false;}
+        if self.search.as_mut().and_then(|s|s.step(forward)).is_none(){return false;}
+        self.select_found();self.rejected=false;true
+    }
+    pub(crate) fn clear_search(&mut self){self.search=None;self.cancel_input();}
+    pub(crate) fn matching_line(&self,line:usize)->bool{
+        self.search.as_ref().is_some_and(|s|s.contains_line(line))
+    }
+    pub(crate) fn focus_at(&mut self,mut at:usize)->bool{
+        if self.input_active(){return false;}
+        let text=self.buffer.text();
+        if at>text.len(){return false;}
+        while at>0&&!text.is_char_boundary(at){at-=1;}
+        self.selection=Selection::collapsed(unicode::floor(text,at));
+        self.preferred_column=None;self.rejected=false;true
+    }
+    fn prepare_replace(&mut self)->bool{
+        let Some(search)=self.search.as_ref()else{return false;};
+        let value=&self.input.draft;
+        let current=self.buffer.replacement(search,value,false).ok().map(|(s,n,_)|(n,s.len()));
+        let all=self.buffer.replacement(search,value,true).ok().map(|(s,n,_)|(n,s.len()));
+        if current.is_none()&&all.is_none(){self.rejected=true;return true;}
+        self.rejected=self.input.review(ReplacementReview{search:search.generation,selected:search.selected,current,all}).is_err();
+        true
+    }
+    pub(crate) fn reviewed_replace(&self,all:bool)->Option<(usize,usize)>{
+        if self.input.mode!=InputMode::Replace||self.input.generation==u64::MAX{return None;}
+        let review=self.input.replacement?;
+        let search=self.search.as_ref()?;
+        if review.search!=search.generation||review.selected!=search.selected{return None;}
+        if all{review.all}else{review.current}
+    }
+    pub(crate) fn apply_replace(&mut self,all:bool)->bool{
+        let Some(expected)=self.reviewed_replace(all)else{return false;};
+        let Some(search)=self.search.as_ref()else{return false;};
+        let Ok((next,count,caret))=self.buffer.replacement(search,&self.input.draft,all)else{return false;};
+        if expected!=(count,next.len()){return false;}
+        let len=self.buffer.text().len();
+        if self.buffer.replace(0..len,&next)!=Ok(true){return false;}
+        self.selection=Selection::collapsed(unicode::ceil(self.buffer.text(),caret));
+        self.refresh()
+    }
+    pub(crate) fn submit_input(&mut self)->bool{
+        match self.input.mode{
+            InputMode::Edit=>false,
+            InputMode::Find=>{
+                match Search::new(self.buffer.text(),&self.input.draft,self.input.generation){
+                    Ok(search)=>{self.search=Some(search);self.select_found();self.cancel_input();}
+                    Err(_)=>self.rejected=true,
+                }
+                true
+            }
+            InputMode::Line=>{
+                match self.input.draft.parse::<usize>().ok().and_then(|line|self.buffer.line_start(line)){
+                    Some(at)=>{self.cancel_input();let _=self.focus_at(at);}
+                    None=>self.rejected=true,
+                }
+                true
+            }
+            InputMode::Replace=>self.prepare_replace(),
+        }
+    }
+    fn query_key(&mut self,key:Key<'_>)->bool{
+        let text=self.input.draft.as_str();
+        let old=self.query_selection;
+        if !old.valid(text){return false;}
+        let (range,value)=match key{
+            Key::Escape=>{self.cancel_input();return true;}
+            Key::Enter=>return self.submit_input(),
+            Key::SelectAll=>{self.query_selection=Selection{anchor:0,head:text.len()};return self.query_selection!=old;}
+            Key::Move(motion,extend)=>{
+                self.query_selection=old.moved(text,motion,extend);return self.query_selection!=old;
+            }
+            Key::Insert(value)|Key::Paste(value)=>(old.range(),value),
+            Key::Backspace|Key::Delete=>(old.deletion(text,key==Key::Backspace),""),
+            Key::DeleteWordBackward|Key::DeleteWordForward=>(old.word_deletion(text,key==Key::DeleteWordBackward),""),
+            Key::Cut if !old.range().is_empty()=>(old.range(),""),
+            _=>return false,
+        };
+        let at=range.start.saturating_add(value.len());
+        match self.input.replace_range(range,value){
+            Ok(changed)=>{
+                self.query_selection=Selection::collapsed(unicode::ceil(&self.input.draft,at));
+                self.rejected=false;changed||old!=self.query_selection
+            }
+            Err(_)=>{self.rejected=true;true}
+        }
     }
     pub(crate) fn input_caption(&self)->String{
-        let text=self.buffer.text();
-        let at=self.selection.head;
+        let (text,selection)=if self.input_active(){(self.input.draft.as_str(),self.query_selection)}else{(self.buffer.text(),self.selection)};
+        let at=selection.head;
         // Byte escaping is deliberately inert; the actual buffer remains UTF-8.
         let left=at.saturating_sub(80);let right=at.saturating_add(80).min(text.len());
         format!("{}{} │ {}{} · {}: {} · {} bytes",
             if left>0{"… "}else{""},escaped(&text.as_bytes()[left..at],80),
             escaped(&text.as_bytes()[at..right],80),if right<text.len(){" …"}else{""},
-            "L",self.buffer.line_number(at),self.selection.range().len())
+            if self.input_active(){"#"}else{"L"},if self.input_active(){at}else{self.buffer.line_number(at)},selection.range().len())
     }
     fn refresh(&mut self)->bool{
         // All Buffer mutations already enforce the 64 KiB, UTF-8 and line limits.
         // Preview additionally caps its rows, without rejecting valid text.
         let Some(next)=preview(&self.buffer)else{self.rejected=true;return false;};
-        self.preview=next;self.rejected=false;true
+        self.preview=next;self.preferred_column=None;self.clear_search();true
     }
     pub(crate) fn can_history(&self,undo:bool)->bool{
         self.buffer.can(if undo{EditCommand::Undo}else{EditCommand::Redo})
@@ -89,16 +230,34 @@ impl Draft {
         }
     }
     pub(crate) fn key(&mut self,key:Key<'_>)->bool{
+        match key{
+            Key::Find=>return self.open_input(InputMode::Find),
+            Key::Line=>return self.open_input(InputMode::Line),
+            Key::Replace=>return self.open_input(InputMode::Replace),
+            _=>{},
+        }
+        if self.input_active(){return self.query_key(key);}
         let text=self.buffer.text();
         if !self.selection.valid(text){return false;}
         let old=self.selection;
+        if !matches!(key,Key::Move(Motion::Up|Motion::Down|Motion::PageUp|Motion::PageDown,_)){self.preferred_column=None;}
         match key{
             Key::Insert(value)|Key::Paste(value)=>return self.replace(old.range(),value),
             Key::Enter=>{
-                // Preserve CRLF for a consistently CRLF baseline, otherwise insert LF.
-                let base=self.buffer.original().as_bytes();
-                let crlf=base.contains(&b'\n')&&base.iter().enumerate().all(|(i,b)|*b!=b'\n'||i>0&&base[i-1]==b'\r');
-                return self.replace(old.range(),if crlf{"\r\n"}else{"\n"});
+                let value=input::newline_indent(text,old.range().start);
+                return self.replace(old.range(),&value);
+            }
+            Key::Indent|Key::Outdent=>{
+                let (range,value,selection)=input::indent_change(text,old,key==Key::Outdent);
+                match self.buffer.replace(range,&value){
+                    Ok(true)=>{
+                        let text=self.buffer.text();
+                        self.selection=Selection{anchor:unicode::ceil(text,selection.anchor),head:unicode::ceil(text,selection.head)};
+                        return self.refresh();
+                    }
+                    Ok(false)=>return false,
+                    Err(_)=>{self.rejected=true;return true;}
+                }
             }
             Key::Backspace|Key::Delete=>{let range=old.deletion(text,key==Key::Backspace);return self.replace(range,"");}
             Key::DeleteWordBackward|Key::DeleteWordForward=>{
@@ -108,6 +267,9 @@ impl Draft {
             Key::Undo=>return self.history(true),
             Key::Redo=>return self.history(false),
             Key::SelectAll=>self.selection=Selection{anchor:0,head:text.len()},
+            Key::Escape=>self.selection=Selection::collapsed(old.head),
+            Key::Move(motion @ (Motion::Up|Motion::Down|Motion::PageUp|Motion::PageDown),extend)=>
+                self.selection=input::vertical_move(old,text,motion,extend,&mut self.preferred_column),
             Key::Move(motion,extend)=>self.selection=old.moved(text,motion,extend),
             _=>return false,
         }
@@ -135,7 +297,17 @@ impl Draft {
             lines.push(format!("{}: {}",tr(locale,"Before","Antes"),escaped(self.buffer.original()[range].as_bytes(),160)));
             lines.push(format!("{}: {}",tr(locale,"After","Después"),escaped(replacement.as_bytes(),160)));
         }
-        if self.rejected{lines.push(tr(locale,"Edit rejected by bounded editor","Edición rechazada por los límites del editor").into());}
+        if let Some(search)=&self.search{lines.push(search.status_for(locale));}
+        if self.input.mode==InputMode::Replace{
+            let value=escaped(self.input.draft.as_bytes(),256);
+            lines.push(format!("{}: {}",tr(locale,"Replacement","Reemplazo"),if value.is_empty(){tr(locale,"(empty: delete match)","(vacío: eliminar coincidencia)").into()}else{value}));
+            for (all,label) in [(false,Text::ReplaceCurrent),(true,Text::ReplaceAll)]{
+                if let Some((count,bytes))=self.reviewed_replace(all){
+                    lines.push(format!("{}: {} · {} {} bytes",locale.text(label),count,tr(locale,"Result","Resultado"),bytes));
+                }
+            }
+        }
+        if self.rejected{lines.push(tr(locale,"Edit or input rejected by bounded editor","Edición o entrada rechazada por los límites del editor").into());}
         if self.discard_review{lines.push(tr(locale,"Confirm discarding this memory-only draft; discarding does not write to disk.",
             "Confirma descartar el borrador en memoria; el descarte no escribe en disco.").into());}
         lines
@@ -178,5 +350,87 @@ mod tests{
         assert!(d.key(Key::Paste(&"a".repeat(editor::MAX_BUFFER_BYTES+1))));
         assert_eq!(d.buffer.text(),"abc");assert!(!d.dirty());assert!(d.rejected);
         assert!(d.key(Key::Paste("\0")));assert_eq!(d.buffer.text(),"abc");
+    }
+}
+
+
+#[cfg(test)]
+mod search_tests{
+    use super::*;
+    fn draft(text:&str)->Option<Draft>{
+        let p=Preview::build(FileView{sha256:digest(text.as_bytes()),total_bytes:text.len(),offset:0,text:text.into()},&AtomicBool::new(false)).ok()?;
+        Draft::new(&p)
+    }
+    fn find(d:&mut Draft,q:&str){
+        assert!(d.key(Key::Find));assert!(d.key(Key::Insert(q)));assert!(d.key(Key::Enter));
+    }
+    #[test]
+    fn exact_find_navigation_and_single_replacement_are_one_undo(){
+        let Some(mut d)=draft("é x\r\né x\r\n")else{panic!("draft");};
+        find(&mut d,"é");assert_eq!(d.selected_text().as_deref(),Some("é"));assert!(d.matching_line(2));
+        assert!(d.search_step(true));assert_eq!(d.buffer.line_number(d.head()),2);
+        assert!(d.key(Key::Replace));assert!(d.key(Key::Insert("日本")));assert!(d.key(Key::Enter));
+        assert_eq!(d.reviewed_replace(false),Some((1,16)));
+        assert!(d.apply_replace(false));assert_eq!(d.buffer.text(),"é x\r\n日本 x\r\n");
+        assert!(!d.search_has_results());assert!(!d.input_active());
+        assert!(d.history(true));assert_eq!(d.buffer.text(),"é x\r\né x\r\n");
+    }
+    #[test]
+    fn replacement_all_beyond_navigation_cap_and_deletion(){
+        let Some(mut d)=draft(&"a\n".repeat(crate::MAX_MATCHES+2))else{panic!("draft");};
+        find(&mut d,"a");
+        assert_eq!(d.search.as_ref().map(|s|s.matches.len()),Some(crate::MAX_MATCHES));
+        assert!(d.matching_line(crate::MAX_MATCHES+2));
+        assert!(d.key(Key::Replace));assert!(d.key(Key::Enter));
+        assert_eq!(d.reviewed_replace(true),Some((crate::MAX_MATCHES+2,crate::MAX_MATCHES+2)));
+        assert!(d.apply_replace(true));assert_eq!(d.buffer.text(),"\n".repeat(crate::MAX_MATCHES+2));
+        assert!(d.history(true));assert_eq!(d.buffer.text(),"a\n".repeat(crate::MAX_MATCHES+2));
+    }
+    #[test]
+    fn query_selection_and_edits_invalidate_review_without_touching_source(){
+        let Some(mut d)=draft("alpha alpha")else{panic!("draft");};
+        find(&mut d,"alpha");assert!(d.key(Key::Replace));assert!(d.key(Key::Insert("é")));
+        assert!(d.key(Key::Enter));assert!(d.reviewed_replace(true).is_some());
+        assert!(d.key(Key::SelectAll));assert_eq!(d.selected_text().as_deref(),Some("é"));
+        assert!(d.key(Key::Paste("beta")));assert!(d.reviewed_replace(true).is_none());
+        assert!(!d.apply_replace(true));assert_eq!(d.buffer.text(),"alpha alpha");
+        assert!(d.key(Key::Escape));assert!(!d.input_active());
+        assert!(d.key(Key::Find));assert_eq!(d.selected_text().as_deref(),Some("alpha"));
+        assert!(d.key(Key::Insert("missing")));assert!(d.key(Key::Enter));
+        assert!(!d.can_step());assert!(!d.can_open_input(InputMode::Replace));
+    }
+    #[test]
+    fn invalid_line_and_oversized_replacement_fail_closed(){
+        let Some(mut d)=draft(&"a\n".repeat(1024))else{panic!("draft");};
+        assert!(d.key(Key::Line));assert!(d.key(Key::Insert("99999")));assert!(d.key(Key::Enter));
+        assert!(d.input_active());assert!(d.rejected);assert!(d.key(Key::Escape));
+        find(&mut d,"a");assert!(d.key(Key::Replace));
+        assert!(d.key(Key::Insert(&"b".repeat(crate::MAX_QUERY_BYTES))));assert!(d.key(Key::Enter));
+        assert!(d.reviewed_replace(false).is_some());assert!(d.reviewed_replace(true).is_none());
+        assert!(!d.apply_replace(true));assert_eq!(d.buffer.text(),"a\n".repeat(1024));
+    }
+    #[test]
+    fn search_offsets_are_invalidated_after_edit_and_undo(){
+        let Some(mut d)=draft("needle needle")else{panic!("draft");};
+        find(&mut d,"needle");assert!(d.search_has_results());
+        assert!(d.key(Key::Insert("x")));assert!(!d.search_has_results());
+        assert!(d.history(true));assert!(!d.search_has_results());
+        assert_eq!(d.buffer.text(),"needle needle");
+        find(&mut d,"needle");assert!(d.can_step());
+        assert!(d.key(Key::Find));assert!(d.key(Key::Insert("\0")));
+        assert!(d.rejected);assert!(d.input_active());
+        assert!(d.key(Key::Escape));assert!(d.can_step());
+    }
+    #[test]
+    fn unicode_focus_and_line_jump_are_safe(){
+        let Some(mut d)=draft("xé👩‍💻\n  next\n")else{panic!("draft");};
+        assert!(d.focus_at(2));assert_eq!(d.head(),1);
+        assert!(d.focus_at(6));assert_eq!(d.head(),3);
+        assert!(d.key(Key::Line));assert!(d.key(Key::Insert("2")));assert!(d.key(Key::Enter));
+        assert_eq!(d.buffer.line_number(d.head()),2);assert!(!d.dirty());
+        assert!(d.key(Key::Indent));assert!(d.buffer.text().contains("\n      next\n"));
+        assert!(d.key(Key::Outdent));assert_eq!(d.buffer.text(),"xé👩‍💻\n  next\n");
+        assert!(d.focus_at(d.buffer.text().find("next").unwrap_or(0)));
+        assert!(d.key(Key::Enter));assert!(d.buffer.text().contains("\n  \n  next\n"));
     }
 }

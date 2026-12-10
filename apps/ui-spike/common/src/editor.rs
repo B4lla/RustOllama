@@ -158,7 +158,7 @@ impl Buffer {
     }
     /// Literal non-overlapping replacement. Build a complete bounded next
     /// value before mutating history; preserve every untouched byte.
-    fn replacement(&self, search:&Search, value:&str, all:bool)->Result<(String,usize,usize),EditError>{
+    pub(crate) fn replacement(&self, search:&Search, value:&str, all:bool)->Result<(String,usize,usize),EditError>{
         if value==search.query || value.len()>crate::MAX_QUERY_BYTES || value.chars().any(char::is_control){
             return Err(EditError::InvalidQuery);
         }

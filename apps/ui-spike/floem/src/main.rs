@@ -22,7 +22,7 @@ fn color(rgb: u32) -> Color {
     Color::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 #[derive(Clone, Copy)]
-struct ReadUi { model: RwSignal<Model>, window_id: WindowId, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
+struct ReadUi { model: RwSignal<Model>, window_id: WindowId, scope: Scope, editor_focus: RwSignal<Option<ViewId>>, workspace_focus: RwSignal<Option<ViewId>>, navigation_focus: RwSignal<Option<ViewId>>, ime_token: RwSignal<Option<ai_ui_spike_common::SourceToken>> }
 impl ReadUi {
     fn dispatch(self, action: Action) {
         self.ime_stop();
@@ -51,7 +51,8 @@ impl ReadUi {
             }
             return;
         }
-        self.model.update(|m| { let _ = m.dispatch(action); });
+        let mut handled=false;
+        self.model.update(|m| { handled=m.dispatch(action); });
         self.pump();
         self.pump_diagnostic();
         self.pump_git_capture();
@@ -61,6 +62,9 @@ impl ReadUi {
         }
         if matches!(action,Action::EditorInput{..}|Action::OpenReplace(_)) && self.model.with(|m|m.input_mode().is_some()){
             if let Some(id)=self.editor_focus.with(|id|*id){id.request_focus();}
+        }
+        if handled&&matches!(action,Action::WorkspaceView{command,..} if command.focuses_editor())&&self.model.with(Model::workspace_draft_token).is_some(){
+            if let Some(id)=self.workspace_focus.with(|id|*id){id.request_focus();}
         }
     }
     fn pointer(self, select: Action, hit: SpanHit, displayed: &str, index: usize, mode: Option<PointerSelection>) -> bool {
@@ -780,7 +784,7 @@ fn editor_event(event: &Event, ui: ReadUi, composer: bool) -> EventPropagation {
 fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     model.enable_background_reads();
     let model = RwSignal::new(model);
-    let ui = ReadUi { model, window_id, scope: Scope::current(), editor_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
+    let ui = ReadUi { model, window_id, scope: Scope::current(), editor_focus: RwSignal::new(None), workspace_focus: RwSignal::new(None), navigation_focus: RwSignal::new(None), ime_token: RwSignal::new(None) };
     ui.pump();
     let groups=dyn_stack(
         move ||model.with(Model::navigation_groups),|entry|*entry,
@@ -1189,12 +1193,13 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move |spec| optional_control(spec, ui),
     ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let workspace_draft_input = v_stack((
-        label(move ||model.with(|m|m.text(Text::WorkspaceInput))),
+        label(move ||model.with(|m|m.text(m.workspace_draft_hint()))),
         label(move ||model.with(Model::workspace_draft_input)),
     )).keyboard_navigable().on_event(EventListener::KeyDown,move |event|editor_event(event,ui,false))
         .style(move |s|if model.with(Model::workspace_draft_token).is_some(){
             let p=model.with(Model::palette);s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
         }else{s.hide()});
+    ui.workspace_focus.update(|id|*id=Some(workspace_draft_input.id()));
     let workspace_tabs=dyn_stack(move ||model.with(Model::workspace_tabs),|tab|tab.clone(),move |tab|{
         let title=format!("{}{}{}",if tab.pinned{"[P] "}else{""},tab.name,if tab.attention{" *"}else{""});
         h_stack((

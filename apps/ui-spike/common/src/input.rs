@@ -198,6 +198,20 @@ impl Input {
         if self.mode!=InputMode::Replace || self.generation>=u64::MAX-1{return Err(EditError::Stale);}
         self.invalidate();self.replacement=Some(review);Ok(())
     }
+    /// Bounded query selection replacement; text changes invalidate review.
+    pub(crate) fn replace_range(&mut self, range:Range<usize>, value:&str)->Result<bool,EditError>{
+        if self.mode==InputMode::Edit||value.chars().any(char::is_control)
+            ||(self.mode==InputMode::Line&&!value.bytes().all(|b|b.is_ascii_digit())){
+            return Err(EditError::InvalidQuery);
+        }
+        let current=self.draft.get(range.clone()).ok_or(EditError::InvalidRange)?;
+        let max=if self.mode==InputMode::Line{10}else{MAX_QUERY_BYTES};
+        let retained=self.draft.len()-current.len();
+        if value.len()>max.saturating_sub(retained){return Err(EditError::Limit);}
+        if current==value{return Ok(false);}
+        if self.generation==u64::MAX{return Err(EditError::Limit);}
+        self.invalidate();self.draft.replace_range(range,value);Ok(true)
+    }
     pub fn insert(&mut self, value: &str) -> Result<(), EditError> {
         if self.mode == InputMode::Edit || value.chars().any(char::is_control)
             || (self.mode == InputMode::Line && !value.bytes().all(|b| b.is_ascii_digit())) {

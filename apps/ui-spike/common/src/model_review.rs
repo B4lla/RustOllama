@@ -95,6 +95,7 @@ impl Model {
             Panel::Changes=>self.diff_focus_row(),
             Panel::Terminal=>self.terminal_focus_row(),
             Panel::Library=>self.library_focus_row(),
+            Panel::Explorer if self.workspace_active()=>self.workspace_view.focus_row(),
             Panel::Source=>{
                 self.source_token()?;
                 // Explicit goto/find sets selected_line. Otherwise do not

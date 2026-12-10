@@ -500,6 +500,7 @@ impl Model {
     pub fn workspace_draft_token(&self) -> Option<u64> {
         if self.workspace_active() { self.workspace_view.draft_token() } else { None }
     }
+    pub fn workspace_draft_hint(&self)->Text{self.workspace_view.draft_hint()}
     pub fn workspace_draft_input(&self) -> String {
         if self.workspace_draft_token().is_none(){return String::new();}
         self.workspace_view.draft_input()

@@ -319,10 +319,10 @@ fn optional_control(id:&'static str,label:&'static str,action:Option<Action>,
     if let Some(action)=action{
         button.tab_index(0).in_focus(move |s|s.border_color(rgb(visual.focus_border)))
             .cursor_pointer().on_click(cx.listener(move |this,_,window,cx|{
-                if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..}|Action::OpenReplace(_))){window.focus(&this.editor_focus);}
+                if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..}|Action::OpenReplace(_))||matches!(action,Action::WorkspaceView{command,..} if command.focuses_editor())){window.focus(&this.editor_focus);}
             })).on_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx|{
                 if matches!(event.keystroke.key.as_str(),"enter"|"space"){
-                    if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..}|Action::OpenReplace(_))){window.focus(&this.editor_focus);}
+                    if this.dispatch_control(action,window,cx)&&(action==Action::OpenNavigation||matches!(action,Action::EditorInput{..}|Action::OpenReplace(_))||matches!(action,Action::WorkspaceView{command,..} if command.focuses_editor())){window.focus(&this.editor_focus);}
                     cx.stop_propagation();
                 }
             }))
@@ -611,10 +611,12 @@ fn page_view(page: &Display, id: &'static str, state: &mut PaneList, palette: Pa
         let item = if row.code.is_none() {
             if let Some(action) = row.action {
                 let weak=entity.clone();
-                item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, false))
-                    .on_key_down(move |event:&KeyDownEvent,_,cx| {
-                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Models{..}|Action::Jobs{..}|Action::Cluster{..}|Action::Performance{..}|Action::Security{..}|Action::Providers{..}|Action::Browser{..}|Action::Audit{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
-                            let _=weak.update(cx,|this,cx|{let _=this.dispatch(action,cx);});
+                item.tab_index(0).cursor_pointer().on_click(row_click(entity.clone(), action, matches!(action,Action::WorkspaceView{command,..} if command.focuses_editor())))
+                    .on_key_down(move |event:&KeyDownEvent,window,cx| {
+                        if matches!(action,Action::Visual{..}|Action::Agents{..}|Action::Library{..}|Action::Models{..}|Action::Jobs{..}|Action::Cluster{..}|Action::Performance{..}|Action::Security{..}|Action::Providers{..}|Action::Browser{..}|Action::Audit{..}|Action::WorkspaceView{..}) && matches!(event.keystroke.key.as_str(),"enter"|"space") {
+                            let _=weak.update(cx,|this,cx|{
+                                if this.dispatch(action,cx)&&matches!(action,Action::WorkspaceView{command,..} if command.focuses_editor()){window.focus(&this.editor_focus);}
+                            });
                             cx.stop_propagation();
                         }
                     })
@@ -967,7 +969,7 @@ impl Render for Shell {
             .children(self.model.workspace_summary().into_iter().map(|line| div().child(line)))
             .children(self.model.workspace_draft_token().is_some().then(||div().id("workspace-draft-input").track_focus(&self.editor_focus)
                 .tab_index(0).p(px(SPACE_SMALL)).bg(rgb(palette.control))
-                .child(locale.text(Text::WorkspaceInput)).child(self.model.workspace_draft_input())
+                .child(locale.text(self.model.workspace_draft_hint())).child(self.model.workspace_draft_input())
                 .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
                 .on_key_down(cx.listener(Self::editor_key))))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.git_capture_controls().into_iter().map(|spec|

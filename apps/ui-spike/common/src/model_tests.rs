@@ -3633,3 +3633,37 @@
         assert!(m.dispatch(close));assert!(m.split_display().is_none());assert_eq!(m.workspace_tabs().len(),2);
         Ok(())
     }
+
+
+    #[test]
+    fn workspace_search_projection_routes_actions_and_focus_without_fixture_editor()->io::Result<()>{
+        let t=tempfile::tempdir()?;let fixture=t.path().join("fixture");let source=t.path().join("source");
+        let control=t.path().join("control");
+        for dir in [&fixture,&source,&control]{fs::create_dir(dir)?;}
+        fs::write(fixture.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(source.join("a.txt"),format!("{}needle\n","line\n".repeat(60)))?;
+        let mut m=Model::new(fixture)?;m.workspace_view.configure(source,control);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        let get=|m:&Model,id|m.workspace_controls().into_iter().find(|s|s.id==id)
+            .and_then(|s|s.action).ok_or_else(||invalid("workspace control"));
+        assert!(m.dispatch(get(&m,"workspace-open")?));assert!(m.dispatch(get(&m,"workspace-load")?));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace read"))?;assert!(m.complete_workspace(req.run()));
+        let action=m.presentation_display().rows[0].action.ok_or_else(||invalid("entry"))?;
+        assert!(m.dispatch(action));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace read"))?;assert!(m.complete_workspace(req.run()));
+        assert!(m.dispatch(get(&m,"workspace-begin-draft")?));
+        assert!(m.dispatch(get(&m,"workspace-find")?));assert_eq!(m.workspace_draft_hint(),Text::WorkspaceFindHint);
+        let token=m.workspace_draft_token().ok_or_else(||invalid("input token"))?;
+        assert!(m.workspace_draft_key(token,Key::Paste("needle")));
+        assert!(m.dispatch(get(&m,"workspace-submit-input")?));
+        assert_eq!(m.presentation_display().start,50);assert_eq!(m.primary_focus_row(),Some(10));
+        assert_eq!(m.workspace_draft_hint(),Text::WorkspaceInput);
+        let token=m.workspace_draft_token().ok_or_else(||invalid("selection"))?;
+        assert_eq!(m.workspace_draft_selection(token).as_deref(),Some("needle"));
+        assert!(m.source_token().is_none());
+        let action=m.presentation_display().rows[0].action.ok_or_else(||invalid("focus row"))?;
+        assert!(m.dispatch(action));assert_eq!(m.primary_focus_row(),Some(0));
+        assert!(m.workspace_draft_selection(token).is_none());
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.workspace_draft_token().is_none());
+        Ok(())
+    }

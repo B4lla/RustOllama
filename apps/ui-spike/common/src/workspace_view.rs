@@ -1,7 +1,7 @@
 //! F00a source inspection and isolated memory-only drafts using the F04 laboratory.
 //! Only the F04 cooperative lock may be created in the explicitly supplied control dir.
 //! Default read-only. Explicit F04 laboratory opt-in allows reviewed mutations, not product authority.
-use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, git_capture::escaped};
+use crate::{Action, ControlSpec, Display, Locale, Panel, Row, Text, Key, InputMode, git_capture::escaped};
 use crate::workspace_draft::{Draft, External};
 use crate::workspace_write::{self, Plan, Outcome, Status, Receipt, Rejection};
 use crate::{ConflictChoice, workspace_conflict::{self, Extra, Choice, Review}};
@@ -41,6 +41,12 @@ pub enum WorkspaceCommand {
     ReviewForgetRecovery, ConfirmForgetRecovery, CancelForgetRecovery,
     BrowseFiles, OpenDrafts, ActivateDraft(usize),
     PinDraft(usize), PinPrevious, PinNext, UnpinDraft,
+    FindDraft, GotoDraft, ReplaceDraft, SubmitInput, CancelInput, SearchNext, SearchPrevious, ClearSearch, ReplaceOne, ReplaceAll, FocusSpan(usize),
+}
+impl WorkspaceCommand{
+    pub fn focuses_editor(self)->bool{
+        matches!(self,Self::FindDraft|Self::GotoDraft|Self::ReplaceDraft|Self::SubmitInput|Self::CancelInput|Self::SearchNext|Self::SearchPrevious|Self::ReplaceOne|Self::ReplaceAll|Self::FocusSpan(_))
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Location { #[default] Root, Directory(String), File(String) }
@@ -217,14 +223,14 @@ impl WorkspaceView{
     fn save_plan(&self)->Option<Plan>{
         let draft=self.draft.as_ref()?;
         let Location::File(path)=&self.location else{return None;};
-        if !self.write_enabled||self.extra.is_some()||self.resolution.is_some()||!draft.dirty()||draft.discard_review||self.write_status.uncertain()
+        if !self.write_enabled||self.extra.is_some()||self.resolution.is_some()||draft.input_active()||!draft.dirty()||draft.discard_review||self.write_status.uncertain()
             || matches!(draft.external,External::Changed(_)|External::Unavailable){return None;}
         Some(Plan::Save{path:path.clone(),before:draft.baseline_hash.clone(),after:draft.preview.file.sha256.clone(),text:draft.preview.file.text.clone()})
     }
     fn rollback_plan(&self)->Option<Plan>{
         let draft=self.draft.as_ref()?;let receipt=self.receipt.as_ref()?;
         let Location::File(path)=&self.location else{return None;};
-        if !self.write_enabled||self.extra.is_some()||self.resolution.is_some()||draft.dirty()||draft.discard_review||self.write_status.uncertain()
+        if !self.write_enabled||self.extra.is_some()||self.resolution.is_some()||draft.input_active()||draft.dirty()||draft.discard_review||self.write_status.uncertain()
             ||matches!(draft.external,External::Changed(_)|External::Unavailable)
             ||receipt.path!=*path||receipt.after!=draft.baseline_hash{return None;}
         Some(Plan::Rollback(receipt.clone()))
@@ -310,7 +316,7 @@ impl WorkspaceView{
         matches!(&self.location,Location::File(path) if self.parked_index(path).is_none())
             &&self.base_preview().is_some()&&self.parked.len()<MAX_OPEN_DRAFTS
             &&!self.busy()&&self.write_review.is_none()&&self.resolution.is_none()&&!self.forget_recovery
-            &&self.draft.as_ref().is_some_and(|d|!d.discard_review)
+            &&self.draft.as_ref().is_some_and(|d|!d.discard_review&&!d.input_active())
     }
     fn park(&mut self)->bool{
         if !self.can_park(){return false;}
@@ -388,6 +394,22 @@ impl WorkspaceView{
     pub(crate) fn draft_token(&self)->Option<u64>{
         (self.active&&!self.busy()&&self.write_review.is_none()&&self.resolution.is_none()&&!self.forget_recovery&&self.extra.is_none()&&self.revision<u64::MAX&&self.draft.as_ref().is_some_and(|d|!d.show_original&&!d.discard_review)).then_some(self.revision)
     }
+    pub(crate) fn draft_hint(&self)->Text{self.draft.as_ref().map_or(Text::WorkspaceInput,Draft::input_hint)}
+    fn caret_span(&self)->Option<usize>{
+        let draft=self.draft.as_ref()?;
+        let spans=&draft.preview.spans;
+        let last=spans.last()?;
+        if draft.preview.limited&&draft.head()>=last.end{return None;}
+        Some(spans.partition_point(|span|span.end<=draft.head()).min(spans.len()-1))
+    }
+    fn reveal_caret(&mut self){
+        self.start=self.caret_span().map_or_else(||self.last(),|i|i/PAGE*PAGE);
+    }
+    pub(crate) fn focus_row(&self)->Option<usize>{
+        if self.draft_token().is_none(){return None;}
+        let row=self.caret_span()?;
+        (row>=self.start&&row<self.start.saturating_add(PAGE)).then(||row-self.start)
+    }
     pub(crate) fn draft_input(&self)->String{
         if self.draft_token().is_none(){return String::new();}
         self.draft.as_ref().map_or_else(String::new,Draft::input_caption)
@@ -400,9 +422,7 @@ impl WorkspaceView{
         if self.draft_token()!=Some(revision){return false;}
         let Some(draft)=self.draft.as_mut()else{return false;};
         if !draft.key(key){return false;}
-        let head=draft.head();
-        let row=draft.preview.spans.partition_point(|span|span.end<=head).min(draft.preview.spans.len().saturating_sub(1));
-        self.start=row/PAGE*PAGE;
+        if !draft.input_active(){self.reveal_caret();}
         let _=self.advance();self.rebuild(locale);true
     }
     fn last(&self)->usize{self.total().saturating_sub(1)/PAGE*PAGE}
@@ -431,6 +451,16 @@ impl WorkspaceView{
                 ShowRecovery=>self.recovery.is_some()&&self.extra!=Some(Extra::Recovery),
                 ShowOriginal|ShowDraft=>true,
                 Previous|First=>self.start>0,Next|Last=>self.start<self.last(),
+                _=>false,
+            };
+        }
+        // A pending query/replacement review cannot be parked, written, or reused in another document.
+        if let Some(draft)=self.draft.as_ref().filter(|d|d.input_active()){
+            if self.draft_token().is_none(){return false;}
+            return match command{
+                SubmitInput|CancelInput=>true,
+                ReplaceOne=>draft.reviewed_replace(false).is_some(),
+                ReplaceAll=>draft.reviewed_replace(true).is_some(),
                 _=>false,
             };
         }
@@ -487,6 +517,13 @@ impl WorkspaceView{
             BrowseFiles=>self.active&&!self.busy()&&drafting&&self.can_park(),
             OpenDrafts=>self.active&&!self.busy()&&self.open_count()>0&&self.can_park(),
             ActivateDraft(_)|PinDraft(_)|PinPrevious|PinNext|UnpinDraft=>false,
+            FindDraft|GotoDraft|ReplaceDraft=>self.draft_token().is_some()&&self.draft.as_ref().is_some_and(|d|d.can_open_input(match command{
+                FindDraft=>InputMode::Find,GotoDraft=>InputMode::Line,_=>InputMode::Replace})),
+            SearchNext|SearchPrevious=>self.draft_token().is_some()&&self.draft.as_ref().is_some_and(Draft::can_step),
+            ClearSearch=>self.draft_token().is_some()&&self.draft.as_ref().is_some_and(Draft::search_has_results),
+            FocusSpan(index)=>self.draft_token().is_some()&&index>=self.start&&index<self.start.saturating_add(PAGE)
+                &&self.draft.as_ref().is_some_and(|d|index<d.preview.spans.len()),
+            SubmitInput|CancelInput|ReplaceOne|ReplaceAll=>false,
         }
     }
     fn action(&self,command:WorkspaceCommand)->Option<Action>{
@@ -498,6 +535,13 @@ impl WorkspaceView{
         let spec=|id,label,command|ControlSpec{id,label,action:self.action(command),selected:false};
         if !self.active{return vec![spec("workspace-open",if self.open_count()>0{Text::WorkspaceResume}else{Text::WorkspaceOpen},Open)];}
         if self.draft_list{return vec![spec("workspace-close",Text::WorkspaceClose,Close),spec("workspace-browse",Text::WorkspaceBrowse,BrowseFiles)];}
+        if let Some(draft)=self.draft.as_ref().filter(|d|d.input_active()){
+            let mut input=vec![spec("workspace-submit-input",Text::WorkspaceSubmitInput,SubmitInput),spec("workspace-cancel-input",Text::CloseCancel,CancelInput)];
+            if draft.input_hint()==Text::ReplaceHint{
+                input.extend([spec("workspace-replace-one",Text::ReplaceCurrent,ReplaceOne),spec("workspace-replace-all",Text::ReplaceAll,ReplaceAll)]);
+            }
+            return input;
+        }
         let mut result=vec![spec("workspace-close",Text::WorkspaceClose,Close),
             spec("workspace-load",Text::WorkspaceLoad,Load),spec("workspace-cancel",Text::WorkspaceCancel,Cancel),
             spec("workspace-parent",Text::WorkspaceParent,Parent),spec("workspace-root",Text::WorkspaceRoot,Root)];
@@ -508,6 +552,9 @@ impl WorkspaceView{
                 spec("workspace-original",Text::WorkspaceOriginal,ShowOriginal),
                 spec("workspace-draft",Text::WorkspaceDraft,ShowDraft),
                 spec("workspace-undo",Text::Undo,UndoDraft),spec("workspace-redo",Text::Redo,RedoDraft),
+                spec("workspace-find",Text::Find,FindDraft),spec("workspace-goto",Text::GoToLine,GotoDraft),
+                spec("workspace-replace",Text::ReplaceInput,ReplaceDraft),spec("workspace-search-prev",Text::PreviousMatch,SearchPrevious),
+                spec("workspace-search-next",Text::NextMatch,SearchNext),spec("workspace-clear-search",Text::ClearFind,ClearSearch),
                 spec("workspace-recheck",Text::WorkspaceRecheck,Recheck),
                 spec("workspace-review-discard",Text::WorkspaceReviewDiscard,ReviewDiscard),
                 spec("workspace-cancel-discard",Text::CloseCancel,CancelDiscard),
@@ -555,7 +602,7 @@ impl WorkspaceView{
         self.pending=None;
         if let Some((_,flag))=&self.running{flag.store(true,Ordering::Release);}
         if let Some(draft)=self.draft.as_mut(){
-            draft.external=External::Unknown;draft.discard_review=false;
+            draft.external=External::Unknown;draft.discard_review=false;draft.cancel_input();
         }else{self.clear();}
         self.failure=Some(Failure::Cancelled);
     }
@@ -566,7 +613,7 @@ impl WorkspaceView{
         self.close_resolution();
         if self.active{
             if self.busy(){self.cancel();}
-            if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;}
+            if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;draft.cancel_input();}
             else{self.clear();self.location=Location::Root;}
             self.active=false;self.failure=None;
             self.view=Display::empty(Panel::Explorer,0);
@@ -607,7 +654,7 @@ impl WorkspaceView{
             }
             Close=>{
                 if self.busy(){self.cancel();}
-                if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;}
+                if let Some(draft)=self.draft.as_mut(){draft.discard_review=false;draft.cancel_input();}
                 else{self.clear();self.location=Location::Root;}
                 self.active=false;self.failure=None;
             }
@@ -629,6 +676,27 @@ impl WorkspaceView{
                 pin.start=if command==PinPrevious{pin.start.saturating_sub(PAGE)}else{pin.start.saturating_add(PAGE)};
             }
             UnpinDraft=>self.pinned=None,
+            FindDraft|GotoDraft|ReplaceDraft=>{
+                let Some(draft)=self.draft.as_mut()else{return false;};
+                if !draft.open_input(match command{FindDraft=>InputMode::Find,GotoDraft=>InputMode::Line,_=>InputMode::Replace}){return false;}
+            }
+            SubmitInput|CancelInput|SearchNext|SearchPrevious|ClearSearch|ReplaceOne|ReplaceAll=>{
+                let Some(draft)=self.draft.as_mut()else{return false;};
+                match command{
+                    SubmitInput=>{if !draft.submit_input(){return false;}}
+                    CancelInput=>draft.cancel_input(),
+                    SearchNext|SearchPrevious=>{if !draft.search_step(command==SearchNext){return false;}}
+                    ClearSearch=>draft.clear_search(),
+                    ReplaceOne|ReplaceAll=>{if !draft.apply_replace(command==ReplaceAll){return false;}}
+                    _=>return false,
+                }
+                if !draft.input_active(){self.reveal_caret();}
+            }
+            FocusSpan(index)=>{
+                let Some(draft)=self.draft.as_mut()else{return false;};
+                let Some(span)=draft.preview.spans.get(index)else{return false;};
+                if !draft.focus_at(span.start){return false;}self.reveal_caret();
+            }
             BrowseFiles=>{
                 let Some(location)=destination else{return false;};
                 if !self.park()||!self.enqueue(location){return false;}
@@ -783,7 +851,9 @@ impl WorkspaceView{
                 (self.start..end).filter_map(|i|{
                     let span=p.spans.get(i)?;
                     let bytes=p.file.text.as_bytes().get(span.start..span.end)?;
-                    Some(row(i,format!("{:06}{} · {}",span.line,if span.continuation{"+"}else{" "},escaped(bytes,CHUNK)),None))
+                    let editing=self.draft_token().is_some()&&self.draft.as_ref().is_some_and(|d|!d.input_active());
+                    let mark=if editing&&self.caret_span()==Some(i){">"}else if editing&&self.draft.as_ref().is_some_and(|d|d.matching_line(span.line)){"*"}else{" "};
+                    Some(row(i,format!("{mark} {:06}{} · {}",span.line,if span.continuation{"+"}else{" "},escaped(bytes,CHUNK)),self.action(WorkspaceCommand::FocusSpan(i))))
                 }).collect()
             }else{match &self.payload{
                 Some(Payload::Directory(d))=>(self.start..end).filter_map(|i|{
@@ -819,6 +889,10 @@ impl WorkspaceView{
         }
         if let Some(draft)=&self.draft{
             lines.extend(draft.summary(locale));
+            if self.draft_token().is_some(){
+                lines.push(tr(locale,"Select a visible row to move the caret to its grapheme-safe start; > caret, * matching line.","Selecciona una fila visible para mover el cursor a su inicio seguro Unicode; > cursor, * línea coincidente.").into());
+            }
+            if draft.preview.limited{lines.push(tr(locale,"Draft preview row limit reached; search and line input still address the whole bounded buffer.","Límite de filas de vista previa alcanzado; búsqueda e ir a línea siguen abarcando todo el buffer acotado.").into());}
             if let Some(extra)=self.extra{lines.push(format!("{}: {}",tr(locale,"Displayed version","Versión mostrada"),locale.text(match extra{
                 Extra::Observed=>Text::ConflictObserved,Extra::Recovery=>Text::WorkspaceRecoveryView,Extra::Proposed=>Text::WorkspaceProposed})));}
             if let (Some(base),Some(observed))=(self.base_preview(),self.observed.as_ref()){
@@ -1317,5 +1391,72 @@ mod multi_draft_tests{
         assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
         assert!(!v.apply(revision,WorkspaceCommand::ConfirmWrite,Locale::En));assert!(!v.ready());
         assert!(v.current_preview().is_some_and(|p|p.file.text=="local original 0"));Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod draft_search_view_tests{
+    use super::*;
+    fn apply(v:&mut WorkspaceView,c:WorkspaceCommand)->bool{v.apply(v.revision,c,Locale::En)}
+    fn finish(v:&mut WorkspaceView)->io::Result<()>{
+        let r=v.take().ok_or_else(||io::Error::other("missing request"))?;assert!(v.complete(r.run(),Locale::En));Ok(())
+    }
+    fn key(v:&mut WorkspaceView,k:Key<'_>)->bool{
+        v.draft_token().is_some_and(|token|v.draft_key(token,k,Locale::En))
+    }
+    fn setup(t:&tempfile::TempDir)->io::Result<(WorkspaceView,PathBuf)>{
+        let root=t.path().join("source");let control=t.path().join("control");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&control)?;
+        std::fs::write(root.join("a"),format!("{}needle\n{}\n","line\n".repeat(60),"b".repeat(159)+"é"))?;
+        std::fs::write(root.join("b"),"other")?;
+        let mut v=WorkspaceView::default();v.configure(root.clone(),control);v.enable_write_lab();
+        assert!(apply(&mut v,WorkspaceCommand::Open));assert!(apply(&mut v,WorkspaceCommand::Load));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(0)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));Ok((v,root))
+    }
+    #[test]
+    fn find_and_line_jump_land_on_real_preview_pages()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        assert!(apply(&mut v,WorkspaceCommand::FindDraft));assert!(key(&mut v,Key::Insert("needle")));
+        assert!(apply(&mut v,WorkspaceCommand::SubmitInput));assert_eq!(v.start,PAGE);
+        assert_eq!(v.focus_row(),Some(10));
+        assert!(v.display().rows[10].text.contains("needle"));
+        assert!(apply(&mut v,WorkspaceCommand::GotoDraft));assert!(key(&mut v,Key::Insert("1")));
+        assert!(key(&mut v,Key::Enter));assert_eq!(v.start,0);
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::Next));
+        assert!(!v.apply(old,WorkspaceCommand::FocusSpan(0),Locale::En));
+        assert!(!apply(&mut v,WorkspaceCommand::FocusSpan(0)));
+        assert!(apply(&mut v,WorkspaceCommand::FocusSpan(62)));
+        assert!(v.draft.as_ref().is_some_and(|d|d.selected_text().is_none()));
+        assert!(!v.dirty_state().1);Ok(())
+    }
+    #[test]
+    fn replacement_review_freezes_switching_and_old_callbacks_fail()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        assert!(apply(&mut v,WorkspaceCommand::FindDraft));assert!(key(&mut v,Key::Insert("needle")));
+        assert!(key(&mut v,Key::Enter));assert!(apply(&mut v,WorkspaceCommand::ReplaceDraft));
+        assert!(key(&mut v,Key::Insert("new")));assert!(key(&mut v,Key::Enter));
+        let old=v.revision;
+        assert!(!apply(&mut v,WorkspaceCommand::BrowseFiles));assert!(!apply(&mut v,WorkspaceCommand::ReviewSave));
+        assert!(key(&mut v,Key::Insert("!")));
+        assert!(!v.apply(old,WorkspaceCommand::ReplaceOne,Locale::En));assert!(!apply(&mut v,WorkspaceCommand::ReplaceOne));
+        assert!(key(&mut v,Key::Enter));assert!(apply(&mut v,WorkspaceCommand::ReplaceOne));
+        assert!(v.current_preview().is_some_and(|p|p.file.text.contains("new!")));assert!(v.dirty_state().1);
+        assert!(std::fs::read_to_string(root.join("a"))?.contains("needle"));
+        assert!(apply(&mut v,WorkspaceCommand::UndoDraft));assert!(!v.dirty_state().1);Ok(())
+    }
+    #[test]
+    fn per_document_search_and_review_lifecycle_are_isolated()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t)?;
+        assert!(key(&mut v,Key::Find));assert!(key(&mut v,Key::Insert("needle")));assert!(key(&mut v,Key::Enter));
+        assert!(apply(&mut v,WorkspaceCommand::BrowseFiles));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(1)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));assert!(!v.can(WorkspaceCommand::ReplaceDraft));
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));assert!(v.can(WorkspaceCommand::ReplaceDraft));
+        assert!(apply(&mut v,WorkspaceCommand::ReplaceDraft));assert!(key(&mut v,Key::Insert("new")));assert!(key(&mut v,Key::Enter));
+        let old=v.revision;v.leave();assert!(apply(&mut v,WorkspaceCommand::Open));
+        assert!(!v.apply(old,WorkspaceCommand::ReplaceOne,Locale::En));assert!(!v.can(WorkspaceCommand::ReplaceOne));
+        assert!(v.can(WorkspaceCommand::ReplaceDraft));Ok(())
     }
 }
