@@ -205,6 +205,18 @@ impl Instance {
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         Ok(())
     }
+    /// Conservative supervised-dispatch check across process restarts. The
+    /// persisted projection is a lower bound, not an authoritative UTC source.
+    /// No state is mutated; recovery may still mark interrupted jobs unknown.
+    pub async fn ensure_check_clock_floor(&self, at_ms: u64) -> Result<()> {
+        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
+            .fetch_one(&self.pool).await?;
+        if let Some(floor) = floor {
+            if unsigned(floor)? > at_ms { return Err(StoreError::MaintenanceClock); }
+        }
+        Ok(())
+    }
+
     /// Startup/offline recovery only, under the exclusive instance lease, before
     /// starting tasks. Never replays work and never claims a physical outcome.
     pub async fn recover_check_jobs(&mut self, at_ms: u64) -> Result<u64> {

@@ -10,13 +10,14 @@ const MAX_SKEW_MS: u128 = 2_000;
 #[derive(Debug)]
 pub struct ClockGuard {
     epoch: Instant,
+    anchor: Option<(u64, Duration)>,
     last: Option<(u64, Duration)>,
     blocked: bool,
 }
 
 impl ClockGuard {
     pub fn new() -> Self {
-        Self { epoch: Instant::now(), last: None, blocked: false }
+        Self { epoch: Instant::now(), anchor: None, last: None, blocked: false }
     }
 
     pub fn observe(&mut self, utc_ms: u64) -> Result<(), StoreError> {
@@ -25,23 +26,30 @@ impl ClockGuard {
 
     fn observe_at(&mut self, utc_ms: u64, monotonic: Duration) -> Result<(), StoreError> {
         if self.blocked { return Err(StoreError::MaintenanceClock); }
-        if let Some((previous_utc, previous_mono)) = self.last {
-            let consistent = utc_ms.checked_sub(previous_utc)
+        let consistent = [self.last, self.anchor].into_iter().flatten().all(|(previous_utc, previous_mono)| {
+            utc_ms.checked_sub(previous_utc)
                 .zip(monotonic.checked_sub(previous_mono))
                 .is_some_and(|(wall, elapsed)| {
                     u128::from(wall).abs_diff(elapsed.as_millis()) <= MAX_SKEW_MS
-                });
-            if !consistent {
-                self.blocked = true;
-                return Err(StoreError::MaintenanceClock);
-            }
+                })
+        });
+        if !consistent {
+            self.blocked = true;
+            return Err(StoreError::MaintenanceClock);
         }
+        self.anchor.get_or_insert((utc_ms, monotonic));
         self.last = Some((utc_ms, monotonic));
         Ok(())
     }
 
     pub fn sample(&mut self) -> Result<u64, StoreError> {
-        let now = super::now_ms()?;
+        let now = match super::now_ms() {
+            Ok(now) => now,
+            Err(error) => {
+                self.blocked = true;
+                return Err(error);
+            }
+        };
         self.observe(now)?;
         Ok(now)
     }
@@ -79,6 +87,27 @@ mod tests {
         let mut stalled = ClockGuard::new();
         stalled.observe_at(10000, ms(0))?;
         assert!(matches!(stalled.observe_at(10000, ms(2001)), Err(StoreError::MaintenanceClock)));
+        Ok(())
+    }
+
+    #[test]
+    fn small_forward_steps_cannot_accumulate_past_anchor() -> Result<(), StoreError> {
+        let mut clock = ClockGuard::new();
+        clock.observe_at(10000, ms(0))?;
+        clock.observe_at(12000, ms(1000))?;
+        clock.observe_at(14000, ms(2000))?;
+        assert!(matches!(clock.observe_at(15001, ms(3000)), Err(StoreError::MaintenanceClock)));
+        assert!(matches!(clock.observe_at(14000, ms(4000)), Err(StoreError::MaintenanceClock)));
+        Ok(())
+    }
+
+    #[test]
+    fn slow_wall_cannot_accumulate_past_anchor() -> Result<(), StoreError> {
+        let mut clock = ClockGuard::new();
+        clock.observe_at(10000, ms(0))?;
+        clock.observe_at(10500, ms(1000))?;
+        clock.observe_at(12000, ms(4000))?;
+        assert!(matches!(clock.observe_at(12499, ms(4500)), Err(StoreError::MaintenanceClock)));
         Ok(())
     }
 

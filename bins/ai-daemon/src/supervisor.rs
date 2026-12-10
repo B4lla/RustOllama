@@ -187,6 +187,8 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     if stop.load(Ordering::Acquire) {
         return Err(io::Error::other("worker stopped before opening storage").into());
     }
+    let mut clock = ClockGuard::new();
+    clock.sample()?;
     let mut db = Instance::open(dir).await?;
     let result = async {
         if stop.load(Ordering::Acquire) { return Ok(true); }
@@ -201,9 +203,14 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             }
         }
         if stop.load(Ordering::Acquire) { return Ok(true); }
-        let mut clock = ClockGuard::new();
-        let recovered = db.recover_interrupted(clock.sample()?).await?;
+        let recovery_time = clock.sample()?;
+        let recovered = db.recover_interrupted(recovery_time).await?;
         println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
+        // Recovery is safe even if a previous process recorded a later time:
+        // it marks unknown, never replays. Dispatch and expiry must wait for
+        // the wall clock to reach the durable maintenance timestamp floor.
+        let now = clock.sample()?;
+        db.ensure_check_clock_floor(now).await?;
         let mut completed = 0;
         let mut waited = false;
         let mut expired = 0u64;

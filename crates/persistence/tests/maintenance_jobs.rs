@@ -357,3 +357,45 @@ async fn rejected_finish_clock_is_recovered_as_unknown_without_replay() -> TestR
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn durable_clock_floor_blocks_dispatch_after_backward_restart() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.ensure_check_clock_floor(0).await?;
+    let job = JobId::parse("future-projection")?;
+    db.queue_check_job(&job, 500).await?;
+    db.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(matches!(db.ensure_check_clock_floor(499).await, Err(StoreError::MaintenanceClock)));
+    assert_eq!(db.recover_check_jobs(499).await?, 0);
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.ensure_check_clock_floor(500).await?;
+    db.ensure_check_clock_floor(501).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backward_restart_can_recover_unknown_without_lowering_floor() -> TestResult {
+    let dir = private_dir()?;
+    let job = JobId::parse("interrupted-clock")?;
+    let db = Instance::initialize(dir.path()).await?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    let pool = fixture_pool(dir.path()).await?;
+    sqlx::query(include_str!("../queries/claim_check_job.sql")).bind(500_i64).bind(job.as_str()).execute(&pool).await?;
+    pool.close().await;
+    let mut db = Instance::open(dir.path()).await?;
+    assert_eq!(db.recover_check_jobs(499).await?, 1);
+    assert_eq!(db.recover_check_jobs(499).await?, 0);
+    let status = db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(status.state, CheckJobState::Unknown);
+    assert_eq!(status.updated_ms, 500);
+    assert!(matches!(db.ensure_check_clock_floor(499).await, Err(StoreError::MaintenanceClock)));
+    db.ensure_check_clock_floor(500).await?;
+    assert_eq!(db.next_check_job_at(500).await?, None);
+    assert!(matches!(db.run_check_job(&job).await, Err(StoreError::JobTransition)));
+    db.close().await;
+    Ok(())
+}

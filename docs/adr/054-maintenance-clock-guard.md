@@ -8,3 +8,7 @@ Estado: código de laboratorio escrito; aceptación pendiente. Extiende ADR-053;
 - Los comandos offline anteriores mantienen su contrato, incluida ejecución manual con reloj de pared. No se convierte el worker en servicio residente ni se autoriza trabajo de agente. Guard sólo supervisado; no habilita IPC.
 
 Gate: Rust/SQLx/CLI no ejecutados. Validar ajustes de reloj y suspensión en Windows/Linux, fallos de proceso y persistencia, skew acumulado, relojes entre reinicios, límites y seguridad. Identidad, autorización, calendario, motivos durables, fencing y backup de producto siguen pendientes.
+
+## Incremento: desviación acumulada y reinicio
+
+El guard compara cada muestra con la anterior y con la primera del batch, incluida la apertura de almacenamiento y el handshake. Un error de lectura UTC bloquea el guard. Tras recuperación conservadora, el supervisor comprueba que UTC no sea anterior a la máxima proyección durable de mantenimiento. Si lo es, no despacha ni expira trabajos; no retrocede timestamps ni reintenta IDs unknown. No es una fuente horaria externa: no detecta suspensión si ambos relojes avanzan por igual, ni saltos que se compensan entre muestras. Los comandos offline mantienen su contrato. Cuatro pruebas añadidas, sin ejecución. Sin migraciones ni dependencias nuevas; reconciliación con #1/#5 pendiente.
