@@ -4,16 +4,29 @@ use super::*;
 
 impl Model {
     pub fn split_axis(&self) -> Option<SplitAxis> {
+        if self.workspace_active()&&self.workspace_view.pinned_display().is_some(){return Some(SplitAxis::SideBySide);}
         if self.display.panel != Panel::Source { return None; }
         self.split.as_ref().map(|s| s.axis)
     }
-    pub fn split_display(&self) -> Option<&Display> { self.split_page.as_ref() }
+    pub fn split_display(&self) -> Option<&Display> {
+        if self.workspace_active(){return self.workspace_view.pinned_display();}
+        self.split_page.as_ref()
+    }
     pub fn split_axis_action(&self, axis: SplitAxis) -> Option<Action> {
         if self.display.panel != Panel::Source || self.display.error.is_some() || self.display.loading { return None; }
         self.tabs.get(self.source)?;
         (self.split_axis() != Some(axis)).then_some(Action::SetSplit(axis))
     }
     pub fn split_action(&self, command: SplitCommand) -> Option<Action> {
+        if self.workspace_active(){
+            let command=match command{
+                SplitCommand::Previous=>crate::WorkspaceCommand::PinPrevious,
+                SplitCommand::Next=>crate::WorkspaceCommand::PinNext,
+                SplitCommand::Close=>crate::WorkspaceCommand::UnpinDraft,
+                _=>return None,
+            };
+            return self.workspace_view.pin_action(command);
+        }
         if self.display.panel != Panel::Source || self.display.loading { return None; }
         let split = self.split.as_ref()?;
         let page = self.split_page.as_ref()?;

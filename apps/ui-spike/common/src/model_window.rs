@@ -6,7 +6,7 @@ impl Model {
     pub fn layout_prefs(&self) -> LayoutPrefs { self.layout }
     pub fn layout_tools_visible(&self) -> bool { self.layout_tools }
     pub fn layout_plan(&self) -> LayoutPlan {
-        self.layout.plan(self.viewport_width, self.split_axis().filter(|_| self.split_page.is_some()))
+        self.layout.plan(self.viewport_width, self.split_axis().filter(|_| self.split_display().is_some()))
     }
     pub fn layout_status(&self) -> String {
         format!("{} {} · {} {} · {} {}%", self.text(Text::Navigation), self.layout.nav_width,

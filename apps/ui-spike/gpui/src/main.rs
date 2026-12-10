@@ -868,6 +868,28 @@ impl Render for Shell {
             }
             for spec in self.model.review_copy_controls(){diff_toolbar=diff_toolbar.child(review_copy_control(spec,locale,palette,cx));}
         }
+        let mut workspace_tabs=div().flex().flex_wrap().gap(px(SPACE_SMALL));
+        for (index,tab) in self.model.workspace_tabs().into_iter().enumerate(){
+            let title=format!("{}{}{}",if tab.pinned{"[P] "}else{""},tab.name,if tab.attention{" *"}else{""});
+            let visual=ControlState::new(tab.select.is_some(),tab.active).visual(palette);
+            let mut item=div().id(("workspace-tab",index)).p(px(CONTROL_PADDING)).rounded(px(CONTROL_RADIUS))
+                .border_1().border_color(rgb(visual.border)).bg(rgb(visual.background)).text_color(rgb(visual.foreground)).child(title);
+            if let Some(action)=tab.select{
+                item=item.tab_index(0).cursor_pointer().on_click(cx.listener(move |this,_,_,cx|{let _=this.dispatch(action,cx);}))
+                    .on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx|{
+                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){let _=this.dispatch(action,cx);cx.stop_propagation();}
+                    }));
+            }
+            let mut group=div().flex().items_center().gap(px(SPACE_SMALL)).child(item);
+            if let Some(action)=tab.pin{
+                group=group.child(div().id(("workspace-tab-pin",index)).p(px(CONTROL_PADDING)).tab_index(0).cursor_pointer()
+                    .child(locale.text(Text::WorkspacePinDraft)).on_click(cx.listener(move |this,_,_,cx|{let _=this.dispatch(action,cx);}))
+                    .on_key_down(cx.listener(move |this,event:&KeyDownEvent,_,cx|{
+                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){let _=this.dispatch(action,cx);cx.stop_propagation();}
+                    })));
+            }
+            workspace_tabs=workspace_tabs.child(group);
+        }
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if plan.split_axis == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
@@ -892,9 +914,12 @@ impl Render for Shell {
                     controls = controls.child(control(id, label, action, true, false, palette, cx));
                 }
             }
+            if self.model.workspace_active(){
+                controls=controls.child(optional_control("workspace-unpin",locale.text(Text::WorkspaceUnpinDraft),self.model.split_action(SplitCommand::Close),false,palette,cx));
+            }
             panes = panes.child(div().flex().flex_col().flex_1().flex_basis(relative(f32::from(100-plan.primary_share)/100.)).min_h_0().min_w_0()
                 .border_1().border_color(rgb(palette.border)).p(px(SPACE))
-                .child(secondary.heading_for(locale)).child(locale.text(Text::PinnedPreview))
+                .child(secondary.heading_for(locale)).child(self.model.secondary_caption())
                 .child(controls).child(secondary.status_for(locale))
                 .child(page_view(secondary, "secondary-page", &mut self.secondary, palette, self.model.chat_mode(), locale, cx.entity().downgrade(), None, Vec::new(), Vec::new(),None,Vec::new())));
         } else {
@@ -938,6 +963,7 @@ impl Render for Shell {
             .children((!self.model.git_capture_active() && !self.model.workspace_active()).then_some(toolbar))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.workspace_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
+            .child(workspace_tabs)
             .children(self.model.workspace_summary().into_iter().map(|line| div().child(line)))
             .children(self.model.workspace_draft_token().is_some().then(||div().id("workspace-draft-input").track_focus(&self.editor_focus)
                 .tab_index(0).p(px(SPACE_SMALL)).bg(rgb(palette.control))

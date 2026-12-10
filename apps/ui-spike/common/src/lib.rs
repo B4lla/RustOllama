@@ -15,7 +15,7 @@ mod workspace_view;
 mod workspace_draft;
 mod workspace_write;
 mod workspace_conflict;
-pub use workspace_view::{WorkspaceCommand, WorkspaceRequest, WorkspaceCompletion};
+pub use workspace_view::{WorkspaceCommand, WorkspaceRequest, WorkspaceCompletion, WorkspaceTabView};
 pub use git_capture::{GitCaptureCommand, GitCaptureRequest, GitCaptureCompletion, GitCaptureFilter};
 pub use diagnostic_queue::{DiagnosticRequest, DiagnosticCompletion};
 mod editor;
@@ -486,6 +486,13 @@ impl Model {
     pub fn workspace_active(&self) -> bool { self.display.panel == Panel::Explorer && self.workspace_view.active() }
     pub fn workspace_controls(&self) -> Vec<ControlSpec> {
         if self.display.panel == Panel::Explorer { self.workspace_view.controls() } else { Vec::new() }
+    }
+    pub fn workspace_tabs(&self)->Vec<WorkspaceTabView>{
+        if self.workspace_active(){self.workspace_view.tabs()}else{Vec::new()}
+    }
+    pub fn secondary_caption(&self)->String{
+        if self.workspace_active()&&self.workspace_view.pinned_display().is_some(){self.workspace_view.pinned_caption(self.locale())}
+        else{self.text(Text::PinnedPreview).into()}
     }
     pub fn workspace_summary(&self) -> Vec<String> {
         if self.workspace_active() { self.workspace_view.summary(self.locale()) } else { Vec::new() }

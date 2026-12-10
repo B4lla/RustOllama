@@ -40,6 +40,7 @@ pub enum WorkspaceCommand {
     ShowObserved, ShowRecovery, ShowProposed, ReviewConflict(ConflictChoice), ReviewRecovery, ConfirmResolution, CancelResolution,
     ReviewForgetRecovery, ConfirmForgetRecovery, CancelForgetRecovery,
     BrowseFiles, OpenDrafts, ActivateDraft(usize),
+    PinDraft(usize), PinPrevious, PinNext, UnpinDraft,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Location { #[default] Root, Directory(String), File(String) }
@@ -148,6 +149,13 @@ impl WorkspaceRequest {
         WorkspaceCompletion{revision:self.revision,location:self.location,result}
     }
 }
+/// Native tabs are projections, not document handles or permission grants.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkspaceTabView {
+    pub slot:usize, pub name:String, pub active:bool, pub pinned:bool, pub attention:bool,
+    pub select:Option<Action>, pub pin:Option<Action>,
+}
+struct PinnedDraft { path:String, start:usize }
 // Parked values have no pending requests, review or mutation authority.
 struct ParkedDraft {
     path:String,
@@ -173,6 +181,8 @@ pub(crate) struct WorkspaceView {
     payload:Option<Payload>,
     draft:Option<Draft>,
     parked:Vec<ParkedDraft>,
+    pinned:Option<PinnedDraft>,
+    pinned_view:Option<Display>,
     draft_list:bool,
     browse_location:Location,
     observed:Option<Preview>,
@@ -192,7 +202,7 @@ pub(crate) struct WorkspaceView {
 impl Default for WorkspaceView{
     fn default()->Self{
         Self{config:None,active:false,revision:0,location:Location::Root,pending:None,running:None,
-            payload:None,draft:None,parked:Vec::new(),draft_list:false,browse_location:Location::Root,observed:None,recovery:None,extra:None,resolution:None,forget_recovery:false,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
+            payload:None,draft:None,parked:Vec::new(),pinned:None,pinned_view:None,draft_list:false,browse_location:Location::Root,observed:None,recovery:None,extra:None,resolution:None,forget_recovery:false,write_enabled:false,write_review:None,write_running:false,write_status:Status::Idle,receipt:None,failure:None,start:0,view:Display::empty(Panel::Explorer,0)}
     }
 }
 impl Drop for WorkspaceView{
@@ -257,6 +267,44 @@ impl WorkspaceView{
         if self.open_count()==0{(0,false)}else{(self.revision,self.attention_count()>0)}
     }
     fn parked_index(&self,path:&str)->Option<usize>{self.parked.iter().position(|d|d.path==path)}
+    fn pinned_document(&self)->Option<(&PinnedDraft,&ParkedDraft)>{
+        let pin=self.pinned.as_ref()?;
+        Some((pin,self.parked.get(self.parked_index(&pin.path)?)?))
+    }
+    pub(crate) fn pinned_display(&self)->Option<&Display>{if self.active{self.pinned_view.as_ref()}else{None}}
+    pub(crate) fn pinned_caption(&self,locale:Locale)->String{
+        let Some((_,d))=self.pinned_document()else{return String::new();};
+        format!("{} · {} · SHA-256 {}",tr(locale,"Pinned draft (read-only)","Borrador fijado (solo lectura)"),escaped(d.path.as_bytes(),256),d.draft.preview.file.sha256)
+    }
+    pub(crate) fn pin_action(&self,command:WorkspaceCommand)->Option<Action>{self.action(command)}
+    pub(crate) fn tabs(&self)->Vec<WorkspaceTabView>{
+        if !self.active{return Vec::new();}
+        let mut tabs=self.parked.iter().enumerate().map(|(i,d)|WorkspaceTabView{
+            slot:i,name:escaped(d.path.as_bytes(),120),active:false,pinned:self.pinned.as_ref().is_some_and(|p|p.path==d.path),
+            attention:d.needs_attention(),select:self.action(WorkspaceCommand::ActivateDraft(i)),pin:self.action(WorkspaceCommand::PinDraft(i)),
+        }).collect::<Vec<_>>();
+        if let (Location::File(path),Some(d))=(&self.location,&self.draft){
+            tabs.push(WorkspaceTabView{slot:MAX_OPEN_DRAFTS,name:escaped(path.as_bytes(),120),active:true,pinned:false,
+                attention:d.dirty()||self.recovery.is_some()||self.write_status.uncertain(),select:None,pin:None});
+        }
+        tabs.sort_by(|a,b|a.name.cmp(&b.name));tabs
+    }
+    fn rebuild_pin(&mut self){
+        self.pinned_view=if self.active{
+            self.pinned_document().map(|(pin,d)|{
+                let mut page=Display::empty(Panel::Explorer,pin.start);
+                let p=&d.draft.preview;
+                let end=pin.start.saturating_add(PAGE).min(p.spans.len());
+                let rows=(pin.start..end).filter_map(|i|{
+                    let span=p.spans.get(i)?;
+                    let bytes=p.file.text.as_bytes().get(span.start..span.end)?;
+                    Some(Row{index:i,text:format!("{:06}{} · {}",span.line,if span.continuation{"+"}else{" "},escaped(bytes,CHUNK)),
+                        action:None,diff:None,diff_pair:None,terminal:None,chat:None,code:None,fold_action:None})
+                }).collect();
+                page.rows=Arc::new(rows);page.has_more=end<p.spans.len();page
+            })
+        }else{None};
+    }
     fn can_park(&self)->bool{
         if self.draft.is_none(){return true;}
         matches!(&self.location,Location::File(path) if self.parked_index(path).is_none())
@@ -278,6 +326,8 @@ impl WorkspaceView{
     fn activate_parked(&mut self,index:usize)->bool{
         if self.busy()||self.draft.is_some()||index>=self.parked.len(){return false;}
         let parked=self.parked.remove(index);
+        // Never show a stale second view of a document that becomes editable.
+        if self.pinned.as_ref().is_some_and(|p|p.path==parked.path){self.pinned=None;self.pinned_view=None;}
         self.location=Location::File(parked.path);self.payload=Some(Payload::File(parked.base));self.draft=Some(parked.draft);
         self.observed=parked.observed;self.recovery=parked.recovery;self.extra=parked.extra;
         self.write_status=parked.status;self.receipt=parked.receipt;self.start=parked.start;self.failure=None;self.draft_list=false;
@@ -384,6 +434,18 @@ impl WorkspaceView{
                 _=>false,
             };
         }
+        // Tab selection and pin navigation are separate from fixture actions.
+        // Reviews above block all switching; a discard review also freezes tabs.
+        if matches!(command,ActivateDraft(_)|PinDraft(_)|PinPrevious|PinNext|UnpinDraft){
+            if !self.active||self.busy()||self.draft.as_ref().is_some_and(|d|d.discard_review){return false;}
+            return match command{
+                ActivateDraft(index)=>index<self.parked.len()&&self.can_park(),
+                PinDraft(index)=>self.parked.get(index).is_some_and(|d|!self.pinned.as_ref().is_some_and(|p|p.path==d.path)),
+                PinPrevious=>self.pinned_document().is_some_and(|(pin,_)|pin.start>0),
+                PinNext=>self.pinned_document().is_some_and(|(pin,d)|pin.start.saturating_add(PAGE)<d.draft.preview.spans.len()),
+                UnpinDraft=>self.pinned.is_some(),_=>false,
+            };
+        }
         if self.draft_list{
             return match command{
                 Open=>!self.active,Close=>self.active,
@@ -424,7 +486,7 @@ impl WorkspaceView{
             ConfirmForgetRecovery|CancelForgetRecovery=>false,
             BrowseFiles=>self.active&&!self.busy()&&drafting&&self.can_park(),
             OpenDrafts=>self.active&&!self.busy()&&self.open_count()>0&&self.can_park(),
-            ActivateDraft(_)=>false,
+            ActivateDraft(_)|PinDraft(_)|PinPrevious|PinNext|UnpinDraft=>false,
         }
     }
     fn action(&self,command:WorkspaceCommand)->Option<Action>{
@@ -508,6 +570,7 @@ impl WorkspaceView{
             else{self.clear();self.location=Location::Root;}
             self.active=false;self.failure=None;
             self.view=Display::empty(Panel::Explorer,0);
+            self.pinned_view=None;
         }
         let _=self.advance();
     }
@@ -553,7 +616,19 @@ impl WorkspaceView{
                 if !self.park(){return false;}
                 self.draft_list=true;self.clear();self.failure=None;self.location=Location::Root;
             }
-            ActivateDraft(index)=>{if !self.activate_parked(index){return false;}}
+            ActivateDraft(index)=>{
+                // Appending the active document preserves the target's index.
+                if !self.park()||!self.activate_parked(index){return false;}
+            }
+            PinDraft(index)=>{
+                let Some(d)=self.parked.get(index)else{return false;};
+                self.pinned=Some(PinnedDraft{path:d.path.clone(),start:0});
+            }
+            PinPrevious|PinNext=>{
+                let Some(pin)=self.pinned.as_mut()else{return false;};
+                pin.start=if command==PinPrevious{pin.start.saturating_sub(PAGE)}else{pin.start.saturating_add(PAGE)};
+            }
+            UnpinDraft=>self.pinned=None,
             BrowseFiles=>{
                 let Some(location)=destination else{return false;};
                 if !self.park()||!self.enqueue(location){return false;}
@@ -722,6 +797,7 @@ impl WorkspaceView{
             view.rows=Arc::new(rows);view.has_more=end<self.total();
         }
         self.view=view;
+        self.rebuild_pin();
     }
     pub(crate) fn summary(&self,locale:Locale)->Vec<String>{
         if !self.active{return Vec::new();}
@@ -1179,6 +1255,54 @@ mod multi_draft_tests{
         assert!(apply(&mut v,WorkspaceCommand::Parent));finish(&mut v)?;
         begin(&mut v,MAX_OPEN_DRAFTS,"new ")?;
         assert_eq!(v.open_count(),MAX_OPEN_DRAFTS);Ok(())
+    }
+    #[test]
+    fn direct_tabs_switch_without_io_and_stale_controls_fail()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t,2)?;
+        begin(&mut v,0,"A ")?;assert!(apply(&mut v,WorkspaceCommand::BrowseFiles));finish(&mut v)?;
+        begin(&mut v,1,"B ")?;
+        let tabs=v.tabs();assert_eq!(tabs.len(),2);assert!(tabs[0].select.is_some());assert!(tabs[1].active);
+        let old=v.revision;assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(!v.ready());assert!(v.current_preview().is_some_and(|p|p.file.text=="A original 0"));
+        assert!(!v.apply(old,WorkspaceCommand::ActivateDraft(0),Locale::En));
+        assert!(v.tabs()[0].active);assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(v.current_preview().is_some_and(|p|p.file.text=="B original 1"));Ok(())
+    }
+    #[test]
+    fn pinned_document_is_read_only_and_paging_is_independent()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t,2)?;
+        std::fs::write(root.join("00.txt"),"line\n".repeat(120))?;
+        begin(&mut v,0,"A ")?;assert!(apply(&mut v,WorkspaceCommand::BrowseFiles));finish(&mut v)?;
+        begin(&mut v,1,"B ")?;
+        assert!(apply(&mut v,WorkspaceCommand::PinDraft(0)));
+        let p=v.pinned_display().ok_or_else(||io::Error::other("pin"))?;
+        assert_eq!(p.rows.len(),PAGE);assert!(p.rows.iter().all(|r|r.action.is_none()));
+        assert!(p.rows[0].text.contains("A line"));assert!(p.has_more);
+        assert!(apply(&mut v,WorkspaceCommand::PinNext));
+        assert_eq!(v.pinned_display().map(|p|p.start),Some(PAGE));assert_eq!(v.start,0);
+        let token=v.draft_token().ok_or_else(||io::Error::other("active"))?;
+        assert!(v.draft_key(token,Key::Insert("only B "),Locale::En));
+        assert_eq!(v.pinned_display().map(|p|p.start),Some(PAGE));
+        assert!(apply(&mut v,WorkspaceCommand::PinPrevious));
+        assert!(v.pinned_display().is_some_and(|p|p.rows[0].text.contains("A line")));
+        assert!(apply(&mut v,WorkspaceCommand::ActivateDraft(0)));
+        assert!(v.pinned_display().is_none());assert!(v.current_preview().is_some_and(|p|p.file.text.starts_with("A line")));
+        Ok(())
+    }
+    #[test]
+    fn pin_and_tabs_respect_review_and_lifecycle()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,_)=setup(&t,2)?;
+        begin(&mut v,0,"A ")?;assert!(apply(&mut v,WorkspaceCommand::BrowseFiles));finish(&mut v)?;
+        begin(&mut v,1,"B ")?;
+        assert!(apply(&mut v,WorkspaceCommand::PinDraft(0)));
+        assert!(apply(&mut v,WorkspaceCommand::ReviewSave));
+        assert!(!apply(&mut v,WorkspaceCommand::ActivateDraft(0)));assert!(!apply(&mut v,WorkspaceCommand::UnpinDraft));
+        assert!(v.tabs().iter().all(|t|t.select.is_none()&&t.pin.is_none()));
+        assert!(apply(&mut v,WorkspaceCommand::CancelWrite));
+        v.leave();assert!(v.pinned_display().is_none());assert!(v.tabs().is_empty());
+        assert!(apply(&mut v,WorkspaceCommand::Open));assert!(v.pinned_display().is_some());
+        assert!(apply(&mut v,WorkspaceCommand::UnpinDraft));assert!(v.pinned_display().is_none());
+        assert_eq!(v.open_count(),2);Ok(())
     }
     #[test]
     fn browse_and_reopen_parked_files_never_accept_old_review()->io::Result<()>{

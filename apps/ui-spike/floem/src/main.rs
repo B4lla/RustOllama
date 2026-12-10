@@ -1132,10 +1132,12 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     ).style(|s| s.flex_col().width_full());
     let secondary = v_stack((
         label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.heading_for(m.locale())))),
-        label(move || model.with(|m| m.text(Text::PinnedPreview))),
+        label(move || model.with(Model::secondary_caption)),
         h_stack((
             search_button(Text::Previous, |m| m.split_action(SplitCommand::Previous), ui),
             search_button(Text::Next, |m| m.split_action(SplitCommand::Next), ui),
+            search_button(Text::WorkspaceUnpinDraft, |m| if m.workspace_active(){m.split_action(SplitCommand::Close)}else{None}, ui)
+                .style(move |s|if model.with(Model::workspace_active){s}else{s.hide()}),
         )).style(|s| s.column_gap(SPACE_SMALL as f64)),
         label(move || model.with(|m| m.split_display().map_or_else(String::new, |p| p.status_for(m.locale())))),
         scroll(v_stack((sized_stack(ui, true), secondary_rows)).style(|s| s.width_full().row_gap(0.)))
@@ -1193,6 +1195,16 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         .style(move |s|if model.with(Model::workspace_draft_token).is_some(){
             let p=model.with(Model::palette);s.padding(SPACE_SMALL as f64).background(color(p.control)).border(1.).border_color(color(p.border))
         }else{s.hide()});
+    let workspace_tabs=dyn_stack(move ||model.with(Model::workspace_tabs),|tab|tab.clone(),move |tab|{
+        let title=format!("{}{}{}",if tab.pinned{"[P] "}else{""},tab.name,if tab.attention{" *"}else{""});
+        h_stack((
+            button(title).keyboard_navigable().disabled(move ||tab.select.is_none()).action(move ||if let Some(action)=tab.select{ui.dispatch(action);})
+                .style(move |s|model.with(|m|control_surface(s,m.palette(),ControlState::new(tab.select.is_some(),tab.active)))),
+            button(label(move ||model.with(|m|m.text(Text::WorkspacePinDraft)))).keyboard_navigable()
+                .disabled(move ||tab.pin.is_none()).action(move ||if let Some(action)=tab.pin{ui.dispatch(action);})
+                .style(move |s|if tab.pin.is_some(){model.with(|m|control_surface(s,m.palette(),ControlState::new(true,false)))}else{s.hide()}),
+        )).style(|s|s.column_gap(SPACE_SMALL as f64))
+    }).style(|s|s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
     let workspace_summary = dyn_stack(
         move || model.with(Model::workspace_summary), |line| line.clone(),
         |line| label(move || line.clone()),
@@ -1204,6 +1216,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         git_controls,
         git_summary,
         workspace_controls,
+        workspace_tabs,
         workspace_summary,
         workspace_draft_input,
         toolbar.style(move |s| if model.with(|m| m.git_capture_active() || m.workspace_active()) { s.hide() } else { s }),

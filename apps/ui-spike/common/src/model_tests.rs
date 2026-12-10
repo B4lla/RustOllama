@@ -3595,3 +3595,41 @@
         let child=m.fork_window()?;assert!(!child.workspace_view.dirty_state().1);
         Ok(())
     }
+
+
+    #[test]
+    fn workspace_tabs_and_secondary_pane_are_separate_from_fixture_split()->io::Result<()>{
+        let t=tempfile::tempdir()?;let fixture=t.path().join("fixture");let source=t.path().join("source");
+        let control=t.path().join("control");
+        for dir in [&fixture,&source,&control]{fs::create_dir(dir)?;}
+        fs::write(fixture.join("COMPLETE.txt"),"synthetic-fixtures-v1\n")?;
+        fs::write(source.join("a.txt"),"a line\n".repeat(120))?;
+        fs::write(source.join("b.txt"),"b line")?;
+        let mut m=Model::new(fixture)?;m.workspace_view.configure(source,control);
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));
+        let get=|m:&Model,id|m.workspace_controls().into_iter().find(|s|s.id==id)
+            .and_then(|s|s.action).ok_or_else(||invalid("workspace control"));
+        assert!(m.dispatch(get(&m,"workspace-open")?));assert!(m.dispatch(get(&m,"workspace-load")?));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace read"))?;assert!(m.complete_workspace(req.run()));
+        let action=m.presentation_display().rows[0].action.ok_or_else(||invalid("entry"))?;
+        assert!(m.dispatch(action));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace read"))?;assert!(m.complete_workspace(req.run()));
+        assert!(m.dispatch(get(&m,"workspace-begin-draft")?));
+        assert!(m.dispatch(get(&m,"workspace-browse")?));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace read"))?;assert!(m.complete_workspace(req.run()));
+        let action=m.presentation_display().rows[1].action.ok_or_else(||invalid("entry"))?;
+        assert!(m.dispatch(action));
+        let req=m.take_workspace().ok_or_else(||invalid("workspace read"))?;assert!(m.complete_workspace(req.run()));
+        assert!(m.dispatch(get(&m,"workspace-begin-draft")?));
+        let pin=m.workspace_tabs().into_iter().find(|t|!t.active).and_then(|t|t.pin).ok_or_else(||invalid("pin"))?;
+        assert!(m.dispatch(pin));assert!(m.split_display().is_some());assert!(m.layout_plan().split_axis.is_some());
+        assert!(m.secondary_caption().contains("a.txt"));assert!(m.split_axis_action(SplitAxis::Stacked).is_none());
+        let next=m.split_action(SplitCommand::Next).ok_or_else(||invalid("next"))?;
+        assert!(m.dispatch(next));assert_eq!(m.split_display().map(|p|p.start),Some(50));
+        assert!(m.dispatch(Action::Select(Panel::Overview)));assert!(m.split_display().is_none());assert!(m.workspace_tabs().is_empty());
+        assert!(m.dispatch(Action::Select(Panel::Explorer)));assert!(m.dispatch(get(&m,"workspace-open")?));
+        assert!(m.split_display().is_some());assert!(m.workspace_tabs().iter().any(|t|t.pinned));
+        let close=m.split_action(SplitCommand::Close).ok_or_else(||invalid("close pin"))?;
+        assert!(m.dispatch(close));assert!(m.split_display().is_none());assert_eq!(m.workspace_tabs().len(),2);
+        Ok(())
+    }

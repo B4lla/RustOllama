@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 pestañas nativas de borradores reales con selección directa revisionada y panel secundario fijado de solo lectura (paginación independiente, sin duplicar buffer, GPUI/Floem). 4 tests escritos, no ejecutados.
+- [ ] **Residual split real:** segundo editor activo/IME/puntero, identidad durable, permisos y recuperación; validación layout/DPI/teclado de ambos candidatos. ADR-001 abierto.
+
 - [x] F00a/F04 múltiples borradores de workspace por ventana (máximo 8): colección retenida, listado/activación, exploración sin perder borrador, identidad lógica exacta, buffer/history/conflicto/recovery/receipt por documento, revisión invalidada al cambiar, guardas globales cierre/checkpoint, sin expulsión automática. 6 tests escritos, no ejecutados.
 - [ ] **Residual múltiples archivos:** tabs/splits reales simultáneos, identidad OS/alias Windows, persistencia/recovery, permisos y CAS producto, aceptación GPUI/Floem y pruebas. F00a abierto.
 
