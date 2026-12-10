@@ -85,3 +85,6 @@ F14 configuration review inventory and optional preflight written; no real disco
 
 
 F14 A2 capability catalogue written: native human support vs unknown/unsupported/blocked, no automation or measured telemetry. Six tests written, not run. See docs/evidence/f14-claude-capability-policy/closure.md.
+
+
+F14 account authorization pin and strict route dispatcher written; no actual authority, physical terminal, provider calls or product router. Eight account tests written, not run. See docs/evidence/f14-claude-authorization-dispatch/closure.md.

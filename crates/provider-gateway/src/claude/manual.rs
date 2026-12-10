@@ -72,7 +72,8 @@ impl Verified {
     fn check(&self, now: u64) -> Result<(), Error> {
         if self.account.billing != Billing::Subscription { return Err(Error::Billing); }
         if self.account.state != AccountState::Active ||
-            self.account.key.owner != self.account.scope.owner { return Err(Error::Identity); }
+            self.account.key.owner != self.account.scope.owner ||
+            self.account.key.provider.as_str() != "claude" { return Err(Error::Identity); }
         if self.observed_at_ms > now || now >= self.valid_until_ms ||
             now >= self.account.valid_until_ms ||
             self.valid_until_ms > self.account.valid_until_ms { return Err(Error::Expired); }
@@ -344,3 +345,9 @@ pub mod config_review;
 
 /// A2 product policy and release-specific capability catalogue.
 pub mod capability_policy;
+
+/// Claude-specific native account pin and authorization host adapter.
+pub mod authorization;
+
+/// Strict route dispatcher for trusted local Claude requests.
+pub mod dispatch;

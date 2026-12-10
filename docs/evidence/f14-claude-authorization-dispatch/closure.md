@@ -1,0 +1,11 @@
+# F14: account authorization and strict route dispatcher
+
+## Development
+- AccountObservation and immutable Pin bind exact Verified account/scope/target, official native isolated login, account generation, no-extra-charge observation and separate evidence. No credentials or quota inference. Authority adapter is a consumer boundary for F12a central broker (#18), not another broker/vault. NativeLogin/Charge unknown, additional cost, revocation, different account or generation, expired entitlement and clock rollback deny. AuthorizedHost checks current observations before/after inspection and native effects, latches denial, forbids one-step launch, and leaves stop/revoke/reconciliation available independently of expired credentials. Native effects still must enforce atomic entitlement/identity at the actual effect. Post-prepare drift preserves suspended identity receipt; no resume/grant allowed. No real Authority source supplied.
+- Dispatcher::native is the strict composition: Supervisor::durable_terminal + AuthorizedHost + ObservedHost + PreparedHost with mandatory config observer. Only explicitly selected official interactive route and authenticated local human request; separate confirmation, no SDK/headless/API, remote/model/scheduled origin or automatic fallback. One exact opaque ticket, no replay after confirmation, explicit withdrawal, cleanup even when revoked, recovery by privileged worker, account reselection only after release and with new pin/owner using same global journal. Not IPC or production routing; no concrete Platform, Authority, or authenticated UI supplied. Existing lab constructors remain outside this path. Gate also rejects non-Claude provider.
+- Eight integration test functions written for the account boundary; dispatcher contract tests in separate follow-up. No dependencies or SQL. No native CLI, login or provider calls. No shared broker/daemon/Codex/terminal files modified.
+
+## Validation and blockers
+cargo test -p ai-provider-gateway --test claude_authorization
+cargo test -p ai-provider-gateway --test claude_manual
+No tests executed. Account observer, native physical terminal, authenticated UI, persistent global broker grants/revocation, no-cost proof, dependency/build validation and F01/F05/F06/F07/F10b/F12/A2 gates remain open. No account switch or headless fallback.

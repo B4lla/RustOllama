@@ -360,3 +360,13 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 ### F14 capacidades — validación
 
 - [ ] Seis pruebas escritas, no ejecutadas; validar soporte por release y cuenta real autorizada.
+
+
+### F14 autorización/dispatcher — desarrollo
+
+- [x] Pin de cuenta/login/entitlement, adaptador Authority, AuthorizedHost y dispatcher estricto con config review obligatoria.
+- [ ] Fuente nativa autenticada y broker F12a, daemon/UI y backend físico. Pruebas del dispatcher.
+
+### F14 autorización/dispatcher — validación
+
+- [ ] Ocho pruebas de autorización escritas, no ejecutadas; login, coste, aislamiento y revocación real pendientes.
