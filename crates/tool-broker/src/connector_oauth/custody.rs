@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 const MAX_ACCOUNTS: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State { Connected, Expired, Refreshing, Disconnected, Uncertain }
+pub enum State { Connected, Expired, Refreshing, Revoking, Disconnected, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
     pub state: State,
@@ -18,6 +18,7 @@ pub struct View {
 enum SlotState {
     Ready(Token),
     Refreshing { authorization: Hash, generation: u32 },
+    Revoking { batch: Hash },
     Disconnected,
     Uncertain,
 }
@@ -87,6 +88,7 @@ impl Book {
                 if now >= t.expires { State::Expired } else { State::Connected },
                 Some(t.generation), Some(t.expires), Some(t.authorization)),
             SlotState::Refreshing { generation, .. } => (State::Refreshing, Some(*generation), None, None),
+            SlotState::Revoking { .. } => (State::Revoking, None, None, None),
             SlotState::Disconnected => (State::Disconnected, None, None, None),
             SlotState::Uncertain => (State::Uncertain, None, None, None),
         };
@@ -163,10 +165,16 @@ impl Book {
         let k = key(live);
         manager.disconnect(&k).map_err(|_| Error::Denied)?;
         let slot = self.slots.get_mut(&k).ok_or(Error::Stale)?;
+        // Repeated disconnect must not release an outstanding remote fence.
+        if matches!(&slot.state, SlotState::Revoking { .. }) { return Err(Error::Stale); }
         match std::mem::replace(&mut slot.state, SlotState::Disconnected) {
             SlotState::Ready(t) if remote_requested => {
                 match revocation::Batch::new(t, now) {
-                    Ok(batch) => Ok(batch),
+                    Ok(Some(batch)) => {
+                        slot.state = SlotState::Revoking { batch: batch.id() };
+                        Ok(Some(batch))
+                    },
+                    Ok(None) => Ok(None),
                     Err(e) => { slot.state = SlotState::Uncertain; Err(e) }
                 }
             },
@@ -177,9 +185,56 @@ impl Book {
             _ => Ok(None),
         }
     }
-    /// Revocation may only use the exact retired binding. No use of an old
-    /// credential after reconnect or manifest/policy/account epoch change.
-    pub fn retired(&mut self, b: &Binding, now: u64) -> bool {
-        self.observe(now).is_ok() && self.slot(b).is_ok_and(|s| matches!(&s.state, SlotState::Disconnected))
+    /// Revocation is fenced to an exact outstanding batch. Use this in the
+    /// trusted transport current callback, along with live host authority.
+    /// A disconnected account without a pending batch is not eligible.
+    pub fn revocation_live(&mut self, b: &Binding, batch: Hash, now: u64) -> bool {
+        self.observe(now).is_ok() && self.slot(b).is_ok_and(|s|
+            matches!(&s.state, SlotState::Revoking { batch: id } if *id == batch))
+    }
+    /// Only a terminal batch can settle the reconnect fence. Any missing
+    /// acknowledgement leaves uncertainty; no automatic reconnect or replay.
+    pub fn finish_revocation(&mut self, live: &Binding, batch: &revocation::Batch,
+        now: u64) -> Result<State, Error> {
+        self.observe(now)?;
+        if batch.binding() != live || !batch.settled() { return Err(Error::Stale); }
+        let slot = self.slot(live)?;
+        if !matches!(&slot.state, SlotState::Revoking { batch: id } if *id == batch.id()) {
+            return Err(Error::Stale);
+        }
+        let (next, state) = if batch.acknowledged() {
+            (SlotState::Disconnected, State::Disconnected)
+        } else { (SlotState::Uncertain, State::Uncertain) };
+        self.slots.get_mut(&key(live)).ok_or(Error::Stale)?.state = next;
+        Ok(state)
+    }
+    /// Lost batch after dispatch: host explicitly closes the exact fence
+    /// into uncertainty. Never treat loss as remote acknowledgement.
+    pub fn lose_revocation(&mut self, live: &Binding, batch: Hash, now: u64,
+        host_authorized: bool) -> Result<(), Error> {
+        if !host_authorized { return Err(Error::Denied); }
+        if !self.revocation_live(live, batch, now) { return Err(Error::Stale); }
+        self.slots.get_mut(&key(live)).ok_or(Error::Stale)?.state = SlotState::Uncertain;
+        Ok(())
+    }
+    /// Explicit host hook before update/rollback/removal or permission drift.
+    /// Removes all affected local tokens, pending operations and exposures.
+    /// Host must call even when a manifest is replaced by the same digest.
+    pub fn invalidate_connector(&mut self, manager: &mut ConnectorManager, connector: &str,
+        now: u64, host_authorized: bool) -> Result<usize, Error> {
+        self.observe(now)?;
+        if !host_authorized || manager.scope() != &self.scope || !super::catalog::part(connector) {
+            return Err(Error::Denied);
+        }
+        let ids = std::collections::BTreeSet::from([connector.to_owned()]);
+        manager.invalidate_connectors(&ids).map_err(|_| Error::Denied)?;
+        let mut count = 0;
+        for (k, slot) in &mut self.slots {
+            if k.connector == connector && !matches!(&slot.state, SlotState::Disconnected | SlotState::Uncertain) {
+                slot.state = SlotState::Uncertain;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 }

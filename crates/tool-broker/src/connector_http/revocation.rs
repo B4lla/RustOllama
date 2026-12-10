@@ -30,9 +30,9 @@ pub fn plan_post<'a>(remote: &RemotePolicy, attempt: &'a Attempt, retired: &Bind
 /// remains retired. Host must serialize new login with remote revocation.
 pub async fn send<C: Future<Output=()>>(remote: &RemotePolicy, attempt: Attempt,
     retired: &Binding, answers: &[IpAddr], selected: Ipv4Addr, policy: &Policy, approval: Approval,
-    mut current: impl FnMut() -> Option<u64>, cancel: C) -> Receipt {
+    mut current: impl FnMut(Hash) -> Option<u64>, cancel: C) -> Receipt {
     let outcome = async {
-        let Some(now) = current() else { return Outcome::NotSent; };
+        let Some(now) = current(attempt.batch_id()) else { return Outcome::NotSent; };
         let Ok(post) = plan_post(remote, &attempt, retired, now, answers, selected) else { return Outcome::NotSent; };
         if authorize(post.request(), policy, approval, now).is_err() || digest(attempt.body()) != post.body {
             return Outcome::NotSent;
@@ -42,7 +42,7 @@ pub async fn send<C: Future<Output=()>>(remote: &RemotePolicy, attempt: Attempt,
             .no_gzip().no_brotli().no_deflate().no_zstd()
             .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
             .resolve(post.hop.target().domain(), post.hop.peer()).build() else { return Outcome::NotSent; };
-        let Some(now2) = current() else { return Outcome::NotSent; };
+        let Some(now2) = current(attempt.batch_id()) else { return Outcome::NotSent; };
         if now2 < now || attempt.check(retired, now2).is_err() { return Outcome::NotSent; }
         let request = client.post(post.endpoint()).header("Accept-Encoding","identity")
             .header("Content-Type","application/x-www-form-urlencoded").body(attempt.body().to_vec());
@@ -52,7 +52,7 @@ pub async fn send<C: Future<Output=()>>(remote: &RemotePolicy, attempt: Attempt,
         if post.hop.check_peer(peer).is_err() || response.url().as_str()!=post.endpoint() {
             return Outcome::Unknown;
         }
-        let Some(now3)=current() else { return Outcome::Unknown; };
+        let Some(now3)=current(attempt.batch_id()) else { return Outcome::Unknown; };
         if now3 < now2 || attempt.check(retired, now3).is_err() { return Outcome::Unknown; }
         // RFC 7009 ignores the response body. Do not buffer or parse it.
         if response.status()==reqwest::StatusCode::OK { Outcome::Acknowledged } else { Outcome::Unknown }

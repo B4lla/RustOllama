@@ -1,7 +1,7 @@
 //! Restricted OAuth authorization-code flow for a native public client.
 //! No browser launch, listener, token persistence, DCR or automatic fallback.
 //! Metadata must be independently acquired/verified by the trusted host.
-use crate::{Scope,Request,Action,Policy,Decision,Approval,marketplace_catalog::{self,Entry,Channel}};
+use crate::{Scope,Request,Action,Policy,Decision,Approval,marketplace_catalog::{self as catalog,Entry,Channel}};
 use sha2::{Digest,Sha256};
 use serde::Deserialize;
 use std::collections::{BTreeMap,BTreeSet};

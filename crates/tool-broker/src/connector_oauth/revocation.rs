@@ -23,9 +23,10 @@ pub struct Batch {
 }
 /// Linear, intentionally not Debug/Clone/Serialize. Only restricted HTTP
 /// adapter can inspect body or create a correlated transport receipt.
-pub struct Attempt { binding: Binding, endpoint: String, #[cfg_attr(not(any(feature="mcp-http-lab",test)),allow(dead_code))] body: String, request: Request, issued: u64, expires: u64, kind: Kind }
+pub struct Attempt { binding: Binding, batch: Hash, endpoint: String, #[cfg_attr(not(any(feature="mcp-http-lab",test)),allow(dead_code))] body: String, request: Request, issued: u64, expires: u64, kind: Kind }
 pub struct Receipt { request: Hash, kind: Kind, outcome: Outcome }
 impl Attempt {
+    pub fn batch_id(&self) -> Hash { self.batch }
     pub fn endpoint(&self) -> &str { &self.endpoint }
     pub fn request(&self) -> &Request { &self.request }
     pub fn kind(&self) -> Kind { self.kind }
@@ -50,6 +51,7 @@ impl Batch {
         if now < token.issued { return Err(Error::Stale); }
         let expires = now.checked_add(WINDOW).ok_or(Error::Capacity)?;
         let mut nonce = [0; 32]; getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
+        if nonce == [0; 32] { return Err(Error::Random); }
         let metadata = token.metadata.digest();
         let mut items = Vec::new();
         // Revoke refresh first, then access independently. An HTTP 200 on
@@ -60,6 +62,15 @@ impl Batch {
         items.push(Item { kind: Kind::Access, secret: Some(token.access), outcome: Outcome::Pending });
         Ok(Some(Self { binding: token.binding, endpoint, client_id: token.metadata.client_id,
             metadata, authorization: token.authorization, nonce, issued: now, expires, last: now, items, pending: None }))
+    }
+    pub fn id(&self) -> Hash { self.nonce }
+    pub(super) fn binding(&self) -> &Binding { &self.binding }
+    pub(super) fn settled(&self) -> bool {
+        self.pending.is_none() && self.items.iter().all(|i|
+            matches!(i.outcome, Outcome::Acknowledged | Outcome::NotSent | Outcome::Unknown))
+    }
+    pub(super) fn acknowledged(&self) -> bool {
+        self.settled() && self.items.iter().all(|i| i.outcome == Outcome::Acknowledged)
     }
     pub fn endpoint(&self) -> &str { &self.endpoint }
     pub fn statuses(&self) -> Vec<Status> {
@@ -95,7 +106,7 @@ impl Batch {
         let body = form(&[("token", &secret), ("token_type_hint", kind.hint()), ("client_id", &self.client_id)]);
         self.items[index].outcome = Outcome::InFlight;
         self.pending = Some((index, request.fingerprint)); self.last = now;
-        Ok(Attempt { binding: self.binding.clone(), endpoint: self.endpoint.clone(), body, request,
+        Ok(Attempt { binding: self.binding.clone(), batch: self.nonce, endpoint: self.endpoint.clone(), body, request,
             issued: now, expires: self.expires, kind })
     }
     /// Only exact restricted-adapter receipt settles the outstanding step.

@@ -245,8 +245,8 @@ fn custody_disconnect_retires_epoch_and_invalidates_tools(){
     let schema=snap.candidates(&target,11).unwrap()[0].schema_hash;
     snap.publish(&mut manager,&target,&[d::ReviewedTool{name:"a".into(),schema_hash:schema,action:Action::Read}],snap.digest(),12,true).unwrap();
     let batch=book.disconnect(&mut manager,&b,13,true,true).unwrap().unwrap();
-    assert_eq!(book.view(&b,14).unwrap().state,State::Disconnected);
-    assert!(book.retired(&b,14));assert!(book.token(&manager,&b,&target.endpoint,auth,14).is_err());
+    assert_eq!(book.view(&b,14).unwrap().state,State::Revoking);
+    assert!(book.revocation_live(&b,batch.id(),14));assert!(book.token(&manager,&b,&target.endpoint,auth,14).is_err());
     assert!(manager.exposed(&target.binding,false,14).is_err());
     assert_eq!(batch.statuses().len(),2);
     assert!(book.admit(&mut manager,&b,revocable_token(&s,true,false),15,true,false).is_err());
@@ -256,8 +256,8 @@ fn unsupported_revocation_never_prevents_local_disconnect(){
     let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=o::custody::Book::new(s.clone()).unwrap();
     book.admit(&mut manager,&b,revocable_token(&s,false,false),6,true,false).unwrap();
     assert!(book.disconnect(&mut manager,&b,7,true,true).unwrap().is_none());
-    assert!(book.retired(&b,8));
-    assert!(!book.retired(&b,7)); // monotonic clock
+    assert_eq!(book.view(&b,8).unwrap().state,o::custody::State::Disconnected);
+    assert!(book.view(&b,7).is_err()); // monotonic clock
 }
 #[test]
 fn custody_refresh_exact_generation_and_disconnect_fence(){
@@ -311,6 +311,47 @@ async fn revocation_transport_wrong_peer_approval_is_not_sent(){
     let dns=h::plan_dns(&remote,&attempt,&b,9).unwrap();
     assert_ne!(post.request().fingerprint,dns.request().fingerprint);
     let p=ask(post.request());let a=p.approve(post.request(),9,100).unwrap();drop(post);
-    let receipt=h::send(&remote,attempt,&b,&answers,other,&p,a,||Some(10),std::future::pending()).await;
+    let receipt=h::send(&remote,attempt,&b,&answers,other,&p,a,|id|book.revocation_live(&b,id,10).then_some(10),std::future::pending()).await;
     batch.finish(receipt,10).unwrap();assert_eq!(batch.statuses()[0].outcome,o::revocation::Outcome::NotSent);
+}
+
+#[test]
+fn outstanding_revocation_fences_reconnect_and_lost_batch(){
+    use o::custody::{Book,State};
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=Book::new(s.clone()).unwrap();
+    book.admit(&mut manager,&b,revocable_token(&s,true,false),6,true,false).unwrap();
+    let mut batch=book.disconnect(&mut manager,&b,7,true,true).unwrap().unwrap();
+    let id=batch.id();
+    assert!(book.revocation_live(&b,id,8));
+    assert!(!book.revocation_live(&b,[0;32],8));
+    assert!(book.disconnect(&mut manager,&b,8,true,false).is_err());
+    assert!(book.finish_revocation(&b,&batch,8).is_err());
+    assert!(book.lose_revocation(&b,id,8,false).is_err());
+    batch.abandon(9).unwrap();
+    assert_eq!(book.finish_revocation(&b,&batch,9).unwrap(),State::Uncertain);
+    assert!(!book.revocation_live(&b,id,10));
+    assert!(book.finish_revocation(&b,&batch,10).is_err());
+}
+#[test]
+fn connector_invalidation_cancels_pending_remote_fence_and_local_token(){
+    use o::custody::{Book,State};
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=Book::new(s.clone()).unwrap();
+    book.admit(&mut manager,&b,revocable_token(&s,true,false),6,true,false).unwrap();
+    let batch=book.disconnect(&mut manager,&b,7,true,true).unwrap().unwrap();
+    assert_eq!(book.invalidate_connector(&mut manager,"example",8,true).unwrap(),1);
+    assert!(!book.revocation_live(&b,batch.id(),9));
+    assert_eq!(book.view(&b,9).unwrap().state,State::Uncertain);
+    assert_eq!(book.invalidate_connector(&mut manager,"example",10,true).unwrap(),0);
+    assert!(book.lose_revocation(&b,batch.id(),11,true).is_err());
+}
+#[test]
+fn lost_batch_transitions_once_to_uncertain(){
+    let (mut manager,_)=manager();let s=scope();let b=bind(&s);let mut book=o::custody::Book::new(s.clone()).unwrap();
+    book.admit(&mut manager,&b,revocable_token(&s,true,false),6,true,false).unwrap();
+    let batch=book.disconnect(&mut manager,&b,7,true,true).unwrap().unwrap();
+    let id=batch.id();drop(batch);
+    assert!(book.lose_revocation(&b,[0;32],8,true).is_err());
+    book.lose_revocation(&b,id,8,true).unwrap();
+    assert_eq!(book.view(&b,9).unwrap().state,o::custody::State::Uncertain);
+    assert!(book.lose_revocation(&b,id,9,true).is_err());
 }

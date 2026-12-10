@@ -11,3 +11,7 @@ cargo test --locked -p ai-tool-broker connector_oauth::revocation
 cargo test --locked -p ai-tool-broker --test marketplace_connections --features mcp-http-lab,oauth-loopback-lab
 cargo clippy --locked -p ai-tool-broker --all-targets --features mcp-http-lab,oauth-loopback-lab -- -D warnings
 ```
+
+## Fence remoto y cambios de instalación
+
+Estado Revoking con identidad aleatoria de batch; callback HTTP recibe esa identidad. Desconexión repetida, nueva admisión o cierre prematuro no liberan el fence. Un batch terminal con todos los ACK vuelve a Disconnected; cualquier falta de ACK o pérdida exacta produce Uncertain, requiere reconciliación host antes de nueva cuenta/epoch. Hook explícito de invalidación por conector antes de update/rollback/remove y cambios de permisos, incluso si digest se mantiene. No integración automática con journal/manager, ni persistencia del fence tras reinicio; sigue siendo contrato principal-local. Tres pruebas adicionales escritas (10 acumuladas), no ejecutadas. Corregido alias preexistente `catalog` en OAuth.
