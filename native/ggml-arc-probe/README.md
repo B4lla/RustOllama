@@ -98,3 +98,10 @@ y usa sha2 ya existente. Revisar lockfile antes de --locked.
 
 Las referencias de master son para revisión de API, no versiones fijadas
 ni autorización para compilar master.
+
+
+El lanzador comparte el control de procesos con `ov-probe`: en Unix
+rechaza ejecutables con permiso de escritura para grupo u otros, limita
+ambos streams y espera al hijo directo antes de publicar AGP1. Se ha
+repetido inventario y matmul con CPU real en Linux; no hay resultado físico
+para Arc/Vulkan/SYCL, ni se ha probado el cargador Windows en un equipo Intel.

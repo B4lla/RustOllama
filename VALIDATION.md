@@ -68,3 +68,10 @@ fue rechazado sin generación. La primera corrida real detectó un mapa
 preliminar duplicado por auto-fit; el perfil revisado lo desactiva para que
 la traza comprobada sea la carga efectiva. No extrapolar a dos equipos
 físicos ni a Arc, SYCL, Vulkan o NPU.
+
+
+## F22 — lanzadores Arc/OpenVINO con límite de laboratorio
+
+- Rust 1.85.1, Linux: `cargo test --locked -p ai-runtime -p ai-runtime-llamacpp --all-features` (169 aprobadas); Clippy estricto y build de los binarios de ambos paquetes aprobados.
+- Los nuevos tests del CLI simulan capturas para probar ID exacto, build obsoleto, falso éxito con CPU, salida numérica errónea, error del helper, streams acotados y timeout con hijo directo terminado. No simulan soporte físico.
+- Probes nativos reales, Linux CPU: `arc-probe` (llama.cpp `1579b02`) aceptó inventario y matmul, `ov-probe` (OpenVINO 2025.4.0) aceptó inventario y ReLU. El SDK de este host sólo enumeró CPU; `graph-compare NPU` falló sin publicar resultado. No hay ejecución en Arc/Vulkan/SYCL ni NPU.

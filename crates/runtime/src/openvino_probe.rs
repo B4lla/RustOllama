@@ -46,7 +46,8 @@ impl Run{
 }
 #[derive(Debug,Clone,PartialEq)]
 pub enum Capture{Inventory(Inventory),Run(Run)}
-fn family(id:&str)->Result<Family,Error>{
+/// Classifies an exact OVP1 device ID; composite selectors are invalid.
+pub fn device_family(id:&str)->Result<Family,Error>{
     for (prefix,kind) in [("CPU",Family::Cpu),("GPU",Family::Gpu),("NPU",Family::Npu)]{
         if id==prefix{return Ok(kind);}
         if let Some(s)=id.strip_prefix(prefix).and_then(|s|s.strip_prefix('.')){
@@ -115,7 +116,7 @@ pub fn parse(raw:&[u8])->Result<Capture,Error>{
             if devices.len()>=MAX_DEVICES{return Err(Error::Limit);}
             let f=fields(l,3)?;
             if f[0]!="D"{return Err(Error::Framing);}
-            let kind=family(f[1])?;
+            let kind=device_family(f[1])?;
             if !seen.insert(f[1]){return Err(Error::Duplicate);}
             devices.push(Device{id:f[1].to_owned(),family:kind,reported_name:if f[2]=="-"{None}else{Some(hex_text(f[2])?)}});
         }
@@ -124,7 +125,7 @@ pub fn parse(raw:&[u8])->Result<Capture,Error>{
     let kind=match h[1]{"graph"=>Kind::Graph,"ir"=>Kind::Ir,_=>return Err(Error::Version)};
     let s=fields(lines.next().ok_or(Error::Framing)?,6)?;
     if s[0]!="S"{return Err(Error::Framing);}
-    let family=family(s[1])?;
+    let family=device_family(s[1])?;
     let (input_shape,_)=shape(s[2])?;
     let (output_shape,n)=shape(s[3])?;
     if kind==Kind::Graph&&(input_shape!=[1,16]||output_shape!=[1,16]){return Err(Error::Shape);}

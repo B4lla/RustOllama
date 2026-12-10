@@ -4,8 +4,8 @@ Helper C++17 independiente de Cargo, sin instalación ni descarga automática.
 Usar sólo en host de pruebas aislado, SDK y DLL revisados, directorio privado,
 límites OS y operador con control de parada. No ejecutar modelos no confiables.
 La versión exacta, hashes, licencias y compatibilidad del driver (D178) siguen
-pendientes. La fuente utiliza la familia API 2025 documentada, no una release
-verificada. No se configura caché ni se instala servicio.
+pendientes. El SDK 2025.4.0 se ejecutó en CPU; eso no fija el SDK/driver
+para Windows o NPU. No se configura caché ni se instala servicio.
 
 ## Windows (PowerShell)
 
@@ -61,6 +61,37 @@ modelo/probe/captura deben verificarse fuera del lector. No confundir
 coincidencia sintética con calidad de tarea ni compilación sin caché configurada
 con caché fría verificada. Sin datos de usuario ni paths en protocolo.
 
+## Lanzador Rust (Windows PowerShell)
+
+Tras compilar el helper, usar un directorio ya privado por ACL. El lanzador
+comprueba atributos básicos, **no** la ACL ni el origen de las DLL; no usar
+rutas modificables por terceros. Guardar el hash y el identificador de build
+del SDK tras revisar los binarios. Si el primer inventario manual de arriba
+es del SDK ya revisado, `ov-capture` permite leer el campo `runtime_build`;
+introducir su valor completo, no sólo `2025.4.0`.
+
+```powershell
+cargo build --locked -p ai-runtime --features native-probe-lab --bin ov-probe
+$hash = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
+$lab = 'C:\RustAILab\private'
+$build = '<runtime_build exacto del SDK revisado>'
+$runner = '.\target\debug\ov-probe.exe'
+& $runner $probe $hash $lab $build 60 inventory
+& $runner $probe $hash $lab $build 60 graph CPU
+# Sustituir NPU por el ID exacto devuelto; omitir si no figura.
+& $runner $probe $hash $lab $build 60 graph-compare NPU
+```
+
+`graph-compare` acepta un ID GPU/NPU exacto como candidato, nunca CPU.
+Ejecuta CPU y candidato consecutivamente, con timeout por proceso (hasta dos
+procesos en serie), y comprueba el resultado de las seis inferencias por
+dispositivo. La línea `OVG1` contiene ambas medianas sin warmup y sólo se emite
+si todo pasa. No mide calidad de un modelo auxiliar, consumo o RAM compartida.
+En `graph` e `inventory`, la salida sigue siendo OVP1. En Unix se exige modo
+0700 o más restrictivo para el directorio, y ejecutable que no puedan escribir
+grupo u otros. No se muestran logs nativos; si el inventario no lista NPU, no
+se inicia una carga en otro dispositivo para sustituirla.
+
 ## Referencias oficiales consultadas
 
 - https://docs.openvino.ai/2025/api/c_cpp_api/classov_1_1_core.html
@@ -69,5 +100,5 @@ con caché fría verificada. Sin datos de usuario ni paths en protocolo.
 - https://docs.openvino.ai/2025/openvino-workflow/running-inference.html
 - https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html
 
-No SDK instalado ni compilación o ejecución realizada. F18/F21 y requisitos
-de identidad, supervisor, memoria, caché y modelos auxiliares permanecen abiertos.
+F18/F21 y requisitos de identidad física, supervisor de producto, memoria,
+caché y modelos auxiliares permanecen abiertos.

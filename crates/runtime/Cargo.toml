@@ -6,11 +6,20 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+native-probe-lab = ["dep:tokio"]
+
 [dependencies]
 serde.workspace = true
 sha2.workspace = true
 fs2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, optional = true }
+
+[[bin]]
+name = "ov-probe"
+path = "src/bin/ov-probe.rs"
+required-features = ["native-probe-lab"]
 
 [lints]
 workspace = true

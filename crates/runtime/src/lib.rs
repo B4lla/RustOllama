@@ -154,3 +154,7 @@ mod tests {
         assert!(validate_prompt("a\0b").is_err());
     }
 }
+
+#[cfg(feature = "native-probe-lab")]
+#[doc(hidden)]
+pub mod native_probe;
