@@ -7,7 +7,7 @@ use sha2::{Digest,Sha256};
 use sqlx::{Connection,SqliteConnection,Transaction,Sqlite};
 use std::{collections::{BTreeMap,BTreeSet},ops::Range};
 
-pub const CONTRACT_VERSION:u16=2;
+pub const CONTRACT_VERSION:u16=3;
 const SCHEMA:&str=include_str!("fts_schema.sql");
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Invalid,Denied,Stale,Capacity,Cancelled,Sql,Integrity,Unsupported,Retrieval(retrieval::Error) }
@@ -93,10 +93,14 @@ impl CombinedSelection{
     pub fn redundant(&self)->usize{self.redundant}
     pub fn revision(&self)->u64{self.text.revision}
 }
+#[cfg(feature="embedding-lab")]
+mod embeddings;
+#[cfg(feature="embedding-lab")]
+pub use embeddings::{Candidate,Missing,Write,SemanticSelection,HybridSelection,HybridHit};
 pub struct IndexDb{conn:SqliteConnection,scope:Scope,limits:Limits,binding:Hash}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
 fn binding(scope:&Scope,l:Limits)->Hash{
-    let mut h=Sha256::new();field(&mut h,b"f09-fts5-v2");
+    let mut h=Sha256::new();field(&mut h,b"f09-fts5-v3");
     for id in [scope.owner.as_str(),scope.workspace.as_str(),scope.project.as_ref().map_or("",|p|p.as_str()),scope.conversation.as_str()]{field(&mut h,id.as_bytes());}
     for n in [l.source_bytes,l.index_bytes,l.chunk_bytes,l.chunk_lines,l.sources,l.chunks]{h.update((n as u64).to_le_bytes());}
     h.finalize().into()
@@ -112,7 +116,7 @@ fn grant(scope:&Scope,g:&Grant<'_>)->Result<()>{
 async fn revision(tx:&mut Tx<'_>,binding:Hash)->Result<u64>{
     let row:Option<(i64,Vec<u8>,i64)>=sqlx::query_as("SELECT version,binding,revision FROM f09_meta WHERE id=1").fetch_optional(&mut **tx).await?;
     let (version,b,r)=row.ok_or(Error::Integrity)?;
-    if version!=2{return Err(Error::Unsupported);}
+    if version!=3{return Err(Error::Unsupported);}
     if hash(b)?!=binding{return Err(Error::Denied);}
     u64::try_from(r).map_err(|_|Error::Integrity)
 }
@@ -138,6 +142,7 @@ async fn get(tx:&mut Tx<'_>,label:&Label)->Result<Option<(Reference,usize,i64)>>
         .bind(label.as_str()).fetch_optional(&mut **tx).await?.map(decode).transpose()
 }
 async fn erase(tx:&mut Tx<'_>,label:&Label)->Result<()>{
+    sqlx::query("DELETE FROM f09_embedding WHERE chunk_id IN (SELECT id FROM f09_chunk WHERE label=?)").bind(label.as_str()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM f09_symbol WHERE label=?").bind(label.as_str()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM f09_syntax WHERE label=?").bind(label.as_str()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM f09_fts WHERE rowid IN (SELECT id FROM f09_chunk WHERE label=?)").bind(label.as_str()).execute(&mut **tx).await?;
@@ -161,7 +166,7 @@ impl IndexDb{
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").fetch_one(&mut *tx).await?;
         if n!=0{return Err(Error::Invalid);}
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO f09_meta(id,version,binding,revision) VALUES(1,2,?,0)").bind(b.as_slice()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO f09_meta(id,version,binding,revision) VALUES(1,3,?,0)").bind(b.as_slice()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(Self{conn,scope,limits,binding:b})
     }
@@ -484,7 +489,8 @@ impl IndexDb{
         let mut tx=self.conn.begin().await?;expect_revision(&mut tx,self.binding,expected).await?;
         let bad:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM f09_chunk c LEFT JOIN f09_fts f ON f.rowid=c.id WHERE f.rowid IS NULL)+(SELECT count(*) FROM f09_fts f LEFT JOIN f09_chunk c ON c.id=f.rowid WHERE c.id IS NULL)+(SELECT count(*) FROM f09_chunk c LEFT JOIN f09_source s ON s.label=c.label WHERE s.label IS NULL OR c.end_byte>s.bytes)").fetch_one(&mut *tx).await?;
         let syntax_bad:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM f09_syntax y LEFT JOIN f09_source s ON s.label=y.label WHERE s.label IS NULL)+(SELECT count(*) FROM f09_symbol y LEFT JOIN f09_syntax t ON t.label=y.label LEFT JOIN f09_source s ON s.label=y.label WHERE t.label IS NULL OR s.label IS NULL OR y.end_byte>s.bytes)").fetch_one(&mut *tx).await?;
-        if bad!=0||syntax_bad!=0{return Err(Error::Integrity);}
+        let vector_bad:i64=sqlx::query_scalar("SELECT count(*) FROM f09_embedding e LEFT JOIN f09_chunk c ON e.chunk_id=c.id WHERE c.id IS NULL OR e.chunk_hash<>c.hash OR length(e.vector)<>e.dimensions*4").fetch_one(&mut *tx).await?;
+        if bad!=0||syntax_bad!=0||vector_bad!=0{return Err(Error::Integrity);}
         sqlx::query("INSERT INTO f09_fts(f09_fts) VALUES('integrity-check')").execute(&mut *tx).await?;
         tx.commit().await?;Ok(())
     }

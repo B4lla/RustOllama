@@ -42,3 +42,7 @@ Siete pruebas nuevas escritas, no ejecutadas; caché dedicada esquema 2, v1 requ
 ## F09 watcher nativo y chunks AST
 
 Siete pruebas nuevas escritas, no ejecutadas. Feature `watcher-lab` con notify candidato; no smoke nativo ni escaneo real autorizado. Fragmentación AST integrada sin cambio de esquema. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+## F09 embeddings lazy y recuperación híbrida
+
+Seis pruebas nuevas escritas, no ejecutadas. Caché esquema 3; v1/v2 requieren reconstrucción explícita. Sin nuevas dependencias. Sin productor local efectivo ni calidad/compatibilidad medida. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.

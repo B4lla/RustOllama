@@ -613,3 +613,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F09 watcher nativo candidato
 
 - notify 8.2.0 opt-in: revisar lockfile/licencias/advisories, backend Windows/Linux, raíces y ACL, límites físicos y estrategia de debounce/rescan antes de activar. Hints conservadores no sustituyen lectura autenticada ni prueba de cobertura. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+### F09 embeddings locales candidatos
+
+- D71: recepción lazy de vectores desde productor local autorizado, sin elegir modelo; norma, binding de modelo/configuración/dimensión, coseno exacto y RRF candidato. Definir modelo, pooling/prefijos, tokenizer, backend probado, privacidad/cifrado, calidad y coste antes de activar; ANN/rerank sólo si benchmark justifica. No asumir NPU ni inferencia efectiva. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.

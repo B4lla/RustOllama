@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 watcher-lab = ["dep:notify"]
 syntax-lab = ["dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python", "dep:tree-sitter-javascript", "dep:tree-sitter-typescript"]
+embedding-lab = ["fts-lab"]
 fts-lab = ["dep:sqlx"]
 image-lab = ["dep:image"]
 document-lab = ["dep:ai-terminal", "dep:ai-tool-broker"]

@@ -10,6 +10,8 @@ pub mod retrieval;
 pub mod text_attachments;
 pub mod document_attachments;
 pub mod index_reconcile;
+#[cfg(feature = "embedding-lab")]
+pub mod embedding_vectors;
 #[cfg(feature = "watcher-lab")]
 pub mod native_watcher;
 #[cfg(feature = "syntax-lab")]

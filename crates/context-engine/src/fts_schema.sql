@@ -1,6 +1,6 @@
 CREATE TABLE f09_meta(
     id INTEGER PRIMARY KEY CHECK(id=1),
-    version INTEGER NOT NULL CHECK(version=2),
+    version INTEGER NOT NULL CHECK(version=3),
     binding BLOB NOT NULL CHECK(length(binding)=32),
     revision INTEGER NOT NULL CHECK(revision>=0)
 ) STRICT;
@@ -46,3 +46,12 @@ CREATE TABLE f09_symbol(
 ) STRICT;
 CREATE INDEX f09_symbol_name ON f09_symbol(label,name);
 CREATE INDEX f09_source_original ON f09_source(original_label,original_hash);
+CREATE TABLE f09_embedding(
+    chunk_id INTEGER NOT NULL REFERENCES f09_chunk(id),
+    model BLOB NOT NULL CHECK(length(model)=32),
+    configuration BLOB NOT NULL CHECK(length(configuration)=32),
+    dimensions INTEGER NOT NULL CHECK(dimensions BETWEEN 1 AND 4096),
+    chunk_hash BLOB NOT NULL CHECK(length(chunk_hash)=32),
+    vector BLOB NOT NULL CHECK(length(vector)=dimensions*4),
+    PRIMARY KEY(chunk_id,model,configuration,dimensions)
+) STRICT;
