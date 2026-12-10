@@ -53,3 +53,11 @@ El incremento 0.0.51 se entregó inicialmente con las comprobaciones de ejecuci�
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`. El alcance de 0.0.51 se documenta en ADR-053.
+
+## F08a: revisión offline de Git
+
+Rust 1.85.1 en Linux, sobre la base F00 con lockfile: 25 tests del
+crate (13 de revisión más 12 del lector base), build, Clippy estricto y
+fmt del workspace. También se decodificó un índice y un hunk generados
+por Git en un fixture temporal. No se habilita ejecución de Git,
+mutación, PR, worktrees, captura autenticada ni UI.

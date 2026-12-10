@@ -50,3 +50,22 @@ git diff --no-ext-diff --no-textconv --find-renames --name-status -z "$base" HEA
 El conteo `branch.ab` se refiere al upstream local conocido por Git; no afirma sincronización de un remoto. El parser admite conteos no disponibles, y no confunde conflicto con modificación ordinaria. Un diff vacío es válido, pero status sin cabeceras no. Numstat binario es un estado explícito sin números de líneas. No se combinan capturas ni se deduce una revisión atómica. No se admiten listados de directorio colapsados (por eso `--untracked-files=all`); no pedir `--ignored` en el contrato de prueba. No se implementa diff unificado, ni se abre contenido de archivos, ni se modifica índice/HEAD.
 
 Ver ADR-009 y decisiones pendientes antes de implementar ejecución, revisión de hunks, locks, worktrees, rollback, stage, commit o integración con proveedores.
+
+## F08a: revisión correlacionada, índice y hunks
+
+`review::correlate` une name-status y numstat de la misma comparación por bytes exactos y dirección de rename/copy. Rechaza duplicados, filas faltantes y extras. `local_review` conserva staged y working por separado, identifica untracked/conflicts y comprueba status antes/después; igualdad observada no prueba revisión de contenido, identidad del repo, consistencia atómica ni autorización. No usar para mutaciones. El host debe suministrar capturas completas exitosas de la misma comparación/config; no combina automáticamente los diffs con los status por path ni demuestra que provengan del mismo repo.
+
+`parse_index` decodifica `git ls-files --stage -z`, conserva bytes de paths y OID SHA-1/SHA-256 uniformes; etapas 1/2/3 (base/ours/theirs), con ausencia explícita y exclusión de stage 0 junto a etapas de conflicto. No abre blobs. No admite sparse-directory index ni formatos distintos de los modos enumerados.
+
+`parse_hunks` sólo acepta el cuerpo textual de un archivo, comenzando por @@, obtenido y separado por host de confianza. Valida rangos, conteos, orden, marcadores de falta de LF y límites; conserva CR y bytes no UTF-8. No interpreta headers de archivos, binarios ni diffs combinados. `side_by_side` devuelve índices en el hunk para virtualización; emparejamiento ordinal por bloque, no similitud. No usar texto de revisión como path, comando ni parche aplicable. La asociación con path/hash/revisión, extracción robusta de patch completo y captura segura siguen pendientes.
+
+```sh
+cargo test --locked -p ai-git-inspect --test review
+cargo clippy --locked -p ai-git-inspect --all-targets -- -D warnings
+# Captura exitosa, en fixture descartable y bajo control del operador:
+git ls-files --stage -z > /ruta/privada/index.bin
+cargo run --locked -p ai-git-inspect -- index --show-output < /ruta/privada/index.bin
+cargo run --locked -p ai-git-inspect -- hunks --show-output < /ruta/privada/single-file-hunks.txt
+```
+
+13 pruebas Rust de revisión y smoke de índice y hunk ejecutados en Linux con Rust 1.85.1. Sin nuevas dependencias, cambios SQL, acceso a archivos del repo ni ejecución Git por la app. F08/F08a siguen abiertas.

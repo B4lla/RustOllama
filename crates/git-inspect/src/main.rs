@@ -10,13 +10,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mode = args.first().and_then(|a| a.to_str()).unwrap_or("");
     if args.is_empty() || (args.len() == 1 && mode == "--help") {
         println!(
-            "ai-git-inspect <status|changes|numstat> --show-output\nRead a complete successful NUL-delimited Git capture from stdin. Paths are displayed as raw bytes. Only for explicit local inspection; no Git execution."
+            "ai-git-inspect <status|changes|numstat|index|hunks> --show-output\nRead a complete successful NUL-delimited Git capture, or a single-file hunk body for hunks, from stdin. Paths are displayed as raw bytes. Only for explicit local inspection; no Git execution."
         );
         return Ok(());
     }
     if args.len() != 2
         || args[1].to_str() != Some("--show-output")
-        || !matches!(mode, "status" | "changes" | "numstat")
+        || !matches!(mode, "status" | "changes" | "numstat" | "index" | "hunks")
     {
         return Err("invalid arguments; use --help".into());
     }
@@ -33,6 +33,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "status" => println!("{:#?}", parse_status(&raw)?),
         "changes" => println!("{:#?}", parse_changes(&raw)?),
         "numstat" => println!("{:#?}", parse_numstat(&raw)?),
+        "index" => println!("{:#?}", ai_git_inspect::review::parse_index(&raw)?),
+        "hunks" => println!("{:#?}", ai_git_inspect::review::parse_hunks(&raw)?),
         _ => return Err("invalid mode".into()),
     }
     Ok(())
