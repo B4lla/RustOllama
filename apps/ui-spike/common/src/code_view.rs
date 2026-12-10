@@ -50,23 +50,36 @@ pub(crate) struct Fold { pub start: usize, pub end: usize }
 #[derive(Debug)]
 struct Token { bytes: Range<usize>, kind: CodeKind }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Language { #[default] Rust, Python, Json, Toml, Sql }
+pub(crate) enum Language { #[default] Rust, Python, Json, Toml, Sql, JavaScript, TypeScript }
 impl Language {
     pub(crate) fn from_path(path: &str) -> Option<Self> {
         let (_, ext) = path.rsplit_once('.')?;
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Some(Self::Rust), "py" | "pyi" => Some(Self::Python),
             "json" => Some(Self::Json), "toml" => Some(Self::Toml),
-            "sql" => Some(Self::Sql), _ => None,
+            "sql" => Some(Self::Sql),
+            "js" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "ts" | "mts" | "cts" => Some(Self::TypeScript),
+            _ => None,
         }
     }
     pub(crate) fn name(self) -> &'static str {
         match self { Self::Rust => "Rust", Self::Python => "Python", Self::Json => "JSON",
-            Self::Toml => "TOML", Self::Sql => "SQL" }
+            Self::Toml => "TOML", Self::Sql => "SQL",
+            Self::JavaScript => "JavaScript", Self::TypeScript => "TypeScript" }
+    }
+    pub(crate) fn supports_folds(self) -> bool {
+        matches!(self, Self::Rust | Self::Json | Self::JavaScript | Self::TypeScript)
     }
     fn keyword(self, s: &str) -> bool {
         match self {
             Self::Rust => keyword(s),
+            Self::JavaScript | Self::TypeScript => js_keyword(s) ||
+                (self == Self::TypeScript && matches!(s,
+                    "abstract"|"any"|"asserts"|"declare"|"enum"|"implements"|"infer"|
+                    "interface"|"keyof"|"namespace"|"never"|"number"|"object"|"override"|
+                    "private"|"protected"|"public"|"readonly"|"satisfies"|"string"|"symbol"|
+                    "type"|"unknown"|"boolean"|"unique"|"is"|"module")),
             Self::Python => matches!(s, "False"|"None"|"True"|"and"|"as"|"assert"|"async"|"await"|
                 "break"|"class"|"continue"|"def"|"del"|"elif"|"else"|"except"|"finally"|"for"|
                 "from"|"global"|"if"|"import"|"in"|"is"|"lambda"|"nonlocal"|"not"|"or"|"pass"|
@@ -137,13 +150,84 @@ impl Syntax {
         Self::build_for(text, Language::Rust)
     }
     pub(crate) fn build_for(text: &str, language: Language) -> Self {
-        let result = if language == Language::Rust { Self::scan(text) }
-            else { Self::scan_other(text, language) };
+        let result = match language {
+            Language::Rust => Self::scan(text),
+            Language::JavaScript | Language::TypeScript => Self::scan_js(text, language),
+            _ => Self::scan_other(text, language),
+        };
         result.unwrap_or_else(|| Self { limited: true, language, ..Self::default() })
     }
     pub(crate) fn language(&self) -> Language { self.language }
+    pub(crate) fn limited(&self) -> bool { self.limited }
 
-    // Only JSON has unambiguous structural delimiters in this small lexer.
+    // A non-comment slash requires parser context (regex or division).
+    // An ambiguous lexical goal discards decoration, not document bytes.
+    fn scan_js(text: &str, language: Language) -> Option<Self> {
+        if text.contains(['\u{2028}', '\u{2029}']) { return None; }
+        let bytes = text.as_bytes();
+        let mut out = Self { language, ..Self::default() };
+        let mut stack: Vec<(char, usize)> = Vec::new();
+        let mut line = 1usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let start = i;
+            let c = char_at(text,i)?;
+            let mut kind = CodeKind::Plain;
+            if (i == 0 && bytes.starts_with(b"#!")) || bytes[i..].starts_with(b"//") {
+                i = js_line_end(text,i);
+                kind = CodeKind::Comment;
+            } else if bytes[i..].starts_with(b"/*") {
+                i = js_block_end(text,i)?;
+                kind = CodeKind::Comment;
+            } else if matches!(c, '"' | '\'') {
+                i = other_quote_end(text,i,c,language)?;
+                kind = CodeKind::String;
+            } else if c == '`' {
+                i = js_template_end(text,i,1,language)?;
+                kind = CodeKind::String;
+            } else if matches!(c, '/' | '\\') {
+                return None;
+            } else if c.is_ascii_digit() || (c == '.' && bytes.get(i+1).is_some_and(u8::is_ascii_digit)) {
+                i = js_number_end(bytes,i);
+                kind = CodeKind::Number;
+            } else if js_ident(c) {
+                i += c.len_utf8();
+                while let Some(ch) = char_at(text,i) {
+                    if !js_ident(ch) { break; }
+                    i += ch.len_utf8();
+                }
+                if language.keyword(&text[start..i]) { kind = CodeKind::Keyword; }
+            } else {
+                match c {
+                    '{' | '[' | '(' => {
+                        if stack.len() >= MAX_DEPTH { return None; }
+                        stack.push((c,line));
+                    }
+                    '}' | ']' | ')' => {
+                        let (open,first) = stack.pop()?;
+                        if !js_pair(open,c) { return None; }
+                        if open != '(' && line > first+1 {
+                            if out.folds.len() == MAX_FOLDS { return None; }
+                            out.folds.push(Fold { start:first, end:line-1 });
+                        }
+                    }
+                    _ => {}
+                }
+                i += c.len_utf8();
+            }
+            line += bytes[start..i].iter().filter(|&&b| b == b'\n').count();
+            if kind != CodeKind::Plain {
+                if out.tokens.len() == MAX_TOKENS { return None; }
+                out.tokens.push(Token { bytes:start..i, kind });
+            }
+        }
+        if !stack.is_empty() { out.folds.clear(); }
+        out.folds.sort_unstable_by_key(|f| (f.start,std::cmp::Reverse(f.end)));
+        out.folds.dedup_by_key(|f| f.start);
+        Some(out)
+    }
+
+    // JSON structural delimiters are independent of strings.
     // Python indentation, TOML tables and SQL procedural syntax are not folded.
     fn scan_other(text: &str, language: Language) -> Option<Self> {
         let bytes = text.as_bytes();
@@ -414,6 +498,105 @@ impl Syntax {
 }
 
 // Recognize only bounded ASCII dollar tags, including the empty tag.
+fn js_keyword(s: &str) -> bool {
+    matches!(s, "as"|"async"|"await"|"break"|"case"|"catch"|"class"|"const"|"continue"|
+        "debugger"|"default"|"delete"|"do"|"else"|"export"|"extends"|"false"|"finally"|
+        "for"|"from"|"function"|"if"|"import"|"in"|"instanceof"|"let"|"new"|"null"|"of"|
+        "return"|"static"|"super"|"switch"|"this"|"throw"|"true"|"try"|"typeof"|"undefined"|
+        "var"|"void"|"while"|"with"|"yield")
+}
+fn js_ident(c: char) -> bool { ident(c) || matches!(c, '$' | '\u{200c}' | '\u{200d}') }
+fn js_pair(open: char, close: char) -> bool {
+    matches!((open,close), ('{','}') | ('[',']') | ('(',')'))
+}
+fn js_line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |n| at+n)
+}
+fn js_block_end(text: &str, at: usize) -> Option<usize> {
+    // ECMAScript block comments do not nest.
+    Some(at+2+text.get(at+2..)?.find("*/")?+2)
+}
+fn js_number_end(bytes: &[u8], start: usize) -> usize {
+    let radix = if bytes.get(start) == Some(&b'0') {
+        match bytes.get(start+1) {
+            Some(b'x'|b'X') => 16, Some(b'b'|b'B') => 2, Some(b'o'|b'O') => 8, _ => 10,
+        }
+    } else { 10 };
+    let mut at = if radix != 10 { digit_run(bytes,start+2,radix) }
+        else { digit_run(bytes,start,10) };
+    let mut integer = true;
+    if radix == 10 {
+        if bytes.get(at) == Some(&b'.') {
+            integer = false;
+            at = digit_run(bytes,at+1,10);
+        }
+        if matches!(bytes.get(at),Some(b'e'|b'E')) {
+            let mut first = at+1;
+            if matches!(bytes.get(first),Some(b'+'|b'-')) { first += 1; }
+            if bytes.get(first).is_some_and(u8::is_ascii_digit) {
+                integer = false;
+                at = digit_run(bytes,first,10);
+            }
+        }
+    }
+    if integer && bytes.get(at) == Some(&b'n') { at += 1; }
+    at
+}
+
+// Recursion is only for nested templates. The sum of ancestor interpolation
+// depth and active bracket depth is capped. The outer token is opaque.
+fn js_template_end(text: &str, start: usize, depth: usize, language: Language) -> Option<usize> {
+    if depth > MAX_DEPTH { return None; }
+    let bytes = text.as_bytes();
+    let mut at = start+1;
+    while at < bytes.len() {
+        let c = char_at(text,at)?;
+        if c == '`' { return Some(at+1); }
+        if c == '\\' {
+            at += 1;
+            let escaped = char_at(text,at)?;
+            at += escaped.len_utf8();
+            if escaped == '\r' && bytes.get(at) == Some(&b'\n') { at += 1; }
+        } else if bytes[at..].starts_with(&[b'$',b'{']) {
+            at = js_interpolation_end(text,at+2,depth+1,language)?;
+        } else { at += c.len_utf8(); }
+    }
+    None
+}
+fn js_interpolation_end(text: &str, start: usize, depth: usize, language: Language) -> Option<usize> {
+    if depth >= MAX_DEPTH { return None; }
+    let bytes = text.as_bytes();
+    let mut stack = vec!['{'];
+    let mut at = start;
+    while at < bytes.len() {
+        let c = char_at(text,at)?;
+        if bytes[at..].starts_with(b"//") {
+            at = js_line_end(text,at);
+        } else if bytes[at..].starts_with(b"/*") {
+            at = js_block_end(text,at)?;
+        } else if matches!(c,'"'|'\'') {
+            at = other_quote_end(text,at,c,language)?;
+        } else if c == '`' {
+            at = js_template_end(text,at,depth+stack.len(),language)?;
+        } else {
+            match c {
+                '/' | '\\' => return None,
+                '{' | '[' | '(' => {
+                    if depth+stack.len() >= MAX_DEPTH { return None; }
+                    stack.push(c);
+                }
+                '}' | ']' | ')' => {
+                    if !js_pair(stack.pop()?,c) { return None; }
+                    if stack.is_empty() { return Some(at+1); }
+                }
+                _ => {}
+            }
+            at += c.len_utf8();
+        }
+    }
+    None
+}
+
 fn dollar_delimiter(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
     if bytes.first() != Some(&b'$') { return None; }
@@ -510,6 +693,76 @@ mod tests {
         assert_eq!(Language::from_path("x.txt"),None);
         assert_eq!(Language::from_path("README"),None);
         assert_eq!(Language::from_path("x.json.bak"),None);
+        for name in ["x.js","x.MJS","x.cjs"] {
+            assert_eq!(Language::from_path(name),Some(Language::JavaScript));
+        }
+        for name in ["x.ts","x.MTS","x.cts","x.d.ts"] {
+            assert_eq!(Language::from_path(name),Some(Language::TypeScript));
+        }
+        assert_eq!(Language::from_path("x.jsx"),None);
+        assert_eq!(Language::from_path("x.tsx"),None);
+    }
+    #[test]
+    fn javascript_multiline_blocks_and_comments_have_physical_folds() {
+        let text="#!/usr/bin/env node\nexport function f() {\n const $value = [\n  0XFFn, .5, 1_000, 2e+2\n ];\n /* } /* ordinary JS comment */\n return $value; // [\n}\n";
+        let s=Syntax::build_for(text,Language::JavaScript);
+        assert!(!s.limited());
+        assert_eq!(s.fold(2),Some(Fold{start:2,end:7}));
+        assert_eq!(s.fold(3),Some(Fold{start:3,end:4}));
+        let numbers=s.tokens.iter().filter(|t|t.kind==CodeKind::Number).map(|t|&text[t.bytes.clone()]).collect::<Vec<_>>();
+        assert_eq!(numbers,vec!["0XFFn",".5","1_000","2e+2"]);
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::Comment).count(),3);
+    }
+    #[test]
+    fn typescript_contextual_words_are_distinct_from_javascript() {
+        let text="interface A {\n readonly value: string;\n}\nconst x = true;";
+        let ts=Syntax::build_for(text,Language::TypeScript);
+        let js=Syntax::build_for(text,Language::JavaScript);
+        let keywords=|s:&Syntax|s.tokens.iter().filter(|t|t.kind==CodeKind::Keyword)
+            .map(|t|text[t.bytes.clone()].to_owned()).collect::<Vec<_>>();
+        assert_eq!(keywords(&ts),vec!["interface","readonly","string","const","true"]);
+        assert_eq!(keywords(&js),vec!["const","true"]);
+        assert_eq!(ts.fold(1),Some(Fold{start:1,end:2}));
+    }
+    #[test]
+    fn nested_templates_remain_one_opaque_token_without_fake_folds() {
+        let text="function f() {\n const t = `start ${ {a: `inner ${\"}\"}`} /* [ */ }\n end`;\n return t;\n}\n";
+        let s=Syntax::build_for(text,Language::JavaScript);
+        assert!(!s.limited());
+        assert_eq!(s.folds(),&[Fold{start:1,end:4}]);
+        assert_eq!(s.tokens.iter().filter(|t|t.kind==CodeKind::String).count(),1);
+        let escaped="const t = `\\${not interpolation}`;";
+        assert!(!Syntax::build_for(escaped,Language::TypeScript).limited());
+    }
+    #[test]
+    fn ambiguous_slashes_escaped_identifiers_and_mismatched_templates_fail_plain() {
+        for text in ["const r = /[}]/;", "const x = 1 / 2;", "const \\u0061 = 1;", "const x = `a ${ [1} }`;", "const x = `unfinished", "const a = [}", "const a = \"unfinished", "a\u{2028}b"] {
+            let s=Syntax::build_for(text,Language::JavaScript);
+            assert!(s.limited(),"{text}");
+            assert!(s.tokens.is_empty()&&s.folds().is_empty());
+        }
+        assert!(Syntax::build_for("const x = {\n const y = [",Language::TypeScript).folds().is_empty());
+    }
+    #[test]
+    fn nested_template_and_delimiter_limits_fall_back_without_losing_language() {
+        let mut text="`x`".to_owned();
+        for _ in 0..MAX_DEPTH { text=["`${",&text,"}`"].concat(); }
+        let s=Syntax::build_for(&text,Language::TypeScript);
+        assert!(s.limited());assert_eq!(s.language(),Language::TypeScript);
+        let text=["`${",&"[".repeat(MAX_DEPTH+1),&"]".repeat(MAX_DEPTH+1),"}`"].concat();
+        assert!(Syntax::build_for(&text,Language::JavaScript).limited());
+    }
+    #[test]
+    fn javascript_physical_projection_keeps_unicode_selection_and_crlf_text() {
+        let text="const café = '日本';\r\n";
+        let s=Syntax::build_for(text,Language::JavaScript);
+        assert!(!s.limited());
+        let visible=text.trim_end_matches(['\r','\n']);
+        let start=visible.find("日本").unwrap_or(0);
+        let end=start+"日本".len();
+        let row=s.line(1,0,visible,Some(Selection{anchor:start,head:end}),&[start..end],&[]);
+        assert!(row.spans.iter().any(|p|p.selected&&p.matched&&p.kind==CodeKind::String&&p.text=="日本"));
+        assert_eq!(row.spans.iter().filter(|p|!p.caret).map(|p|p.text.as_str()).collect::<String>(),visible);
     }
     #[test]
     fn json_nested_folds_exclude_string_delimiters_and_preserve_rows() {

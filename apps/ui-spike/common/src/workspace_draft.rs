@@ -78,6 +78,7 @@ impl Draft {
     }
     pub(crate) fn code_enabled(&self)->bool{self.code.is_some()}
     pub(crate) fn code_language(&self)->Option<Language>{self.code.as_ref().map(Syntax::language)}
+    pub(crate) fn code_limited(&self)->bool{self.code.as_ref().is_some_and(Syntax::limited)}
     pub(crate) fn can_toggle_code(&self)->bool{
         self.code_enabled()||Self::code_safe(self.buffer.text())
     }

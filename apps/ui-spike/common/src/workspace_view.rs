@@ -1340,9 +1340,13 @@ impl WorkspaceView{
                 lines.push(format!("{} · {}",language.name(),tr(locale,
                     "Lexical code view · physical lines · selection and search highlights",
                     "Vista léxica · líneas físicas · selección y búsqueda resaltadas")));
-                lines.push(if matches!(language,crate::code_view::Language::Rust|crate::code_view::Language::Json){
+                lines.push(if language.supports_folds(){
                     tr(locale,"Fold body only; edits reset fold ranges.","Solo pliega el cuerpo; editar reinicia los pliegues.")
                 }else{tr(locale,"No structural folding for this language.","Sin plegado estructural para este lenguaje.")}.into());
+                if self.code_draft().is_some_and(Draft::code_limited){
+                    lines.push(tr(locale,"Lexical projection limited: plain physical rows; no structural folds.",
+                        "Proyección léxica limitada: líneas físicas sin color ni pliegues estructurales.").into());
+                }
                 lines.push(tr(locale,"Gutter selects line start; no pixel-precise caret or language server. Escaped preview remains available.",
                     "El margen selecciona el inicio de línea; sin cursor por píxel ni servidor de lenguaje. La vista escapada sigue disponible.").into());
             }else if self.draft_token().is_some(){
@@ -2268,6 +2272,26 @@ mod global_search_view_tests{
         let index=v.display().rows.iter().position(|r|r.text.contains("z.rs")).ok_or_else(||io::Error::other("rust file"))?;
         assert!(apply(v,WorkspaceCommand::Entry(index)));finish(v)?;
         assert!(apply(v,WorkspaceCommand::BeginDraft));Ok(())
+    }
+    #[test]
+    fn real_typescript_view_reports_limited_projection_and_recovers_on_edit()->io::Result<()>{
+        let t=tempfile::tempdir()?;let (mut v,root)=setup(&t)?;
+        let text="interface A {\n readonly value: string;\n}\n";
+        std::fs::write(root.join("z.ts"),text)?;
+        assert!(apply(&mut v,WorkspaceCommand::Load));finish(&mut v)?;
+        let index=v.display().rows.iter().position(|r|r.text.contains("z.ts")).ok_or_else(||io::Error::other("TS file"))?;
+        assert!(apply(&mut v,WorkspaceCommand::Entry(index)));finish(&mut v)?;
+        assert!(apply(&mut v,WorkspaceCommand::BeginDraft));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeView));
+        assert!(v.summary(Locale::Es).join(" ").contains("TypeScript"));
+        assert!(apply(&mut v,WorkspaceCommand::ToggleCodeFold(1)));
+        assert!(key(&mut v,Key::SelectAll));assert!(key(&mut v,Key::Paste("const x = /abc/;")));
+        assert!(v.summary(Locale::En).join(" ").contains("Lexical projection limited"));
+        assert!(v.display().rows.iter().filter_map(|r|r.code.as_ref()).all(|c|c.lexical_limited));
+        assert!(key(&mut v,Key::SelectAll));assert!(key(&mut v,Key::Paste(text)));
+        assert!(!v.summary(Locale::En).join(" ").contains("Lexical projection limited"));
+        assert!(v.display().rows[0].code.as_ref().is_some_and(|c|c.fold_end==Some(2)));
+        assert_eq!(std::fs::read_to_string(root.join("z.ts"))?,text);Ok(())
     }
     #[test]
     fn real_json_view_keeps_language_on_edit_and_unfolds_for_navigation()->io::Result<()>{
