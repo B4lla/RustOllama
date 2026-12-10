@@ -72,6 +72,7 @@ pub struct Transport {
     frame_limit: usize,
     failed: bool,
     auth_fault: Option<codex::wire_v2::auth_events::Fault>,
+    auth_fence_reported: Option<bool>,
     approvals: Gate,
     telemetry: crate::telemetry::Ledger,
     codex_quota: Option<codex::wire_v2::quota::Snapshot>,
@@ -84,7 +85,7 @@ pub struct Transport {
 impl Transport {
     pub fn new(dispatch: CodexDispatch, frame_limit: usize) -> Result<Self, Error> {
         let telemetry = crate::telemetry::Ledger::new(dispatch.session.thread().clone(), dispatch.lease.run.clone());
-        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None, history_review: None })
+        Ok(Self { dispatch, decoder: framing::Decoder::new(frame_limit)?, frame_limit, failed: false, auth_fault: None, auth_fence_reported: None, approvals: Gate::default(), telemetry, codex_quota: None, thread_plan: None, verified_thread: None, stream: Default::default(), history: None, history_review: None })
     }
     pub(crate) fn lease(&self) -> &crate::lifecycle::Lease { &self.dispatch.lease }
     pub(crate) fn connection(&self) -> &codex::ConnectionId { self.dispatch.session.connection() }
@@ -99,6 +100,30 @@ impl Transport {
         self.poison(pool);
         Error::ProviderInterrupted(fault)
     }
+    /// Deliver only the first fault for the exact run; a stale transport
+    /// cannot ask the principal to fence the successor. A failed callback
+    /// is observable, never interpreted as durable reconciliation.
+    pub(crate) fn report_auth_fault(&mut self, pool: &Pool, now: u64,
+        host: &mut impl codex::wire_v2::Host) {
+        use codex::wire_v2::auth_events::ActiveReview;
+        if self.auth_fence_reported.is_some() { return; }
+        let Some(fault) = self.auth_fault else { return; };
+        let Ok(w) = pool.worker(self.dispatch.lease.worker) else { return; };
+        if w.last_run != self.dispatch.lease.run
+            || w.thread != *self.dispatch.session.thread() { return; }
+        let reported = host.fence_active_authentication(&ActiveReview {
+            lease: &self.dispatch.lease, connection: self.connection(), thread: self.dispatch.session.thread(),
+            identity: w.review.native_identity, profile: w.review.profile_root,
+            release: w.review.release, policy: w.review.policy_revision, now_ms: now,
+        }, fault).is_ok();
+        self.auth_fence_reported = Some(reported);
+    }
+    fn interrupt_pinned(&mut self, pool: &mut Pool, now: u64,
+        host: &mut impl codex::wire_v2::Host, fault: codex::wire_v2::auth_events::Fault) -> Error {
+        let error = self.interrupt_provider(pool, fault);
+        self.report_auth_fault(pool, now, host);
+        error
+    }
     /// Revalidate the exact active profile against a fresh external authority.
     /// This is mandatory for pinned reads, not a new account/credential broker.
     pub(crate) fn check_pinned_auth(&mut self, pool: &mut Pool, now: u64,
@@ -106,7 +131,7 @@ impl Transport {
         use codex::wire_v2::auth_events::{ActiveReview, Fault};
         self.healthy()?;
         if self.dispatch.active(pool, now).is_err() {
-            return Err(self.interrupt_provider(pool, Fault::LeaseInvalid));
+            return Err(self.interrupt_pinned(pool, now, host, Fault::LeaseInvalid));
         }
         let verified = {
             let w = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
@@ -117,12 +142,12 @@ impl Transport {
                     release: w.review.release, policy: w.review.policy_revision, now_ms: now,
                 }).is_ok()
         };
-        if !verified { return Err(self.interrupt_provider(pool, Fault::HostReviewLost)); }
+        if !verified { return Err(self.interrupt_pinned(pool, now, host, Fault::HostReviewLost)); }
         if self.verified_thread.as_ref().is_some_and(|proof| proof.write_review().is_some() && !proof.write_current(now)) {
-            return Err(self.interrupt_provider(pool, Fault::HostReviewLost));
+            return Err(self.interrupt_pinned(pool, now, host, Fault::HostReviewLost));
         }
         if self.verified_thread.as_ref().is_some_and(|proof| proof.revalidate_auto(now, host).is_err()) {
-            return Err(self.interrupt_provider(pool, Fault::HostReviewLost));
+            return Err(self.interrupt_pinned(pool, now, host, Fault::HostReviewLost));
         }
         if self.approvals.expired(now) { self.poison(pool); return Err(Error::Correlation); }
         Ok(())
@@ -137,6 +162,9 @@ impl Transport {
     }
     /// Redacted first failure; never a registry revocation or quota estimate.
     pub fn authentication_fault(&self) -> Option<codex::wire_v2::auth_events::Fault> { self.auth_fault }
+    /// Some(false) means the principal did not acknowledge a durable fence;
+    /// even Some(true) is not evidence that the worker has exited.
+    pub fn authentication_fence_reported(&self) -> Option<bool> { self.auth_fence_reported }
     pub fn approval_unresolved(&self) -> bool { self.approvals.unresolved() }
     pub fn telemetry(&self) -> &crate::telemetry::Ledger { &self.telemetry }
     pub fn codex_quota(&self, now: u64) -> Option<&codex::wire_v2::quota::Snapshot> {
@@ -618,7 +646,7 @@ impl Transport {
         let worker = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
         if decoder.release() != worker.review.release { return Err(Error::Unsupported); }
         let identity = worker.review.native_identity;
-        self.receive(pool, now, connection, chunk, |incoming, line| {
+        let result = self.receive(pool, now, connection, chunk, |incoming, line| {
             if let Some(plan) = &plan {
                 if matches!(incoming, codex::Incoming::Success(_)) && operation == Some(plan.operation()) {
                     return codex::wire_v2::threads::decode(plan, line, now, host).map(Decoded::VerifiedThread);
@@ -633,7 +661,9 @@ impl Transport {
                 }
             }
             decoder.decode(incoming, line, operation, &thread, &run, identity, now, host)
-        }, evidence)
+        }, evidence);
+        if result.is_err() { self.report_auth_fault(pool, now, host); }
+        result
     }
 
     /// One exact response; the broker approval is consumed even on error.

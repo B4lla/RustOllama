@@ -48,6 +48,13 @@ pub trait Host {
     fn review_active_authentication(&mut self, _review: &auth_events::ActiveReview<'_>) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
+    /// Persist an interruption for this exact run and report it to the
+    /// central authority. Must not revoke a different run or infer logout
+    /// from a provider notification. Failure leaves the local fence held.
+    fn fence_active_authentication(&mut self, _review: &auth_events::ActiveReview<'_>,
+        _fault: auth_events::Fault) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
     fn thread(&mut self, raw: &str) -> Result<NativeThreadRef, Error>;
     fn turn(&mut self, raw: &str) -> Result<NativeTurnRef, Error>;
     fn delta(&mut self, method: Method, thread: &NativeThreadRef,

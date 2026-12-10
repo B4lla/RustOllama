@@ -4,6 +4,8 @@
 //! canonical aliases and storage durability, and serialize all native effects.
 //! A crash retains every reservation. Never clear a hold from timeout alone.
 use crate::{AccountKey, AccountSnapshot, AccountState, Billing, Scope, Negotiated, ThreadId};
+use crate::codex::{ConnectionId, wire_v2::auth_events::ActiveReview};
+use crate::lifecycle::Lease;
 use crate::codex::checkpoint::{Anchor, Stamp, Claim, Saved, RestoreReview, CheckpointView};
 use crate::lifecycle::{Pool, sessions::{Book, Segment}};
 use crate::lifecycle::{Digest, process::onboarding::{Prepared, Registration}};
@@ -556,6 +558,74 @@ impl Journal {
     }
 }
 /// Trusted host review, not IPC input or a provider assertion.
+/// A principal-owned binding for a single scoped journal claim. The
+/// trusted anchor must be obtained independently; a matching local file is
+/// not proof that the registry, broker or native identity is still current.
+/// No credential bytes or provider wire identifiers are stored.
+pub struct ActiveScope {
+    anchor: Anchor,
+    generation: u64,
+    segment: Segment,
+    lease: Lease,
+    connection: ConnectionId,
+}
+impl ActiveScope {
+    pub fn new(journal: &Journal, anchor: Anchor, generation: u64,
+        segment: Segment, lease: Lease, connection: ConnectionId, now: u64,
+    ) -> Result<Self, Error> {
+        let scope = Self { anchor, generation, segment, lease, connection };
+        scope.check_claim(journal)?;
+        if now < journal.state.now || now >= scope.lease.deadline_ms {
+            return Err(Error::Review);
+        }
+        Ok(scope)
+    }
+
+    fn check_claim(&self, journal: &Journal) -> Result<(), Error> {
+        if journal.anchor()? != self.anchor { return Err(Error::Stale); }
+        let account = &self.segment.thread.binding().selection().account;
+        journal.check_run(account, self.generation, &self.lease.run)?;
+        let claim = journal.state.scoped.get(&Key::from(account)).ok_or(Error::Review)?;
+        if Stamp::from_segment(&self.segment).as_ref() != Some(&claim.stamp) {
+            return Err(Error::Review);
+        }
+        Ok(())
+    }
+
+    /// Check every operation against both the scoped hold and a fresh,
+    /// independently authenticated registry/broker observation. The callback
+    /// must revalidate the exact dispatch, account, credential generation,
+    /// scope, request, policy, entitlement and zero additional cost.
+    /// No positive result is cached or extended by this adapter.
+    pub fn check(&self, journal: &Journal, trusted_anchor: Anchor,
+        review: &ActiveReview<'_>,
+        broker_review: impl FnOnce(&ActiveReview<'_>, u64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if trusted_anchor != self.anchor || review.lease != &self.lease
+            || review.connection != &self.connection || review.thread != &self.segment.thread
+            || review.policy != self.segment.policy_revision {
+            return Err(Error::Review);
+        }
+        self.check_claim(journal)?;
+        journal.check_active_auth(self.generation, review)?;
+        broker_review(review, self.generation)
+    }
+
+    /// Fence only this exact held run, even after its lease expires.
+    /// This does not revoke the central account, prove process exit or
+    /// authorize another run. Return the new anchor for protected storage;
+    /// registry persistence and broker interruption are external obligations.
+    pub fn fence(self, journal: &mut Journal, trusted_anchor: Anchor,
+        now: u64, evidence: &EvidenceId,
+    ) -> Result<Anchor, Error> {
+        if trusted_anchor != self.anchor { return Err(Error::Stale); }
+        self.check_claim(journal)?;
+        let account = &self.segment.thread.binding().selection().account;
+        journal.fence_run(now, account, self.generation, &self.lease.run, evidence)?;
+        journal.anchor()
+    }
+}
+
 pub struct SelectionReview {
     pub snapshot: AccountSnapshot, pub scope: Scope, pub generation: u64,
     pub profile: Digest, pub identity: Digest, pub release: Digest, pub policy: Digest,
@@ -752,6 +822,56 @@ mod tests {
         assert!(!book.view(&scope).unwrap().awaiting_checkpoint);
         assert!(pool.views().is_empty());
         assert!(j.restore_checkpoint(6,&review,segment,&a,&n,&mut pool,&mut book).is_err());
+    }
+    #[test]
+    fn scoped_active_authority_rechecks_broker_and_exact_binding_and_fences_after_expiry() {
+        use crate::{Binding, Capabilities, Mode, ModelId, NegotiationId, Selection, ThreadBinding, ThreadOrigin};
+        use crate::lifecycle::WorkerId;
+        use ai_domain::{ConversationId, WorkspaceId, Support, Version};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.log");
+        let account = key("a");
+        let scope = Scope { owner: account.owner.clone(), workspace: WorkspaceId::parse("ws").unwrap(),
+            project: None, conversation: ConversationId::parse("chat").unwrap() };
+        let model = ModelId::parse("model").unwrap();
+        let a = AccountSnapshot { key: account.clone(), scope: scope.clone(), state: AccountState::Active,
+            billing: Billing::Subscription, valid_until_ms: 1000 };
+        let n = Negotiated { account: account.clone(), model: model.clone(), revision: NegotiationId::parse("fresh").unwrap(),
+            contract: Version::V1, valid_until_ms: 1000,
+            capabilities: Capabilities { agent: Support::Supported, ..Capabilities::default() }, efforts: vec![] };
+        let b = Binding::admit(Selection { scope, account: account.clone(), model, mode: Mode::NativeAgent, effort: None },
+            &a, &n, 3).unwrap();
+        let segment = Segment { thread: ThreadBinding::new(ThreadId::parse("thread").unwrap(), b, ThreadOrigin::New).unwrap(),
+            workspace_revision: [7;32], policy_revision: [4;32], history: [9;32], generation: 1 };
+        let lease = Lease { worker: WorkerId { epoch: [8;32], id: 1 }, run: RunId::parse("run").unwrap(), deadline_ms: 20 };
+        let connection = ConnectionId::parse("connection").unwrap();
+        let mut journal = Journal::create(&path, [9;32]).unwrap();
+        registered(&mut journal, &account);
+        let claim = Claim { stamp: Stamp::from_segment(&segment).unwrap(), previous: None };
+        journal.append(3, &ev("acquire"), Change::AcquireScoped { key: Key::from(&account), generation: 1,
+            run: "run".into(), claim }).unwrap();
+        let anchor = journal.anchor().unwrap();
+        let mut wrong = segment.clone();
+        wrong.history = [77;32];
+        assert!(ActiveScope::new(&journal, anchor, 1, wrong, lease.clone(), connection.clone(), 4).is_err());
+        let guard = ActiveScope::new(&journal, anchor, 1, segment.clone(), lease.clone(), connection.clone(), 4).unwrap();
+        let mut review = ActiveReview { lease: &lease, connection: &connection, thread: &segment.thread,
+            identity: [6;32], profile: [1;32], release: [2;32], policy: [4;32], now_ms: 4 };
+        assert!(guard.check(&journal, anchor, &review, |_, generation| { assert_eq!(generation, 1); Ok(()) }).is_ok());
+        assert_eq!(guard.check(&journal, anchor, &review, |_, _| Err(Error::Review)), Err(Error::Review));
+        let other = ConnectionId::parse("other").unwrap();
+        review.connection = &other;
+        assert!(guard.check(&journal, anchor, &review, |_, _| panic!("must not ask broker")).is_err());
+        review.connection = &connection;
+        review.now_ms = 20;
+        assert!(guard.check(&journal, anchor, &review, |_, _| panic!("expired")).is_err());
+        let next = guard.fence(&mut journal, anchor, 20, &ev("fault")).unwrap();
+        assert_ne!(next, anchor);
+        drop(journal);
+        let journal = Journal::open(&path, [9;32]).unwrap();
+        assert_eq!(journal.anchor().unwrap(), next);
+        assert_eq!(journal.view(&account).unwrap().unwrap().status, Status::Uncertain);
+        assert!(journal.check_run(&account, 1, &lease.run).is_err());
     }
     #[test]
     fn no_replay_of_released_run_or_evidence() {

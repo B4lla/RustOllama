@@ -275,11 +275,16 @@ impl Process {
     pub fn revalidate_pinned_auth(&mut self, pool: &mut Pool, transport: &mut Transport,
         now: u64, decoder: &codex::wire_v2::Decoder,
         host: &mut impl codex::wire_v2::Host) -> Result<(), Error> {
-        self.active(pool, now, transport)?;
-        match transport.check_pinned_auth(pool, now, decoder, host) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.io_failed(pool, transport, e.into())),
+        if transport.lease().worker != self.start.worker
+            || self.parked.is_some() || self.connection.as_ref() != Some(transport.connection()) {
+            return Err(Error::State);
         }
+        // Check the authority before active() so expired leases also reach
+        // the principal fault callback. Never kill a successor on stale input.
+        if let Err(e) = transport.check_pinned_auth(pool, now, decoder, host) {
+            return Err(self.reject_dispatch(pool, transport, e.into()));
+        }
+        self.active(pool, now, transport)
     }
 
     async fn write_staged(&mut self, pool: &mut Pool, transport: &mut Transport,
@@ -476,7 +481,11 @@ impl Process {
             Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
         };
         self.write_staged(pool, transport, &bytes, duration).await?;
-        self.revalidate_pinned_auth(pool, transport, clock(), decoder, host)?;
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        if let Err(e) = Self::budget(deadline, now, timeout_ms) {
+            return Err(self.io_failed(pool, transport, e));
+        }
         Ok(ticket)
     }
 
@@ -661,7 +670,12 @@ impl Process {
             Ok(d) => d, Err(e) => return Err(self.io_failed(pool, transport, e)),
         };
         self.write_staged(pool, transport, &bytes, duration).await?;
-        self.revalidate_pinned_auth(pool, transport, clock(), decoder, host)
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        if let Err(e) = Self::budget(deadline, now, timeout_ms) {
+            return Err(self.io_failed(pool, transport, e));
+        }
+        Ok(())
     }
 
     /// Read at most one fixed-size chunk; idle poll does not invent a
