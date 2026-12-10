@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato local **0.0.52: F01 r
 
 ## Desarrollo
 
+- [x] **F03 — Adquisición y CAS, código local:** Catálogo, adquisición y almacenamiento por hash, leases y retención, backups cifrados de laboratorio y réplica explícita para fixtures.
+
 - [x] **PR-04, desarrollo:** gate de recuperación y admisión para el daemon, IPC de diagnóstico, supervisor y ejecución manual. Conserva la selección y claim atómicos de PR-02. Ver [ADR](docs/adr/054-maintenance-clock-guard.md).
 
 - [x] PR-02: seis objetivos de código de la cola fija local: admisión/cancelación atómica de lotes, inventario paginado, selección y claim en una sola transacción, expiración y recuperación sin replay, guard UTC/monotónico y suelo durable. Ver ADR-054 de observación de cola.
@@ -310,3 +312,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato local **0.0.52: F01 r
 
 25. `cargo test --locked -p ai-performance --test experiments`; `python scripts/validation/f24_experiment_contract.py`; seguir `docs/experiments-lab.md`. No integrar F24 hasta sus gates.
 26. F25: `python -B scripts/validation/f25_preflight_contract.py` y `python -B scripts/release_preflight.py` (1 esperado, 2 error de diagnóstico). Seguir `docs/security/RELEASE_AUDIT.md`. Volver a los primeros gates abiertos F00/F00a/F00b y lockfile/build, luego F01/F04/F05. No iniciar release estable.
+
+## Validación de F03 pendiente
+
+- [ ] **Aceptación de producto:** Quedan pairing, autoridad de proyecto, uso real del almacén de credenciales, ejecución física y recuperación de backups en hosts de producto.
+
+- [ ] Rotación y purga gestionadas en Windows. Ver VALIDATION.md.

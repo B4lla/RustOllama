@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **F03 — Adquisición y CAS:** Catálogo, adquisición y almacenamiento por hash, leases y retención, backups cifrados de laboratorio y réplica explícita para fixtures. [Documentación del laboratorio](docs/model-store-lab.md).
+
 - **PR-02, código sin validar:** cola fija offline con lotes de 1–16 IDs, inventario unido, snapshot UTC, expiración y recuperación transaccionales, selección y claim atómicos y guard temporal. Comandos `lab-check-queue`, `lab-check-details`, `lab-list-pending-check-jobs`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`. Sin scheduler de producto ni cambios de esquema; ver ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
 - **PR-04:** recuperación común de runs y checks, control temporal antes de admitir trabajo y clasificación de claims inciertos sin reejecución. Ver [ADR del guard temporal](docs/adr/054-maintenance-clock-guard.md).
 

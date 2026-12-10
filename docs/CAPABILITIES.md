@@ -3,6 +3,7 @@
 Estado de código y evidencia se registran por separado. Ningún backend o plataforma de producto está validado.
 
 | Componente | Código | Evidencia actual |
+| Almacenamiento F03 de laboratorio | Catálogo, CAS, recuperación, backup cifrado y réplica explícita | CAS verificado con fixtures Linux. Windows mantiene dos fallos de rotación y purga gestionadas. |
 |---|---|---|
 | Observación y drenaje de cola fija | Snapshot UTC, selección/claim atómicos, Idle tipado, inventario y lotes. La PR-04 añade recuperación común y control temporal en daemon, IPC de diagnóstico, supervisor y ejecución manual. | En Windows pasaron 40 pruebas de trabajos, 18 del supervisor, 12 de reloj y el caso de terminación forzada del daemon. La suspensión física, los productores externos y el scheduler de producto siguen pendientes. |
 | Workspace y CLI doctor | Escrito, diagnóstico limitado | Cargo metadata con lockfile y smoke de `doctor --json` aprobados en Windows y Linux. |

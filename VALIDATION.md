@@ -161,3 +161,11 @@ El cambio de terminal se aplicó sobre el workspace validado, conservando
 su lockfile y resolviendo sólo las dependencias opcionales de PTY y VT.
 La feature sigue deshabilitada por defecto. Los contratos locales
 no sustituyen el CI específico de ConPTY y sesión Linux.
+
+## F03 — Adquisición y CAS
+
+Candidato local separado a partir de PR-04. Quedan pairing, autoridad de proyecto, uso real del almacén de credenciales, ejecución física y recuperación de backups en hosts de producto. [Guía del laboratorio](docs/model-store-lab.md).
+
+En Linux pasaron los 117 casos del objetivo store de CAS con todas las features y los cuatro casos del objetivo shared_files tras ajustar los permisos del fixture de exportación. En Windows, el objetivo store quedó en 114 casos aprobados y dos fallos de retención. Las pruebas de recuperación de archivos y los demás objetivos del paquete pasaron.
+
+En Windows, renombrar un bundle con el archivo de lease abierto devuelve acceso denegado. El lock protege a los lectores concurrentes y se mantiene activo durante la operación. Queda por resolver un protocolo de exclusión compatible con la rotación y la reactivación en Windows.

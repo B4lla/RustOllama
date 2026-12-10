@@ -625,3 +625,11 @@ de identidad/egress y recuperación tras crash siguen abiertos.
 ## PR-04 — Recuperación y protección temporal del supervisor
 
 D125–D130, D227–D228 y D247 siguen abiertas para producto. El umbral de 2 s pertenece al supervisor fijo de laboratorio. Se conserva el timestamp de proyección al recuperar con UTC bloqueado y se deniega el arranque. La admisión local de runs exige el estado y la secuencia previos. Quedan la política de suspensión/reanudación y trabajos vencidos, autoridad de productores externos, fencing de efectos, integración del scheduler y la aceptación física. A1–A5 siguen vigentes.
+
+## F03 — Adquisición y CAS
+
+Quedan pairing, autoridad de proyecto, uso real del almacén de credenciales, ejecución física y recuperación de backups en hosts de producto.
+
+## F03 — Exclusión durante la rotación de bundles en Windows
+
+En Windows, renombrar un bundle con el archivo de lease abierto devuelve acceso denegado. El lock protege a los lectores concurrentes y se mantiene activo durante la operación. Queda por resolver un protocolo de exclusión compatible con la rotación y la reactivación en Windows.

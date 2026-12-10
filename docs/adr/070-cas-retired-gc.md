@@ -1,0 +1,9 @@
+# ADR-070 — GC recuperable de registrados retirados F03
+
+Estado: escrito, no compilado ni ejecutado. D27/D28/D17 y dependencias F00/F01/F02 abiertas.
+
+- Esquema SQLite aislado v4 reconstruye únicamente cas_recovery, preserva todas las filas e índices/guards anteriores; upgrade explícito transaccional v1/v2/v3 hasta v4, sin efectos físicos. Añade kind retired, índice único de tombstone físico y guards de admisión por hash activo o purgado. No elimina cas_blob, cas_ref, cas_lease ni cas_reservation.
+- La preparación exige plan dry-run fresco completo, 24h de gracia, al menos una referencia registrada y todas retiradas en todos los scopes, ninguna lease/reserva activa o cierre futuro. SQL revalida esas condiciones y el mark. No admite bypass orphan para registrados. El operador selecciona ID no reutilizable y confirma cada efecto por separado.
+- Intención durable antes de rename, cuarentena reversible, purge_intent durable antes de unlink, comprobación de fingerprint y reconciliación explícita de fronteras de crash. Cancel sólo intención intacta; restore devuelve bytes, no reactiva referencias. Nuevo scan tras cancel/restore reinicia gracia. No afirma secure erase ni durabilidad física comprobada.
+- Completion de retired es tombstone físico permanente en este laboratorio: bloquea put/reserve/lease y nuevas intenciones para el hash; no se presume política de reintroducción de producto. Inventario distingue purgados y pendientes; bytes reaparecidos tras purge son anomalía que bloquea cleanup. El historial de scopes permanece; ningún borrado de metadata.
+- Protección sólo de referencias, leases y reservas lógicas conocidas por esta DB. Pins, backups y snapshots de producto no están integrados. Sin GC automático ni autenticación; operar únicamente con fixtures privados descartables. Cinco pruebas Rust y tres SQL escritas, no ejecutadas. Sin nuevas dependencias, esquema F01/v12 intacto.

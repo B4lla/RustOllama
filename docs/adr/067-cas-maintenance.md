@@ -1,0 +1,7 @@
+# ADR-067 — Reservas y planificación de limpieza F03 lab
+
+Estado: escrito, no compilado ni ejecutado. D27/D28, F00/F01/F02 abiertos.
+
+- SQLite lab v2, upgrade explícito v1, conserva refs/leases y blobs. Sin inferencia de edad anterior. Reserva persistente de ref nueva y payload exactos, scope ligado, ID no reutilizable, consumo en misma transacción de alta, cancelación explícita sin TTL. Put ordinario incluye todas las reservas en su cuota pico y no consume otra reserva. No cuota física, preasignación OS ni seguridad contra escritores externos.
+- Mark/dry-run: candidato no protegido (ref viva, lease activa o reserva activa), hash verificado, primera observación UTC host + 24h. Marcas persistentes, invalidación por nuevo blob/ref/reserva, pérdida observada o cambio; rollback reloj e inventario corrupto limpian marcas. No hash de blobs protegidos. Fechas de cierre futuras conservan protección; scan cancelable con progreso por blob y reinicio conservador de marcas. No prueba continuidad física, autenticación o reloj confiable; plan SHA-256 no autoriza borrado. No sweep ni reparación de blob faltante.
+- Preview semántico legacy ligado a plan de migración byte-copy, tags/versiones, pins, holds y manifest retenidos. No aplicación, lease transfer ni cutover. 7 pruebas Rust nuevas escritas; una existente ampliada. Sin nuevas dependencias, sin cambio DB producto. Pendiente GC físico transaccional recuperable, reserva OS y crash/ACL, migración semántica aplicada, auth/runtime y F01/F02.
