@@ -175,6 +175,13 @@ pub(super) fn resource_path(path: &str) -> Result<ResourceKind> {
             return Err(Error::Invalid);
         }
     }
+    // Reject noncanonical reserved directory names, including on Windows.
+    if let Some(first) = parts.first() {
+        let lower = first.to_ascii_lowercase();
+        if matches!(lower.as_str(), "scripts" | "references" | "assets") && *first != lower.as_str() {
+            return Err(Error::Invalid);
+        }
+    }
     Ok(match (parts.first().copied(), parts.len()) {
         (Some("references"), 2..) => ResourceKind::Reference,
         (Some("scripts"), 2..) => ResourceKind::Script,

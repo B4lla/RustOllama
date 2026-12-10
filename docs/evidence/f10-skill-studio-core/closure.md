@@ -65,3 +65,11 @@ Registro SQLite dedicado con intento único por workspace/run, claim CAS antes d
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-storage --test skill_script_journal
 ```
+
+## Ejecutor nativo restringido de scripts
+
+Intérprete real en Rust de scripts declarativos versionados scripts/*.skill.json: emit, emit_arg, hash_arg, require_arg y exit. Sin capacidades ambientales ni procesos, archivos, red, variables de entorno, bucles o evaluación dinámica. Preview acotado, validación de argumentos, límites de salida y tiempo, cancelación cooperativa y ejecución integrada con Plan/Journal/SQLite, autorización y no replay. Corrige alias de directorios reservados y resultado ambiguo tras solicitud de parada. Seis pruebas escritas, no ejecutadas; dos ejercitan el intérprete real (sin procesos externos). No soporta Python, shell o scripts arbitrarios; éstos siguen bloqueados hasta sandbox OS de producción. No añade dependencias nuevas.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-storage --test skill_restricted --test skill_script_journal
+```

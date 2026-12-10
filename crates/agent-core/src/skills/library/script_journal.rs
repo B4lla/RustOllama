@@ -206,6 +206,7 @@ impl<'a> Journal<'a> {
         let (sender, receiver) = watch::channel(None);
         let future = executor(job, receiver);
         tokio::pin!(future);
+        let mut requested_stop = None;
         let result = loop {
             let stop = tokio::select! {
                 biased;
@@ -229,6 +230,7 @@ impl<'a> Journal<'a> {
                     }
                 }
             };
+            requested_stop = Some(stop);
             sender.send_replace(Some(stop));
             // Never report successful cleanup just because the future timed
             // out. The host must reconcile a possibly still-running process.
@@ -237,13 +239,16 @@ impl<'a> Journal<'a> {
         let (state, output) = match result {
             Some(Ok(report)) if report.process_tree_reaped
                 && report.stdout.len().checked_add(report.stderr.len()).is_some_and(|n| n <= limit) => {
-                let state = match report.outcome {
-                    Outcome::Exited(0) => State::Succeeded,
-                    Outcome::Cancelled => State::Cancelled,
-                    Outcome::TimedOut => State::TimedOut,
+                // A successful exit after a stop request does not prove that
+                // cancellation won the race; preserve ambiguity instead.
+                let state = match (requested_stop, report.outcome) {
+                    (Some(_), Outcome::Exited(_)) => State::Reconciliation,
+                    (_, Outcome::Exited(0)) => State::Succeeded,
+                    (_, Outcome::Cancelled) => State::Cancelled,
+                    (_, Outcome::TimedOut) => State::TimedOut,
                     _ => State::Failed,
                 };
-                (state, Some(report))
+                if state == State::Reconciliation { (state, None) } else { (state, Some(report)) }
             }
             _ => (State::Reconciliation, None),
         };
