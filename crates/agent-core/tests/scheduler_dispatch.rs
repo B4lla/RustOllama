@@ -55,3 +55,21 @@ fn no_provider_or_snapshot_dispatch(){
     let s=scope();let mut j=job();j.context=Context::Snapshot([4;32]);assert!(job_binding(&s,&j).is_err());
     j.context=Context::Live;j.target=Target::Provider{model:"m".into(),account:"a".into()};assert!(job_binding(&s,&j).is_err());
 }
+
+#[tokio::test]
+async fn cancelled_child_keeps_unknown_lease_and_no_replay(){
+    let s=scope();let j=job();let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let m=MessageStore::open(d.path()).unwrap();m.publish(&s,&j,"message",true).unwrap();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    let g=Grant{job:j.id.clone(),binding_sha256:job_binding(&s,&j).unwrap().sha256,valid_until_ms:90,worker:"w".into()};
+    let mut f=Fixture{calls:0,outcome:Execution::CancelledUncertain};
+    let step=q.dispatch_step(&s,&g,&m,&mut f,10).await.unwrap();
+    let Step::NeedsReview{lease}=step else{panic!("expected uncertainty")};
+    assert_eq!(q.state(&s,"j",10).unwrap(),State::Unknown);
+    assert_eq!(q.uncertain_leases(&s).unwrap(),vec![lease]);
+    assert!(q.dispatch_step(&s,&g,&m,&mut f,11).await.is_err());
+    assert_eq!(f.calls,1);
+}

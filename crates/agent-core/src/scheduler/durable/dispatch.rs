@@ -24,7 +24,7 @@ pub fn job_binding(scope:&Scope,j:&Job)->Result<JobBinding>{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Grant{pub job:String,pub binding_sha256:String,pub valid_until_ms:u64,pub worker:String}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Execution{Completed,Uncertain}
+pub enum Execution{Completed,Uncertain,CancelledUncertain}
 /// A host may return Completed only after bounded output persisted and its
 /// execution and cleanup confirmed. Any ambiguity (including failure to
 /// persist) returns Uncertain. No replay. This trait is NOT authentication.
@@ -90,6 +90,14 @@ impl<S:CheckpointStore> DurableScheduler<S>{
             Execution::Completed=>{
                 self.reconcile(scope,&lease,Outcome::Success,true).await?;
                 Ok(Step::Completed{lease})
+            },
+            Execution::CancelledUncertain=>{
+                // The worker has requested cancellation and returned after
+                // its bounded direct-child cleanup attempt. Descendants may
+                // still be live; retain the exact lease in Unknown.
+                self.cancel(scope,&lease.job,lease.due_ms).await?;
+                self.quarantine_local(scope,&lease).await?;
+                Ok(Step::NeedsReview{lease})
             },
             Execution::Uncertain=>{
                 self.quarantine_local(scope,&lease).await?;

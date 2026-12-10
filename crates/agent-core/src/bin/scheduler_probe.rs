@@ -2,6 +2,8 @@
 //! Use disposable private directories and cooperating writers.
 #[path="scheduler_probe/local_dispatch.rs"]
 mod local_dispatch;
+#[path="scheduler_probe/service_control.rs"]
+mod service_control;
 #[path="scheduler_probe/local_recovery.rs"]
 mod local_recovery;
 #[cfg(windows)]
@@ -29,6 +31,8 @@ scheduler-probe message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT
 scheduler-probe message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
+scheduler-probe service-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR
+scheduler-probe service-request ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR SESSION_SHA drain|cancel --confirm-stop
 scheduler-probe result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS
 scheduler-probe result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
 scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel
@@ -209,6 +213,12 @@ async fn run(a:&[String])->Result<()>{
         ("serve-local",[messages,results,config,sha,c]) if c=="--confirm-local"=>{
             digest(sha)?;
             local_dispatch::serve(Path::new(&a[1]),scope,Path::new(messages),Path::new(results),Path::new(config),sha).await?;
+        },
+        ("service-status",[control])=>{
+            service_control::status(Path::new(&a[1]),Path::new(control),&scope)?;
+        },
+        ("service-request",[control,sha,mode,confirm]) if confirm=="--confirm-stop"=>{
+            service_control::request(Path::new(&a[1]),Path::new(control),&scope,sha,mode)?;
         },
         ("result-status",[results,job,due])=>{
             local_recovery::status(Path::new(&a[1]),scope,Path::new(results),job,n(due)?).await?;

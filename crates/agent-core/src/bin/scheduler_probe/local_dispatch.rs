@@ -6,6 +6,8 @@ use ai_agent_core::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpoin
     messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step}};
 use serde::{Deserialize,Serialize};
 use sqlx::Connection;
+use super::service_control::{self,Session,Stage,Stop,Signals};
+use std::sync::{Arc,atomic::AtomicBool};
 use sha2::{Digest,Sha256};
 use std::{path::PathBuf,process::Stdio,time::{Duration,SystemTime,UNIX_EPOCH},io::Write};
 use tokio::{process::Command,io::{AsyncReadExt,AsyncWriteExt}};
@@ -18,6 +20,8 @@ struct Config{
     model:PathBuf,model_sha256:String,runtime_dir:PathBuf,
     backend:String,port:u16,context:u32,max_output:u32,threads:u32,gpu_layers:u32,
     startup_seconds:u64,generation_seconds:u64,max_runs:u32,
+    #[serde(default)]
+    control_dir:Option<PathBuf>,
     #[cfg(windows)]
     #[serde(default)]
     windows_notice:Option<super::windows_notice::NoticeConfig>,
@@ -89,7 +93,8 @@ fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<
     if !done||p.checked_add(c)!=Some(t)||t>budget||c>max_output{return Err("invalid usage or incomplete output".into());}
     Ok(ResultRecord{lease:message.lease.clone(),revision:message.revision,text,prompt_tokens:p,completion_tokens:c,total_tokens:t,finish})
 }
-struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf}
+struct Local{c:Config,probe:PathBuf,server:PathBuf,model:PathBuf,dir:PathBuf,results:PathBuf,
+    control:Option<Arc<Session>>,signal:Arc<AtomicBool>,step_at:u64}
 impl Local{
     fn publish(&self,r:&ResultRecord)->Result<()>{
         let id=result_id(&self.c.binding_sha256,&r.lease,r.revision)?;
@@ -107,6 +112,15 @@ impl Local{
     }
     async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<()>{
         let c=&self.c;
+        // The scheduler's wall observation preceded the durable Claim/Start.
+        // Never start a child using time already spent in those transactions.
+        let deadline=self.step_at.checked_add(runtime).ok_or("runtime overflow")?.min(c.valid_until_ms);
+        let current=now()?;
+        if current<self.step_at||current>=deadline{return Err("runtime approval expired".into());}
+        let runtime=deadline-current;
+        if service_control::stop(self.control.as_deref(),&self.signal)?!=Stop::None{
+            return Err("stop requested before spawn".into());
+        }
         let required=(c.startup_seconds+c.generation_seconds+5).checked_mul(1000).ok_or("runtime limit")?;
         if required>runtime||u64::from(c.context)>budget{return Err("runtime profile exceeds grant".into());}
         let mut cmd=Command::new(&self.probe);
@@ -118,20 +132,28 @@ impl Local{
         for name in ["PATH","SystemRoot","WINDIR","TEMP","TMP","TMPDIR","LD_LIBRARY_PATH","CUDA_VISIBLE_DEVICES"]{
             if let Some(value)=std::env::var_os(name){cmd.env(name,value);}
         }
+        if let Some(s)=self.control.as_ref(){s.stage(Stage::Running,Some(&m.lease))?;}
         let mut child=cmd.spawn()?;
-        let mut input=child.stdin.take().ok_or("stdin unavailable")?;
-        let mut out=child.stdout.take().ok_or("stdout unavailable")?.take(MAX_OUTPUT+1);
+        let (Some(mut input),Some(output))=(child.stdin.take(),child.stdout.take()) else{
+            let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
+            return Err("runtime pipes unavailable".into());
+        };
+        let mut out=output.take(MAX_OUTPUT+1);
         let mut raw=Vec::new();
         // Drain output concurrently with prompt write; timeout is not proof
         // of child-tree exit. Any failure remains uncertain, never replay.
-        let result=tokio::time::timeout(Duration::from_millis(runtime),async{
+        let result=tokio::select!{
+            biased;
+            _=service_control::cancel_requested(self.control.as_deref(),&self.signal)=>None,
+            result=tokio::time::timeout(Duration::from_millis(runtime),async{
             let write=async{input.write_all(m.text().as_bytes()).await?;input.shutdown().await?;drop(input);Ok::<(),std::io::Error>(())};
             let read=async{out.read_to_end(&mut raw).await?;if raw.len() as u64>MAX_OUTPUT{return Err(std::io::Error::other("output cap"));}Ok(())};
             tokio::try_join!(write,read)?;
             child.wait().await
-        }).await;
+        })=>Some(result),
+        };
         let status=match result{
-            Ok(Ok(s))=>s,
+            Some(Ok(Ok(s)))=>s,
             _=>{
                 let _=child.start_kill();let _=tokio::time::timeout(Duration::from_secs(5),child.wait()).await;
                 return Err("runtime completion uncertain".into());
@@ -140,15 +162,21 @@ impl Local{
         // Existing llama-probe success means its own stop/reap and key cleanup
         // succeeded. Not proof against arbitrary descendants or hostile binary.
         if !status.success(){return Err("runtime completion uncertain".into());}
+        if now()?>deadline{return Err("runtime completed outside approval".into());}
         let r=decode(&raw,m,budget,u64::from(c.max_output))?;self.publish(&r)
     }
 }
 impl Executor for Local{
     async fn execute(&mut self,message:ResolvedMessage,max_tokens:u64,runtime_ms:u64)->Execution{
-        if self.run(&message,max_tokens,runtime_ms).await.is_ok(){Execution::Completed}else{Execution::Uncertain}
+        match self.run(&message,max_tokens,runtime_ms).await{
+            Ok(())=>Execution::Completed,
+            Err(_) if !matches!(service_control::stop(self.control.as_deref(),&self.signal),Ok(Stop::None|Stop::Drain))=>Execution::CancelledUncertain,
+            Err(_)=>Execution::Uncertain,
+        }
     }
 }
 pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,config:&Path,sha:&str)->Result<()>{
+    let signals=Signals::register()?;
     let c=read_config(config,sha)?;
     let t=now()?;if c.valid_until_ms<=t||c.valid_until_ms-t>86_400_000{return Err("approval must expire within 24h".into());}
     let root=Root::lock(root)?;
@@ -156,6 +184,12 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let dir=directory(&c.runtime_dir)?;let msg=directory(messages)?;
     let roots=[&root.path,&result_root.path,&dir,&msg];
     for (i,p) in roots.iter().enumerate(){for q in &roots[i+1..]{if p.starts_with(q)||q.starts_with(p){return Err("distinct roots required".into());}}}
+    let control=if let Some(path)=&c.control_dir{
+        let ctl=directory(path)?;
+        if roots.iter().any(|r|ctl.starts_with(r)||r.starts_with(&ctl)){return Err("control root overlaps data".into());}
+        Some(Arc::new(Session::create(&root.path,&ctl,&scope,&c.job,sha,t)?))
+    }else{None};
+    let result:Result<()>=async{
     let messages=message_store(&root,&msg)?;
     let probe=verify_file(&c.probe,&c.probe_sha256)?;let server=verify_file(&c.server,&c.server_sha256)?;let model=verify_file(&c.model,&c.model_sha256)?;
     let grant=Grant{job:c.job.clone(),binding_sha256:c.binding_sha256.clone(),valid_until_ms:c.valid_until_ms,worker:"local-probe".into()};
@@ -172,7 +206,8 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     };
     #[cfg(any(windows,target_os="linux"))]
     if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
-    let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone()};
+    let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone(),
+        control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0};
     let mut conn=root.connect(false,false).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     let mut q=DurableScheduler::restore(store,scope.clone(),now()?).await.map_err(error)?;
@@ -187,22 +222,22 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     let mut runs=0u32;
     while runs<max_runs{
         let at=now()?;if at>=grant.valid_until_ms{break;}
-        // No polling commits when idle before next observed wakeup.
-        // On signal during execution drop the future, leave durable lease
-        // unresolved and stop. No success is recorded without reconciliation.
-        let step=tokio::select!{
-            biased;
-            signal=tokio::signal::ctrl_c()=>{signal?;return Err("service stopped; review any occupied lease".into());},
-            step=q.dispatch_step(&scope,&grant,&messages,&mut worker,at)=>step.map_err(error)?,
-        };
+        if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{break;}
+        if let Some(s)=control.as_ref(){s.stage(Stage::Dispatching,None)?;}
+        worker.step_at=at;
+        // Do not drop a checkpoint commit future on shutdown. The child
+        // consumer observes cancellation and reaps before returning Unknown.
+        let step=q.dispatch_step(&scope,&grant,&messages,&mut worker,at).await.map_err(error)?;
         match step{
             Step::Completed{lease}=>{
                 runs+=1;output(&serde_json::json!({"state":"completed","lease":lease}))?;
+                if let Some(s)=control.as_ref(){s.stage(Stage::Waiting,None)?;}
                 #[cfg(any(windows,target_os="linux"))]
                 if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
             },
             Step::NeedsReview{lease}=>{
                 output(&serde_json::json!({"state":"uncertain","lease":lease}))?;
+                if let Some(s)=control.as_ref(){s.stage(Stage::NeedsReview,Some(&lease))?;}
                 #[cfg(any(windows,target_os="linux"))]
                 if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
                 return Err("execution needs review".into());
@@ -211,10 +246,26 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
                 #[cfg(any(windows,target_os="linux"))]
                 if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
                 let Some(next)=next_ms else{break;};
-                let delay=next.min(grant.valid_until_ms).saturating_sub(now()?).max(1);
-                tokio::select!{signal=tokio::signal::ctrl_c()=>{signal?;break;},_=tokio::time::sleep(Duration::from_millis(delay))=>{}}
+                if let Some(s)=control.as_ref(){s.stage(Stage::Waiting,None)?;}
+                // Poll only mailbox/stop flag, not SQLite, while waiting for
+                // the scheduler's next wall event. Never spin on a ready job.
+                let wake=next.min(grant.valid_until_ms);
+                loop{
+                    let left=wake.saturating_sub(now()?);
+                    if left==0||service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{break;}
+                    tokio::time::sleep(Duration::from_millis(left.min(1000))).await;
+                }
             }
         }
     }
+    if let Some(s)=control.as_ref(){s.stage(Stage::Draining,None)?;}
     drop(q);conn.close().await?;Ok(())
+    }.await;
+    if let Some(s)=control.as_ref(){
+        // Preserve an already published exact NeedsReview lease; a generic
+        // error may be an unacknowledged DB transition, never a success.
+        if result.is_ok(){s.stage(Stage::Stopped,None)?;}
+        else{let _=s.mark_failed();}
+    }
+    result
 }
