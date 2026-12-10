@@ -81,3 +81,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+### F14 CLI humano (laboratorio)
+
+Handoff y lifecycle host-side escritos, no ejecutados. Autenticación nativa del usuario, permisos nativos y gasto adicional cero requieren verificación externa antes de lanzar. Eventos estructurados, control programático de sesión/compactación y cuota: no disponibles en este modo del laboratorio. No se acredita soporte del proveedor.

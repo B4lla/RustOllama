@@ -10,3 +10,7 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+### F14 CLI humano
+
+10 pruebas de contrato `cargo test --locked -p ai-provider-gateway --test claude_manual` escritas, no ejecutadas. Sin cuenta real, CLI, PTY o evidencia de liberación física. Ver `docs/evidence/f14-claude-manual/closure.md`.

@@ -30,3 +30,7 @@ cargo clippy --locked -p ai-provider-gateway --all-targets -- -D warnings
 ```
 
 Revisar lockfile/MSRV antes de usar `--locked`. 14 tests Rust escritos: admisión, identidad/orden, reanudación, permisos exactos, caducidad/revocación, cancelación, resultado desconocido, usage y límites. No ejecutados en esta entrega. No hay evidencia de interoperabilidad, autenticación, permisos efectivos o seguridad. Los gates de F12/F05/F01/F06/F07 siguen abiertos.
+
+## Modo humano CLI (separado de SDK)
+
+Ver `docs/evidence/f14-claude-manual/closure.md`. No se abre una ruta de SDK de suscripción; API facturable bloqueada por A2. El handoff explícito no ejecuta el binario, no captura login ni autoriza acciones por sí mismo.
