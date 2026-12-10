@@ -1,0 +1,98 @@
+#![allow(clippy::unwrap_used,clippy::expect_used)]
+use ai_tool_broker::{Scope,Action,Policy,Rule,Decision,connector_oauth as o,marketplace_catalog as m,mcp_discovery as d,connectors as c,installation_journal as j};
+use ai_domain::{OwnerId,WorkspaceId,ConversationId};
+fn scope()->Scope{Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("ws").unwrap(),project:None,conversation:Some(ConversationId::parse("chat").unwrap())}}
+fn entry()->m::Entry{m::Entry{key:m::Key{id:"example".into(),version:"1".into()},publisher:"Example".into(),license:"Apache-2.0".into(),
+    source:m::Origin::Imported,homepage:None,endpoint:Some("https://example.com/mcp".into()),channel:m::Channel::RemoteHttp,risk:m::Risk::Unknown,
+    protocol:"mcp".into(),artifact_sha256:None,manifest_sha256:[1;32],capabilities:vec![]}}
+fn bind(s:&Scope)->o::Binding{o::Binding{scope:s.clone(),connector:"example".into(),account:"account".into(),manifest:[1;32],account_epoch:1,policy_revision:1}}
+fn metadata(e:&m::Entry)->o::Metadata{
+    o::Metadata::from_documents(e,"https://auth.example.com",br#"{"resource":"https://example.com/mcp","authorization_servers":["https://auth.example.com"]}"#,
+        br#"{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/authorize","token_endpoint":"https://auth.example.com/token","code_challenge_methods_supported":["S256"],"response_types_supported":["code"],"token_endpoint_auth_methods_supported":["none"],"authorization_response_iss_parameter_supported":true}"#,
+        "public-client",vec!["tools:read".into()],[2;32],true).unwrap()
+}
+fn ask(r:&ai_tool_broker::Request)->Policy{Policy::new(vec![Rule{scope:r.scope.clone(),action:r.action,decision:Decision::Ask,fingerprint:Some(r.fingerprint)}])}
+fn browser(s:&Scope)->o::BrowserFlow{
+    let e=entry();let p=o::Plan::new(bind(s),&e,metadata(&e),49152,1,1000,true).unwrap();
+    let policy=ask(p.request());let approval=policy.approve(p.request(),1,1000).unwrap();
+    p.authorize_browser(&policy,approval,&bind(s),2).unwrap()
+}
+fn state(url:&str)->String{url.split('&').find_map(|s|s.strip_prefix("state=")).unwrap().into()}
+#[test]
+fn oauth_pkce_resource_and_single_use_exchange(){
+    let s=scope();let b=browser(&s);let url=b.authorization_url();
+    assert!(url.contains("code_challenge_method=S256"));assert!(url.contains("resource=https%3A%2F%2Fexample.com%2Fmcp"));assert!(!url.contains("code_verifier"));
+    let q=format!("state={}&code=abc&iss=https%3A%2F%2Fauth.example.com",state(&url));
+    let redirect=b.redirect_uri().to_owned();let x=b.callback(&redirect,&q,&bind(&s),3).unwrap();
+    let policy=ask(x.request());let a=policy.approve(x.request(),3,1000).unwrap();
+    let t=x.authorize_exchange(&policy,a,&bind(&s),4).unwrap();
+    assert_eq!(t.endpoint(),"https://auth.example.com/token");assert!(t.body().contains("code_verifier="));assert!(t.body().contains("resource=https%3A%2F%2Fexample.com%2Fmcp"));
+    let token=t.accept(br#"{"access_token":"fixture","token_type":"Bearer","expires_in":60,"scope":"tools:read"}"#,&bind(&s),5,true).unwrap();
+    assert_eq!(token.bearer(&bind(&s),"https://example.com/mcp",6).unwrap(),"fixture");
+    assert_eq!(token.bearer(&bind(&s),"https://other.example.com/mcp",6),Err(o::Error::Denied));
+    assert_eq!(token.bearer(&bind(&s),"https://example.com/mcp",60005),Err(o::Error::Expired));
+}
+#[test]
+fn oauth_rejects_mixed_issuer_duplicate_state_and_expiry(){
+    let s=scope();
+    for suffix in ["&iss=https%3A%2F%2Fevil.example.com","&iss=https%3A%2F%2Fauth.example.com&state=duplicate",""]{
+        let b=browser(&s);let q=format!("state={}&code=abc{suffix}",state(&b.authorization_url()));let uri=b.redirect_uri().to_owned();
+        assert!(b.callback(&uri,&q,&bind(&s),3).is_err());
+    }
+    let b=browser(&s);let uri=b.redirect_uri().to_owned();assert_eq!(b.callback(&uri,"state=x&code=y",&bind(&s),1000).err(),Some(o::Error::Expired));
+}
+#[test]
+fn oauth_never_accepts_scope_escalation_or_refresh_token(){
+    let s=scope();
+    for raw in [br#"{"access_token":"x","token_type":"Bearer","expires_in":60,"scope":"tools:write"}"#.as_slice(),
+        br#"{"access_token":"x","token_type":"Bearer","expires_in":60,"refresh_token":"secret"}"#.as_slice()]{
+        let b=browser(&s);let q=format!("state={}&code=abc&iss=https%3A%2F%2Fauth.example.com",state(&b.authorization_url()));
+        let uri=b.redirect_uri().to_owned();let x=b.callback(&uri,&q,&bind(&s),3).unwrap();let p=ask(x.request());let a=p.approve(x.request(),3,1000).unwrap();
+        assert!(x.authorize_exchange(&p,a,&bind(&s),4).unwrap().accept(raw,&bind(&s),5,true).is_err());
+    }
+}
+fn manager()->(c::ConnectorManager,d::Target){
+    let s=scope();let manifest=c::Manifest{connector:"example".into(),version:"1".into(),manifest_sha256:[1;32],transport:c::Transport::RemoteHttp};
+    let mut m=c::ConnectorManager::new(s.clone(),[2;32]).unwrap();m.install_reviewed(manifest.clone()).unwrap();
+    let binding=c::Binding{key:c::AccountKey{connector:"example".into(),account:"account".into()},manifest_sha256:[1;32],target_sha256:[3;32],
+        environment:c::Environment::Test,policy_revision:1};
+    (m,d::Target{scope:s,binding,account_epoch:1,endpoint:"https://example.com/mcp".into(),authorization:[4;32],manifest})
+}
+fn page(id:u64,name:&str,cursor:Option<&str>)->Vec<u8>{
+    serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete","tools":[{"name":name,"description":"Fixture","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}],"nextCursor":cursor,"ttlMs":1000,"cacheScope":"private"}})).unwrap()
+}
+#[test]
+fn modern_discovery_pagination_and_off_by_default(){
+    let(mut m,t)=manager();let mut s=d::Session::start(&mut m,t.clone(),[5;32],1,1000,true).unwrap();
+    let p=s.next(&t,2).unwrap();let body:serde_json::Value=serde_json::from_slice(p.body()).unwrap();
+    assert_eq!(body["method"],"tools/list");assert_eq!(body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],d::VERSION);
+    assert!(!s.accept(p,&page(1,"a",Some("next")),&t,3,true).unwrap());
+    let p=s.next(&t,4).unwrap();assert!(s.accept(p,&page(2,"b",None),&t,5,true).unwrap());
+    let snap=s.finish(&t,6).unwrap();let tools=snap.candidates(&t,7).unwrap();assert_eq!(tools.len(),2);
+    let r=d::ReviewedTool{name:"a".into(),schema_hash:tools[0].schema_hash,action:Action::Write};
+    snap.publish(&mut m,&t,&[r],snap.digest(),8,true).unwrap();
+    assert!(m.exposed(&t.binding,false,9).unwrap().is_empty());
+}
+#[test]
+fn discovery_rejects_duplicate_and_unverified_target(){
+    let(mut m,t)=manager();let mut s=d::Session::start(&mut m,t.clone(),[5;32],1,1000,true).unwrap();
+    let p=s.next(&t,2).unwrap();assert_eq!(s.accept(p,&page(1,"a",None),&t,3,false),Err(d::Error::Denied));
+    let p=s.next(&t,4).unwrap();s.accept(p,&page(1,"a",Some("next")),&t,5,true).unwrap();
+    let p=s.next(&t,6).unwrap();assert_eq!(s.accept(p,&page(2,"a",None),&t,7,true),Err(d::Error::Duplicate));
+    assert_eq!(s.finish(&t,8).err(),Some(d::Error::Incomplete));
+}
+#[test]
+fn journal_receipt_requires_revocation_and_exact_persisted_head(){
+    use sha2::{Digest,Sha256};
+    let s=scope();let e=entry();let raw=m::encode(vec![e.clone()]).unwrap();let digest=Sha256::digest(&raw).into();
+    let mut cat=m::Catalog::new(s.clone(),[6;32]).unwrap();let ev=m::Evidence{key:e.key.clone(),entry_digest:m::entry_digest(&e).unwrap(),trust:m::Trust::PublisherReviewed,evidence:[7;32]};
+    let revision=cat.load(&s,0,&raw,digest,&[ev],1,1000).unwrap();
+    let c=cat.prepare(&s,revision,m::Operation::Install,&e.key,[8;32],2).unwrap();
+    let plan=j::Plan::prepare(&s,&c,None,None,"manifest",[9;32],"review",false).unwrap();
+    let head=j::Head{installation:"example".into(),revision:1,activation:1,active:Some(j::Version{revision:1,installed:c.next().unwrap().clone()}),retired:false};
+    let step=plan.step().fingerprint;
+    let receipt=plan.confirm(&s,j::Committed{step,head:head.clone(),evidence:[10;32],accounts_revoked:true},true).unwrap();
+    assert!(receipt.validates(&s,&c));assert_eq!(receipt.head(),&head);
+    let plan=j::Plan::prepare(&s,&c,None,None,"manifest",[9;32],"review",false).unwrap();
+    assert_eq!(plan.confirm(&s,j::Committed{step,head,evidence:[10;32],accounts_revoked:false},true).err(),Some(j::Error::Denied));
+}

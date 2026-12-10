@@ -12,6 +12,7 @@ registry-http-lab = ["dep:reqwest", "dep:tokio"]
 [dependencies]
 ai-domain = { path = "../domain" }
 sha2.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

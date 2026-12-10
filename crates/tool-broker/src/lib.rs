@@ -4,6 +4,9 @@ pub mod connectors;
 pub mod marketplace_catalog;
 pub mod registry_sync;
 pub mod connector_artifact;
+pub mod connector_oauth;
+pub mod mcp_discovery;
+pub mod installation_journal;
 #[cfg(feature="registry-http-lab")]
 pub mod registry_http;
 pub mod web_policy;

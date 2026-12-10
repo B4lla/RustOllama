@@ -44,3 +44,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Registry y artefactos
 
 `registry_sync` prepara resultados por búsqueda y `registry_http` (opt-in) trae páginas con autorización DNS/GET; `connector_artifact` verifica y publica bytes locales sin ejecución. Ver `docs/evidence/f17-registry-artifacts/closure.md`.
+
+## OAuth, descubrimiento y journal
+
+`connector_oauth`, `mcp_discovery` e `installation_journal` desarrollan flujo PKCE, descubrimiento moderno y handoff de instalación. Sin conexión real ni activación automática. Ver `docs/evidence/f17-marketplace-connections/closure.md`.

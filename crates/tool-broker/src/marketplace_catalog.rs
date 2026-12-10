@@ -84,7 +84,7 @@ pub struct Catalog{
 }
 fn digest(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_le_bytes());h.update(b);}
-fn part(s:&str)->bool{
+pub(super) fn part(s:&str)->bool{
     !s.is_empty()&&s.len()<=128&&s!="."&&s!=".."&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))
 }
 fn text(s:&str,max:usize)->bool{!s.trim().is_empty()&&s.len()<=max&&!s.chars().any(char::is_control)}

@@ -620,3 +620,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 Registry y artefactos
 
 - D133/D136/D139: API pública v0.1, búsqueda acotada, TTL de snapshot candidato 24 h, review externo por versión y endpoint, no trust por listing. registry-http-lab reutiliza reqwest/tokio con TLS/net; verificar lock/advisories y TLS. Artefacto local cap 256 MiB y firma atestiguada, staging sin ejecución; falta verificador firma, journal/refcounts, ACL/sandbox, paquetes y UI. Ver `docs/evidence/f17-registry-artifacts/closure.md`.
+
+### F17 OAuth y conexiones
+
+- D133/D136/D139: subconjunto OAuth público pre-registrado PKCE S256 y MCP 2026-07-28 tools/list, no fallback, TTL acotados, sin refresh, DCR/CIMD, listener o transporte efectivo. Reusar PR #1/#13 para journal/vault/invocación; no habilitar sin transacción de producto y ACL. Ver `docs/evidence/f17-marketplace-connections/closure.md`.
