@@ -34,3 +34,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 registro v2
 
 5 pruebas adicionales escritas (40 acumuladas), no ejecutadas. Sin backend físico. Ver docs/evidence/f14-claude-review-recovery/closure.md.
+
+
+### F14 recibos persistentes
+
+6 pruebas nuevas escritas (46 acumuladas), no ejecutadas. Sin backend físico. Ver docs/evidence/f14-claude-process-receipts/closure.md.

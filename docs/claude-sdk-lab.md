@@ -47,3 +47,6 @@ F14 supervisor durable y PreparedHost compuestos; backend Platform y fuente dura
 
 
 F14 Journal v2 y recover_saved escritos; metadata privada codificada, no cifrada; identidad durable del árbol y backend OS pendientes. Ver docs/evidence/f14-claude-review-recovery/closure.md.
+
+
+F14 recibos persistentes y correlación de recovery: identidad histórica, no prueba de OS ni árbol. Ver docs/evidence/f14-claude-process-receipts/closure.md.

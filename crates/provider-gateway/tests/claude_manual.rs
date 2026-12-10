@@ -638,3 +638,88 @@ mod record_tests {
         assert!(!j.pending().unwrap());
     }
 }
+
+mod lifecycle_receipt_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::journal as j;
+    use std::{fs, path::Path};
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap(); let p = fs::canonicalize(d.path()).unwrap(); (d,p)
+    }
+    fn reserve(root: &Path) -> (j::Journal, Review) {
+        let mut g = gate(); let v = verified(); let r = preview(&mut g, &v);
+        let mut j = j::Journal::open(root).unwrap(); j.reserve(&r).unwrap(); (j,r)
+    }
+    fn spawned(r: &Review) -> SpawnProof {
+        SpawnProof { review: r.clone(), process: process(), observed_target: r.verified.target.clone(),
+            evidence: evidence("spawn-receipt") }
+    }
+    #[test]
+    fn process_and_lifecycle_survive_restart() {
+        let (_d, root) = root();
+        let r = {
+            let (mut j, r) = reserve(&root);
+            j.record_spawn(&spawned(&r)).unwrap();
+            j.record_exit(&r, &process()).unwrap();
+            j.record_stop(&r).unwrap(); j.record_stop_ack(&r).unwrap(); r
+        };
+        let mut j = j::Journal::open(&root).unwrap();
+        let h = j.lifecycle(&r).unwrap();
+        assert_eq!(h.process, Some(process()));
+        assert!(h.stop_requested && h.stop_acknowledged && h.direct_child_exited);
+        assert_eq!(h.spawn_evidence, Some(evidence("spawn-receipt")));
+        let mut proof = release(&r); proof.reconciliation = Some(evidence("recovery"));
+        j.clear_after_release(&proof).unwrap();
+        assert!(!j.pending().unwrap()); assert!(!root.join("claude-manual.lifecycle").exists());
+    }
+    #[test]
+    fn known_process_rejects_reused_pid_and_no_spawn_release() {
+        let (_d, root) = root(); let (mut j, r) = reserve(&root);
+        j.record_spawn(&spawned(&r)).unwrap();
+        let mut p = release(&r); p.process = Some(ProcessRef { pid: 7, start_identity: 11 });
+        assert_eq!(j.clear_after_release(&p), Err(j::Error::Correlation));
+        p.process = None; p.end = End::NoSpawn;
+        assert_eq!(j.clear_after_release(&p), Err(j::Error::Correlation));
+        assert!(j.pending().unwrap());
+    }
+    #[test]
+    fn unknown_stop_requires_reconciliation_even_with_live_owner() {
+        let (_d, root) = root(); let (mut j, r) = reserve(&root);
+        j.record_spawn(&spawned(&r)).unwrap(); j.record_stop(&r).unwrap();
+        assert_eq!(j.clear_after_release(&release(&r)), Err(j::Error::Reconciliation));
+        let mut p = release(&r); p.reconciliation = Some(evidence("independent"));
+        j.clear_after_release(&p).unwrap();
+    }
+    #[test]
+    fn duplicate_or_foreign_receipts_rejected() {
+        let (_d, root) = root(); let (mut j, r) = reserve(&root);
+        j.record_spawn(&spawned(&r)).unwrap();
+        assert_eq!(j.record_spawn(&spawned(&r)), Err(j::Error::Correlation));
+        let mut wrong = r.clone(); wrong.serial += 1;
+        assert_eq!(j.record_stop(&wrong), Err(j::Error::Correlation));
+        assert_eq!(j.record_stop_ack(&r), Err(j::Error::Correlation));
+        assert_eq!(j.record_exit(&r, &ProcessRef { pid: 7, start_identity: 11 }), Err(j::Error::Correlation));
+    }
+    #[test]
+    fn partial_or_orphan_receipt_blocks_admission() {
+        let (_d, root) = root(); let (mut j, r) = reserve(&root);
+        j.record_spawn(&spawned(&r)).unwrap();
+        let path = root.join("claude-manual.lifecycle");
+        let mut bytes = fs::read(&path).unwrap(); bytes.pop();
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(j.pending(), Err(j::Error::Corrupt));
+        fs::remove_file(root.join("claude-manual.pending")).unwrap();
+        assert_eq!(j.pending(), Err(j::Error::Corrupt));
+    }
+    #[test]
+    fn reservation_without_receipt_is_not_proof_of_no_spawn() {
+        let (_d, root) = root(); let (j, r) = reserve(&root); drop(j);
+        let mut j = j::Journal::open(&root).unwrap();
+        assert_eq!(j.lifecycle(&r).unwrap().process, None);
+        let mut p = ReleaseProof { review: r, process: None, end: End::NoSpawn,
+            evidence: evidence("absence"), reconciliation: None };
+        assert_eq!(j.clear_after_release(&p), Err(j::Error::Reconciliation));
+        p.reconciliation = Some(evidence("independent"));
+        j.clear_after_release(&p).unwrap();
+    }
+}

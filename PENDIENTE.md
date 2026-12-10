@@ -304,3 +304,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 Journal v2: revisión histórica completa y recover_saved sin reconstrucción externa; v1 compatible con revisión externa. 5 pruebas escritas.
 - [ ] F14 identidad durable del proceso/árbol, backend OS, ACL/retención de metadata privada, seguridad de recuperación y validación.
+
+
+- [x] F14 recibos de proceso: identidad de spawn, stop intent/ACK, salida directa y recuperación correlacionada; 6 tests escritos.
+- [ ] F14 identidad OS/boot y árbol físico, terminal no capturada, seguridad ACL/TOCTOU/durabilidad Windows, validación, daemon/UI y autorización/gasto.

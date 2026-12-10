@@ -1,6 +1,7 @@
 //! Physical preflight composition. No default backend or uncontained fallback.
 use super::{Handoff, ProcessRef, Review, Verified};
 use super::native::{Prepared, Profiles};
+use super::journal::Lifecycle;
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
 
 /// Platform owns native OS handles, native login, terminal without retention,
@@ -14,6 +15,9 @@ pub trait Platform {
     fn start(&mut self, prepared: &Prepared, handoff: &Handoff,
         isolation: &Isolation) -> Result<Launch, BackendError>;
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError>;
+    fn reconcile(&mut self, review: &Review, _history: &Lifecycle) -> Result<Observation, BackendError> {
+        self.observe(review)
+    }
     fn stop(&mut self, review: &Review, process: Option<&ProcessRef>) -> Result<(), BackendError>;
 }
 pub struct PreparedHost<P: Platform> {
@@ -58,6 +62,9 @@ impl<P: Platform> Host for PreparedHost<P> {
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         self.platform.observe(review)
+    }
+    fn reconcile(&mut self, review: &Review, history: &Lifecycle) -> Result<Observation, BackendError> {
+        self.platform.reconcile(review, history)
     }
     fn stop(&mut self, review: &Review, process: Option<&ProcessRef>) -> Result<(), BackendError> {
         self.inspected = None;

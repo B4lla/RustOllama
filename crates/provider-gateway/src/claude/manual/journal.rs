@@ -2,12 +2,15 @@
 //! native session IDs are serialized; v2 contains private review metadata. OS lock is cooperative, not sandbox.
 //! A trusted host owns a private directory on a local filesystem. Directory
 //! durability on Windows and ACL/reparse checks need independent validation.
-use super::{End, ReleaseProof, Review};
+use super::{End, ProcessRef, ReleaseProof, Review, SpawnProof};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
 
 mod record;
+mod lifecycle;
+pub use lifecycle::Lifecycle;
+use lifecycle::Event;
 
 const MAGIC: &[u8] = b"rust-ai-claude-reservation-v1\n";
 const SIZE: usize = MAGIC.len() + 65;
@@ -60,6 +63,7 @@ fn checked_file(path: &Path) -> Result<(), Error> {
 pub struct Journal {
     root: PathBuf,
     marker: PathBuf,
+    lifecycle: PathBuf,
     // Retained for entire owner lifetime; OS unlocks on drop. Marker stays.
     _lock: File,
     owned: Option<[u8; 32]>,
@@ -70,16 +74,18 @@ impl Journal {
             !fs::symlink_metadata(root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }
         let lock_path = root.join("claude-manual.lock");
         let marker = root.join("claude-manual.pending");
-        checked_file(&lock_path)?; checked_file(&marker)?;
+        let lifecycle = root.join("claude-manual.lifecycle");
+        checked_file(&lock_path)?; checked_file(&marker)?; checked_file(&lifecycle)?;
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(&lock_path).map_err(|_| Error::Io)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;
-        Ok(Self { root: root.into(), marker, _lock: lock, owned: None })
+        Ok(Self { root: root.into(), marker, lifecycle, _lock: lock, owned: None })
     }
     fn check_root(&self) -> Result<(), Error> {
         if fs::canonicalize(&self.root).map_err(|_| Error::Path)? != self.root ||
             !fs::symlink_metadata(&self.root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }
-        checked_file(&self.marker)
+        checked_file(&self.marker)?;
+        checked_file(&self.lifecycle)
     }
     fn sync_parent(&self) -> Result<(), Error> {
         #[cfg(unix)]
@@ -108,7 +114,67 @@ impl Journal {
             Err(_) => Err(Error::Io),
         }
     }
-    pub fn pending(&self) -> Result<bool, Error> { Ok(self.read_marker()?.is_some()) }
+    fn read_lifecycle(&self) -> Result<Option<Vec<u8>>, Error> {
+        self.check_root()?;
+        match File::open(&self.lifecycle) {
+            Ok(f) => {
+                let mut bytes = Vec::new();
+                f.take((lifecycle::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                if bytes.is_empty() || bytes.len() > lifecycle::MAX_BYTES { return Err(Error::Corrupt); }
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::Io),
+        }
+    }
+    pub fn pending(&self) -> Result<bool, Error> {
+        let marker = self.read_marker()?;
+        let events = self.read_lifecycle()?;
+        match (marker, events) {
+            (None, None) => Ok(false),
+            (None, Some(_)) => Err(Error::Corrupt),
+            (Some(marker), Some(events)) => {
+                if !marker.starts_with(record::MAGIC) { return Err(Error::Corrupt); }
+                let review = record::decode(&marker)?;
+                lifecycle::decode(&events, &review_digest(&review))?;
+                Ok(true)
+            }
+            (Some(_), None) => Ok(true),
+        }
+    }
+    /// Historical process identity; absence means unknown, not no spawn.
+    pub fn lifecycle(&self, review: &Review) -> Result<Lifecycle, Error> {
+        if !self.matches_review(review)? { return Err(Error::Correlation); }
+        match self.read_lifecycle()? {
+            Some(bytes) => Ok(lifecycle::decode(&bytes, &review_digest(review))?.0),
+            None => Ok(Lifecycle::default()),
+        }
+    }
+    fn append_event(&mut self, review: &Review, event: Event<'_>) -> Result<(), Error> {
+        if self.owned != Some(review_digest(review)) || !self.matches_review(review)? {
+            return Err(Error::Correlation);
+        }
+        let previous = self.read_lifecycle()?;
+        let next = lifecycle::append(previous.as_deref().unwrap_or(&[]), &review_digest(review), event)?;
+        let mut options = OpenOptions::new();
+        options.append(true);
+        if previous.is_none() { options.create_new(true); }
+        let mut f = options.open(&self.lifecycle).map_err(|_| Error::Io)?;
+        f.write_all(&next).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
+        self.sync_parent()
+    }
+    pub fn record_spawn(&mut self, proof: &SpawnProof) -> Result<(), Error> {
+        self.append_event(&proof.review, Event::Spawn(&proof.process, &proof.evidence))
+    }
+    pub fn record_stop(&mut self, review: &Review) -> Result<(), Error> {
+        self.append_event(review, Event::Stop)
+    }
+    pub fn record_stop_ack(&mut self, review: &Review) -> Result<(), Error> {
+        self.append_event(review, Event::StopAck)
+    }
+    pub fn record_exit(&mut self, review: &Review, process: &ProcessRef) -> Result<(), Error> {
+        self.append_event(review, Event::Exit(process))
+    }
     /// Historical metadata only. Never feed into admission or authorize
     /// a new process. Expired account snapshots remain recoverable.
     pub fn saved_review(&self) -> Result<Option<Review>, Error> {
@@ -157,6 +223,21 @@ impl Journal {
             return Err(Error::Reconciliation);
         }
         if !self.matches_review(&proof.review)? { return Err(Error::Correlation); }
+        let events = self.lifecycle(&proof.review)?;
+        if let Some(expected) = &events.process {
+            if proof.end != End::ProcessTreeReleased || proof.process.as_ref() != Some(expected) {
+                return Err(Error::Correlation);
+            }
+        }
+        if events.stop_requested && !events.stop_acknowledged && proof.reconciliation.is_none() {
+            return Err(Error::Reconciliation);
+        }
+        // Remove receipts only after validated release, then reservation.
+        // Crash between removals leaves the marker and requires recovery.
+        if self.read_lifecycle()?.is_some() {
+            fs::remove_file(&self.lifecycle).map_err(|_| Error::Io)?;
+            self.sync_parent()?;
+        }
         fs::remove_file(&self.marker).map_err(|_| Error::Io)?;
         self.sync_parent()?;
         self.owned = None;

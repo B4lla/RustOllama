@@ -70,6 +70,11 @@ pub trait Host {
     /// as far as the OS permits. The user supplies login within native UI.
     fn launch(&mut self, handoff: &Handoff, isolation: &Isolation) -> Result<Launch, BackendError>;
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError>;
+    /// Recovery receives historical identity, never an authorization to adopt
+    /// or signal that PID. Native host must verify its OS/boot/tree identity.
+    fn reconcile(&mut self, review: &Review, _history: &journal::Lifecycle) -> Result<Observation, BackendError> {
+        self.observe(review)
+    }
     /// Request termination of contained process/terminal. ACK is not release.
     fn stop(&mut self, review: &Review, process: Option<&ProcessRef>) -> Result<(), BackendError>;
 }
@@ -150,13 +155,19 @@ impl<H: Host> Supervisor<H> {
             !self.recovery_required { return Err(Error::RecoveryRequired); }
         let j = self.journal.as_ref().ok_or(Error::RecoveryRequired)?;
         if !j.matches_review(review)? { return Err(Error::Correlation); }
-        let proof = match self.host.observe(review) {
+        let history = j.lifecycle(review)?;
+        let proof = match self.host.reconcile(review, &history) {
             Ok(Observation::Released(proof)) => proof,
             _ => return Err(Error::Uncertain),
         };
         if &proof.review != review || proof.reconciliation.is_none() ||
             proof.reconciliation.as_ref() == Some(&proof.evidence) {
             return Err(Error::Correlation);
+        }
+        if let Some(expected) = &history.process {
+            if proof.end != End::ProcessTreeReleased || proof.process.as_ref() != Some(expected) {
+                return Err(Error::Correlation);
+            }
         }
         let j = self.journal.as_mut().ok_or(Error::RecoveryRequired)?;
         if let Err(e) = j.clear_after_release(&proof) {
@@ -235,6 +246,14 @@ impl<H: Host> Supervisor<H> {
             Ok(Launch::Spawned(proof)) => {
                 if proof.review != preview.review { self.quarantine(); return Err(Error::Correlation); }
                 if let Some(a) = &mut self.active { a.process = Some(proof.process.clone()); }
+                if let Some(j) = &mut self.journal {
+                    if let Err(e) = j.record_spawn(&proof) {
+                        self.storage_fault = true;
+                        self.quarantine();
+                        let _ = self.request_stop_inner();
+                        return Err(e.into());
+                    }
+                }
                 let post = self.host.inspect(&live.verified);
                 // Even if inspection failed, retain the exact child and stop.
                 let current = match &post { Ok(p) => &p.verified, Err(_) => &live.verified };
@@ -280,8 +299,19 @@ impl<H: Host> Supervisor<H> {
         if self.gate.phase() != Phase::Uncertain { self.gate.request_stop(&a.preview.review)?; }
         // Latch before effect. A lost ACK never causes an automatic retry.
         a.stop = Stop::Requested;
+        // Never skip an urgent stop solely because storage failed. Latch
+        // uncertainty; stop is not repeated and release still requires proof.
+        if let Some(j) = &mut self.journal {
+            if j.record_stop(&a.preview.review).is_err() { self.storage_fault = true; }
+        }
         match self.host.stop(&a.preview.review, a.process.as_ref()) {
-            Ok(()) => { a.stop = Stop::Acknowledged; Ok(()) }
+            Ok(()) => {
+                a.stop = Stop::Acknowledged;
+                if let Some(j) = &mut self.journal {
+                    if j.record_stop_ack(&a.preview.review).is_err() { self.storage_fault = true; }
+                }
+                Ok(())
+            }
             Err(_) => { a.stop = Stop::Unknown; self.quarantine(); Err(Error::Uncertain) }
         }
     }
@@ -317,8 +347,15 @@ impl<H: Host> Supervisor<H> {
                 if self.active.as_ref().and_then(|a| a.process.as_ref()) != Some(&process) => {
                     self.quarantine(); return Err(Error::Correlation);
                 }
-            Ok(Observation::DirectChildExited(_)) => {
-                if let Some(a) = &mut self.active { a.direct_child_exited = true; }
+            Ok(Observation::DirectChildExited(process)) => {
+                if let Some(a) = &mut self.active {
+                    if !a.direct_child_exited {
+                        a.direct_child_exited = true;
+                        if let Some(j) = &mut self.journal {
+                            if j.record_exit(&p.review, &process).is_err() { self.storage_fault = true; }
+                        }
+                    }
+                }
                 let _ = self.request_stop_inner();
             }
             Ok(Observation::Alive(_)) => {
