@@ -43,3 +43,20 @@ cargo test --locked -p ai-runtime-llamacpp --test placement_search
 cargo test --locked -p ai-runtime-llamacpp --test distributed
 ```
 10 pruebas nuevas escritas, no ejecutadas. Requiere calibración física, IDs autenticados, runtime/protocolo fijados, reservas F21 y RPC seguro antes de producto.
+
+## F20/F20a — lifecycle conjunto RPC
+
+`rpc_supervisor` coordina 2–3 nodos bajo un RunId y fence por participante (incarnation/job/node/peer epoch/generation), con revisión y configuración de workload exactas, reserva y grant de datos diferenciados. `Spec.expected` describe topología revisada (no observada), se comprueba su estructura con el contrato Placement. No se acepta un grant de control como autorización de datos; cada worker requiere enlace y evidencia de aislamiento independiente. Digests son referencias suministradas por el host, no firmas ni prueba criptográfica.
+
+1. `poll` emite una sola vez intents de arranque para workers. Sólo tras readiness de todos emite arranque de coordinador. Readiness exige revisión/protocolo, reserva, grant y evidencia exactas. El host debe persistir el checkpoint antes de dispatch y ejecutar bajo autorización; este laboratorio no implementa dicha transacción.
+2. Una vez todos listos, exige receipt de placement efectivo distinto del review inicial, con rangos, dispositivos/backend/revisiones y enlaces exactos. Cambio implica parada, no redistribución, fallback o migración KV.
+3. Heartbeat monotónico secuencial por fence, plazos start/run y lease explícito, renovación únicamente antes de caducidad y sin cambiar ruta/grant. Tiempo monotónico suministrado por host. Cualquier expiración, desconexión, revocación, cancelación o error genera parada conjunta; stop intent repetible, incluye reserva y grant exactos.
+4. Resultado de generación y calidad aceptados bajo política exacta son provisionales mientras dure cleanup. Todos los participantes, incluso no lanzados, requieren recibo positivo de ausencia de proceso/launch en vuelo, grant cerrado y reserva liberada. No se infiere cleanup por timeout. El estado terminal sólo se alcanza cuando todos confirman.
+5. Checkpoint opaco en memoria y recuperación en la misma base de reloj: ante reinicio lógico pasa todo participante no liberado a incierto, sin reemitir start ni replay. No hay serialización, almacenamiento autenticado ni mecanismo de reconciliación OS. Tras reboot que invalida el reloj se necesita autoridad de reloj/epochs nueva, aún pendiente.
+
+```sh
+cargo test --locked -p ai-runtime-llamacpp --test rpc_supervisor
+cargo test --locked -p ai-runtime-llamacpp --test distributed
+```
+
+16 pruebas nuevas escritas, no ejecutadas. No se inicia llama-server/ggml-rpc-server ni se abre puerto. F02/F19/F19a, upstream y protocolo, túnel, reservas atómicas, host supervisor y mediciones físicas permanecen bloqueantes.

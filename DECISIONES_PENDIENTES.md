@@ -604,3 +604,7 @@ D162/D172/D173/D182/D183 avanzan parcialmente. Caps de búsqueda, orden por suma
 ## F22 — diagnóstico OpenVINO manual
 
 D178–D184: API pública 2025 revisada, SDK exacto y hashes/licencias aún por verificar. CMake exige selección explícita sin descarga; el helper manual limita IDs, IR f32 estático, dimensiones y repeticiones, rechaza aliases de dispositivo efectivo no mapeados. Límites 4096 elementos, 32 IDs y seis inferencias son defensivos; tolerancias numéricas las proporciona revisor, no hay criterio de calidad de producto. No se supone CPU/GPU/NPU disponible por enumeración ni se elige modelo auxiliar. Quedan supervisión OS, conversión, caché, memoria, integración y evidencia física. Sin cambio A1–A5.
+
+## F20 — lifecycle conjunto offline
+
+D161/D162/D165 avanzan parcialmente. Coordinación de 2–3 nodos con intents exactos y stop repetible; separación grants datos, fence, lease, heartbeat y placement real, resultado provisional hasta cierre confirmado. Los límites de nodos/dispositivos/rangos son defensivos del laboratorio. Checkpoint en memoria no acredita durabilidad o recuperación OS; resolver almacenamiento autenticado, reloj reboot, autoridad de reserva/release, dispatch atómico, revocación efectiva, integración de supervisor y túnel antes de producto. Sin fijar flags/upstream, certificados o firewall; no ejecutar RPC. D160–D168 siguen abiertos.

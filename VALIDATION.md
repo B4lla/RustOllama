@@ -18,3 +18,7 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ## F22 — probe nativo OpenVINO
 
 Código C++17/CMake y lector Rust OVP1 escritos; API oficial 2025 consultada. 12 pruebas Rust escritas, no ejecutadas. Sin SDK instalado, versión seleccionada, compilación C++/Rust, ejecución, mediciones, CI ni compatibilidad física. Ver native/openvino-probe/README.md. No se declaran fases cerradas.
+
+## F20/F20a — supervisor conjunto
+
+16 pruebas Rust escritas, no ejecutadas. Coordinador offline de 2–3 nodos, intents de arranque/parada, fencing, TTL, placement, recibos de cierre y checkpoint en memoria. No persistencia, compilación, RPC real, red, OS, reservas físicas ni ejecución. Sin fases aceptadas.

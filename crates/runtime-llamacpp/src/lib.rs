@@ -4,3 +4,5 @@ pub mod distributed;
 pub mod sse;
 
 pub mod placement_search;
+
+pub mod rpc_supervisor;

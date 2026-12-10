@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F20/F20a supervisor conjunto offline: spec exacta por nodo/workload/revisión/ruta/grant/reserva, arranque workers antes de coordinador, readiness y placement observado, fencing, heartbeat/lease/deadlines, cancelación, revocación, desconexión y cierre con recibos positivos de todos los nodos; checkpoint en memoria y recuperación sin replay. 16 pruebas Rust escritas, no ejecutadas.
+- [ ] F20 residual supervisor: persistencia autenticada y dispatch atómico de intents, integración F19 y F21 con reservas físicas, credenciales/data-plane y túnel real, supervisor OS/árbol, upstream/flags fijados, colector real y calidad, UI y gates físicos. Sin apertura de RPC ni ejecución real.
+
 - [x] F22 helper C++17 OpenVINO opt-in con CMake SDK exacto suministrado por operador, inventario de IDs CPU/GPU/NPU, inferencia de grafo ReLU o IR estático f32, verificación de dispositivo efectivo, warmup + cinco repeticiones, protocolo OVP1, lector Rust/CLI y comparación numérica CPU. 12 pruebas Rust escritas, no ejecutadas.
 - [ ] F22 residual del probe: SDK/driver/licencias/hashes, compilación física y ejecución Intel, identidad/pool, modelos auxiliares reales/tokenizer, conversión/caché, supervisor OS, timeout/cancelación y reservas comunes. Helper manual no es adapter de producto ni certifica compatibilidad, calidad o limpieza; gates F18/F21 abiertos.
 - [ ] Validación diferida: cargo test -p ai-runtime --test openvino_probe; build CMake con SDK revisado y capturas CPU/GPU/NPU.
