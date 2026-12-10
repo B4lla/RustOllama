@@ -7,6 +7,7 @@ pub mod delegation;
 pub mod memory;
 pub mod scheduler;
 pub mod questions;
+pub mod response_blocks;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
