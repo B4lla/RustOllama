@@ -34,7 +34,7 @@ impl CasAudit {
     pub fn clean(&self)->bool {self.missing==0&&self.corrupt==0&&self.untracked==0&&self.staging_entries==0&&self.pending_sweeps==0}
 }
 struct Layout {blobs:PathBuf,staging:PathBuf}
-fn check_entries(n:usize)->Result<()> {
+pub(super) fn check_entries(n:usize)->Result<()> {
     if n==0||n>MAX_ENTRIES {Err(StoreError::CasLimit)}else{Ok(())}
 }
 fn checked_add(a:u64,b:u64)->Result<u64>{a.checked_add(b).ok_or(StoreError::CasLimit)}
@@ -134,6 +134,28 @@ fn verify_path(path:&Path,expected:VerifiedBlob,output:impl Write)->Result<()> {
     copy_exact(&mut input,output,expected,|_|true)?;
     if source_stamp(&input.metadata()?)?!=before||source_stamp(&fs::symlink_metadata(path)?)?!=before{return Err(StoreError::SourceChanged);}
     Ok(())
+}
+/// Reuse exact size/hash and path checks without exposing or copying bytes.
+pub(super) fn verify_backup_candidates(
+    dir: &Path,
+    blobs: &[VerifiedBlob],
+) -> Result<(usize, usize, usize)> {
+    let Some(layout) = layout(dir, false)? else {
+        return Ok((0, blobs.len(), 0));
+    };
+    if fs::read_dir(&layout.staging)?.next().transpose()?.is_some() {
+        return Err(StoreError::BackupInventoryUnavailable);
+    }
+    let (mut verified, mut missing, mut corrupt) = (0, 0, 0);
+    for &blob in blobs {
+        match verify_path(&layout.blobs.join(name(&blob.hash)), blob, io::sink()) {
+            Ok(()) => verified += 1,
+            Err(StoreError::CasBlobMissing) => missing += 1,
+            Err(StoreError::CasContentMismatch) => corrupt += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((verified, missing, corrupt))
 }
 /// Publish bytes and register scoped metadata in a caller-owned transaction.
 /// Rollback may leave a physical orphan; never unlink it on failure.

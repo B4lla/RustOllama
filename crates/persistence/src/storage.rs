@@ -627,6 +627,36 @@ impl Instance {
         pool.close().await;
         result
     }
+    /// Read metadata and verify candidate blobs in one transaction under a
+    /// cooperative offline lease. No output file, payload export or authority.
+    pub async fn backup_content_preflight(
+        dir: &Path,
+        uid: u32,
+        limits: crate::CasAuditLimits,
+    ) -> Result<crate::BackupContentPreflight> {
+        let _lease = lease(dir)?;
+        if !validate_db_files(dir)? { return Err(StoreError::MissingDatabase); }
+        let pool = connect(&dir.join(DATABASE), true).await?;
+        let result = async {
+            let mut tx = pool.begin().await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+            if version != SCHEMA { return Err(StoreError::UnsupportedSchema(version)); }
+            let mut sqlite = crate::backup_inventory::inventory(&mut tx, version).await?;
+            if crate::physical_cas::cas_layout_present(dir)? { sqlite.fixture_blocked = true; }
+            integrity_on(&mut tx).await?;
+            let set = crate::backup_content::candidates(&mut tx, uid, limits).await?;
+            let (verified_blobs, missing_blobs, corrupt_blobs) =
+                crate::physical_cas::verify_backup_candidates(dir, &set.blobs)?;
+            tx.commit().await?;
+            Ok(crate::BackupContentPreflight {
+                sqlite, candidate_refs: set.candidates, excluded_refs: set.excluded,
+                unique_blobs: set.blobs.len(), expected_bytes: set.bytes,
+                verified_blobs, missing_blobs, corrupt_blobs,
+            })
+        }.await;
+        pool.close().await;
+        result
+    }
     /// Unencrypted SQLite snapshot for non-sensitive fixtures only.
     pub async fn backup(&self, destination: &Path) -> Result<()> {
         self.export_fixture_snapshot(destination).await.map(|_| ())

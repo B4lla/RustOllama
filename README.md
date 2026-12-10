@@ -6,6 +6,8 @@ Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de re
 
 ## Qué se ha hecho
 
+- PR-01: [preflight físico de SQLite/CAS](docs/adr/097-backup-content-preflight.md). Detecta archivos faltantes o corruptos bajo el mismo bloqueo de instancia, sin exportar datos.
+
 - PR-01: [auditoría offline de archivos y adjuntos antes de restaurar](docs/adr/096-restore-content-audit.md). Detecta supresiones ausentes, reapariciones y divergencias por ámbito sin modificar los datos.
 
 - PR-01: [copias de laboratorio con recibo verificado y reinicio en frío](docs/adr/095-reviewed-fixture-snapshots.md); las copias de datos reales siguen bloqueadas hasta resolver cifrado y restauración coordinada.

@@ -3,6 +3,7 @@
 mod backup_manifest;
 mod backup_rotation;
 mod backup_inventory;
+mod backup_content;
 mod cas_metadata;
 mod physical_cas;
 mod cas_retention;
@@ -68,6 +69,7 @@ mod storage;
 
 pub use backup_rotation::{preview_lab_rotation, RotationEntry, RotationError, RotationPreview, MAX_ROTATION_BYTES, MAX_ROTATION_ENTRIES, ROTATION_DAILY, ROTATION_WEEKLY};
 pub use backup_inventory::{BackupPreflight, BackupTableCount};
+pub use backup_content::BackupContentPreflight;
 pub use backup_manifest::{BackupManifest, CasInventory, CiphertextReceipt, ManifestError, BACKUP_MANIFEST_VERSION, MAX_BACKUP_MANIFEST_BYTES};
 pub use catalog::{ProjectRecord, ProjectRef, WorkspaceRecord};
 pub use cas_metadata::{CasNamespace, CasObject, BlobMetadata, CasReference, CasReferencePage, CasLeaseRecord, CasLeasePage};

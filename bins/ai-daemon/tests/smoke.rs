@@ -411,3 +411,40 @@ async fn offline_restore_content_outputs_counts_and_refuses_resurrection() -> Re
     assert!(!stdout.contains(owner.as_str()));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn backup_content_preflight_cli_does_not_export_or_hide_missing_blobs() -> Result<(), Box<dyn std::error::Error>> {
+    use ai_domain::OwnerId;
+    use ai_persistence::{BlobMetadata, CasNamespace, CasObject, Instance, PreferenceScope};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let uid = ai_ipc::linux::local_uid()?;
+    let owner = OwnerId::parse("test-private-owner")?;
+    let id = "test-private-reference";
+    let args = ["16", "4096"];
+    let command = || Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg("lab-backup-content-preflight").arg(dir.path()).args(args).output();
+    let store = Instance::initialize(dir.path()).await?;
+    store.bind_local_owner(uid, &owner).await?;
+    store.close().await;
+    let empty = command()?;
+    assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
+    assert!(String::from_utf8(empty.stdout)?.contains("all_candidates_verified=true backup_authorized=false"));
+    let mut store = Instance::open(dir.path()).await?;
+    store.record_cas_reference(uid, &PreferenceScope::Global, &CasObject { namespace: CasNamespace::Artifact, id: id.into() },
+        BlobMetadata { hash: [7;32], bytes: 42, committed_ms: 10 }, 11, false).await?;
+    store.close().await;
+    let missing = command()?;
+    assert!(!missing.status.success());
+    let stdout = String::from_utf8(missing.stdout)?;
+    assert!(stdout.contains("candidate_refs=1"));
+    assert!(stdout.contains("missing_blobs=1"));
+    assert!(stdout.contains("backup_authorized=false"));
+    assert!(!stdout.contains(id));
+    assert!(!stdout.contains(owner.as_str()));
+    assert!(!dir.path().join("cas-v1").exists());
+    Ok(())
+}
