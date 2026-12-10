@@ -15,6 +15,8 @@ const MAX_MANIFEST:usize=2048;
 const MAX_PROVIDER:usize=8192;
 #[derive(Clone)]
 pub(crate) struct Config{marketplace:Option<PathBuf>,provider:Option<PathBuf>}
+#[derive(Clone)]
+pub(crate) struct PlanningConfig{context:Option<PathBuf>,agents:Option<PathBuf>}
 impl Config{
     fn path(&self,p:Panel)->Option<&PathBuf>{match p{Panel::Studio=>self.marketplace.as_ref(),Panel::Providers=>self.provider.as_ref(),_=>None}}
 }
@@ -33,6 +35,22 @@ pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsStri
     let marketplace=path(market)?;let provider=path(provider)?;
     if marketplace==provider{return Err(invalid());}
     Ok((args,Some(Config{marketplace,provider})))
+}
+pub(crate) fn split_planning_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<PlanningConfig>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--planning-review").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let i=positions[0];
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--planning-review requires absolute context and agent-plan files (or - for one)");
+    if positions.len()!=1||i==0||i.checked_add(3)!=Some(args.len()){return Err(invalid());}
+    let tail=args.split_off(i);
+    let [_,context,agents]=tail.as_slice()else{return Err(invalid());};
+    let path=|p:&OsString|->io::Result<Option<PathBuf>>{
+        if p=="-"{return Ok(None);}
+        let p=PathBuf::from(p);if !p.is_absolute(){return Err(invalid());}Ok(Some(p))
+    };
+    let context=path(context)?;let agents=path(agents)?;
+    if context==agents{return Err(invalid());}
+    Ok((args,Some(PlanningConfig{context,agents})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,7 +200,7 @@ fn manager()->Result<ConnectorManager,Failure>{
         project:None,conversation:Some(ConversationId::parse("ui-metadata-lab").map_err(|_|Failure::Invalid)?)};
     ConnectorManager::new(scope,epoch).map_err(|_|Failure::Invalid)
 }
-enum Review{Manifest(Manifest),Provider(ProviderReview)}
+enum Review{Manifest(Manifest),Provider(ProviderReview),Context(crate::planning_review::ContextReview),Agents(crate::planning_review::AgentReview)}
 struct Pending{panel:Panel,cancel:Arc<AtomicBool>,rx:Receiver<Result<Review,Failure>>}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
@@ -190,7 +208,7 @@ pub enum Command{Read,Poll,Cancel,Apply,Select(u8),Rollback,Remove}
 pub(crate) enum Notice{Failed,MetadataChanged}
 #[derive(Default)]
 pub(crate) struct View{
-    config:Option<Config>,revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
+    config:Option<Config>,planning:Option<PlanningConfig>,revision:u64,pending:Option<Pending>,result:Option<(Panel,Result<Review,Failure>)>,
     manager:Option<ConnectorManager>,previous:BTreeMap<String,Manifest>,selected:Option<u8>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
@@ -198,7 +216,11 @@ fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En
 fn seed(slot:u8)->Option<&'static str>{connectors::INITIAL_CATALOG.get(usize::from(slot)).copied()}
 impl View{
     pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
-    pub(crate) fn visible(&self,p:Panel)->bool{self.config.as_ref().and_then(|c|c.path(p)).is_some()}
+    pub(crate) fn configure_planning(&mut self,c:PlanningConfig){self.planning=Some(c);}
+    fn path(&self,p:Panel)->Option<&PathBuf>{match p{
+        Panel::Context=>self.planning.as_ref()?.context.as_ref(),Panel::Agents=>self.planning.as_ref()?.agents.as_ref(),
+        _=>self.config.as_ref()?.path(p)}}
+    pub(crate) fn visible(&self,p:Panel)->bool{self.path(p).is_some()}
     fn installed(&self,id:&str)->Option<&Manifest>{self.manager.as_ref()?.installed().find(|m|m.connector==id)}
     fn selected_id(&self)->Option<&'static str>{seed(self.selected?)}
     fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
@@ -213,7 +235,7 @@ impl View{
             Command::Read=>self.pending.is_none(),
             Command::Poll=>self.pending.is_some(),
             Command::Cancel=>self.pending.as_ref().is_some_and(|p|!p.cancel.load(Ordering::Acquire))||self.result.is_some(),
-            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m)))) if self.installed(&m.connector)!=Some(m)),
+            Command::Apply=>p==Panel::Studio&&self.pending.is_none()&&matches!(&self.result,Some((Panel::Studio,Ok(Review::Manifest(m))) if self.installed(&m.connector)!=Some(m)),
             Command::Select(slot)=>p==Panel::Studio&&seed(slot).is_some()&&self.selected!=Some(slot),
             Command::Rollback=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.previous.contains_key(id)&&self.installed(id).is_some()),
             Command::Remove=>p==Panel::Studio&&self.pending.is_none()&&self.selected_id().is_some_and(|id|self.installed(id).is_some()),
@@ -244,13 +266,21 @@ impl View{
         controls.into_iter().map(|(id,label,c,selected)|ControlSpec{id,label,action:self.action(p,c),selected}).collect()
     }
     fn read(&mut self,p:Panel)->Option<Notice>{
-        let path=self.config.as_ref()?.path(p)?.clone();self.result=None;
+        let path=self.path(p)?.clone();self.result=None;
         let cancel=Arc::new(AtomicBool::new(false));let flag=Arc::clone(&cancel);
         let(tx,rx)=mpsc::sync_channel(1);
         let worker=std::thread::Builder::new().name("rust-ai-service-review".into()).spawn(move||{
             let result=(||{
-                let bytes=catalog_capture::read_bytes(&path,if p==Panel::Studio{MAX_MANIFEST}else{MAX_PROVIDER},&flag)?;
-                let result=if p==Panel::Studio{Review::Manifest(manifest(&bytes)?)}else{Review::Provider(provider_review(&bytes,now_ms()?)?)};
+                let limit=match p{Panel::Studio=>MAX_MANIFEST,Panel::Providers=>MAX_PROVIDER,
+                    Panel::Context|Panel::Agents=>crate::planning_review::MAX_BYTES,_=>return Err(Failure::Invalid)};
+                let bytes=catalog_capture::read_bytes(&path,limit,&flag)?;
+                let result=match p{
+                    Panel::Studio=>Review::Manifest(manifest(&bytes)?),
+                    Panel::Providers=>Review::Provider(provider_review(&bytes,now_ms()?)?),
+                    Panel::Context=>Review::Context(crate::planning_review::context_review(&bytes,&flag)?),
+                    Panel::Agents=>Review::Agents(crate::planning_review::agent_review(&bytes,&flag)?),
+                    _=>return Err(Failure::Invalid),
+                };
                 catalog_capture::check(&flag)?;Ok(result)
             })();
             let _=tx.send(result);
@@ -305,7 +335,9 @@ impl View{
         if !self.visible(p){return Vec::new();}
         let mut rows=vec![if p==Panel::Studio{
             tr(l,"Connector metadata laboratory · no packages, accounts or tools installed","Laboratorio de metadatos de conectores · sin paquetes, cuentas ni herramientas instalados")
-        }else{tr(l,"Provider contract review · declared input, not authenticated","Revisión de contrato de proveedor · entrada declarada, sin autenticar")}.into()];
+        }else if p==Panel::Context{tr(l,"Context ledger review · declared metadata only","Revisión del ledger de contexto · solo metadatos declarados")}
+        else if p==Panel::Agents{tr(l,"Delegation plan review · no runtime queue","Revisión del plan de delegación · sin cola de ejecución")}
+        else{tr(l,"Provider contract review · declared input, not authenticated","Revisión de contrato de proveedor · entrada declarada, sin autenticar")}.into()];
         if p==Panel::Studio{
             for id in connectors::INITIAL_CATALOG{
                 let status=if let Some(m)=self.installed(id){
@@ -330,6 +362,8 @@ impl View{
                 rows.push(tr(l,"Confirm registers only this exact metadata snapshot. A newer version discards prior connection metadata.",
                     "Confirmar registra solo esta captura exacta de metadatos. Una versión nueva descarta metadatos de conexión previos.").into());
             }
+            Ok(Review::Context(r))=>rows.extend(r.lines(l)),
+            Ok(Review::Agents(r))=>rows.extend(r.lines(l)),
             Ok(Review::Provider(r))=>{
                 rows.push(format!("{}: {} · {}: {}",tr(l,"Declared provider","Proveedor declarado"),r.provider.id(),
                     tr(l,"Observed at Unix ms","Observado en Unix ms"),r.observed_ms));
@@ -418,6 +452,14 @@ mod tests{
         tx.send(Ok(Review::Manifest(m("1")?))).map_err(|_|Failure::Io)?;
         assert!(v.apply(Panel::Providers,v.revision,Command::Poll).0);
         assert!(v.result.is_none());assert!(v.pending.is_none());assert!(v.manager.is_none());Ok(())
+    }
+    #[test]fn planning_paths_independent_and_no_marketplace_actions()->io::Result<()>{
+        let root=std::env::current_dir()?;
+        let args=vec!["fixtures".into(),"--planning-review".into(),root.join("context").into_os_string(),"-".into()];
+        let (_,Some(config))=split_planning_args(args)? else{panic!("missing config");};
+        let mut view=View::default();view.configure_planning(config);
+        assert!(view.visible(Panel::Context));assert!(!view.visible(Panel::Agents));assert!(!view.visible(Panel::Studio));
+        assert!(view.action(Panel::Context,Command::Read).is_some());assert!(view.action(Panel::Context,Command::Apply).is_none());Ok(())
     }
     #[test]fn startup_requires_explicit_absolute_paths_and_no_duplicate_file()->io::Result<()>{
         let c=config()?;let Some(p)=c.marketplace else{panic!("missing path");};

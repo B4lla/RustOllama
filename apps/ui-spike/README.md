@@ -553,3 +553,20 @@ Provider input (max 8 KiB), example **synthetic declarations only** (expiry valu
 Strict typed deserialization; unknown/duplicate fields rejected; IDs typed by ai-domain/gateway; omitted capability fields remain Unknown; exact scope/account/model, expiry, version, mode and efforts validated by actual Binding::admit at read time. Policy rejects API/unknown billing, requires local billing for local and subscription for Codex/Claude. A structural pass is not authentication or permission; Binding is discarded and no provider session is created. Only bounded counts and typed status shown, not raw account IDs or errors. Notifications are typed local metadata-change/read-failure only. No live account state or product-event subscription.
 
 Seven common tests written, none executed: `cargo test --manifest-path apps/ui-spike/common/Cargo.toml service_review`. Existing workspace crates added as path dependencies; serde/serde_json/sha2/getrandom aligned to root pins, no lockfile generation performed. Full authenticated product services remain pending.
+
+
+## Context ledger and delegation plan review (F00a/F07/F15)
+
+Optional `--planning-review <absolute-context-or-dash> <absolute-agents-or-dash>` follows optional service review and precedes diagnostics; "-" disables one, not both. Reuses the same single-flight service-review worker and Read/Poll/Cancel controls; leaving the panel discards pending observations. Max 64 KiB per JSON file; strict fields; no effects or persistent state.
+
+Context example (all fields declared; illustrative hashes, not verified evidence):
+```json
+{"scope":{"owner":"o","workspace":"w","project":"p","conversation":"c"},"model_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tokenizer_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","template_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","window":1000,"output_reserve":100,"margin":50,"items":[{"id":"h","category":"history","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","evidence":"e","bytes":12,"pinned":true,"critical":false,"estimated_tokens":3}]}
+```
+128 items max, each local-only; Ledger::new validates budget, identity and duplicates, Ledger::view calculates declared attribution. No measured receipt accepted, token usage/headroom unknown. No compaction or mutation.
+
+Agents example (read-only local plan, no dispatch):
+```json
+{"scope":{"owner":"o","workspace":"w","project":"p","conversation":"c"},"parent":"run","limits":{"tasks":4,"parallel":2,"tokens":100,"deadline_ms":1000,"result_bytes":100},"tools":["read"],"agents":[{"id":"a","role":"reviewer","model":"local-model","tools":["read"]}],"tasks":[{"id":"first","agent":"a","goal":"review","acceptance":"report","snapshot_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":[],"tools":["read"],"tokens":20,"deadline_ms":800}]}
+```
+16 agents and 32 tasks max; topological order required; local opaque model identifiers; only read/search; no actual grants, isolated writes, provider placement, start, cancel or result acceptance. Delegation::submit validates a temporary lifetime token reservation and dependencies. At most eight task rows displayed, remaining count explicit. The supervisor is destroyed after validation; nothing reaches daemon. Six tests written, none executed: `cargo test --manifest-path apps/ui-spike/common/Cargo.toml planning_review` and `cargo test --manifest-path apps/ui-spike/common/Cargo.toml service_review`. Corrected earlier malformed marketplace matches! guard. Existing workspace crates added as path dependencies; lockfiles pending. Browser engine and authenticated product services remain pending.

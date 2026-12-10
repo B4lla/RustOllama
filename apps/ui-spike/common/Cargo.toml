@@ -20,6 +20,8 @@ ai-workspace = { path = "../../../crates/workspace" }
 ai-model-store = { path = "../../../crates/model-store" }
 ai-terminal = { path = "../../../crates/terminal", optional = true }
 ai-domain = { path = "../../../crates/domain" }
+ai-context-engine = { path = "../../../crates/context-engine" }
+ai-agent-core = { path = "../../../crates/agent-core" }
 ai-tool-broker = { path = "../../../crates/tool-broker" }
 ai-provider-gateway = { path = "../../../crates/provider-gateway" }
 serde = { version = "=1.0.219", features = ["derive"] }

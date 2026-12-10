@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F07/F15 revisión de planes mediante servicios existentes: Context usa Ledger con metadatos, presupuesto, fijados y atribución estimada (sin recibos medidos); Agents usa Delegation::new/submit para validar propuestas locales de solo lectura, dependencias, límites y reserva temporal. Worker compartido de revisión, cancelación, controles sin efectos, corrección de sintaxis previa de marketplace. 6 pruebas escritas, no ejecutadas.
+- [ ] **Residual contexto/subagentes/navegador:** tokenizer y prompt real, compactación y undo persistente, host autenticado y despacho/scheduler, resultados y permisos de subagentes; motor WebView y políticas de aislamiento no presentes en develop. No simular ejecución ni cerrar check global de servicios.
+
 - [x] F00a/F17/F12 revisión de servicios: Studio registra/actualiza/revierte/elimina metadatos locales de los cinco conectores mediante ConnectorManager, huella de bytes y confirmación; Providers usa Binding::admit para revisar declaraciones tipadas de cuenta, ámbito, negociación, vigencia y capacidades, con política de facturación y descarte de binding. Lectura explícita acotada, cancelación, revisión de un uso, notificaciones tipadas. 7 pruebas escritas, no ejecutadas.
 - [ ] **Residual marketplace/proveedores:** host autenticado, persistencia, instalación de paquetes, OAuth, discovery, herramientas efectivas, ejecución, cuentas reales y cuotas. No se ha habilitado ninguno de esos efectos; el gateway de producto y la selección de toolkit siguen bloqueados. Dependencias de ruta y versiones alineadas con raíz; lockfiles/compilación pendientes.
 
