@@ -10,6 +10,8 @@ license.workspace = true
 default = []
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 rpc-layer-trace = []
+rpc-transport = ["tokio/net"]
+rpc-mtls = ["rpc-transport", "dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 
 [dependencies]
 ai-gguf-format = { path = "../gguf-format" }
@@ -22,6 +24,11 @@ reqwest.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 getrandom.workspace = true
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "ring"], optional = true }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"], optional = true }
+
+[dev-dependencies]
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }
 
 [[bin]]
 name = "llama-probe"

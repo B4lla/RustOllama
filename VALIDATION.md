@@ -149,3 +149,9 @@ Linux, Rust 1.85.1: 61 pruebas del crate con `rpc-journal,rpc-layer-trace`,
 build, formato y Clippy estricto. Incluye contratos de placement,
 supervisor, inspección offline y recuperación del journal. La ejecución
 en dos hosts y sus transportes no se validan en esta extracción.
+
+## F23: contratos de transportes separados
+
+Linux, Rust 1.85.1: 92 pruebas del crate incluyendo F20 y los
+contratos de relay/mTLS en loopback, build, formato y Clippy estricto.
+Sin SSH real, red física ni medición de throughput en esta extracción.

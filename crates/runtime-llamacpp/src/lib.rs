@@ -6,5 +6,11 @@ pub mod placement_search;
 pub mod rpc_journal;
 #[cfg(feature = "rpc-layer-trace")]
 pub mod rpc_layer_trace;
+#[cfg(feature = "rpc-mtls")]
+pub mod rpc_mtls;
+#[cfg(feature = "rpc-transport")]
+pub mod rpc_payload_proxy;
+#[cfg(feature = "rpc-transport")]
+pub mod rpc_relay;
 pub mod rpc_supervisor;
 pub mod sse;
