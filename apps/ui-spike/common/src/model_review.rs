@@ -4,7 +4,7 @@ use super::*;
 
 impl Model {
     pub fn diff_copy_token(&self) -> Option<DiffCopyToken> {
-        if self.display.panel != Panel::Changes || self.display.loading || self.display.error.is_some() { return None; }
+        if self.display.panel != Panel::Changes || self.git_capture_active() || self.display.loading || self.display.error.is_some() { return None; }
         self.diff.as_ref()?.copy_page(self.display.start)?;
         Some(DiffCopyToken { generation: self.diff_generation, start: self.display.start })
     }
@@ -170,7 +170,7 @@ impl Model {
         raw.into_iter().map(ControlSpec::from).collect()
     }
     pub fn diff_controls(&self)->Vec<ControlSpec>{
-        if self.display.panel!=Panel::Changes{return Vec::new();}
+        if self.display.panel!=Panel::Changes || self.git_capture_active(){return Vec::new();}
         let ready=self.diff_copy_token().is_some();
         let raw:Vec<RawPanelControl>=vec![
             ("diff-unified",Text::DiffUnified,(ready&&self.diff_mode!=DiffMode::Unified).then_some(Action::SetDiffMode(DiffMode::Unified)),self.diff_mode==DiffMode::Unified),
@@ -256,7 +256,7 @@ impl Model {
         }
     }
     pub fn diff_status(&self) -> String {
-        if self.display.panel != Panel::Changes || self.display.error.is_some() { return String::new(); }
+        if self.display.panel != Panel::Changes || self.git_capture_active() || self.display.error.is_some() { return String::new(); }
         self.diff.as_ref().map_or_else(String::new, |d| {
             let s = d.summary;
             format!("+{} / −{} · {} {} · {} {} · {} {}",

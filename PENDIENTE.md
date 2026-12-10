@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F08 integración de visor Git: captura porcelain v2 offline explícita, parser ai-git-inspect existente, rama/HEAD/upstream y contadores por estado, filtros, páginas 50, selección con metadata rename/copy/submodule, paths escapados, worker single-flight y revisiones/cancelación; diff de ejemplo separado y recarga al regresar. Nueve tests escritos (uno Unix), incluido aislamiento entre diff y captura en el modelo, no ejecutados.
+- [ ] **Residual Git nativo:** validar ambos toolkits, límites/lectura/cancelación/disposición de ventana; adquisición Git real, correlación con snapshots y workspace, acciones autorizadas y evidencia F08/F08a pendientes. F00a/ADR-001 abiertos.
+
 - [x] F00a/F00 integración diagnóstica: sustituir consulta de arranque por worker explícito nativo, cola single-flight por ventana, cancelación cooperativa y descarte al salir de Overview, revisión de controles/completion, retry tras liberación y fallo de spawn Floem. Sin tráfico al arrancar, polling ni herencia. 6 tests escritos (uno Linux+feature), anteriores adaptados, no ejecutados.
 - [ ] **Residual diagnóstico nativo:** validar ambos toolkits, disposición de ventana, entrega tardía, fallo de worker y latencia; cancelación no preemptiva, Windows IPC y acciones/suscripciones de producto pendientes. Ver README; ADR-001 abierto.
 

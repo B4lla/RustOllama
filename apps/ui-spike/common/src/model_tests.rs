@@ -3424,3 +3424,46 @@
         assert!(model.display().rows[0].text.contains("recovered"));
         Ok(())
     }
+
+
+    #[test]
+    fn git_capture_view_isolated_from_fixture_diff_and_new_windows() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("COMPLETE.txt"), "synthetic-fixtures-v1\n")?;
+        fs::write(root.join("changes.diff"), "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")?;
+        let capture = root.join("status.z");
+        fs::write(&capture, b"# branch.oid (initial)\0# branch.head develop\0? real-file.rs\0")?;
+        let mut model = Model::new(root.to_path_buf())?;
+        model.git_capture.configure(capture);
+        assert!(model.dispatch(Action::Select(Panel::Changes)));
+        let old_diff = model.diff_copy_token().ok_or_else(|| invalid("diff token"))?;
+        let action = |m: &Model, id| m.git_capture_controls().into_iter()
+            .find(|spec| spec.id == id).and_then(|spec| spec.action)
+            .ok_or_else(|| invalid("capture control unavailable"));
+        let old_open = action(&model, "git-capture-open")?;
+        assert!(model.dispatch(Action::Select(Panel::Overview)));
+        assert!(model.dispatch(Action::Select(Panel::Changes)));
+        assert!(!model.dispatch(old_open));
+        assert!(model.dispatch(action(&model, "git-capture-open")?));
+        assert!(model.git_capture_active());
+        assert!(model.diff_copy_token().is_none());
+        assert!(model.diff_copy_page(old_diff).is_none());
+        assert!(!model.dispatch(Action::Refresh));
+        assert!(!model.dispatch(Action::SetDiffMode(DiffMode::SideBySide)));
+        assert!(!model.git_capture_ready());
+        assert!(model.dispatch(action(&model, "git-capture-load")?));
+        let request = model.take_git_capture().ok_or_else(|| invalid("capture request"))?;
+        assert!(model.complete_git_capture(request.run()));
+        assert!(model.presentation_display().rows.iter().any(|row| row.text.contains("real-file.rs")));
+        assert!(!model.display().rows.iter().any(|row| row.text.contains("real-file.rs")));
+        let mut child = model.fork_window()?;
+        assert!(child.dispatch(Action::Select(Panel::Changes)));
+        assert!(child.git_capture_controls().is_empty());
+        assert!(model.dispatch(action(&model, "git-capture-close")?));
+        assert!(!model.git_capture_active());
+        assert!(model.diff_copy_token().is_some());
+        assert!(model.diff_copy_page(old_diff).is_none());
+        assert!(!model.presentation_display().rows.iter().any(|row| row.text.contains("real-file.rs")));
+        Ok(())
+    }

@@ -10,6 +10,8 @@ use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMIN
 
 mod diagnostic_view;
 mod diagnostic_queue;
+mod git_capture;
+pub use git_capture::{GitCaptureCommand, GitCaptureRequest, GitCaptureCompletion, GitCaptureFilter};
 pub use diagnostic_queue::{DiagnosticRequest, DiagnosticCompletion};
 mod editor;
 pub use editor::{EditCommand, EditError, TabView, ConflictChoice, ConflictToken, MAX_TABS, MAX_BUFFER_BYTES};
@@ -235,6 +237,7 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 pub enum Action {
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
     DiagnosticRefresh(u64), DiagnosticCancel(u64),
+    GitCapture { revision: u64, command: GitCaptureCommand },
     ToggleFolder(usize),
     ExplorerFilter { revision:u64, filter:ExplorerFilter },
     ExplorerClear { revision:u64 },
@@ -357,6 +360,7 @@ impl Display {
 pub struct Model {
     root: PathBuf,
     diagnostic: diagnostic_queue::DiagnosticQueue,
+    git_capture: git_capture::GitCapture,
     display: Display,
     expanded: [bool; FOLDER_COUNT],
     explorer_start: usize,
@@ -459,7 +463,7 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), git_capture: git_capture::GitCapture::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
@@ -471,6 +475,21 @@ impl Model {
     pub fn diagnostic_controls(&self) -> Vec<ControlSpec> {
         if self.display.panel == Panel::Overview { self.diagnostic.controls() } else { Vec::new() }
     }
+    pub fn git_capture_active(&self) -> bool { self.display.panel == Panel::Changes && self.git_capture.active() }
+    pub fn git_capture_controls(&self) -> Vec<ControlSpec> {
+        if self.display.panel == Panel::Changes { self.git_capture.controls() } else { Vec::new() }
+    }
+    pub fn git_capture_summary(&self) -> Vec<String> {
+        if self.git_capture_active() { self.git_capture.summary(self.locale()) } else { Vec::new() }
+    }
+    pub fn git_capture_ready(&self) -> bool { self.git_capture.ready() }
+    pub fn take_git_capture(&mut self) -> Option<GitCaptureRequest> { self.git_capture.take() }
+    pub fn complete_git_capture(&mut self, completion: GitCaptureCompletion) -> bool {
+        let locale = self.locale(); self.git_capture.complete(completion, locale)
+    }
+    pub fn git_capture_start_failed(&mut self, revision: u64) -> bool {
+        let locale = self.locale(); self.git_capture.start_failed(revision, locale)
+    }
     pub fn diagnostic_ready(&self) -> bool { self.diagnostic.ready() }
     pub fn take_diagnostic(&mut self) -> Option<DiagnosticRequest> { self.diagnostic.take() }
     pub fn complete_diagnostic(&mut self, result: DiagnosticCompletion) -> bool { self.diagnostic.complete(result) }
@@ -478,6 +497,7 @@ impl Model {
     /// A derived page for native rendering only; original rows and page offsets remain authoritative.
     pub fn presentation_display(&self) -> &Display {
         match self.display.panel {
+            Panel::Changes if self.git_capture_active() => self.git_capture.display(),
             Panel::Changes => self.diff_view.as_ref().unwrap_or(&self.display),
             Panel::Terminal => self.terminal_view.as_ref().unwrap_or(&self.display),
             _ => &self.display,
@@ -495,7 +515,15 @@ impl Model {
     pub fn dispatch(&mut self, action: Action) -> bool {
          self.pointer_end();
         self.composition_cancel();
+        if self.git_capture_active() && matches!(action, Action::Previous | Action::Next | Action::Refresh | Action::SetDiffMode(_)) { return false; }
         let (panel, start) = match action {
+            Action::GitCapture { revision, command } => {
+                if self.display.panel != Panel::Changes { return false; }
+                let locale = self.locale();
+                if !self.git_capture.apply(revision, command, locale) { return false; }
+                if command == GitCaptureCommand::Close { self.update_display(Panel::Changes, 0, true); }
+                return true;
+            }
             Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) => {
                 return self.display.panel == Panel::Overview && self.diagnostic.apply(action);
             }
@@ -661,6 +689,7 @@ impl Model {
             Action::SetLocale(locale) => {
                 if self.preferences.locale == locale { return false; }
                 self.preferences.locale = locale;
+                self.git_capture.rebuild(locale);
                 self.rebuild_diff_view();
                 self.observe_settings_change(); self.observe_studio_change(); self.observe_context_change(); self.observe_visual_change(); self.observe_agents_change(); self.observe_library_change(); self.observe_audit_change(); self.observe_models_change(); self.observe_jobs_change(); self.observe_cluster_change(); self.observe_performance_change(); self.observe_security_change(); self.observe_providers_change(); self.observe_browser_change();
                 return true;
@@ -877,6 +906,7 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         if self.display.panel == Panel::Overview && panel != Panel::Overview { self.diagnostic.leave(); }
+        if self.display.panel == Panel::Changes && panel != Panel::Changes { self.git_capture.leave(); }
         // Any physical page change or refresh supersedes a pending search.
         // Accepted results clear their pending key before requesting a page.
         self.cancel_history_search();
@@ -1105,7 +1135,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--diagnostic-dir <private-directory>]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--git-status-capture <file>] [--diagnostic-dir <private-directory>]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1127,6 +1157,7 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
 }
 pub fn model_from_args() -> io::Result<Model> {
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(std::env::args_os().skip(1).collect())?;
+    let (args, git_capture_file) = git_capture::split_startup_args(args)?;
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
     let mut model=Model::new(root)?;
     if let Some(dir)=dir{
@@ -1136,6 +1167,7 @@ pub fn model_from_args() -> io::Result<Model> {
     if let Some(dir) = diagnostic_dir {
         model.diagnostic.configure(dir);
     }
+    if let Some(file) = git_capture_file { model.git_capture.configure(file); }
     Ok(model)
 }
 

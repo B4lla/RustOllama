@@ -54,6 +54,7 @@ impl ReadUi {
         self.model.update(|m| { let _ = m.dispatch(action); });
         self.pump();
         self.pump_diagnostic();
+        self.pump_git_capture();
         if action==Action::OpenNavigation && self.model.with(Model::library_navigation_active){
             if let Some(id)=self.navigation_focus.with(|id|*id){id.request_focus();}
         }
@@ -111,6 +112,23 @@ impl ReadUi {
     }
     fn pointer_end(self) {
         if self.model.with(Model::pointer_active) { self.model.update(|m| { m.pointer_end(); }); }
+    }
+    fn pump_git_capture(self) {
+        if !self.model.with(Model::git_capture_ready) { return; }
+        let mut request = None;
+        self.model.update(|m| request = m.take_git_capture());
+        let Some(request) = request else { return; };
+        let revision = request.revision();
+        let delivery_scope = self.scope.create_child();
+        let notify = create_ext_action(delivery_scope, move |completion| {
+            self.model.update(|m| { let _ = m.complete_git_capture(completion); });
+            delivery_scope.dispose();
+        });
+        if std::thread::Builder::new().name("git-capture-read".into())
+            .spawn(move || notify(request.run())).is_err() {
+            delivery_scope.dispose();
+            self.model.update(|m| { let _ = m.git_capture_start_failed(revision); });
+        }
     }
     fn pump_diagnostic(self) {
         if !self.model.with(Model::diagnostic_ready) { return; }
@@ -854,7 +872,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         label(move ||model.with(Model::diff_file_status)),
         label(move ||model.with(Model::diff_hunk_status)),
         label(move ||model.with(Model::diff_status)),
-    )).style(move |s|if model.with(|m|m.display().panel==Panel::Changes){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
+    )).style(move |s|if model.with(|m|m.display().panel==Panel::Changes && !m.git_capture_active()){s.row_gap(SPACE_SMALL as f64)}else{s.hide()});
     let chat_search = v_stack((
         label(move || model.with(|m| m.text(Text::ChatSearchHint))),
         label(move || model.with(|m| format!("{}│",m.chat_draft()))),
@@ -1098,10 +1116,10 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let diff_headings = h_stack((
         label(move || model.with(|m| m.text(Text::DiffBefore))).style(|s| s.flex_basis(0.).flex_grow(1.)),
         label(move || model.with(|m| m.text(Text::DiffAfter))).style(|s| s.flex_basis(0.).flex_grow(1.)),
-    )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes && m.diff_mode() == DiffMode::SideBySide
+    )).style(move |s| if model.with(|m| m.display().panel == Panel::Changes && !m.git_capture_active() && m.diff_mode() == DiffMode::SideBySide
         && !m.display().loading && m.display().error.is_none()) { s.width_full() } else { s.hide() });
     let primary = v_stack((
-        label(move || model.with(|m| m.display().status_for(m.locale()))),
+        label(move || model.with(|m| m.presentation_display().status_for(m.locale()))),
         diff_headings,
         scroll(v_stack((fixed, sized_stack(ui, false), rows)).style(|s| s.width_full().flex_col().row_gap(0.)))
             .scroll_to(landing_target(model, false)).scroll_style(|s| s.shrink_to_fit())
@@ -1123,11 +1141,21 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         move || model.with(Model::diagnostic_controls), |spec| *spec,
         move |spec| optional_control(spec, ui),
     ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64));
+    let git_controls = dyn_stack(
+        move || model.with(Model::git_capture_controls), |spec| *spec,
+        move |spec| optional_control(spec, ui),
+    ).style(|s| s.flex_row().flex_wrap(FlexWrap::Wrap).column_gap(SPACE_SMALL as f64).row_gap(SPACE_SMALL as f64));
+    let git_summary = dyn_stack(
+        move || model.with(Model::git_capture_summary), |line| line.clone(),
+        |line| label(move || line.clone()),
+    ).style(|s| s.row_gap(SPACE_SMALL as f64));
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
         diagnostic,
         diagnostic_controls,
-        toolbar,
+        git_controls,
+        git_summary,
+        toolbar.style(move |s| if model.with(Model::git_capture_active) { s.hide() } else { s }),
         explorer_toolbar,
         chat_toolbar,
         settings_toolbar,
@@ -1154,7 +1182,7 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
     let details = v_stack((
         label(move || model.with(|m| m.text(Text::Context))),
         label(move || model.with(|m| m.locale().description(m.display().panel))),
-        label(move || model.with(|m| format!("{}: {}", m.text(Text::Retained), m.display().rows.len()))),
+        label(move || model.with(|m| format!("{}: {}", m.text(Text::Retained), m.presentation_display().rows.len()))),
         label(move || model.with(|m| m.text(Text::NotMeasured))),
         label(move || model.with(|m| m.text(Text::NoProduct))),
     )).style(move |s| {

@@ -71,8 +71,18 @@ impl Shell {
             return true;
         }
         let changed = self.model.dispatch(action);
-        if changed { self.pump_read(cx); self.pump_diagnostic(cx); cx.notify(); }
+        if changed { self.pump_read(cx); self.pump_diagnostic(cx); self.pump_git_capture(cx); cx.notify(); }
         changed
+    }
+    fn pump_git_capture(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.model.take_git_capture() else { return; };
+        let work = cx.background_executor().spawn(async move { request.run() });
+        cx.spawn(async move |entity, cx| {
+            let completion = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.model.complete_git_capture(completion) { cx.notify(); }
+            });
+        }).detach();
     }
     fn pump_diagnostic(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.model.take_diagnostic() else { return; };
@@ -828,7 +838,7 @@ impl Render for Shell {
             }
         }
         let mut diff_toolbar = div().flex().gap(px(SPACE_SMALL)).flex_wrap();
-        if panel == Panel::Changes {
+        if panel == Panel::Changes && !self.model.git_capture_active() {
             for spec in self.model.diff_controls(){
                 diff_toolbar=diff_toolbar.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
             }
@@ -837,8 +847,8 @@ impl Render for Shell {
         let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap(px(SPACE));
         if plan.split_axis == Some(SplitAxis::Stacked) { panes = panes.flex_col(); }
         let primary = div().flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(page.status_for(locale));
-        let primary = if panel == Panel::Changes && self.model.diff_mode() == DiffMode::SideBySide && !page.loading && page.error.is_none() {
+            .child(self.model.presentation_display().status_for(locale));
+        let primary = if panel == Panel::Changes && !self.model.git_capture_active() && self.model.diff_mode() == DiffMode::SideBySide && !page.loading && page.error.is_none() {
             primary.child(div().flex().child(div().flex_1().child(locale.text(Text::DiffBefore)))
                 .child(div().flex_1().child(locale.text(Text::DiffAfter))))
         } else { primary };
@@ -901,7 +911,10 @@ impl Render for Shell {
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
             .children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx)))
-            .child(toolbar)
+            .children((!self.model.git_capture_active()).then_some(toolbar))
+            .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.git_capture_controls().into_iter().map(|spec|
+                optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
+            .children(self.model.git_capture_summary().into_iter().map(|line| div().child(line)))
             .child(explorer_toolbar)
             .child(chat_toolbar)
             .child(settings_toolbar)
@@ -928,7 +941,7 @@ impl Render for Shell {
         let details = div().flex().flex_col().gap(px(SPACE)).w(px(f32::from(plan.context_width))).flex_none().p(px(PADDING))
             .child(locale.text(Text::Context))
             .child(locale.description(panel))
-            .child(format!("{}: {}", locale.text(Text::Retained), page.rows.len()))
+            .child(format!("{}: {}", locale.text(Text::Retained), self.model.presentation_display().rows.len()))
             .child(locale.text(Text::NotMeasured))
             .child(locale.text(Text::NoProduct));
         let mut body = div().flex().flex_1().min_w_0().min_h_0().child(content);
