@@ -139,3 +139,6 @@ F14: replay acotado del dispatcher, revocación durante creación suspendida y c
 
 
 F14 daemon-worker session control written; seven additional tests not run. No IPC/daemon registration or real terminal. See docs/evidence/f14-claude-daemon-session-control/closure.md.
+
+
+F14 versioned Claude-specific IPC payload adapter written; seven mock tests not executed. No authenticated listener or daemon registration. See docs/evidence/f14-claude-ipc-wire/closure.md.

@@ -1,0 +1,207 @@
+//! Claude-specific IPC payloads for a trusted local daemon. Not a listener,
+//! authentication implementation or replacement for ai-ipc framing.
+//! The caller owns authenticated peer identity, bounded framing, clock,
+//! approval evidence and independent worker polling. Never route model,
+//! scheduled or remote-node messages to this adapter.
+use super::{Control,Error as ControlError,Principal,SessionKey,Snapshot,Stage};
+use super::super::Host;
+use super::super::super::{AttemptId,EpochId};
+use ai_domain::EvidenceId;
+use crate::Scope;
+use serde::{Deserialize,Serialize};
+
+pub const VERSION:u16=1;
+pub const MAX_FRAME:usize=4096;
+const MAX_RECEIPTS:usize=256;
+const MAX_REVIEW_MS:u64=120_000;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error { Frame,Version,Sequence,Session,Denied,Expired,Clock,Closed,Limit,Busy,Uncertain }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope { version:u16, sequence:u64, action:Command }
+#[derive(Deserialize)]
+#[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
+enum Command {
+    Status,
+    Open,
+    Confirm { session:WireKey },
+    Resume { session:WireKey },
+    Stop { session:WireKey },
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct WireKey { epoch:String,serial:u64 }
+impl WireKey{
+    fn parse(self)->Result<SessionKey,Error>{
+        if self.serial==0{return Err(Error::Session);}
+        Ok(SessionKey{epoch:EpochId::parse(&self.epoch).map_err(|_|Error::Session)?,serial:self.serial})
+    }
+}
+impl From<&SessionKey> for WireKey{
+    fn from(k:&SessionKey)->Self{Self{epoch:k.epoch().as_str().into(),serial:k.serial()}}
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+enum WireStage{Idle,Review,Preparing,Suspended,Interactive,Stopping,Uncertain,RecoveryRequired}
+impl From<Stage> for WireStage{
+    fn from(s:Stage)->Self{match s{
+        Stage::Idle=>Self::Idle,Stage::Review=>Self::Review,Stage::Preparing=>Self::Preparing,
+        Stage::Suspended=>Self::Suspended,Stage::Interactive=>Self::Interactive,Stage::Stopping=>Self::Stopping,
+        Stage::Uncertain=>Self::Uncertain,Stage::RecoveryRequired=>Self::RecoveryRequired}}
+}
+#[derive(Debug,Serialize)]
+struct WireSnapshot{
+    session:Option<WireKey>,stage:WireStage,sampled_at_ms:u64,preview_expires_at_ms:Option<u64>,
+    human_input_observed:bool,can_confirm:bool,can_resume:bool,can_stop:bool,disconnected:bool,
+}
+impl From<Snapshot> for WireSnapshot{
+    fn from(s:Snapshot)->Self{Self{session:s.session.as_ref().map(WireKey::from),stage:s.stage.into(),
+        sampled_at_ms:s.sampled_at_ms,preview_expires_at_ms:s.preview_expires_at_ms,
+        human_input_observed:s.human_input_observed,can_confirm:s.can_confirm,can_resume:s.can_resume,
+        can_stop:s.can_stop,disconnected:s.disconnected}}
+}
+#[derive(Serialize)]
+struct Response{version:u16,sequence:u64,snapshot:WireSnapshot}
+#[derive(Clone,PartialEq,Eq)]
+pub enum Action{Open,Confirm(SessionKey),Resume(SessionKey)}
+/// Trusted server-side correlation, never deserialized from a client.
+#[derive(Clone,PartialEq,Eq)]
+pub struct Intent {
+    pub principal:Principal,pub scope:Scope,pub sequence:u64,pub action:Action,
+}
+#[derive(Clone)]
+pub struct OpenGrant{pub attempt:AttemptId,pub review_expires_at_ms:u64}
+#[derive(Clone)]
+pub struct Grant{
+    pub intent:Intent,pub evidence:EvidenceId,pub valid_until_ms:u64,
+    pub open:Option<OpenGrant>,
+}
+/// The local transport and authorization broker must implement this using
+/// actual authenticated peer/gesture evidence, not accept fields from JSON.
+/// No automatic approval based on possession of a session key.
+pub trait Authority{
+    fn now_ms(&self)->Result<u64,Error>;
+    fn authenticate_local_human(&mut self,principal:&Principal)->Result<(),Error>;
+    fn authorize(&mut self,intent:&Intent)->Result<Grant,Error>;
+}
+/// Per-connection decoder. Not serializable, never reused for reconnect.
+/// Caller must invoke disconnect on EOF, failed response delivery or lost
+/// ownership, then continue independently polling the Control.
+pub struct Connection{
+    principal:Principal,last_sequence:u64,last_now:u64,closed:bool,close_failed:bool,
+    receipts:Vec<EvidenceId>,
+}
+impl Connection{
+    pub fn new(principal:Principal,now:u64)->Self{
+        Self{principal,last_sequence:0,last_now:now,closed:false,close_failed:false,receipts:Vec::new()}
+    }
+    fn map(e:ControlError)->Error{
+        match e{
+            ControlError::Principal|ControlError::Scope=>Error::Denied,
+            ControlError::Session=>Error::Session,ControlError::Sequence=>Error::Sequence,
+            ControlError::Busy=>Error::Busy,ControlError::Expired=>Error::Expired,
+            ControlError::Clock=>Error::Clock,ControlError::Limit=>Error::Limit,
+            ControlError::Dispatch(_)=>Error::Uncertain,
+        }
+    }
+    fn sample<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&A)->Result<u64,Error>{
+        match authority.now_ms(){
+            Ok(n) if n>=self.last_now && n>=control.last_now=>{self.last_now=n;Ok(n)},
+            _=>{let _=self.disconnect(control);Err(Error::Clock)}
+        }
+    }
+    fn authenticate<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A)->Result<u64,Error>{
+        if authority.authenticate_local_human(&self.principal).is_err(){
+            let _=self.disconnect(control);return Err(Error::Denied);
+        }
+        self.sample(control,authority)
+    }
+    fn grant<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,
+        sequence:u64,action:Action)->Result<(Grant,u64),Error>{
+        let intent=Intent{principal:self.principal.clone(),scope:control.dispatcher.selected_scope().clone(),sequence,action};
+        // Check the bound connection and exact session before any approval UI.
+        match &intent.action{
+            Action::Open=>{
+                if !control.dispatcher.can_reselect()||control.session.is_some(){return Err(Error::Busy);}
+                control.principal(&self.principal).map_err(Self::map)?;
+            }
+            Action::Confirm(key)|Action::Resume(key)=>{
+                control.key(&self.principal,key).map_err(Self::map)?;
+                let state=control.snapshot(&self.principal).map_err(Self::map)?;
+                if !(match &intent.action{Action::Confirm(_)=>state.can_confirm,Action::Resume(_)=>state.can_resume,_=>false}){
+                    return Err(Error::Busy);
+                }
+            }
+        }
+        if self.receipts.len()>=MAX_RECEIPTS{return Err(Error::Limit);}
+        let grant=authority.authorize(&intent)?;
+        let now=self.authenticate(control,authority)?;
+        if grant.intent!=intent||grant.evidence==self.principal.connection||
+            self.receipts.contains(&grant.evidence)||
+            !control.dispatcher.pin.separate(&grant.evidence){return Err(Error::Denied);}
+        if now>=grant.valid_until_ms{return Err(Error::Expired);}
+        match (&intent.action,&grant.open){
+            (Action::Open,Some(open)) if open.review_expires_at_ms>now &&
+                open.review_expires_at_ms<=grant.valid_until_ms &&
+                open.review_expires_at_ms-now<=MAX_REVIEW_MS=>{},
+            (Action::Confirm(_)|Action::Resume(_),None)=>{},
+            _=>return Err(Error::Denied),
+        }
+        self.receipts.push(grant.evidence.clone());
+        Ok((grant,now))
+    }
+    /// Decode exactly one already-bounded message; do not log its contents.
+    /// Strict per-connection sequence, consumed before side effects. An error
+    /// does not authorize replay. Reply contains sampled metadata only.
+    pub fn handle<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,raw:&[u8])
+        ->Result<Vec<u8>,Error>{
+        if self.closed{return Err(Error::Closed);}
+        if raw.is_empty()||raw.len()>MAX_FRAME{return Err(Error::Frame);}
+        let msg:Envelope=serde_json::from_slice(raw).map_err(|_|Error::Frame)?;
+        if msg.version!=VERSION{return Err(Error::Version);}
+        let expected=self.last_sequence.checked_add(1).ok_or(Error::Limit)?;
+        if msg.sequence!=expected{return Err(Error::Sequence);}
+        self.last_sequence=expected;
+        let now=self.authenticate(control,authority)?;
+        control.principal(&self.principal).map_err(Self::map)?;
+        match msg.action{
+            Command::Status=>{},
+            Command::Open=>{
+                let (grant,now)=self.grant(control,authority,msg.sequence,Action::Open)?;
+                let open=grant.open.ok_or(Error::Denied)?;
+                control.open(self.principal.clone(),grant.intent.scope,open.attempt,grant.evidence,open.review_expires_at_ms,now)
+                    .map_err(Self::map)?;
+            }
+            Command::Confirm{session}=>{
+                let key=session.parse()?;
+                let (grant,now)=self.grant(control,authority,msg.sequence,Action::Confirm(key.clone()))?;
+                control.confirm(&self.principal,&key,msg.sequence,grant.evidence,now).map_err(Self::map)?;
+            }
+            Command::Resume{session}=>{
+                let key=session.parse()?;
+                let (_,now)=self.grant(control,authority,msg.sequence,Action::Resume(key.clone()))?;
+                control.resume_prepared(&self.principal,&key,msg.sequence,now).map_err(Self::map)?;
+            }
+            Command::Stop{session}=>{
+                // Cleanup needs the exact authenticated connection/session,
+                // but no fresh account entitlement or additional approval.
+                let key=session.parse()?;
+                control.stop_or_withdraw(&self.principal,&key,msg.sequence,now).map_err(Self::map)?;
+            }
+        }
+        let snapshot=control.snapshot(&self.principal).map_err(Self::map)?;
+        let bytes=serde_json::to_vec(&Response{version:VERSION,sequence:msg.sequence,snapshot:snapshot.into()})
+            .map_err(|_|Error::Uncertain)?;
+        if bytes.len()>MAX_FRAME{return Err(Error::Limit);}
+        Ok(bytes)
+    }
+    /// Called by the owner on EOF/write failure. Use the last trusted sample
+    /// for cleanup only if the clock is broken. No automatic effect retry.
+    pub fn disconnect<H:Host>(&mut self,control:&mut Control<H>)->Result<(),Error>{
+        if self.closed{return if self.close_failed{Err(Error::Uncertain)}else{Ok(())};}
+        self.closed=true;
+        let result=control.disconnected(&self.principal,self.last_now.max(control.last_now)).map_err(Self::map);
+        self.close_failed=result.is_err();result
+    }
+}

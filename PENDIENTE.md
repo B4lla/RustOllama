@@ -382,3 +382,13 @@ F14: replay acotado del dispatcher, revocación durante creación suspendida y c
 ### F14 control de sesiones — validación
 
 - [ ] Siete pruebas escritas, no ejecutadas; validar aislamiento, limpieza y reloj real.
+
+
+### F14 IPC específico — desarrollo
+
+- [x] Payload versionado local, secuencia estricta, autorización de servidor, estados redacted, desconexión.
+- [ ] Integrar transporte autenticado real ai-ipc/daemon, Authority/broker y terminal.
+
+### F14 IPC específico — validación
+
+- [ ] Siete pruebas escritas, no ejecutadas; validar transporte local y ciclo de vida real.

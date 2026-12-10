@@ -267,3 +267,115 @@ mod daemon_control{
         assert_eq!(c.snapshot(&p).unwrap().stage,Stage::Uncertain);
     }
 }
+
+mod ipc_wire{
+    use super::*;
+    use super::super::control::{Control,Principal,wire as w};
+    type Controller=Control<AuthorizedHost<Mock,Source>>;
+    struct Auth{now:Rc<Cell<u64>>,count:usize,denied:bool,foreign:bool,expired:bool,replay:bool}
+    impl w::Authority for Auth{
+        fn now_ms(&self)->Result<u64,w::Error>{Ok(self.now.get())}
+        fn authenticate_local_human(&mut self,_:&Principal)->Result<(),w::Error>{
+            if self.denied{Err(w::Error::Denied)}else{Ok(())}
+        }
+        fn authorize(&mut self,intent:&w::Intent)->Result<w::Grant,w::Error>{
+            self.count+=1;
+            let mut bound=intent.clone();
+            if self.foreign{bound.sequence+=1;}
+            let open=if matches!(&intent.action,w::Action::Open){
+                Some(w::OpenGrant{attempt:attempt("wire-attempt"),review_expires_at_ms:20})
+            }else{None};
+            Ok(w::Grant{intent:bound,evidence:ev(&format!("wire-{}",if self.replay{1}else{self.count})),
+                valid_until_ms:if self.expired{self.now.get()}else{40},open})
+        }
+    }
+    fn setup_wire()->(tempfile::TempDir,Controller,w::Connection,Auth,Rc<RefCell<State>>){
+        let f=setup();let now=f.now.clone();
+        let p=Principal{owner:account().verified.account.key.owner,connection:ev("local-connection")};
+        let c=Control::new(f.dispatcher,EpochId::parse("wire-epoch").unwrap(),1).unwrap();
+        let connection=w::Connection::new(p,1);
+        let auth=Auth{now,count:0,denied:false,foreign:false,expired:false,replay:false};
+        (f._d,c,connection,auth,f.state)
+    }
+    fn message(seq:u64,action:serde_json::Value)->Vec<u8>{
+        serde_json::to_vec(&serde_json::json!({"version":1,"sequence":seq,"action":action})).unwrap()
+    }
+    fn call(c:&mut Controller,conn:&mut w::Connection,a:&mut Auth,seq:u64,action:serde_json::Value)
+        ->Result<serde_json::Value,w::Error>{
+        conn.handle(c,a,&message(seq,action)).map(|raw|serde_json::from_slice(&raw).unwrap())
+    }
+    fn open(c:&mut Controller,conn:&mut w::Connection,a:&mut Auth)->serde_json::Value{
+        a.now.set(2);let out=call(c,conn,a,1,serde_json::json!({"op":"open"})).unwrap();
+        assert_eq!(out["snapshot"]["stage"],"review");out["snapshot"]["session"].clone()
+    }
+    #[test]
+    fn exact_protocol_and_no_client_authorization_fields(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();
+        for input in [
+            br#"{"version":1,"sequence":1,"action":{"op":"open","evidence":"fake"}}"#.as_slice(),
+            br#"{"version":1,"sequence":1,"action":{"op":"open"},"now":2}"#,
+            br#"{"version":1,"sequence":1,"sequence":2,"action":{"op":"status"}}"#,
+            br#"{"version":1,"sequence":1,"action":{"op":"run","command":"fixture"}}"#,
+            br#"{"version":1,"sequence":1,"action":{"op":"recover"}}"#,
+        ]{assert_eq!(conn.handle(&mut c,&mut a,input),Err(w::Error::Frame));}
+        assert_eq!(conn.handle(&mut c,&mut a,&vec![0;w::MAX_FRAME+1]),Err(w::Error::Frame));
+        assert_eq!(conn.handle(&mut c,&mut a,br#"{"version":2,"sequence":1,"action":{"op":"status"}}"#),Err(w::Error::Version));
+        assert_eq!(a.count,0);assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn ordered_lifecycle_and_redacted_reply(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        a.now.set(3);
+        assert_eq!(call(&mut c,&mut conn,&mut a,3,serde_json::json!({"op":"confirm","session":key})),Err(w::Error::Sequence));
+        let out=call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})).unwrap();
+        assert_eq!(out["snapshot"]["stage"],"suspended");assert_eq!(out["snapshot"]["human_input_observed"],false);
+        a.now.set(4);let out=call(&mut c,&mut conn,&mut a,3,serde_json::json!({"op":"resume","session":key})).unwrap();
+        assert_eq!(out["snapshot"]["stage"],"interactive");
+        let text=out.to_string();for hidden in ["fixture","platform","native-login","pid","surface","workspace","evidence"]{
+            assert!(!text.contains(hidden));}
+        assert_eq!(state.borrow().resume,1);assert_eq!(a.count,3);
+        a.now.set(5);call(&mut c,&mut conn,&mut a,4,serde_json::json!({"op":"stop","session":key})).unwrap();
+        assert_eq!(state.borrow().stop,1);assert_eq!(a.count,3);
+    }
+    #[test]
+    fn denied_and_expired_receipts_consume_message_sequence(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();a.now.set(2);a.foreign=true;
+        assert_eq!(call(&mut c,&mut conn,&mut a,1,serde_json::json!({"op":"open"})),Err(w::Error::Denied));
+        a.foreign=false;a.expired=true;
+        assert_eq!(call(&mut c,&mut conn,&mut a,1,serde_json::json!({"op":"open"})),Err(w::Error::Sequence));
+        assert_eq!(call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"open"})),Err(w::Error::Expired));
+        assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn stale_session_does_not_invoke_authority(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let mut key=open(&mut c,&mut conn,&mut a);
+        key["epoch"]=serde_json::json!("old-worker");a.now.set(3);
+        assert_eq!(call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})),Err(w::Error::Session));
+        assert_eq!(a.count,1);assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn receipt_reuse_cannot_prepare(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        a.now.set(3);a.replay=true;
+        assert_eq!(call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})),Err(w::Error::Denied));
+        assert_eq!(state.borrow().prepare,0);
+    }
+    #[test]
+    fn authentication_loss_requests_cleanup_without_reopening(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        a.now.set(3);call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})).unwrap();
+        a.denied=true;a.now.set(4);
+        assert_eq!(call(&mut c,&mut conn,&mut a,3,serde_json::json!({"op":"status"})),Err(w::Error::Denied));
+        assert_eq!(state.borrow().stop,1);assert_eq!(state.borrow().revoke,1);
+        a.denied=false;
+        assert_eq!(call(&mut c,&mut conn,&mut a,4,serde_json::json!({"op":"status"})),Err(w::Error::Closed));
+        conn.disconnect(&mut c).unwrap();assert_eq!(state.borrow().stop,1);
+    }
+    #[test]
+    fn failed_delivery_disconnect_stops_even_after_confirm(){
+        let (_d,mut c,mut conn,mut a,state)=setup_wire();let key=open(&mut c,&mut conn,&mut a);
+        a.now.set(3);call(&mut c,&mut conn,&mut a,2,serde_json::json!({"op":"confirm","session":key})).unwrap();
+        conn.disconnect(&mut c).unwrap();assert_eq!(state.borrow().stop,1);
+        assert_eq!(call(&mut c,&mut conn,&mut a,3,serde_json::json!({"op":"resume","session":key})),Err(w::Error::Closed));
+    }
+}

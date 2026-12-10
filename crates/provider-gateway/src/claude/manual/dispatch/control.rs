@@ -228,3 +228,6 @@ impl<H:Host> Control<H>{
         }
     }
 }
+
+/// Bounded local IPC payload adapter; the authenticated transport is external.
+pub mod wire;
