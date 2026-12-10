@@ -7,7 +7,7 @@ use super::{Control,Error as ControlError,Principal,SessionKey,Snapshot,Stage};
 use super::super::Host;
 use super::super::super::{AttemptId,EpochId};
 use ai_domain::EvidenceId;
-use crate::Scope;
+use crate::{AccountKey,Scope};
 use serde::{Deserialize,Serialize};
 
 pub const VERSION:u16=1;
@@ -23,8 +23,8 @@ struct Envelope { version:u16, sequence:u64, action:Command }
 #[derive(Deserialize)]
 #[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
 enum Command {
-    Status,
-    Open,
+    Status {},
+    Open {},
     Confirm { session:WireKey },
     Resume { session:WireKey },
     Stop { session:WireKey },
@@ -68,7 +68,8 @@ pub enum Action{Open,Confirm(SessionKey),Resume(SessionKey)}
 /// Trusted server-side correlation, never deserialized from a client.
 #[derive(Clone,PartialEq,Eq)]
 pub struct Intent {
-    pub principal:Principal,pub scope:Scope,pub sequence:u64,pub action:Action,
+    pub principal:Principal,pub account:AccountKey,pub scope:Scope,
+    pub worker_epoch:EpochId,pub sequence:u64,pub action:Action,
 }
 #[derive(Clone)]
 pub struct OpenGrant{pub attempt:AttemptId,pub review_expires_at_ms:u64}
@@ -90,11 +91,11 @@ pub trait Authority{
 /// ownership, then continue independently polling the Control.
 pub struct Connection{
     principal:Principal,last_sequence:u64,last_now:u64,closed:bool,close_failed:bool,
-    receipts:Vec<EvidenceId>,
+    receipts:Vec<EvidenceId>,bound_epoch:Option<EpochId>,
 }
 impl Connection{
     pub fn new(principal:Principal,now:u64)->Self{
-        Self{principal,last_sequence:0,last_now:now,closed:false,close_failed:false,receipts:Vec::new()}
+        Self{principal,last_sequence:0,last_now:now,closed:false,close_failed:false,receipts:Vec::new(),bound_epoch:None}
     }
     fn map(e:ControlError)->Error{
         match e{
@@ -119,7 +120,8 @@ impl Connection{
     }
     fn grant<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,
         sequence:u64,action:Action)->Result<(Grant,u64),Error>{
-        let intent=Intent{principal:self.principal.clone(),scope:control.dispatcher.selected_scope().clone(),sequence,action};
+        let intent=Intent{principal:self.principal.clone(),account:control.dispatcher.selected().clone(),
+            scope:control.dispatcher.selected_scope().clone(),worker_epoch:control.epoch.clone(),sequence,action};
         // Check the bound connection and exact session before any approval UI.
         match &intent.action{
             Action::Open=>{
@@ -157,6 +159,11 @@ impl Connection{
     pub fn handle<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,raw:&[u8])
         ->Result<Vec<u8>,Error>{
         if self.closed{return Err(Error::Closed);}
+        if self.bound_epoch.as_ref().is_some_and(|epoch|epoch!=&control.epoch){
+            // Never route an old connection to a different worker, even if
+            // the new worker selected the same account and principal.
+            self.closed=true;self.close_failed=true;return Err(Error::Session);
+        }
         if raw.is_empty()||raw.len()>MAX_FRAME{return Err(Error::Frame);}
         let msg:Envelope=serde_json::from_slice(raw).map_err(|_|Error::Frame)?;
         if msg.version!=VERSION{return Err(Error::Version);}
@@ -165,9 +172,16 @@ impl Connection{
         self.last_sequence=expected;
         let now=self.authenticate(control,authority)?;
         control.principal(&self.principal).map_err(Self::map)?;
+        self.bound_epoch=Some(control.epoch.clone());
+        let mut status_poll_failed=false;
         match msg.action{
-            Command::Status=>{},
-            Command::Open=>{
+            Command::Status {}=>{
+                // Report fresh sampled state even if the independent worker
+                // has not yet polled. Failure is visible without inventing
+                // release or granting input on stale observations.
+                status_poll_failed=control.poll(now).is_err();
+            },
+            Command::Open {}=>{
                 let (grant,now)=self.grant(control,authority,msg.sequence,Action::Open)?;
                 let open=grant.open.ok_or(Error::Denied)?;
                 control.open(self.principal.clone(),grant.intent.scope,open.attempt,grant.evidence,open.review_expires_at_ms,now)
@@ -190,7 +204,10 @@ impl Connection{
                 control.stop_or_withdraw(&self.principal,&key,msg.sequence,now).map_err(Self::map)?;
             }
         }
-        let snapshot=control.snapshot(&self.principal).map_err(Self::map)?;
+        let mut snapshot=control.snapshot(&self.principal).map_err(Self::map)?;
+        if status_poll_failed {
+            snapshot.human_input_observed=false;snapshot.can_confirm=false;snapshot.can_resume=false;
+        }
         let bytes=serde_json::to_vec(&Response{version:VERSION,sequence:msg.sequence,snapshot:snapshot.into()})
             .map_err(|_|Error::Uncertain)?;
         if bytes.len()>MAX_FRAME{return Err(Error::Limit);}
@@ -201,6 +218,11 @@ impl Connection{
     pub fn disconnect<H:Host>(&mut self,control:&mut Control<H>)->Result<(),Error>{
         if self.closed{return if self.close_failed{Err(Error::Uncertain)}else{Ok(())};}
         self.closed=true;
+        match &self.bound_epoch{
+            None=>return Ok(()),
+            Some(epoch) if epoch!=&control.epoch=>{self.close_failed=true;return Err(Error::Session);},
+            Some(_)=>{},
+        }
         let result=control.disconnected(&self.principal,self.last_now.max(control.last_now)).map_err(Self::map);
         self.close_failed=result.is_err();result
     }

@@ -392,3 +392,5 @@ F14: replay acotado del dispatcher, revocación durante creación suspendida y c
 ### F14 IPC específico — validación
 
 - [ ] Siete pruebas escritas, no ejecutadas; validar transporte local y ciclo de vida real.
+
+F14 IPC: three more tests written for account/epoch grant binding, status expiry and cross-worker rejection; ten total in this phase, not executed.
