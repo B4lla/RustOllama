@@ -187,7 +187,10 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
     if stop.load(Ordering::Acquire) {
         return Err(io::Error::other("worker stopped before opening storage").into());
     }
+    let mut clock = ClockGuard::new();
+    clock.sample()?;
     let mut db = Instance::open(dir).await?;
+    let mut startup_recovered = false;
     let result = async {
         if stop.load(Ordering::Acquire) { return Ok(true); }
         // Storage is open and leased, but no recovery or job claim has happened.
@@ -201,34 +204,53 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             }
         }
         if stop.load(Ordering::Acquire) { return Ok(true); }
-        let mut clock = ClockGuard::new();
-        let recovered = db.recover_interrupted(clock.sample()?).await?;
+        let recovery_time = clock.sample()?;
+        let recovered = db.recover_interrupted(recovery_time).await?;
+        startup_recovered = true;
         println!("maintenance ready; recovered={} unknown_maintenance_jobs={}", recovered.interrupted, recovered.unknown_maintenance_jobs);
+        // Recovery is safe even if a previous process recorded a later time:
+        // it marks unknown, never replays. Dispatch and expiry must wait for
+        // the wall clock to reach the durable maintenance timestamp floor.
+        let now = clock.sample()?;
+        db.ensure_check_clock_floor(now).await?;
         let mut completed = 0;
         let mut waited = false;
         let mut expired = 0u64;
         for _ in 0..BATCH_LIMIT {
             if stop.load(Ordering::Acquire) { break; }
-            expired += db.expire_check_windows(clock.sample()?).await?;
+            let mut stopped_before_expiry = false;
+            let outcome = db.expire_check_queue_guarded(|utc| {
+                clock.observe(utc)?;
+                if stop.load(Ordering::Acquire) {
+                    stopped_before_expiry = true;
+                    return Err(ai_persistence::StoreError::JobTransition);
+                }
+                Ok(())
+            }).await;
+            if stopped_before_expiry { break; }
+            let report = outcome?;
+            expired += report.changed;
             if stop.load(Ordering::Acquire) { break; }
-            let now = clock.sample()?;
-            let id = match db.next_check_job_at(now).await? {
+            let queue = report.snapshot;
+            let id = match queue.next_due {
                 Some(id) => id,
                 None => {
-                    let queue = db.check_queue_snapshot(now).await?;
-                    // Expiry cleanup is limited per statement. Drain remaining
-                    // expired jobs within the existing finite batch before sleep.
-                    if queue.expired > 0 { continue; }
-                    if queue.running != 0 || queue.next_due.is_some() || !wait_window || waited { break; }
+                    if queue.expired != 0 { continue; }
+                    if !wait_window || waited || queue.running != 0 { break; }
                     let Some(next) = queue.next_window_ms else { break; };
-                    let delay = Duration::from_millis(next.saturating_sub(now));
+                    let now = clock.sample()?;
+                    if now >= next { continue; }
+                    let delay = Duration::from_millis(next - now);
                     if delay.is_zero() || delay > WINDOW_WAIT_LIMIT { break; }
                     waited = true;
+                    let deadline = tokio::time::Instant::now() + delay;
                     tokio::select! {
                         biased;
                         _ = signal_notice.notified() => break,
-                        _ = tokio::time::sleep(delay) => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
                     }
+                    clock.verify_wake(tokio::time::Instant::now().saturating_duration_since(deadline))?;
+                    clock.sample()?;
                     // Re-read UTC and enforce the window at claim after waking;
                     // a backward clock jump cannot trigger repeated timer waits.
                     continue;
@@ -251,17 +273,28 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             if state != CheckJobState::Passed { return Err(ai_persistence::StoreError::JobCheckFailed); }
             completed += 1;
         }
-        let stopped = stop.load(Ordering::Acquire);
         let queue = db.check_queue_snapshot(clock.sample()?).await?;
-        let pending = queue.next_due.is_some();
-        let expired_remaining = queue.expired > 0;
+        let stopped = stop.load(Ordering::Acquire);
+        let pending = queue.dispatch_pending();
+        let expired_remaining = queue.expired != 0;
+        let queued_total = queue.queued_total;
         println!("maintenance completed={completed} pending={pending} stop_requested={stopped}");
-        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={} next_window_ms={}", queue.queued_total,
-            queue.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
+        println!("maintenance expired_cancelled={expired} expired_remaining={expired_remaining} queued_total={queued_total} next_window_ms={}", queue.next_window_ms.map_or_else(|| "none".to_owned(), |v| v.to_string()));
         println!("maintenance observed_ms={} eligible={} future={} expired={} running={}",
             queue.observed_ms, queue.eligible, queue.future, queue.expired, queue.running);
+        println!("maintenance unscheduled={} due={}", queue.unscheduled, queue.due);
         Ok::<bool, ai_persistence::StoreError>(stopped)
     }.await;
+    // Once startup recovery succeeded, this worker is the sole owner of
+    // maintenance execution. If its batch fails, classify a durable running
+    // claim immediately without trusting a potentially discontinuous clock.
+    // If even this write fails, the next startup still handles the claim.
+    if startup_recovered && result.is_err() {
+        match db.recover_check_jobs_preserving_timestamp().await {
+            Ok(count) => eprintln!("maintenance abnormal exit; unknown_maintenance_jobs={count}"),
+            Err(error) => eprintln!("maintenance recovery deferred: {error}"),
+        }
+    }
     db.close().await;
     if result? {
         return Err(io::Error::other("maintenance stop requested; inspect durable job status").into());

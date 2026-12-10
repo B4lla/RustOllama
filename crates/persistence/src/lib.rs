@@ -77,7 +77,7 @@ pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
 pub use maintenance_recovery::{CheckRecoveryPreview, CheckRecoveryReceipt};
-pub use maintenance::{CheckCancelReason, CheckHistoryEvent, CheckHistorySource, CheckJob, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueSnapshot, CheckWindow};
+pub use maintenance::{CheckAdmission, CheckCancelReason, CheckDetailPage, CheckHistoryEvent, CheckHistorySource, CheckInventory, CheckJob, CheckJobDetail, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueMutation, CheckQueueSnapshot, CheckWindow, ScheduledCheckPage, ScheduledCheckRecord, CHECK_BATCH_LIMIT};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
@@ -165,6 +165,7 @@ pub enum StoreError {
     SyncTransition,
     TestTransition,
     InvalidJobPage,
+    InvalidJobBatch,
     HistoryUnavailable,
     InvalidHistory,
     SessionUnavailable,
@@ -206,6 +207,7 @@ impl fmt::Display for StoreError {
             Self::BackupInventoryUnavailable => f.write_str("backup schema inventory unavailable or unrecognized"),
             Self::HistorySnapshotBlocked => f.write_str("laboratory snapshot blocked: history, catalog, preferences, schedules or tombstones present"),
             Self::InvalidJobPage => f.write_str("invalid maintenance job page limit"),
+            Self::InvalidJobBatch => f.write_str("invalid maintenance job batch: expected 1–16 distinct IDs"),
             Self::JobTransition => f.write_str("maintenance job transition unavailable"),
             Self::ScheduleTransition => f.write_str("scheduled draft transition unavailable"),
             Self::CasTransition => f.write_str("CAS metadata transition unavailable"),
