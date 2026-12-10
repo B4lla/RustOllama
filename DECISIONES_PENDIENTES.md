@@ -600,3 +600,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17a catálogo offline
 
 - D133: esquema JSON candidato, evidencia exacta del host separada de metadata, TTL hasta 30 días y revisión Ask hasta 5 min. Resolver firma/verificador, fuente Registry y endpoints oficiales, almacenamiento autoritativo, OAuth/vault y transporte antes de activar. Ver `docs/evidence/f17-marketplace-catalog/closure.md`.
+
+### F17 modelos y settings
+
+- D138/D140/D19: catálogo model-store JSON v1, metadata claims y verificación CAS separadas; JSON settings v2 allowlist, rango zoom candidato 50–200, migración v1 y aplicación de tema/idioma transaccional. Coordinar esquema avanzado con PR #1, persistencia de marks, defaults, reload y UI. Ver `docs/evidence/f17-models-settings/closure.md`.

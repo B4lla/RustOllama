@@ -14,3 +14,7 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ## F17a catálogo offline
 
 Seis pruebas escritas, no ejecutadas. Catálogo JSON y ciclo de revisión metadata-only; sin fetch, firmas reales, OAuth, instalación de paquetes ni transporte. Ver `docs/evidence/f17-marketplace-catalog/closure.md`.
+
+## F17 modelos y settings
+
+Siete pruebas escritas, no ejecutadas. Marketplace join CAS metadata/verify explícito, import SQLite de tema/idioma con preview; campos avanzados no aplicables hasta schema. Ver `docs/evidence/f17-models-settings/closure.md`.

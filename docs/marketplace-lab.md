@@ -24,3 +24,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ## Catálogo offline F17a
 
 `marketplace_catalog` implementa JSON estricto, TTL, filtros, paginación y revisión de cambios de versión ligada al ConnectorManager. Ver `docs/evidence/f17-marketplace-catalog/closure.md`. No acredita instalación física ni proveedores conectados.
+
+## Modelos y settings portables
+
+`ai-model-store::marketplace` correlaciona catálogo y manifiestos locales; `ai-persistence::portable_settings` importa JSON v2/v1 con preview y aplica tema/idioma por transacción. Los campos avanzados no se aplican sin schema. Ver `docs/evidence/f17-models-settings/closure.md`.
