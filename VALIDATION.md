@@ -124,3 +124,7 @@ F17 inventario de descargas y generación durable: tres pruebas adicionales escr
 ## F17 vault de conectores OAuth
 
 Cinco pruebas Rust escritas, no ejecutadas; sin Windows/Linux vault real, no lockfile ni auditoría. Ver `docs/evidence/f17-connector-vault/closure.md`.
+
+## F17 diario vault
+
+Cuatro pruebas Rust escritas, no ejecutadas. SQL staged, sin integración OS/daemon, no lockfile. Ver `docs/evidence/f17-vault-journal/closure.md`.

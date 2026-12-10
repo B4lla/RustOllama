@@ -700,3 +700,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 vault conectores
 
 - Candidatos keyring 3.6.3/zeroize 1.8.1 opt-in, registro máximo 2560 B y review 60 s. Windows enterprise persistence requiere prueba de no roaming; Linux colección privada no sync. Journal autoritativo y worker bloqueante pendientes, sin fallback ni chunking de secretos.
+
+### F17 diario vault
+
+- Candidatos 4096 registros/16384 intents por owner sin eviction; slot único activo o incierto; no restore automático de custodia. Coordinar schema staged, backup exclusion, owner lifecycle y host fence con PR #1.

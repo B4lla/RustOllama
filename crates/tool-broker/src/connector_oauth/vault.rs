@@ -1,7 +1,7 @@
 //! Opt-in OS credential custody transfer for connector OAuth. Trusted
 //! principal writer only; not a provider credential broker or IPC grant.
 //! No filesystem fallback, background refresh or automatic login.
-use super::{Binding,Metadata,Token,Refresh,Rotation,Hash,bearer_valid,text,words};
+use super::{Binding,Metadata,Token,Refresh,Rotation,Hash,field,bearer_valid,text,words};
 use crate::{Action,Request,Policy,Approval};
 use sha2::{Sha256,Digest};
 use serde::{Serialize,Deserialize};
@@ -13,6 +13,12 @@ const TTL:u64=60_000;
 pub enum Error{Denied,Stale,Expired,Capacity,Integrity,Random,Unavailable,Occupied,Missing,Unknown}
 type Result<T>=std::result::Result<T,Error>;
 fn bound(b:&Binding)->Hash{let mut h=Sha256::new();h.update(b"f17-vault-binding-v1");b.feed(&mut h);h.finalize().into()}
+fn slot(b:&Binding)->Hash{
+    let mut h=Sha256::new();h.update(b"f17-vault-slot-v1");
+    for s in [b.scope.owner.as_str(),b.scope.workspace.as_str(),b.scope.project.as_ref().map_or("",|p|p.as_str()),
+        b.scope.conversation.as_ref().map_or("",|c|c.as_str()),&b.connector,&b.account]{field(&mut h,s.as_bytes());}
+    h.finalize().into()
+}
 /// Journal metadata only. Never a token, authorization or proof of OS
 /// presence. Restoring this from storage requires authenticated host state.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
@@ -43,6 +49,13 @@ impl Reference{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Operation{Park,Take,Erase}
+/// Trusted host mapping to ai-persistence::connector_vault_journal::Intent.
+/// No secrets or raw identity values; this is not an authorization grant.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct JournalIntent{
+    pub slot:Hash,pub locator:Hash,pub record:Hash,pub request:Hash,pub operation:Operation,
+    pub issued_ms:u64,pub deadline_ms:u64,pub token_expires_ms:u64,
+}
 pub struct Plan{binding:Binding,reference:Reference,operation:Operation,issued:u64,expires:u64,request:Request}
 pub struct Permit{binding:Binding,reference:Reference,operation:Operation,issued:u64,expires:u64}
 impl Permit{
@@ -89,6 +102,19 @@ impl Plan{
     }
     pub fn request(&self)->&Request{&self.request}
     pub fn reference(&self)->Reference{self.reference}
+    pub fn journal_intent(&self)->JournalIntent{
+        JournalIntent{slot:slot(&self.binding),locator:self.reference.locator,record:self.reference.fingerprint(),
+            request:self.request.fingerprint,operation:self.operation,issued_ms:self.issued,
+            deadline_ms:self.expires,token_expires_ms:self.reference.expires}
+    }
+    /// Re-evaluate the exact persisted intent with the authenticated host.
+    /// Callback must read the authoritative pending row, not a stale UI
+    /// projection; host holds the exclusive operation fence until settlement.
+    pub fn authorize_journaled(self,policy:&Policy,approval:Approval,live:&Binding,now:u64,
+        current:impl FnOnce(&JournalIntent)->bool)->Result<Permit>{
+        if !current(&self.journal_intent()){return Err(Error::Denied);}
+        self.authorize(policy,approval,live,now,true)
+    }
     /// Host must durably fence the exact operation/locator in its journal
     /// before granting this permit. Bool is a lab handoff, not persistence.
     pub fn authorize(self,policy:&Policy,approval:Approval,live:&Binding,now:u64,journal_fenced:bool)->Result<Permit>{
