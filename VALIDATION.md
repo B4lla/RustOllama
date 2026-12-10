@@ -26,3 +26,5 @@ Codec SHA-256 y SQLx opcional: 7 pruebas adicionales escritas (3 SQLite in-memor
 Coordinador backend async y binding durable de reservas: 4 pruebas adicionales escritas, no ejecutadas; sin prueba de leases físicos, autenticación, daemon ni migración central. `cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry backend_tests`.
 
 F24 procedencia y dispatch durable: 6 tests adicionales escritos, no ejecutados; Source/LaunchAuthority son límites del host, no prueba de autenticación o runtime. Cargo.lock no presente en esta rama al revisar. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry`.
+
+D198 scheduler de etapas densas: 5 pruebas adicionales escritas, no ejecutadas; sin prueba de transporte, tensor, residencia física, target sampling ni rendimiento. `cargo test -p ai-performance --test experiment_strategy_state pipeline_`.

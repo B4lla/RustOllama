@@ -442,3 +442,6 @@ pub mod moe {
         }
     }
 }
+
+/// Bounded dense-stage scheduler for D198, gated by F23a failure evidence.
+pub mod pipeline;

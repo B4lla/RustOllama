@@ -202,3 +202,98 @@ fn moe_rejects_remote_weights_per_token_on_1gbe() -> Result<(), Error> {
         Err(Error::TargetTopology));
     Ok(())
 }
+
+use ai_performance::experiments::strategy_state::pipeline as pipe;
+fn pipeline_config()->pipe::Config{
+    pipe::Config{scope:d(1),model:d(3),runtime:d(4),placement:d(5),dense_architecture:d(60),
+        upstream_stage_support:d(61),f23a_failure:d(62),route_evidence:d(63),reservation:d(64),
+        total_layers:4,max_batches:2,max_rounds:3,max_input_bytes:64,opt_in:true}
+}
+fn stages()->[pipe::Stage;2]{
+    [pipe::Stage{node:d(65),first_layer:0,end_layer:2,weights:d(66),resident_weights_receipt:d(67),
+        resident_kv_receipt:d(68),max_output_bytes:64,output_slots:1,output_budget_bytes:64},
+     pipe::Stage{node:d(69),first_layer:2,end_layer:4,weights:d(70),resident_weights_receipt:d(71),
+        resident_kv_receipt:d(72),max_output_bytes:64,output_slots:1,output_budget_bytes:64}]
+}
+fn input(id:u8,history:u8)->pipe::Input{
+    let mut s=session();s.session=d(id);
+    pipe::Input{session:s,history:d(history),payload:pipe::Payload{content:d(80),bytes:16}}
+}
+fn stage_receipt(t:pipe::Task,id:u8)->pipe::Receipt{
+    pipe::Receipt{task:t,output:pipe::Payload{content:d(id),bytes:32},evidence:d(id+20),
+        elapsed_micros:10,wire_bytes:40,input_released:true,weights_and_kv_resident:true}
+}
+#[test]
+fn pipeline_requires_dense_contiguous_layers_and_f23a_gate(){
+    let mut c=pipeline_config();let mut s=stages();s[1].first_layer=3;
+    assert!(matches!(pipe::Scheduler::new(c,&s),Err(Error::Invalid)));
+    c.f23a_failure=d(0);
+    assert!(matches!(pipe::Scheduler::new(c,&stages()),Err(Error::Unsupported)));
+}
+#[test]
+fn pipeline_reserves_credit_and_prioritizes_downstream()->Result<(),Error>{
+    let mut p=pipe::Scheduler::new(pipeline_config(),&stages())?;
+    p.submit(1,input(90,91))?;p.submit(2,input(92,93))?;
+    let a=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!((a.batch,a.stage),(1,0));assert_eq!(p.credit(0),Some((1,64)));
+    assert_eq!(p.dispatch()?,None);
+    assert_eq!(p.complete(stage_receipt(a,100))?,None);
+    assert_eq!(p.credit(0),Some((1,32)));
+    let b=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!((b.batch,b.stage),(1,1));
+    assert_eq!(p.dispatch()?,None);
+    let out=p.complete(stage_receipt(b,101))?.ok_or(Error::Unknown)?;
+    assert_eq!(p.credit(0),Some((0,0)));assert_eq!(p.credit(1),Some((1,32)));
+    let c=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!((c.batch,c.stage),(2,0));
+    p.complete(stage_receipt(c,102))?;
+    assert_eq!(p.dispatch()?,None); // final logits still retained
+    p.commit(pipe::Commit{output:out,target_receipt:d(130),next_history:d(131),
+        output_released:true,finished:true})?;
+    let d=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!((d.batch,d.stage),(2,1));
+    Ok(())
+}
+#[test]
+fn pipeline_overlaps_stages_when_output_slots_allow()->Result<(),Error>{
+    let mut s=stages();s[0].output_slots=2;s[0].output_budget_bytes=128;
+    let mut p=pipe::Scheduler::new(pipeline_config(),&s)?;
+    p.submit(1,input(90,91))?;p.submit(2,input(92,93))?;
+    let a=p.dispatch()?.ok_or(Error::Unknown)?;p.complete(stage_receipt(a,100))?;
+    let b=p.dispatch()?.ok_or(Error::Unknown)?;
+    let c=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!((b.batch,b.stage),(1,1));assert_eq!((c.batch,c.stage),(2,0));
+    assert_eq!(p.credit(0),Some((2,96)));
+    p.complete(stage_receipt(c,102))?;
+    p.complete(stage_receipt(b,101))?;
+    assert_eq!(p.credit(0),Some((1,32)));
+    Ok(())
+}
+#[test]
+fn pipeline_decode_requires_target_commit_and_same_generation()->Result<(),Error>{
+    let mut p=pipe::Scheduler::new(pipeline_config(),&stages())?;
+    p.submit(1,input(90,91))?;
+    let a=p.dispatch()?.ok_or(Error::Unknown)?;p.complete(stage_receipt(a,100))?;
+    let b=p.dispatch()?.ok_or(Error::Unknown)?;let out=p.complete(stage_receipt(b,101))?.ok_or(Error::Unknown)?;
+    assert_eq!(p.decode(1,input(90,131)),Err(Error::Busy));
+    p.commit(pipe::Commit{output:out,target_receipt:d(130),next_history:d(131),
+        output_released:true,finished:false})?;
+    let mut i=input(90,131);i.session.generation+=1;
+    assert_eq!(p.decode(1,i),Err(Error::Drift));
+    p.decode(1,input(90,131))?;
+    let t=p.dispatch()?.ok_or(Error::Unknown)?;
+    assert_eq!(t.phase,pipe::Phase::Decode);assert_eq!(t.round,1);
+    Ok(())
+}
+#[test]
+fn pipeline_loss_retains_credits_until_authenticated_release()->Result<(),Error>{
+    let mut p=pipe::Scheduler::new(pipeline_config(),&stages())?;
+    p.submit(1,input(90,91))?;
+    let t=p.dispatch()?.ok_or(Error::Unknown)?;let mut r=stage_receipt(t,100);r.input_released=false;
+    assert_eq!(p.complete(r),Err(Error::Unconfirmed));assert_eq!(p.state(),pipe::State::Unknown);
+    assert_eq!(p.credit(0),Some((1,64)));assert_eq!(p.dispatch(),Err(Error::WrongState));
+    assert_eq!(p.release(d(64),d(150),false),Err(Error::Unconfirmed));
+    p.release(d(64),d(150),true)?;
+    assert_eq!(p.credit(0),Some((0,0)));assert_eq!(p.state(),pipe::State::Released);
+    Ok(())
+}
