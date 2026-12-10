@@ -45,3 +45,11 @@ ai-daemon lab-list-check-windows <dir>
 ai-daemon lab-expire-check-windows <dir>
 ai-daemon recover-check-jobs <dir>
 ```
+
+## Reconciliación temporal (PR-04)
+
+- Guard de reloj copiado de 4edd864, tests unitarios y contratos de recuperación incorporados, más pruebas de recibo de 129 expirados, suelo de claim y rechazo por CLI directa.
+- Verificar que la muestra real utilizada por el guard coincide con la observación devuelta por la transacción.
+- Verificar que el rechazo de reloj o parada anterior al claim no escribe estado/journal; que fallo posterior conserva unknown sin reintento.
+- Conservar test de lote solo expirado, espera acotada y handshake, y probar retroceso y suspensión en ambas plataformas. Pruebas escritas, no ejecutadas.
+- `cargo test --locked -p ai-daemon maintenance_clock` además de los comandos anteriores.

@@ -14,6 +14,7 @@ mod sessions;
 mod catalog;
 #[cfg(target_os = "linux")]
 mod preferences;
+mod maintenance_clock;
 mod supervisor;
 mod stop_signals;
 use ai_domain::{product, ClientId, JobId, OwnerId, RunId};
@@ -136,8 +137,10 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
             println!("state=queued scheduled=true; no dispatch");
         }
         [cmd, dir] if cmd == "lab-expire-check-windows" => {
-            let db = Instance::open(Path::new(dir)).await?;
-            let result = db.expire_check_queue(now_ms()?).await;
+            let mut clock = maintenance_clock::ClockGuard::new();
+            clock.sample()?;
+            let mut db = Instance::open(Path::new(dir)).await?;
+            let result = db.expire_check_queue_guarded(|utc| clock.observe(utc)).await;
             db.close().await;
             let report = result?;
             println!("expired_cancelled={} expired_remaining={}", report.changed, report.snapshot.expired != 0);
@@ -185,7 +188,9 @@ async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
                     db.queue_check_job(&id, now_ms()?).await?;
                     println!("state=queued");
                 } else if cmd == "run-check-job" {
-                    let state = db.run_check_job(&id).await?;
+                    let mut clock = maintenance_clock::ClockGuard::new();
+                    clock.sample()?;
+                    let state = db.run_check_job_guarded(&id, |utc| clock.observe(utc)).await?;
                     println!("state={}", state.as_str());
                     if state != CheckJobState::Passed { return Err(StoreError::JobCheckFailed); }
                 } else if cmd == "cancel-check-job" {

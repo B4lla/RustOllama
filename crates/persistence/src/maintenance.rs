@@ -247,6 +247,35 @@ impl Instance {
         tx.commit().await?;
         Ok(CheckQueueMutation { changed, snapshot })
     }
+    /// Supervisor/offline production-facing expiry sample. The UTC observation,
+    /// durable floor, cancellation and returned snapshot share one transaction.
+    /// A rejected clock sample or stop request leaves the queue unchanged.
+    pub async fn expire_check_queue_guarded(
+        &mut self, observe: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<CheckQueueMutation> {
+        let mut tx = self.pool.begin().await?;
+        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
+            .fetch_one(&mut *tx).await?;
+        let now = now_ms()?;
+        let at_ms = unsigned(now)?;
+        observe(at_ms)?;
+        if floor.is_some_and(|floor| floor > now) { return Err(StoreError::MaintenanceClock); }
+        let changed = sqlx::query(include_str!("../queries/expire_check_windows.sql"))
+            .bind(now).execute(&mut *tx).await?.rows_affected();
+        let row: SnapshotRow = sqlx::query_as(include_str!("../queries/check_queue_snapshot.sql"))
+            .bind(now).fetch_one(&mut *tx).await?;
+        let snapshot = decode_snapshot(row, at_ms)?;
+        tx.commit().await?;
+        Ok(CheckQueueMutation { changed, snapshot })
+    }
+
+    /// Compatibility with the PR-04 clock guard consumer.
+    pub async fn expire_check_windows_guarded(
+        &mut self, observe: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<u64> {
+        Ok(self.expire_check_queue_guarded(observe).await?.changed)
+    }
+
     pub async fn has_expired_check_windows(&self, at_ms: u64) -> Result<bool> {
         let pending: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM maintenance_window w JOIN maintenance_job j ON j.job_id=w.job_id WHERE j.state='queued' AND w.expires_ms<=?)")
             .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
@@ -384,6 +413,18 @@ impl Instance {
         tx.commit().await?;
         Ok(())
     }
+    /// Conservative supervised-dispatch check across process restarts. The
+    /// persisted projection is a lower bound, not an authoritative UTC source.
+    /// No state is mutated; recovery may still mark interrupted jobs unknown.
+    pub async fn ensure_check_clock_floor(&self, at_ms: u64) -> Result<()> {
+        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
+            .fetch_one(&self.pool).await?;
+        if let Some(floor) = floor {
+            if unsigned(floor)? > at_ms { return Err(StoreError::MaintenanceClock); }
+        }
+        Ok(())
+    }
+
     /// Startup/offline recovery only, under the exclusive instance lease, before
     /// starting tasks. Never replays work and never claims a physical outcome.
     pub async fn recover_check_jobs(&mut self, at_ms: u64) -> Result<u64> {
@@ -391,6 +432,15 @@ impl Instance {
             .bind(integer(at_ms)?).execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
+    /// For an abnormal exit after startup recovery, under the exclusive lease.
+    /// No reliable UTC sample is required: keep the previous projection time
+    /// and record only the fact that the physical outcome is unknown.
+    /// The existing transition journal records that projection, not a new audit time.
+    pub async fn recover_check_jobs_preserving_timestamp(&mut self) -> Result<u64> {
+        Ok(sqlx::query("UPDATE maintenance_job SET state='unknown' WHERE state='running'")
+            .execute(&self.pool).await?.rows_affected())
+    }
+
     /// Recover interrupted fixed jobs and observe the resulting queue atomically.
     /// Does not recover other run types or dispatch new work.
     pub async fn recover_check_queue(&mut self, at_ms: u64) -> Result<CheckQueueMutation> {
@@ -418,17 +468,39 @@ impl Instance {
     /// explicit recovery as unknown; a terminal ID cannot be executed again.
     /// Exclusive &mut self prevents same-instance recovery while this runs.
     pub async fn run_check_job(&mut self, id: &JobId) -> Result<CheckJobState> {
+        self.run_check_job_guarded(id, |_| Ok(())).await
+    }
+
+    /// The trusted supervisor may reject the actual wall-clock sample immediately
+    /// before claim or finish. It cannot supply a substitute time. Rejection
+    /// before claim rolls back; after claim it leaves the job running for
+    /// conservative recovery as unknown. This is not a permission grant.
+    pub async fn run_check_job_guarded(
+        &mut self, id: &JobId, mut observe: impl FnMut(u64) -> Result<()>,
+    ) -> Result<CheckJobState> {
         let mut tx = self.pool.begin().await?;
+        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
+            .fetch_one(&mut *tx).await?;
+        let claim_ms = now_ms()?;
+        observe(unsigned(claim_ms)?)?;
+        if floor.is_some_and(|floor| floor > claim_ms) { return Err(StoreError::MaintenanceClock); }
         let result = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
-            .bind(now_ms()?).bind(id.as_str()).execute(&mut *tx).await?;
+            .bind(claim_ms).bind(id.as_str()).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
         let started: i64 = sqlx::query_scalar("SELECT started_ms FROM maintenance_job WHERE job_id=? AND state='running'")
             .bind(id.as_str()).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         let state = if integrity(&self.pool).await.is_ok() { CheckJobState::Passed } else { CheckJobState::Failed };
+        let mut tx = self.pool.begin().await?;
+        let floor: Option<i64> = sqlx::query_scalar("SELECT max(updated_ms) FROM maintenance_job")
+            .fetch_one(&mut *tx).await?;
+        let finish_ms = now_ms()?;
+        observe(unsigned(finish_ms)?)?;
+        if floor.is_some_and(|floor| floor > finish_ms) { return Err(StoreError::MaintenanceClock); }
         let result = sqlx::query(include_str!("../queries/finish_check_job.sql"))
-            .bind(state.as_str()).bind(now_ms()?).bind(id.as_str()).bind(started).execute(&self.pool).await?;
+            .bind(state.as_str()).bind(finish_ms).bind(id.as_str()).bind(started).execute(&mut *tx).await?;
         if result.rows_affected() != 1 { return Err(StoreError::JobTransition); }
+        tx.commit().await?;
         Ok(state)
     }
 }

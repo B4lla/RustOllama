@@ -8,6 +8,8 @@ PR-02: dos pruebas Rust y una prueba SQL adicionales escritas, no ejecutadas; or
 
 PR-02 (lotes): cinco pruebas Rust y una SQL adicionales escritas, no ejecutadas. Incluyen rollback, inventario, recibos tras mutación y CLI. No se declara integración v42 ni compatibilidad física.
 
+PR-02 (reconciliación temporal): 18 pruebas Rust incorporadas/escritas (7 unitarias, 8 persistencia, 3 daemon); no ejecutadas. Sin evidencia de suspensión real o integración v43.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

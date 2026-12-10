@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **PR-02 (reconciliación temporal), sin ejecución:** guard UTC/monotónico de PR-04 integrado con recibos de expiración y supervisor, suelo durable de claim/finish y recuperación unknown ante error del worker. La CLI directa utiliza el mismo guard. No se ha modificado PR-04 ni añadido una migración.
+
 - **PR-02 (lotes), sin ejecución:** alta y cancelación atómica de 1–16 checks, `lab-check-details`, `lab-list-check-windows`, `lab-queue-check-batch`, `lab-schedule-check-batch`, `lab-cancel-check-batch --confirm`; informes transaccionales de expiración y recuperación. Solo checks fijos offline, no scheduler F16. Integración con v42 de PR-01 y reloj de PR-04 pendiente.
 
 - **PR-02, sin ejecución:** candidato observado en el snapshot UTC, selección y supervisor coherentes, CLI `lab-list-pending-check-jobs <dir> [after-job]`. Los expirados permanecen pendientes hasta cancelación; recuperar running produce unknown, sin replay. Sin cambio de esquema ni autorización de producto.
