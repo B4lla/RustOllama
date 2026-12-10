@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: copia conjunta SQLite/CAS
+
+Cobertura: instantánea SQLite y blobs exactos, deduplicación, lease ocupado, no sobrescritura, rechazo de archivo faltante/corrupto, historial y tombstones. [Comandos y límites](docs/adr/102-atomic-fixture-sqlite-cas-export.md).
+
 ## PR-01: almacén Windows DPAPI
 
 Linux valida el journal y sus guardas con protector de prueba. Windows Actions debe validar DPAPI para el usuario del runner y restaurar una copia hecha antes de rotar; el equipo del usuario no se ha probado. [Comandos y límites](docs/adr/101-windows-dpapi-backup-vault.md).

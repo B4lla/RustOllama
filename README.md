@@ -6,6 +6,8 @@ Para recuperar un check fijo interrumpido sin reejecutarlo, usar el [flujo de re
 
 ## Qué se ha hecho
 
+- PR-01: [copia conjunta SQLite/CAS de laboratorio](docs/adr/102-atomic-fixture-sqlite-cas-export.md). Publica juntos los metadatos y archivos sintéticos verificados en un sobre cifrado sin sobrescribir destinos.
+
 - PR-01: [almacén DPAPI de claves de copia para Windows](docs/adr/101-windows-dpapi-backup-vault.md). Adaptador offline, sin conectar al flujo de copias de datos reales.
 
 - PR-01: [generaciones de claves de copia](docs/adr/100-backup-key-generations.md). Las copias nuevas usan la última clave, y las antiguas conservan el vínculo exacto con su generación. Probado con vault de laboratorio.

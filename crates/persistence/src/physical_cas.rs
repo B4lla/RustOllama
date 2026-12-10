@@ -157,6 +157,25 @@ pub(super) fn verify_backup_candidates(
     }
     Ok((verified, missing, corrupt))
 }
+/// Read only the bounded, listed candidates; reject rather than skip any
+/// missing/corrupt object. The caller holds the instance lease and sums sizes.
+pub(super) fn read_backup_candidates(
+    dir: &Path,
+    blobs: &[VerifiedBlob],
+) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>> {
+    let layout = layout(dir, false)?.ok_or(StoreError::CasBlobMissing)?;
+    if fs::read_dir(&layout.staging)?.next().transpose()?.is_some() {
+        return Err(StoreError::BackupInventoryUnavailable);
+    }
+    let mut result = Vec::with_capacity(blobs.len());
+    for &blob in blobs {
+        let size = usize::try_from(blob.bytes).map_err(|_| StoreError::CasLimit)?;
+        let mut bytes = zeroize::Zeroizing::new(vec![0; size]);
+        verify_path(&layout.blobs.join(name(&blob.hash)), blob, &mut bytes[..])?;
+        result.push(bytes);
+    }
+    Ok(result)
+}
 /// Publish bytes and register scoped metadata in a caller-owned transaction.
 /// Rollback may leave a physical orphan; never unlink it on failure.
 pub(super) async fn put_physical_ref_on<R:Read,F:FnMut(u64)->bool,T,I:FnOnce(&Path)->Result<T>>(

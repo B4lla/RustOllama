@@ -220,3 +220,171 @@ async fn validates_frame_before_vault_access_and_keeps_v1_explicit() -> TestResu
     assert!(vault.requested.take().is_empty());
     Ok(())
 }
+
+async fn bundle_source()
+-> TestResult<(tempfile::TempDir, Instance, ai_persistence::PreferenceScope)> {
+    use ai_domain::{OwnerId, WorkspaceId};
+    let dir = private_dir()?;
+    let mut store = Instance::initialize(dir.path()).await?;
+    store
+        .bind_local_owner(42, &OwnerId::parse("backup-fixture")?)
+        .await?;
+    let workspace = WorkspaceId::parse("fixture-workspace")?;
+    store.create_workspace(42, &workspace).await?;
+    Ok((
+        dir,
+        store,
+        ai_persistence::PreferenceScope::Workspace(workspace),
+    ))
+}
+async fn bundle_artifact(
+    store: &mut Instance,
+    scope: &ai_persistence::PreferenceScope,
+    id: &str,
+    data: &[u8],
+) -> TestResult<ai_persistence::VerifiedBlob> {
+    use ai_persistence::{CasNamespace, CasObject, CasPhysicalLimits, VerifiedBlob};
+    use sha2::{Digest, Sha256};
+    let blob = VerifiedBlob {
+        hash: Sha256::digest(data).into(),
+        bytes: data.len() as u64,
+    };
+    let object = CasObject {
+        namespace: CasNamespace::Artifact,
+        id: id.into(),
+    };
+    let limits = CasPhysicalLimits {
+        max_blob_bytes: 4096,
+        max_committed_bytes: 8192,
+        max_entries: 16,
+    };
+    store
+        .import_cas_bytes(42, scope, &object, blob, 100, false, limits, data, |_| true)
+        .await?;
+    Ok(blob)
+}
+
+#[tokio::test]
+async fn fixture_bundle_exports_exact_deduplicated_sqlite_and_artifacts_together() -> TestResult {
+    use ai_persistence::{export_versioned_fixture_bundle, review_versioned_fixture_bundle};
+    let (dir, mut store, scope) = bundle_source().await?;
+    let a = bundle_artifact(&mut store, &scope, "first", b"first fixture").await?;
+    let b = bundle_artifact(&mut store, &scope, "second", b"second fixture").await?;
+    assert_eq!(
+        bundle_artifact(&mut store, &scope, "alias", b"first fixture").await?,
+        a
+    );
+    let output = private_dir()?;
+    let destination = output.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    let _ = rotate_lab_backup_key(&vault, None)?;
+    assert!(matches!(
+        export_versioned_fixture_bundle(dir.path(), &destination, 42, &vault).await,
+        Err(StoreError::Busy)
+    ));
+    store.close().await;
+
+    let report = export_versioned_fixture_bundle(dir.path(), &destination, 42, &vault).await?;
+    assert_eq!(report.blobs, 2);
+    assert_eq!(report.blob_bytes, a.bytes + b.bytes);
+    assert_eq!(
+        review_versioned_fixture_bundle(&destination, &vault)?,
+        report
+    );
+    let ciphertext = fs::read(&destination)?;
+    let opened = open_versioned_lab_backup(&vault, &ciphertext)?;
+    assert!(
+        opened
+            .blobs()
+            .any(|(hash, bytes)| *hash == a.hash && bytes == b"first fixture")
+    );
+    assert!(
+        opened
+            .blobs()
+            .any(|(hash, bytes)| *hash == b.hash && bytes == b"second fixture")
+    );
+    assert!(!opened.restore_authorized());
+    let isolated = private_dir()?;
+    assert!(matches!(
+        restore_versioned_fixture_file(&destination, isolated.path(), report.sqlite, &vault).await,
+        Err(StoreError::BackupEnvelope(BackupEnvelopeError::Payload))
+    ));
+    assert!(!isolated.path().join("state.sqlite3").exists());
+    assert_eq!(fs::read_dir(output.path())?.count(), 2); // ciphertext + lease, no SQLite
+    assert!(
+        export_versioned_fixture_bundle(dir.path(), &destination, 42, &vault)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&destination)?, ciphertext);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_bundle_rejects_missing_or_corrupt_content_without_publishing() -> TestResult {
+    use ai_persistence::export_versioned_fixture_bundle;
+    let (dir, mut store, scope) = bundle_source().await?;
+    let blob = bundle_artifact(&mut store, &scope, "artifact", b"good").await?;
+    store.close().await;
+    let output = private_dir()?;
+    let destination = output.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    let _ = rotate_lab_backup_key(&vault, None)?;
+    let hash: String = blob.hash.map(|x| format!("{x:02x}")).join("");
+    let path = dir.path().join("cas-v1").join("blobs").join(hash);
+    fs::write(&path, b"bad!")?;
+    assert!(matches!(
+        export_versioned_fixture_bundle(dir.path(), &destination, 42, &vault).await,
+        Err(StoreError::CasContentMismatch)
+    ));
+    fs::remove_file(path)?;
+    assert!(matches!(
+        export_versioned_fixture_bundle(dir.path(), &destination, 42, &vault).await,
+        Err(StoreError::CasBlobMissing)
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(output.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_bundle_does_not_export_history_or_tombstones() -> TestResult {
+    use ai_domain::ConversationId;
+    use ai_persistence::{CasNamespace, CasObject, export_versioned_fixture_bundle};
+    let output = private_dir()?;
+    let destination = output.path().join("combined.sealed");
+    let vault = FixtureVault::default();
+    let _ = rotate_lab_backup_key(&vault, None)?;
+    let (dir, mut store, scope) = bundle_source().await?;
+    bundle_artifact(&mut store, &scope, "artifact", b"fixture").await?;
+    store
+        .create_conversation(42, &ConversationId::parse("not-in-fixture")?, 10)
+        .await?;
+    store.close().await;
+    assert!(matches!(
+        export_versioned_fixture_bundle(dir.path(), &destination, 42, &vault).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+    let (dead, mut store, scope) = bundle_source().await?;
+    let blob = bundle_artifact(&mut store, &scope, "tombstoned", b"disabled fixture").await?;
+    store
+        .tombstone_cas_reference(
+            42,
+            &scope,
+            &CasObject {
+                namespace: CasNamespace::Artifact,
+                id: "tombstoned".into(),
+            },
+            blob.hash,
+            101,
+        )
+        .await?;
+    store.close().await;
+    assert!(matches!(
+        export_versioned_fixture_bundle(dead.path(), &destination, 42, &vault).await,
+        Err(StoreError::HistorySnapshotBlocked)
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(output.path())?.count(), 1);
+    Ok(())
+}

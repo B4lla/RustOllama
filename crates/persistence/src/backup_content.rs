@@ -27,6 +27,7 @@ impl BackupContentPreflight {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct CandidateSet {
     pub candidates: usize,
     pub excluded: usize,
