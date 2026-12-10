@@ -69,3 +69,30 @@ fn full_hash_mismatch_never_publishes_and_quota_is_checked(){
     assert!(matches!(s.install(limits(),true,|_|true),Err(Error::Integrity)));drop(s);
     assert_eq!(store.committed_bytes().unwrap(),0);
 }
+
+#[test]
+fn quota_refuses_checkpoint_before_download_and_revalidates_resume(){
+    use ai_model_store::{volume_quota::Policy,Error as StoreError};
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let p=Policy{max_store_bytes:1,min_free_bytes:1,inventory_limit:100};
+    assert!(matches!(Session::open_with_quota(&mut store,spec(&bytes),budget(),p,true,|_|true),Err(Error::Store(StoreError::Quota))));
+    assert!(!d.path().join("downloads").exists());
+    let mut s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    append(&mut s,&bytes);drop(s);
+    assert!(matches!(Session::open_with_quota(&mut store,spec(&bytes),budget(),p,true,|_|true),Err(Error::Store(StoreError::Quota))));
+    let s=Session::open(&mut store,spec(&bytes),budget(),true,|_|true).unwrap();
+    assert_eq!(s.progress().received,64);
+}
+#[test]
+fn quota_denies_append_when_other_committed_bytes_consume_budget(){
+    use ai_model_store::{volume_quota::Policy,Error as StoreError};
+    let d=dir();let bytes=fixture();let mut store=Store::open(d.path()).unwrap();
+    let p=Policy{max_store_bytes:1024*1024,min_free_bytes:1,inventory_limit:100};
+    let mut s=Session::open_with_quota(&mut store,spec(&bytes),budget(),p,true,|_|true).unwrap();
+    // Simulates unexpected staging pressure by another cooperating subsystem.
+    // The host normally excludes concurrent writers with Store's lock.
+    fs::write(d.path().join("staging").join("pressure"),vec![0;1024*1024]).unwrap();
+    let r=s.next().unwrap();let cr=format!("bytes {}-{}/{}",r.start(),r.end(),bytes.len());
+    assert!(matches!(s.append(r,206,&cr,"\"v1\"",&bytes[..64],true,true),Err(Error::Store(StoreError::Quota))));
+    assert_eq!(s.progress().received,0);
+}

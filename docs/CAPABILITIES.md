@@ -95,9 +95,9 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Transporte avanzado / optimizaciones | Contratos offline de medición comparativa y créditos acotados | 14 tests escritos; sin Rust, red, buffers físicos, energía o estabilidad medida |
 | Estrategias experimentales | Evaluación offline por estrategia y métricas, sin activación | 15 tests escritos, oráculo sintético; sin Rust, inferencia ni compatibilidad física |
 | Preflight de release | Diagnóstico offline de Git, checksums, lockfile e inventario; niega publicación | 13 tests Python ejecutados; sin auditoría de producto ni aceptación |
+| F03/F17 mark/sweep modelos | Journal de marcas, gracia 24 h, preview y revalidación | Cinco pruebas escritas; sin unlink ni autoridad runtime |
+| F03/F17 cuota de modelos | Admisión lógica por volumen, margen libre real y revalidación descarga | Seis pruebas escritas; sin cuota física ni daemon |
 | Sync distribuido / tests remotos | No iniciado | N/D |
 | Respuestas visuales y preguntas V6 | No iniciado | N/D |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
-
-| F03/F17 mark/sweep modelos | Journal de marcas, gracia 24 h, preview y revalidación | Cinco pruebas escritas; sin unlink ni autoridad runtime |

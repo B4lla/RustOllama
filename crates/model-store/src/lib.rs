@@ -5,6 +5,7 @@ pub mod marketplace;
 pub mod download;
 pub mod storage;
 pub mod gc_marks;
+pub mod volume_quota;
 #[cfg(feature="download-http-lab")]
 pub mod download_http;
 

@@ -90,3 +90,7 @@ F17 proyección de instalación firmada: dos pruebas adicionales escritas, no ej
 ## F03/F17 journal mark/sweep
 
 Cinco pruebas Rust escritas, no ejecutadas. Sin GC destructivo. Ver `docs/evidence/f17-model-gc/closure.md`.
+
+## F03/F17 cuota de modelos
+
+Seis pruebas Rust escritas, no ejecutadas; sin cuota física OS, shared reservations ni descarga real. Ver `docs/evidence/f17-volume-quota/closure.md`.

@@ -91,7 +91,7 @@ impl Range{
     }
     pub(crate) fn etag(&self)->Option<&str>{self.etag.as_deref()}
 }
-pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool}
+pub struct Session<'a>{store:&'a mut Store,spec:Spec,dir:PathBuf,c:Checkpoint,hasher:Sha256,budget:Budget,failed:bool,quota:Option<super::volume_quota::Policy>}
 impl<'a> Session<'a>{
     /// Explicit resume under the existing exclusive Store lock. Rehash
     /// checkpointed prefix once; truncate only uncommitted crash tail.
@@ -124,7 +124,40 @@ impl<'a> Session<'a>{
         if prefix!=c.prefix{return Err(Error::Integrity);}
         if size>c.received{file.set_len(c.received)?;file.sync_all()?;}
         #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
-        Ok(Self{store,spec,dir,c,hasher,budget,failed:false})
+        Ok(Self{store,spec,dir,c,hasher,budget,failed:false,quota:None})
+    }
+    /// Product candidate: reserve the outstanding partial and second
+    /// staging copy before any checkpoint or payload write. Revalidate
+    /// volume admission at each append and install.
+    pub fn open_with_quota(store:&'a mut Store,spec:Spec,budget:Budget,quota:super::volume_quota::Policy,
+        confirmed:bool,progress:impl FnMut(u64)->bool)->Result<Self>{
+        if !confirmed{return Err(Error::Denied);}
+        if !budget.valid()||spec.bytes()>budget.reserved_bytes{return Err(Error::Capacity);}
+        let root=store.root.join("downloads");let dir=root.join(&spec.id);
+        let existing=match fs::symlink_metadata(&root){
+            Ok(_)=>{
+                super::private_dir(&root)?;
+                match fs::symlink_metadata(&dir){
+                    Ok(_)=>{
+                        super::private_dir(&dir)?;let c=read_checkpoint(&dir)?;
+                        if c.owner!=spec.owner||c.total!=spec.bytes(){return Err(Error::Denied);}true
+                    },
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+                    Err(e)=>return Err(e.into()),
+                }
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+            Err(e)=>return Err(e.into()),
+        };
+        store.require_volume(quota,super::volume_quota::Demand{
+            additional_reservation:if existing{0}else{spec.bytes()},staging_copy:spec.bytes()})?;
+        let mut session=Self::open(store,spec,budget,confirmed,progress)?;
+        session.quota=Some(quota);Ok(session)
+    }
+    fn check_quota(&self)->Result<()>{
+        if let Some(policy)=self.quota{
+            self.store.require_volume(policy,super::volume_quota::Demand{additional_reservation:0,staging_copy:self.c.total})?;
+        }Ok(())
     }
     pub fn owner(&self)->Hash{self.spec.owner}
     pub fn progress(&self)->Progress{Progress{received:self.c.received,total:self.c.total,checkpoint:self.c.prefix}}
@@ -142,6 +175,7 @@ impl<'a> Session<'a>{
         self.validate_range(&r)?;
         if status!=206||content_range!=format!("bytes {}-{}/{}",r.start,r.end,r.total)||!etag_valid(etag)
             ||r.etag.as_deref().is_some_and(|e|e!=etag)||body.len() as u64!=r.bytes(){return Err(Error::Integrity);}
+        self.check_quota()?;
         if fs2::available_space(&self.dir)?<r.bytes(){return Err(Error::Capacity);}
         let result=(||{
             let path=self.dir.join("part");if super::existing(&path)?.len()!=self.c.received{return Err(Error::Integrity);}
@@ -165,6 +199,7 @@ impl<'a> Session<'a>{
         let m=ai_gguf_format::read_metadata(BufReader::new(File::open(&path)?),limits.metadata_bytes)?;
         if m.architecture.as_deref()!=Some(e.architecture.as_str())||e.context.is_some_and(|n|m.context_length!=Some(n))
             ||e.file_type.is_some_and(|n|m.file_type!=Some(n))||m.license.as_deref().is_some_and(|s|s!=e.license){return Err(Error::Integrity);}
+        self.check_quota()?;
         if fs2::available_space(&self.dir)?<self.c.total{return Err(Error::Capacity);}
         let source=format!("{}/{}/{}@{}",e.key.model,e.key.version,e.key.variant,e.source_revision);
         let imported=self.store.import(&path,Some(&source),Some(&e.blob_sha256),limits,&mut progress)?;

@@ -65,9 +65,9 @@ fn ref_hash(refs:&References,coverage:&Coverage,inventory:&Inventory)->Result<Ha
     if refs.manifest_pins.len()>MAX_MARKS||refs.blob_pins.len()>MAX_MARKS{return Err(Error::Limit);}
     let mp:BTreeSet<_>=refs.manifest_pins.iter().collect();let bp:BTreeSet<_>=refs.blob_pins.iter().collect();
     if mp.len()!=refs.manifest_pins.len()||bp.len()!=refs.blob_pins.len(){return Err(Error::Integrity);}
-    let manifests:BTreeSet<_>=inventory.manifests().map(|m|&m.id).collect();
-    let blobs:BTreeSet<_>=inventory.blobs().map(|b|&b.id).collect();
-    if mp.iter().any(|id|!manifests.contains(id))||bp.iter().any(|id|!blobs.contains(id)){return Err(Error::Integrity);}
+    let manifests:BTreeSet<_>=inventory.manifests().map(|m|m.id.as_str()).collect();
+    let blobs:BTreeSet<_>=inventory.blobs().map(|b|b.id.as_str()).collect();
+    if mp.iter().any(|id|!manifests.contains(id.as_str()))||bp.iter().any(|id|!blobs.contains(id.as_str())){return Err(Error::Integrity);}
     let mut h=Sha256::new();h.update(b"f17-gc-refs-v1");h.update(coverage.owner);h.update(coverage.library);
     h.update(coverage.epoch);h.update(refs.revision.to_le_bytes());h.update([u8::from(refs.complete),u8::from(coverage.continuous)]);
     for ids in [&mp,&bp]{h.update((ids.len() as u64).to_le_bytes());for id in ids{field(&mut h,id.as_bytes());}}

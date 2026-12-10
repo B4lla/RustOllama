@@ -672,3 +672,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F03/F17 journal GC
 
 - D28 mantiene gracia 24 h aprobada. Candidatos: journal 4 MiB y review sweep 5 min; cobertura continua host/epoch y refcounts autoritativos pendientes. No habilitar unlink con snapshots de laboratorio.
+
+### F03/F17 cuota de volumen
+
+- Candidato headroom metadata 256 KiB por operación, margen OS y límite lógico configurables; validar cuota física, identidad estable de volumen y reservas compartidas antes de producción. No considerar longitudes de archivos como bloques físicos.
