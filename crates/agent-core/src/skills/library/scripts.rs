@@ -94,3 +94,29 @@ impl Plan {
             args: &self.args, run: &self.run, attempt: self.attempt, limits: self.limits })
     }
 }
+
+/// Owned, authorized bytes for a trusted asynchronous executor. No caller
+/// can construct this value directly; only Plan may produce it.
+pub struct OwnedExecution {
+    pub script: Vec<u8>,
+    pub path: String,
+    pub interpreter_profile: String,
+    pub executor_binding: [u8; 32],
+    pub args: Vec<String>,
+    pub run: RunId,
+    pub attempt: u64,
+    pub limits: Limits,
+    _private: (),
+}
+impl Plan {
+    /// Consume the one-shot approval before any durable claim or spawn.
+    #[cfg(feature = "skill-studio-storage")]
+    pub(super) fn authorize_owned(self, library: &Library, current_binding: [u8;32],
+                                  policy: &Policy, approval: Approval, now_ms: u64) -> Result<OwnedExecution> {
+        self.dispatch(library, current_binding, policy, approval, now_ms, |e| Ok(OwnedExecution {
+            script: e.script.to_vec(), path: e.path.into(), interpreter_profile: e.interpreter_profile.into(),
+            executor_binding: e.executor_binding, args: e.args.to_vec(), run: e.run.clone(),
+            attempt: e.attempt, limits: e.limits, _private: (),
+        }))
+    }
+}

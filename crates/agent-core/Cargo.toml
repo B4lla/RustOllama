@@ -16,12 +16,13 @@ sha2.workspace = true
 yaml-rust2 = { version = "=0.10.4", default-features = false, optional = true }
 
 sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 ai-provider-gateway = { path = "../provider-gateway", optional = true }
 
 [features]
 skill-studio-lab = ["dep:yaml-rust2"]
-skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile"]
+skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile", "dep:tokio"]
 skill-studio-provider = ["skill-studio-lab", "dep:ai-provider-gateway"]
 
 [dev-dependencies]

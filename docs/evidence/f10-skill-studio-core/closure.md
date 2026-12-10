@@ -57,3 +57,11 @@ Importación física con aprobación Read seguida de Install ligada a revisión 
 ```sh
 cargo test --locked -p ai-agent-core --features skill-studio-storage,skill-studio-provider --test skill_transfer --test skill_provider
 ```
+
+## Diario y supervisor asíncrono de scripts
+
+Registro SQLite dedicado con intento único por workspace/run, claim CAS antes de iniciar, metadata y hash de salida sin guardar contenido, cancelación por ámbito, timeout y revocación por cambio de versión o membresía, señal watch para ejecutor, cierre con evidencia de limpieza y recuperación como reconciliación sin replay. 5 pruebas escritas, no ejecutadas; usan ejecutores de prueba y no lanzan scripts reales. El callback debe ser un ejecutor aislado real, con evidencia de limpieza del árbol y comprobación viva de política/expiración; no hay sandbox OS en esta PR. Recuperación requiere lease exclusivo del daemon. No se toca el esquema compartido.
+
+```sh
+cargo test --locked -p ai-agent-core --features skill-studio-storage --test skill_script_journal
+```

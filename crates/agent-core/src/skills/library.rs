@@ -14,6 +14,8 @@ pub mod instruction_io;
 pub mod store;
 #[cfg(feature = "skill-studio-storage")]
 pub mod transfer;
+#[cfg(feature = "skill-studio-storage")]
+pub mod script_journal;
 #[cfg(feature = "skill-studio-provider")]
 pub mod provider;
 

@@ -116,6 +116,7 @@ fn workspace(scope: &Scope, membership: &impl Fn(&Scope) -> bool) -> Result<()> 
 pub struct Store { pool: SqlitePool, scope: Scope }
 impl Store {
     pub fn scope(&self) -> &Scope { &self.scope }
+    pub(super) fn pool(&self) -> &SqlitePool { &self.pool }
     /// Explicit install in a dedicated database. Host configures journaling,
     /// synchronous durability and private storage before opening the pool.
     pub async fn install(pool: SqlitePool, scope: Scope, membership: impl Fn(&Scope) -> bool) -> Result<(Self, State)> {
