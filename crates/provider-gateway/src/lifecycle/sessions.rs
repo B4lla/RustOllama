@@ -71,17 +71,24 @@ pub struct Recovery{
     pub pending:PendingRun,pub history:Digest,pub workspace_revision:Digest,pub evidence:EvidenceId,
     pub confirmed:bool,pub authoritative_history_verified:bool,
 }
+/// Completed in-memory checkpoint evidence, never a durable authorization.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CompletedCheckpoint {
+    pub pending: PendingRun, pub segment: Segment, pub native: NativeRef,
+    pub terminal: EvidenceId, pub evidence: EvidenceId,
+}
 struct Chat{current:Segment,visible:bool}
 pub struct Book{
     epoch:Digest,now:u64,chats:BTreeMap<(String,String,String,String),Chat>,
     segments:BTreeMap<String,Segment>,pending:BTreeMap<String,Transfer>,
     native:BTreeMap<String,NativeRef>,runs:BTreeMap<String,PendingRun>,evidence:BTreeSet<String>,
+    completed:BTreeMap<String,CompletedCheckpoint>,
 }
 impl Book{
     pub fn new(epoch:Digest,now:u64)->Result<Self,Error>{
         if !nonzero(epoch){return Err(Error::Invalid);}
         Ok(Self{epoch,now,chats:BTreeMap::new(),segments:BTreeMap::new(),pending:BTreeMap::new(),
-            native:BTreeMap::new(),runs:BTreeMap::new(),evidence:BTreeSet::new()})
+            native:BTreeMap::new(),runs:BTreeMap::new(),evidence:BTreeSet::new(),completed:BTreeMap::new()})
     }
     fn clock(&mut self,p:&mut Pool,now:u64)->Result<(),Error>{
         if p.epoch!=self.epoch{return Err(Error::Stale);}
@@ -232,11 +239,34 @@ impl Book{
         }
         let admission=p.admit(now,run.clone(),s.thread.clone(),review,account,negotiated,confirmed)?;
         let worker=match &admission{Admission::Start(s)=>s.worker,Admission::Reuse(l)=>l.worker};
+        self.completed.remove(s.thread.id().as_str());
         self.runs.insert(s.thread.id().as_str().into(),PendingRun{segment:s.clone(),run,worker});
         if let Some(r)=resume{self.remember(r.evidence);}
         Ok(admission)
     }
     pub fn pending_run(&self,thread:&ThreadId)->Option<&PendingRun>{self.runs.get(thread.as_str())}
+    pub(crate) fn completed_checkpoint(&self, thread:&ThreadId, run:&RunId)->Option<&CompletedCheckpoint> {
+        let c=self.completed.get(thread.as_str())?;
+        if &c.pending.run!=run || !self.current(&c.segment) || self.runs.contains_key(thread.as_str())
+            || self.native.get(thread.as_str())!=Some(&c.native) { return None; }
+        Some(c)
+    }
+    /// Restore metadata into a fresh Book using journal-validated evidence.
+    /// Never restore a worker, lease, old Binding expiry or user approval.
+    pub(crate) fn restore_checkpoint(&mut self,p:&mut Pool,now:u64,s:Segment,n:NativeRef,evidence:EvidenceId)->Result<(),Error>{
+        self.clock(p,now)?;self.fresh(&evidence)?;self.fresh(&n.evidence)?;
+        self.available(&s)?;
+        if evidence==n.evidence||n.thread!=*s.thread.id()||n.history!=s.history
+            || ![n.native,n.profile,n.identity,n.checkpoint].into_iter().all(nonzero)
+            || self.chats.contains_key(&key(Self::scope(&s))) || p.threads.contains_key(s.thread.id().as_str())
+            || !Self::quiet(p,Self::scope(&s)) || self.native.values().any(|old|old.native==n.native)
+            || s.thread.binding().capabilities().resume!=Support::Supported {return Err(Error::Denied);}
+        if self.chats.len()>=MAX_CHATS{return Err(Error::Limit);}
+        self.remember(n.evidence.clone());self.remember(evidence);
+        self.native.insert(s.thread.id().as_str().into(),n);
+        self.segments.insert(s.thread.id().as_str().into(),s.clone());
+        self.chats.insert(key(Self::scope(&s)),Chat{current:s,visible:false});Ok(())
+    }
     pub(super) fn native_ref(&self, thread: &ThreadId) -> Option<&NativeRef> { self.native.get(thread.as_str()) }
     fn update_history(&mut self,pending:&PendingRun,history:Digest,revision:Digest)->Result<Segment,Error>{
         let mut next=pending.segment.clone();next.history=history;next.workspace_revision=revision;
@@ -271,7 +301,10 @@ impl Book{
             _=>return Err(Error::State),
         }
         let next=self.update_history(&r.pending,r.history,r.workspace_revision)?;
-        if let Some(n)=r.native{self.remember(n.evidence.clone());self.native.insert(n.thread.as_str().into(),n);}
+        if let Some(n)=r.native{
+            self.completed.insert(n.thread.as_str().into(),CompletedCheckpoint{pending:r.pending.clone(),segment:next.clone(),native:n.clone(),terminal:r.terminal_evidence.clone(),evidence:r.evidence.clone()});
+            self.remember(n.evidence.clone());self.native.insert(n.thread.as_str().into(),n);
+        }
         self.remember(r.evidence);Ok(next)
     }
     /// Explicit recovery after actual exit and any Pool reconciliation.
@@ -285,6 +318,6 @@ impl Book{
         if !r.confirmed||!r.authoritative_history_verified||!nonzero(r.history)||!nonzero(r.workspace_revision)
             ||!Self::quiet(p,Self::scope(s)){return Err(Error::Denied);}
         let next=self.update_history(&r.pending,r.history,r.workspace_revision)?;
-        self.native.remove(s.thread.id().as_str());self.remember(r.evidence);Ok(next)
+        self.native.remove(s.thread.id().as_str());self.completed.remove(s.thread.id().as_str());self.remember(r.evidence);Ok(next)
     }
 }

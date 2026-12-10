@@ -3,7 +3,9 @@
 //! URLs, or provider payloads are persisted. The principal must validate ACLs,
 //! canonical aliases and storage durability, and serialize all native effects.
 //! A crash retains every reservation. Never clear a hold from timeout alone.
-use crate::{AccountKey, AccountSnapshot, AccountState, Billing, Scope};
+use crate::{AccountKey, AccountSnapshot, AccountState, Billing, Scope, Negotiated, ThreadId};
+use crate::codex::checkpoint::{Anchor, Stamp, Claim, Saved, RestoreReview, CheckpointView};
+use crate::lifecycle::{Pool, sessions::{Book, Segment}};
 use crate::lifecycle::{Digest, process::onboarding::{Prepared, Registration}};
 use ai_domain::{EvidenceId, RunId};
 use fs2::FileExt;
@@ -67,6 +69,8 @@ enum Change {
         identity: Digest, identity_evidence: String, exit_evidence: String },
     Acquire { key: Key, generation: u64, run: String },
     Release { key: Key, generation: u64, run: String },
+    AcquireScoped { key: Key, generation: u64, run: String, claim: Claim },
+    ReleaseCheckpoint { key: Key, generation: u64, run: String, saved: Saved },
     Revoke { key: Key, generation: u64 },
     Fence { key: Key, generation: u64 },
     Reconcile { key: Key, generation: u64, logged_out: bool },
@@ -87,6 +91,8 @@ struct State {
     profiles: BTreeMap<Key, Profile>,
     evidence: BTreeSet<String>,
     runs: BTreeSet<String>,
+    scoped: BTreeMap<Key, Claim>,
+    checkpoints: BTreeMap<(Key,String), Saved>,
     sequence: u64,
     now: u64,
 }
@@ -100,7 +106,8 @@ impl State {
             Change::Enroll { key, .. } | Change::Register { key, .. } | Change::Acquire { key, .. }
             | Change::Release { key, .. } | Change::Revoke { key, .. } | Change::Fence { key, .. }
             | Change::Reconcile { key, .. } | Change::BeginLogout { key, .. }
-            | Change::FinishLogout { key, .. } => key,
+            | Change::FinishLogout { key, .. } | Change::AcquireScoped { key, .. }
+            | Change::ReleaseCheckpoint { key, .. } => key,
         };
         if !key.valid() { return Err(Error::Integrity); }
         match &e.change {
@@ -132,6 +139,7 @@ impl State {
                 self.evidence.insert(identity_evidence.clone()); self.evidence.insert(exit_evidence.clone());
             },
             Change::Acquire { generation, run, .. } => {
+                if self.scoped.contains_key(key)||self.checkpoints.keys().any(|(k,_)|k==key){return Err(Error::State);}
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
                 if p.generation != *generation || p.status != Status::Ready || p.hold.is_some()
                     || p.identity.is_none() || !valid_id(run) || self.runs.contains(run) {
@@ -140,11 +148,51 @@ impl State {
                 p.status = Status::InUse; p.hold = Some(run.clone()); self.runs.insert(run.clone());
             },
             Change::Release { generation, run, .. } => {
+                if self.scoped.contains_key(key){return Err(Error::State);}
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
                 if p.generation != *generation || p.status != Status::InUse || p.hold.as_ref() != Some(run) {
                     return Err(Error::Stale);
                 }
                 p.status = Status::Ready; p.hold = None;
+            },
+            Change::AcquireScoped { generation, run, claim, .. } => {
+                let p=self.profiles.get_mut(key).ok_or(Error::State)?;
+                if p.generation!=*generation||p.status!=Status::Ready||p.hold.is_some()||p.identity.is_none()
+                    ||!valid_id(run)||self.runs.contains(run)||self.scoped.contains_key(key)||!claim.stamp.valid()
+                    ||p.policy!=claim.stamp.policy{return Err(Error::State);}
+                let existing=self.checkpoints.get(&(key.clone(),claim.stamp.thread.clone()));
+                match (existing,claim.previous){
+                    (None,None)=>{if self.checkpoints.len()>=4096{return Err(Error::Limit);}},
+                    (Some(old),Some(previous)) if old.checkpoint==previous&&old.stamp==claim.stamp
+                        &&old.profile_generation==*generation&&old.profile==p.profile&&Some(old.identity)==p.identity&&old.release==p.release=>{},
+                    _=>return Err(Error::Stale),
+                }
+                if self.checkpoints.keys().any(|(k,t)|k!=key&&t==&claim.stamp.thread){return Err(Error::Stale);}
+                p.status=Status::InUse;p.hold=Some(run.clone());self.runs.insert(run.clone());
+                self.scoped.insert(key.clone(),claim.clone());
+            },
+            Change::ReleaseCheckpoint { generation, run, saved, .. } => {
+                let p=self.profiles.get_mut(key).ok_or(Error::State)?;
+                let claim=self.scoped.get(key).ok_or(Error::State)?;
+                if p.generation!=*generation||p.status!=Status::InUse||p.hold.as_ref()!=Some(run)
+                    ||saved.run!=*run||saved.profile_generation!=*generation||saved.profile!=p.profile
+                    ||Some(saved.identity)!=p.identity||saved.release!=p.release||!saved.valid()
+                    ||!claim.stamp.same_segment(&saved.stamp)||p.policy!=saved.stamp.policy
+                    ||[&saved.mapping_evidence,&saved.terminal_evidence,&saved.checkpoint_evidence].into_iter().any(|v|v==&e.evidence||self.evidence.contains(v)){
+                    return Err(Error::Review);
+                }
+                let index=(key.clone(),saved.stamp.thread.clone());
+                if let Some(old)=self.checkpoints.get(&index){
+                    if claim.previous!=Some(old.checkpoint)||saved.native!=old.native
+                        ||saved.checkpoint==old.checkpoint{return Err(Error::Stale);}
+                }else if claim.previous.is_some(){return Err(Error::Stale);}
+                if self.checkpoints.iter().any(|(k,old)|k!=&index&&old.native==saved.native){return Err(Error::Stale);}
+                if self.checkpoints.len()>=4096&&!self.checkpoints.contains_key(&index){return Err(Error::Limit);}
+                self.evidence.insert(saved.mapping_evidence.clone());
+                self.evidence.insert(saved.terminal_evidence.clone());
+                self.evidence.insert(saved.checkpoint_evidence.clone());
+                self.checkpoints.insert(index,saved.clone());self.scoped.remove(key);
+                p.status=Status::Ready;p.hold=None;
             },
             Change::Revoke { generation, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
@@ -191,6 +239,7 @@ impl State {
                 p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
                 p.status = if *logged_out { Status::LoggedOut } else { Status::Revoked };
                 p.hold = None;
+                self.scoped.remove(key);
             },
         }
         self.evidence.insert(e.evidence.clone());
@@ -331,6 +380,11 @@ impl Journal {
     /// quota-based rotation. The central account registry and broker must
     /// separately verify the current generation, workspace and permissions.
     pub fn acquire(&mut self, now: u64, review: &SelectionReview) -> Result<(), Error> {
+        let key=self.check_selection(now,review)?;
+        self.append(now,&review.evidence,Change::Acquire{key,generation:review.generation,run:review.run.as_str().into()})
+    }
+    fn check_selection(&self, now:u64, review:&SelectionReview)->Result<Key,Error>{
+        self.healthy()?;
         let key = Key::from(&review.snapshot.key);
         let p = self.state.profiles.get(&key).ok_or(Error::State)?;
         if review.snapshot.scope != review.scope || review.scope.owner != review.snapshot.key.owner
@@ -343,8 +397,18 @@ impl Journal {
             || !review.zero_additional_api_cost {
             return Err(Error::Review);
         }
-        self.append(now, &review.evidence, Change::Acquire { key, generation: review.generation,
-            run: review.run.as_str().into() })
+        Ok(key)
+    }
+    /// Durable intent before admission/spawn; exact old checkpoint required
+    /// for known threads. Legacy acquire cannot bypass this after first save.
+    pub fn acquire_checkpointed(&mut self,now:u64,anchor:Anchor,review:&SelectionReview,segment:&Segment,previous:Option<Digest>)->Result<Anchor,Error>{
+        if self.anchor()?!=anchor{return Err(Error::Stale);}
+        let key=self.check_selection(now,review)?;
+        let selected=segment.thread.binding().selection();
+        let stamp=Stamp::from_segment(segment).ok_or(Error::Review)?;
+        if selected.account!=review.snapshot.key||selected.scope!=review.scope||stamp.policy!=review.policy{return Err(Error::Review);}
+        self.append(now,&review.evidence,Change::AcquireScoped{key,generation:review.generation,run:review.run.as_str().into(),claim:Claim{stamp,previous}})?;
+        self.anchor()
     }
     pub fn check_run(&self, account: &AccountKey, generation: u64, run: &RunId) -> Result<(), Error> {
         self.healthy()?;
@@ -381,6 +445,61 @@ impl Journal {
         if !review.exit_verified || !review.effects_resolved || !review.checkpoint_verified { return Err(Error::Review); }
         self.append(now, &review.evidence, Change::Release { key: Key::from(&review.account),
             generation: review.generation, run: review.run.as_str().into() })
+    }
+    /// Atomically persist the exact Book checkpoint and release the scoped
+    /// run only after independent exit/effects/authoritative history review.
+    pub fn release_checkpointed(&mut self,now:u64,anchor:Anchor,review:&ReleaseReview,book:&Book,thread:&ThreadId)->Result<Anchor,Error>{
+        if self.anchor()?!=anchor{return Err(Error::Stale);}
+        if !review.exit_verified||!review.effects_resolved||!review.checkpoint_verified{return Err(Error::Review);}
+        self.check_run(&review.account,review.generation,&review.run)?;
+        let c=book.completed_checkpoint(thread,&review.run).ok_or(Error::Review)?;
+        let key=Key::from(&review.account);
+        let p=self.state.profiles.get(&key).ok_or(Error::State)?;
+        let claim=self.state.scoped.get(&key).ok_or(Error::State)?;
+        if c.segment.thread.binding().selection().account!=review.account
+            ||Stamp::from_segment(&c.pending.segment).as_ref()!=Some(&claim.stamp)
+            ||c.native.thread!=*thread||c.native.history!=c.segment.history{return Err(Error::Review);}
+        let saved=Saved{stamp:Stamp::from_segment(&c.segment).ok_or(Error::Review)?,profile_generation:review.generation,
+            profile:c.native.profile,identity:c.native.identity,release:p.release,native:c.native.native,checkpoint:c.native.checkpoint,
+            run:review.run.as_str().into(),mapping_evidence:c.native.evidence.as_str().into(),terminal_evidence:c.terminal.as_str().into(),checkpoint_evidence:c.evidence.as_str().into()};
+        self.append(now,&review.evidence,Change::ReleaseCheckpoint{key,generation:review.generation,run:review.run.as_str().into(),saved})?;
+        self.anchor()
+    }
+    /// Caller stores this head in an independently protected monotonic
+    /// registry. It is not a signature or proof against same-file rollback.
+    pub fn anchor(&self)->Result<Anchor,Error>{self.healthy()?;Ok(Anchor{sequence:self.state.sequence,tail:self.tail})}
+    /// Inspect a ready checkpoint for the exact account/thread and trusted
+    /// external anchor. Revoked, uncertain or held profiles expose no resume metadata.
+    pub fn checkpoint_view(&self,anchor:Anchor,account:&AccountKey,thread:&ThreadId)->Result<Option<CheckpointView>,Error>{
+        if self.anchor()?!=anchor{return Err(Error::Stale);}
+        let key=Key::from(account);
+        let p=self.state.profiles.get(&key).ok_or(Error::State)?;
+        if p.status!=Status::Ready||p.hold.is_some()||self.scoped.contains_key(&key){return Err(Error::State);}
+        let Some(saved)=self.state.checkpoints.get(&(key,thread.as_str().into())) else{return Ok(None);};
+        if saved.profile_generation!=p.generation||saved.profile!=p.profile||Some(saved.identity)!=p.identity||saved.release!=p.release{return Err(Error::Stale);}
+        Ok(Some(saved.view().ok_or(Error::Integrity)?))
+    }
+    /// Rebuild only logical Book metadata with a fresh binding. A successful
+    /// restore never starts/resumes a child or grants permission.
+    pub fn restore_checkpoint(&self,now:u64,review:&RestoreReview,segment:Segment,
+        account:&AccountSnapshot,negotiated:&Negotiated,pool:&mut Pool,book:&mut Book)->Result<(),Error>{
+        self.healthy()?;
+        let stamp=Stamp::from_segment(&segment).ok_or(Error::Review)?;
+        let key=Key::from(&segment.thread.binding().selection().account);
+        let p=self.state.profiles.get(&key).ok_or(Error::State)?;
+        let saved=self.state.checkpoints.get(&(key.clone(),stamp.thread.clone())).ok_or(Error::State)?;
+        if self.anchor()?!=review.anchor||now<self.state.now||now<review.observed_ms||now>=review.expires_ms
+            ||review.expires_ms-review.observed_ms>MAX_TTL_MS||!review.confirmed||!review.ownership_verified
+            ||!review.history_verified||!review.no_unresolved_effects||!review.no_live_workers||!review.registry_verified
+            ||!review.current_segment_verified||!review.local_session_live||!review.read_only_profile_verified
+            ||p.status!=Status::Ready||p.hold.is_some()||self.scoped.contains_key(&key)||p.generation!=review.generation
+            ||saved.profile_generation!=review.generation||saved.profile!=review.profile||saved.identity!=review.identity
+            ||saved.release!=review.release||p.profile!=saved.profile||p.identity!=Some(saved.identity)||p.release!=saved.release
+            ||saved.stamp!=stamp||saved.run!=review.last_run.as_str()||saved.checkpoint!=review.checkpoint
+            ||self.state.evidence.contains(review.evidence.as_str()) {return Err(Error::Review);}
+        segment.thread.binding().revalidate(account,negotiated,now).map_err(|_|Error::Stale)?;
+        let mapping=saved.mapping().ok_or(Error::Integrity)?;
+        book.restore_checkpoint(pool,now,segment,mapping,review.evidence.clone()).map_err(|_|Error::Review)
     }
     /// Latch revocation before stopping the worker. Generation changes
     /// immediately and outstanding holds survive until reconciliation.
@@ -561,6 +680,78 @@ mod tests {
         let altered = String::from_utf8(clean).unwrap().replace("\"generation\":1", "\"generation\":2");
         fs::write(&path, altered).unwrap();
         assert!(Journal::open(&path, [9;32]).is_err());
+    }
+    fn stamp()->Stamp{Stamp{thread:"thread".into(),selection:[8;32],generation:1,workspace:[7;32],policy:[4;32],history:[9;32]}}
+    fn saved()->Saved{Saved{stamp:stamp(),profile_generation:1,profile:[1;32],identity:[6;32],release:[2;32],native:[10;32],checkpoint:[11;32],
+        run:"run".into(),mapping_evidence:"mapping".into(),terminal_evidence:"terminal".into(),checkpoint_evidence:"checkpoint".into()}}
+    #[test]
+    fn scoped_run_checkpoint_is_atomic_and_reopens_without_lease(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");
+        let mut j=Journal::create(&path,[9;32]).unwrap();registered(&mut j,&k);
+        let claim=Claim{stamp:stamp(),previous:None};
+        j.append(3,&ev("acquire"),Change::AcquireScoped{key:Key::from(&k),generation:1,run:"run".into(),claim}).unwrap();
+        drop(j);
+        let mut j=Journal::open(&path,[9;32]).unwrap();
+        assert!(j.view(&k).unwrap().unwrap().held);
+        assert!(j.state.checkpoints.is_empty());
+        assert!(j.append(4,&ev("wrong"),Change::Release{key:Key::from(&k),generation:1,run:"run".into()}).is_err());
+        let mut wrong=saved();wrong.stamp.selection=[99;32];
+        assert!(j.append(4,&ev("wrong"),Change::ReleaseCheckpoint{key:Key::from(&k),generation:1,run:"run".into(),saved:wrong}).is_err());
+        j.append(4,&ev("release"),Change::ReleaseCheckpoint{key:Key::from(&k),generation:1,run:"run".into(),saved:saved()}).unwrap();
+        let anchor=j.anchor().unwrap();drop(j);
+        let mut j=Journal::open(&path,[9;32]).unwrap();
+        assert_eq!(j.anchor().unwrap(),anchor);
+        assert_eq!(j.view(&k).unwrap().unwrap().status,Status::Ready);
+        assert!(!j.view(&k).unwrap().unwrap().held);
+        let thread=ThreadId::parse("thread").unwrap();
+        let v=j.checkpoint_view(anchor,&k,&thread).unwrap().unwrap();
+        assert_eq!(v.checkpoint,[11;32]);
+        assert_eq!(v.last_run,RunId::parse("run").unwrap());
+        assert!(j.checkpoint_view(Anchor{sequence:0,tail:[9;32]},&k,&thread).is_err());
+        assert!(j.state.checkpoints.get(&(Key::from(&k),"thread".into())).unwrap().mapping().is_some());
+        assert!(j.append(5,&ev("legacy"),Change::Acquire{key:Key::from(&k),generation:1,run:"next".into()}).is_err());
+        assert!(j.append(5,&ev("stale"),Change::AcquireScoped{key:Key::from(&k),generation:1,run:"next".into(),claim:Claim{stamp:stamp(),previous:None}}).is_err());
+        j.append(5,&ev("next"),Change::AcquireScoped{key:Key::from(&k),generation:1,run:"next".into(),claim:Claim{stamp:stamp(),previous:Some([11;32])}}).unwrap();
+        j.revoke(6,&k,1,true,&ev("revoke")).unwrap();
+        assert!(j.check_run(&k,1,&RunId::parse("next").unwrap()).is_err());
+        assert_ne!(j.anchor().unwrap(),anchor);
+        assert!(j.checkpoint_view(j.anchor().unwrap(),&k,&thread).is_err());
+    }
+    #[test]
+    fn recovery_requires_fresh_binding_exact_anchor_and_live_logical_session(){
+        use crate::{Binding,Capabilities,Mode,ModelId,NegotiationId,Selection,ThreadBinding,ThreadOrigin};
+        use ai_domain::{ConversationId,WorkspaceId,Support,Version};
+        use crate::lifecycle::Limits;
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("profiles.log");let k=key("a");
+        let scope=Scope{owner:k.owner.clone(),workspace:WorkspaceId::parse("ws").unwrap(),project:None,conversation:ConversationId::parse("chat").unwrap()};
+        let model=ModelId::parse("model").unwrap();
+        let a=AccountSnapshot{key:k.clone(),scope:scope.clone(),state:AccountState::Active,billing:Billing::Subscription,valid_until_ms:1000};
+        let n=Negotiated{account:k.clone(),model:model.clone(),revision:NegotiationId::parse("fresh").unwrap(),contract:Version::V1,valid_until_ms:1000,
+            capabilities:Capabilities{agent:Support::Supported,resume:Support::Supported,..Capabilities::default()},efforts:vec![]};
+        let binding=Binding::admit(Selection{scope:scope.clone(),account:k.clone(),model,mode:Mode::NativeAgent,effort:None},&a,&n,5).unwrap();
+        let segment=Segment{thread:ThreadBinding::new(ThreadId::parse("thread").unwrap(),binding,ThreadOrigin::New).unwrap(),workspace_revision:[7;32],policy_revision:[4;32],history:[9;32],generation:1};
+        let mut j=Journal::create(&path,[9;32]).unwrap();registered(&mut j,&k);
+        let stamp=Stamp::from_segment(&segment).unwrap();
+        j.append(3,&ev("acquire"),Change::AcquireScoped{key:Key::from(&k),generation:1,run:"run".into(),claim:Claim{stamp:stamp.clone(),previous:None}}).unwrap();
+        let mut saved=saved();saved.stamp=stamp;
+        j.append(4,&ev("release"),Change::ReleaseCheckpoint{key:Key::from(&k),generation:1,run:"run".into(),saved}).unwrap();
+        let anchor=j.anchor().unwrap();drop(j);
+        let j=Journal::open(&path,[9;32]).unwrap();
+        let mut pool=Pool::new([2;32],Limits{workers:2,startup_ms:100,run_ms:100,idle_ms:100,stop_ms:100},5).unwrap();
+        let mut book=Book::new([2;32],5).unwrap();
+        let mut review=RestoreReview{anchor,generation:1,profile:[1;32],identity:[6;32],release:[2;32],last_run:RunId::parse("run").unwrap(),checkpoint:[11;32],evidence:ev("restore"),observed_ms:5,expires_ms:60,
+            confirmed:true,ownership_verified:true,history_verified:true,no_unresolved_effects:true,no_live_workers:true,registry_verified:true,current_segment_verified:true,local_session_live:false,read_only_profile_verified:true};
+        assert!(j.restore_checkpoint(5,&review,segment.clone(),&a,&n,&mut pool,&mut book).is_err());
+        review.local_session_live=true;review.anchor.tail=[0;32];
+        assert!(j.restore_checkpoint(5,&review,segment.clone(),&a,&n,&mut pool,&mut book).is_err());
+        review.anchor=anchor;
+        let mut changed=segment.clone();changed.history=[77;32];
+        assert!(j.restore_checkpoint(5,&review,changed,&a,&n,&mut pool,&mut book).is_err());
+        j.restore_checkpoint(5,&review,segment.clone(),&a,&n,&mut pool,&mut book).unwrap();
+        assert_eq!(book.view(&scope).unwrap().current,segment);
+        assert!(!book.view(&scope).unwrap().awaiting_checkpoint);
+        assert!(pool.views().is_empty());
+        assert!(j.restore_checkpoint(6,&review,segment,&a,&n,&mut pool,&mut book).is_err());
     }
     #[test]
     fn no_replay_of_released_run_or_evidence() {
