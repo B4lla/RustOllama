@@ -39,3 +39,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 recibos persistentes
 
 6 pruebas nuevas escritas (46 acumuladas), no ejecutadas. Sin backend físico. Ver docs/evidence/f14-claude-process-receipts/closure.md.
+
+
+### F14 identidad física Linux
+
+7 pruebas nuevas activas Linux, 2 en no-Linux, no ejecutadas. Sin spawn o release físico. Ver docs/evidence/f14-claude-os-identity/closure.md.

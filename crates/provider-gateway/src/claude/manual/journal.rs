@@ -164,6 +164,7 @@ impl Journal {
         self.sync_parent()
     }
     pub fn record_spawn(&mut self, proof: &SpawnProof) -> Result<(), Error> {
+        if proof.observed_target != proof.review.verified.target { return Err(Error::Correlation); }
         self.append_event(&proof.review, Event::Spawn(&proof.process, &proof.evidence))
     }
     pub fn record_stop(&mut self, review: &Review) -> Result<(), Error> {

@@ -50,3 +50,6 @@ F14 Journal v2 y recover_saved escritos; metadata privada codificada, no cifrada
 
 
 F14 recibos persistentes y correlación de recovery: identidad histórica, no prueba de OS ni árbol. Ver docs/evidence/f14-claude-process-receipts/closure.md.
+
+
+F14 observación física Linux escrita, Windows Unsupported. No prueba containment ni release. Ver docs/evidence/f14-claude-os-identity/closure.md.

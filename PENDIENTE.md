@@ -308,3 +308,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 recibos de proceso: identidad de spawn, stop intent/ACK, salida directa y recuperación correlacionada; 6 tests escritos.
 - [ ] F14 identidad OS/boot y árbol físico, terminal no capturada, seguridad ACL/TOCTOU/durabilidad Windows, validación, daemon/UI y autorización/gasto.
+
+
+- [x] F14 observación física Linux: PID/start ticks/boot/ns, executable dev/inode, cgroup v2 populated; sin efectos de proceso.
+- [ ] F14 backend físico Linux/Windows: integrar handles/containment y terminal sin captura, reconciliación OS independiente, autorización/gasto, daemon/UI.

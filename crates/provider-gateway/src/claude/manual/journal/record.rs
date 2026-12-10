@@ -57,7 +57,7 @@ impl Wire {
         }
         let owner = id(&self.owner)?;
         let account = AccountSnapshot {
-            key: AccountKey { owner, provider: id(&self.provider)?, account: id(&self.account)? },
+            key: AccountKey { owner: owner.clone(), provider: id(&self.provider)?, account: id(&self.account)? },
             scope: Scope { owner, workspace: id(&self.workspace)?,
                 project: self.project.as_deref().map(id).transpose()?,
                 conversation: id(&self.conversation)? },

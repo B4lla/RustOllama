@@ -723,3 +723,36 @@ mod lifecycle_receipt_tests {
         j.clear_after_release(&p).unwrap();
     }
 }
+
+mod os_identity_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::os_identity as os;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_process_identity_matches_without_spawning() {
+        let pid = std::process::id();
+        let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let sample = os::sample_executable(pid, &executable).unwrap();
+        assert_eq!(sample.process.pid, pid);
+        assert!(matches!(os::compare(&sample.process), Ok(os::Comparison::Same(_))));
+        let mut wrong = sample.process; wrong.start_identity ^= 1;
+        if wrong.start_identity != 0 { assert_eq!(os::compare(&wrong), Ok(os::Comparison::Different)); }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_wrong_executable_and_cgroup_root() {
+        assert!(os::sample_executable(std::process::id(), std::path::Path::new("/")).is_err());
+        assert_eq!(os::group_sample(std::path::Path::new("/sys/fs/cgroup")), Err(os::Error::Invalid));
+        assert_eq!(os::sample(0), Err(os::Error::Invalid));
+    }
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_platform_does_not_invent_identity() {
+        assert_eq!(os::sample(std::process::id()), Err(os::Error::Unsupported));
+    }
+    #[test]
+    fn zero_identity_cannot_be_compared() {
+        assert_eq!(os::compare(&ProcessRef { pid: 0, start_identity: 10 }), Err(os::Error::Invalid));
+        assert_eq!(os::compare(&ProcessRef { pid: 7, start_identity: 0 }), Err(os::Error::Invalid));
+    }
+}

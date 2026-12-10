@@ -297,3 +297,6 @@ pub mod journal;
 
 /// Native preflight composition without selecting a physical backend.
 pub mod host;
+
+/// Read-only native OS identity and cgroup observation primitives.
+pub mod os_identity;
