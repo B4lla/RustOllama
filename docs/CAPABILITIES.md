@@ -55,7 +55,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Codex app-server | Laboratorio de clasificación JSON y lifecycle con binding, referencias y correlación; no adapter real | 17 tests escritos; fixture sintético independiente; sin Rust, binario, schema fijado, login ni RPC real |
 | Claude Agent SDK | Contrato host-side de query API, permiso, correlación, cancelación y uso | 14 tests escritos; sin Rust, SDK, sidecar, login ni autorización efectiva |
 | Otros proveedores / Credential Broker / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
-| Harness local | Máquina de estados, broker, presupuestos y modo review opt-in: receipts exactos, retries read-only, ciclos por resultado, perfiles test por revisión, revisión final, reconciliación terminal | 12 Rust nuevas escritas, no ejecutadas; sin runtime, journal durable ni verificación semántica |
+| Harness local | Máquina de estados, broker, presupuestos, review opt-in y sesión host-driven: streaming acotado, dispatch autorizado, feedback por recibo, pausa cooperativa, retries read-only, anti-loop y reconciliación | 21 pruebas Rust escritas, no ejecutadas; sin runtime, journal durable ni verificación semántica |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
