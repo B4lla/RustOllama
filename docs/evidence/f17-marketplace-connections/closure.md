@@ -16,3 +16,5 @@ cargo test --locked -p ai-tool-broker --all-features
 cargo clippy --locked -p ai-tool-broker --all-targets --all-features -- -D warnings
 ```
 Seis pruebas escritas, no ejecutadas; sin nuevas crates externas (getrandom workspace), sin migraciones activadas ni acceso a proveedores.
+
+El transporte HTTPS de token exchange y tools/list JSON se añade en `docs/evidence/f17-mcp-http/closure.md`; las limitaciones de vault/listener/SSE/invocación/journal permanecen.

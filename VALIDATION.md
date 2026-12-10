@@ -38,3 +38,7 @@ Ocho pruebas nuevas escritas, no ejecutadas. Adaptador HTTPS opt-in y staging de
 ## F17 OAuth y MCP moderno
 
 Seis pruebas escritas, no ejecutadas. PKCE y metadata/receipt, tools/list moderno con schemas y Off, plan journal de instalación; no listener/token HTTP/vault/MCP transport ni transacción de producto. Ver `docs/evidence/f17-marketplace-connections/closure.md`.
+
+## F17 transporte OAuth/MCP
+
+Tres pruebas nuevas escritas, no ejecutadas. HTTPS POST restringido, sin credenciales reales, listener, vault, SSE o invocación. Ver `docs/evidence/f17-mcp-http/closure.md`.

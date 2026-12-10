@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+mcp-http-lab = ["registry-http-lab"]
 registry-http-lab = ["dep:reqwest", "dep:tokio"]
 
 [dependencies]

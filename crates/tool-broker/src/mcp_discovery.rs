@@ -85,10 +85,15 @@ impl Session{
         let request=Request{scope:self.target.scope.clone(),action:Action::Network,fingerprint:h.finalize().into()};
         Ok(Page{target:self.target.clone(),epoch:self.epoch,id,body,request})
     }
-    pub fn accept(&mut self,page:Page,raw:&[u8],live:&Target,now:u64,verified_transport:bool)->Result<bool,Error>{
+    pub fn validate_page(&self,page:&Page,live:&Target,now:u64)->Result<(),Error>{
         self.check(live,now)?;
         let expected=self.next(live,now)?;
-        if !verified_transport||page.target!=*live||page.epoch!=self.epoch||page.id!=expected.id||page.body!=expected.body||page.request!=expected.request{return Err(Error::Denied);}
+        if page.target!=*live||page.epoch!=self.epoch||page.id!=expected.id||page.body!=expected.body||page.request!=expected.request{return Err(Error::Denied);}
+        Ok(())
+    }
+    pub fn accept(&mut self,page:Page,raw:&[u8],live:&Target,now:u64,verified_transport:bool)->Result<bool,Error>{
+        if !verified_transport{return Err(Error::Denied);}
+        self.validate_page(&page,live,now)?;
         let result=self.ingest(page.id,raw,now);if result.is_err(){self.failed=true;}result
     }
     fn ingest(&mut self,id:u64,raw:&[u8],now:u64)->Result<bool,Error>{
@@ -119,6 +124,7 @@ impl Session{
         self.tools.extend(next);self.bytes=total;self.pages+=1;self.last=now;self.expires=expires;self.cursor=cursor;self.finished=self.cursor.is_none();
         if !self.finished&&(self.pages>=MAX_PAGES||self.tools.len()>=MAX_TOOLS){return Err(Error::Capacity);}Ok(self.finished)
     }
+    pub(crate) fn abort_transport(&mut self){self.failed=true;}
     pub fn finish(self,live:&Target,now:u64)->Result<Snapshot,Error>{
         if live!=&self.target||now<self.last{return Err(Error::Stale);}
         if self.failed||!self.finished{return Err(Error::Incomplete);}

@@ -6,6 +6,8 @@ pub mod registry_sync;
 pub mod connector_artifact;
 pub mod connector_oauth;
 pub mod mcp_discovery;
+#[cfg(feature="mcp-http-lab")]
+pub mod connector_http;
 pub mod installation_journal;
 #[cfg(feature="registry-http-lab")]
 pub mod registry_http;

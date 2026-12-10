@@ -96,3 +96,53 @@ fn journal_receipt_requires_revocation_and_exact_persisted_head(){
     let plan=j::Plan::prepare(&s,&c,None,None,"manifest",[9;32],"review",false).unwrap();
     assert_eq!(plan.confirm(&s,j::Committed{step,head,evidence:[10;32],accounts_revoked:false},true).err(),Some(j::Error::Denied));
 }
+
+#[cfg(feature="mcp-http-lab")]
+mod transport_tests{
+    use super::*;
+    use ai_tool_broker::{connector_http as h,web_policy::{RemotePolicy,Limits}};
+    use std::net::{IpAddr,Ipv4Addr};
+    fn request(s:&Scope)->o::TokenRequest{
+        let b=browser(s);let q=format!("state={}&code=abc&iss=https%3A%2F%2Fauth.example.com",state(&b.authorization_url()));
+        let uri=b.redirect_uri().to_owned();let x=b.callback(&uri,&q,&bind(s),3).unwrap();
+        let p=ask(x.request());let a=p.approve(x.request(),3,1000).unwrap();
+        x.authorize_exchange(&p,a,&bind(s),4).unwrap()
+    }
+    fn remote(s:&Scope)->RemotePolicy{
+        let mut p=RemotePolicy::new(s.clone(),vec!["auth.example.com".into(),"example.com".into()],Limits{redirects:0,wire_bytes:262144,decoded_bytes:262144}).unwrap();
+        p.set_enabled(true);p
+    }
+    #[test]
+    fn exact_post_differs_from_dns_get_and_peer_change(){
+        let s=scope();let req=request(&s);let r=remote(&s);
+        let ip=Ipv4Addr::new(8,8,8,8);let second=Ipv4Addr::new(1,1,1,1);let answers=[IpAddr::V4(ip),IpAddr::V4(second)];
+        let dns=h::token_dns(&r,&req,&bind(&s),5).unwrap();
+        let p=h::token_post(&r,&req,&bind(&s),5,&answers,ip).unwrap();
+        let q=h::token_post(&r,&req,&bind(&s),5,&answers,second).unwrap();
+        assert_ne!(p.request().fingerprint,dns.request().fingerprint);assert_ne!(p.request().fingerprint,q.request().fingerprint);
+        let get=r.plan_hop(&s,req.endpoint(),0,&answers,ip).unwrap();assert_ne!(p.request().fingerprint,get.request().fingerprint);
+        let mixed=[IpAddr::V4(ip),IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        assert!(h::token_post(&r,&req,&bind(&s),5,&mixed,ip).is_err());
+    }
+    #[test]
+    fn token_discovery_exact_authorization_and_target(){
+        let s=scope();let t=request(&s);let token=t.accept(br#"{"access_token":"fixture","token_type":"Bearer","expires_in":60}"#,&bind(&s),5,true).unwrap();
+        let(mut m,mut target)=manager();target.authorization=token.authorization_id();
+        let sess=d::Session::start(&mut m,target.clone(),[9;32],6,1000,true).unwrap();let page=sess.next(&target,7).unwrap();
+        let r=remote(&s);let ip=Ipv4Addr::new(8,8,8,8);let answers=[IpAddr::V4(ip)];
+        let p=h::tools_post(&r,&page,&target,&token,7,&answers,ip).unwrap();
+        assert_ne!(p.request().fingerprint,page.request().fingerprint);
+        let mut other=target.clone();other.authorization=[10;32];
+        assert!(h::tools_post(&r,&page,&other,&token,7,&answers,ip).is_err());
+        assert!(h::tools_post(&r,&page,&target,&token,60005,&answers,ip).is_err());
+    }
+    #[tokio::test]
+    async fn mismatched_approval_fails_before_network(){
+        let s=scope();let t=request(&s);let r=remote(&s);
+        let ip=Ipv4Addr::new(8,8,8,8);let other=Ipv4Addr::new(1,1,1,1);let answers=[IpAddr::V4(ip),IpAddr::V4(other)];
+        let post=h::token_post(&r,&t,&bind(&s),5,&answers,ip).unwrap();
+        let policy=ask(post.request());let approval=h::approve(&post,&policy,5,100,true).unwrap();drop(post);
+        let result=h::exchange(&r,t,&bind(&s),&answers,other,&policy,approval,||Some(6),std::future::pending()).await;
+        assert_eq!(result.err(),Some(h::Error::Denied));
+    }
+}

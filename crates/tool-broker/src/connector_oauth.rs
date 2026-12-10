@@ -172,7 +172,7 @@ impl BrowserFlow{
 }
 /// Exact token request, linear, no Debug or arbitrary redirect. Only trusted
 /// local adapter may access body. No token exchange performed here.
-pub struct TokenRequest{binding:Binding,metadata:Metadata,body:String,expires:u64,issued:u64}
+pub struct TokenRequest{binding:Binding,metadata:Metadata,body:String,expires:u64,issued:u64,authorization:Hash}
 impl Exchange{
     pub fn request(&self)->&Request{&self.request}
     pub fn authorize_exchange(self,policy:&Policy,approval:Approval,live:&Binding,now:u64)->Result<TokenRequest,Error>{
@@ -181,16 +181,21 @@ impl Exchange{
         authorize(&self.request,policy,approval,now)?;
         let body=form(&[("grant_type","authorization_code"),("code",&self.code),("client_id",&self.metadata.client_id),
             ("redirect_uri",&self.redirect),("code_verifier",&self.verifier),("resource",&self.metadata.resource)]);
-        Ok(TokenRequest{binding:self.binding,metadata:self.metadata,body,expires:self.expires,issued:self.issued})
+        Ok(TokenRequest{binding:self.binding,metadata:self.metadata,body,expires:self.expires,issued:self.issued,authorization:self.request.fingerprint})
     }
 }
 #[derive(Deserialize)]
 struct WireToken{access_token:String,token_type:String,expires_in:u64,scope:Option<String>,refresh_token:Option<String>}
 /// Secret material stays on the principal. No Debug, Clone, serde or raw
 /// token in credential metadata. No refresh flow in this restricted client.
-pub struct Token{binding:Binding,resource:String,issuer:String,access:String,expires:u64,scopes:Vec<String>}
+pub struct Token{binding:Binding,resource:String,issuer:String,access:String,expires:u64,issued:u64,authorization:Hash,scopes:Vec<String>}
 impl TokenRequest{
     pub fn endpoint(&self)->&str{&self.metadata.token}
+    pub fn authorization_id(&self)->Hash{self.authorization}
+    pub fn check(&self,live:&Binding,now:u64)->Result<(),Error>{
+        if live!=&self.binding{return Err(Error::Denied);}
+        if now<self.issued||now>=self.expires{return Err(Error::Expired);}Ok(())
+    }
     pub fn body(&self)->&str{&self.body}
     pub fn binding(&self)->&Binding{&self.binding}
     pub fn accept(self,raw:&[u8],live:&Binding,now:u64,verified_transport:bool)->Result<Token,Error>{
@@ -198,22 +203,28 @@ impl TokenRequest{
         if now<self.issued||now>=self.expires{return Err(Error::Expired);}
         if raw.len()>MAX_RESPONSE{return Err(Error::Capacity);}
         let t:WireToken=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
-        if !t.token_type.eq_ignore_ascii_case("bearer")||!text(&t.access_token,16384)||!(1..=86400).contains(&t.expires_in){return Err(Error::Invalid);}
+        if !t.token_type.eq_ignore_ascii_case("bearer")||!bearer_valid(&t.access_token)||!(1..=86400).contains(&t.expires_in){return Err(Error::Invalid);}
         // This profile deliberately declines offline access; don't persist
         // or silently accept a refresh token. OAuth server may issue one.
         if t.refresh_token.is_some(){return Err(Error::Invalid);}
         let scopes=t.scope.map_or_else(||self.metadata.scopes.clone(),|s|s.split_ascii_whitespace().map(str::to_owned).collect());
         if !words(&scopes)||scopes.iter().any(|s|!self.metadata.scopes.contains(s)){return Err(Error::Denied);}
         let expires=now.checked_add(t.expires_in.checked_mul(1000).ok_or(Error::Capacity)?).ok_or(Error::Capacity)?;
-        Ok(Token{binding:self.binding,resource:self.metadata.resource,issuer:self.metadata.issuer,access:t.access_token,expires,scopes})
+        Ok(Token{binding:self.binding,resource:self.metadata.resource,issuer:self.metadata.issuer,access:t.access_token,expires,issued:now,authorization:self.authorization,scopes})
     }
 }
+fn bearer_valid(s:&str)->bool{
+    if s.is_empty()||s.len()>16384{return false;}
+    let core=s.trim_end_matches('=');
+    !core.is_empty()&&core.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._~+/".contains(&b))
+}
 impl Token{
+    pub fn authorization_id(&self)->Hash{self.authorization}
     pub fn expires(&self)->u64{self.expires}
     pub fn scopes(&self)->&[String]{&self.scopes}
     pub fn issuer(&self)->&str{&self.issuer}
     pub fn bearer(&self,live:&Binding,resource:&str,now:u64)->Result<&str,Error>{
         if live!=&self.binding||resource!=self.resource{return Err(Error::Denied);}
-        if now>=self.expires{return Err(Error::Expired);}Ok(&self.access)
+        if now<self.issued||now>=self.expires{return Err(Error::Expired);}Ok(&self.access)
     }
 }

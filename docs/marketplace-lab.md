@@ -48,3 +48,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## OAuth, descubrimiento y journal
 
 `connector_oauth`, `mcp_discovery` e `installation_journal` desarrollan flujo PKCE, descubrimiento moderno y handoff de instalación. Sin conexión real ni activación automática. Ver `docs/evidence/f17-marketplace-connections/closure.md`.
+
+## Transporte HTTPS OAuth/MCP
+
+`connector_http` feature mcp-http-lab ejecuta únicamente token exchange y tools/list JSON bajo autorización explícita. Ver `docs/evidence/f17-mcp-http/closure.md`; sin invocación ni credenciales reales.

@@ -624,3 +624,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 OAuth y conexiones
 
 - D133/D136/D139: subconjunto OAuth público pre-registrado PKCE S256 y MCP 2026-07-28 tools/list, no fallback, TTL acotados, sin refresh, DCR/CIMD, listener o transporte efectivo. Reusar PR #1/#13 para journal/vault/invocación; no habilitar sin transacción de producto y ACL. Ver `docs/evidence/f17-marketplace-connections/closure.md`.
+
+### F17 transporte OAuth/MCP
+
+- D133/D136/D139: mcp-http-lab reutiliza TLS/net, POST restrictivo y aprobación separada por peer/intent, auth ID exacto, sin retry ni fallback, JSON-only. Integrar listener, metadata discovery, vault, journal, SSE/legacy y UI antes de activar. Ver `docs/evidence/f17-mcp-http/closure.md`.

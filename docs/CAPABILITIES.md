@@ -10,6 +10,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| F17 transporte OAuth/MCP | POST opt-in token exchange y tools/list JSON con pin/approval | Tres pruebas escritas; sin red real, vault o SSE |
 | F17 OAuth y descubrimiento MCP | PKCE público y callback exacto, tools/list moderno, handoff journal | Seis pruebas escritas; sin conexión real, vault o journal integrado |
 | F17 Registry y artefactos | Búsqueda acotada, revisión y conciliación; HTTPS opt-in; staging SHA256 local | Ocho pruebas escritas; sin red ejecutada, firma/instalador/sandbox |
 | F17 perfiles y reset | CRUD por owner, revisión de aplicación a scope, reset selectivo con valores heredados | Seis pruebas escritas; schema staged, sin UI/IPC |
