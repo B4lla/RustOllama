@@ -422,6 +422,12 @@ impl Journal {
             release: r.release, schema: r.schema, policy: r.policy_revision, fingerprint: p.fingerprint(),
             expected_identity: r.expected_identity })
     }
+    pub fn commit_onboarding(&mut self, store: &mut impl AnchorStore, p: &Prepared,
+        claim: &EvidenceId, now: u64) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        self.reserve_onboarding(p, claim, now)?;
+        self.publish_current(store, previous)
+    }
     pub fn check_onboarding(&self, p: &Prepared, claim: &EvidenceId, now: u64) -> Result<(), Error> {
         self.healthy()?;
         let r = p.review();
@@ -447,6 +453,13 @@ impl Journal {
         self.append(now, registry_commit, Change::Register { key, generation: p.generation,
             claim: r.claim.as_str().into(), fingerprint: r.fingerprint, identity: r.receipt.identity(),
             identity_evidence: r.receipt.evidence().as_str().into(), exit_evidence: r.exit_evidence.as_str().into() })
+    }
+
+    pub fn commit_registration(&mut self, store: &mut impl AnchorStore, r: Registration,
+        registry_commit: &EvidenceId, now: u64) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        self.register(r, registry_commit, now)?;
+        self.publish_current(store, previous)
     }
 
     /// Explicit account selection only. No ranking by usage, fallback or
@@ -703,6 +716,42 @@ impl Journal {
     }
     /// Latch revocation before stopping the worker. Generation changes
     /// immediately and outstanding holds survive until reconciliation.
+    /// Compare the independently stored head before every mutation or
+    /// physical effect. A mismatch must never be repaired by overwriting it.
+    pub fn require_published(&self, store: &mut impl AnchorStore) -> Result<Anchor, Error> {
+        let previous = store.current()?;
+        if self.anchor()? != previous { return Err(Error::Uncertain); }
+        Ok(previous)
+    }
+    fn publish_current(&self, store: &mut impl AnchorStore, previous: Anchor) -> Result<Anchor, Error> {
+        let next = self.anchor()?;
+        publish_anchor(store, previous, next)?;
+        Ok(next)
+    }
+    pub fn commit_revoke(&mut self, store: &mut impl AnchorStore, now: u64, account: &AccountKey,
+        generation: u64, confirmed: bool, evidence: &EvidenceId) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        self.revoke(now, account, generation, confirmed, evidence)?;
+        self.publish_current(store, previous)
+    }
+    pub fn commit_reconcile(&mut self, store: &mut impl AnchorStore, now: u64,
+        review: &ReconcileReview) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        self.reconcile(now, review)?;
+        self.publish_current(store, previous)
+    }
+    pub(crate) fn commit_begin_logout(&mut self, store: &mut impl AnchorStore, now: u64,
+        review: &crate::codex::wire_v2::logout::Review) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        self.begin_logout(now, review)?;
+        self.publish_current(store, previous)
+    }
+    pub(crate) fn commit_finish_logout(&mut self, store: &mut impl AnchorStore, now: u64,
+        review: &crate::codex::wire_v2::logout::Review, evidence: &EvidenceId) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        self.finish_logout(now, review, evidence)?;
+        self.publish_current(store, previous)
+    }
     pub fn revoke(&mut self, now: u64, account: &AccountKey, generation: u64,
         confirmed: bool, evidence: &EvidenceId) -> Result<(), Error> {
         if !confirmed { return Err(Error::Review); }

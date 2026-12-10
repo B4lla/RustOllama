@@ -2,7 +2,7 @@
 //! independent cleanup of every inference/onboarding worker for that profile.
 //! Cancellation leaves the journal claim held; no implicit retry or re-login.
 use super::{canonical, hash_file, overlap, onboarding, Error as ProcessError, MAX_IO_MS, READ_BYTES};
-use crate::{codex::{profile_journal::{self, Journal}, wire_v2::{self, auth::AccountView, logout::{self, Phase, Review, Sequence}}}, framing};
+use crate::{codex::{profile_journal::{self, Journal, AnchorStore}, wire_v2::{self, auth::AccountView, logout::{self, Phase, Review, Sequence}}}, framing};
 use crate::lifecycle::Digest;
 use ai_domain::EvidenceId;
 use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
@@ -87,21 +87,23 @@ pub trait Host {
         now: u64) -> Result<EvidenceId, Error>;
 }
 
-struct Guard<'a, H, C> {
+struct Guard<'a, H, C, S> {
     prepared: &'a Prepared,
     journal: &'a mut Journal,
+    store: &'a mut S,
     host: &'a mut H,
     clock: &'a mut C,
     last: u64,
     wall: Instant,
 }
-impl<H: Host, C: FnMut() -> u64> Guard<'_, H, C> {
+impl<H: Host, C: FnMut() -> u64, S: AnchorStore> Guard<'_, H, C, S> {
     fn live(&mut self) -> Result<u64, Error> {
         let now = (self.clock)();
         if now < self.last || Instant::now() >= self.wall
             || !self.prepared.review.valid_at(now) {
             return Err(ProcessError::Timeout.into());
         }
+        self.journal.require_published(self.store)?;
         self.journal.check_logout(now, &self.prepared.review)?;
         if !self.host.revalidate(self.prepared, now) { return Err(ProcessError::Review.into()); }
         self.last = now;
@@ -130,7 +132,7 @@ impl<H: Host, C: FnMut() -> u64> Guard<'_, H, C> {
 /// with kill_on_drop; a timeout, cancellation, crash or protocol mismatch
 /// leaves LoggingOut held. Only independently reviewed reconciliation may
 /// clear it. No raw handles escape or are reused by the inference Pool.
-pub async fn execute(prepared: Prepared, journal: &mut Journal,
+pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
     decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
     mut clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
     if timeout_ms == 0 || timeout_ms > MAX_IO_MS { return Err(ProcessError::Limit.into()); }
@@ -139,8 +141,8 @@ pub async fn execute(prepared: Prepared, journal: &mut Journal,
     prepared.verify_files()?;
     if !host.revalidate(&prepared, now) { return Err(ProcessError::Review.into()); }
     let wall = Instant::now() + Duration::from_millis(timeout_ms.min(prepared.review.expires_ms - now));
-    journal.begin_logout(now, &prepared.review)?;
-    let mut guard = Guard { prepared: &prepared, journal, host, clock: &mut clock, last: now, wall };
+    journal.commit_begin_logout(store, now, &prepared.review)?;
+    let mut guard = Guard { prepared: &prepared, journal, store, host, clock: &mut clock, last: now, wall };
     prepared.verify_files()?;
     guard.live()?;
     let mut command = Command::new(&prepared.executable);
@@ -204,6 +206,6 @@ pub async fn execute(prepared: Prepared, journal: &mut Journal,
     let now = guard.live()?;
     let evidence = guard.host.verify_exit(&prepared, onboarding::Exit { code: status.code() }, now)?;
     let now = guard.live()?;
-    guard.journal.finish_logout(now, &prepared.review, &evidence)?;
+    guard.journal.commit_finish_logout(guard.store, now, &prepared.review, &evidence)?;
     Ok(evidence)
 }
