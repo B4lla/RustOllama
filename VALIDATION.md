@@ -193,3 +193,15 @@ transporte junto con ausencia de recibo, puertos cerrados y limpieza de
 clave HTTP. La prueba inicia un intento nuevo, separado, y vuelve a
 obtener la salida de referencia. No se acredita reanudación, cierre físico
 remoto sin recibo, una caída silenciosa ni rendimiento LAN.
+
+
+## F23 — pérdida silenciosa de OpenSSH
+
+Tras el primer texto bufferizado se descartan bytes cifrados sin FIN/RST,
+se observa expiración propia de OpenSSH antes del timeout de generación,
+cero publicación y una conexión (sin reintento). El listener del worker
+sigue abierto en ese instante; sólo se cierra al liberar el enlace del
+fixture. Un intento nuevo y revisado con el perfil rápido vuelve a producir
+el texto de referencia. OpenSSH 10.0p2 loopback: 8,37–8,83 s estándar y
+2,25–2,48 s rápido en dos pruebas. No mide SLA, pérdida sobre LAN ni progreso del
+worker cuando SSH sigue respondiendo.

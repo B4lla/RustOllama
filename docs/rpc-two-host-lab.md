@@ -260,6 +260,26 @@ la limpieza del fixture; no se reintenta ni se reanuda automáticamente.
 
 Que el fixture vea los puertos cerrados no autoriza a RustOllama a
 declarar liberado el worker remoto: sin un recibo autenticado, la limpieza
-es desconocida. Sigue pendiente simular cortes silenciosos bajo carga y
-repetir en hosts físicos con mediciones de red. El socket de corte de
-prueba nunca decodifica el tráfico ni se integra en el producto.
+es desconocida. Sigue pendiente repetir en hosts físicos con mediciones
+de red. El socket de corte de prueba nunca decodifica el tráfico ni se
+integra en el producto.
+
+### Pérdida silenciosa y perfil rápido opt-in
+
+El fixture también descarta bytes del túnel cifrado en ambas direcciones
+tras el primer fragmento, sin propagar FIN o RST. Comprueba que OpenSSH
+agota sus comprobaciones antes del plazo global de generación y que el
+coordinador no publica ni reintenta. El worker sigue escuchando mientras
+el enlace de prueba permanece bloqueado; sólo al liberar el fixture se
+observa el cierre de esos puertos. No se convierte esa observación en un
+recibo de cleanup remoto, ni se abre automáticamente una nueva sesión.
+
+En el manifiesto del coordinador, `ssh.liveness` admite `standard`
+(por defecto: 3 s entre comprobaciones, 2 sin respuesta) y `quick`
+(opt-in: 1 s, mismo límite). Son comprobaciones cifradas de
+[OpenSSH](https://man.openbsd.org/ssh_config.5#ServerAliveInterval), no un
+reloj exacto ni una prueba de que el worker computa mientras SSH responde.
+Usa `quick` para comparar una red estable. En enlaces congestionados o
+Wi-Fi puede cortar antes una conexión recuperable; elimina el campo para
+volver al perfil normal. En dos pruebas locales: 8,37–8,83 s frente a 2,25–2,48 s.
+No se extrapola ese tiempo a una LAN física.

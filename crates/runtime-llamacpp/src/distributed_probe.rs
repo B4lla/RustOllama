@@ -80,6 +80,32 @@ struct Chat {
     measure_native_phases: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SshLiveness {
+    #[default]
+    Standard,
+    Quick,
+}
+
+impl SshLiveness {
+    const MISSES: u8 = 2;
+
+    fn interval(self) -> u8 {
+        match self {
+            Self::Standard => 3,
+            Self::Quick => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Quick => "quick",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ssh {
@@ -93,6 +119,8 @@ struct Ssh {
     source_ipv4: Option<Ipv4Addr>,
     user: String,
     ssh_port: u16,
+    #[serde(default)]
+    liveness: SshLiveness,
     forward_port: u16,
     worker_port: u16,
     #[serde(default)]
@@ -420,16 +448,18 @@ fn ssh_arguments(ssh: &Ssh, known_hosts: &str, identity: &str) -> io::Result<Vec
         "ConnectTimeout=5",
         "-o",
         "ConnectionAttempts=1",
-        "-o",
-        "ServerAliveInterval=3",
-        "-o",
-        "ServerAliveCountMax=2",
-        "-o",
     ]
     .iter()
     .map(|arg| (*arg).to_owned())
     .collect();
-    args.push(format!("UserKnownHostsFile={known_hosts}"));
+    args.extend([
+        "-o".to_owned(),
+        format!("ServerAliveInterval={}", ssh.liveness.interval()),
+        "-o".to_owned(),
+        format!("ServerAliveCountMax={}", SshLiveness::MISSES),
+        "-o".to_owned(),
+        format!("UserKnownHostsFile={known_hosts}"),
+    ]);
     // An operator may select the source address of a reviewed direct IP
     // link. OpenSSH must bind that exact address or the run fails.
     if let Some(source) = ssh.source_ipv4 {
@@ -910,6 +940,9 @@ async fn chat(review: Chat, prompt: String, compare: bool) -> io::Result<()> {
             "relay_max_user_buffer_bytes": review.relay_profile.max_user_buffer_bytes(),
             "ssh_source_binding_requested": review.ssh.source_ipv4.is_some(),
             "ssh_loopback_fixture_requested": review.ssh.loopback_fixture,
+            "ssh_liveness_profile": review.ssh.liveness.label(),
+            "ssh_server_alive_interval_s": review.ssh.liveness.interval(),
+            "ssh_server_alive_count_max": SshLiveness::MISSES,
             "connections_through_generation": complete.connections,
             "load_ms": load_ms,
             "generation_wall_ms": generation_ms,
@@ -1016,6 +1049,7 @@ mod tests {
             loopback_fixture: false,
             user: "rpc_worker".to_owned(),
             ssh_port: 22,
+            liveness: SshLiveness::Standard,
             forward_port: 15052,
             worker_port: 50052,
             managed_worker: None,
@@ -1098,6 +1132,22 @@ mod tests {
         peer.host = LOCAL;
         peer.source_ipv4 = Some(Ipv4Addr::new(192, 168, 0, 1));
         assert!(ssh_arguments(&peer, "/p/hosts", "/p/key").is_err());
+    }
+
+    #[test]
+    fn fast_keepalive_changes_only_the_encrypted_probe_interval() {
+        let mut peer = known_peer();
+        let base = ssh_arguments(&peer, "/p/hosts", "/p/key").unwrap();
+        peer.liveness = SshLiveness::Quick;
+        let quick = ssh_arguments(&peer, "/p/hosts", "/p/key").unwrap();
+        let changed: Vec<_> = base.iter().zip(&quick).filter(|(a, b)| a != b).collect();
+        assert_eq!(base.len(), quick.len());
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, "ServerAliveInterval=3");
+        assert_eq!(changed[0].1, "ServerAliveInterval=1");
+        assert!(quick.contains(&"ServerAliveCountMax=2".to_owned()));
+        assert!(quick.contains(&"StrictHostKeyChecking=yes".to_owned()));
+        assert!(serde_json::from_str::<SshLiveness>("\"surprise\"").is_err());
     }
 
     #[test]

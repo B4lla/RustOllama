@@ -174,8 +174,14 @@ def main():
                 raise RuntimeError("the managed loopback safety gate was not observed")
             run_case(root, args, blocker=True, ssh=peer)
             verify_interruption(root, args, peer, host)
-            run_case(root, args, blocker=False, ssh=peer, measured=True)
-            print("PASS: fresh reviewed invocation can run after fixture cleanup")
+            verify_interruption(root, args, peer, host, silent=True)
+            verify_interruption(root, args, peer, host, silent=True, liveness="quick")
+            recovered = run_case(root, args, blocker=False, ssh={**peer, "liveness": "quick"},
+                                 measured=True)
+            if (recovered["ssh_liveness_profile"], recovered["ssh_server_alive_interval_s"],
+                recovered["ssh_server_alive_count_max"]) != ("quick", 1, 2):
+                raise RuntimeError("fresh quick invocation did not apply the reviewed keepalive")
+            print("PASS: fresh reviewed invocation can run after fixture cleanup with quick liveness")
             print(json.dumps({
                 "schema": 1, "transport": "real_openssh_over_loopback_not_physical_lan",
                 "relay_generation_sent_bytes": report["generation_request_bytes"],
