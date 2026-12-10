@@ -6,6 +6,8 @@ pub mod skills;
 pub mod delegation;
 pub mod memory;
 pub mod scheduler;
+#[cfg(feature="scheduler-lab-operator")]
+pub mod scheduler_host;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};

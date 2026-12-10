@@ -28,7 +28,7 @@ impl Identity{
 pub(super) enum Stage{Preparing,Waiting,Dispatching,Running,Draining,Stopped,NeedsReview}
 #[derive(Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Observation{session_sha256:String,stage:Stage,lease:Option<ai_agent_core::scheduler::Lease>}
+struct Observation{session_sha256:String,stage:Stage,lease:Option<crate::scheduler::Lease>}
 fn read(path:&Path)->Result<Vec<u8>>{
     let m=private_file(path)?;
     if m.len()==0||m.len()>MAX{return Err("control record size".into());}
@@ -84,7 +84,7 @@ impl Session{
         if o.lease.as_ref().is_some_and(|l|l.job!=self.identity.job){return Err("observation lease mismatch".into());}
         Ok(o)
     }
-    pub(super) fn stage(&self,stage:Stage,lease:Option<&ai_agent_core::scheduler::Lease>)->Result<()>{
+    pub(super) fn stage(&self,stage:Stage,lease:Option<&crate::scheduler::Lease>)->Result<()>{
         self.check()?;
         if lease.is_some_and(|l|l.job!=self.identity.job){return Err("lease mismatch".into());}
         let o=Observation{session_sha256:self.sha.clone(),stage,lease:lease.cloned()};

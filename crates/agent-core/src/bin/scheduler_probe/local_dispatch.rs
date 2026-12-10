@@ -2,8 +2,8 @@
 //! No shell, inherited cloud credentials, tool calls, remote endpoints, or
 //! automatic retry after any ambiguous process/output/commit result.
 use super::{Result,Root,private_file,directory,message_store,digest,error,output,Scope,Path,File,Read};
-use ai_agent_core::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
-    messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step}};
+use crate::scheduler::durable::{DurableScheduler,sqlite::SqliteCheckpointStore,
+    messages::ResolvedMessage,dispatch::{Grant,Executor,Execution,Step,JobBinding,inspect_binding}};
 use serde::{Deserialize,Serialize};
 use sqlx::Connection;
 use super::service_control::{self,Session,Stage,Stop,Signals};
@@ -15,7 +15,7 @@ const MAX_OUTPUT:u64=1024*1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config{
-    job:String,binding_sha256:String,valid_until_ms:u64,
+    job:String,binding_sha256:String,valid_until_ms:u64,model_ref:String,
     probe:PathBuf,probe_sha256:String,server:PathBuf,server_sha256:String,
     model:PathBuf,model_sha256:String,runtime_dir:PathBuf,
     backend:String,port:u16,context:u32,max_output:u32,threads:u32,gpu_layers:u32,
@@ -31,20 +31,42 @@ struct Config{
 }
 fn now()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)}
 fn hash(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
-fn read_config(p:&Path,expected:&str)->Result<Config>{
+fn read_config(p:&Path,expected:Option<&str>)->Result<(Config,String)>{
     directory(p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     let m=private_file(p)?;
     if m.len()==0||m.len()>16384{return Err("config size".into());}
     let mut b=Vec::new();File::open(p)?.take(16385).read_to_end(&mut b)?;
-    if b.len() as u64!=m.len()||hash(&b)!=expected{return Err("config changed".into());}
+    let sha=hash(&b);
+    if b.len() as u64!=m.len()||expected.is_some_and(|expected|sha!=expected){return Err("config changed".into());}
     let c:Config=serde_json::from_slice(&b)?;
     for h in [&c.binding_sha256,&c.probe_sha256,&c.server_sha256,&c.model_sha256]{digest(h)?;}
-    if !matches!(c.backend.as_str(),"cpu"|"cuda")||c.port<1024||!(128..=131072).contains(&c.context)||
+    if c.model_ref.trim().is_empty()||c.model_ref.len()>256||c.model_ref.chars().any(char::is_control)||
+        !matches!(c.backend.as_str(),"cpu"|"cuda")||c.port<1024||!(128..=131072).contains(&c.context)||
         c.max_output==0||c.max_output>=c.context||c.max_output>8192||!(1..=256).contains(&c.threads)||
         c.gpu_layers>1024||(c.backend=="cpu"&&c.gpu_layers!=0)||(c.backend=="cuda"&&c.gpu_layers==0)||
         !(1..=1800).contains(&c.startup_seconds)||!(1..=1800).contains(&c.generation_seconds)||
         !(1..=32).contains(&c.max_runs){return Err("invalid runtime profile".into());}
-    Ok(c)
+    Ok((c,sha))
+}
+fn validate_binding(c:&Config,b:&JobBinding,at:u64)->Result<()>{
+    let required=(c.startup_seconds+c.generation_seconds+5)*1000;
+    if b.job!=c.job||b.sha256!=c.binding_sha256||b.model!=c.model_ref||
+        c.valid_until_ms<=at||c.valid_until_ms>b.expires_ms||c.valid_until_ms-at>86_400_000||
+        u64::from(c.context)>b.max_tokens||required>b.max_runtime_ms||required>c.valid_until_ms-at{
+        return Err("approved configuration mismatch".into());
+    }
+    Ok(())
+}
+pub(super) async fn review(root:&Root,scope:&Scope,path:&Path)->Result<()>{
+    let (c,sha)=read_config(path,None)?;
+    let mut conn=root.connect(false,true).await?;
+    let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+    let binding=inspect_binding(store,scope,&c.job).await.map_err(error)?;
+    validate_binding(&c,&binding,now()?)?;
+    output(&serde_json::json!({"config_sha256":sha,"binding":binding,"model_sha256":c.model_sha256,
+        "backend":c.backend,"max_runs":c.max_runs,"valid_until_ms":c.valid_until_ms,
+        "runtime_files_verified":false,"authorization":"operator_review_only"}))?;
+    conn.close().await?;Ok(())
 }
 fn verify_file(p:&Path,expected:&str)->Result<PathBuf>{
     // Existing probe only trusts canonical pre-provisioned files; no symlink
@@ -70,9 +92,9 @@ enum Event{Text{content:String},Finish{reason:String},Usage{usage:Usage},Done}
 struct Usage{prompt_tokens:Option<u64>,completion_tokens:Option<u64>,total_tokens:Option<u64>}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ResultRecord{pub(super) lease:ai_agent_core::scheduler::Lease,pub(super) revision:[u8;32],pub(super) text:String,
+pub(super) struct ResultRecord{pub(super) lease:crate::scheduler::Lease,pub(super) revision:[u8;32],pub(super) text:String,
     pub(super) prompt_tokens:u64,pub(super) completion_tokens:u64,pub(super) total_tokens:u64,pub(super) finish:String}
-pub(super) fn result_id(binding:&str,lease:&ai_agent_core::scheduler::Lease,revision:[u8;32])->Result<String>{
+pub(super) fn result_id(binding:&str,lease:&crate::scheduler::Lease,revision:[u8;32])->Result<String>{
     Ok(hash(&serde_json::to_vec(&("rustollama-local-result-v1",binding,lease,revision))?))
 }
 fn decode(raw:&[u8],message:&ResolvedMessage,budget:u64,max_output:u64)->Result<ResultRecord>{
@@ -112,6 +134,7 @@ impl Local{
     }
     async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<()>{
         let c=&self.c;
+        if !matches!(&m.target,crate::scheduler::Target::Local{model} if model==&c.model_ref){return Err("model reference mismatch".into());}
         // The scheduler's wall observation preceded the durable Claim/Start.
         // Never start a child using time already spent in those transactions.
         let deadline=self.step_at.checked_add(runtime).ok_or("runtime overflow")?.min(c.valid_until_ms);
@@ -177,9 +200,18 @@ impl Executor for Local{
 }
 pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,config:&Path,sha:&str)->Result<()>{
     let signals=Signals::register()?;
-    let c=read_config(config,sha)?;
+    let (c,_)=read_config(config,Some(sha))?;
     let t=now()?;if c.valid_until_ms<=t||c.valid_until_ms-t>86_400_000{return Err("approval must expire within 24h".into());}
     let root=Root::lock(root)?;
+    // Read-only preflight BEFORE creating session or modifying checkpoint.
+    // Revalidate after material verification and before Restore.
+    {
+        let mut conn=root.connect(false,true).await?;
+        let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+        let binding=inspect_binding(store,&scope,&c.job).await.map_err(error)?;
+        validate_binding(&c,&binding,t)?;
+        conn.close().await?;
+    }
     let result_root=Root::lock(results)?;
     let dir=directory(&c.runtime_dir)?;let msg=directory(messages)?;
     let roots=[&root.path,&result_root.path,&dir,&msg];
@@ -208,15 +240,19 @@ pub(super) async fn serve(root:&Path,scope:Scope,messages:&Path,results:&Path,co
     if notice.is_some(){super::desktop_notice::ensure_initialized(&root,&scope).await?;}
     let mut worker=Local{c,probe,server,model,dir,results:result_root.path.clone(),
         control:control.clone(),signal:Arc::clone(&signals.flag),step_at:0};
+    {
+        let mut conn=root.connect(false,true).await?;
+        let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+        let binding=inspect_binding(store,&scope,&grant.job).await.map_err(error)?;
+        validate_binding(&worker.c,&binding,now()?)?;
+        conn.close().await?;
+    }
+    if service_control::stop(control.as_deref(),&signals.flag)?!=Stop::None{return Ok(());}
     let mut conn=root.connect(false,false).await?;
     let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
     let mut q=DurableScheduler::restore(store,scope.clone(),now()?).await.map_err(error)?;
     let binding=q.dispatch_binding(&scope,&grant.job).map_err(error)?;
-    if binding.sha256!=grant.binding_sha256||grant.valid_until_ms>binding.expires_ms||
-        u64::from(worker.c.context)>binding.max_tokens||
-        (worker.c.startup_seconds+worker.c.generation_seconds+5)*1000>binding.max_runtime_ms{
-        return Err("approved configuration mismatch".into());
-    }
+    validate_binding(&worker.c,&binding,now()?)?;
     #[cfg(any(windows,target_os="linux"))]
     if let Some(sink)=notice.as_mut(){super::desktop_notice::drain(&root,&scope,sink,8).await?;}
     let mut runs=0u32;

@@ -12,9 +12,9 @@ ai-ipc = { path = "../../crates/ipc" }
 ai-domain = { path = "../../crates/domain" }
 ai-persistence = { path = "../../crates/persistence" }
 tokio.workspace = true
+ai-agent-core = { path = "../../crates/agent-core", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["scheduler-lab-notice-host", "scheduler-lab-calendar"] }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 sqlx = { workspace = true, optional = true }
 fs2.workspace = true
@@ -30,7 +30,8 @@ zeroize = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 
 [features]
-linux-scheduler-notice-lab = ["dep:ai-agent-core", "dep:ai-tool-broker", "dep:sqlx"]
+linux-scheduler-notice-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-notice-host", "ai-agent-core/scheduler-lab-calendar", "dep:ai-tool-broker", "dep:sqlx"]
+scheduler-local-service-lab = ["dep:ai-agent-core", "ai-agent-core/scheduler-lab-operator"]
 windows-cas-backup-lab = ["dep:ai-model-store", "dep:keyring", "dep:zeroize", "dep:getrandom"]
 linux-cas-backup-lab = ["dep:ai-model-store", "dep:keyring", "dep:zeroize", "dep:getrandom"]
 

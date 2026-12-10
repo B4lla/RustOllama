@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-105): host compartido scheduler-probe/ai-daemon lab-scheduler sin UI, revisión previa exacta de configuración y modelo. Dos pruebas escritas, no ejecutadas.
+- [ ] F16 producto: IPC autenticado, arranque de sesión, lifecycle, permisos y fencing físico, proveedores y persistencia de producto; no habilitar host automáticamente.
+
 - [x] F16 (ADR-104): exclusividad de journal por fuente para ambos consumidores actualizados, adopción explícita sin reset y fuente MSI per-user AUMID Windows. Dos pruebas escritas, no ejecutadas.
 - [ ] F16 producto: daemon/IPC y autoridad de producto, firma/packaging definitivo, exclusión de consumidores antiguos y validación física/compilación/lockfile.
 

@@ -2,7 +2,7 @@
 //! All local operations share scheduler/result locks with serve-local.
 use super::{Root,Result,Path,Scope,File,Read,directory,private_file,error,output};
 use super::local_dispatch::{ResultRecord,result_id};
-use ai_agent_core::scheduler::{State,durable::{recovery::{RecoverySession,Action,Attempt},sqlite::SqliteCheckpointStore}};
+use crate::scheduler::{State,durable::{recovery::{RecoverySession,Action,Attempt},sqlite::SqliteCheckpointStore}};
 use serde::Serialize;
 use sha2::{Sha256,Digest};
 use sqlx::Connection;
@@ -107,7 +107,7 @@ pub(super) async fn recover(root:&Path,scope:Scope,results:&Path,job:&str,due:u6
 #[cfg(test)]
 mod tests{
     use super::*;
-    use ai_agent_core::scheduler::Lease;
+    use crate::scheduler::Lease;
     #[test]
     fn result_requires_exact_attempt_revision_and_budget()->Result<()>{
         let a=Attempt{generation:3,lease:Lease{job:"j".into(),due_ms:10,attempt:1,worker:"local-probe".into()},

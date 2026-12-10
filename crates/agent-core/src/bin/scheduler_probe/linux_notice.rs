@@ -2,7 +2,7 @@
 //! No environment-supplied bus, remote connection, shell, or root execution.
 use super::{Result,PathBuf,File,Read,digest};
 use super::desktop_notice::message;
-use ai_agent_core::scheduler::durable::sqlite::{NoticeBatch,NoticeSink,SinkResult};
+use crate::scheduler::durable::sqlite::{NoticeBatch,NoticeSink,SinkResult};
 use serde::Deserialize;
 use sha2::{Sha256,Digest};
 use std::{fs,path::Path,os::unix::fs::{FileTypeExt,MetadataExt},process::Stdio,time::Duration};

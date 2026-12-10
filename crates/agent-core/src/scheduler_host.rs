@@ -1,0 +1,317 @@
+//! Explicit local F16 lab. No product DB, provider or authenticated IPC.
+//! Use disposable private directories and cooperating writers.
+#[path="bin/scheduler_probe/local_dispatch.rs"]
+mod local_dispatch;
+#[path="bin/scheduler_probe/service_control.rs"]
+mod service_control;
+#[path="bin/scheduler_probe/local_recovery.rs"]
+mod local_recovery;
+#[cfg(windows)]
+#[path="bin/scheduler_probe/windows_notice.rs"]
+mod windows_notice;
+#[cfg(target_os="linux")]
+#[path="bin/scheduler_probe/linux_notice.rs"]
+mod linux_notice;
+#[cfg(any(windows,target_os="linux"))]
+#[path="bin/scheduler_probe/desktop_notice.rs"]
+mod desktop_notice;
+use crate::scheduler::durable::{DurableScheduler,editor::{Edit,EditorSession},messages::{MessageStore,MAX_MESSAGE_BYTES,prompt_digest},sqlite::SqliteCheckpointStore};
+use ai_domain::{OwnerId,WorkspaceId,ProjectId,ConversationId};
+use ai_tool_broker::Scope;
+use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode,SqliteSynchronous}};
+use std::{fs::{self,File,OpenOptions},io::{Read,self},path::{Path,PathBuf,Component},time::Duration};
+
+const HELP:&str="Scheduler laboratory; explicit scope; local opt-in dispatch only
+scheduler-probe init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- NOW_MS PARALLEL --confirm-private
+scheduler-probe preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json
+scheduler-probe apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json GENERATION REVIEW_SHA --confirm-quiescent
+scheduler-probe message-digest ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- PROMPT.txt
+scheduler-probe message-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt
+scheduler-probe message-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- EDIT.json PROMPT.txt MESSAGE_DIR GENERATION REVIEW_SHA --confirm-private-message
+scheduler-probe message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA MESSAGE_DIR
+scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
+scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe serve-local ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-local
+scheduler-probe service-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR
+scheduler-probe service-request ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONTROL_DIR SESSION_SHA drain|cancel --confirm-stop
+scheduler-probe result-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS
+scheduler-probe result-export ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS RESULT_SHA NEW_FILE --confirm-export
+scheduler-probe recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel
+scheduler-probe recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- RESULT_DIR JOB DUE_MS quarantine|accept|fail|cancel REVIEW_SHA --confirm-worker-exited
+Windows/Linux desktop notifications (Windows registered RustOllama.Scheduler.Lab AUMID):
+scheduler-probe notice-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-private
+scheduler-probe notice-adopt ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-exclusive-source
+scheduler-probe notice-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
+scheduler-probe notice-drain ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- HELPER_SHA LIMIT --confirm-notify
+scheduler-probe notice-receipts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- THROUGH LIMIT
+scheduler-probe notice-resolve ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- REVIEW_SHA accepted|discard --confirm-exclusive
+scheduler-probe jobs ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER|- LIMIT
+scheduler-probe job ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
+scheduler-probe occurrences ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB AFTER_DUE|- LIMIT
+scheduler-probe history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- AFTER_GENERATION LIMIT
+scheduler-probe occurrence-history ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS AFTER_GENERATION LIMIT
+scheduler-probe attempts ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB DUE_MS
+EDIT.json is a bounded, private JSON enum: Register, Replace, Control, Advance or Extend.
+Register/Replace accept Job (prompt/policy/revision digests; model/account references) and optional CalendarDraft.
+Message material is plaintext in a separate existing private directory; no printing of text.\nNo provider call or product permission grant. Local serve claims only its approved job. Advance updates only laboratory clock.
+Apply requires operator confirmation that no external scheduler/worker is using this root.
+";
+type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
+fn n<T:std::str::FromStr>(a:&str)->Result<T>{a.parse().map_err(|_|"invalid number".into())}
+fn scope(a:&[String])->Result<Scope>{
+    let [o,w,p,c]=a else{return Err("invalid scope".into());};
+    Ok(Scope{owner:OwnerId::parse(o).map_err(|_|"invalid owner")?,
+        workspace:WorkspaceId::parse(w).map_err(|_|"invalid workspace")?,
+        project:if p=="-"{None}else{Some(ProjectId::parse(p).map_err(|_|"invalid project")?)},
+        conversation:if c=="-"{None}else{Some(ConversationId::parse(c).map_err(|_|"invalid conversation")?)}})
+}
+fn optional(a:&str)->Option<&str>{if a=="-"{None}else{Some(a)}}
+fn digest(a:&str)->Result<[u8;32]>{
+    if a.len()!=64||!a.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("invalid digest".into());}
+    let mut out=[0;32];for (i,b) in out.iter_mut().enumerate(){*b=u8::from_str_radix(&a[2*i..2*i+2],16)?;}Ok(out)
+}
+fn no_link(m:&fs::Metadata)->Result<()>{
+    if m.file_type().is_symlink(){return Err("unsafe path".into());}
+    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if m.file_attributes()&0x400!=0{return Err("reparse point".into());}}
+    Ok(())
+}
+fn directory(p:&Path)->Result<PathBuf>{
+    let p=std::path::absolute(p)?;
+    if p.components().any(|c|matches!(c,Component::ParentDir)){return Err("unsafe path".into());}
+    for a in p.ancestors(){let m=fs::symlink_metadata(a)?;no_link(&m)?;if !m.is_dir(){return Err("not directory".into());}}
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if fs::symlink_metadata(&p)?.permissions().mode()&0o077!=0{return Err("private directory required".into());}}
+    Ok(p.canonicalize()?)
+}
+fn private_file(p:&Path)->Result<fs::Metadata>{
+    let m=fs::symlink_metadata(p)?;no_link(&m)?;
+    if !m.is_file(){return Err("not file".into());}
+    #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if m.nlink()!=1||m.mode()&0o077!=0{return Err("private single-link file required".into());}}
+    Ok(m)
+}
+fn optional_file(p:&Path)->Result<()>{
+    match fs::symlink_metadata(p){Ok(_)=>{private_file(p)?;Ok(())},Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())}
+}
+fn read_edit(p:&Path)->Result<Edit>{
+    directory(p.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(p)?;const MAX:u64=128*1024;
+    if m.len()==0||m.len()>MAX{return Err("edit file size".into());}
+    let mut b=Vec::new();File::open(p)?.take(MAX+1).read_to_end(&mut b)?;
+    if b.len() as u64!=m.len()||b.len() as u64>MAX{return Err("edit changed".into());}
+    Ok(serde_json::from_slice(&b)?)
+}
+fn read_message(p:&Path)->Result<String>{
+    directory(p.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let m=private_file(p)?;
+    if m.len()==0||m.len()>MAX_MESSAGE_BYTES as u64{return Err("message size".into());}
+    let mut raw=Vec::new();File::open(p)?.take(MAX_MESSAGE_BYTES as u64+1).read_to_end(&mut raw)?;
+    if raw.len() as u64!=m.len(){return Err("message changed".into());}
+    let text=String::from_utf8(raw).map_err(|_|"invalid UTF-8 message")?;
+    prompt_digest(&text).map_err(error)?;Ok(text)
+}
+fn message_store(root:&Root,path:&Path)->Result<MessageStore>{
+    let p=directory(path)?;
+    if p.starts_with(&root.path)||root.path.starts_with(&p){return Err("separate message directory required".into());}
+    MessageStore::open(&p).map_err(error)
+}
+struct Root{path:PathBuf,_lease:File}
+impl Root{
+    fn lock(path:&Path)->Result<Self>{
+        let path=directory(path)?;
+        let p=path.join("scheduler-editor.lock");optional_file(&p)?;
+        let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+        let f=opts.open(&p)?;private_file(&p)?;
+        fs2::FileExt::try_lock_exclusive(&f)?;
+        Ok(Self{path,_lease:f})
+    }
+    async fn connect(&self,init:bool,read_only:bool)->Result<SqliteConnection>{
+        let db=self.path.join("scheduler.sqlite3");
+        for suffix in ["-wal","-shm","-journal"]{
+            let p=self.path.join(format!("scheduler.sqlite3{suffix}"));optional_file(&p)?;
+            if init&&p.exists(){return Err("unexpected SQLite sidecar".into());}
+        }
+        if init{
+            let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+            opts.open(&db)?.sync_all()?;
+        }
+        private_file(&db)?;
+        let mut opts=SqliteConnectOptions::new().filename(db).create_if_missing(false).read_only(read_only)
+            .foreign_keys(true).busy_timeout(Duration::from_secs(2));
+        if !read_only{opts=opts.journal_mode(SqliteJournalMode::Delete).synchronous(SqliteSynchronous::Full);}
+        Ok(SqliteConnection::connect_with(&opts).await?)
+    }
+}
+fn output<T:serde::Serialize>(x:&T)->Result<()>{println!("{}",serde_json::to_string_pretty(x)?);Ok(())}
+fn error(e:impl std::fmt::Debug)->Box<dyn std::error::Error>{format!("scheduler rejected: {e:?}").into()}
+/// Explicit opt-in local host entry; caller owns its runtime and process lifecycle.
+/// No product authorization, default service or IPC is activated here.
+pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>>{
+    if a.is_empty()||(a.len()==1&&a[0]=="--help"){print!("{HELP}");return Ok(());}
+    if a.len()<6{return Err(HELP.into());}
+    let scope=scope(&a[2..6])?;
+    let cmd=a[0].as_str();let tail=&a[6..];
+    // Validate shape, confirmations, and all external input before DB effects.
+    match (cmd,tail){
+        ("init",[now,parallel,c]) if c=="--confirm-private"=>{
+            let now=n(now)?;let parallel=n::<usize>(parallel)?;
+            if !(1..=16).contains(&parallel){return Err("parallel limit".into());}
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(true,false).await?;
+            let store=SqliteCheckpointStore::install(&mut conn).await.map_err(error)?;
+            let q=DurableScheduler::initialize(store,scope,now,parallel).await.map_err(error)?;
+            output(&serde_json::json!({"generation":q.generation().map_err(error)?,"dispatch":false}))?;
+            drop(q);conn.close().await?;
+        },
+        ("preview",[edit])=>{
+            let edit=read_edit(Path::new(edit))?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope).await.map_err(error)?;
+            output(&q.preview(&edit).map_err(error)?)?;drop(q);conn.close().await?;
+        },
+        ("apply",[edit,g,h,c]) if c=="--confirm-quiescent"=>{
+            let edit=read_edit(Path::new(edit))?;let generation=n(g)?;digest(h)?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,false).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let mut q=EditorSession::open(store,scope).await.map_err(error)?;
+            output(&q.apply(&edit,generation,h,true).await.map_err(error)?)?;drop(q);conn.close().await?;
+        },
+        ("message-digest",[prompt])=>{
+            let text=read_message(Path::new(prompt))?;
+            output(&serde_json::json!({"prompt":prompt_digest(&text).map_err(error)?,"bytes":text.len()}))?;
+        },
+        ("message-preview",[edit,prompt])=>{
+            let edit=read_edit(Path::new(edit))?;let text=read_message(Path::new(prompt))?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope).await.map_err(error)?;
+            let (review,message)=q.preview_message(&edit,&text).map_err(error)?;
+            output(&serde_json::json!({"review":review,"message":message}))?;drop(q);conn.close().await?;
+        },
+        ("message-apply",[edit,prompt,messages,g,h,c]) if c=="--confirm-private-message"=>{
+            let edit=read_edit(Path::new(edit))?;let text=read_message(Path::new(prompt))?;let generation=n(g)?;digest(h)?;
+            let root=Root::lock(Path::new(&a[1]))?;let messages=message_store(&root,Path::new(messages))?;
+            let mut conn=root.connect(false,false).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let mut q=EditorSession::open(store,scope).await.map_err(error)?;
+            let (review,message)=q.apply_message(&edit,&text,&messages,generation,h,true).await.map_err(error)?;
+            output(&serde_json::json!({"review":review,"message":message}))?;drop(q);conn.close().await?;
+        },
+        ("message-verify",[id,rev,messages])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;
+            let messages=message_store(&root,Path::new(messages))?;
+            let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let job=s.revision(&scope,id,rev).await.map_err(error)?.ok_or("job revision missing")?;
+            output(&messages.verify(&scope,&job).map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("dispatch-review",[id,rev])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let job=s.revision(&scope,id,rev).await.map_err(error)?.ok_or("job missing")?;
+            output(&crate::scheduler::durable::dispatch::job_binding(&scope,&job).map_err(error)?)?;
+            drop(s);conn.close().await?;
+        },
+        ("config-review",[config])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("serve-local",[messages,results,config,sha,c]) if c=="--confirm-local"=>{
+            digest(sha)?;
+            local_dispatch::serve(Path::new(&a[1]),scope,Path::new(messages),Path::new(results),Path::new(config),sha).await?;
+        },
+        ("service-status",[control])=>{
+            service_control::status(Path::new(&a[1]),Path::new(control),&scope)?;
+        },
+        ("service-request",[control,sha,mode,confirm]) if confirm=="--confirm-stop"=>{
+            service_control::request(Path::new(&a[1]),Path::new(control),&scope,sha,mode)?;
+        },
+        ("result-status",[results,job,due])=>{
+            local_recovery::status(Path::new(&a[1]),scope,Path::new(results),job,n(due)?).await?;
+        },
+        ("result-export",[results,job,due,sha,destination,c]) if c=="--confirm-export"=>{
+            digest(sha)?;
+            local_recovery::export(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,sha,Path::new(destination)).await?;
+        },
+        ("recovery-preview",[results,job,due,action])=>{
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,None).await?;
+        },
+        ("recovery-apply",[results,job,due,action,sha,c]) if c=="--confirm-worker-exited"=>{
+            digest(sha)?;
+            local_recovery::recover(Path::new(&a[1]),scope,Path::new(results),job,n(due)?,action,Some(sha)).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-init",[confirm]) if confirm=="--confirm-private"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::init(&root,&scope).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-adopt",[confirm]) if confirm=="--confirm-exclusive-source"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::adopt(&root,&scope).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-status",[])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::status(&root,&scope).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-drain",[sha,limit,confirm]) if confirm=="--confirm-notify"=>{
+            digest(sha)?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            #[cfg(windows)]
+            let mut sink=windows_notice::WindowsSink::prepare(sha)?;
+            #[cfg(target_os="linux")]
+            let mut sink=linux_notice::LinuxSink::prepare(sha)?;
+            desktop_notice::drain(&root,&scope,&mut sink,limit).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-resolve",[sha,resolution,confirm]) if confirm=="--confirm-exclusive"=>{
+            digest(sha)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::resolve(&root,&scope,sha,resolution).await?;
+        },
+        #[cfg(any(windows,target_os="linux"))]
+        ("notice-receipts",[after,through,limit])=>{
+            let after=optional(after).map(n::<u64>).transpose()?;let through=n(through)?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;
+            desktop_notice::receipts(&root,&scope,after,through,limit).await?;
+        },
+        ("jobs",[after,limit])=>{
+            let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.jobs(&scope,optional(after),limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("job",[id,rev])=>{
+            let rev=digest(rev)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.revision(&scope,id,rev).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("occurrences",[id,after,limit])=>{
+            let after=optional(after).map(n::<u64>).transpose()?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.occurrences(&scope,id,after,limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("history",[after,limit])=>{
+            let after=n(after)?;let limit=n(limit)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.history(&scope,after,limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("occurrence-history",[id,due,after,limit])=>{
+            let due=n(due)?;let after=n(after)?;let limit=n(limit)?;
+            let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.occurrence_history(&scope,id,due,after,limit).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        ("attempts",[id,due])=>{
+            let due=n(due)?;let root=Root::lock(Path::new(&a[1]))?;let mut conn=root.connect(false,true).await?;
+            let mut s=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            output(&s.attempts(&scope,id,due).await.map_err(error)?)?;drop(s);conn.close().await?;
+        },
+        _=>return Err(HELP.into()),
+    }
+    Ok(())
+}

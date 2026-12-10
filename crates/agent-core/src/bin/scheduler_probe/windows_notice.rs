@@ -3,7 +3,7 @@
 //! a trusted current-user shortcut and verified private Windows ACLs.
 use super::{Result,PathBuf,File,Read,private_file,directory,digest};
 use super::desktop_notice::message;
-use ai_agent_core::scheduler::durable::sqlite::{NoticeBatch,NoticeSink,SinkResult};
+use crate::scheduler::durable::sqlite::{NoticeBatch,NoticeSink,SinkResult};
 use serde::Deserialize;
 use sha2::{Sha256,Digest};
 use std::{process::Stdio,time::Duration};

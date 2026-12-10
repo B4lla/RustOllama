@@ -1,6 +1,6 @@
 //! Explicit local, serial, model-only dispatcher. No provider, external tools,
 //! implicit authorization, live conversation context or physical fence proof.
-use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire,Operation,messages::{MessageStore,ResolvedMessage,MessageError}};
+use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire,Operation,decode,messages::{MessageStore,ResolvedMessage,MessageError}};
 use crate::scheduler::{Authorization,Context,Error,Job,Lease,Outcome,State,Target};
 use ai_tool_broker::Scope;
 use sha2::{Digest,Sha256};
@@ -12,14 +12,23 @@ impl From<DurableError> for DispatchError{fn from(e:DurableError)->Self{Self::Sc
 impl From<MessageError> for DispatchError{fn from(e:MessageError)->Self{Self::Message(e)}}
 pub type Result<T>=std::result::Result<T,DispatchError>;
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
-pub struct JobBinding{pub sha256:String,pub job:String,pub max_tokens:u64,pub max_runtime_ms:u64,pub expires_ms:u64}
+pub struct JobBinding{pub sha256:String,pub job:String,pub model:String,pub max_tokens:u64,pub max_runtime_ms:u64,pub expires_ms:u64}
 pub fn job_binding(scope:&Scope,j:&Job)->Result<JobBinding>{
     // Standalone text only: never silently ignore conversation/snapshot data.
     if scope.conversation.is_some()||!matches!(j.context,Context::Live)||j.cost.is_some()||
         !matches!(j.target,Target::Local{..}){return Err(DispatchError::Denied);}
+    let Target::Local{model}=&j.target else{return Err(DispatchError::Denied);};
     let raw=serde_json::to_vec(&("rustollama-local-dispatch-v1",ScopeWire::from(scope),j)).map_err(|_|DispatchError::Invalid)?;
-    Ok(JobBinding{sha256:format!("{:x}",Sha256::digest(raw)),job:j.id.clone(),max_tokens:j.max_tokens,
+    Ok(JobBinding{sha256:format!("{:x}",Sha256::digest(raw)),job:j.id.clone(),model:model.clone(),max_tokens:j.max_tokens,
         max_runtime_ms:j.max_runtime_ms,expires_ms:j.expires_ms})
+}
+/// Read-only checkpoint review; no recovery, generation bump or lease claim.
+pub async fn inspect_binding<S:CheckpointStore>(mut store:S,scope:&Scope,id:&str)->Result<JobBinding>{
+    let bytes=store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
+    let (state,_)=decode(scope,&bytes)?;
+    if state.shared.is_some()||state.jobs.values().any(|e|e.control.is_some()){return Err(DispatchError::Denied);}
+    let e=state.jobs.get(id).ok_or(DispatchError::Denied)?;
+    job_binding(scope,&e.job)
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Grant{pub job:String,pub binding_sha256:String,pub valid_until_ms:u64,pub worker:String}

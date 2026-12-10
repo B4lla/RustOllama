@@ -1,10 +1,10 @@
 //! One fixed journal and cooperative scheduler-root lock for Windows/Linux.
 //! No product database, physical source authentication or guarantee of display.
 use super::{Root,Result,Scope,PathBuf,private_file,optional_file,error,output};
-use ai_agent_core::scheduler::{presentation::Notice,durable::sqlite::{DeliveryJournal,DeliveryResolution,DrainStop,NoticeBatch,NoticeSink,SqliteCheckpointStore,MAX_DRAIN_STEPS}};
+use crate::scheduler::{presentation::Notice,durable::sqlite::{DeliveryJournal,DeliveryResolution,DrainStop,NoticeBatch,NoticeSink,SqliteCheckpointStore,MAX_DRAIN_STEPS}};
 use sqlx::{Connection,SqliteConnection,sqlite::{SqliteConnectOptions,SqliteJournalMode,SqliteSynchronous}};
 use std::{fs::OpenOptions,time::Duration};
-use ai_agent_core::scheduler::durable::sqlite::notice_source::{SourceLease,Mode};
+use crate::scheduler::durable::sqlite::notice_source::{SourceLease,Mode};
 const NAME:&str="scheduler-notice.sqlite3";
 pub(super) fn message(batch:&NoticeBatch)->Option<String>{
     if batch.records.is_empty()||batch.records.len()>96||batch.scanned_through>batch.through_generation{return None;}
@@ -130,7 +130,7 @@ pub(super) async fn receipts(root:&Root,scope:&Scope,after:Option<u64>,through:u
 #[cfg(test)]
 mod tests{
     use super::*;
-    use ai_agent_core::scheduler::durable::sqlite::NoticeCount;
+    use crate::scheduler::durable::sqlite::NoticeCount;
     #[test]
     fn generic_batch_bounds_and_aggregation(){
         let mut b=NoticeBatch{through_generation:3,scanned_through:3,records:vec![

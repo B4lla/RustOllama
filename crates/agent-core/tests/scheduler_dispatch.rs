@@ -73,3 +73,19 @@ async fn cancelled_child_keeps_unknown_lease_and_no_replay(){
     assert!(q.dispatch_step(&s,&g,&m,&mut f,11).await.is_err());
     assert_eq!(f.calls,1);
 }
+
+#[tokio::test]
+async fn read_only_binding_does_not_restore_or_advance_checkpoint(){
+    use ai_agent_core::scheduler::durable::dispatch::inspect_binding;
+    let s=scope();let j=job();
+    let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+    let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+    q.register(&s,j.clone()).await.unwrap();
+    let before=q.generation().unwrap();drop(q);
+    let b=inspect_binding(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,"j").await.unwrap();
+    assert_eq!(b.model,"fixture");assert_eq!(b.sha256,job_binding(&s,&j).unwrap().sha256);
+    let mut other=s.clone();other.workspace=WorkspaceId::parse("other").unwrap();
+    assert!(inspect_binding(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&other,"j").await.is_err());
+    let mut store=SqliteCheckpointStore::open(&mut conn).await.unwrap();
+    assert_eq!(store.history(&s,0,64).await.unwrap().records.last().unwrap().generation,before);
+}
