@@ -15,13 +15,13 @@ pub enum Error { Invalid, Limit, Encoding, NonCanonical, Integrity, Scope, Autho
 struct Envelope<T> { version: u16, kind: String, body: T }
 
 pub fn hash(bytes: &[u8]) -> Digest { Sha256::digest(bytes).into() }
-fn encode<T: Serialize>(kind: &str, body: &T, max: usize) -> Result<Vec<u8>, Error> {
+pub(super) fn encode<T: Serialize>(kind: &str, body: &T, max: usize) -> Result<Vec<u8>, Error> {
     let bytes = serde_json::to_vec(&Envelope { version: VERSION, kind: kind.into(), body })
         .map_err(|_| Error::Encoding)?;
     if bytes.len() > max { return Err(Error::Limit); }
     Ok(bytes)
 }
-fn decode<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8], max: usize)
+pub(super) fn decode<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8], max: usize)
     -> Result<T, Error> {
     if bytes.is_empty() || bytes.len() > max { return Err(Error::Limit); }
     let e: Envelope<T> = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;

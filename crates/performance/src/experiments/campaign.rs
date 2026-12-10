@@ -414,3 +414,6 @@ pub mod sqlite;
 /// Durable backend coordinator over the existing F21 ledger and SQLx journal.
 #[cfg(feature = "sqlite-experiments")]
 pub mod backend;
+
+/// Scoped node provenance and artifact verification over trusted host sources.
+pub mod provenance;

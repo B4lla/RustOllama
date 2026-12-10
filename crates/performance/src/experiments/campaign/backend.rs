@@ -82,6 +82,24 @@ struct Held {
     setting: super::integration::Setting,
     expires_at: u64,
 }
+/// Single-use dispatch intent, returned only after durable commit. It is not
+/// Clone and cannot be reconstructed from journal data after restart.
+#[derive(Debug,PartialEq,Eq)]
+pub struct LaunchPermit {
+    attempt:Digest, launch:Digest, reservation:Reservation, expires_at:u64,
+}
+impl LaunchPermit {
+    pub fn attempt(&self)->Digest{self.attempt}
+    pub fn launch(&self)->Digest{self.launch}
+    pub fn reservation(&self)->Reservation{self.reservation}
+    pub fn expires_at(&self)->u64{self.expires_at}
+}
+/// Separate trusted supervisor boundary: verifies launch intent and the
+/// actual runtime execution acknowledgement against the physical lease.
+pub trait LaunchAuthority {
+    fn authorize_launch(&mut self,attempt:Digest,launch:Digest,reservation:Reservation,current:Manifest)->bool;
+    fn confirm_started(&mut self,attempt:Digest,launch:Digest,execution:Digest,reservation:Reservation)->bool;
+}
 pub struct Coordinator {
     journal: sqlite::Journal,
     boot: Digest,
@@ -160,6 +178,54 @@ impl Coordinator {
             }
             Err(e)=>Err(Error::Journal(e)),
         }
+    }
+    /// Persist a unique dispatch intent immediately before the host starts a
+    /// runtime. Recheck flags, support, global recovery and exact admission.
+    /// The host must consume the permit once, before expiry; after crash or
+    /// ambiguity it must reconcile, never replay the durable intent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_launch(&mut self,permit:registry::Admission,launch:Digest,
+        current:Manifest,catalog:&Catalog,settings:&Settings,authority:&mut impl Authority,
+        supervisor:&mut impl LaunchAuthority,now:u64,max_age:u64)->Result<LaunchPermit,Error>{
+        if self.uncertain||self.unresolved()?||!authority.global_ready(self.boot,self.pool_snapshot){
+            return Err(Error::RecoveryRequired);
+        }
+        if !super::present(launch)||now>=permit.expires_at(){return Err(Error::Expired);}
+        let id=permit.attempt();
+        let h=self.held.get(&id).copied().ok_or(Error::Missing)?;
+        let e=self.entries()?.iter().find(|e|e.attempt==id).ok_or(Error::Missing)?;
+        let b=e.decision.binding().ok_or(Error::Drift)?;
+        if e.state!=State::Admitted||e.launch.is_some(){return Err(Error::Busy);}
+        if current!=b.manifest||permit.key()!=current.key||e.approval!=Some(permit.approval())
+            ||e.scheduler_receipt!=Some(permit.scheduler_receipt())||e.reservation!=Some(h.reservation)
+            ||catalog.capability(current.key)!=Some(b.support)||settings.setting(current.key)!=Some(h.setting)
+            ||catalog.revision()!=h.reservation.catalog_revision||settings.revision()!=h.reservation.settings_revision{
+            return Err(Error::Drift);
+        }
+        if settings.effective(current.key,catalog,now,max_age)!=Mode::ReviewedUse{return Err(Error::Disabled);}
+        if !supervisor.authorize_launch(id,launch,h.reservation,current){return Err(Error::Unauthorized);}
+        self.uncertain=true;
+        self.journal.prepare_launch(id,h.reservation,launch,now).await.map_err(Error::Journal)?;
+        self.uncertain=false;
+        Ok(LaunchPermit{attempt:id,launch,reservation:h.reservation,expires_at:permit.expires_at()})
+    }
+    /// Called only after the external physical start. Consumes the permit;
+    /// uncertain acknowledgements leave the reservation fenced.
+    pub async fn confirm_started(&mut self,permit:LaunchPermit,execution:Digest,
+        supervisor:&mut impl LaunchAuthority)->Result<(),Error>{
+        self.entries()?;
+        let e=self.entries()?.iter().find(|e|e.attempt==permit.attempt).ok_or(Error::Missing)?;
+        if e.state!=State::Admitted||e.launch!=Some(permit.launch)||e.reservation!=Some(permit.reservation){
+            return Err(Error::Drift);
+        }
+        if !super::present(execution)||!supervisor.confirm_started(permit.attempt,permit.launch,execution,permit.reservation){
+            // A physical effect may already exist. Fence all further admissions.
+            self.uncertain=true;
+            return Err(Error::Unauthorized);
+        }
+        self.uncertain=true;
+        self.journal.confirm_started(permit.attempt,permit.launch,execution).await.map_err(Error::Journal)?;
+        self.uncertain=false;Ok(())
     }
     /// Determine which admitted jobs must stop after flag/support/TTL changes.
     /// No runtime stop is implied; the host sends the actual stop request.

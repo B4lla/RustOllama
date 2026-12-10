@@ -136,6 +136,12 @@ impl Journal {
         self.scoped(current)?;
         self.apply(|r|r.admit_reserved(review,current,support,scheduler_receipt,reservation,now)).await
     }
+    pub(super) async fn prepare_launch(&mut self,id:Digest,reservation:registry::Reservation,launch:Digest,at:u64)->Result<(),Error>{
+        self.apply(|r|r.prepare_launch(id,reservation,launch,at)).await
+    }
+    pub(super) async fn confirm_started(&mut self,id:Digest,launch:Digest,execution:Digest)->Result<(),Error>{
+        self.apply(|r|r.confirm_started(id,launch,execution)).await
+    }
     pub async fn reject(&mut self,id:Digest,reason:registry::DiscardReason,evidence:Digest)->Result<(),Error>{
         self.apply(|r|r.reject(id,reason,evidence)).await
     }

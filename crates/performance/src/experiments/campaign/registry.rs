@@ -81,6 +81,8 @@ pub enum Action {
     Register { attempt: Digest, decision: Decision },
     Admit { review: Review, scheduler_receipt: Digest, at: u64 },
     AdmitReserved { review: Review, scheduler_receipt: Digest, reservation: Reservation, at: u64 },
+    Launch { attempt: Digest, reservation: Reservation, launch: Digest, at: u64 },
+    Started { attempt: Digest, launch: Digest, execution: Digest },
     Reject { attempt: Digest, reason: DiscardReason, evidence: Digest },
     Stop { attempt: Digest },
     Lost { attempt: Digest },
@@ -100,6 +102,10 @@ pub struct Entry {
     pub approval: Option<Digest>,
     pub scheduler_receipt: Option<Digest>,
     pub reservation: Option<Reservation>,
+    pub admitted_at: Option<u64>,
+    pub admission_expires_at: Option<u64>,
+    pub launch: Option<Digest>,
+    pub execution: Option<Digest>,
     pub rejection: Option<(DiscardReason, Digest)>,
     pub cleanup: Option<Digest>,
 }
@@ -141,7 +147,7 @@ impl Projection {
                 if self.entries.len() >= MAX_ATTEMPTS { return Err(Error::Full); }
                 if self.entries.iter().any(|e| e.attempt == attempt) { return Err(Error::Duplicate); }
                 let state = if decision.binding().is_some() { State::AwaitingReview } else { State::Rejected };
-                self.entries.push(Entry { attempt, decision, state, approval: None, scheduler_receipt: None, reservation: None,
+                self.entries.push(Entry { attempt, decision, state, approval: None, scheduler_receipt: None, reservation: None, admitted_at: None, admission_expires_at: None, launch: None, execution: None,
                     rejection: match decision {
                         Decision::Discarded { reason, evidence, .. } => Some((reason, evidence)),
                         _ => None,
@@ -180,7 +186,30 @@ impl Projection {
                 self.entries[idx].approval = Some(review.approval);
                 self.entries[idx].scheduler_receipt = Some(scheduler_receipt);
                 self.entries[idx].reservation = reservation;
+                self.entries[idx].admitted_at = Some(at);
+                self.entries[idx].admission_expires_at = Some(b.valid_until.min(review.expires_at));
                 self.entries[idx].state = State::Admitted;
+            }
+            Action::Launch { attempt, reservation, launch, at } => {
+                if !super::present(launch)||self.entries.iter().any(|e|e.launch==Some(launch)){
+                    return Err(Error::Duplicate);
+                }
+                let e=self.entry_mut(attempt)?;
+                if e.state!=State::Admitted||e.launch.is_some(){return Err(Error::WrongState);}
+                if e.reservation!=Some(reservation){return Err(Error::Drift);}
+                if e.admitted_at.is_none_or(|t|at<t)||e.admission_expires_at.is_none_or(|t|at>=t){
+                    return Err(Error::Expired);
+                }
+                e.launch=Some(launch);
+            }
+            Action::Started { attempt, launch, execution } => {
+                if !super::present(execution)||self.entries.iter().any(|e|e.execution==Some(execution)){
+                    return Err(Error::Duplicate);
+                }
+                let e=self.entry_mut(attempt)?;
+                if e.state!=State::Admitted||e.execution.is_some(){return Err(Error::WrongState);}
+                if e.launch!=Some(launch){return Err(Error::Drift);}
+                e.execution=Some(execution);
             }
             Action::Reject { attempt, reason, evidence } => {
                 let e = self.entry_mut(attempt)?;
@@ -331,6 +360,14 @@ impl<S: Store> Registry<S> {
         cleanup_confirmed: bool) -> Result<(), Error> {
         if !cleanup_confirmed { return Err(Error::Invalid); }
         self.commit(Action::Rollback { attempt, stable_config, cleanup })
+    }
+    #[cfg(feature = "sqlite-experiments")]
+    pub(super) fn prepare_launch(&mut self, attempt:Digest,reservation:Reservation,launch:Digest,at:u64)->Result<(),Error>{
+        self.commit(Action::Launch{attempt,reservation,launch,at})
+    }
+    #[cfg(feature = "sqlite-experiments")]
+    pub(super) fn confirm_started(&mut self,attempt:Digest,launch:Digest,execution:Digest)->Result<(),Error>{
+        self.commit(Action::Started{attempt,launch,execution})
     }
     #[cfg(feature = "sqlite-experiments")]
     pub(super) fn store_mut(&mut self) -> &mut S { &mut self.store }

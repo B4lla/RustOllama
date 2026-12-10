@@ -712,4 +712,137 @@ mod backend_tests {
         assert_eq!(b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await,Err(be::Error::Drift));
         assert_eq!(l.available(1),Ok(80));Ok(())
     }
+
+    struct Supervisor(bool);
+    impl be::LaunchAuthority for Supervisor {
+        fn authorize_launch(&mut self,_:Digest,_:Digest,_:r::Reservation,_:Manifest)->bool{self.0}
+        fn confirm_started(&mut self,_:Digest,_:Digest,_:Digest,_:r::Reservation)->bool{self.0}
+    }
+    #[tokio::test]
+    async fn dispatch_intent_is_durable_and_not_replayed_after_restart()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let plan=reservation_plan();let a=authorization(m,&plan)?;
+        let mut authority=Authority{ready:true,allow:true};let mut supervisor=Supervisor(true);
+        let admission=b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await.map_err(|e|format!("{e:?}"))?;
+        let permit=b.prepare_launch(admission,d(86),m,&c,&s,&mut authority,&mut supervisor,101,20)
+            .await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].launch,Some(d(86)));
+        b.confirm_started(permit,d(87),&mut supervisor).await.map_err(|e|format!("{e:?}"))?;
+        drop(b);
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let e=j.entries().map_err(|e|format!("{e:?}"))?[0];
+        assert_eq!(e.state,State::Unknown);assert_eq!(e.launch,Some(d(86)));assert_eq!(e.execution,Some(d(87)));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn revoked_dispatch_is_denied_before_intent()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;let mut s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let plan=reservation_plan();let a=authorization(m,&plan)?;
+        let mut authority=Authority{ready:true,allow:true};let mut supervisor=Supervisor(true);
+        let admission=b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await.map_err(|e|format!("{e:?}"))?;
+        s.update(1,i::Setting{key:m.key,mode:i::Mode::Off,catalog_revision:1,review:d(88),expires_at:120},
+            &c,100,20).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(b.prepare_launch(admission,d(86),m,&c,&s,&mut authority,&mut supervisor,101,20).await,Err(be::Error::Drift));
+        assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].launch,None);
+        assert_eq!(l.available(1),Ok(30));Ok(())
+    }
+}
+
+use ai_performance::experiments::campaign::provenance as prov;
+use std::collections::BTreeMap as ProofMap;
+struct ProofSource {
+    blobs:ProofMap<Digest,Vec<u8>>,
+    claims:ProofMap<Digest,prov::Attestation>,
+    peer:prov::Peer,
+    deny:bool,
+}
+impl prov::Source for ProofSource {
+    fn expected_peers(&mut self,_:prov::Context,_:w::Step)->Option<Vec<prov::Peer>>{Some(vec![self.peer])}
+    fn authenticated(&mut self,_:Digest,id:Digest)->Option<prov::Attestation>{self.claims.get(&id).copied()}
+    fn read_scoped(&mut self,_:Digest,id:Digest,max:usize)->Option<Vec<u8>>{
+        self.blobs.get(&id).filter(|v|v.len()<=max).cloned()
+    }
+    fn validate_artifact(&mut self,_:prov::Artifact,_:prov::Context,_:Digest,_:&[u8])->bool{!self.deny}
+}
+fn proof_blob(s:&mut ProofSource,label:&str)->Digest{
+    let bytes=label.as_bytes().to_vec();let id=cod::hash(&bytes);s.blobs.insert(id,bytes);id
+}
+fn proof_fixture()->Result<(ProofSource,col::Bundle,Vec<col::Raw>,Digest),String>{
+    let m=manifest(Goal::Capacity);let (_,mut raw)=completed(m)?;
+    let mut s=ProofSource{blobs:ProofMap::new(),claims:ProofMap::new(),peer:prov::Peer{
+        node:d(200),epoch:1,spki:d(201),channel:d(202)},deny:false};
+    let mut b=bundle(m);
+    b.support.upstream=proof_blob(&mut s,"upstream");b.support.physical=proof_blob(&mut s,"physical");
+    b.manifest.f21_gate=proof_blob(&mut s,"f21");b.manifest.f23_gate=proof_blob(&mut s,"f23");
+    b.manifest.methodology=proof_blob(&mut s,"method");b.manifest.quality_corpus=proof_blob(&mut s,"corpus");
+    b.candidate_aggregate=proof_blob(&mut s,"aggregate");
+    for r in &mut raw{
+        let n=r.receipt.step.sequence;
+        r.receipt.trace=proof_blob(&mut s,&format!("trace-{n}"));
+        r.counter_scope=proof_blob(&mut s,&format!("counter-{n}"));
+        r.placement_evidence=proof_blob(&mut s,&format!("placement-{n}"));
+        r.quality_evidence=proof_blob(&mut s,&format!("quality-{n}"));
+        if r.strategy_evidence.is_some(){r.strategy_evidence=Some(proof_blob(&mut s,&format!("strategy-{n}")));}
+    }
+    let (b,_)=cod::seal_bundle(b,&raw).map_err(|e|format!("{e:?}"))?;
+    let mut claims=Vec::new();
+    for r in &raw{
+        let id=d(210+r.receipt.step.sequence as u8);
+        let a=prov::Attestation{scope:b.manifest.key.scope,campaign:b.campaign,root:b.evidence,clock:d(203),
+            peer:s.peer,step:r.receipt.step,raw_digest:prov::raw_digest(r).map_err(|e|format!("{e:?}"))?,
+            trace:r.receipt.trace,received_at:100,receipt:id};
+        s.claims.insert(id,a);claims.push(prov::ClaimRef{sequence:r.receipt.step.sequence,peer:s.peer,receipt:id});
+    }
+    let doc=prov::Document{scope:b.manifest.key.scope,campaign:b.campaign,root:b.evidence,clock:d(203),claims};
+    let bytes=prov::encode(&doc).map_err(|e|format!("{e:?}"))?;
+    let id=cod::hash(&bytes);s.blobs.insert(id,bytes);Ok((s,b,raw,id))
+}
+#[test]
+fn provenance_requires_exact_authenticated_peers_and_scoped_bytes()->Result<(),String>{
+    let (s,b,raw,id)=proof_fixture()?;
+    let mut v=prov::Verifier::new(s,d(203),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Ok(()));
+    let mut s=v.into_source();s.peer.epoch+=1;
+    let mut v=prov::Verifier::new(s,d(203),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Err(prov::Error::Drift));
+    Ok(())
+}
+#[test]
+fn provenance_rejects_modified_raw_and_revoked_attestation()->Result<(),String>{
+    let (s,b,mut raw,id)=proof_fixture()?;
+    let mut v=prov::Verifier::new(s,d(203),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    raw[0].peak_ram_bytes+=1;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Err(prov::Error::Drift));
+    raw[0].peak_ram_bytes-=1;
+    let mut s=v.into_source();s.claims.remove(&d(211));
+    let mut v=prov::Verifier::new(s,d(203),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Err(prov::Error::Unauthorized));
+    Ok(())
+}
+#[test]
+fn provenance_rejects_corruption_and_semantic_denial()->Result<(),String>{
+    let (mut s,b,raw,id)=proof_fixture()?;
+    s.blobs.insert(b.support.upstream,b"corrupt".to_vec());
+    let mut v=prov::Verifier::new(s,d(203),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Err(prov::Error::Integrity));
+    let (mut s,b,raw,id)=proof_fixture()?;s.deny=true;
+    let mut v=prov::Verifier::new(s,d(203),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Err(prov::Error::Unauthorized));
+    Ok(())
+}
+#[test]
+fn provenance_rejects_other_boot_and_bounded_reads()->Result<(),String>{
+    let (s,b,raw,id)=proof_fixture()?;
+    let mut v=prov::Verifier::new(s,d(204),100,20,prov::MAX_TOTAL_BYTES).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw),Err(prov::Error::Drift));
+    let s=v.into_source();
+    let mut v=prov::Verifier::new(s,d(203),100,20,1).map_err(|e|format!("{e:?}"))?;
+    assert!(v.verify(b.manifest.key.scope,b.evidence,id,&b,&raw).is_err());
+    Ok(())
 }
