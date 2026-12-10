@@ -22,3 +22,7 @@ Siete pruebas nuevas escritas, no ejecutadas; no se añade dependencia externa e
 ## F09 documentos y fragmentación
 
 Diez pruebas nuevas escritas, no ejecutadas; dos dependencias opcionales internas, adaptador externo pdftotext candidato no instalado. No existe sandbox ni extracción verificada. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+## F09 selección e invalidación
+
+Cinco pruebas nuevas escritas, no ejecutadas; sin dependencias nuevas. Ver `docs/evidence/f09-attachment-selection/closure.md`. Revocación en memoria no equivale a autorización autenticada, borrado durable ni watcher real.

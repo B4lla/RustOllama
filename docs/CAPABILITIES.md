@@ -60,7 +60,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Compactación de proveedor | No integrada; política no ejecuta acciones de terceros | N/D |
 | Git status/diff metadata | Parser offline escrito (staged/unstaged, renames, tracking, conflictos, binarios) | 9 capturas Git 2.47.3 verificadas independientemente; Rust no ejecutado |
 | Git ejecución / worktrees / hunks / PR | No integrado; no mutaciones | N/D |
-| Recuperación de texto local | Ingesta streaming UTF8/UTF16 con BOM, lineage, preview, fragmentación UTF-8, índice puro y BM25 candidato por grants/carpeta | Siete pruebas nuevas escritas, sin ejecución; sin FTS5, tokens ni integración durable |
+| Recuperación de texto local | Ingesta streaming UTF8/UTF16 con BOM, lineage, preview, fragmentación UTF-8, selección archivo/carpeta/líneas, invalidación atómica en memoria y BM25 candidato por grants/carpeta | Siete pruebas nuevas escritas, sin ejecución; sin FTS5, tokens ni integración durable |
 | Adjuntos, MIME, PDF, vision, OCR y retrieval híbrido | Imágenes locales PNG/JPEG/WebP, miniatura y routing; derivado PDF por página, adaptador manual candidato, OCR/caption como salida importada; híbrido pendiente | 17 pruebas de imágenes/documentos escritas, no ejecutadas; sin sandbox, autorización efectiva, extracción probada ni inferencia |
 | Skills / toolset lazy | Catálogos puros, selección exacta por scope, revisión/hash y gate de exposición, TTL tools | 14 tests escritos; fixture independiente; Rust no ejecutado |
 | Agent Skills YAML/Studio, AGENTS.md, comandos y MCP runtime | No integrado; no parsing, transporte ni efectos | N/D |

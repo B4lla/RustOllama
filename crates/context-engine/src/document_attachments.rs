@@ -141,6 +141,27 @@ impl Document {
         if part.text.len() > max_bytes { return Err(Error::Capacity); }
         Ok(&part.text)
     }
+    /// Metadata-only inventory for the trusted host to maintain original to
+    /// derivative grant lineage. No payload and no automatic export.
+    pub fn derivatives(&self, grant: &Grant<'_>) -> Result<Vec<Derivative>,Error> {
+        self.source(grant)?;
+        Ok(self.parts.values().map(|p| p.metadata.clone()).collect())
+    }
+    /// Invalidate all explicitly supplied, currently indexed derivatives of
+    /// this document. Only the trusted host may invoke after revocation.
+    /// The caller supplies the exact current external scope/source identity
+    /// and inventory; this is not authenticated authority or disk deletion.
+    pub fn invalidate_indexed(
+        &self, scope: &Scope, original: &SourceRef, index: &mut Index,
+        expected_index_revision: u64, indexed: &[SourceRef],
+    ) -> Result<usize,Error> {
+        if scope != &self.scope { return Err(Error::Denied); }
+        if original != &self.source { return Err(Error::Stale); }
+        if indexed.iter().any(|r| !self.parts.values().any(|p| &p.metadata.reference == r)) {
+            return Err(Error::Stale);
+        }
+        index.invalidate_sources(scope,expected_index_revision,indexed).map_err(Error::Index)
+    }
     pub fn index_part(&self, grant: &Grant<'_>, location: Location, index: &mut Index, expected_revision: u64) -> Result<SourceRef,Error> {
         self.source(grant)?;
         let part = self.parts.get(&location).ok_or(Error::Missing)?;

@@ -153,6 +153,16 @@ impl QueryBudget {
     }
 }
 
+/// Exact, already resolved local references. Folder labels are segment
+/// prefixes, not path globs. No filesystem discovery or implied authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    File(SourceRef),
+    Folder(Label),
+    Lines { source: SourceRef, first: usize, last: usize },
+}
+const MAX_TARGETS: usize = 128;
+
 /// Metadata only: search results don't include source text.
 #[derive(Debug)]
 pub struct Selection {
@@ -292,6 +302,32 @@ impl Index {
         Ok(())
     }
 
+    /// Atomically withdraw exact references on a trusted host's invalidation
+    /// request. Revocation does not require the read grant being withdrawn.
+    /// No partial deletion on stale, duplicate or wrong-scope inputs.
+    pub fn invalidate_sources(
+        &mut self, scope: &Scope, revision: u64, sources: &[SourceRef],
+    ) -> Result<usize, Error> {
+        self.check(scope, revision)?;
+        if sources.is_empty() || sources.len() > self.limits.sources { return Err(Error::Invalid); }
+        let mut labels = BTreeSet::new();
+        for r in sources {
+            if !labels.insert(r.label.clone()) { return Err(Error::Invalid); }
+            let source = self.sources.get(&r.label).ok_or(Error::Stale)?;
+            if source.hash != r.hash { return Err(Error::Stale); }
+        }
+        let next = self.revision.checked_add(1).ok_or(Error::Capacity)?;
+        // All referenced entries were checked under this exclusive borrow.
+        for label in &labels {
+            if let Some(old) = self.sources.remove(label) {
+                self.bytes -= old.text.len();
+                self.chunks -= old.chunks.len();
+            }
+        }
+        self.revision = next;
+        Ok(labels.len())
+    }
+
     /// Validate every exact label+hash grant before exposing any result.
     fn grants<'a>(&'a self, allowed: &[SourceRef]) -> Result<BTreeMap<&'a Label, &'a Source>, Error> {
         if allowed.len() > self.limits.sources {
@@ -338,6 +374,61 @@ impl Index {
                     continue;
                 }
                 selection.bytes += text.len();
+                selection.refs.push(chunk.clone());
+            }
+        }
+        Ok(selection)
+    }
+
+    /// Preview explicit @file, @folder and line selections. All exact file
+    /// targets must have a current grant; folder targets see only authorized
+    /// descendants. Deduplicate overlapping targets before applying budgets.
+    /// Line targets select intersecting whole chunks (context may include
+    /// adjacent lines); returned metadata discloses the actual range.
+    pub fn select_targets(
+        &self, scope: &Scope, revision: u64, allowed: &[SourceRef],
+        targets: &[Target], budget: QueryBudget, mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Selection, Error> {
+        self.check(scope, revision)?;
+        budget.validate(self.limits)?;
+        if targets.is_empty() || targets.len() > MAX_TARGETS { return Err(Error::Invalid); }
+        let sources = self.grants(allowed)?;
+        if cancelled() { return Err(Error::Cancelled); }
+        for target in targets {
+            if cancelled() { return Err(Error::Cancelled); }
+            let exact = match target {
+                Target::File(r) => Some((r,None)),
+                Target::Lines { source,first,last } => {
+                    if *first == 0 || last < first { return Err(Error::Invalid); }
+                    Some((source,Some((*first,*last))))
+                }
+                Target::Folder(_) => None,
+            };
+            if let Some((r,lines)) = exact {
+                let s = sources.get(&r.label).ok_or(Error::Denied)?;
+                if s.hash != r.hash { return Err(Error::Stale); }
+                if let Some((_,last)) = lines {
+                    if s.chunks.last().is_none_or(|c| last > c.last_line) { return Err(Error::Missing); }
+                }
+            }
+        }
+        let mut selection = Selection {scope:scope.clone(),revision,refs:Vec::new(),bytes:0,omitted:0};
+        for (label,source) in sources {
+            for chunk in &source.chunks {
+                if cancelled() { return Err(Error::Cancelled); }
+                let selected = targets.iter().any(|target| match target {
+                    Target::File(r) => &r.label == label,
+                    Target::Folder(f) => label.as_str().strip_prefix(f.as_str()).is_some_and(|p| p.starts_with('/')),
+                    Target::Lines {source,first,last} =>
+                        &source.label == label && chunk.first_line <= *last && chunk.last_line >= *first,
+                });
+                if !selected { continue; }
+                let len = chunk.bytes.len();
+                if selection.refs.len() >= budget.chunks || len > budget.bytes - selection.bytes {
+                    selection.omitted += 1;
+                    continue;
+                }
+                selection.bytes += len;
                 selection.refs.push(chunk.clone());
             }
         }

@@ -20,3 +20,5 @@ cargo test --locked -p ai-context-engine --features image-lab,document-lab
 cargo clippy --locked -p ai-context-engine --all-targets --features image-lab,document-lab -- -D warnings
 ```
 Diez pruebas nuevas escritas, no ejecutadas; las pruebas del adaptador sólo verifican rechazo, no extracción real. Validar manualmente con Poppler pinneado, fixtures de páginas vacías/corruptas, salida y timeout, revocación y sandbox. No declarar F09 cerrada.
+
+La selección de referencias y la invalidación atómica del índice en memoria se amplían en `docs/evidence/f09-attachment-selection/closure.md`; no sustituyen revocación durable.
