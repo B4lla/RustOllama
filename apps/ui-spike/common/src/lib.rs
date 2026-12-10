@@ -1,5 +1,5 @@
 //! Shared view model for F00a's two native candidates; edits remain in memory.
-//! Only generated synthetic fixtures are supported. No product DB, IPC or processes.
+//! Generated synthetic fixtures by default. Optional explicit startup-only Linux diagnostics; no product DB or process control.
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
@@ -8,6 +8,7 @@ use std::{
 };
 use ai_performance::{DIFF_LINES, FILE_COUNT, MESSAGE_COUNT, SOURCE_BYTES, TERMINAL_LINES};
 
+mod diagnostic_view;
 mod editor;
 pub use editor::{EditCommand, EditError, TabView, ConflictChoice, ConflictToken, MAX_TABS, MAX_BUFFER_BYTES};
 use editor::{Content, Loaded, Tabs};
@@ -352,6 +353,7 @@ impl Display {
 /// opt into a shared latest-only disk-read queue; small buffers stay in memory.
 pub struct Model {
     root: PathBuf,
+    diagnostic: diagnostic_view::DiagnosticSnapshot,
     display: Display,
     expanded: [bool; FOLDER_COUNT],
     explorer_start: usize,
@@ -454,10 +456,15 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, diagnostic: diagnostic_view::DiagnosticSnapshot::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
+    /// A startup observation, separate from the synthetic rows and never a live connection.
+    pub fn diagnostic_lines(&self) -> Vec<String> {
+        if self.display.panel != Panel::Overview { return Vec::new(); }
+        self.diagnostic.lines(self.locale())
+    }
     /// A derived page for native rendering only; original rows and page offsets remain authoritative.
     pub fn presentation_display(&self) -> &Display {
         match self.display.panel {
@@ -1084,7 +1091,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--diagnostic-dir <private-directory>]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1105,11 +1112,15 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
     Ok((root,dir,slot))
 }
 pub fn model_from_args() -> io::Result<Model> {
-    let (root,dir,slot)=parse_model_args(std::env::args_os().skip(1))?;
+    let (args, diagnostic_dir) = diagnostic_view::split_startup_args(std::env::args_os().skip(1).collect())?;
+    let (root,dir,slot)=parse_model_args(args.into_iter())?;
     let mut model=Model::new(root)?;
     if let Some(dir)=dir{
         model.enable_background_reads();
         model.attach_session_slot(&dir,slot)?;
+    }
+    if let Some(dir) = diagnostic_dir {
+        model.diagnostic = diagnostic_view::DiagnosticSnapshot::capture(&dir);
     }
     Ok(model)
 }

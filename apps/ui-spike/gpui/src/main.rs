@@ -1,4 +1,4 @@
-//! Native GPUI candidate, no product connection and no background services.
+//! Native GPUI candidate; optional explicit startup diagnostic observation, no product session or background services.
 use ai_ui_spike_common::{VisualLine,VisualMark,Action, Key, keyboard, CodeLine, Block, BlockKind, ChatMode, ChatMessage, ChatScope, ChatCommand, Route, ContextRef, ComposeCommand, SettingsSection, SettingsCommand, InlineKind, Markdown, DiffKind, DiffJump, DiffMode, DiffCell, TerminalRecording, TerminalCommand, Display, EditCommand, FixtureQuery, Model, Panel, SplitAxis, SplitCommand, Locale, Theme, Text, Palette, SPACE_SMALL, SPACE, PADDING, CONTROL_RADIUS, model_from_args, PageLanding, Landing, PointerSelection, display_spans};
 use gpui::{App, Application, Context, Window, WindowOptions, div, prelude::*, px, rgb, StyledText, HighlightStyle, FontStyle, FontWeight, FocusHandle, KeyDownEvent, MouseButton, ClipboardItem, ListState, ListAlignment, ListOffset, WeakEntity, ClickEvent, list, canvas, ElementInputHandler, EntityInputHandler, UTF16Selection, Bounds, Pixels, Point};
 use std::{cell::Cell, io, rc::Rc, sync::Arc, ops::Range};
@@ -888,6 +888,7 @@ impl Render for Shell {
         let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().gap(px(SPACE)).p(px(PADDING))
             .bg(rgb(palette.surface))
             .child(div().text_xl().child(page.heading_for(locale)))
+            .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
             .child(toolbar)
             .child(explorer_toolbar)
             .child(chat_toolbar)

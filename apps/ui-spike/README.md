@@ -366,3 +366,22 @@ Audit the resolved trees and lockfiles before committing them. These commands ha
 ## What is not yet a full F00a spike
 
 The current spike is a first native workbench with memory-only fixture editing. JSONL persistence uses a transient on-disk offset index, not a product DB. Native panels, source opening/refresh and disk-backed split previews use bounded background jobs. GPUI and eligible Floem source, original-chat and short flat rows use toolkit virtualization within the retained page. Chat renders a bounded Markdown subset with source fallback; large/unsupported source is read-only; the terminal renders a strict line-local SGR subset instead of emulating ANSI. The explorer is expandable for the deterministic two-level synthetic fixture, not a general project filesystem tree or watcher. Small supported UTF-8 fixture files have independent in-memory tabs, bounded undo/redo, dirty indicators and protected close. Native adapters expose bounded keyboard editing, selection, clipboard and search/line drafts in a dedicated focus region, plus synthetic comment insertion and undo/redo/discard. Explicit refresh preserves dirty text and reports changed/missing originals; clean buffers reload. No write/save API or persistent recovery exists. Neither candidate has a production editor, IME/selection/accessibility verification, keyboard parity, clipboard, multiwindow, theme/localization, live PTY, real telemetry or inference workload. Floem and GPUI visual controls still need layout parity review. No metrics or framework selection are claimed. See docs/performance/UI_SPIKE.md for all remaining gates.
+
+
+## Optional native startup diagnostic bridge (F00a / F00)
+
+Both candidates expose the same localized, read-only Overview projection of the existing Linux diagnostic IPC Status and OwnerSummary operations. Default runs do not contact IPC. The optional `diagnostic-ipc` feature and explicit final `--diagnostic-dir <private-directory>` argument enable one startup observation on Linux; the existing transport validates directory/socket ownership and permissions, same-UID peer identity, negotiated protocol and response shape. Unsupported platforms/builds show unavailable without inspecting the directory. Each request uses the existing five-second async deadline; startup may wait for both, and synchronous filesystem checks are not a hard wall-clock guarantee. There is no polling, resident diagnostic worker, daemon startup, replay, permission grant, product session, database opening or mutation. Storage and owner counters are independent observations, not an atomic snapshot. A valid zero is distinct from unavailable or failed; no raw errors, paths, credentials or arbitrary IPC payloads are rendered. Restart explicitly to re-observe; child windows and checkpoints do not inherit diagnostic data. The other nineteen panels remain fixture-only. No new external version pins; the optional Linux transport uses the workspace's existing IPC and Tokio versions. No framework selected and no runtime compatibility asserted.
+
+From the repository root, development-only validation commands (not executed):
+
+```sh
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml
+cargo test --manifest-path apps/ui-spike/common/Cargo.toml --features diagnostic-ipc
+cargo check --manifest-path apps/ui-spike/gpui/Cargo.toml --features diagnostic-ipc
+cargo check --manifest-path apps/ui-spike/floem/Cargo.toml --features diagnostic-ipc
+# On Linux, with an already running authorized diagnostic listener and generated fixtures:
+cargo run --manifest-path apps/ui-spike/gpui/Cargo.toml --features diagnostic-ipc -- /path/to/fixtures --diagnostic-dir /path/to/private-instance
+cargo run --manifest-path apps/ui-spike/floem/Cargo.toml --features diagnostic-ipc -- /path/to/fixtures --diagnostic-dir /path/to/private-instance
+```
+
+Compare both candidates with feature off/on; verify no IPC when the flag is absent, unavailable for missing or unbound owner, genuine zero, malformed reply/identity refusal, no inherited observation in a new window, no checkpoint contents change, EN/ES and narrow window layout. Four portable unit tests plus one disabled-platform/build test and three feature/Linux tests written; none executed. Real Windows named pipes, authenticated product actions, live event subscriptions, production scope authorization, ADR-001 acceptance and measured startup/resource impact remain open. No product dependency or backend branch changed.

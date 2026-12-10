@@ -1094,8 +1094,16 @@ fn shell(mut model: Model, window_id: WindowId) -> impl IntoView {
         if model.with(|m| m.layout_plan().split_axis) == Some(SplitAxis::Stacked) { s.flex_col() }
         else { s.flex_row() }
     });
+    let diagnostic = dyn_stack(
+        move || model.with(Model::diagnostic_lines),
+        |line| line.clone(),
+        |line| label(move || line.clone()),
+    ).style(move |s| if model.with(|m| m.display().panel == Panel::Overview) {
+        s.row_gap(SPACE_SMALL as f64)
+    } else { s.hide() });
     let content = v_stack((
         label(move || model.with(|m| m.display().heading_for(m.locale()))).style(|s| s.font_size(20.)),
+        diagnostic,
         toolbar,
         explorer_toolbar,
         chat_toolbar,

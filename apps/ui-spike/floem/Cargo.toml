@@ -8,6 +8,10 @@ edition = "2024"
 publish = false
 license = "Apache-2.0"
 
+[features]
+default = []
+diagnostic-ipc = ["ai-ui-spike-common/diagnostic-ipc"]
+
 [dependencies]
 ai-ui-spike-common = { path = "../common" }
 floem = "=0.2.0"

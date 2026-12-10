@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F00 integración nativa: proyección EN/ES de Status y OwnerSummary del IPC diagnóstico Linux existente, feature opcional y argumento final explícito; estado independiente observado/no disponible/fallo, cero real distinto de desconocido, sin polling, replay, daemon startup, mutación o herencia a nuevas ventanas/checkpoints. 8 pruebas escritas (una condicionada a build/plataforma sin transporte, tres sólo Linux+feature), no ejecutadas.
+- [ ] **Residual de integración nativa:** ejecutar los comandos del README, comprobar ambos toolkits, identidad, ausencia de tráfico por defecto, tiempos/recursos de arranque, y aceptar ADR-001; Windows named pipes, producto autenticado, suscripciones y comandos autorizados siguen pendientes. No declarar cierre F00a ni IPC de producto.
+
 Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ventanas persistentes de mantenimiento (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
