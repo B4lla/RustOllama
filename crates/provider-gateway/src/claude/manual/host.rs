@@ -1,5 +1,5 @@
 //! Physical preflight composition. No default backend or uncontained fallback.
-use super::{Handoff, ProcessRef, Review, Verified};
+use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::native::{Prepared, Profiles};
 use super::journal::Lifecycle;
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
@@ -14,6 +14,10 @@ pub trait Platform {
     /// env, add only reviewed platform variables and Prepared's fixed paths.
     fn start(&mut self, prepared: &Prepared, handoff: &Handoff,
         isolation: &Isolation) -> Result<Launch, BackendError>;
+    fn prepare_suspended(&mut self, _prepared: &Prepared, _handoff: &Handoff,
+        _isolation: &Isolation) -> Result<Launch, BackendError> { Err(BackendError::Unavailable) }
+    fn resume_suspended(&mut self, _prepared: &Prepared, _proof: &SpawnProof,
+        _isolation: &Isolation) -> Result<SpawnProof, BackendError> { Err(BackendError::Unavailable) }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError>;
     fn reconcile(&mut self, review: &Review, _history: &Lifecycle) -> Result<Observation, BackendError> {
         self.observe(review)
@@ -24,10 +28,11 @@ pub struct PreparedHost<P: Platform> {
     platform: P,
     profiles: Profiles,
     inspected: Option<(Verified, Prepared, Isolation)>,
+    suspended: Option<(SpawnProof, Prepared, Isolation)>,
 }
 impl<P: Platform> PreparedHost<P> {
     pub fn new(platform: P, profiles: Profiles) -> Self {
-        Self { platform, profiles, inspected: None }
+        Self { platform, profiles, inspected: None, suspended: None }
     }
     fn preflight(&mut self, reviewed: &Verified) -> Result<(Prepared, Isolation), BackendError> {
         let prepared = Prepared::verify(reviewed, &self.profiles, self.platform.now_ms())
@@ -60,14 +65,51 @@ impl<P: Platform> Host for PreparedHost<P> {
         }
         self.platform.start(&fresh, handoff, &attestation)
     }
+    fn staged_now_ms(&self) -> Result<u64, BackendError> { Ok(self.platform.now_ms()) }
+    fn prepare_suspended(&mut self, handoff: &Handoff, isolation: &Isolation)
+        -> Result<Launch, BackendError> {
+        if self.suspended.is_some() { return Err(BackendError::UnknownEffect); }
+        let (reviewed, previous, attested) = self.inspected.take().ok_or(BackendError::Unavailable)?;
+        if reviewed != handoff.review().verified || &attested != isolation || !isolation.valid() ||
+            !handoff.args().is_empty() { return Err(BackendError::Unavailable); }
+        let (fresh, attestation) = self.preflight(&reviewed)?;
+        if fresh != previous || &attestation != isolation || fresh.target() != handoff.target() ||
+            self.platform.now_ms() >= handoff.review().expires_at_ms {
+            return Err(BackendError::Unavailable);
+        }
+        let result = self.platform.prepare_suspended(&fresh, handoff, &attestation)?;
+        if let Launch::Spawned(proof) = &result {
+            if proof.review != *handoff.review() || proof.observed_target != *handoff.target() {
+                return Err(BackendError::UnknownEffect);
+            }
+            self.suspended = Some((proof.clone(), fresh, attestation));
+        }
+        Ok(result)
+    }
+    fn resume_suspended(&mut self, proof: &SpawnProof, isolation: &Isolation)
+        -> Result<SpawnProof, BackendError> {
+        let (original, previous, attested) = self.suspended.take().ok_or(BackendError::Unavailable)?;
+        if &original != proof || &attested != isolation || !isolation.valid() {
+            return Err(BackendError::UnknownEffect);
+        }
+        let (fresh, attestation) = self.preflight(&proof.review.verified)?;
+        if fresh != previous || &attestation != isolation || fresh.target() != &proof.observed_target ||
+            self.platform.now_ms() >= proof.review.expires_at_ms { return Err(BackendError::Unavailable); }
+        self.platform.resume_suspended(&fresh, proof, &attestation)
+    }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
-        self.platform.observe(review)
+        let result = self.platform.observe(review)?;
+        if matches!(&result, Observation::Released(p) if &p.review == review) {
+            self.suspended = None;
+        }
+        Ok(result)
     }
     fn reconcile(&mut self, review: &Review, history: &Lifecycle) -> Result<Observation, BackendError> {
         self.platform.reconcile(review, history)
     }
     fn stop(&mut self, review: &Review, process: Option<&ProcessRef>) -> Result<(), BackendError> {
         self.inspected = None;
+        self.suspended = None;
         self.platform.stop(review, process)
     }
 }

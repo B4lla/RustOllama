@@ -113,3 +113,6 @@ F14 Windows Job Object lab written behind feature; only fixture can create/resum
 
 
 F14 Windows JOB_LIST fixture and durable resume receipts written; product launch, independent tree/terminal release, isolation and native validation pending. Ver docs/evidence/f14-claude-windows-atomic/closure.md.
+
+
+F14 two-stage durable supervisor and host adapters written; no production native backend, input or real Claude launch. Ver docs/evidence/f14-claude-staged-supervisor/closure.md.

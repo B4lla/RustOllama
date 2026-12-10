@@ -1,6 +1,6 @@
 //! Opt-in OS observation around a trusted host. Not a process creator,
 //! sandbox or proof of terminal/tree release. The inner host retains handles.
-use super::{Handoff, ProcessRef, Review, Verified};
+use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::journal::Lifecycle;
 use super::os_identity::{self, Comparison, ProcessState, Sample};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
@@ -46,6 +46,26 @@ impl<H: Host> Host for ObservedHost<H> {
             }
             other => Ok(other),
         }
+    }
+    fn staged_now_ms(&self) -> Result<u64, BackendError> { self.inner.staged_now_ms() }
+    fn prepare_suspended(&mut self, handoff: &Handoff, isolation: &Isolation)
+        -> Result<Launch, BackendError> {
+        match self.inner.prepare_suspended(handoff, isolation)? {
+            Launch::Spawned(p) if p.review != *handoff.review() ||
+                p.observed_target != *handoff.target() ||
+                !checked_live(handoff.review(), &p.process) => Ok(Launch::Unknown),
+            other => Ok(other),
+        }
+    }
+    fn resume_suspended(&mut self, proof: &SpawnProof, isolation: &Isolation)
+        -> Result<SpawnProof, BackendError> {
+        if !checked_live(&proof.review, &proof.process) { return Err(BackendError::UnknownEffect); }
+        let ack = self.inner.resume_suspended(proof, isolation)?;
+        if ack.review != proof.review || ack.process != proof.process ||
+            ack.observed_target != proof.observed_target || !checked_live(&ack.review, &ack.process) {
+            return Err(BackendError::UnknownEffect);
+        }
+        Ok(ack)
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         match self.inner.observe(review)? {

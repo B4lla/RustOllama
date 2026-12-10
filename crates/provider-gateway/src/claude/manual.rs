@@ -211,12 +211,33 @@ impl Gate {
         self.review = Some(review.clone());
         Ok(Handoff { review })
     }
+    /// Retain the identity of an owned, contained suspended process. This
+    /// does not grant human input or report a running provider session.
+    pub fn suspended(&mut self, proof: &SpawnProof, live: &Verified, now: u64) -> Result<(), Error> {
+        self.clock(now)?;
+        if self.phase != Phase::Starting || self.process.is_some() { return Err(Error::State); }
+        if self.review.as_ref() != Some(&proof.review) {
+            self.phase = Phase::Uncertain; return Err(Error::Correlation);
+        }
+        if proof.process.pid == 0 || proof.process.start_identity == 0 {
+            self.phase = Phase::Uncertain; return Err(Error::Identity);
+        }
+        self.process = Some(proof.process.clone());
+        if &proof.review.verified != live || proof.observed_target != live.target ||
+            live.check(now).is_err() || now >= proof.review.expires_at_ms {
+            self.phase = Phase::StopRequired; return Err(Error::Identity);
+        }
+        Ok(())
+    }
     pub fn spawned(&mut self, proof: SpawnProof, live: &Verified, now: u64) -> Result<(), Error> {
         self.clock(now)?;
         if self.phase != Phase::Starting { return Err(Error::State); }
         if self.review.as_ref() != Some(&proof.review) { self.phase = Phase::Uncertain; return Err(Error::Correlation); }
         if proof.process.pid == 0 || proof.process.start_identity == 0 {
             self.phase = Phase::Uncertain; return Err(Error::Identity);
+        }
+        if self.process.as_ref().is_some_and(|p| p != &proof.process) {
+            self.phase = Phase::Uncertain; return Err(Error::Correlation);
         }
         // Retain a known process even if policy changed after the spawn.
         self.process = Some(proof.process);

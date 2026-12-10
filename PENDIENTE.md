@@ -324,3 +324,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 Windows atomic creation lab: JOB_LIST via windows-spawn opt-in, durable spawn/resume intent/ACK, retained job termination. 6 active tests + ignored fixture written.
 - [ ] F14 native build/crash/nested job verification, dependency audit/lockfile, retained tree membership/terminal release, production two-stage Platform and credential/billing gates, daemon/UI.
+
+
+- [x] F14 two-stage durable supervisor: suspended identity, opt-in mode, resume intent/ACK, exact Preview, clock and drift, host decorators; 8 tests written.
+- [ ] F14 real Platform binding to native Job/PTY and credential isolation, independent release, daemon/UI, authorization/billing, dependency audit and native validation.

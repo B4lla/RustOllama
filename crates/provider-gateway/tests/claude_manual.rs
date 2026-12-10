@@ -870,3 +870,153 @@ mod resume_receipt_tests {
         assert_eq!(j.clear_after_release(&release(&r)), Err(j::Error::Reconciliation));
     }
 }
+
+mod staged_supervisor_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{journal as j, supervisor as s};
+    use std::{cell::RefCell, rc::Rc, path::PathBuf};
+    struct Shared {
+        root: PathBuf, now: u64, isolation: s::Isolation,
+        prepare_count: usize, resume_count: usize, stop_count: usize,
+        lose_resume: bool, wrong_ack: bool, expire_during_prepare: bool,
+        observed: s::Observation,
+    }
+    struct Host(Rc<RefCell<Shared>>);
+    impl s::Host for Host {
+        fn inspect(&mut self, _: &Verified) -> Result<s::Isolation, s::BackendError> {
+            Ok(self.0.borrow().isolation.clone())
+        }
+        fn launch(&mut self, _: &Handoff, _: &s::Isolation) -> Result<s::Launch, s::BackendError> {
+            panic!("staged mode must never fall back to legacy launch");
+        }
+        fn staged_now_ms(&self) -> Result<u64, s::BackendError> { Ok(self.0.borrow().now) }
+        fn prepare_suspended(&mut self, h: &Handoff, _: &s::Isolation) -> Result<s::Launch, s::BackendError> {
+            let mut x = self.0.borrow_mut(); x.prepare_count += 1;
+            assert!(x.root.join("claude-manual.pending").is_file());
+            assert!(!x.root.join("claude-manual.lifecycle").exists());
+            if x.expire_during_prepare { x.now = 20; }
+            Ok(s::Launch::Spawned(SpawnProof { review: h.review().clone(), process: process(),
+                observed_target: h.target().clone(), evidence: evidence("suspended") }))
+        }
+        fn resume_suspended(&mut self, proof: &SpawnProof, _: &s::Isolation) -> Result<SpawnProof, s::BackendError> {
+            let mut x = self.0.borrow_mut(); x.resume_count += 1;
+            let bytes = std::fs::read_to_string(x.root.join("claude-manual.lifecycle")).unwrap();
+            assert!(bytes.contains(" spawn ") && bytes.contains(" resume "));
+            assert!(!bytes.contains(" resume-ack "));
+            if x.lose_resume { return Err(s::BackendError::UnknownEffect); }
+            let mut ack = proof.clone(); ack.evidence = evidence("resume-proof");
+            if x.wrong_ack { ack.process.start_identity += 1; }
+            Ok(ack)
+        }
+        fn observe(&mut self, _: &Review) -> Result<s::Observation, s::BackendError> {
+            Ok(self.0.borrow().observed.clone())
+        }
+        fn stop(&mut self, _: &Review, _: Option<&ProcessRef>) -> Result<(), s::BackendError> {
+            self.0.borrow_mut().stop_count += 1; Ok(())
+        }
+    }
+    fn setup() -> (tempfile::TempDir, s::Supervisor<Host>, Rc<RefCell<Shared>>) {
+        let dir = tempfile::tempdir().unwrap(); let root = std::fs::canonicalize(dir.path()).unwrap();
+        let h = Rc::new(RefCell::new(Shared {
+            root: root.clone(), now: 1,
+            isolation: s::Isolation { verified: verified(), native_login_only: true,
+                no_transcript_retention: true, no_model_input: true, no_shell_or_headless: true,
+                isolated_account_config: true, process_tree_contained: true, evidence: evidence("isolation") },
+            prepare_count: 0, resume_count: 0, stop_count: 0, lose_resume: false, wrong_ack: false,
+            expire_during_prepare: false, observed: s::Observation::Alive(process()),
+        }));
+        let journal = j::Journal::open(&root).unwrap();
+        let sup = s::Supervisor::durable_staged(Host(h.clone()), EpochId::parse("epoch").unwrap(), 1, journal).unwrap();
+        (dir,sup,h)
+    }
+    fn preview(sup: &mut s::Supervisor<Host>, h: &Rc<RefCell<Shared>>) -> s::Preview {
+        h.borrow_mut().now = 2;
+        sup.preview(AttemptId::parse("attempt").unwrap(), verified(), 20, 2).unwrap()
+    }
+    fn prepare(sup: &mut s::Supervisor<Host>, h: &Rc<RefCell<Shared>>) -> s::Preview {
+        let p = preview(sup,h); h.borrow_mut().now = 3;
+        sup.launch(&p,evidence("confirm"),3).unwrap(); p
+    }
+    #[test]
+    fn suspended_child_has_no_input_until_durable_resume_ack() {
+        let (_d,mut sup,h) = setup(); let p = prepare(&mut sup,&h);
+        assert!(sup.status().awaiting_resume);
+        assert_eq!(sup.status().phase,Phase::Starting);
+        assert!(!sup.status().can_accept_human_input);
+        h.borrow_mut().now = 4;
+        sup.tick(4).unwrap(); // Alive alone never promotes a suspended child.
+        assert!(!sup.status().can_accept_human_input);
+        sup.resume_prepared(&p,4).unwrap();
+        assert_eq!(sup.status().phase,Phase::Interactive);
+        assert!(sup.status().can_accept_human_input);
+        assert!(!sup.status().awaiting_resume);
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Busy));
+        assert_eq!(h.borrow().resume_count,1);
+    }
+    #[test]
+    fn stop_before_resume_retains_identity_and_releases_without_running() {
+        let (_d,mut sup,h) = setup(); let p = prepare(&mut sup,&h);
+        h.borrow_mut().now = 4; sup.stop(&p,4).unwrap();
+        assert!(!sup.status().awaiting_resume);
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Busy));
+        h.borrow_mut().observed = s::Observation::Released(release(&p.review));
+        h.borrow_mut().now = 5; assert_eq!(sup.tick(5).unwrap().phase,Phase::Idle);
+        assert_eq!(h.borrow().resume_count,0);
+    }
+    #[test]
+    fn failed_resume_latches_uncertainty_and_never_replays() {
+        let (_d,mut sup,h) = setup(); let p = prepare(&mut sup,&h);
+        h.borrow_mut().lose_resume = true; h.borrow_mut().now = 4;
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Uncertain));
+        assert_eq!(sup.status().phase,Phase::Uncertain);
+        assert!(!sup.status().can_accept_human_input);
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Busy));
+        assert_eq!(h.borrow().resume_count,1); assert_eq!(h.borrow().stop_count,1);
+        h.borrow_mut().observed = s::Observation::Released(release(&p.review));
+        h.borrow_mut().now = 5; assert!(sup.tick(5).is_err());
+    }
+    #[test]
+    fn different_resume_identity_cannot_open_terminal() {
+        let (_d,mut sup,h) = setup(); let p = prepare(&mut sup,&h);
+        h.borrow_mut().wrong_ack = true; h.borrow_mut().now = 4;
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Uncertain));
+        assert!(!sup.status().can_accept_human_input); assert_eq!(h.borrow().stop_count,1);
+    }
+    #[test]
+    fn revoked_or_expired_review_stops_suspended_child() {
+        let (_d,mut sup,h) = setup(); let p = prepare(&mut sup,&h);
+        h.borrow_mut().now = 20;
+        assert!(sup.resume_prepared(&p,20).is_err());
+        assert_eq!(h.borrow().resume_count,0); assert_eq!(h.borrow().stop_count,1);
+    }
+    #[test]
+    fn clock_sample_after_prepare_rejects_expired_review() {
+        let (_d,mut sup,h) = setup(); let p = preview(&mut sup,&h);
+        h.borrow_mut().expire_during_prepare = true; h.borrow_mut().now = 3;
+        assert!(sup.launch(&p,evidence("confirm"),3).is_err());
+        assert!(!sup.status().awaiting_resume);
+        assert_eq!(h.borrow().resume_count,0); assert_eq!(h.borrow().stop_count,1);
+    }
+    #[test]
+    fn restart_cannot_resume_prepared_child() {
+        let (d,mut sup,h) = setup(); let p = prepare(&mut sup,&h); drop(sup);
+        h.borrow_mut().now = 4;
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let j = j::Journal::open(&root).unwrap();
+        let mut next = s::Supervisor::durable_staged(Host(h.clone()),EpochId::parse("restart").unwrap(),4,j).unwrap();
+        assert!(next.status().recovery_required);
+        assert_eq!(next.resume_prepared(&p,4),Err(s::Error::Busy));
+        assert_eq!(h.borrow().resume_count,0);
+    }
+    #[test]
+    fn different_preview_cannot_resume_and_storage_loss_stops() {
+        let (_d,mut sup,h) = setup(); let p = prepare(&mut sup,&h);
+        h.borrow_mut().now = 4;
+        let mut wrong = p.clone(); wrong.review.serial += 1;
+        assert_eq!(sup.resume_prepared(&wrong,4),Err(s::Error::Correlation));
+        std::fs::remove_file(h.borrow().root.join("claude-manual.pending")).unwrap();
+        assert!(sup.resume_prepared(&p,4).is_err());
+        assert!(sup.status().recovery_required);
+        assert_eq!(h.borrow().resume_count,0); assert_eq!(h.borrow().stop_count,1);
+    }
+}
