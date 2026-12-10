@@ -605,3 +605,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F09 FTS5 — implementación candidata
 
 - D69–D71: DB dedicada por scope, caché reconstruible opt-in con contenido textual. No aprobar almacenamiento sensible hasta resolver cifrado/ACL, cuotas físicas, retención y eliminación de remanentes FTS/WAL. Integrar CAS y revisiones de PR #1 sin duplicar esquema autoritativo. Ranking de subconjunto estable hasta disponer de BM25 aislado por corpus autorizado. Ver `docs/evidence/f09-fts-index/closure.md`.
+
+### F09 símbolos y watcher — implementación candidata
+
+- D71: gramáticas fijadas opt-in (Rust/Python/JS/TS/TSX), catálogo sintáctico parcial explícito; selección de lenguajes final, MSRV/ABI/licencias/toolchain, símbolos estructurales persistentes y LSP opcional pendientes. Hints no son autoridad: definir adaptador OS, debounce, scan completo bajo ACL y transacción de aplicación/ACK; sin asumir que rename preserva identidad. Ver `docs/evidence/f09-structural-retrieval/closure.md`.

@@ -14,3 +14,5 @@ cargo test --locked -p ai-context-engine --features image-lab,document-lab,fts-l
 cargo clippy --locked -p ai-context-engine --all-targets --features image-lab,document-lab,fts-lab -- -D warnings
 ```
 Siete pruebas escritas, no ejecutadas; incluye reapertura de fichero temporal, rollback, permisos, lineage, presupuesto y revisión. Revisar SQLx/SQLite, corpus, límites físicos y errores de commit antes de integración. No declarar F09 cerrada.
+
+El catálogo Tree-sitter y plan de reconciliación se desarrollan en `docs/evidence/f09-structural-retrieval/closure.md`; no hay aún escritura coordinada del catálogo y FTS5.

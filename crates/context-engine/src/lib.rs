@@ -9,6 +9,9 @@ pub mod policy;
 pub mod retrieval;
 pub mod text_attachments;
 pub mod document_attachments;
+pub mod index_reconcile;
+#[cfg(feature = "syntax-lab")]
+pub mod structural_retrieval;
 #[cfg(feature = "fts-lab")]
 pub mod persistent_retrieval;
 #[cfg(feature = "document-lab")]
