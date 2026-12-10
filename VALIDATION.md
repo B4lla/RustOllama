@@ -35,3 +35,14 @@ otro previo en `tests/browser_fetch.rs`; no se modificaron esos módulos. El
 workflow F11 nuevo corre tests y build
 sin alterar las exigencias del CI general. Integración gráfica y host
 navegable WebView2/localhost siguen pendientes.
+
+
+## F11 — ventana gráfica de laboratorio
+
+Se incorpora `scripts/browser/local-viewer.ps1`, consumidor Windows WinForms
+del CLI revisado, con límites/timeout en el protocolo, lectura como texto y
+cierre del proceso directo. El fixture de Windows usa dos documentos
+sintéticos y construye los controles para verificar lectura inerte, búsqueda
+y navegación hacia atrás sin abrir una ventana interactiva. Linux sólo
+verifica CLI/modelo; no se ha probado la ventana en el equipo del usuario.
+No hay host WebView2, navegador web ni integración del workbench definitiva.

@@ -1,0 +1,42 @@
+[CmdletBinding()]
+param([string]$Cli = (Join-Path $PSScriptRoot '../../target/debug/ai-cli.exe'))
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows) { throw 'El fixture de controles WinForms sólo se ejecuta en Windows.' }
+
+$cliPath = (Resolve-Path -LiteralPath $Cli).Path
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ('rustollama-local-viewer-' + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($scratch)
+try {
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $docs = @(
+        @{path = 'page.html'; kind = 'code_source'; text = '<script>fetch("https://example.invalid")</script>'},
+        @{path = 'notes.md'; kind = 'markdown_source'; text = "# Nota`nuna marca verificable"}
+    )
+    $files = foreach ($d in $docs) {
+        $path = Join-Path $scratch $d.path
+        [IO.File]::WriteAllText($path, $d.text, $utf8)
+        @{
+            path = $d.path
+            kind = $d.kind
+            bytes = [IO.FileInfo]::new($path).Length
+            sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+    $manifestPath = Join-Path $scratch 'bundle.json'
+    [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject @{schema=1;files=@($files)} -Depth 4 -Compress), $utf8)
+    $view = Join-Path $PSScriptRoot '../browser/local-viewer.ps1'
+    $shell = Join-Path $PSHOME 'pwsh.exe'
+    & $shell -NoLogo -NoProfile -STA -File $view -Cli $cliPath `
+      -CliSha256 ((Get-FileHash -LiteralPath $cliPath -Algorithm SHA256).Hash.ToLowerInvariant()) `
+      -Root $scratch -Manifest bundle.json `
+      -ManifestSha256 ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()) -SmokeTest
+    if ($LASTEXITCODE -ne 0) { throw "Falló el fixture del visor gráfico: $LASTEXITCODE" }
+} finally {
+    # This directory and its three files were created solely by the fixture.
+    foreach ($name in @('page.html','notes.md','bundle.json')) {
+        $path = Join-Path $scratch $name
+        if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+    }
+    [IO.Directory]::Delete($scratch)
+}

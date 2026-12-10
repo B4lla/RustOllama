@@ -8,6 +8,8 @@ on:
       - 'rust-toolchain.toml'
       - 'bins/ai-cli/**'
       - 'crates/tool-broker/**'
+      - 'scripts/browser/**'
+      - 'scripts/validation/f11_browser_gui_smoke.ps1'
 permissions:
   contents: read
 jobs:
@@ -28,3 +30,7 @@ jobs:
         run: cargo +1.85.1 test --locked -p ai-cli -p ai-tool-broker
       - name: Build native CLI
         run: cargo +1.85.1 build --locked -p ai-cli
+      - name: Exercise Windows native controls and Rust session bridge
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f11_browser_gui_smoke.ps1

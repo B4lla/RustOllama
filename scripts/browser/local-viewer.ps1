@@ -1,0 +1,257 @@
+# Optional graphical laboratory client; not the production workbench or WebView2.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Cli,
+    [Parameter(Mandatory)][string]$CliSha256,
+    [Parameter(Mandatory)][string]$Root,
+    [Parameter(Mandatory)][string]$Manifest,
+    [Parameter(Mandatory)][string]$ManifestSha256,
+    [switch]$SmokeTest
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    throw 'Inicia el visor con pwsh -NoProfile -STA en Windows.'
+}
+Import-Module (Join-Path $PSScriptRoot 'LocalBrowserSession.psm1') -Force
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$script:session = Start-LocalBrowserSession -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Manifest $Manifest -ManifestSha256 $ManifestSha256
+$script:form = $null
+$script:updating = $false
+$script:tab = $null
+$script:page = 1
+$script:pageSize = 32
+$script:total = 0
+
+function Request([hashtable]$request) {
+    $reply = Invoke-LocalBrowserRequest $script:session $request
+    if (-not $reply['ok']) { throw [InvalidOperationException]::new("El visor rechazó la operación: $($reply['error'])") }
+    return $reply['data']
+}
+
+function Control($type) {
+    $control = New-Object "System.Windows.Forms.$type"
+    $control.Dock = 'Fill'
+    return ,$control
+}
+
+function Button($bar, [string]$label, [scriptblock]$action) {
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $label
+    $button.AccessibleName = $label
+    $button.AutoSize = $true
+    $button.Add_Click($action)
+    [void]$bar.Controls.Add($button)
+    return ,$button
+}
+
+function RefreshPage {
+    if ($null -eq $script:tab) {
+        $script:doc.Text = 'Selecciona un archivo del lote para ver su fuente.'
+        $script:status.Text = 'Sin pestañas abiertas. La navegación web no está habilitada.'
+        $script:total = 0
+        $script:prev.Enabled = $false
+        $script:next.Enabled = $false
+        return
+    }
+    $view = Request @{ op = 'show'; tab = $script:tab; start = $script:page; lines = $script:pageSize }
+    $script:total = $view['total_lines']
+    $viewLines = foreach ($line in $view['lines']) {
+        $suffix = if ($line['clipped']) { '  […]' } else { '' }
+        '{0,6} | {1}{2}' -f $line['line'], $line['text'], $suffix
+    }
+    # Text property only: no RTF, markdown, URL recognition or browser engine.
+    $script:doc.Text = $viewLines -join [Environment]::NewLine
+    $script:status.Text = '{0}  ·  líneas {1}–{2} de {3}' -f
+        $view['path'], $script:page, [Math]::Min($script:page + $script:pageSize - 1, $script:total), $script:total
+    $script:prev.Enabled = $script:page -gt 1
+    $script:next.Enabled = $script:page + $script:pageSize -le $script:total
+}
+
+function RefreshTabs {
+    $script:updating = $true
+    try {
+        $script:tabs.Items.Clear()
+        $script:tab = $null
+        $script:back.Enabled = $false
+        $script:forward.Enabled = $false
+        foreach ($t in (Request @{ op = 'tabs' })['tabs']) {
+            $entry = [pscustomobject]@{ Id = [long]$t['id']; Caption = $t['path'] }
+            $index = $script:tabs.Items.Add($entry)
+            if ($t['active']) {
+                $script:tab = $entry.Id
+                $script:tabs.SelectedIndex = $index
+                $script:back.Enabled = $t['can_back']
+                $script:forward.Enabled = $t['can_forward']
+            }
+        }
+        $script:close.Enabled = $null -ne $script:tab
+    } finally { $script:updating = $false }
+    $script:hits.Items.Clear()
+    $script:page = 1
+    RefreshPage
+}
+
+function MoveSource([bool]$NewTab) {
+    if ($null -eq $script:catalog.SelectedItem) { return }
+    $path = [string]$script:catalog.SelectedItem
+    if ($NewTab -or $null -eq $script:tab) { [void](Request @{ op = 'open'; path = $path }) }
+    else { [void](Request @{ op = 'navigate'; tab = $script:tab; path = $path }) }
+    RefreshTabs
+}
+
+function FindSource {
+    $script:hits.Items.Clear()
+    if ($null -eq $script:tab -or [string]::IsNullOrWhiteSpace($script:query.Text)) { return }
+    $matches = Request @{ op = 'find'; tab = $script:tab; query = $script:query.Text }
+    foreach ($number in $matches['match_lines']) { [void]$script:hits.Items.Add([long]$number) }
+    $tail = if ($matches['more']) { ' (hay más)' } else { '' }
+    $script:status.Text = 'Coincidencias por línea: {0}{1}. Selecciona una para ir a ella.' -f $script:hits.Items.Count, $tail
+}
+
+function UiAction([scriptblock]$action) {
+    try { & $action } catch {
+        $script:status.Text = $_.Exception.Message
+        if ($script:session.Closed -or $script:session.Child.HasExited) { $script:form.Close() }
+    }
+}
+
+try {
+    $script:form = New-Object System.Windows.Forms.Form
+    $script:form.Text = 'RustOllama · Visor local'
+    $script:form.StartPosition = 'CenterScreen'
+    $script:form.MinimumSize = [System.Drawing.Size]::new(720, 520)
+    $script:form.Size = [System.Drawing.Size]::new(1080, 720)
+
+    $split = Control SplitContainer
+    $split.Size = $script:form.ClientSize
+    $script:form.Controls.Add($split)
+    $split.SplitterDistance = 250
+
+    $left = Control TableLayoutPanel
+    $left.ColumnCount = 1
+    $left.RowCount = 3
+    [void]$left.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 30))
+    [void]$left.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
+    [void]$left.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 42))
+    $split.Panel1.Controls.Add($left)
+
+    $label = Control Label
+    $label.Text = 'Archivos revisados · offline'
+    $label.TextAlign = 'MiddleLeft'
+    $left.Controls.Add($label, 0, 0)
+    $script:catalog = Control ListBox
+    $script:catalog.AccessibleName = 'Catálogo de archivos revisados'
+    $left.Controls.Add($script:catalog, 0, 1)
+    foreach ($d in (Request @{ op = 'catalog' })['documents']) {
+        [void]$script:catalog.Items.Add([string]$d['path'])
+    }
+    $script:catalog.Add_DoubleClick({ UiAction { MoveSource $false } })
+    $openBar = Control FlowLayoutPanel
+    $left.Controls.Add($openBar, 0, 2)
+    [void](Button $openBar 'Abrir aquí' { UiAction { MoveSource $false } })
+    [void](Button $openBar 'Nueva pestaña' { UiAction { MoveSource $true } })
+
+    $right = Control TableLayoutPanel
+    $right.ColumnCount = 1
+    $right.RowCount = 6
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 38))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 36))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 38))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 70))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 28))
+    $split.Panel2.Controls.Add($right)
+
+    $nav = Control FlowLayoutPanel
+    $nav.WrapContents = $false
+    $right.Controls.Add($nav, 0, 0)
+    $script:back = Button $nav 'Atrás' { UiAction { [void](Request @{op='back';tab=$script:tab}); RefreshTabs } }
+    $script:forward = Button $nav 'Adelante' { UiAction { [void](Request @{op='forward';tab=$script:tab}); RefreshTabs } }
+    $script:close = Button $nav 'Cerrar pestaña' { UiAction { [void](Request @{op='close';tab=$script:tab}); RefreshTabs } }
+    $script:prev = Button $nav 'Página anterior' {
+        UiAction { $script:page = [Math]::Max(1, $script:page - $script:pageSize); RefreshPage }
+    }
+    $script:next = Button $nav 'Página siguiente' {
+        UiAction { $script:page += $script:pageSize; RefreshPage }
+    }
+
+    $script:tabs = Control ComboBox
+    $script:tabs.AccessibleName = 'Pestaña activa'
+    $script:tabs.DisplayMember = 'Caption'
+    $script:tabs.DropDownStyle = 'DropDownList'
+    $right.Controls.Add($script:tabs, 0, 1)
+    $script:tabs.Add_SelectedIndexChanged({
+        if (-not $script:updating -and $null -ne $script:tabs.SelectedItem) {
+            UiAction { [void](Request @{op='select';tab=[long]$script:tabs.SelectedItem.Id}); RefreshTabs }
+        }
+    })
+
+    $script:doc = Control RichTextBox
+    $script:doc.ReadOnly = $true
+    $script:doc.AccessibleName = 'Fuente verificada de sólo lectura'
+    $script:doc.DetectUrls = $false
+    $script:doc.AllowDrop = $false
+    $script:doc.EnableAutoDragDrop = $false
+    $script:doc.WordWrap = $false
+    $script:doc.Font = [System.Drawing.Font]::new('Consolas', 11)
+    $right.Controls.Add($script:doc, 0, 2)
+
+    $search = Control FlowLayoutPanel
+    $search.WrapContents = $false
+    $right.Controls.Add($search, 0, 3)
+    $script:query = New-Object System.Windows.Forms.TextBox
+    $script:query.Width = 260
+    $script:query.MaxLength = 128
+    $script:query.AccessibleName = 'Búsqueda literal en la fuente'
+    [void]$search.Controls.Add($script:query)
+    [void](Button $search 'Buscar' { UiAction { FindSource } })
+    $script:query.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq 'Enter') { $eventArgs.SuppressKeyPress = $true; UiAction { FindSource } }
+    })
+
+    $script:hits = Control ListBox
+    $script:hits.AccessibleName = 'Números de línea que coinciden'
+    $right.Controls.Add($script:hits, 0, 4)
+    $script:hits.Add_SelectedIndexChanged({
+        if ($null -ne $script:hits.SelectedItem -and $null -ne $script:tab) {
+            UiAction { $script:page = [long]$script:hits.SelectedItem; RefreshPage }
+        }
+    })
+
+    $script:status = Control Label
+    $script:status.AccessibleName = 'Estado del visor'
+    $script:status.TextAlign = 'MiddleLeft'
+    $right.Controls.Add($script:status, 0, 5)
+    RefreshTabs
+
+    if ($SmokeTest) {
+        if ($script:catalog.Items.Count -lt 2) { throw 'El fixture necesita dos archivos.' }
+        $script:catalog.SelectedIndex = 0
+        MoveSource $true
+        if (-not $script:doc.ReadOnly -or $script:doc.DetectUrls -or $script:doc.AllowDrop -or
+            -not $script:doc.Text.Contains('<script>')) {
+            throw 'El control no recibió el HTML como fuente inerte.'
+        }
+        $script:catalog.SelectedIndex = 1
+        MoveSource $false
+        $script:query.Text = 'marca'
+        FindSource
+        if ($script:hits.Items.Count -ne 1 -or [long]$script:hits.Items[0] -ne 2) {
+            throw 'La búsqueda no encontró la línea verificada del fixture.'
+        }
+        [void](Request @{op='back';tab=$script:tab})
+        RefreshTabs
+        if (-not $script:doc.Text.Contains('<script>')) { throw 'Atrás no recuperó la fuente inicial.' }
+        Write-Output 'PASS: Rust session and native Windows inert controls'
+    } else {
+        [System.Windows.Forms.Application]::Run($script:form)
+    }
+} finally {
+    if ($null -ne $script:form) { $script:form.Dispose() }
+    Stop-LocalBrowserSession $script:session
+}

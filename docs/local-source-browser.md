@@ -3,8 +3,9 @@
 RustOllama ya puede abrir un **lote de fuentes locales revisadas** en su
 panel independiente de WebView: catálogo, pestañas, navegación atrás/adelante,
 selección, cierre, lectura por páginas y búsqueda literal. El consumidor
-actual es `ai-cli browser session`. La interfaz gráfica puede consumir el
-modelo `Panel` sin recibir rutas absolutas ni el mandato de abrir enlaces.
+de referencia es `ai-cli browser session`. También hay una ventana nativa de
+laboratorio para Windows que usa exactamente el mismo visor local, sin WebView.
+El modelo `Panel` queda independiente del workbench definitivo.
 
 No es todavía el browser-host WebView2. No abre URLs, no interpreta Markdown,
 HTML/CSS/JavaScript o código, y no tiene red, cookies, perfiles de navegador,
@@ -50,6 +51,32 @@ de error. `show` numera líneas desde 1 y marca si recortó una línea.
 `find` devuelve números de línea, distingue mayúsculas/minúsculas y marca
 si hay más coincidencias. `forward` y `select` usan un `tab` ya abierto;
 un ID cerrado no se vuelve a usar en la sesión.
+
+## Ventana nativa de laboratorio en Windows
+
+El prototipo gráfico usa WinForms desde PowerShell 7 (modo STA), sin
+añadir un runtime gráfico al workspace de Rust. Muestra catálogo, selector
+de pestañas, historial, páginas y búsqueda con saltos a línea. No integra
+todavía el workbench F00a, ni decide entre GPUI y Floem.
+
+```powershell
+cargo build --locked -p ai-cli
+$cli = (Resolve-Path .\target\debug\ai-cli.exe).Path
+$cliSha = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
+# $root y $sha se obtienen tal como se indica arriba, tras revisar el lote.
+pwsh -NoLogo -NoProfile -STA -File .\scripts\browser\local-viewer.ps1 `
+  -Cli $cli -CliSha256 $cliSha -Root $root -Manifest bundle.json -ManifestSha256 $sha
+```
+
+El GUI verifica el ejecutable, evita el shell para lanzar el proceso Rust y
+sólo envía acciones tipadas del catálogo y los controles. No pone rutas ni
+contenido no confiables en argumentos a un shell. La vista usa texto plano
+de sólo lectura y sin enlaces detectados; cerrar la ventana cierra stdin y
+espera al hijo directo. No hay servidor ni datos guardados por el visor.
+
+La prueba de Windows crea un lote sintético, construye controles nativos,
+comprueba que reciben código como texto y prueba búsqueda e historial con el
+CLI real. No abre la ventana interactiva en CI ni verifica diseño visual.
 
 ## Límites y fronteras
 
