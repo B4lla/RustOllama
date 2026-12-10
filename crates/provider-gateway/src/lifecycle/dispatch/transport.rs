@@ -116,6 +116,9 @@ impl Transport {
                 }).is_ok()
         };
         if !verified { return Err(self.interrupt_provider(pool, Fault::HostReviewLost)); }
+        if self.verified_thread.as_ref().is_some_and(|proof| proof.write_review().is_some() && !proof.write_current(now)) {
+            return Err(self.interrupt_provider(pool, Fault::HostReviewLost));
+        }
         if self.approvals.expired(now) { self.poison(pool); return Err(Error::Correlation); }
         Ok(())
     }
@@ -345,6 +348,8 @@ impl Transport {
                         evidence(reference).map_err(|_| Error::Sink)?;
                     },
                     (codex::Incoming::ServerRequest(method), Decoded::PinnedApproval(checked)) => {
+                        let writable = verified_thread.as_ref().is_some_and(|proof| proof.write_current(now));
+                        let checked = checked.restrict_to_profile(writable);
                         let proposal = checked.proposal();
                         dispatch.session.check_turn(connection, &proposal.thread, &proposal.turn).map_err(|_| Error::Correlation)?;
                         if dispatch.session.binding().capabilities().permissions != ai_domain::Support::Supported {
@@ -431,6 +436,12 @@ impl Transport {
         review: codex::wire_v2::threads::Review,
         account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
     ) -> Result<(codex::Operation, Map<String, Value>), Error> {
+        self.prepare_thread_mode(pool, now, review, None, account, negotiated, policy)
+    }
+    pub(crate) fn prepare_thread_mode(&mut self, pool: &mut Pool, now: u64,
+        review: codex::wire_v2::threads::Review, write: Option<codex::wire_v2::threads::WriteReview>,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+    ) -> Result<(codex::Operation, Map<String, Value>), Error> {
         self.healthy()?;
         self.dispatch.check(pool, now, account, negotiated, policy)?;
         if self.thread_plan.is_some() || self.verified_thread.is_some() || self.pending().is_some()
@@ -438,9 +449,10 @@ impl Transport {
             return Err(Error::Correlation);
         }
         let worker = pool.worker(self.dispatch.lease.worker).map_err(|_| Error::Correlation)?;
-        let plan = codex::wire_v2::threads::Plan::new(review, &self.dispatch.lease, self.connection(),
+        let mut plan = codex::wire_v2::threads::Plan::new(review, &self.dispatch.lease, self.connection(),
             self.dispatch.session.thread(), self.dispatch.session.native_thread(),
             worker.review.release, worker.review.native_identity, policy, now)?;
+        if let Some(write) = write { plan = plan.with_write(write, now)?; }
         let operation = plan.operation();
         let params = plan.params()?;
         self.thread_plan = Some(plan);
@@ -544,6 +556,10 @@ impl Transport {
         self.dispatch.check(pool, now, account, negotiated, policy_revision)?;
         if challenge.pinned().is_none() || self.approvals.pending() != Some(challenge) { return Err(Error::Correlation); }
         if decision == Decision::AcceptOnce { host.revalidate_approval(challenge, now)?; }
+        if decision == Decision::AcceptOnce && challenge.pinned().is_some_and(|c| c.method() == codex::Method::FileApproval)
+            && !self.verified_thread.as_ref().is_some_and(|proof| proof.write_current(now)) {
+            return Err(Error::Unsupported);
+        }
         let bytes = self.approvals.answer_reviewed(now, challenge, policy_revision, decision, policy, grant, self.frame_limit, true)?;
         if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
             self.poison(pool);

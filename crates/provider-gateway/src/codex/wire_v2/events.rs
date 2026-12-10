@@ -47,6 +47,7 @@ struct Item {
     text: Option<String>,
     #[serde(default)]
     status: Option<EffectStatus>,
+    changes: Option<Vec<super::file_changes::Change>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,7 +119,12 @@ pub(super) fn decode(method: Method, line: &str, host: &mut impl Host) -> Result
             let thread = host.thread(checked_id(&v.thread_id)?)?;
             let turn = host.turn(checked_id(&v.turn_id)?)?;
             // No content from private reasoning or user message reaches sink.
-            let evidence = if matches!(v.item.kind, Kind::Reasoning | Kind::UserMessage) { None }
+            let evidence = if v.item.kind == Kind::FileChange {
+                let changes = v.item.changes.as_deref().ok_or(Error::Decode)?;
+                let view = super::file_changes::view(key, stage, timestamp_ms,
+                    v.item.status.ok_or(Error::Decode)?, changes)?;
+                Some(host.file_change(&thread, &turn, view)?)
+            } else if matches!(v.item.kind, Kind::Reasoning | Kind::UserMessage) { None }
                 else {
                     let public_text = if matches!(v.item.kind, Kind::AgentMessage | Kind::Plan) {
                         v.item.text.as_deref()

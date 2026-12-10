@@ -13,6 +13,7 @@ pub mod logout;
 pub mod auth_events;
 pub mod quota;
 pub mod approvals;
+pub mod file_changes;
 
 use super::{Incoming, Method, NativeThreadRef, NativeTurnRef, Operation, Outcome, Reply};
 use crate::{Failure, ThreadBinding, TokenUsage};
@@ -62,6 +63,9 @@ pub trait Host {
     fn turn_diff(&mut self, _thread: &NativeThreadRef, _turn: &NativeTurnRef, _diff: &str) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Independent effective configuration/ownership review, not a wire assertion.
     fn verify_thread(&mut self, _review: &threads::Review, _view: threads::View<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
+    fn verify_write_profile(&mut self, _review: &threads::WriteReview, _view: threads::WriteView<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
+    /// Independent canonical target/effect inspection. Do not apply a patch.
+    fn file_change(&mut self, _thread: &NativeThreadRef, _turn: &NativeTurnRef, _view: file_changes::View<'_>) -> Result<EvidenceId, Error> { Err(Error::Unsupported) }
     /// Reverse mapping is checked again by the forward mapper before dispatch.
     fn wire_turn(&mut self, _turn: &NativeTurnRef) -> Result<String, Error> { Err(Error::Unsupported) }
     /// Stage redacted public item evidence; commit only after correlation.

@@ -53,6 +53,12 @@ impl Checked {
     pub fn wire_digest(&self) -> Digest { self.wire_digest }
     pub fn canonical_effect(&self) -> Digest { self.canonical_effect }
     pub fn proposal(&self) -> &Proposal { &self.proposal }
+    /// Never enable a file approval without the separately verified write
+    /// profile. The host still must prove it cannot expand OS containment.
+    pub(crate) fn restrict_to_profile(mut self, writable: bool) -> Self {
+        if self.method == Method::FileApproval && !writable { self.proposal.accept_once_supported = false; }
+        self
+    }
 }
 
 #[derive(Deserialize)]
@@ -169,9 +175,9 @@ pub(super) fn decode(method: Method, line: &str, now: u64, host: &mut impl Host)
         return Err(Error::Unsupported);
     }
     let item = super::events::Key::new(&v.item)?;
-    // Current pinned thread profile is read-only. File approval can only
-    // cancel; no native write is enabled by receiving a file request.
-    let accept_once_supported = v.kind == Kind::Command && review.accept_once_supported;
+    // Transport restricts this further using the verified native profile.
+    // Host review must establish no expansion of physical containment.
+    let accept_once_supported = review.accept_once_supported;
     let proposal = Proposal { thread, turn, effect_digest: effect(wire_digest, review.canonical_effect),
         preview: review.preview, expires_ms: review.expires_ms,
         ordinary_effect_verified: true, accept_once_supported, cancel_supported: true };

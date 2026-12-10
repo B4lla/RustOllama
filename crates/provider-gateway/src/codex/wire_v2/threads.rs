@@ -1,4 +1,4 @@
-//! Pinned thread/start + thread/resume, restricted read-only profile.
+//! Pinned thread/start + thread/resume: read-only default; opt-in workspace-write lab.
 //! No history injection, path resume, custom provider or permission escalation.
 //! A host must verify OS containment, identity, policy and stored history.
 use super::{body, checked_id, Error, Host, NativeThreadRef, Operation};
@@ -28,8 +28,49 @@ pub struct Review {
     pub ordinary_subscription_verified: bool,
     pub history_verified: bool,
 }
+/// Independent, explicit write review for this exact thread/lease. The
+/// host must authenticate the operator, canonicalize the root, and actually
+/// enforce filesystem/process/network containment outside provider policy.
+/// Never infer these facts from a successful thread/start response.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Plan { review: Review }
+pub struct WriteReview {
+    pub thread_review: EvidenceId,
+    pub lease: Lease,
+    pub connection: ConnectionId,
+    pub policy_revision: Digest,
+    pub root: String,
+    /// Expected legacy writableRoots in the reply (cwd is implicitly writable).
+    pub expected_extra_roots: Vec<String>,
+    pub containment_revision: Digest,
+    pub evidence: EvidenceId,
+    pub expires_ms: u64,
+    pub confirmed: bool,
+    pub containment_verified: bool,
+}
+impl WriteReview {
+    fn check(&self, review: &Review, now: u64) -> Result<(), Error> {
+        if self.thread_review != review.evidence || self.evidence == review.evidence
+            || self.lease != review.lease || self.connection != review.connection
+            || self.policy_revision != review.policy_revision || self.root != review.cwd
+            || self.containment_revision == [0;32] || !self.confirmed || !self.containment_verified
+            || now >= self.expires_ms || self.expires_ms > review.expires_ms
+            || review.binding.binding().capabilities().permissions != Support::Supported
+            || self.expected_extra_roots.len() > 1
+            || self.expected_extra_roots.iter().any(|root| root != &self.root) {
+            return Err(Error::Unsupported);
+        }
+        let root = std::path::Path::new(&self.root);
+        // Reject filesystem roots and lexical traversal. Canonical filesystem
+        // identity, symlinks/reparse points and aliases remain host duties.
+        if !root.is_absolute() || root.parent().is_none()
+            || root.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Plan { review: Review, write: Option<WriteReview> }
 
 impl Plan {
     pub(crate) fn new(review: Review, lease: &Lease, connection: &ConnectionId,
@@ -57,15 +98,28 @@ impl Plan {
             },
             _ => return Err(Error::Correlation),
         }
-        Ok(Self { review })
+        Ok(Self { review, write: None })
+    }
+    pub(crate) fn with_write(mut self, review: WriteReview, now: u64) -> Result<Self, Error> {
+        review.check(&self.review, now)?;
+        // Do not silently upgrade an existing read-only native history.
+        // Explicit new thread only until stored profile provenance exists.
+        if self.review.resume.is_some() { return Err(Error::Unsupported); }
+        self.write = Some(review);
+        Ok(self)
     }
     pub(crate) fn operation(&self) -> Operation {
         if self.review.resume.is_some() { Operation::ResumeThread } else { Operation::StartThread }
     }
     pub(crate) fn params(&self) -> Result<Map<String, Value>, Error> {
         let r = &self.review;
+        let write = self.write.is_some();
         let base = Configuration { model: &r.model, model_provider: "openai", cwd: &r.cwd,
-            approval_policy: "never", approvals_reviewer: "user", sandbox: "read-only" };
+            approval_policy: if write { "on-request" } else { "never" }, approvals_reviewer: "user",
+            sandbox: if write { "workspace-write" } else { "read-only" },
+            config: self.write.as_ref().map(|_| WriteConfig { sandbox_workspace_write: WorkspaceConfig {
+                writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true,
+            } }) };
         let v = if let Some((_, raw)) = &r.resume {
             serde_json::to_value(Resume { config: base, thread_id: raw, exclude_turns: true })
         } else {
@@ -79,7 +133,13 @@ impl Plan {
 struct Configuration<'a> {
     model: &'a str, model_provider: &'static str, cwd: &'a str,
     approval_policy: &'static str, approvals_reviewer: &'static str, sandbox: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<WriteConfig>,
 }
+#[derive(Serialize)]
+struct WriteConfig { sandbox_workspace_write: WorkspaceConfig }
+#[derive(Serialize)]
+struct WorkspaceConfig { writable_roots: [(); 0], network_access: bool, exclude_slash_tmp: bool, exclude_tmpdir_env_var: bool }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Start<'a> { #[serde(flatten)] config: Configuration<'a>, ephemeral: bool }
@@ -102,7 +162,10 @@ struct Thread {
 enum Sandbox {
     #[serde(rename_all = "camelCase")]
     ReadOnly { network_access: bool },
-    WorkspaceWrite, DangerFullAccess, ExternalSandbox,
+    #[serde(rename_all = "camelCase")]
+    WorkspaceWrite { writable_roots: Vec<String>, network_access: bool,
+        exclude_slash_tmp: bool, exclude_tmpdir_env_var: bool },
+    DangerFullAccess, ExternalSandbox,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +184,13 @@ pub struct View<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub resumed: bool,
 }
+/// The provider-reported legacy sandbox is not physical containment proof.
+pub struct WriteView<'a> {
+    pub wire_id: &'a str,
+    pub cwd: &'a str,
+    pub writable_roots: &'a [String],
+    pub containment_revision: Digest,
+}
 
 /// Private provenance cannot be fabricated by constructing a Decoded value.
 /// Raw thread ID never appears in Debug. Not a durable credential or grant.
@@ -137,12 +207,18 @@ impl Verified {
     pub(crate) fn items_revision(&self) -> Option<&str> { self.items_revision.as_deref() }
     pub(crate) fn matches(&self, plan: &Plan, now: u64) -> bool {
         &self.plan == plan && now < plan.review.expires_ms
+            && plan.write.as_ref().is_none_or(|w| now < w.expires_ms)
     }
+    pub(crate) fn write_current(&self, now: u64) -> bool {
+        self.plan.write.as_ref().is_some_and(|w| now < w.expires_ms)
+    }
+    pub fn write_review(&self) -> Option<&WriteReview> { self.plan.write.as_ref() }
     pub(crate) fn current(&self, lease: &Lease, connection: &ConnectionId, binding: &ThreadBinding,
         native: Option<&NativeThreadRef>, policy: Digest, now: u64) -> bool {
         let r = &self.plan.review;
         &r.lease == lease && &r.connection == connection && &r.binding == binding
             && native == Some(&self.native) && r.policy_revision == policy && now < r.expires_ms
+            && self.plan.write.as_ref().is_none_or(|w| now < w.expires_ms)
     }
 }
 fn check_response<'a>(plan: &Plan, v: &'a Response) -> Result<View<'a>, Error> {
@@ -154,8 +230,8 @@ fn check_response<'a>(plan: &Plan, v: &'a Response) -> Result<View<'a>, Error> {
         || v.cwd != r.cwd || thread.cwd != r.cwd || v.reasoning_effort != r.reasoning_effort
         || thread.reasoning_effort != r.reasoning_effort
         || v.service_tier.as_deref().is_some_and(|tier| tier != "default")
-        || v.approval_policy != "never" || v.approvals_reviewer != "user"
-        || !matches!(&v.sandbox, Sandbox::ReadOnly { network_access: false })
+        || v.approvals_reviewer != "user"
+        || !sandbox_matches(plan, v)
         || thread.ephemeral || thread.status != ThreadStatus::Idle || !thread.turns.is_empty() {
         return Err(Error::Unsupported);
     }
@@ -165,12 +241,32 @@ fn check_response<'a>(plan: &Plan, v: &'a Response) -> Result<View<'a>, Error> {
     Ok(View { wire_id: &thread.id, model: &v.model, cwd: &v.cwd,
         reasoning_effort: v.reasoning_effort.as_deref(), resumed: r.resume.is_some() })
 }
+fn sandbox_matches(plan: &Plan, v: &Response) -> bool {
+    match (&plan.write, &v.sandbox) {
+        (None, Sandbox::ReadOnly { network_access: false }) => v.approval_policy == "never",
+        (Some(review), Sandbox::WorkspaceWrite { writable_roots, network_access: false,
+            exclude_slash_tmp: true, exclude_tmpdir_env_var: true }) => {
+            v.approval_policy == "on-request" && writable_roots == &review.expected_extra_roots
+        },
+        _ => false,
+    }
+}
 pub(crate) fn decode(plan: &Plan, line: &str, now: u64, host: &mut impl Host) -> Result<Verified, Error> {
     if now >= plan.review.expires_ms { return Err(Error::Correlation); }
     let v: Response = body(line, false)?;
     let view = check_response(plan, &v)?;
     let evidence = host.verify_thread(&plan.review, view)?;
     if evidence == plan.review.evidence { return Err(Error::Correlation); }
+    if let Some(review) = &plan.write {
+        review.check(&plan.review, now)?;
+        let Sandbox::WorkspaceWrite { writable_roots, .. } = &v.sandbox else { return Err(Error::Unsupported); };
+        let write_evidence = host.verify_write_profile(review, WriteView {
+            wire_id: &v.thread.id, cwd: &v.cwd, writable_roots,
+            containment_revision: review.containment_revision,
+        })?;
+        if write_evidence == review.evidence || write_evidence == evidence
+            || write_evidence == plan.review.evidence { return Err(Error::Correlation); }
+    }
     let native = host.thread(&v.thread.id)?;
     if plan.review.resume.as_ref().is_some_and(|(expected, _)| expected != &native) {
         return Err(Error::Correlation);
@@ -235,6 +331,57 @@ mod tests {
         assert_eq!(p.operation(), Operation::ResumeThread);
         assert_eq!(v["threadId"], "wire"); assert_eq!(v["excludeTurns"], true);
         assert!(!v.contains_key("history")); assert!(!v.contains_key("path"));
+    }
+    fn write_plan() -> Plan {
+        let mut p = plan(false);
+        // Recreate binding with permissions capability rather than granting
+        // write on the original read-only test binding.
+        let selection = p.review.binding.binding().selection().clone();
+        let account = AccountSnapshot { key: selection.account.clone(), scope: selection.scope.clone(),
+            state: AccountState::Active, billing: Billing::Subscription, valid_until_ms: 1000 };
+        let negotiated = Negotiated { account: selection.account.clone(), model: selection.model.clone(),
+            revision: NegotiationId::parse("rev").unwrap(), contract: Version::V1, valid_until_ms: 1000,
+            capabilities: Capabilities { agent: Support::Supported, permissions: Support::Supported, ..Capabilities::default() }, efforts: vec![] };
+        let b = Binding::admit(selection, &account, &negotiated, 0).unwrap();
+        p.review.binding = ThreadBinding::new(ThreadId::parse("thread").unwrap(), b, ThreadOrigin::New).unwrap();
+        let w = WriteReview { thread_review: p.review.evidence.clone(), lease: p.review.lease.clone(),
+            connection: p.review.connection.clone(), policy_revision: p.review.policy_revision,
+            root: p.review.cwd.clone(), expected_extra_roots: vec![], containment_revision: [7;32],
+            evidence: EvidenceId::parse("write").unwrap(), expires_ms: 80, confirmed: true, containment_verified: true };
+        p.with_write(w, 1).unwrap()
+    }
+    #[test]
+    fn write_is_explicit_and_requests_only_bounded_workspace() {
+        let p = write_plan();
+        let v = p.params().unwrap();
+        assert_eq!(v["sandbox"], "workspace-write");
+        assert_eq!(v["approvalPolicy"], "on-request");
+        assert_eq!(v["config"]["sandbox_workspace_write"]["network_access"], false);
+        assert_eq!(v["config"]["sandbox_workspace_write"]["exclude_slash_tmp"], true);
+        assert_eq!(v["config"]["sandbox_workspace_write"]["exclude_tmpdir_env_var"], true);
+        assert_eq!(v["config"]["sandbox_workspace_write"]["writable_roots"], serde_json::json!([]));
+        let mut w = p.write.clone().unwrap();
+        w.confirmed = false;
+        assert!(w.check(&p.review, 1).is_err());
+        assert!(p.write.as_ref().unwrap().check(&p.review, 80).is_err());
+    }
+    #[test]
+    fn effective_write_reply_rejects_network_temp_and_extra_roots() {
+        let p = write_plan();
+        let mut v = response(&p);
+        v["result"]["approvalPolicy"] = Value::from("on-request");
+        v["result"]["sandbox"] = serde_json::json!({"type":"workspaceWrite","networkAccess":false,
+            "excludeSlashTmp":true,"excludeTmpdirEnvVar":true,"writableRoots":[]});
+        assert!(valid(&p, &v));
+        for (k, value) in [("networkAccess", Value::Bool(true)), ("excludeSlashTmp", Value::Bool(false)),
+            ("excludeTmpdirEnvVar", Value::Bool(false)), ("writableRoots", serde_json::json!(["/outside"]))] {
+            let mut other = v.clone();
+            other["result"]["sandbox"][k] = value;
+            assert!(!valid(&p, &other));
+        }
+        let mut other = v;
+        other["result"]["approvalPolicy"] = Value::from("never");
+        assert!(!valid(&p, &other));
     }
     #[test]
     fn live_response_must_match_model_workspace_and_policy() {

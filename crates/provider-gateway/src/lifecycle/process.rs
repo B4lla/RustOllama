@@ -369,6 +369,24 @@ impl Process {
         }
     }
 
+    /// Explicit new-thread workspace-write lab. No existing history upgrade,
+    /// no network, extra root or session grants. Host proves containment.
+    pub async fn open_write_thread_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
+        review: codex::wire_v2::threads::Review, write: codex::wire_v2::threads::WriteReview,
+        account: &AccountSnapshot, negotiated: &Negotiated, policy: Digest,
+        decoder: &codex::wire_v2::Decoder, host: &mut impl codex::wire_v2::Host,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        let now = clock();
+        self.revalidate_pinned_auth(pool, transport, now, decoder, host)?;
+        Self::budget(transport.lease().deadline_ms.min(write.expires_ms), now, timeout_ms)?;
+        let (operation, params) = transport.prepare_thread_mode(pool, now, review, Some(write), account, negotiated, policy)?;
+        match self.send(pool, transport, operation, account, negotiated, policy, Some(params), timeout_ms, clock).await {
+            Ok(ticket) => Ok(ticket),
+            Err(e) => Err(self.io_failed(pool, transport, e)),
+        }
+    }
+
     /// No arbitrary thread id, provider, tier or policy override. This
     /// proof still does not replace Book::bind_native or effect review.
     pub async fn send_text_pinned(&mut self, pool: &mut Pool, transport: &mut Transport,
