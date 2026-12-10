@@ -10,6 +10,10 @@ pub mod retrieval;
 pub mod text_attachments;
 pub mod document_attachments;
 pub mod attachment_context;
+pub mod attachment_draft;
+pub mod diff_context;
+#[cfg(feature = "image-lab")]
+pub mod multimodal_context;
 #[cfg(feature = "ocr-lab")]
 pub mod ocr_extractor;
 pub mod index_reconcile;

@@ -54,3 +54,7 @@ Siete pruebas nuevas escritas, no ejecutadas. Sin nuevas dependencias ni cambio 
 ## F09 OCR y contexto
 
 Cinco pruebas nuevas escritas, no ejecutadas; feature ocr-lab reutiliza document/image-lab, adaptadores manuales no instalados. Sin sandbox, generación OCR comprobada, captioning ni tokenizer. Ver `docs/evidence/f09-ocr-context/closure.md`.
+
+## F09 multimodal y selección de adjuntos
+
+Cinco pruebas nuevas escritas, no ejecutadas. Payload RGBA8 local, receipt de caption, refs de hunks y estado de draft; no runtime de visión, parser integrado, UI real ni tokenizer. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
