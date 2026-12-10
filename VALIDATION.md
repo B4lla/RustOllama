@@ -18,3 +18,20 @@ Endurecimiento: Intent expone URL exacta y revalida approval expiry durante efec
 F11c: 18 pruebas Rust nuevas escritas, no ejecutadas (34 acumuladas en PR #16). Sin nuevas dependencias/migraciones. No se ha ejecutado HTML/JS, navegador, IPC, red ni filesystem. Ver docs/evidence/f11c-artifact-preview/closure.md.
 
 Ampliación F11c: origen e ID de revisión únicos en el Pool incluso entre Gate distintos; alias de directorios por casefold rechazados, no renovar evidencia ya expirada, inicio/idle acotados, máximo 256 recursos servidos/8 MiB acumulados por preview, mismatch de hash cuarentena. Calculator nativa de enteros acotados con inputs/rango/paso, DAG de operaciones tipadas sin eval, cambios atómicos y revisión local. Export de un archivo nuevo exclusivamente con Write/Ask y aprobación distinta, source/destino/policy/scope/TTL exactos, create-new verificado, Unknown/reconcile sin replay. No escritura/ejecución física, UI, ZIP o publicación. Seis pruebas adicionales escritas, no ejecutadas; integración F06b, host y journal pendientes. Límites provisionales.
+
+
+## F11 — visor local inerte del navegador
+
+Rust 1.85.1, Linux: `cargo test --locked -p ai-cli -p ai-tool-broker` (78
+pruebas), build de `ai-cli`. La prueba del CLI abre un lote real de archivos
+temporales, verifica navegación, búsqueda y lectura de HTML como texto, y
+rechaza cambios de bytes, symlinks y archivos no declarados. Los tests del
+panel cubren historial, pestañas, alias y límites. No se usó WebView ni red.
+
+`cargo clippy --locked -p ai-tool-broker -p ai-cli --all-targets -- -D warnings`
+aún tropieza con diagnósticos existentes en `browser/artifact/export.rs` y
+`performance/src/experiments.rs`. Clippy normal termina con esos avisos y
+otro previo en `tests/browser_fetch.rs`; no se modificaron esos módulos. El
+workflow F11 nuevo corre tests y build
+sin alterar las exigencias del CI general. Integración gráfica y host
+navegable WebView2/localhost siguen pendientes.

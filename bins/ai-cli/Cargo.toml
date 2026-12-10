@@ -13,3 +13,9 @@ workspace = true
 ai-domain = { path = "../../crates/domain" }
 ai-ipc = { path = "../../crates/ipc" }
 ai-performance = { path = "../../crates/performance" }
+ai-tool-broker = { path = "../../crates/tool-broker" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

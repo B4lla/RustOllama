@@ -1,0 +1,30 @@
+name: F11 local browser checks
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/f11-local-browser.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'bins/ai-cli/**'
+      - 'crates/tool-broker/**'
+permissions:
+  contents: read
+jobs:
+  local-browser:
+    name: Local source browser on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Exercise browser session and policy contracts
+        run: cargo +1.85.1 test --locked -p ai-cli -p ai-tool-broker
+      - name: Build native CLI
+        run: cargo +1.85.1 build --locked -p ai-cli

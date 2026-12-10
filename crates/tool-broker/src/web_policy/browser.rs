@@ -2,6 +2,7 @@
 //! instantiate WebView2, sandbox it, intercept requests or grant egress.
 //! No privileged IPC, downloads, uploads, credentials or scripting surface.
 pub mod artifact;
+pub mod local_view;
 use super::RemotePolicy;
 use crate::Scope;
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};

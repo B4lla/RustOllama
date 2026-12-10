@@ -16,7 +16,7 @@ const MAX_IDLE:u64=60_000;
 fn field(h:&mut Sha256,b:&[u8]){h.update((b.len() as u64).to_be_bytes());h.update(b);}
 fn hash(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn id(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))}
-fn path(s:&str)->bool{
+pub(super) fn path(s:&str)->bool{
     !s.is_empty()&&s.len()<=256&&s.split('/').all(|p|!p.is_empty()&&!p.starts_with('.')&&!p.ends_with('.')
         &&p.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))
         &&!matches!(p.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
