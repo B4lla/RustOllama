@@ -3,13 +3,13 @@
 //! URLs, or provider payloads are persisted. The principal must validate ACLs,
 //! canonical aliases and storage durability, and serialize all native effects.
 //! A crash retains every reservation. Never clear a hold from timeout alone.
-use crate::{AccountKey, AccountSnapshot, AccountState, Billing, Scope, Negotiated, ThreadId};
+use crate::{AccountId, AccountKey, AccountSnapshot, AccountState, Billing, Scope, Negotiated, ThreadId};
 use crate::codex::{ConnectionId, wire_v2::auth_events::ActiveReview};
 use crate::lifecycle::{Lease, process::reuse::Retention};
 use crate::codex::checkpoint::{Anchor, Stamp, Claim, Saved, RestoreReview, CheckpointView};
 use crate::lifecycle::{Pool, sessions::{Book, Segment}};
 use crate::lifecycle::{Digest, process::onboarding::{Prepared, Registration}};
-use ai_domain::{EvidenceId, RunId};
+use ai_domain::{EvidenceId, OwnerId, RunId};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -25,7 +25,7 @@ const MAX_TTL_MS: u64 = 60_000;
 pub enum Error { Io, Busy, Path, Integrity, Limit, Stale, State, Review, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Status { Enrolling, Ready, InUse, Parked, Revoked, Uncertain, LoggingOut, LoggedOut }
+pub enum Status { Enrolling, RegistrationPending, Ready, InUse, Parked, Revoked, Uncertain, LoggingOut, LoggedOut, Removed }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key { owner: String, provider: String, account: String }
@@ -87,6 +87,10 @@ enum Change {
         fingerprint: Digest, expected_identity: Option<Digest> },
     Register { key: Key, generation: u64, claim: String, fingerprint: Digest,
         identity: Digest, identity_evidence: String, exit_evidence: String },
+    StageRegistration { key: Key, generation: u64, claim: String, fingerprint: Digest,
+        identity: Digest, identity_evidence: String, exit_evidence: String },
+    ActivateRegistration { key: Key, generation: u64, claim: String, staged: String },
+    Remove { key: Key, generation: u64 },
     Acquire { key: Key, generation: u64, run: String },
     Release { key: Key, generation: u64, run: String },
     AcquireScoped { key: Key, generation: u64, run: String, claim: Claim },
@@ -112,6 +116,7 @@ struct Record { entry: Entry, checksum: Digest }
 #[derive(Clone, Default)]
 struct State {
     profiles: BTreeMap<Key, Profile>,
+    registration_pending: BTreeMap<Key, String>,
     evidence: BTreeSet<String>,
     runs: BTreeSet<String>,
     scoped: BTreeMap<Key, Claim>,
@@ -128,7 +133,8 @@ impl State {
             return Err(Error::Integrity);
         }
         let key = match &e.change {
-            Change::Enroll { key, .. } | Change::Register { key, .. } | Change::Acquire { key, .. }
+            Change::Enroll { key, .. } | Change::Register { key, .. } | Change::StageRegistration { key, .. }
+            | Change::ActivateRegistration { key, .. } | Change::Remove { key, .. } | Change::Acquire { key, .. }
             | Change::Release { key, .. } | Change::Revoke { key, .. } | Change::Fence { key, .. }
             | Change::Reconcile { key, .. } | Change::BeginLogout { key, .. }
             | Change::FinishLogout { key, .. } | Change::AcquireScoped { key, .. }
@@ -150,7 +156,8 @@ impl State {
                     schema: *schema, policy: *policy, identity: *expected_identity, generation: 1,
                     status: Status::Enrolling, hold: Some(e.evidence.clone()), fingerprint: *fingerprint });
             },
-            Change::Register { generation, claim, fingerprint, identity, identity_evidence, exit_evidence, .. } => {
+            Change::Register { generation, claim, fingerprint, identity, identity_evidence, exit_evidence, .. }
+            | Change::StageRegistration { generation, claim, fingerprint, identity, identity_evidence, exit_evidence, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
                 if p.generation != *generation || p.status != Status::Enrolling || p.hold.as_ref() != Some(claim)
                     || p.fingerprint != *fingerprint || !nonzero(*identity)
@@ -161,8 +168,34 @@ impl State {
                     || self.evidence.contains(exit_evidence) {
                     return Err(Error::Review);
                 }
-                p.identity = Some(*identity); p.status = Status::Ready; p.hold = None;
+                p.identity = Some(*identity);
+                if matches!(&e.change, Change::StageRegistration { .. }) {
+                    p.status = Status::RegistrationPending;
+                    self.registration_pending.insert(key.clone(), e.evidence.clone());
+                } else {
+                    p.status = Status::Ready; p.hold = None;
+                }
                 self.evidence.insert(identity_evidence.clone()); self.evidence.insert(exit_evidence.clone());
+            },
+            Change::ActivateRegistration { generation, claim, staged, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                if p.generation != *generation || p.status != Status::RegistrationPending
+                    || p.hold.as_ref() != Some(claim) || self.registration_pending.get(key) != Some(staged)
+                    || p.identity.is_none() { return Err(Error::Stale); }
+                self.registration_pending.remove(key);
+                p.status = Status::Ready; p.hold = None;
+            },
+            Change::Remove { generation, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                if p.generation != *generation || p.status != Status::LoggedOut || p.hold.is_some()
+                    || self.scoped.contains_key(key) || self.parked.contains_key(key)
+                    || self.retained_active.contains_key(key) || self.registration_pending.contains_key(key) {
+                    return Err(Error::State);
+                }
+                p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
+                p.status = Status::Removed;
+                // Keep tombstone and historical checkpoint reservations to
+                // prevent reuse of old identities or native thread mappings.
             },
             Change::Acquire { generation, run, .. } => {
                 if self.scoped.contains_key(key)||self.checkpoints.keys().any(|(k,_)|k==key){return Err(Error::State);}
@@ -265,7 +298,7 @@ impl State {
             },
             Change::Revoke { generation, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
-                if p.generation != *generation || matches!(p.status, Status::Revoked | Status::LoggingOut | Status::LoggedOut) {
+                if p.generation != *generation || matches!(p.status, Status::Revoked | Status::LoggingOut | Status::LoggedOut | Status::Removed) {
                     return Err(Error::Stale);
                 }
                 p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
@@ -274,7 +307,7 @@ impl State {
             Change::Fence { generation, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
                 if p.generation != *generation || p.hold.is_none()
-                    || !matches!(p.status, Status::Enrolling | Status::InUse | Status::Parked) {
+                    || !matches!(p.status, Status::Enrolling | Status::RegistrationPending | Status::InUse | Status::Parked) {
                     return Err(Error::State);
                 }
                 p.status = Status::Uncertain;
@@ -311,6 +344,7 @@ impl State {
                 self.scoped.remove(key);
                 self.parked.remove(key);
                 self.retained_active.remove(key);
+                self.registration_pending.remove(key);
             },
         }
         self.evidence.insert(e.evidence.clone());
@@ -410,6 +444,21 @@ impl Journal {
     pub fn view(&self, account: &AccountKey) -> Result<Option<View>, Error> {
         self.healthy()?; Ok(self.state.profiles.get(&Key::from(account)).map(View::from))
     }
+    /// Owner-scoped, bounded public metadata. Never expose native identity,
+    /// profile path/hash, credentials, or another owner's account IDs.
+    /// Removed tombstones are not listed; a row is not a broker grant.
+    pub fn list_accounts(&self, store: &mut impl AnchorStore, owner: &OwnerId,
+        after: Option<&AccountId>, limit: usize) -> Result<Vec<AccountSummary>, Error> {
+        self.require_published(store)?;
+        if limit == 0 || limit > 64 { return Err(Error::Limit); }
+        self.state.profiles.iter().filter(|(k, p)| k.owner == owner.as_str()
+            && k.provider == "codex" && p.status != Status::Removed
+            && after.is_none_or(|a| k.account.as_str() > a.as_str()))
+            .take(limit).map(|(k, p)| Ok(AccountSummary {
+                account: AccountId::parse(&k.account).map_err(|_| Error::Integrity)?,
+                generation: p.generation, status: p.status, held: p.hold.is_some(),
+            })).collect()
+    }
     /// Called by the onboarding host BEFORE spawning the child. Profile
     /// identity/path ownership must already have been independently reviewed.
     pub fn reserve_onboarding(&mut self, p: &Prepared, claim: &EvidenceId, now: u64) -> Result<(), Error> {
@@ -446,7 +495,7 @@ impl Journal {
         let previous = self.require_published(store)?;
         let key = Key::from(&p.review().account);
         let slot = self.state.profiles.get(&key).ok_or(Error::State)?;
-        if slot.status != Status::Enrolling || slot.fingerprint != p.fingerprint()
+        if !matches!(slot.status, Status::Enrolling | Status::RegistrationPending) || slot.fingerprint != p.fingerprint()
             || slot.hold.as_deref() != Some(claim.as_str()) || evidence == claim {
             return Err(Error::Stale);
         }
@@ -472,10 +521,52 @@ impl Journal {
             identity_evidence: r.receipt.evidence().as_str().into(), exit_evidence: r.exit_evidence.as_str().into() })
     }
 
+    /// Stage the verified receipt but retain the hold until the central
+    /// registry confirms this exact published anchor. No inference admission
+    /// is possible from RegistrationPending, including after a restart.
     pub fn commit_registration(&mut self, store: &mut impl AnchorStore, r: Registration,
         registry_commit: &EvidenceId, now: u64) -> Result<Anchor, Error> {
         let previous = self.require_published(store)?;
-        self.register(r, registry_commit, now)?;
+        let key = Key::from(r.receipt.account());
+        let p = self.state.profiles.get(&key).ok_or(Error::State)?;
+        if r.receipt.profile_root() != p.profile || r.receipt.release() != p.release
+            || r.receipt.schema() != p.schema || r.receipt.policy_revision() != p.policy
+            || r.receipt.verified_ms() > now || now.saturating_sub(r.receipt.verified_ms()) >= MAX_TTL_MS {
+            return Err(Error::Review);
+        }
+        self.append(now, registry_commit, Change::StageRegistration { key, generation: p.generation,
+            claim: r.claim.as_str().into(), fingerprint: r.fingerprint, identity: r.receipt.identity(),
+            identity_evidence: r.receipt.evidence().as_str().into(), exit_evidence: r.exit_evidence.as_str().into() })?;
+        self.publish_current(store, previous)
+    }
+    pub fn commit_activation(&mut self, store: &mut impl AnchorStore, now: u64,
+        review: &ActivationReview) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        if review.anchor != previous || review.observed_ms > now || now >= review.expires_ms
+            || review.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS
+            || !review.registry_verified || !review.native_profile_verified || !review.no_live_workers {
+            return Err(Error::Review);
+        }
+        self.append(now, &review.evidence, Change::ActivateRegistration {
+            key: Key::from(&review.account), generation: review.generation,
+            claim: review.claim.as_str().into(), staged: review.staged.as_str().into(),
+        })?;
+        self.publish_current(store, previous)
+    }
+    /// Logical removal only after native logout and independently reviewed
+    /// physical profile/credential cleanup. Retain the tombstone.
+    pub fn commit_remove(&mut self, store: &mut impl AnchorStore, now: u64,
+        review: &RemovalReview) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        if review.anchor != previous || review.observed_ms > now || now >= review.expires_ms
+            || review.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS
+            || !review.confirmed || !review.registry_removed || !review.credentials_removed
+            || !review.profile_cleanup_verified || !review.no_live_workers || !review.effects_resolved {
+            return Err(Error::Review);
+        }
+        self.append(now, &review.evidence, Change::Remove {
+            key: Key::from(&review.account), generation: review.generation,
+        })?;
         self.publish_current(store, previous)
     }
 
@@ -934,6 +1025,22 @@ pub struct ParkExitReview {
     pub confirmed: bool, pub exit_verified: bool, pub effects_resolved: bool,
     pub registry_verified: bool, pub checkpoint_verified: bool,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSummary {
+    pub account: AccountId, pub generation: u64, pub status: Status, pub held: bool,
+}
+/// Fresh central readback of the exact staged registration, not a grant.
+pub struct ActivationReview {
+    pub account: AccountKey, pub generation: u64, pub claim: EvidenceId, pub staged: EvidenceId,
+    pub anchor: Anchor, pub evidence: EvidenceId, pub observed_ms: u64, pub expires_ms: u64,
+    pub registry_verified: bool, pub native_profile_verified: bool, pub no_live_workers: bool,
+}
+pub struct RemovalReview {
+    pub account: AccountKey, pub generation: u64, pub anchor: Anchor, pub evidence: EvidenceId,
+    pub observed_ms: u64, pub expires_ms: u64, pub confirmed: bool,
+    pub registry_removed: bool, pub credentials_removed: bool, pub profile_cleanup_verified: bool,
+    pub no_live_workers: bool, pub effects_resolved: bool,
+}
 pub struct SelectionReview {
     pub snapshot: AccountSnapshot, pub scope: Scope, pub generation: u64,
     pub profile: Digest, pub identity: Digest, pub release: Digest, pub policy: Digest,
@@ -956,7 +1063,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::{AccountId, ProviderId};
-    use ai_domain::OwnerId;
     fn ev(s: &str) -> EvidenceId { EvidenceId::parse(s).unwrap() }
     fn key(s: &str) -> AccountKey {
         AccountKey { owner: OwnerId::parse("owner").unwrap(), provider: ProviderId::parse("codex").unwrap(),
@@ -971,6 +1077,60 @@ mod tests {
         j.append(2, &ev("registry"), Change::Register { key: Key::from(k), generation: 1,
             claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
             identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+    }
+    #[test]
+    fn registration_requires_published_activation_and_removal_requires_logout() {
+        struct Store(Anchor);
+        impl AnchorStore for Store {
+            fn current(&mut self) -> Result<Anchor, Error> { Ok(self.0) }
+            fn compare_and_swap(&mut self, old: Anchor, new: Anchor) -> Result<(), Error> {
+                if self.0 != old { return Err(Error::Stale); }
+                self.0 = new; Ok(())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("profiles.log");
+        let account = key("a");
+        let k = Key::from(&account);
+        let mut j = Journal::create(&path, [9;32]).unwrap();
+        j.append(1, &ev("claim"), enroll(&account, [1;32])).unwrap();
+        j.append(2, &ev("staged"), Change::StageRegistration { key: k.clone(), generation: 1,
+            claim: "claim".into(), fingerprint: [5;32], identity: [6;32],
+            identity_evidence: "identity".into(), exit_evidence: "exit".into() }).unwrap();
+        let mut store = Store(j.anchor().unwrap());
+        drop(j);
+        let mut j = Journal::open(&path, [9;32]).unwrap();
+        let list = j.list_accounts(&mut store, &account.owner, None, 16).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, Status::RegistrationPending);
+        assert!(list[0].held);
+        assert!(j.list_accounts(&mut store, &OwnerId::parse("other").unwrap(), None, 16).unwrap().is_empty());
+        assert!(j.append(3, &ev("bad-run"), Change::Acquire { key: k.clone(), generation: 1, run: "run".into() }).is_err());
+        let mut activation = ActivationReview { account: account.clone(), generation: 1, claim: ev("claim"),
+            staged: ev("staged"), anchor: store.0, evidence: ev("activated"), observed_ms: 3, expires_ms: 20,
+            registry_verified: false, native_profile_verified: true, no_live_workers: true };
+        assert!(j.commit_activation(&mut store, 3, &activation).is_err());
+        activation.registry_verified = true;
+        j.commit_activation(&mut store, 3, &activation).unwrap();
+        assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Ready);
+        assert!(j.commit_activation(&mut store, 3, &activation).is_err());
+        let mut removal = RemovalReview { account: account.clone(), generation: 1, anchor: store.0,
+            evidence: ev("removed"), observed_ms: 4, expires_ms: 20, confirmed: true, registry_removed: true,
+            credentials_removed: true, profile_cleanup_verified: true, no_live_workers: true, effects_resolved: true };
+        assert!(j.commit_remove(&mut store, 4, &removal).is_err());
+        j.commit_revoke(&mut store, 4, &account, 1, true, &ev("revoke")).unwrap();
+        j.commit_reconcile(&mut store, 5, &ReconcileReview { account: account.clone(), generation: 2,
+            evidence: ev("logout"), confirmed: true, exit_verified: true, effects_resolved: true,
+            registry_revocation_verified: true, logout_verified: true }).unwrap();
+        removal.generation = 3; removal.anchor = store.0;
+        removal.credentials_removed = false;
+        assert!(j.commit_remove(&mut store, 6, &removal).is_err());
+        removal.credentials_removed = true;
+        j.commit_remove(&mut store, 6, &removal).unwrap();
+        assert!(j.list_accounts(&mut store, &account.owner, None, 16).unwrap().is_empty());
+        assert_eq!(j.view(&account).unwrap().unwrap().status, Status::Removed);
+        assert!(j.append(7, &ev("new"), enroll(&account, [8;32])).is_err());
+        assert!(j.commit_revoke(&mut store, 7, &account, 4, true, &ev("again")).is_err());
     }
     #[test]
     fn onboarding_fence_retains_claim_and_prevents_reenrollment() {

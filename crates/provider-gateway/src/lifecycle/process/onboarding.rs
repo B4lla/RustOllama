@@ -5,7 +5,7 @@
 use super::{canonical, field, hash_file, overlap, Error, READ_BYTES, MAX_IO_MS};
 use crate::{codex, framing};
 use crate::codex::wire_v2::{self, auth};
-use crate::codex::profile_journal::{Journal, AnchorStore};
+use crate::codex::{checkpoint::Anchor, profile_journal::{Journal, AnchorStore, ActivationReview}};
 use crate::lifecycle::Digest;
 use ai_domain::EvidenceId;
 use serde::Deserialize;
@@ -97,6 +97,12 @@ pub trait Host: auth::Host {
     /// local durable hold remains locked even when this is unavailable.
     fn uncertainty_evidence(&mut self, _prepared: &Prepared, _claim: &EvidenceId,
         _now: u64) -> Result<EvidenceId, Error> { Err(Error::Review) }
+    /// Read back the centrally staged registration after local anchor
+    /// publication. Central admission must also require final local Ready.
+    fn confirm_registration(&mut self, _prepared: &Prepared, _claim: &EvidenceId,
+        _staged: &EvidenceId, _anchor: Anchor, _now: u64) -> Result<ActivationReview, Error> {
+        Err(Error::Review)
+    }
     fn verify_initialized(&mut self, prepared: &Prepared, response: &wire_v2::startup::InitializeResponse) -> bool;
     /// Verify the entire child tree/resources and durable native profile
     /// after actual exit. Must not register/release the profile here.
@@ -554,7 +560,22 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
                 return Err(Error::Review);
             }
             let evidence = register(&registration, now)?;
-            self.journal.commit_registration(self.store, registration, &evidence, now)
+            let staged = self.journal.commit_registration(self.store, registration, &evidence, now)
+                .map_err(|_| Error::Review)?;
+            let observed = clock();
+            if observed < now || observed >= self.process.prepared.review.expires_ms {
+                return Err(Error::Timeout);
+            }
+            let activation = self.authority.confirm_registration(&self.process.prepared,
+                &self.process.claim, &evidence, staged, observed)?;
+            if activation.account != self.process.prepared.review.account
+                || activation.claim != self.process.claim || activation.staged != evidence
+                || activation.anchor != staged { return Err(Error::Review); }
+            let final_now = clock();
+            if final_now < observed || final_now >= self.process.prepared.review.expires_ms {
+                return Err(Error::Timeout);
+            }
+            self.journal.commit_activation(self.store, final_now, &activation)
                 .map_err(|_| Error::Review)?;
             Ok(())
         })();
