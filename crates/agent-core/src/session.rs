@@ -93,7 +93,7 @@ impl Session {
         result
     }
 
-    fn fail(&mut self, failure: Failure) -> Error {
+    pub(crate) fn fail(&mut self, failure: Failure) -> Error {
         let error = self.harness.stop(failure);
         self.clear();
         error
