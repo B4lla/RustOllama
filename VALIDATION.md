@@ -12,3 +12,14 @@
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
 
 F05/F04a terminal streaming: 9 pruebas ordinarias nuevas y 1 smoke PTY ignorado por defecto (más fixture), escritas no ejecutadas. portable-pty =0.9.0 opcional; lockfile/MSRV/licencias y OS pendientes. No sandbox, árbol, emulador, IPC ni integración de agente. Ver `docs/evidence/f05-terminal-streaming/closure.md`.
+
+
+## F05 — PTY nativa y recibo de cierre
+
+Rust 1.85.1 con Cargo.lock versionado en la rama, portable-pty 0.9.0
+opt-in. En Linux se ejecutaron los dos smokes PTY reales: interacción,
+resize aceptado y salida final preservada; cierre de un hijo activo y
+unión del reader. Con canario sintético no heredado. Se prueban además
+presupuesto de cierre, recibo pendiente y resultado estable. El workflow
+F05 valida Linux y Windows por separado. Sin árbol completo, aislamiento
+OS, rendimiento en el equipo del usuario ni integración del workbench.

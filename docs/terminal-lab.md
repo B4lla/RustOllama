@@ -43,14 +43,41 @@ El JSON indica `outcome`, `exit_code` (null si no disponible), `success`, `elaps
 
 ## Streaming y terminal humana opcional
 
-`execute_trusted_streaming` conserva la API de autorización y captura del probe, con callback síncrono de chunks retenidos, secuencia global y offset por pipe. El callback debe retornar rápido y no bloquear; false cancela. El JSON CLI añade spawned para distinguir cancelación anterior a spawn de un hijo lanzado. No es spool persistente ni transporte IPC. No afirmar orden de escritura entre pipes.
+`execute_trusted_streaming` conserva autorización y captura del probe, con
+callback síncrono de fragmentos retenidos, secuencia global y offset por
+pipe. El callback debe retornar rápido; false cancela. El JSON CLI
+distingue cancelación previa al spawn de un hijo lanzado. No asegura el
+orden combinado entre pipes.
 
-Feature `pty-lab`: `pty::ManualPtySpec`, `Session::open`, `output_view`, `write_input`, `interrupt_input`, `resize`, `poll`, `request_stop`, `release_io`. El host debe usar un worker dedicado para abrir, controlar y destruir una sesión manual; no enlazar estos métodos a tools ni abrir shells automáticamente. `OutputView` ofrece páginas raw con cursor absoluto y gaps; si el renderer pierde bytes, debe señalar discontinuidad y reiniciar su parser de estado (aún no existe). ETX es entrada, no prueba de señal. `request_stop` no confirma exit ni árbol; conservar sesión hasta observar exit y cierre reader. Las llamadas nativas, release y drop pueden bloquear, y un reader puede seguir vivo. No habilitar producto.
+PTY humana, feature `pty-lab`: `ManualPtySpec`, `Session::open`, `output_view`,
+`write_input`, `interrupt_input`, `resize`, `poll`, `request_stop` y
+`start_close`. La sesión no se abre desde tools, IPC, modelos ni pestañas
+vacías. La vista ofrece páginas de bytes con cursor y gaps, no un renderer
+ANSI. ETX es entrada, no un recibo de señal. El backend usa un lector
+dedicado; en Unix portable-pty añade `SHELL` y el laboratorio fija
+`TERM=dumb`. No se hereda el entorno general; las pruebas inyectan un canario
+sintético en el proceso padre y comprueban que no llega al hijo.
 
-```sh
-cargo test --locked -p ai-terminal
-cargo test --locked -p ai-terminal --features pty-lab
-# Sólo spike explícito en OS real, no incluye ejecución automática del smoke:
-cargo test --locked -p ai-terminal --features pty-lab --test pty native_pty_input_resize_and_exit -- --ignored --exact
+Valida `CloseBudget` y llama a `start_close` desde el dueño de la sesión.
+Conserva `OutputView` si quieres seguir leyendo el final de la salida.
+Se transfiere el control al hilo de cierre, que solicita parada si el hijo
+sigue activo, observa exit, deja drenar un margen corto y libera writer y
+master. `ClosingSession::poll` no bloquea; `wait` se limita al tiempo
+solicitado. Si no hay recibo, sigue pendiente; no abras otra sesión en
+sustitución como si estuviera cerrada. `Confirmed` exige exit del hijo
+directo, liberación del master/writer y unión del reader. Una desconexión
+normal del peer se distingue de un error de lectura. El recibo no demuestra
+retención completa de bytes ni cierre del árbol. Una operación nativa puede
+seguir bloqueada, sin que eso bloquee un poll del recibo. No habilitar producto.
+
+~~~sh
+cargo test --locked -p ai-terminal -p ai-tool-broker
+cargo test --locked -p ai-terminal -p ai-tool-broker --features ai-terminal/pty-lab
+cargo test --locked -p ai-terminal --features pty-lab --test pty native_pty_ -- --ignored --nocapture --test-threads=1
 cargo clippy --locked -p ai-terminal --all-targets --features pty-lab -- -D warnings
-```
+~~~
+
+El workflow de esta PR corre los dos smokes en Windows y Linux: entrada,
+resize aceptado y salida final, y cierre de un hijo que sigue activo. Usa
+los propios binarios de prueba sin shell ni acceso a credenciales. Son
+smokes del driver PTY, no una prueba de la ventana del producto.
