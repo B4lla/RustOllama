@@ -89,6 +89,8 @@ impl Model {
     /// Native adapters call this for the app close control and (when supported)
     /// the OS close callback. Repeated close requests never imply confirmation.
     pub fn request_window_close(&mut self) -> bool {
+        #[cfg(feature="manual-pty")]
+        if !self.manual_pty.allow_window_close(){self.window_notice=Some(Text::PtyWindowPending);return false;}
         self.pointer_end();
         self.composition_cancel();
         if self.workspace_view.mutation_in_flight(){return false;}
@@ -150,6 +152,8 @@ impl Model {
     /// Consumes exactly one currently valid review. The native adapter owns
     /// the actual window effect; no contents are discarded in this method.
     pub fn confirm_window_close(&mut self, id: u64) -> bool {
+        #[cfg(feature="manual-pty")]
+        if !self.manual_pty.allow_window_close(){self.window_notice=Some(Text::PtyWindowPending);return false;}
         if self.workspace_view.mutation_in_flight() || self.close_review_scope() != Some(CloseScope::Window)
             || self.close_confirm_action() != Some(Action::ConfirmClose(id)) { return false; }
         self.close_review = None;

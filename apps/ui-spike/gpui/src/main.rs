@@ -135,6 +135,13 @@ impl Shell {
         };
         if handled { cx.stop_propagation(); cx.notify(); }
     }
+    #[cfg(feature="manual-pty")]
+    fn manual_pty_key(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>){
+        if !self.editor_focus.is_focused(window)||!window.is_window_active(){return;}
+        let k=&event.keystroke;let m=k.modifiers;
+        let Some(key)=keyboard(&k.key,k.key_char.as_deref(),m.shift,m.control||m.platform,m.alt)else{return;};
+        if self.model.manual_pty_key(key){cx.stop_propagation();cx.notify();}
+    }
     fn editor_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
@@ -847,8 +854,22 @@ impl Render for Shell {
         for spec in self.model.editor_split_controls(){
             split_toolbar=split_toolbar.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
         }
+        let manual_pty_visible={#[cfg(feature="manual-pty")] {self.model.manual_pty_visible()} #[cfg(not(feature="manual-pty"))] {false}};
         let mut terminal_toolbar = div().flex().flex_col().gap(px(SPACE_SMALL));
-        if panel == Panel::Terminal {
+        #[cfg(feature="manual-pty")]
+        if manual_pty_visible {
+            terminal_toolbar=terminal_toolbar.children(self.model.manual_pty_lines().into_iter().map(|line|div().child(line)))
+                .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.manual_pty_controls().into_iter().map(|spec|
+                    optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx))));
+            if let Some(draft)=self.model.manual_pty_draft(){
+                terminal_toolbar=terminal_toolbar.child(div().id("human-pty-line").track_focus(&self.editor_focus).tab_index(0)
+                    .p(px(SPACE_SMALL)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.control))
+                    .child(locale.text(Text::PtyInput)).child(format!("{}│",draft))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,_|window.focus(&this.editor_focus)))
+                    .on_key_down(cx.listener(Self::manual_pty_key)));
+            }
+        }
+        if panel == Panel::Terminal && !manual_pty_visible {
             let mut controls = div().flex().flex_wrap().gap(px(SPACE_SMALL));
             for spec in self.model.terminal_controls(){
                 controls=controls.child(optional_control(spec.id,locale.text(spec.label),spec.action,spec.selected,palette,cx));
@@ -979,7 +1000,7 @@ impl Render for Shell {
             .children(self.model.diagnostic_lines().into_iter().map(|line| div().child(line)))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.diagnostic_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
-            .children((!self.model.git_capture_active() && !self.model.workspace_active()).then_some(toolbar))
+            .children((!self.model.git_capture_active() && !self.model.workspace_active() && !manual_pty_visible).then_some(toolbar))
             .child(div().flex().flex_wrap().gap(px(SPACE_SMALL)).children(self.model.workspace_controls().into_iter().map(|spec|
                 optional_control(spec.id, locale.text(spec.label), spec.action, spec.selected, palette, cx))))
             .child(workspace_tabs)
@@ -1013,7 +1034,7 @@ impl Render for Shell {
             .child(self.model.diff_status())
             .child(self.model.diff_file_status())
             .child(self.model.diff_hunk_status())
-            .child(panes)
+            .children((!manual_pty_visible).then_some(panes))
             .child(composer);
         let details = div().flex().flex_col().gap(px(SPACE)).w(px(f32::from(plan.context_width))).flex_none().p(px(PADDING))
             .child(locale.text(Text::Context))

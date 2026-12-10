@@ -15,6 +15,10 @@ mod history_capture;
 mod preferences_capture;
 mod operations_capture;
 mod model_inventory;
+#[cfg(feature="manual-pty")]
+mod manual_pty;
+#[cfg(feature="manual-pty")]
+pub use manual_pty::Command as ManualPtyCommand;
 mod git_capture;
 mod workspace_view;
 mod workspace_draft;
@@ -251,6 +255,8 @@ struct CloseReview { id: u64, scope: CloseScope, snapshot: CloseSnapshot }
 pub enum Action {
     Select(Panel), OpenNavigation, ReturnNavigation{revision:u64}, Previous, Next, Refresh,
     DiagnosticRefresh(u64), DiagnosticCancel(u64), HistoryCaptureRead(u64), PreferencesCaptureRead(u64), PreferencesCaptureApply(u64), OperationsRead { revision: u64, panel: Panel }, ModelInventoryRead(u64), CatalogPage { revision: u64, next: bool },
+    #[cfg(feature="manual-pty")]
+    ManualPty { revision:u64, command:ManualPtyCommand },
     GitCapture { revision: u64, command: GitCaptureCommand },
     WorkspaceView { revision: u64, command: WorkspaceCommand },
     ToggleFolder(usize),
@@ -376,6 +382,8 @@ impl Display {
 pub struct Model {
     root: PathBuf,
     diagnostic: diagnostic_queue::DiagnosticQueue,
+    #[cfg(feature="manual-pty")]
+    manual_pty: manual_pty::View,
     git_capture: git_capture::GitCapture,
     workspace_view: workspace_view::WorkspaceView,
     display: Display,
@@ -481,11 +489,21 @@ impl Model {
         if contents.trim_end_matches(['\r', '\n']) != "synthetic-fixtures-v1" {
             return Err(invalid("invalid fixture completion marker"));
         }
-        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
+        Ok(Self { root, diagnostic: diagnostic_queue::DiagnosticQueue::default(), #[cfg(feature="manual-pty")] manual_pty: manual_pty::View::default(), git_capture: git_capture::GitCapture::default(), workspace_view: workspace_view::WorkspaceView::default(), display: Display::empty(Panel::Overview, 0), expanded: [false; FOLDER_COUNT], explorer_start: 0, explorer_result_start:0, explorer_revision:0, explorer_draft:String::new(), explorer_plan:None, explorer_landing:None, source: Source::Large, tabs: Tabs::default(), notice: None, notifications:notifications::Inbox::default(), split: None, split_page: None, split_generation: 0, preferences: Preferences::default(), diff: None, diff_generation: 0, diff_mode: DiffMode::Unified, diff_view: None, diff_focus: None, diff_context_collapsed: false, chat: None, chat_generation: 0, chat_mode: ChatMode::Rendered, chat_review: None, chat_scope: ChatScope::All, chat_draft: String::new(), chat_review_generation: 0, chat_review_failed: false, chat_selection:ChatSelection::default(), chat_reuse_generation:0, chat_reuse_review:None, composer: Composer::default(), settings: Settings::default(), studio: Studio::default(), context_generation:0, visual:VisualState::default(), agents:AgentState::default(), library:LibraryState::default(), navigation_origin:None, models:ModelsState::default(), jobs:JobsState::default(), cluster:ClusterState::default(), performance:PerformanceState::default(), security:SecurityState::default(), providers:ProvidersState::default(), browser:BrowserState::default(), audit:AuditState::default(), visual_lines:Vec::new(), terminal_index: None, terminal_recording: TerminalRecording::Main, terminal_generation: 0, terminal_view: None, terminal_search: None, terminal_search_generation: 0, terminal_search_failed: false, history_pending: None, terminal_draft: String::new(), terminal_line_input:None, terminal_line_focus:None, terminal_selection: None, terminal_extend: false, terminal_selection_revision:0, source_indexes: Vec::new(), background_reads: false, reads: ReadQueue::default(), pointer_drag: None, composition: None, session: None, session_status: Text::SessionDisabled, layout: LayoutPrefs::default(), layout_tools: false, viewport_width: 1200, window_size: None, windows: WindowLease::first(), window_notice: None, close_revision: 0, close_review: None })
     }
 
     pub fn display(&self) -> &Display { &self.display }
     /// A manual observation, separate from the synthetic rows and never a live connection.
+    #[cfg(feature="manual-pty")]
+    pub fn manual_pty_visible(&self)->bool{self.manual_pty.visible(self.display.panel)}
+    #[cfg(feature="manual-pty")]
+    pub fn manual_pty_controls(&self)->Vec<ControlSpec>{self.manual_pty.controls(self.display.panel)}
+    #[cfg(feature="manual-pty")]
+    pub fn manual_pty_lines(&self)->Vec<String>{self.manual_pty.lines(self.display.panel,self.locale())}
+    #[cfg(feature="manual-pty")]
+    pub fn manual_pty_draft(&self)->Option<&str>{self.manual_pty.draft(self.display.panel)}
+    #[cfg(feature="manual-pty")]
+    pub fn manual_pty_key(&mut self,key:Key<'_>)->bool{self.manual_pty.key(self.display.panel,key)}
     pub fn diagnostic_visible(&self)->bool { self.diagnostic.visible(self.display.panel) }
     pub fn diagnostic_lines(&self) -> Vec<String> {
         self.diagnostic.lines(self.display.panel,self.locale())
@@ -626,6 +644,8 @@ impl Model {
             Action::DiagnosticRefresh(_) | Action::DiagnosticCancel(_) | Action::HistoryCaptureRead(_) | Action::PreferencesCaptureRead(_) | Action::OperationsRead { .. } | Action::ModelInventoryRead(_) | Action::CatalogPage { .. } => {
                 return self.diagnostic.apply_on(self.display.panel,action);
             }
+            #[cfg(feature="manual-pty")]
+            Action::ManualPty{revision,command}=>return self.manual_pty.apply(self.display.panel,revision,command),
             Action::PreferencesCaptureApply(revision) => {
                 let Some((theme, locale)) = self.diagnostic.take_appearance(self.display.panel, revision) else { return false; };
                 if let Some(theme) = theme { let _ = self.dispatch_inner(Action::SetTheme(theme)); }
@@ -1014,6 +1034,8 @@ impl Model {
 
     fn update_display(&mut self, panel: Panel, mut start: usize, refresh: bool) {
         self.diagnostic.navigate(self.display.panel,panel);
+        #[cfg(feature="manual-pty")]
+        self.manual_pty.navigate(self.display.panel,panel);
         if self.display.panel == Panel::Changes && panel != Panel::Changes { self.git_capture.leave(); }
         if self.display.panel == Panel::Explorer && panel != Panel::Explorer { self.workspace_view.leave(); }
         // Any physical page change or refresh supersedes a pending search.
@@ -1244,7 +1266,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--catalog-capture <chats-file> <workspaces-file> <projects-file> <workspace-id>] [--history-capture <messages-file> <chat-id> <after-sequence>] [--preferences-capture <theme-file> <language-file> <scope-kind> <scope-id>] [--operations-capture <model-list> <model-usage> <policy> <job-summary> <job-list>] [--model-store-view <absolute-existing-store-root>] [--human-pty-lab <absolute-executable> <sha256> <absolute-cwd> (manual-pty feature)] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1267,6 +1289,8 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
 pub fn model_from_args() -> io::Result<Model> {
     let (args, replay_scope) = diagnostic_view::split_replay_args(std::env::args_os().skip(1).collect())?;
     let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
+    #[cfg(feature="manual-pty")]
+    let (args, pty_config) = manual_pty::split_startup_args(args)?;
     let (args, inventory) = model_inventory::split_startup_args(args)?;
     let (args, operations) = operations_capture::split_startup_args(args)?;
     let (args, preferences_capture) = preferences_capture::split_startup_args(args)?;
@@ -1285,6 +1309,8 @@ pub fn model_from_args() -> io::Result<Model> {
     if let Some(capture) = preferences_capture { model.diagnostic.configure_preferences(capture); }
     if let Some(capture) = operations { model.diagnostic.configure_operations(capture); }
     if let Some(request) = inventory { model.diagnostic.configure_inventory(request); }
+    #[cfg(feature="manual-pty")]
+    if let Some(config)=pty_config{model.manual_pty.configure(config);}
     if let Some(dir) = diagnostic_dir {
         model.diagnostic.configure(dir);
         if let Some(scope) = replay_scope { model.diagnostic.configure_replay(scope); }

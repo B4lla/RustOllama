@@ -1,0 +1,235 @@
+//! Explicit human-only native PTY experiment. No model/tool/IPC route.
+use crate::{Action, ControlSpec, Key, Locale, Panel, Text};
+use ai_terminal::pty::{CloseBudget, CloseOutcome, ManualPtySpec, Size,
+    worker::{Worker, Monitor, Phase, Completion, Receipt, ControlResult}};
+use std::{ffi::OsString, io, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::Duration};
+
+const CAPACITY:usize=64*1024;
+const PAGE:usize=256;
+const MAX_INPUT:usize=1024;
+const SIZE:Size=Size{rows:24,cols:80};
+const LARGE:Size=Size{rows:30,cols:120};
+#[derive(Clone)]
+pub(crate) struct Config{executable:PathBuf,cwd:PathBuf,expected:[u8;32]}
+struct Prepared{spec:ManualPtySpec,executable:PathBuf,cwd:PathBuf}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub enum Command{Review,Refresh,Launch,Send,Interrupt,Resize,Close,Acknowledge}
+enum Review{Idle,Preparing{rx:Receiver<Result<Prepared,()>>,discard:bool},Ready(Prepared),Rejected,Consumed}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum InputState{Idle,Pending,Applied,Failed,Discarded,Unconfirmed}
+pub(crate) struct View{
+    config:Option<Config>,review:Review,revision:u64,
+    worker:Option<Worker>,monitor:Option<Monitor>,phase:Option<Phase>,
+    attempted:bool,closing:bool,acknowledged:bool,lost:bool,
+    receipt:Option<Receipt>,input:InputState,draft:String,
+    cursor:u64,first:u64,through:u64,gap:u64,output:Vec<String>,observed:bool,read_failed:bool,
+}
+impl Default for View{
+    fn default()->Self{Self{config:None,review:Review::Idle,revision:0,worker:None,monitor:None,phase:None,
+        attempted:false,closing:false,acknowledged:false,lost:false,receipt:None,input:InputState::Idle,draft:String::new(),
+        cursor:0,first:0,through:0,gap:0,output:Vec::new(),observed:false,read_failed:false}}
+}
+fn hash(s:&str)->Option<[u8;32]>{
+    if s.len()!=64||!s.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    let mut out=[0;32];for(i,b)in out.iter_mut().enumerate(){*b=u8::from_str_radix(&s[i*2..i*2+2],16).ok()?;}Some(out)
+}
+fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
+pub(crate) fn split_startup_args(mut args:Vec<OsString>)->io::Result<(Vec<OsString>,Option<Config>)>{
+    let positions:Vec<_>=args.iter().enumerate().filter_map(|(i,a)|(a=="--human-pty-lab").then_some(i)).collect();
+    if positions.is_empty(){return Ok((args,None));}
+    let i=positions[0];
+    let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"--human-pty-lab requires absolute executable, expected SHA-256 and absolute disposable cwd");
+    if positions.len()!=1||i==0||i.checked_add(4)!=Some(args.len()){return Err(invalid());}
+    let tail=args.split_off(i);let [_,exe,expected,cwd]=tail.as_slice()else{return Err(invalid());};
+    let path=|v:&OsString|->io::Result<PathBuf>{
+        let s=v.to_str().filter(|s|!s.is_empty()&&s.len()<=512&&!s.chars().any(char::is_control)).ok_or_else(invalid)?;
+        let p=PathBuf::from(s);if !p.is_absolute(){return Err(invalid());}Ok(p)
+    };
+    Ok((args,Some(Config{executable:path(exe)?,cwd:path(cwd)?,expected:expected.to_str().and_then(hash).ok_or_else(invalid)?})))
+}
+fn prepare(c:Config)->Result<Prepared,()>{
+    // Private disposable lab, not a sandbox or Windows ACL guarantee.
+    let m=std::fs::symlink_metadata(&c.cwd).map_err(|_|())?;
+    if !m.is_dir()||m.file_type().is_symlink(){return Err(());}
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if m.permissions().mode()&0o077!=0{return Err(());}}
+    let e=std::fs::symlink_metadata(&c.executable).map_err(|_|())?;
+    if !e.is_file()||e.file_type().is_symlink(){return Err(());}
+    let executable=c.executable.canonicalize().map_err(|_|())?;
+    let cwd=c.cwd.canonicalize().map_err(|_|())?;
+    for p in [&executable,&cwd]{
+        if p.to_str().is_none_or(|s|s.len()>1024||s.chars().any(char::is_control)){return Err(());}
+    }
+    let spec=ManualPtySpec::new(&executable,&cwd,Vec::new(),c.expected,SIZE,CAPACITY).map_err(|_|())?;
+    Ok(Prepared{spec,executable,cwd})
+}
+fn escaped(bytes:&[u8])->Vec<String>{
+    bytes.chunks(16).enumerate().map(|(i,chunk)|{
+        let text=chunk.iter().map(|&b|match b{b'\\'=>"\\\\".into(),b' '..=b'~'=>char::from(b).to_string(),_=>format!("\\x{b:02x}")}).collect::<String>();
+        format!("{:04x} | {text}",i*16)
+    }).collect()
+}
+fn tr(l:Locale,en:&'static str,es:&'static str)->&'static str{match l{Locale::En=>en,Locale::Es=>es}}
+fn uncertain(p:Option<Phase>)->bool{match p{
+    Some(Phase::Finished(Completion::NotOpened))=>false,
+    Some(Phase::Finished(Completion::Closed{report,..}))=>report.outcome!=CloseOutcome::Confirmed,
+    Some(Phase::Finished(_))=>true,_=>false}}
+impl View{
+    pub(crate) fn configure(&mut self,c:Config){self.config=Some(c);}
+    pub(crate) fn visible(&self,p:Panel)->bool{p==Panel::Terminal&&self.config.is_some()}
+    fn active(&self)->bool{matches!(self.phase,Some(Phase::Active(s)) if s.exit.is_none())&&!self.closing&&!self.lost}
+    fn finished(&self)->bool{matches!(self.phase,Some(Phase::Finished(_)))}
+    fn advance(&mut self)->bool{if let Some(n)=self.revision.checked_add(1){self.revision=n;true}else{false}}
+    pub(crate) fn navigate(&mut self,from:Panel,to:Panel){
+        if from!=Panel::Terminal||to==from{return;}
+        self.draft.clear();
+        // Drain the single in-flight hash before another review; no thread
+        // accumulation or stale confirmation after leaving the panel.
+        if !self.attempted{match &mut self.review{Review::Preparing{discard,..}=>*discard=true,_=>self.review=Review::Idle}}
+        let _=self.advance();
+    }
+    fn enabled(&self,c:Command)->bool{
+        if self.config.is_none()||self.revision==u64::MAX{return false;}
+        match c{
+            Command::Review=>!self.attempted&&matches!(self.review,Review::Idle|Review::Rejected),
+            Command::Refresh=>matches!(self.review,Review::Preparing{..})||self.monitor.is_some(),
+            Command::Launch=>!self.attempted&&matches!(self.review,Review::Ready(_)),
+            Command::Send=>self.active()&&self.receipt.is_none()&&!self.draft.is_empty(),
+            Command::Interrupt|Command::Resize=>self.active()&&self.receipt.is_none(),
+            Command::Close=>self.worker.is_some()&&!self.closing&&!self.finished(),
+            Command::Acknowledge=>self.attempted&&(self.lost||uncertain(self.phase))&&!self.acknowledged,
+        }
+    }
+    fn action(&self,c:Command)->Option<Action>{self.enabled(c).then_some(Action::ManualPty{revision:self.revision,command:c})}
+    pub(crate) fn controls(&self,p:Panel)->Vec<ControlSpec>{
+        if !self.visible(p){return Vec::new();}
+        [(Command::Review,"pty-review",Text::PtyReview),(Command::Refresh,"pty-refresh",Text::PtyRefresh),
+         (Command::Launch,"pty-launch",Text::PtyLaunch),(Command::Send,"pty-send",Text::PtySend),
+         (Command::Interrupt,"pty-interrupt",Text::PtyInterrupt),(Command::Resize,"pty-resize",Text::PtyResize),
+         (Command::Close,"pty-close",Text::PtyClose),(Command::Acknowledge,"pty-ack",Text::PtyAcknowledge)]
+            .into_iter().map(|(c,id,label)|ControlSpec{id,label,action:self.action(c),selected:false}).collect()
+    }
+    pub(crate) fn draft(&self,p:Panel)->Option<&str>{(self.visible(p)&&self.active()&&self.receipt.is_none()).then_some(self.draft.as_str())}
+    pub(crate) fn key(&mut self,p:Panel,key:Key<'_>)->bool{
+        if self.draft(p).is_none()||self.revision==u64::MAX{return false;}
+        // No paste, IME, special-key forwarding or automatic submission.
+        let changed=match key{
+            Key::Insert(s) if !s.is_empty()&&s.bytes().all(|b|matches!(b,b' '..=b'~'))&&self.draft.len().saturating_add(s.len())<=MAX_INPUT=>{self.draft.push_str(s);true},
+            Key::Backspace=>self.draft.pop().is_some(),Key::Escape=>{let b=!self.draft.is_empty();self.draft.clear();b},_=>false};
+        changed&&self.advance()
+    }
+    fn begin_review(&mut self){
+        let Some(c)=self.config.clone()else{return;};let(tx,rx)=mpsc::sync_channel(1);
+        match std::thread::Builder::new().name("rust-ai-pty-review".into()).spawn(move||{let _=tx.send(prepare(c));}){
+            Ok(_)=>self.review=Review::Preparing{rx,discard:false},Err(_)=>self.review=Review::Rejected}
+    }
+    fn refresh(&mut self){
+        if let Review::Preparing{rx,discard}=&self.review{
+            match rx.try_recv(){
+                Err(TryRecvError::Empty)=>{},result=>{
+                    self.review=if *discard{Review::Idle}else{match result{Ok(Ok(prepared))=>Review::Ready(prepared),_=>Review::Rejected}};
+                }}
+            return;
+        }
+        let Some(monitor)=&self.monitor else{return;};
+        match monitor.phase(){Ok(p)=>self.phase=Some(p),Err(_)=>{self.lost=true;self.draft.clear();}}
+        if let Some(receipt)=&mut self.receipt{
+            match receipt.poll(){Ok(None)=>{},result=>{
+                self.input=match result{Ok(Some(ControlResult::Applied))=>InputState::Applied,
+                    Ok(Some(ControlResult::Failed(_)))=>InputState::Failed,Ok(Some(ControlResult::Discarded))=>InputState::Discarded,_=>InputState::Unconfirmed};
+                self.receipt=None;}}
+        }
+        self.read_failed=false;
+        match monitor.output_view(){
+            Ok(Some(view))=>match view.page(self.cursor,PAGE){
+                Ok(page)=>{self.observed=true;self.first=page.first;self.cursor=page.next;self.through=page.available_through;
+                    self.gap=page.gap_bytes;self.output=escaped(&page.bytes);}
+                Err(_)=>{self.read_failed=true;self.output.clear();}},
+            Ok(None)=>{},Err(_)=>{self.read_failed=true;self.output.clear();}
+        }
+        if self.finished()||self.lost{self.draft.clear();}
+    }
+    fn launch(&mut self){
+        let Review::Ready(p)=std::mem::replace(&mut self.review,Review::Consumed)else{return;};
+        self.attempted=true;let digest=p.spec.review_sha256();
+        match CloseBudget::new(Duration::from_secs(5)).and_then(|b|Worker::launch(p.spec,digest,true,b)){
+            Ok(worker)=>{self.monitor=Some(worker.monitor());self.worker=Some(worker);self.phase=Some(Phase::Opening);}
+            Err(_)=>self.lost=true}
+    }
+    fn issue(&mut self,c:Command){
+        let Some(worker)=&self.worker else{return;};
+        let result=match c{
+            Command::Send=>{let mut b=self.draft.as_bytes().to_vec();b.push(b'\r');let r=worker.input(&b);if r.is_ok(){self.draft.clear();}r}
+            Command::Interrupt=>worker.interrupt(),
+            Command::Resize=>{let s=match self.phase{Some(Phase::Active(s)) if s.size==SIZE=>LARGE,_=>SIZE};worker.resize(s)}
+            _=>return};
+        match result{Ok(r)=>{self.receipt=Some(r);self.input=InputState::Pending;},Err(_)=>self.input=InputState::Failed}
+    }
+    fn close(&mut self){self.draft.clear();if let Some(w)=&self.worker{match w.close(){Ok(())=>self.closing=true,Err(_)=>self.lost=true}}}
+    pub(crate) fn apply(&mut self,p:Panel,revision:u64,c:Command)->bool{
+        if !self.visible(p)||self.action(c)!=Some(Action::ManualPty{revision,command:c})||!self.advance(){return false;}
+        match c{Command::Review=>self.begin_review(),Command::Refresh=>self.refresh(),Command::Launch=>self.launch(),
+            Command::Send|Command::Interrupt|Command::Resize=>self.issue(c),Command::Close=>self.close(),
+            Command::Acknowledge=>{self.close();self.acknowledged=true;}}
+        true
+    }
+    /// Explicit GPUI window-close veto; force termination remains outside it.
+    pub(crate) fn allow_window_close(&mut self)->bool{
+        if !self.attempted{return true;}
+        if let Some(m)=&self.monitor{match m.phase(){Ok(p)=>self.phase=Some(p),Err(_)=>self.lost=true}}
+        if self.finished(){return !uncertain(self.phase)||self.acknowledged;}
+        if !self.closing{self.close();}
+        if self.lost{return self.acknowledged;}
+        let _=self.advance();false
+    }
+    pub(crate) fn lines(&self,p:Panel,l:Locale)->Vec<String>{
+        if !self.visible(p){return Vec::new();}let Some(c)=&self.config else{return Vec::new();};
+        let mut rows=vec![tr(l,"Human PTY lab · live, not sandboxed","Laboratorio PTY humano · en vivo, sin aislamiento").into(),
+            tr(l,"Trusted executable and disposable private directory only. No secrets; descendants and Windows ACL not verified.",
+                "Solo ejecutable confiable y directorio privado descartable. Sin secretos; descendientes y ACL Windows no verificados.").into(),
+            format!("{}: {}",tr(l,"Executable","Ejecutable"),c.executable.to_string_lossy().escape_default()),
+            format!("{}: {}",tr(l,"Working directory","Directorio de trabajo"),c.cwd.to_string_lossy().escape_default()),
+            format!("SHA-256: {}",hex(&c.expected)),
+            tr(l,"No arguments; explicit launch; 80×24; 64 KiB retained; output escaped; manual polling.",
+                "Sin argumentos; inicio explícito; 80×24; 64 KiB retenidos; salida escapada; consulta manual.").into()];
+        match &self.review{
+            Review::Idle=>rows.push(tr(l,"Ready for read-only review.","Preparado para revisión sin ejecución.").into()),
+            Review::Preparing{discard,..}=>rows.push(if *discard{tr(l,"Discarded review draining; poll before retry.","Revisión descartada en curso; consulta antes de repetir.")}else{tr(l,"Review pending; poll for result.","Revisión pendiente; consulta el resultado.")}.into()),
+            Review::Ready(p)=>{rows.push(format!("{}: {}",tr(l,"Canonical executable","Ejecutable canónico"),p.executable.to_string_lossy().escape_default()));
+                rows.push(format!("{}: {}",tr(l,"Canonical cwd","Directorio canónico"),p.cwd.to_string_lossy().escape_default()));
+                rows.push(format!("{}: {}",tr(l,"Reviewed fingerprint; confirm trusted launch","Huella revisada; confirma inicio confiable"),hex(&p.spec.review_sha256())));}
+            Review::Rejected=>rows.push(tr(l,"Review rejected; no launch.","Revisión rechazada; sin inicio.").into()),Review::Consumed=>{}
+        }
+        if self.attempted{
+            let status=match self.phase{
+                Some(Phase::Opening)=>tr(l,"Opening","Abriendo"),
+                Some(Phase::Active(_)) if self.closing=>tr(l,"Close requested; awaiting receipt","Cierre solicitado; esperando recibo"),
+                Some(Phase::Active(_))=>tr(l,"Active at last observation","Activa en última observación"),
+                Some(Phase::Closing)=>tr(l,"Closing; no new controls","Cerrando; sin nuevos controles"),
+                Some(Phase::Finished(Completion::NotOpened))=>tr(l,"Not opened","No abierta"),
+                Some(Phase::Finished(Completion::Closed{report,..})) if report.outcome==CloseOutcome::Confirmed=>tr(l,"Direct child and transport closure confirmed; descendants not verified","Cierre del hijo directo y transporte confirmado; descendientes no verificados"),
+                Some(Phase::Finished(_))=>tr(l,"Cleanup unconfirmed; review required","Limpieza no confirmada; requiere revisión"),
+                None=>tr(l,"Launch or observation unconfirmed","Inicio u observación no confirmados")};
+            rows.push(status.into());
+            if self.lost{rows.push(tr(l,"Worker observation lost; no restart. Acknowledge uncertainty.","Observación del worker perdida; sin reinicio. Reconoce la incertidumbre.").into());}
+            if let Some(Phase::Active(s))=self.phase{rows.push(format!("{}: {}×{}",tr(l,"Observed geometry","Geometría observada"),s.size.cols,s.size.rows));}
+            if self.input!=InputState::Idle{rows.push(match self.input{
+                InputState::Pending=>tr(l,"Queued, not applied","En cola, sin aplicar"),InputState::Applied=>tr(l,"Applied","Aplicado"),
+                InputState::Failed=>tr(l,"Rejected or failed; do not blindly retry","Rechazado o fallido; no reintentar a ciegas"),
+                InputState::Discarded=>tr(l,"Discarded before native I/O","Descartado antes de E/S nativa"),_=>tr(l,"Control unconfirmed","Control no confirmado")}.into());}
+            if self.read_failed{rows.push(tr(l,"Output read failed; no stale page retained.","Fallo de lectura; sin página obsoleta.").into());}
+            else if self.observed{rows.push(format!("{}: {}–{} / {} · {}: {}",tr(l,"Observed byte span","Intervalo de bytes observado"),self.first,self.cursor,self.through,tr(l,"Dropped before cursor","Perdidos antes del cursor"),self.gap));rows.extend(self.output.iter().cloned());}
+        }
+        rows
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn config()->io::Result<Config>{let p=std::env::current_dir()?;Ok(Config{executable:p.join("missing"),cwd:p,expected:[1;32]})}
+    #[test]fn hash_and_safe_bytes(){assert_eq!(hash(&"Aa".repeat(32)),Some([0xaa;32]));assert!(hash(&"g".repeat(64)).is_none());assert_eq!(escaped(&[b'a',0x1b,b'\\',0xff,b'\n']),vec!["0000 | a\\x1b\\\\\\xff\\x0a"]);}
+    #[test]fn passive_and_no_launch_without_review()->io::Result<()>{let mut v=View::default();v.configure(config()?);assert!(v.visible(Panel::Terminal));assert!(!v.visible(Panel::Chat));assert!(v.worker.is_none());assert!(!v.apply(Panel::Terminal,0,Command::Launch));assert!(v.allow_window_close());Ok(())}
+    #[test]fn startup_validation()->io::Result<()>{let c=config()?;let a=vec!["fixtures".into(),"--human-pty-lab".into(),c.executable.into_os_string(),hex(&c.expected).into(),c.cwd.into_os_string()];assert!(split_startup_args(a.clone())?.1.is_some());let mut b=a.clone();b[3]="abc".into();assert!(split_startup_args(b).is_err());let mut b=a;b[2]="relative".into();assert!(split_startup_args(b).is_err());Ok(())}
+    #[test]fn discard_review_drains_and_rejects_stale_action()->io::Result<()>{let mut v=View::default();v.configure(config()?);assert!(!v.apply(Panel::Chat,0,Command::Review));let(tx,rx)=mpsc::sync_channel(1);v.review=Review::Preparing{rx,discard:false};v.navigate(Panel::Terminal,Panel::Chat);assert!(v.action(Command::Review).is_none());assert!(!v.apply(Panel::Terminal,0,Command::Launch));drop(tx);v.refresh();assert!(matches!(v.review,Review::Idle));Ok(())}
+    #[test]fn lost_session_needs_ack_no_restart()->io::Result<()>{let mut v=View::default();v.configure(config()?);v.attempted=true;v.lost=true;assert!(!v.allow_window_close());assert!(v.action(Command::Review).is_none());assert!(v.apply(Panel::Terminal,v.revision,Command::Acknowledge));assert!(v.allow_window_close());Ok(())}
+    #[test]fn no_input_without_active_session()->io::Result<()>{let mut v=View::default();v.configure(config()?);assert!(!v.key(Panel::Terminal,Key::Insert("test")));assert!(v.draft.is_empty());assert!(v.action(Command::Send).is_none());Ok(())}
+}

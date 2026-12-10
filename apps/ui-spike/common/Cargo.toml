@@ -11,12 +11,14 @@ license = "Apache-2.0"
 [features]
 default = []
 diagnostic-ipc = ["dep:ai-ipc", "dep:tokio"]
+manual-pty = ["dep:ai-terminal", "ai-terminal/pty-lab"]
 
 [dependencies]
 ai-performance = { path = "../../../crates/performance" }
 ai-git-inspect = { path = "../../../crates/git-inspect" }
 ai-workspace = { path = "../../../crates/workspace" }
 ai-model-store = { path = "../../../crates/model-store" }
+ai-terminal = { path = "../../../crates/terminal", optional = true }
 serde_json = "=1.0.144"
 unicode-segmentation = "=1.12.0"
 

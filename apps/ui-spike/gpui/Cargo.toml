@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [features]
 default = []
 diagnostic-ipc = ["ai-ui-spike-common/diagnostic-ipc"]
+manual-pty = ["ai-ui-spike-common/manual-pty"]
 
 [dependencies]
 ai-ui-spike-common = { path = "../common" }

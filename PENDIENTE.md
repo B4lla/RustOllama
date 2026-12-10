@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F05 conexión humana PTY experimental GPUI: backend exacto de develop b9d5e52bf44a1078ea8ba9701d73e03b68b75762, feature opt-in, revisión asíncrona de ejecutable/huella, confirmación separada, sesión única, lectura directa de cursor y gaps con bytes escapados, entrada humana ASCII explícita, ETX, resize, recibos, cierre y veto de ventana hasta recibo o reconocimiento de incertidumbre. 6 pruebas de modelo escritas, no ejecutadas.
+- [ ] **Residual terminal:** Floem no tiene veto previo de cierre, PTY humano GPUI sin aceptación Windows/Linux, renderer ANSI/IME, scrollback interactivo, árbol completo/ACL/egress, continuidad de daemon, terminal tools y ejecución agente autorizada. No conectar modelos ni exponer este lab a IPC.
+
 - [x] F00a/F04 inventario directo CAS: lectura sin inicialización/escritura, lock compartido existente, límites, cancelación, hashes de manifiestos, tamaños observados y blobs ausentes/discrepantes, metadatos numéricos y paginación en Models. 10 pruebas escritas (una Unix-only), no ejecutadas.
 - [ ] **Residual modelos:** admisión, carga/descarga, rehash de blobs, selección/activación y conexión daemon; directorio confiable y escritores cooperativos, sin garantía ACL Windows.
 
