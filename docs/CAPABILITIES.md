@@ -10,6 +10,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | CI Windows / Linux | Scripts comunes, lockfile versionado obligatorio, sin resolución automática | Gate Bash probado independientemente; CI no ejecutada |
 | Windows x64 / Linux x64 build | Pendiente validar | Sin toolchain |
 | Shell nativo / editor / PTY interactiva / navegador | No iniciado | N/D |
+| F17 caché y settings avanzados | Cache SQLite TTL/generación y marks; adapter avanzado con fragmento de migración pendiente | Cinco pruebas escritas; no migración de producto ni host integrado |
 | Marketplace modelos y settings | Catálogo offline, join CAS, favoritos/tags, fit medido; JSON v2 y transacción tema/idioma | Siete pruebas escritas, no ejecutadas; sin descarga, schema avanzado o UI |
 | Marketplace F17a | Catálogo JSON offline, filtros/TTL, revisión de versiones, integración ConnectorManager | Seis pruebas escritas, no ejecutadas; sin conexión, firmas reales o paquetes |
 | Broker de permisos | Laboratorio puro escrito, scope exacto, deny-by-default y aprobación consumible | Tests escritos; no auth ni persistencia |

@@ -604,3 +604,7 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 ### F17 modelos y settings
 
 - D138/D140/D19: catálogo model-store JSON v1, metadata claims y verificación CAS separadas; JSON settings v2 allowlist, rango zoom candidato 50–200, migración v1 y aplicación de tema/idioma transaccional. Coordinar esquema avanzado con PR #1, persistencia de marks, defaults, reload y UI. Ver `docs/evidence/f17-models-settings/closure.md`.
+
+### F17 cache y settings avanzados
+
+- D133/D138/D140: caché dedicada reconstruible, TTL original y marcas exactas; fragmento SQL advanced_preferences.sql sin numerar, integrar con schema PR #1, backup/restore/integrity y guards. No activar fuera de migración coordinada. Ver `docs/evidence/f17-settings-cache/closure.md`.

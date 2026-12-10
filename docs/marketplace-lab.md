@@ -28,3 +28,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ## Modelos y settings portables
 
 `ai-model-store::marketplace` correlaciona catálogo y manifiestos locales; `ai-persistence::portable_settings` importa JSON v2/v1 con preview y aplica tema/idioma por transacción. Los campos avanzados no se aplican sin schema. Ver `docs/evidence/f17-models-settings/closure.md`.
+
+## Persistencia y preferencias avanzadas
+
+Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags exactos. Adaptador de settings avanzado preparado con fragmento SQL pendiente de migración coordinada. Ver `docs/evidence/f17-settings-cache/closure.md`.

@@ -78,3 +78,14 @@ fn cached_metadata_does_not_restore_review_evidence(){
     assert_eq!(reopened.page(&s,r,&m::Filter::default(),None,1,3).unwrap().cards[0].trust,m::Trust::Unverified);
     assert_eq!(reopened.prepare(&s,r,m::Operation::Install,&e.key,[2;32],3).err(),Some(m::Error::Denied));
 }
+
+#[test]
+fn restore_expired_catalog_without_extending_ttl_or_trust(){
+    let s=scope("chat");let mut c=m::Catalog::new(s.clone(),[1;32]).unwrap();let e=entry("a","1");
+    let r=load(&mut c,&s,vec![e.clone()],&[proof(&e)],1);let cache=c.cache_bytes(&s,r).unwrap();
+    let mut reopened=m::Catalog::new(s.clone(),[3;32]).unwrap();
+    let r=reopened.restore_offline(&s,0,&cache,hash(&cache),1,1001,2000).unwrap();
+    let p=reopened.page(&s,r,&m::Filter::default(),None,1,2001).unwrap();
+    assert_eq!(p.cards[0].freshness,m::Freshness::Expired);assert_eq!(p.cards[0].trust,m::Trust::Unverified);
+    assert_eq!(reopened.prepare(&s,r,m::Operation::Install,&e.key,[2;32],2001).err(),Some(m::Error::Expired));
+}

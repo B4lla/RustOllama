@@ -18,3 +18,7 @@ Seis pruebas escritas, no ejecutadas. Catálogo JSON y ciclo de revisión metada
 ## F17 modelos y settings
 
 Siete pruebas escritas, no ejecutadas. Marketplace join CAS metadata/verify explícito, import SQLite de tema/idioma con preview; campos avanzados no aplicables hasta schema. Ver `docs/evidence/f17-models-settings/closure.md`.
+
+## F17 cache y settings avanzados
+
+Cinco pruebas nuevas escritas, no ejecutadas. Caché SQLite dedicada, restauración offline/marks; fragmento SQL de preferencias avanzado no activado en esquema de producto. Ver `docs/evidence/f17-settings-cache/closure.md`.

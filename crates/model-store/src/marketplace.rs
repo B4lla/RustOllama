@@ -117,9 +117,17 @@ impl Catalog{
     }
     pub fn load(&mut self,owner:Hash,expected:u64,raw:&[u8],digest:Hash,now:u64,expires:u64)->Result<u64,Error>{
         self.check(owner,expected,now)?;
+        self.load_inner(owner,expected,raw,digest,now,now,expires)
+    }
+    pub fn restore_offline(&mut self,owner:Hash,expected:u64,raw:&[u8],digest:Hash,fetched:u64,expires:u64,now:u64)->Result<u64,Error>{
+        if fetched>now{return Err(Error::Clock);}
+        self.load_inner(owner,expected,raw,digest,now,fetched,expires)
+    }
+    fn load_inner(&mut self,owner:Hash,expected:u64,raw:&[u8],digest:Hash,now:u64,fetched:u64,expires:u64)->Result<u64,Error>{
+        self.check(owner,expected,now)?;
         if raw.len()>MAX_JSON{return Err(Error::Capacity);}
         if hash(raw)!=digest{return Err(Error::Stale);}
-        if expires.checked_sub(now).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
+        if expires.checked_sub(fetched).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
         let w:Wire=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
         if w.version!=1{return Err(Error::Invalid);}
         if w.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}
@@ -185,6 +193,32 @@ impl Catalog{
         let rev=self.bump(now)?;
         if !favorite&&tags.is_empty(){self.marks.remove(key);}else{self.marks.insert(key.clone(),Mark{digest,favorite,tags});}Ok(rev)
     }
+    /// Persist only local UI marks, bound to owner and exact catalog entry.
+    /// No local blob observations or proof of trust are serialized.
+    pub fn marks_bytes(&self,owner:Hash,expected:u64)->Result<Vec<u8>,Error>{
+        self.check(owner,expected,self.observed)?;
+        let entries=self.marks.iter().map(|(key,m)|SavedMark{key:key.clone(),digest:m.digest,favorite:m.favorite,tags:m.tags.clone()}).collect();
+        let raw=serde_json::to_vec(&SavedMarks{version:1,owner,entries}).map_err(|_|Error::Parse)?;
+        if raw.len()>MAX_JSON{return Err(Error::Capacity);}Ok(raw)
+    }
+    pub fn restore_marks(&mut self,owner:Hash,expected:u64,raw:&[u8],digest:Hash,now:u64)->Result<(u64,usize),Error>{
+        self.check(owner,expected,now)?;
+        if raw.len()>MAX_JSON{return Err(Error::Capacity);}
+        if hash(raw)!=digest{return Err(Error::Stale);}
+        let w:SavedMarks=serde_json::from_slice(raw).map_err(|_|Error::Parse)?;
+        if w.owner!=owner{return Err(Error::Denied);}
+        if w.version!=1||w.entries.len()>MAX_ENTRIES{return Err(Error::Invalid);}
+        let mut marks=BTreeMap::new();let mut seen=std::collections::BTreeSet::new();let mut ignored=0;
+        for mut m in w.entries{
+            if !seen.insert(m.key.clone()){return Err(Error::Duplicate);}
+            if !label(&m.key.model)||!label(&m.key.version)||!label(&m.key.variant)||m.digest==[0;32]
+                ||m.tags.len()>MAX_TAGS||m.tags.iter().any(|t|!crate::tag_valid(t)){return Err(Error::Invalid);}
+            m.tags.sort();if m.tags.windows(2).any(|w|w[0]==w[1]){return Err(Error::Duplicate);}
+            if self.entries.get(&m.key).is_none_or(|(_,d)|*d!=m.digest){ignored+=1;continue;}
+            if m.favorite||!m.tags.is_empty(){marks.insert(m.key,Mark{digest:m.digest,favorite:m.favorite,tags:m.tags});}
+        }
+        let rev=self.bump(now)?;self.marks=marks;Ok((rev,ignored))
+    }
     /// Explicit local verification of exact candidate manifest+blob. Full
     /// hashing is expensive and never invoked by browse. Caller must hold
     /// store lease and respect cancellation at scheduling layer.
@@ -211,3 +245,10 @@ impl Catalog{
 fn hex(d:Hash)->String{d.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
 pub struct Verified{owner:Hash,epoch:Hash,revision:u64,key:Key,digest:Hash,manifest:String,context:Option<u64>}
 impl Verified{pub fn manifest(&self)->&str{&self.manifest}}
+
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedMarks{version:u16,owner:Hash,entries:Vec<SavedMark>}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedMark{key:Key,digest:Hash,favorite:bool,tags:Vec<String>}

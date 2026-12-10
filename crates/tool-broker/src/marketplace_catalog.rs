@@ -143,9 +143,20 @@ impl Catalog{
     pub fn load(&mut self,scope:&Scope,expected:u64,bytes:&[u8],expected_digest:Hash,
         evidence:&[Evidence],now:u64,expires:u64)->Result<u64,Error>{
         self.check(scope,expected,now)?;
+        self.load_inner(scope,expected,bytes,expected_digest,evidence,now,now,expires)
+    }
+    /// Reopen an offline cache without granting freshness or trust. The
+    /// acquisition time/expiry must come from the verified stored envelope.
+    pub fn restore_offline(&mut self,scope:&Scope,expected:u64,bytes:&[u8],expected_digest:Hash,fetched:u64,expires:u64,now:u64)->Result<u64,Error>{
+        if fetched>now{return Err(Error::Clock);}
+        self.load_inner(scope,expected,bytes,expected_digest,&[],now,fetched,expires)
+    }
+    fn load_inner(&mut self,scope:&Scope,expected:u64,bytes:&[u8],expected_digest:Hash,
+        evidence:&[Evidence],now:u64,fetched:u64,expires:u64)->Result<u64,Error>{
+        self.check(scope,expected,now)?;
         if bytes.len()>MAX_JSON||evidence.len()>MAX_ENTRIES{return Err(Error::Capacity);}
         if digest(bytes)!=expected_digest{return Err(Error::Stale);}
-        if expires.checked_sub(now).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
+        if expires.checked_sub(fetched).is_none_or(|n|n==0||n>MAX_TTL){return Err(Error::Expired);}
         let wire:Wire=serde_json::from_slice(bytes).map_err(|_|Error::Parse)?;
         if wire.version!=1{return Err(Error::Invalid);}
         if wire.entries.len()>MAX_ENTRIES{return Err(Error::Capacity);}

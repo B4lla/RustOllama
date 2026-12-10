@@ -12,6 +12,7 @@ mod cursors;
 mod product;
 mod owner_preferences;
 pub mod portable_settings;
+pub mod marketplace_cache;
 mod replay_grants;
 mod restore_audit;
 mod run_sessions;

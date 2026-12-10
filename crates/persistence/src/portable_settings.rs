@@ -1,10 +1,12 @@
 //! D19/D140: portable allowlisted settings and atomic owner-scoped import.
 //! No credentials, account IDs, paths, commands or permission-policy fields.
-//! Advanced fields remain preview-only until an authoritative schema exists.
+//! Advanced fields apply only when the coordinated schema is installed.
 use crate::{Instance,PreferenceScope,Setting,SettingKey,Theme,Language,PortablePreferences,ResolvedPreference,StoreError};
 use serde::{Serialize,Deserialize};
 use sha2::{Digest,Sha256};
 use sqlx::{Sqlite,Transaction};
+mod advanced;
+pub use advanced::{AdvancedValue,AdvancedDiff};
 const MAX_JSON:usize=16*1024;
 #[derive(Debug)]
 pub enum Error{Invalid,Unsupported,Denied,Stale,Unreviewed,Store(StoreError)}
@@ -86,18 +88,19 @@ impl Profile{
     }
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-struct Snapshot{owner:String,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>,theme_override:Option<Setting>,language_override:Option<Setting>}
+struct Snapshot{owner:String,theme:Option<ResolvedPreference>,language:Option<ResolvedPreference>,theme_override:Option<Setting>,language_override:Option<Setting>,advanced:advanced::Snapshot}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diff{pub key:SettingKey,pub previous_effective:Option<ResolvedPreference>,pub previous_override:Option<Setting>,pub requested:Setting}
 /// A review is bound to the exact owner, scope, imported fields and prior
 /// effective/override values. No paths or raw database contents exposed.
-pub struct Preview{uid:u32,scope:PreferenceScope,prior:Snapshot,profile:Profile,diffs:Vec<Diff>,fingerprint:[u8;32]}
+pub struct Preview{uid:u32,scope:PreferenceScope,prior:Snapshot,profile:Profile,diffs:Vec<Diff>,advanced_diffs:Vec<AdvancedDiff>,fingerprint:[u8;32]}
 impl Preview{
     pub fn scope(&self)->&PreferenceScope{&self.scope}
     pub fn profile(&self)->&Profile{&self.profile}
     pub fn diffs(&self)->&[Diff]{&self.diffs}
     pub fn fingerprint(&self)->[u8;32]{self.fingerprint}
-    pub fn blocked(&self)->Vec<Field>{self.profile.fields().into_iter().filter(|e|e.mode==ApplyMode::PendingSchema).map(|e|e.field).collect()}
+    pub fn advanced_diffs(&self)->&[AdvancedDiff]{&self.advanced_diffs}
+    pub fn blocked(&self)->Vec<Field>{if self.prior.advanced.supported{Vec::new()}else{self.profile.fields().into_iter().filter(|e|e.mode==ApplyMode::PendingSchema).map(|e|e.field).collect()}}
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Applied{pub changed:usize,pub fingerprint:[u8;32]}
@@ -112,6 +115,9 @@ fn resolved_hash(h:&mut Sha256,v:&Option<ResolvedPreference>){
 fn fingerprint(uid:u32,scope:&PreferenceScope,prior:&Snapshot,profile:&Profile)->Result<[u8;32]>{
     let mut h=Sha256::new();h.update(b"f17-portable-settings-v2");h.update(uid.to_le_bytes());field(&mut h,prior.owner.as_bytes());scope_hash(&mut h,scope);
     resolved_hash(&mut h,&prior.theme);resolved_hash(&mut h,&prior.language);setting_hash(&mut h,prior.theme_override);setting_hash(&mut h,prior.language_override);
+    h.update([u8::from(prior.advanced.supported)]);
+    for v in &prior.advanced.values{h.update([1,v.field as u8]);scope_hash(&mut h,&v.source);field(&mut h,v.value.as_bytes());}
+    h.update([0]);for(f,v)in &prior.advanced.overrides{h.update([1,*f as u8]);field(&mut h,v.as_bytes());}h.update([0]);
     field(&mut h,&profile.encode()?);Ok(h.finalize().into())
 }
 async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope)->Result<Snapshot>{
@@ -137,7 +143,8 @@ async fn read(tx:&mut Transaction<'_,Sqlite>,uid:u32,scope:&PreferenceScope)->Re
     let language=resolve(tx,uid,k,id,SettingKey::Language).await?;
     let theme_override=direct(tx,&owner,k,id,SettingKey::Theme).await?;
     let language_override=direct(tx,&owner,k,id,SettingKey::Language).await?;
-    Ok(Snapshot{owner,theme,language,theme_override,language_override})
+    let advanced=advanced::read(tx,uid,scope,&owner).await?;
+    Ok(Snapshot{owner,theme,language,theme_override,language_override,advanced})
 }
 impl Instance{
     /// Export only explicit effective values; do not substitute defaults.
@@ -146,7 +153,7 @@ impl Instance{
         let mut tx=self.pool.begin().await?;let s=read(&mut tx,uid,scope).await?;tx.commit().await?;
         let theme=match s.theme.map(|v|v.value){Some(Setting::Theme(t))=>Some(match t{Theme::System=>Appearance::System,Theme::Light=>Appearance::Light,Theme::Dark=>Appearance::Dark}),None=>None,_=>return Err(Error::Invalid)};
         let language=match s.language.map(|v|v.value){Some(Setting::Language(l))=>Some(match l{Language::English=>Locale::En,Language::Spanish=>Locale::Es}),None=>None,_=>return Err(Error::Invalid)};
-        Profile{theme,language,..Profile::default()}.encode()
+        let mut profile=Profile{theme,language,..Profile::default()};advanced::export(&s.advanced,&mut profile)?;profile.encode()
     }
     pub async fn preview_portable_settings(&self,uid:u32,scope:&PreferenceScope,raw:&[u8])->Result<Preview>{
         let profile=Profile::parse(raw)?;
@@ -157,7 +164,8 @@ impl Instance{
             diffs.push(Diff{key,previous_effective:effective,previous_override:over,requested});
         }
         let fingerprint=fingerprint(uid,scope,&prior,&profile)?;
-        Ok(Preview{uid,scope:scope.clone(),prior,profile,diffs,fingerprint})
+        let advanced_diffs=advanced::diffs(&prior.advanced,&profile);
+        Ok(Preview{uid,scope:scope.clone(),prior,profile,diffs,advanced_diffs,fingerprint})
     }
     /// Trusted caller supplies authenticated UID and explicit approval of the
     /// shown diff. Compare exact state again in the same write transaction.
@@ -177,6 +185,29 @@ impl Instance{
                 .bind(i64::from(uid)).bind(k).bind(id).bind(key.name()).bind(value).execute(&mut *tx).await?.rows_affected();
             if n!=1{return Err(Error::Denied);}changed+=1;
         }
+        changed+=advanced::apply(&mut tx,uid,scope,preview.advanced_diffs).await?;
         tx.commit().await?;Ok(Applied{changed,fingerprint:confirmed})
+    }
+}
+
+#[cfg(test)]
+mod advanced_tests{
+    #![allow(clippy::unwrap_used,clippy::expect_used)]
+    use super::*;
+    use ai_domain::OwnerId;
+    #[tokio::test]
+    async fn staged_schema_allows_atomic_mixed_import_and_export(){
+        let d=tempfile::tempdir().unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let mut db=Instance::initialize(d.path()).await.unwrap();db.bind_local_owner(42,&OwnerId::parse("alice").unwrap()).await.unwrap();
+        // Fixture ONLY. Product migration coordinator must install the schema.
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f17-settings-cache/advanced_preferences.sql")).execute(&db.pool).await.unwrap();
+        let scope=PreferenceScope::Global;
+        let raw=br#"{"version":2,"settings":{"theme":"dark","density":"compact","editor_font_percent":110,"compaction":"manual"}}"#;
+        let plan=db.preview_portable_settings(42,&scope,raw).await.unwrap();
+        assert!(plan.blocked().is_empty());assert_eq!(plan.advanced_diffs().len(),3);
+        let fp=plan.fingerprint();assert_eq!(db.apply_portable_settings(42,&scope,plan,fp,true).await.unwrap().changed,4);
+        let exported=Profile::parse(&db.export_portable_settings(42,&scope).await.unwrap()).unwrap();
+        assert_eq!(exported,Profile::parse(raw).unwrap());
     }
 }

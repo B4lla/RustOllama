@@ -54,3 +54,16 @@ fn local_store_metadata_and_explicit_verification_are_distinct(){
     std::fs::write(dir.path().join("blobs").join(&e.blob_sha256),b"corrupt").unwrap();
     assert_eq!(c.verify_local([1;32],rev,&e.key,&imported.manifest_sha256,&store,5).err(),Some(m::Error::Store));
 }
+
+#[test]
+fn offline_restore_preserves_expiry_and_exact_marks(){
+    let mut c=m::Catalog::new([1;32],[2;32]).unwrap();let e=entry("a",16);let r=load(&mut c,vec![e.clone()],1);
+    let p=c.page([1;32],r,&Default::default(),None,1,2).unwrap();
+    let r=c.mark([1;32],r,&e.key,p.cards[0].digest,true,vec!["small".into()],3).unwrap();
+    let raw=c.cache_bytes([1;32],r).unwrap();let marks=c.marks_bytes([1;32],r).unwrap();
+    let mut reopened=m::Catalog::new([1;32],[3;32]).unwrap();
+    let r=reopened.restore_offline([1;32],0,&raw,hash(&raw),1,101,200).unwrap();
+    let(r,ignored)=reopened.restore_marks([1;32],r,&marks,hash(&marks),201).unwrap();assert_eq!(ignored,0);
+    let page=reopened.page([1;32],r,&m::Filter{favorites_only:true,..Default::default()},None,1,202).unwrap();
+    assert!(page.cards[0].expired);assert!(page.cards[0].favorite);assert_eq!(page.cards[0].availability,m::Availability::NotObserved);
+}
