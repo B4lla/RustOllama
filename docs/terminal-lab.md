@@ -68,7 +68,12 @@ sustitución como si estuviera cerrada. `Confirmed` exige exit del hijo
 directo, liberación del master/writer y unión del reader. Una desconexión
 normal del peer se distingue de un error de lectura. El recibo no demuestra
 retención completa de bytes ni cierre del árbol. Una operación nativa puede
-seguir bloqueada, sin que eso bloquee un poll del recibo. En Windows la ruta de arranque se normaliza al formato de unidad clásico
+seguir bloqueada, sin que eso bloquee un poll del recibo. En Windows el backend pide heredar la posición del cursor. El lector
+responde una sola vez a esa consulta inicial con una posición fija, como
+exige [la inicialización de ConPTY](https://learn.microsoft.com/windows/console/createpseudoconsole).
+El host no debe generar otra respuesta para ese saludo. No convierte
+salida de aplicaciones en comandos ni implementa un emulador VT.
+En Windows la ruta de arranque se normaliza al formato de unidad clásico
 sin cambiar la ubicación canónica revisada. Rutas UNC y rutas largas
 no están admitidas en este lab. No habilitar producto.
 

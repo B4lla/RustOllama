@@ -214,12 +214,86 @@ fn peer_hangup(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::BrokenPipe
 }
 
-fn read_loop(mut reader: Box<dyn Read + Send>, inner: Arc<Mutex<Shared>>) {
+type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// portable-pty 0.9 requests ConPTY cursor inheritance. Handle just that
+/// finite handshake, before ordinary output, with a fixed origin (1,1).
+/// This is not a general VT parser or an output-to-command bridge.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct StartupCursor {
+    scanned: u8,
+    state: u8,
+    only_six: bool,
+    closed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl StartupCursor {
+    fn observe(&mut self, data: &[u8]) -> bool {
+        for &byte in data {
+            if self.closed || self.scanned == 128 {
+                self.closed = true;
+                return false;
+            }
+            self.scanned += 1;
+            match (self.state, byte) {
+                (0, 0x1b) => self.state = 1,
+                (1, b'[') => self.state = 2,
+                (2, b'6') => {
+                    self.only_six = true;
+                    self.state = 3;
+                }
+                (2 | 3, 0x30..=0x3f) => {
+                    self.only_six = false;
+                    self.state = 3;
+                }
+                (3, b'n') if self.only_six => {
+                    self.closed = true;
+                    return true;
+                }
+                (2 | 3, 0x40..=0x7e) => {
+                    self.only_six = false;
+                    self.state = 0;
+                }
+                _ => {
+                    self.closed = true;
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    inner: Arc<Mutex<Shared>>,
+    #[cfg(windows)] input: std::sync::Weak<Mutex<Box<dyn Write + Send>>>,
+) {
+    #[cfg(windows)]
+    let mut startup = StartupCursor::default();
     let mut buffer = [0_u8; 8192];
     let state = loop {
         match reader.read(&mut buffer) {
             Ok(0) => break ReaderState::Eof,
             Ok(n) => {
+                #[cfg(windows)]
+                if startup.observe(&buffer[..n]) {
+                    let Some(writer) = input.upgrade() else {
+                        break ReaderState::PeerClosed;
+                    };
+                    let Ok(mut writer) = writer.lock() else {
+                        break ReaderState::Failed;
+                    };
+                    if writer
+                        .write_all(b"\x1b[1;1R")
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break ReaderState::Failed;
+                    }
+                }
                 let Ok(mut s) = inner.lock() else {
                     return;
                 };
@@ -342,7 +416,7 @@ fn native_launch_path(verified: &Path, _file: bool) -> Result<PathBuf> {
 /// Do not create sessions for hidden or blank tabs.
 pub struct Session {
     child: Box<dyn Child + Send + Sync>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Option<PtyWriter>,
     master: Option<Box<dyn MasterPty + Send>>,
     reader: Option<JoinHandle<()>>,
     view: OutputView,
@@ -366,6 +440,9 @@ impl Session {
             .master
             .take_writer()
             .map_err(|_| Error::Native(NativeStage::Writer))?;
+        let writer = Arc::new(Mutex::new(writer));
+        #[cfg(windows)]
+        let bootstrap_input = Arc::downgrade(&writer);
         let view = OutputView {
             inner: Arc::new(Mutex::new(Shared {
                 replay: ReplayBuffer::new(spec.capacity)?,
@@ -385,7 +462,14 @@ impl Session {
         let inner = Arc::clone(&view.inner);
         let reader = thread::Builder::new()
             .name("rust-ai-pty-read".into())
-            .spawn(move || read_loop(reader, inner))
+            .spawn(move || {
+                read_loop(
+                    reader,
+                    inner,
+                    #[cfg(windows)]
+                    bootstrap_input,
+                );
+            })
             .map_err(|_| Error::Io)?;
         let child = pair
             .slave
@@ -456,7 +540,8 @@ impl Session {
             return Err(Error::Invalid);
         }
         self.writable()?;
-        let w = self.writer.as_mut().ok_or(Error::Closed)?;
+        let w = self.writer.as_ref().ok_or(Error::Closed)?;
+        let mut w = w.lock().map_err(|_| Error::Io)?;
         w.write_all(data)
             .and_then(|()| w.flush())
             .map_err(|_| Error::Io)
@@ -601,6 +686,21 @@ mod close_tests {
             close.wait(MAX_CLOSE_BUDGET + Duration::from_secs(1)),
             Err(Error::Invalid)
         );
+    }
+
+    #[test]
+    fn cursor_bootstrap_responds_once_and_only_before_ordinary_output() {
+        let mut startup = StartupCursor::default();
+        assert!(!startup.observe(b"\x1b[?25l\x1b["));
+        assert!(!startup.observe(b"6"));
+        assert!(startup.observe(b"n"));
+        assert!(!startup.observe(b"\x1b[6n"));
+        let mut after_text = StartupCursor::default();
+        assert!(!after_text.observe(b"sample"));
+        assert!(!after_text.observe(b"\x1b[6n"));
+        let mut wrong_query = StartupCursor::default();
+        assert!(!wrong_query.observe(b"\x1b[66n"));
+        assert!(!wrong_query.observe(b"\x1b[?6n"));
     }
 
     #[test]

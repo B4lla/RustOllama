@@ -30,6 +30,21 @@ fn fixture_spec(dir: &tempfile::TempDir, size: Size, entry: &str) -> ManualPtySp
     )
     .unwrap()
 }
+fn wait_for_marker(session: &mut Session, view: &OutputView, marker: &str, deadline: Instant) {
+    loop {
+        let page = view.page(0, 8192).unwrap();
+        let data = String::from_utf8_lossy(&page.bytes);
+        if data.contains(marker) {
+            return;
+        }
+        let status = session.poll().unwrap();
+        assert!(
+            Instant::now() < deadline && status.exit.is_none(),
+            "fixture marker missing: {marker}; {status:?}; output={data:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 #[test]
 fn explicit_review_required_before_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -99,10 +114,7 @@ fn native_pty_input_resize_and_exit() {
     let mut session = Session::open(s, review, true).unwrap();
     let view = session.output_view();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !String::from_utf8_lossy(&view.page(0, 8192).unwrap().bytes).contains("fixture-ready") {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_marker(&mut session, &view, "fixture-ready", deadline);
     session
         .resize(Size {
             rows: 30,
@@ -172,12 +184,7 @@ fn native_pty_close_reaps_running_child_and_reader() {
     let mut session = Session::open(s, review, true).unwrap();
     let view = session.output_view();
     let until = Instant::now() + Duration::from_secs(10);
-    while !String::from_utf8_lossy(&view.page(0, 8192).unwrap().bytes)
-        .contains("fixture-stop-ready")
-    {
-        assert!(Instant::now() < until);
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_marker(&mut session, &view, "fixture-stop-ready", until);
     assert!(session.poll().unwrap().exit.is_none());
     let mut close = session
         .start_close(CloseBudget::new(Duration::from_secs(6)).unwrap())
