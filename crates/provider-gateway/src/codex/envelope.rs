@@ -6,7 +6,7 @@ use serde_json::Value;
 
 const MAX_LINE_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method { TextDelta, TurnCompleted, ItemStarted, ItemCompleted, CommandOutput, FileOutput, CommandApproval, FileApproval, RequestResolved, Unknown }
+pub enum Method { TextDelta, TurnCompleted, ItemStarted, ItemCompleted, CommandOutput, FileOutput, CommandApproval, FileApproval, RequestResolved, TokenUsage, RateLimitsUpdated, Unknown }
 impl Method {
     fn classify(name: &str) -> Self {
         match name {
@@ -19,6 +19,8 @@ impl Method {
             "item/commandExecution/requestApproval" => Self::CommandApproval,
             "item/fileChange/requestApproval" => Self::FileApproval,
             "serverRequest/resolved" => Self::RequestResolved,
+            "thread/tokenUsage/updated" => Self::TokenUsage,
+            "account/rateLimits/updated" => Self::RateLimitsUpdated,
             _ => Self::Unknown,
         }
     }

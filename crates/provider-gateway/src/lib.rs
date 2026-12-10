@@ -339,3 +339,6 @@ pub mod framing;
 
 /// Capability-gated native context maintenance (F07b/F13a/F14a).
 pub mod compaction;
+
+/// Provider-reported usage and account quota observations; no billing effects.
+pub mod telemetry;
