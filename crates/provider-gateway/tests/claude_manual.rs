@@ -875,11 +875,14 @@ mod staged_supervisor_tests {
     use super::*;
     use ai_provider_gateway::claude::manual::{journal as j, supervisor as s};
     use std::{cell::RefCell, rc::Rc, path::PathBuf};
+    use ai_provider_gateway::claude::manual::terminal_access as term;
     struct Shared {
         root: PathBuf, now: u64, isolation: s::Isolation,
         prepare_count: usize, resume_count: usize, stop_count: usize,
         lose_resume: bool, wrong_ack: bool, expire_during_prepare: bool,
         observed: s::Observation,
+        terminal: term::Observation, privacy_ok: bool, grant_count: usize, revoke_count: usize,
+        lose_grant: bool, lose_revoke: bool,
     }
     struct Host(Rc<RefCell<Shared>>);
     impl s::Host for Host {
@@ -895,6 +898,11 @@ mod staged_supervisor_tests {
             assert!(x.root.join("claude-manual.pending").is_file());
             assert!(!x.root.join("claude-manual.lifecycle").exists());
             if x.expire_during_prepare { x.now = 20; }
+            x.terminal = term::Observation::Bound { binding: term::Binding {
+                review: h.review().clone(), process: process(), surface: evidence("surface"),
+                privacy: term::Privacy { human_surface_only: true, no_raw_replay: x.privacy_ok,
+                    no_capture_or_export: true, no_model_input_or_output: true,
+                    no_clipboard_bridge: true, no_automatic_input: true } }, access: term::Access::Sealed };
             Ok(s::Launch::Spawned(SpawnProof { review: h.review().clone(), process: process(),
                 observed_target: h.target().clone(), evidence: evidence("suspended") }))
         }
@@ -908,6 +916,23 @@ mod staged_supervisor_tests {
             if x.wrong_ack { ack.process.start_identity += 1; }
             Ok(ack)
         }
+        fn terminal_status(&mut self, _: &Review) -> Result<term::Observation,s::BackendError> {
+            Ok(self.0.borrow().terminal.clone())
+        }
+        fn terminal_grant(&mut self, binding: &term::Binding, until_ms: u64) -> Result<term::Observation,s::BackendError> {
+            let mut x = self.0.borrow_mut(); x.grant_count += 1;
+            let data = std::fs::read_to_string(x.root.join("claude-manual.lifecycle")).unwrap();
+            assert!(data.contains(" resume-ack "));
+            x.terminal = term::Observation::Bound { binding: binding.clone(), access: term::Access::HumanOnly { until_ms } };
+            if x.lose_grant { return Err(s::BackendError::UnknownEffect); }
+            Ok(x.terminal.clone())
+        }
+        fn terminal_revoke(&mut self, _: &Review) -> Result<(),s::BackendError> {
+            let mut x = self.0.borrow_mut(); x.revoke_count += 1;
+            if x.lose_revoke { return Err(s::BackendError::UnknownEffect); }
+            if let term::Observation::Bound { access, .. } = &mut x.terminal { *access = term::Access::Sealed; }
+            Ok(())
+        }
         fn observe(&mut self, _: &Review) -> Result<s::Observation, s::BackendError> {
             Ok(self.0.borrow().observed.clone())
         }
@@ -915,7 +940,8 @@ mod staged_supervisor_tests {
             self.0.borrow_mut().stop_count += 1; Ok(())
         }
     }
-    fn setup() -> (tempfile::TempDir, s::Supervisor<Host>, Rc<RefCell<Shared>>) {
+    fn setup() -> (tempfile::TempDir, s::Supervisor<Host>, Rc<RefCell<Shared>>) { setup_mode(false) }
+    fn setup_mode(strict: bool) -> (tempfile::TempDir, s::Supervisor<Host>, Rc<RefCell<Shared>>) {
         let dir = tempfile::tempdir().unwrap(); let root = std::fs::canonicalize(dir.path()).unwrap();
         let h = Rc::new(RefCell::new(Shared {
             root: root.clone(), now: 1,
@@ -924,9 +950,13 @@ mod staged_supervisor_tests {
                 isolated_account_config: true, process_tree_contained: true, evidence: evidence("isolation") },
             prepare_count: 0, resume_count: 0, stop_count: 0, lose_resume: false, wrong_ack: false,
             expire_during_prepare: false, observed: s::Observation::Alive(process()),
+            terminal: term::Observation::Unknown, privacy_ok: true, grant_count: 0, revoke_count: 0,
+            lose_grant: false, lose_revoke: false,
         }));
         let journal = j::Journal::open(&root).unwrap();
-        let sup = s::Supervisor::durable_staged(Host(h.clone()), EpochId::parse("epoch").unwrap(), 1, journal).unwrap();
+        let epoch = EpochId::parse("epoch").unwrap();
+        let sup = if strict { s::Supervisor::durable_terminal(Host(h.clone()), epoch, 1, journal) }
+            else { s::Supervisor::durable_staged(Host(h.clone()), epoch, 1, journal) }.unwrap();
         (dir,sup,h)
     }
     fn preview(sup: &mut s::Supervisor<Host>, h: &Rc<RefCell<Shared>>) -> s::Preview {
@@ -1018,5 +1048,76 @@ mod staged_supervisor_tests {
         assert!(sup.resume_prepared(&p,4).is_err());
         assert!(sup.status().recovery_required);
         assert_eq!(h.borrow().resume_count,0); assert_eq!(h.borrow().stop_count,1);
+    }
+
+    #[test]
+    fn strict_terminal_grants_only_after_durable_resume_and_exact_surface() {
+        let (_d,mut sup,h) = setup_mode(true); let p = prepare(&mut sup,&h);
+        assert!(sup.status().terminal_required);
+        assert_eq!(sup.status().terminal_access,Some(term::Access::Sealed));
+        assert_eq!(h.borrow().grant_count,0);
+        h.borrow_mut().now = 4;
+        sup.resume_prepared(&p,4).unwrap();
+        assert_eq!(sup.status().terminal_access,Some(term::Access::HumanOnly { until_ms: 80 }));
+        assert!(sup.status().can_accept_human_input);
+        assert_eq!(h.borrow().grant_count,1);
+        h.borrow_mut().now = 5; sup.stop(&p,5).unwrap();
+        assert!(!sup.status().can_accept_human_input);
+        assert_eq!(h.borrow().revoke_count,1);
+    }
+    #[test]
+    fn strict_terminal_denies_replay_capable_backend() {
+        let (_d,mut sup,h) = setup_mode(true);
+        h.borrow_mut().privacy_ok = false;
+        let p = preview(&mut sup,&h); h.borrow_mut().now = 3;
+        assert_eq!(sup.launch(&p,evidence("confirm"),3),Err(s::Error::Isolation));
+        assert!(!sup.status().awaiting_resume);
+        assert_eq!(h.borrow().resume_count,0);
+        assert_eq!(h.borrow().revoke_count,1); assert_eq!(h.borrow().stop_count,1);
+    }
+    #[test]
+    fn surface_drift_before_resume_prevents_effect() {
+        let (_d,mut sup,h) = setup_mode(true); let p = prepare(&mut sup,&h);
+        if let term::Observation::Bound { binding, .. } = &mut h.borrow_mut().terminal {
+            binding.surface = evidence("different-surface");
+        }
+        h.borrow_mut().now = 4;
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Isolation));
+        assert_eq!(h.borrow().resume_count,0); assert_eq!(h.borrow().grant_count,0);
+        assert_eq!(h.borrow().stop_count,1);
+    }
+    #[test]
+    fn lost_terminal_grant_revoke_and_stop_without_replay() {
+        let (_d,mut sup,h) = setup_mode(true); let p = prepare(&mut sup,&h);
+        h.borrow_mut().lose_grant = true; h.borrow_mut().lose_revoke = true;
+        h.borrow_mut().now = 4;
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Isolation));
+        assert!(!sup.status().can_accept_human_input);
+        assert_eq!(sup.status().phase,Phase::Uncertain);
+        assert_eq!(h.borrow().grant_count,1); assert_eq!(h.borrow().revoke_count,1);
+        assert_eq!(h.borrow().stop_count,1);
+        assert_eq!(sup.resume_prepared(&p,4),Err(s::Error::Busy));
+    }
+    #[test]
+    fn strict_terminal_release_requires_independent_absence() {
+        let (_d,mut sup,h) = setup_mode(true); let p = prepare(&mut sup,&h);
+        h.borrow_mut().now = 4; sup.stop(&p,4).unwrap();
+        h.borrow_mut().observed = s::Observation::Released(release(&p.review));
+        h.borrow_mut().now = 5; assert_eq!(sup.tick(5),Err(s::Error::Uncertain));
+        let mut proof = release(&p.review); proof.reconciliation = Some(evidence("independent"));
+        h.borrow_mut().observed = s::Observation::Released(proof);
+        h.borrow_mut().terminal = term::Observation::Absent { review: p.review.clone(), evidence: evidence("release") };
+        h.borrow_mut().now = 6; assert_eq!(sup.tick(6),Err(s::Error::Uncertain));
+        h.borrow_mut().terminal = term::Observation::Absent { review: p.review.clone(), evidence: evidence("surface-absent") };
+        h.borrow_mut().now = 7; assert_eq!(sup.tick(7).unwrap().phase,Phase::Idle);
+    }
+    #[test]
+    fn terminal_drift_while_interactive_revokes_input_and_stops() {
+        let (_d,mut sup,h) = setup_mode(true); let p = prepare(&mut sup,&h);
+        h.borrow_mut().now = 4; sup.resume_prepared(&p,4).unwrap();
+        h.borrow_mut().terminal = term::Observation::Unknown;
+        h.borrow_mut().now = 5; assert_eq!(sup.tick(5),Err(s::Error::Isolation));
+        assert!(!sup.status().can_accept_human_input);
+        assert_eq!(h.borrow().revoke_count,1); assert_eq!(h.borrow().stop_count,1);
     }
 }

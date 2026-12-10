@@ -2,6 +2,7 @@
 use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::native::{Prepared, Profiles};
 use super::journal::Lifecycle;
+use super::terminal_access::{self as terminal, Binding};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
 
 /// Platform owns native OS handles, native login, terminal without retention,
@@ -18,6 +19,12 @@ pub trait Platform {
         _isolation: &Isolation) -> Result<Launch, BackendError> { Err(BackendError::Unavailable) }
     fn resume_suspended(&mut self, _prepared: &Prepared, _proof: &SpawnProof,
         _isolation: &Isolation) -> Result<SpawnProof, BackendError> { Err(BackendError::Unavailable) }
+    fn terminal_status(&mut self, _review: &Review) -> Result<terminal::Observation, BackendError> {
+        Err(BackendError::Unavailable)
+    }
+    fn terminal_grant(&mut self, _binding: &Binding, _until_ms: u64)
+        -> Result<terminal::Observation, BackendError> { Err(BackendError::Unavailable) }
+    fn terminal_revoke(&mut self, _review: &Review) -> Result<(), BackendError> { Err(BackendError::Unavailable) }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError>;
     fn reconcile(&mut self, review: &Review, _history: &Lifecycle) -> Result<Observation, BackendError> {
         self.observe(review)
@@ -96,6 +103,17 @@ impl<P: Platform> Host for PreparedHost<P> {
         if fresh != previous || &attestation != isolation || fresh.target() != &proof.observed_target ||
             self.platform.now_ms() >= proof.review.expires_at_ms { return Err(BackendError::Unavailable); }
         self.platform.resume_suspended(&fresh, proof, &attestation)
+    }
+    fn terminal_status(&mut self, review: &Review) -> Result<terminal::Observation, BackendError> {
+        self.platform.terminal_status(review)
+    }
+    fn terminal_grant(&mut self, binding: &Binding, until_ms: u64)
+        -> Result<terminal::Observation, BackendError> {
+        
+        self.platform.terminal_grant(binding, until_ms)
+    }
+    fn terminal_revoke(&mut self, review: &Review) -> Result<(), BackendError> {
+        self.platform.terminal_revoke(review)
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         let result = self.platform.observe(review)?;

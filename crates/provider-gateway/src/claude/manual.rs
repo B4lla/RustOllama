@@ -332,3 +332,6 @@ pub mod windows_job;
 /// Atomic Windows job-at-creation fixture; never a production provider launch.
 #[cfg(all(windows, feature = "claude-windows-atomic-lab"))]
 pub mod windows_atomic;
+
+/// Claude-specific human terminal policy and opaque surface control.
+pub mod terminal_access;

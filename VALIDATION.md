@@ -69,3 +69,8 @@ La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-
 ### F14 native staged fixture bridge
 
 3 additional Windows opt-in tests written, not run; 80 cumulative functions including variants/ignored fixtures. No production provider backend. Ver docs/evidence/f14-claude-native-supervisor-bridge/closure.md.
+
+
+### F14 human terminal boundary
+
+6 new tests written (86 cumulative incl. platform variants/fixtures), not executed. No physical PTY or production terminal enforcement. Ver docs/evidence/f14-claude-human-terminal-boundary/closure.md.

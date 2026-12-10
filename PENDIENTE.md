@@ -332,3 +332,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [x] F14 Windows native fixture Platform connected to staged supervisor + PreparedHost + ObservedHost; physical effects separate from journal receipts; 3 tests written.
 - [ ] F14 real native terminal/CLI Platform, job accounting and independent release, restart recovery, credential/entitlement, daemon/UI and native validation.
+
+
+- [x] F14 strict human terminal control boundary: sealed surface, post-resume grant, expiry, revoke-before-stop, terminal absence proof; 6 tests written.
+- [ ] F14 real native terminal/renderer and enforcement, credential/OS isolation, job accounting, authorization/billing, daemon/UI, native build and dependency audit; coordinate with F05 rather than use raw replay.

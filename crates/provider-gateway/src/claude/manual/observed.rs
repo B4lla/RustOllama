@@ -2,6 +2,7 @@
 //! sandbox or proof of terminal/tree release. The inner host retains handles.
 use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::journal::Lifecycle;
+use super::terminal_access::{self as terminal, Binding};
 use super::os_identity::{self, Comparison, ProcessState, Sample};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
 
@@ -66,6 +67,17 @@ impl<H: Host> Host for ObservedHost<H> {
             return Err(BackendError::UnknownEffect);
         }
         Ok(ack)
+    }
+    fn terminal_status(&mut self, review: &Review) -> Result<terminal::Observation, BackendError> {
+        self.inner.terminal_status(review)
+    }
+    fn terminal_grant(&mut self, binding: &Binding, until_ms: u64)
+        -> Result<terminal::Observation, BackendError> {
+        if !checked_live(&binding.review, &binding.process) { return Err(BackendError::UnknownEffect); }
+        self.inner.terminal_grant(binding, until_ms)
+    }
+    fn terminal_revoke(&mut self, review: &Review) -> Result<(), BackendError> {
+        self.inner.terminal_revoke(review)
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         match self.inner.observe(review)? {

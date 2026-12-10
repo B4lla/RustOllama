@@ -68,3 +68,6 @@ F14 two-stage durable supervisor and host adapters written; no production native
 
 
 F14 Windows fixture Platform now composed with durable staged supervisor; no real Claude or terminal release proof. Ver docs/evidence/f14-claude-native-supervisor-bridge/closure.md.
+
+
+F14 metadata-only strict human terminal access written, default deny and no generic PTY fallback. No physical terminal backend. Ver docs/evidence/f14-claude-human-terminal-boundary/closure.md.
