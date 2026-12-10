@@ -3,7 +3,7 @@
 use super::{as_text, digest, Error, Result, MAX_FILE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::{BufRead, Read, Write}};
+use std::{collections::BTreeMap, io::{BufRead, Write}};
 
 const MAX_FRAME: usize = 8 * MAX_FILE;
 const MAX_HEADER: usize = 4096;
@@ -56,44 +56,58 @@ pub fn read_lsp_frame(input: &mut impl BufRead) -> Result<Value> {
 #[serde(deny_unknown_fields)]
 pub struct LspPosition { pub line: u32, pub character: u32 }
 
-fn line_end(line: &str) -> &str {
-    let line = line.strip_suffix('\n').unwrap_or(line);
-    line.strip_suffix('\r').unwrap_or(line)
+// An LSP line may end with LF, CRLF or CR. Return content end and
+// the following line's start (None for the last line).
+fn line_bounds(text: &str, start: usize) -> (usize, Option<usize>) {
+    match text[start..].find(['\r','\n']) {
+        None => (text.len(), None),
+        Some(relative) => {
+            let end = start+relative;
+            let width = if text[end..].starts_with("\r\n") { 2 } else { 1 };
+            (end, Some(end+width))
+        }
+    }
 }
 
-/// LSP UTF-16 offsets; CRLF and surrogate-pair interiors are rejected.
+/// UTF-16 offsets; CRLF and surrogate-pair interiors are rejected.
 pub fn byte_to_position(text: &str, offset: usize) -> Result<LspPosition> {
     if text.len() > MAX_FILE { return Err(Error::Limit); }
     as_text(text.as_bytes())?;
-    let prefix = text.get(..offset).ok_or(Error::Conflict)?;
-    let line = prefix.bytes().filter(|b| *b == b'\n').count();
-    let start = prefix.rfind('\n').map_or(0, |p| p+1);
-    let remainder = &text[start..];
-    let full = remainder.split_inclusive('\n').next().unwrap_or("");
-    if offset-start > line_end(full).len() { return Err(Error::Conflict); }
-    Ok(LspPosition { line: line as u32, character: prefix[start..].encode_utf16().count() as u32 })
+    if offset > text.len() || !text.is_char_boundary(offset) { return Err(Error::Conflict); }
+    let mut start = 0;
+    let mut line = 0_u32;
+    loop {
+        let (end, following) = line_bounds(text,start);
+        if offset <= end {
+            return Ok(LspPosition { line, character: text[start..offset].encode_utf16().count() as u32 });
+        }
+        let next = following.ok_or(Error::Conflict)?;
+        if offset < next { return Err(Error::Conflict); }
+        start = next;
+        line += 1;
+    }
 }
 
 pub fn position_to_byte(text: &str, pos: LspPosition) -> Result<usize> {
     if text.len() > MAX_FILE { return Err(Error::Limit); }
     as_text(text.as_bytes())?;
     let mut start = 0;
-    let mut lines = text.split('\n');
     for _ in 0..pos.line {
-        start += lines.next().ok_or(Error::Conflict)?.len()+1;
+        start = line_bounds(text,start).1.ok_or(Error::Conflict)?;
     }
-    let line = line_end(lines.next().ok_or(Error::Conflict)?);
+    let (end,_) = line_bounds(text,start);
+    let line = &text[start..end];
     let mut units = 0_u32;
     for (byte, ch) in line.char_indices() {
         if units == pos.character { return Ok(start+byte); }
         units += ch.len_utf16() as u32;
         if units > pos.character { return Err(Error::Conflict); }
     }
-    if units == pos.character { Ok(start+line.len()) } else { Err(Error::Conflict) }
+    if units == pos.character { Ok(end) } else { Err(Error::Conflict) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LspState { New, Initializing, Ready, ShuttingDown, Stopped, Failed }
+pub enum LspState { New, Initializing, AwaitingInitialized, Ready, ShuttingDown, Stopped, Failed }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LspReply {
@@ -112,6 +126,7 @@ struct Pending { method: String, document: Option<(String, i32)> }
 pub struct LspClient {
     state: LspState,
     next_id: u64,
+    next_version: i32,
     pending: BTreeMap<u64, Pending>,
     docs: BTreeMap<String, Document>,
     full_sync: bool,
@@ -122,7 +137,7 @@ pub struct LspClient {
 
 impl Default for LspClient {
     fn default() -> Self {
-        Self { state: LspState::New, next_id: 1, pending: BTreeMap::new(),
+        Self { state: LspState::New, next_id: 1, next_version: 1, pending: BTreeMap::new(),
             docs: BTreeMap::new(), full_sync: false, completion: false,
             definition: false, hover: false }
     }
@@ -160,8 +175,9 @@ impl LspClient {
         Ok(message)
     }
 
-    pub fn initialized(&self) -> Result<Value> {
-        if self.state != LspState::Ready { return Err(Error::Conflict); }
+    pub fn initialized(&mut self) -> Result<Value> {
+        if self.state != LspState::AwaitingInitialized { return Err(Error::Conflict); }
+        self.state = LspState::Ready;
         Ok(notification("initialized",json!({})))
     }
 
@@ -172,9 +188,11 @@ impl LspClient {
         }
         if text.len()>MAX_FILE || self.docs.len()>=MAX_DOCS { return Err(Error::Limit); }
         as_text(text.as_bytes())?;
+        let version = self.next_version;
+        self.next_version = version.checked_add(1).ok_or(Error::Limit)?;
         let message = notification("textDocument/didOpen",json!({"textDocument":{
-            "uri":uri,"languageId":language_id,"version":1,"text":text}}));
-        self.docs.insert(uri.into(),Document { version:1, sha256:digest(text.as_bytes()),text });
+            "uri":uri,"languageId":language_id,"version":version,"text":text}}));
+        self.docs.insert(uri.into(),Document { version, sha256:digest(text.as_bytes()),text });
         Ok(message)
     }
 
@@ -184,7 +202,8 @@ impl LspClient {
         as_text(text.as_bytes())?;
         let doc = self.docs.get_mut(uri).ok_or(Error::Conflict)?;
         if doc.sha256 != expected { return Err(Error::Conflict); }
-        let version = doc.version.checked_add(1).ok_or(Error::Limit)?;
+        let version = self.next_version;
+        self.next_version = version.checked_add(1).ok_or(Error::Limit)?;
         let message = notification("textDocument/didChange",json!({"textDocument":{"uri":uri,"version":version},
             "contentChanges":[{"text":text}]}));
         *doc = Document { version, sha256:digest(text.as_bytes()), text };
@@ -279,7 +298,7 @@ impl LspClient {
                 self.completion = enabled(c.get("completionProvider"));
                 self.definition = enabled(c.get("definitionProvider"));
                 self.hover = enabled(c.get("hoverProvider"));
-                self.state = LspState::Ready;
+                self.state = LspState::AwaitingInitialized;
                 Ok(LspReply::Initialized)
             }
             "shutdown" => {

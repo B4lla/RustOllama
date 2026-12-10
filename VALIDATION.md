@@ -24,3 +24,5 @@ F04 diff/sondeo/binarios: diez pruebas adicionales escritas (52 en los cuatro ar
 F04 binding: once pruebas adicionales escritas (63 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test binding`. Sin cierre F01/F04 de producto.
 
 F04c resaltado/LSP: diez pruebas adicionales escritas (73 acumuladas), no ejecutadas. `cargo test --locked -p ai-workspace --test language`. Validar con servidor autorizado, transporte y supervisor antes de declarar integración LSP.
+
+F04c regresión LSP: tres pruebas adicionales, 76 acumuladas, no ejecutadas.

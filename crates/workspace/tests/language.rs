@@ -126,8 +126,44 @@ fn unsupported_server_requests_never_authorize_writes() {
 fn unsupported_sync_and_encoding_are_explicit() {
     let mut c = LspClient::default(); let init = c.initialize("file:///fixture").unwrap();
     c.receive(json!({"jsonrpc":"2.0","id":init["id"],"result":{"capabilities":{"textDocumentSync":2}}})).unwrap();
+    c.initialized().unwrap();
     assert!(c.open("file:///fixture/a","rust","a".into()).is_err());
     let mut c = LspClient::default(); let init = c.initialize("file:///fixture").unwrap();
     assert!(c.receive(json!({"jsonrpc":"2.0","id":init["id"],"result":{"capabilities":{"positionEncoding":"utf-8"}}})).is_err());
     assert_eq!(c.state(),LspState::Failed);
+}
+
+#[test]
+fn reopen_cannot_reuse_old_document_version() {
+    let mut c = ready(); let uri = "file:///fixture/a.rs";
+    let first = c.open(uri,"rust","a".into()).unwrap();
+    let q = c.query("textDocument/hover",uri,&digest(b"a"),0).unwrap();
+    c.close(uri).unwrap();
+    let second = c.open(uri,"rust","a".into()).unwrap();
+    assert_ne!(first["params"]["textDocument"]["version"],second["params"]["textDocument"]["version"]);
+    assert!(matches!(c.receive(json!({"jsonrpc":"2.0","id":q["id"],"result":null})).unwrap(),LspReply::Stale{..}));
+    assert_eq!(c.receive(json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{
+        "uri":uri,"version":first["params"]["textDocument"]["version"],"diagnostics":[]}})).unwrap(),LspReply::IgnoredNotification);
+}
+
+#[test]
+fn initialize_notification_is_required_before_open_and_only_once() {
+    let mut c = LspClient::default(); let init = c.initialize("file:///fixture").unwrap();
+    c.receive(json!({"jsonrpc":"2.0","id":init["id"],"result":{"capabilities":{"textDocumentSync":1}}})).unwrap();
+    assert_eq!(c.state(),LspState::AwaitingInitialized);
+    assert!(c.open("file:///fixture/a","rust","a".into()).is_err());
+    c.initialized().unwrap();
+    assert!(c.initialized().is_err());
+    c.open("file:///fixture/a","rust","a".into()).unwrap();
+}
+
+#[test]
+fn positions_support_all_lsp_line_endings() {
+    let text = "a\rb\r\nc\n";
+    for (offset,line,character) in [(0,0,0),(1,0,1),(2,1,0),(3,1,1),(5,2,0),(6,2,1),(7,3,0)] {
+        let p = LspPosition{line,character};
+        assert_eq!(byte_to_position(text,offset).unwrap(),p);
+        assert_eq!(position_to_byte(text,p).unwrap(),offset);
+    }
+    assert!(byte_to_position(text,4).is_err());
 }

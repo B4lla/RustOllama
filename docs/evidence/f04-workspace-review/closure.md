@@ -36,3 +36,5 @@ Once pruebas escritas en binding.rs (una Unix-only), no ejecutadas: registro/rea
 ## Incremento: resaltado y protocolo LSP
 
 Diez pruebas escritas en language.rs, no ejecutadas: spans UTF-8, idiomas y plain, límites, UTF-16/CRLF, framing múltiple y negativo, lifecycle y respuesta correlacionada, obsolescencia/cancel/diagnósticos, rechazo de server requests y negociación. No evidencia de language server real, transporte supervisado ni UI. Sin dependencias nuevas.
+
+Tres pruebas adicionales de regresión LSP escritas, no ejecutadas: reopen y versión antigua, orden de initialized, offsets LF/CRLF/CR. 76 acumuladas.
