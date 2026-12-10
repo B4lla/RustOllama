@@ -17,3 +17,7 @@ cargo test --locked -p ai-daemon --test supervised_maintenance
 cargo test --locked -p ai-daemon maintenance_clock
 python -B scripts/validation/f01_maintenance_windows.py
 ```
+
+## Actualización de selección/claim atómicos
+
+Se incorpora el commit PR-02 `609e33951344fdb43b4cb735e532b64d66d21abf` al candidato v43: CheckDispatchOutcome y selección/claim con muestra y transacción únicas, guard temporal y recuperación conservados. Se añaden tres pruebas de persistencia sin ejecutar. Se mantiene la base fijada b35b903 de #1; no se ha actualizado a su HEAD posterior. No se modifican las migraciones, ni se fusiona con otras ramas.

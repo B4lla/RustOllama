@@ -927,3 +927,80 @@ async fn reconciled_batches_preserve_v13_cancellation_reasons() -> TestResult {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn atomic_next_dispatch_skips_expired_and_terminal_jobs_in_stable_order() -> TestResult {
+    use ai_persistence::{CheckDispatchOutcome, CheckWindow};
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let expired = JobId::parse("expired")?;
+    let first = JobId::parse("a")?;
+    let second = JobId::parse("b")?;
+    let terminal = JobId::parse("terminal")?;
+    db.schedule_check_job(&expired, 50, CheckWindow { not_before_ms: 60, expires_ms: 70 }).await?;
+    db.queue_check_job(&second, 100).await?;
+    db.queue_check_job(&first, 100).await?;
+    db.queue_check_job(&terminal, 80).await?;
+    db.cancel_check_job(&terminal, 90).await?;
+    for id in [&first, &second] {
+        assert_eq!(db.run_next_check_job_guarded(|_| Ok(())).await?,
+            CheckDispatchOutcome::Completed { id: id.clone(), state: CheckJobState::Passed });
+        assert_eq!(db.check_job_history(id).await?.ok_or(StoreError::Integrity)?.len(), 3);
+    }
+    let idle = db.run_next_check_job_guarded(|_| Ok(())).await?;
+    let CheckDispatchOutcome::Idle(snapshot) = idle else { return Err(StoreError::Integrity.into()); };
+    assert_eq!(snapshot.expired, 1);
+    assert!(!snapshot.dispatch_pending());
+    assert_eq!(db.check_job_history(&expired).await?.ok_or(StoreError::Integrity)?.len(), 1);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn atomic_next_dispatch_idle_and_preclaim_veto_are_observational() -> TestResult {
+    use ai_persistence::CheckDispatchOutcome;
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let mut sample = None;
+    let CheckDispatchOutcome::Idle(snapshot) = db.run_next_check_job_guarded(|at| {
+        sample = Some(at); Ok(())
+    }).await? else { return Err(StoreError::Integrity.into()); };
+    assert_eq!(Some(snapshot.observed_ms), sample);
+    assert_eq!(snapshot.queued_total, 0);
+    let id = JobId::parse("ready")?;
+    db.queue_check_job(&id, 100).await?;
+    let before = db.check_job_history(&id).await?;
+    assert!(matches!(db.run_next_check_job_guarded(|_| Err(StoreError::MaintenanceClock)).await,
+        Err(StoreError::MaintenanceClock)));
+    assert_eq!(db.check_job_history(&id).await?, before);
+    assert_eq!(db.check_job_status(&id).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn atomic_next_dispatch_never_retries_uncertain_claim_after_finish_veto() -> TestResult {
+    use ai_persistence::CheckDispatchOutcome;
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let first = JobId::parse("first")?;
+    let second = JobId::parse("second")?;
+    db.queue_check_job(&first, 100).await?;
+    db.queue_check_job(&second, 101).await?;
+    let mut samples = 0;
+    assert!(matches!(db.run_next_check_job_guarded(|_| {
+        samples += 1;
+        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await, Err(StoreError::MaintenanceClock)));
+    let CheckDispatchOutcome::Idle(blocked) = db.run_next_check_job_guarded(|_| Ok(())).await?
+        else { return Err(StoreError::Integrity.into()); };
+    assert_eq!(blocked.running, 1);
+    assert!(!blocked.dispatch_pending());
+    assert_eq!(db.recover_check_jobs_preserving_timestamp().await?, 1);
+    assert_eq!(db.run_next_check_job_guarded(|_| Ok(())).await?,
+        CheckDispatchOutcome::Completed { id: second, state: CheckJobState::Passed });
+    assert_eq!(db.check_job_status(&first).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.check_job_history(&first).await?.ok_or(StoreError::Integrity)?.len(), 3);
+    db.close().await;
+    Ok(())
+}

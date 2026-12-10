@@ -77,7 +77,7 @@ pub use events::{EventRecord, RecoveryReport};
 pub use history::{ConversationSummary, HistoryMessage, MessageRole, MAX_CONVERSATION_TITLE_BYTES, MAX_MESSAGE_BYTES};
 pub use local_owner::OwnerSummary;
 pub use maintenance_recovery::{CheckRecoveryPreview, CheckRecoveryReceipt};
-pub use maintenance::{CheckAdmission, CheckCancelReason, CheckDetailPage, CheckHistoryEvent, CheckHistorySource, CheckInventory, CheckJob, CheckJobDetail, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueMutation, CheckQueueSnapshot, CheckWindow, ScheduledCheckPage, ScheduledCheckRecord, CHECK_BATCH_LIMIT};
+pub use maintenance::{CheckAdmission, CheckCancelReason, CheckDetailPage, CheckDispatchOutcome, CheckHistoryEvent, CheckHistorySource, CheckInventory, CheckJob, CheckJobDetail, CheckJobPage, CheckJobRecord, CheckJobState, CheckJobSummary, CheckQueueMutation, CheckQueueSnapshot, CheckWindow, ScheduledCheckPage, ScheduledCheckRecord, CHECK_BATCH_LIMIT};
 pub use product::ProductPreferences;
 pub use owner_preferences::{PreferenceScope, ResolvedPreference};
 pub use replay_grants::{ReplayEvent, ReplayMetadata};
