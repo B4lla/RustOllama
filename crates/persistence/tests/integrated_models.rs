@@ -86,3 +86,34 @@ async fn legacy_manifest_requires_explicit_exact_binding()->TestResult{
     assert!(db.tombstone_cas_reference(UID,&PreferenceScope::Global,&weights,d.weights.hash,105).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn installed_inventory_pages_exact_revisions_after_restart() -> TestResult {
+    let (dir, mut db) = fixture().await?;
+    let data = gguf();
+    let mut draft = model(&data);
+    let first = db.import_gguf_revision(UID, &draft, 100, limits(), data.as_slice(), |_| true).await?;
+    draft.expected_revision = 1;
+    draft.weights_ref = "weights-2".into();
+    draft.manifest_ref = "manifest-2".into();
+    db.import_gguf_revision(UID, &draft, 101, limits(), data.as_slice(), |_| true).await?;
+    db.append_model_revision(UID, "legacy", 0, &first.manifest_ref, 102).await?;
+    db.close().await;
+
+    let db = Instance::open(dir.path()).await?;
+    assert!(db.list_installed_model_references(UID + 1, None, 1).await.is_err());
+    assert!(db.list_installed_model_references(UID, None, 0).await.is_err());
+    let page = db.list_installed_model_references(UID, None, 1).await?;
+    assert_eq!(page.records[0].key.id, "model");
+    assert_eq!(page.records[0].manifest, first.manifest_ref);
+    assert_eq!(page.records[0].weights.hash, first.manifest.weights_sha256);
+    assert_eq!(page.records[0].weights_bytes, data.len() as u64);
+    let next = db.list_installed_model_references(UID, page.next.as_ref(), 1).await?;
+    assert_eq!(next.records[0].key.revision, 2);
+    assert!(next.next.is_none());
+    fs::write(dir.path().join("cas-v1/blobs").join(name(blob(&data).hash)), vec![0;data.len()])?;
+    assert_eq!(db.list_installed_model_references(UID, None, 16).await?.records.len(), 2);
+    assert!(db.verify_gguf_revision(UID, "model", 1, 100).await.is_err());
+    db.close().await;
+    Ok(())
+}

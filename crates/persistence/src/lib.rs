@@ -46,6 +46,7 @@ mod connector_call;
 mod context_toolset;
 mod provider_metadata;
 mod provider_sessions;
+mod persisted_inventory;
 mod node_metadata;
 mod node_authority;
 mod credential_broker;
@@ -103,6 +104,7 @@ pub use extension_metadata::{ExtensionKind,ExtensionDraft,ExtensionRevisionDraft
 pub use context_toolset::{ContextTool,ContextToolset,ContextToolSchema,ConnectorSchemaDraft,StoredContextToolSchema};
 pub use connector_call::ConnectorCallSpec;
 pub use connector_metadata::{ConnectorEnvironment,ConnectorAccountKey,CatalogKey,CatalogTool,CatalogDraft,CatalogSnapshot,ExposureMode,ExposureSelection};
+pub use persisted_inventory::{InstalledModelCursor, InstalledModelPage, InstalledModelReference, SavedAttachmentPage, SavedAttachmentReference};
 pub use provider_sessions::{ProviderSessionState, SavedProviderSession, SavedProviderSessionPage};
 pub use provider_metadata::{ProviderKind,BillingKind,ProviderAccountKey,ProviderAccountDraft,ProviderAccountSummary,ProviderAccountPage,CapabilityDraft,CapabilityRecord,ProviderBinding,UsageMetric,UsageDraft,UsageRecord,UsagePage};
 pub use credential_broker::{GitBrokerHost,GitBrokerAccount,BrokerJob,BrokerPeer,BrokerRequest,BrokerReview,BrokerGrantDraft,BrokerGrantKey,BrokerGrantState,BrokerGrantStatus,BrokerResolution};
@@ -115,7 +117,7 @@ pub use delegation_workflow::{DelegatedQuestionInput,DelegationCancellation,Dele
 pub use delegation_metadata::{DelegationBudgetDraft,DelegatedAccess,DelegatedTaskDraft,DelegatedState,DelegatedTaskRecord,DelegationPage,DelegationRecovery};
 pub use project_memory_metadata::{MemoryKind,MemoryConsent,ProjectMemoryDraft,ProjectMemoryRecord,ProjectMemoryPage};
 pub use workspace_receive::{WorkspaceReceiveLimits,WorkspaceReceivePlan,WorkspaceReceiveOffer,ReceiveBlob,ReceiveChunk,ReceiveProgress,ReceiveOutcome,MaterializedWorkspace};
-pub use workspace_manifest::{WorkspaceManifestLimits,WorkspaceFile,WorkspaceRootFence,VerifiedWorkspaceManifest,WorkspaceChangeKind,WorkspaceChange,WorkspaceDeltaPlan,OverlayDisposition,OverlayFileReview,WorkspaceOverlayReview};
+pub use workspace_manifest::{WorkspaceFileReferencePage, WorkspaceFileReferenceQuery, WorkspaceManifestLimits,WorkspaceFile,WorkspaceRootFence,VerifiedWorkspaceManifest,WorkspaceChangeKind,WorkspaceChange,WorkspaceDeltaPlan,OverlayDisposition,OverlayFileReview,WorkspaceOverlayReview};
 pub use sync_metadata::{RootDraft,RootRecord,RootPage,DeltaDraft,SnapshotDraft,TransferStatus,TransferDraft,SnapshotRecord,SnapshotPage,PatchDraft,PatchDecision,PatchReviewDraft,PatchState,PatchRecord,PatchPage};
 pub use test_input_review::TestInputReview;
 pub use test_lifecycle::{TestAttemptDraft,TestAttemptKey,TestStop,TestStopEvidence,TestOutputDraft,VerifiedTestOutput};

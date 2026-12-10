@@ -142,6 +142,22 @@ async fn managed_manifest_retains_exact_files_and_rejects_bad_paths_and_corrupti
     assert!(db.publish_workspace_manifest(UID,&p,&w,&root,Some(&head),"r3",false,"managed-r3",&[a.clone()],105,limits,manifest_cas_limits()).await.is_err());
     db.close().await;let mut db=Instance::open(dir.path()).await?;
     assert_eq!(db.read_workspace_manifest(UID,&p,&w,"r2",&root,105,limits).await?,m);
+    let mut query = WorkspaceFileReferenceQuery {
+        project: &p, workspace: &w, snapshot: &m.snapshot, root: &root,
+        after_ordinal: 0, limit: 1, now_ms: 105,
+    };
+    let page = db.list_workspace_file_references(UID, &query).await?;
+    assert_eq!(page.files, vec![a.clone()]);
+    query.after_ordinal = page.next.ok_or(StoreError::Integrity)?;
+    let next = db.list_workspace_file_references(UID, &query).await?;
+    assert_eq!(next.files, vec![empty]);
+    assert!(next.next.is_none());
+    assert!(db.list_workspace_file_references(UID + 1, &query).await.is_err());
+    let mut forged = m.snapshot.clone();
+    forged.manifest_hash = [9; 32];
+    assert!(db.list_workspace_file_references(UID, &WorkspaceFileReferenceQuery {
+        snapshot: &forged, ..query
+    }).await.is_err());
     assert!(db.read_workspace_manifest(UID+1,&p,&w,"r2",&root,105,limits).await.is_err());
     let blob=dir.path().join("cas-v1/blobs").join(a.sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat());
     std::fs::write(&blob,b"tampered")?;
@@ -149,6 +165,9 @@ async fn managed_manifest_retains_exact_files_and_rejects_bad_paths_and_corrupti
     std::fs::write(&blob,b"fn a() {}")?;
     db.append_project_root(UID,&p,1,&RootDraft{id:"root".into(),identity_hash:H,policy_hash:[8;32],review_ref:"review2".into(),retired:false},106).await?;
     assert!(db.read_workspace_manifest(UID,&p,&w,"r2",&root,107,limits).await.is_err());
+    assert!(db.list_workspace_file_references(UID, &WorkspaceFileReferenceQuery {
+        now_ms: 107, ..query
+    }).await.is_err());
     db.close().await;Ok(())
 }
 

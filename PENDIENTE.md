@@ -4,6 +4,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 
 ## Desarrollo
 
+- [x] PR-01: inventarios paginados de modelos, adjuntos y manifiestos, aislados por propietario y ámbito; conservación de referencias tras reabrir. [ADR-094](docs/adr/094-persisted-model-and-file-inventory.md).
+
 - [x] PR-01: guardar tema e idioma de forma atómica y recuperar su valor efectivo con fuente y herencia, global o por proyecto. [ADR-093](docs/adr/093-owner-preference-snapshots.md).
 
 - [x] PR-01: guardado y recuperación local de sesiones de proveedor reutilizando v22, con reenvío exacto, estado histórico y CLI redactada. [ADR-092](docs/adr/092-saved-provider-sessions.md).

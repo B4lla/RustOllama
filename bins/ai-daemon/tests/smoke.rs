@@ -321,3 +321,54 @@ fn offline_project_preferences_save_both_keys_and_show_sources() -> io::Result<(
     assert!(text.contains("language value=es source_kind=project"));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn offline_inventory_recovers_models_and_attachment_metadata() -> Result<(), Box<dyn std::error::Error>> {
+    use ai_domain::{OwnerId, WorkspaceId};
+    use ai_persistence::{AttachmentDraft, AttachmentMedia, CasPhysicalLimits, GgufImportDraft,
+        Instance, PreferenceScope, ScheduleArtifact, VerifiedBlob};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let uid = ai_ipc::linux::local_uid()?;
+    let workspace = WorkspaceId::parse("w")?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    db.bind_local_owner(uid, &OwnerId::parse("local")?).await?;
+    db.create_workspace(uid, &workspace).await?;
+    let limits = CasPhysicalLimits {
+        max_blob_bytes: 4096, max_committed_bytes: 16384, max_entries: 16,
+    };
+    let mut gguf = b"GGUF".to_vec();
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&1u64.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    gguf.push(0);
+    db.import_gguf_revision(uid, &GgufImportDraft {
+        model_id: "fixture".into(), expected_revision: 0,
+        weights_ref: "opaque-weights".into(), manifest_ref: "opaque-manifest".into(),
+        weights: VerifiedBlob { hash: [0x7f, 0xb1, 0xf5, 0x38, 0xac, 0xca, 0xf1, 0xe6, 0x13, 0x57, 0xcd, 0x83, 0xa1, 0x17, 0x38, 0x90, 0xc7, 0xdf, 0x45, 0x03, 0x45, 0x76, 0xcc, 0xa6, 0x6a, 0x72, 0xc0, 0x61, 0x6b, 0xa8, 0x52, 0xe5], bytes: gguf.len() as u64 },
+        metadata_budget: 1024,
+    }, 100, limits, gguf.as_slice(), |_| true).await?;
+    let bytes = b"not displayed";
+    db.import_attachment(uid, &PreferenceScope::Workspace(workspace), &AttachmentDraft {
+        id: "sample".into(), media: AttachmentMedia::Text, bytes: bytes.len() as u64,
+        content: ScheduleArtifact { id: "opaque-body".into(), hash: [0x11, 0x01, 0x9e, 0xde, 0x52, 0x4d, 0xe9, 0x89, 0x16, 0xa8, 0x14, 0x09, 0x8e, 0x0e, 0xa4, 0x06, 0xb5, 0xdb, 0x99, 0x71, 0x88, 0x12, 0xcd, 0x91, 0x5c, 0x63, 0x47, 0xe2, 0xff, 0x0b, 0x66, 0xab] },
+    }, 101, limits, &bytes[..], |_| true).await?;
+    db.close().await;
+
+    let call = |cmd: &str, args: &[&str]| Command::new(env!("CARGO_BIN_EXE_ai-daemon"))
+        .arg(cmd).arg(dir.path()).args(args).output();
+    let models = call("lab-list-installed-models", &[])?;
+    assert!(models.status.success());
+    assert_eq!(String::from_utf8(models.stdout)?.trim(), "model=fixture revision=1 weights_bytes=25 metadata_only=true");
+    let empty = call("lab-list-installed-models", &["fixture", "1"])?;
+    assert!(empty.status.success());
+    assert!(empty.stdout.is_empty());
+    let attachments = call("lab-list-attachment-refs", &["workspace", "w"])?;
+    assert!(attachments.status.success());
+    assert_eq!(String::from_utf8(attachments.stdout)?.trim(), "attachment=sample media=text bytes=13 revoked=false metadata_only=true");
+    assert!(!call("lab-list-attachment-refs", &["workspace", "unrelated"])?.status.success());
+    Ok(())
+}

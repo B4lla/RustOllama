@@ -289,3 +289,39 @@ async fn ranked_retrieval_refuses_corrupt_source_and_preserves_utf8_lines()->Tes
     assert!(db.search_ranked_text(UID,&scope,&snap,&[a],"árbol",search_limits()).await.is_err());
     db.close().await;Ok(())
 }
+
+#[tokio::test]
+async fn saved_attachment_references_are_exact_and_keep_revocation() -> TestResult {
+    use ai_domain::ProjectId;
+    let (dir, mut db, workspace) = fixture().await?;
+    let p = ProjectId::parse("project")?;
+    let sibling = ProjectId::parse("sibling")?;
+    db.create_project(UID, &p, &workspace).await?;
+    db.create_project(UID, &sibling, &workspace).await?;
+    let scope = PreferenceScope::Project(p.clone());
+    let data = b"file data";
+    let first = attachment(data, AttachmentMedia::Text);
+    db.import_attachment(UID, &scope, &first, 102, limits(), &data[..], |_| true).await?;
+    let mut second = first.clone();
+    second.id = "b".into();
+    second.content.id = "b-content".into();
+    db.import_attachment(UID, &scope, &second, 103, limits(), &data[..], |_| true).await?;
+    db.revoke_attachment(UID, &scope, &second.id, second.content.hash, 104).await?;
+    db.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    assert!(db.list_saved_attachment_references(UID, &PreferenceScope::Project(sibling), None, 1).await?.records.is_empty());
+    assert!(db.list_saved_attachment_references(UID + 1, &scope, None, 1).await.is_err());
+    let first_page = db.list_saved_attachment_references(UID, &scope, None, 1).await?;
+    assert_eq!(first_page.records[0].content, first.content);
+    assert_eq!(first_page.records[0].revoked_ms, None);
+    let next = db.list_saved_attachment_references(UID, &scope, first_page.next.as_deref(), 1).await?;
+    assert_eq!(next.records[0].content, second.content);
+    assert_eq!(next.records[0].revoked_ms, Some(104));
+    assert!(next.next.is_none());
+    assert!(db.read_attachment_content(UID, &scope, &second.id, None, second.content.hash, 100).await.is_err());
+    db.retire_project(UID, &p).await?;
+    assert!(db.list_saved_attachment_references(UID, &scope, None, 1).await.is_err());
+    db.close().await;
+    Ok(())
+}

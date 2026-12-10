@@ -1,5 +1,9 @@
 # Validación — 0.0.87 / F01–F03–F09
 
+## PR-01: modelos instalados y referencias a archivos
+
+Pruebas con pesos GGUF sintéticos, adjuntos reales y un manifiesto gestionado. Comprueban paginación, reopen, exclusión de modelos sin pesos vinculados, rechazo de ámbito ajeno, revocación y rechazo de raíz o revisión distinta. El smoke Linux mira sólo metadatos. [Reproducción](docs/adr/094-persisted-model-and-file-inventory.md).
+
 ## PR-01: preferencias globales y por proyecto
 
 SQLx comprueba lectura tras reiniciar, precedencia, aislamiento, ámbitos retirados y rollback del primer cambio si falla el segundo. La CLI verifica que un idioma inválido no guarda el tema y que quitar el tema del proyecto no borra el idioma. [Reproducción](docs/adr/093-owner-preference-snapshots.md).

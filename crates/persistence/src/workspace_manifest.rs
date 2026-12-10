@@ -27,6 +27,22 @@ pub struct VerifiedWorkspaceManifest{
     pub snapshot:WorkspaceSnapshot,pub project:ProjectId,pub root:WorkspaceRootFence,
     pub manifest:ScheduleArtifact,pub total_bytes:u64,pub files:Vec<WorkspaceFile>,
 }
+/// Exact saved revision and root for a metadata-only inventory page.
+pub struct WorkspaceFileReferenceQuery<'a> {
+    pub project: &'a ProjectId,
+    pub workspace: &'a WorkspaceId,
+    pub snapshot: &'a WorkspaceSnapshot,
+    pub root: &'a WorkspaceRootFence,
+    pub after_ordinal: u32,
+    pub limit: u32,
+    pub now_ms: u64,
+}
+
+pub struct WorkspaceFileReferencePage {
+    pub files: Vec<WorkspaceFile>,
+    pub next: Option<u32>,
+}
+
 #[derive(Serialize)]
 struct Wire<'a>{
     version:u32,project:&'a str,workspace:&'a str,revision:&'a str,epoch:u64,sequence:u64,
@@ -157,6 +173,63 @@ impl Instance{
         tx.commit().await?;
         Ok(VerifiedWorkspaceManifest{snapshot:WorkspaceSnapshot{workspace_id:w.as_str().into(),head,manifest_hash:hash},project:p.clone(),root:root.clone(),manifest:ScheduleArtifact{id:manifest_id.into(),hash},total_bytes:total,files:files.to_vec()})
     }
+    /// Lists saved file references for an exact managed revision under the current
+    /// root fence. No physical reads, path conversion or permission to open a file.
+    pub async fn list_workspace_file_references(
+        &self, uid: u32, query: &WorkspaceFileReferenceQuery<'_>,
+    ) -> Result<WorkspaceFileReferencePage> {
+        let w = query.workspace;
+        let snap = query.snapshot;
+        let root = query.root;
+        if !(1..=16).contains(&query.limit) || query.after_ordinal > MAX_FILES as u32
+            || snap.workspace_id != w.as_str() || !valid_id(&snap.head.id)
+            || !valid_hash(&snap.manifest_hash)
+        {
+            return Err(StoreError::SyncTransition);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let owner = root_on(&mut tx, uid, query.project, w, root, query.now_ms).await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT b.file_count FROM workspace_manifest_binding b
+             JOIN workspace_revision r USING(owner_id,workspace_id,revision_id)
+             WHERE b.owner_id=?1 AND b.workspace_id=?2 AND b.revision_id=?3
+             AND b.project_id=?4 AND b.root_id=?5 AND b.root_revision=?6
+             AND r.epoch=?7 AND r.seq=?8 AND r.manifest_hash=?9 AND r.created_ms<=?10",
+        )
+        .bind(&owner).bind(w.as_str()).bind(&snap.head.id).bind(query.project.as_str())
+        .bind(&root.root_id).bind(int(root.revision)?).bind(int(snap.head.epoch)?)
+        .bind(int(snap.head.sequence)?).bind(snap.manifest_hash.as_slice()).bind(int(query.now_ms)?)
+        .fetch_optional(&mut *tx).await?.ok_or(StoreError::SyncTransition)?;
+        let after = i64::from(query.after_ordinal);
+        if !(0..=MAX_FILES as i64).contains(&count) || after > count {
+            return Err(StoreError::SyncTransition);
+        }
+        let expected = (count - after).min(i64::from(query.limit));
+        type FileRow = (i64, String, String, Vec<u8>, i64, i64);
+        let rows: Vec<FileRow> = sqlx::query_as(include_str!("../queries/workspace_file_reference_page.sql"))
+            .bind(owner).bind(w.as_str()).bind(&snap.head.id).bind(after).bind(expected)
+            .fetch_all(&mut *tx).await?;
+        if rows.len() as i64 != expected { return Err(StoreError::Integrity); }
+        let mut files = Vec::with_capacity(rows.len());
+        for (ordinal, path, object_id, hash, bytes, mode) in rows {
+            if ordinal != after + files.len() as i64 + 1 || !path_ok(&path)
+                || !valid_id(&object_id) || !matches!(mode, 0 | 1)
+            {
+                return Err(StoreError::Integrity);
+            }
+            files.push(WorkspaceFile {
+                path, object_id, sha256: decode_hash(hash)?, bytes: uint(bytes)?, executable: mode == 1,
+            });
+        }
+        let last = after + expected;
+        let next = if last < count {
+            Some(u32::try_from(last).map_err(|_| StoreError::IntegerRange)?)
+        } else { None };
+        tx.commit().await?;
+        Ok(WorkspaceFileReferencePage { files, next })
+    }
+
     /// Exact historical revision is permitted only with a still-current root
     /// fence. Metadata-only legacy revisions and damaged CAS fail closed.
     pub async fn read_workspace_manifest(&self,uid:u32,p:&ProjectId,w:&WorkspaceId,revision:&str,root:&WorkspaceRootFence,now:u64,limits:WorkspaceManifestLimits)->Result<VerifiedWorkspaceManifest>{
