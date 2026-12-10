@@ -4,6 +4,8 @@
 
 ## Qué se ha hecho
 
+- **PR-02, sin ejecución:** candidato observado en el snapshot UTC, selección y supervisor coherentes, CLI `lab-list-pending-check-jobs <dir> [after-job]`. Los expirados permanecen pendientes hasta cancelación; recuperar running produce unknown, sin replay. Sin cambio de esquema ni autorización de producto.
+
 - **Complemento 0.0.51, sin ejecución:** `lab-check-queue <dir>` ofrece un snapshot UTC de cola fija, separa no programados, elegibles, futuros y expirados sin alterar registros; el supervisor usa ese snapshot para su resumen y sigue drenando expirados en lotes acotados aunque no haya jobs ejecutables. Mantiene handshake, límites y prohibiciones existentes. ADR-054 y `docs/evidence/f01-maintenance-queue/closure.md`.
 
 - **0.0.51, sin ejecución:** SQLite v12, ventanas UTC inmutables de trabajos de integridad fijos, alta y journal atómicos, claim condicionado, cancelación terminal de vencidos y temporizador opt-in de una ventana cercana. `lab-schedule-check-job <dir> <job> <not-before-utc-ms> <expires-utc-ms>`, `lab-expire-check-windows <dir>` y `lab-supervise-scheduled-maintenance <dir>` son comandos nuevos; `check-job-status` muestra la ventana. Upgrade explícito v1–v11, con copia de fixture offline previa cuando proceda. Los backups de laboratorio y auditoría se bloquean al encontrar ventanas incluso terminales; no hay autorización de agentes, recurrencia ni scheduler residente. Ver ADR-053 y `docs/evidence/f01-maintenance-windows/closure.md` para límites y comandos de aceptación.

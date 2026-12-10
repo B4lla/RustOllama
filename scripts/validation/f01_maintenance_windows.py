@@ -44,14 +44,32 @@ class MaintenanceWindows(unittest.TestCase):
         self.db.execute(sql('queue_check_job'), ('manual', 100, 100))
         self.schedule('terminal')
         self.db.execute(sql('cancel_check_job'), (150, 'terminal'))
-        for at, expected in [(199, (2, 0, 1, 0, 1, 0, 200)),
-                             (200, (2, 0, 1, 1, 0, 0, None)),
-                             (299, (2, 0, 1, 1, 0, 0, None)),
-                             (300, (2, 0, 1, 0, 0, 1, None))]:
+        for at, expected in [(199, (2, 0, 1, 0, 1, 0, 200, 'manual')),
+                             (200, (2, 0, 1, 1, 0, 0, None, 'manual')),
+                             (299, (2, 0, 1, 1, 0, 0, None, 'manual')),
+                             (300, (2, 0, 1, 0, 0, 1, None, 'manual'))]:
             self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (at,)).fetchone(), expected)
         self.assertEqual(self.db.execute(sql('claim_due_check_job'), (200, 'manual')).rowcount, 1)
         self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (200,)).fetchone(),
-                         (1, 1, 0, 1, 0, 0, None))
+                         (1, 1, 0, 1, 0, 0, None, None))
         self.assertIsNone(self.db.execute(sql('next_due_check_job'), (200,)).fetchone())
+
+    def test_candidate_order_and_pending_inventory(self):
+        self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (100,)).fetchone(),
+                         (0, 0, 0, 0, 0, 0, None, None))
+        self.schedule('scheduled')
+        for job in ['b', 'a', 'c']:
+            self.db.execute(sql('queue_check_job'), (job, 150, 150))
+        self.db.execute(sql('cancel_check_job'), (160, 'c'))
+        for at, candidate in [(199, 'a'), (200, 'scheduled'), (300, 'a')]:
+            self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (at,)).fetchone()[-1], candidate)
+            self.assertEqual(self.db.execute(sql('next_due_check_job'), (at,)).fetchone(), (candidate,))
+        self.assertEqual([r[0] for r in self.db.execute(sql('list_pending_check_jobs'), ('', 2))], ['a', 'b'])
+        self.assertEqual([r[0] for r in self.db.execute(sql('list_pending_check_jobs'), ('b', 2))], ['scheduled'])
+        self.assertEqual(self.db.execute(sql('claim_due_check_job'), (200, 'scheduled')).rowcount, 1)
+        self.assertIsNone(self.db.execute(sql('check_queue_snapshot'), (200,)).fetchone()[-1])
+        self.assertEqual(self.db.execute(sql('recover_check_jobs'), (201,)).rowcount, 1)
+        self.assertEqual(self.db.execute(sql('check_queue_snapshot'), (201,)).fetchone()[-1], 'a')
+        self.assertEqual(self.db.execute(sql('maintenance_history_integrity')).fetchone(), (0,))
 
 if __name__ == '__main__': unittest.main()

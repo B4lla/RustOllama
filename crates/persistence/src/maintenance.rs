@@ -51,7 +51,7 @@ pub struct CheckJobSummary {
 }
 /// Read-only classification of the fixed queue, using one statement and UTC instant.
 /// Due is temporal eligibility, not permission; a running job blocks dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckQueueSnapshot {
     pub observed_ms: u64,
     pub queued: u64,
@@ -61,10 +61,12 @@ pub struct CheckQueueSnapshot {
     pub future: u64,
     pub expired: u64,
     pub next_window_ms: Option<u64>,
+    /// Observed candidate only; the durable claim must revalidate it.
+    pub next_job: Option<JobId>,
 }
 impl CheckQueueSnapshot {
-    pub fn dispatch_pending(self) -> bool {
-        self.running == 0 && (self.unscheduled != 0 || self.due != 0)
+    pub fn dispatch_pending(&self) -> bool {
+        self.next_job.is_some()
     }
 }
 /// A legacy snapshot records only the last state visible at migration, not an
@@ -183,8 +185,18 @@ impl Instance {
     /// Offline observation only. A cursor is not a credential or snapshot;
     /// newly inserted IDs before it require a fresh scan from the beginning.
     pub async fn list_check_jobs(&self, after: Option<&JobId>, limit: u32) -> Result<CheckJobPage> {
+        self.check_job_page(after, limit, false).await
+    }
+    /// Pending durable records only, including expired windows until cancelled.
+    /// Keyset ordering is by ID; each page is a new observation, not a reservation.
+    pub async fn list_pending_check_jobs(&self, after: Option<&JobId>, limit: u32) -> Result<CheckJobPage> {
+        self.check_job_page(after, limit, true).await
+    }
+    async fn check_job_page(&self, after: Option<&JobId>, limit: u32, pending_only: bool) -> Result<CheckJobPage> {
         if !(1..=16).contains(&limit) { return Err(StoreError::InvalidJobPage); }
-        let rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(include_str!("../queries/list_check_jobs.sql"))
+        let query = if pending_only { include_str!("../queries/list_pending_check_jobs.sql") }
+            else { include_str!("../queries/list_check_jobs.sql") };
+        let rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(query)
             .bind(after.map_or("", JobId::as_str)).bind(i64::from(limit) + 1).fetch_all(&self.pool).await?;
         let mut records: Vec<CheckJobRecord> = rows.into_iter().map(|(id, state, created, updated, started)| {
             Ok(CheckJobRecord { id: JobId::parse(&id).map_err(|_| StoreError::Integrity)?, job: decode_job(&state, created, updated, started)? })
@@ -197,22 +209,24 @@ impl Instance {
     }
     /// One SQLite snapshot; no expiry materialization, recovery or claim.
     pub async fn check_queue_snapshot(&self, at_ms: u64) -> Result<CheckQueueSnapshot> {
-        let row: (i64, i64, i64, i64, i64, i64, Option<i64>) =
+        let row: (i64, i64, i64, i64, i64, i64, Option<i64>, Option<String>) =
             sqlx::query_as(include_str!("../queries/check_queue_snapshot.sql"))
                 .bind(integer(at_ms)?).fetch_one(&self.pool).await?;
-        let (queued, running, unscheduled, due, future, expired, next) = row;
+        let (queued, running, unscheduled, due, future, expired, next, candidate) = row;
         let snapshot = CheckQueueSnapshot {
             observed_ms: at_ms, queued: unsigned(queued)?, running: unsigned(running)?,
             unscheduled: unsigned(unscheduled)?, due: unsigned(due)?,
             future: unsigned(future)?, expired: unsigned(expired)?,
             next_window_ms: next.map(unsigned).transpose()?,
+            next_job: candidate.map(|id| JobId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()?,
         };
         let classified = snapshot.unscheduled.checked_add(snapshot.due)
             .and_then(|n| n.checked_add(snapshot.future))
             .and_then(|n| n.checked_add(snapshot.expired));
         if classified != Some(snapshot.queued) || snapshot.running > 1
             || (snapshot.future == 0) != snapshot.next_window_ms.is_none()
-            || snapshot.next_window_ms.is_some_and(|next| next <= at_ms) {
+            || snapshot.next_window_ms.is_some_and(|next| next <= at_ms)
+            || snapshot.next_job.is_some() != (snapshot.running == 0 && (snapshot.unscheduled != 0 || snapshot.due != 0)) {
             return Err(StoreError::Integrity);
         }
         Ok(snapshot)
@@ -259,9 +273,7 @@ impl Instance {
         self.next_check_job_at(unsigned(now_ms()?)?).await
     }
     pub async fn next_check_job_at(&self, at_ms: u64) -> Result<Option<JobId>> {
-        let raw: Option<String> = sqlx::query_scalar(include_str!("../queries/next_due_check_job.sql"))
-            .bind(integer(at_ms)?).fetch_optional(&self.pool).await?;
-        raw.map(|id| JobId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()
+        Ok(self.check_queue_snapshot(at_ms).await?.next_job)
     }
     /// Execute the real existing integrity routine. Durable claim is committed
     /// before the check. A crash or failed result write leaves a running job for

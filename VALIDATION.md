@@ -4,6 +4,8 @@
 
 Complemento F01: diagnóstico de cola y drenaje acotado de expirados. Dos tests Rust y un test SQL añadidos, no ejecutados. Ver `docs/evidence/f01-maintenance-queue/closure.md`. Sin cambio de versión, esquema ni dependencias.
 
+PR-02: dos pruebas Rust y una prueba SQL adicionales escritas, no ejecutadas; orden del candidato, inventario pendiente, recuperación y observación CLI. Reconciliación de ramas pendiente.
+
 | Bloque | Evidencia actual |
 |---|---|
 | Persistencia de ventanas y guards | 3 pruebas Rust nuevas, 3 pruebas SQL independientes nuevas; no ejecutadas |

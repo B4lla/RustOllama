@@ -218,3 +218,27 @@ async fn expired_only_backlog_drains_multiple_batches_and_cli_is_observational()
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn pending_cli_and_candidate_exclude_cancelled_without_claiming() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let pending = JobId::parse("pending")?;
+    let cancelled = JobId::parse("cancelled")?;
+    db.queue_check_job(&pending, 100).await?;
+    db.queue_check_job(&cancelled, 50).await?;
+    db.cancel_check_job(&cancelled, 150).await?;
+    db.close().await;
+    let output = daemon("lab-check-queue", dir.path()).await?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("candidate_job=pending"));
+    let output = daemon("lab-list-pending-check-jobs", dir.path()).await?;
+    assert!(output.status.success());
+    let listing = String::from_utf8(output.stdout)?;
+    assert!(listing.contains("job=pending state=queued"));
+    assert!(!listing.contains("job=cancelled"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&pending).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}

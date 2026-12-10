@@ -347,3 +347,56 @@ async fn queue_snapshot_classifies_without_mutating_and_excludes_terminal_jobs()
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn queue_candidate_and_pending_page_survive_reopen_and_recovery() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let a = JobId::parse("a")?;
+    let b = JobId::parse("b")?;
+    let c = JobId::parse("c")?;
+    let future = JobId::parse("future")?;
+    db.queue_check_job(&b, 100).await?;
+    db.queue_check_job(&a, 100).await?;
+    db.queue_check_job(&c, 100).await?;
+    db.schedule_check_job(&future, 50, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    let empty = db.list_pending_check_jobs(Some(&future), 1).await?;
+    assert!(empty.records.is_empty() && empty.next.is_none());
+    assert!(matches!(db.list_pending_check_jobs(None, 0).await, Err(StoreError::InvalidJobPage)));
+    assert!(matches!(db.list_pending_check_jobs(None, 17).await, Err(StoreError::InvalidJobPage)));
+    assert_eq!(db.check_queue_snapshot(199).await?.next_job, Some(a.clone()));
+    assert_eq!(db.check_queue_snapshot(200).await?.next_job, Some(future.clone()));
+    assert_eq!(db.next_check_job_at(300).await?, Some(a.clone()));
+    db.cancel_check_job(&c, 150).await?;
+    let page = db.list_pending_check_jobs(None, 2).await?;
+    assert_eq!(page.records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(page.next, Some(b.clone()));
+    let last = db.list_pending_check_jobs(page.next.as_ref(), 2).await?;
+    assert_eq!(last.records[0].id, future);
+    assert!(last.next.is_none());
+    db.close().await;
+
+    let pool = fixture_pool(dir.path()).await?;
+    let claim = sqlx::query(include_str!("../queries/claim_due_check_job.sql"))
+        .bind(160_i64).bind(a.as_str()).execute(&pool).await?;
+    assert_eq!(claim.rows_affected(), 1);
+    pool.close().await;
+
+    let mut db = Instance::open(dir.path()).await?;
+    let blocked = db.check_queue_snapshot(200).await?;
+    assert_eq!(blocked.running, 1);
+    assert!(blocked.next_job.is_none() && !blocked.dispatch_pending());
+    assert!(db.next_check_job_at(200).await?.is_none());
+    assert_eq!(db.recover_check_jobs(201).await?, 1);
+    assert_eq!(db.recover_check_jobs(202).await?, 0);
+    assert_eq!(db.check_job_status(&a).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.check_queue_snapshot(202).await?.next_job, Some(future.clone()));
+    assert_eq!(db.expire_check_windows(300).await?, 1);
+    assert_eq!(db.check_queue_snapshot(250).await?.next_job, Some(b.clone()));
+    let page = db.list_pending_check_jobs(None, 16).await?;
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].id, b);
+    db.close().await;
+    Ok(())
+}

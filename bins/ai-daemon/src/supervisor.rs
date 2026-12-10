@@ -211,10 +211,10 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
             let now = super::now_ms()?;
             expired += db.expire_check_windows(now).await?;
             if stop.load(Ordering::Acquire) { break; }
-            let id = match db.next_check_job_at(now).await? {
+            let queue = db.check_queue_snapshot(now).await?;
+            let id = match queue.next_job {
                 Some(id) => id,
                 None => {
-                    let queue = db.check_queue_snapshot(now).await?;
                     // Continue draining expired jobs within the existing iteration
                     // budget even when there is no dispatchable job.
                     if queue.expired != 0 { continue; }
