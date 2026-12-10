@@ -1,6 +1,6 @@
 //! Window-local single-flight diagnostic lifecycle. Only explicit controls issue work.
 use crate::{Action, ControlSpec, Locale, Panel, Text};
-use crate::diagnostic_view::DiagnosticSnapshot;
+use crate::diagnostic_view::{DiagnosticSnapshot, ReplayScope};
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +9,7 @@ enum Phase { Idle, Ready, Working, Cancelling, Cancelled, WorkerFailed, Observed
 pub struct DiagnosticRequest {
     revision: u64,
     directory: PathBuf,
+    replay: Option<ReplayScope>,
     cancelled: Arc<AtomicBool>,
 }
 pub struct DiagnosticCompletion {
@@ -18,7 +19,10 @@ pub struct DiagnosticCompletion {
 impl DiagnosticRequest {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn run(self) -> DiagnosticCompletion {
-        let result = DiagnosticSnapshot::capture(&self.directory, &self.cancelled);
+        let result = match self.replay.as_ref() {
+            Some(scope) => DiagnosticSnapshot::capture_scoped(&self.directory, &self.cancelled, Some(scope)),
+            None => DiagnosticSnapshot::capture(&self.directory, &self.cancelled),
+        };
         DiagnosticCompletion { revision: self.revision, result }
     }
 }
@@ -31,11 +35,12 @@ pub(crate) struct DiagnosticQueue {
     running: Option<(u64, Arc<AtomicBool>)>,
     snapshot: Option<DiagnosticSnapshot>,
     origin: Option<Panel>,
+    replay: Option<ReplayScope>,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None, origin: None }
+            pending: None, running: None, snapshot: None, origin: None, replay: None }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -48,6 +53,13 @@ impl DiagnosticQueue {
         // Called only during explicit startup argument processing.
         self.directory = Some(directory);
         self.phase = Phase::Ready;
+    }
+    pub(crate) fn configure_replay(&mut self, scope: ReplayScope) {
+        // Startup only; no request is queued and no grant is inferred.
+        if self.directory.is_some() { self.replay = Some(scope); }
+    }
+    fn replay_for(&self, panel: Panel) -> Option<ReplayScope> {
+        if panel == Panel::Audit { self.replay.clone() } else { None }
     }
     fn advance(&mut self) -> bool {
         let Some(next) = self.revision.checked_add(1) else { return false; };
@@ -82,7 +94,7 @@ impl DiagnosticQueue {
             self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
-                cancelled: Arc::new(AtomicBool::new(false)) });
+                replay: self.replay_for(panel), cancelled: Arc::new(AtomicBool::new(false)) });
             return true;
         }
         if self.cancel_action() == Some(action) { self.cancel(); return true; }
@@ -146,7 +158,11 @@ impl DiagnosticQueue {
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
         if self.directory.is_none() { return DiagnosticSnapshot::NotRequested.lines_for(panel,locale); }
         if !self.supported() { return DiagnosticSnapshot::Unsupported.lines_for(panel,locale); }
-        if let Some(snapshot) = self.snapshot { return snapshot.lines_for(panel,locale); }
+        if let Some(snapshot) = self.snapshot {
+            let mut lines = snapshot.lines_for(panel,locale);
+            self.append_replay_hint(panel, locale, &mut lines);
+            return lines;
+        }
         let status = match self.phase {
             Phase::Ready | Phase::Idle => tr("Ready. No request sent.", "Preparado. No se ha enviado ninguna consulta."),
             Phase::Working => tr("Reading local diagnostics…", "Consultando diagnóstico local…"),
@@ -155,7 +171,19 @@ impl DiagnosticQueue {
             Phase::WorkerFailed => tr("Worker unavailable. Retry explicitly.", "Worker no disponible. Reintenta explícitamente."),
             Phase::Observed => tr("No observation retained.", "No se conserva ninguna observación."),
         };
-        vec![tr("Local diagnostics · manual observation", "Diagnóstico local · observación manual").into(), status.into()]
+        let mut lines = vec![tr("Local diagnostics · manual observation", "Diagnóstico local · observación manual").into(), status.into()];
+        self.append_replay_hint(panel, locale, &mut lines);
+        lines
+    }
+    fn append_replay_hint(&self, panel: Panel, locale: Locale, lines: &mut Vec<String>) {
+        if panel != Panel::Audit { return; }
+        let hint = match (self.replay.is_some(), locale) {
+            (true, Locale::En) => "Replay scope configured for explicit Audit refresh only; daemon grant still required.",
+            (true, Locale::Es) => "Ámbito de replay configurado solo para actualizar Auditoría; requiere concesión del daemon.",
+            (false, Locale::En) => "Replay not configured; no replay request will be sent.",
+            (false, Locale::Es) => "Replay no configurado; no se enviará una consulta de replay.",
+        };
+        lines.push(hint.into());
     }
 }
 
@@ -173,7 +201,7 @@ mod tests {
         assert!(q.advance());
         q.phase = Phase::Working;
         q.pending = Some(DiagnosticRequest { revision: q.revision,
-            directory: PathBuf::from("unused"), cancelled: Arc::new(AtomicBool::new(false)) });
+            directory: PathBuf::from("unused"), replay: None, cancelled: Arc::new(AtomicBool::new(false)) });
     }
     #[test]
     fn default_never_queues_and_configuration_is_passive() {
@@ -184,6 +212,41 @@ mod tests {
         assert!(!q.ready());
         assert_eq!(q.controls()[0].action.is_some(), cfg!(all(feature = "diagnostic-ipc", target_os = "linux")));
         assert!(q.controls()[1].action.is_none());
+    }
+    #[test]
+    fn replay_scope_is_passive_and_only_selected_for_audit() -> std::io::Result<()> {
+        let args = ["fixtures", "--diagnostic-dir", "private", "--diagnostic-replay", "run", "ui"]
+            .into_iter().map(std::ffi::OsString::from).collect();
+        let (_, Some(scope)) = crate::diagnostic_view::split_replay_args(args)? else { panic!("missing scope"); };
+        let mut q = queue();
+        q.configure_replay(scope);
+        assert!(!q.ready());
+        assert!(q.replay_for(Panel::Audit).is_some());
+        for panel in [Panel::Overview, Panel::Security, Panel::Jobs, Panel::Settings, Panel::Agents, Panel::Performance] {
+            assert!(q.replay_for(panel).is_none());
+        }
+        Ok(())
+    }
+    #[cfg(all(feature = "diagnostic-ipc", target_os = "linux"))]
+    #[test]
+    fn only_audit_refresh_stages_replay_and_cancel_drops_it() -> std::io::Result<()> {
+        let args = ["fixtures", "--diagnostic-dir", "private", "--diagnostic-replay", "run", "ui"]
+            .into_iter().map(std::ffi::OsString::from).collect();
+        let (_, Some(scope)) = crate::diagnostic_view::split_replay_args(args)? else { panic!("missing scope"); };
+        let mut q = queue();
+        q.configure_replay(scope);
+        let Some(refresh) = q.refresh_action() else { panic!("missing refresh"); };
+        assert!(q.apply_on(Panel::Overview, refresh));
+        assert!(q.pending.as_ref().is_some_and(|r| r.replay.is_none()));
+        q.navigate(Panel::Overview, Panel::Audit);
+        assert!(q.pending.as_ref().is_some_and(|r| r.replay.is_none()));
+        q.cancel();
+        let Some(refresh) = q.refresh_action() else { panic!("missing refresh"); };
+        assert!(q.apply_on(Panel::Audit, refresh));
+        assert!(q.pending.as_ref().is_some_and(|r| r.replay.is_some()));
+        q.navigate(Panel::Audit, Panel::Chat);
+        assert!(!q.ready());
+        Ok(())
     }
     #[test]
     fn single_flight_and_wrong_completion_cannot_replace_current_state() {

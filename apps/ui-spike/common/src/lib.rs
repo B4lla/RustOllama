@@ -1231,7 +1231,7 @@ impl Model {
 
 /// Require an explicit directory argument. Do not silently use a real project.
 fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<(PathBuf,Option<PathBuf>,Option<u8>)>{
-    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--diagnostic-dir <private-directory>]"))?);
+    let root=PathBuf::from(args.next().ok_or_else(||invalid("usage: <binary> <generated-fixture-directory> [--session-dir <existing-directory> [--session-slot <0..31>]] [--workspace-view <absolute-root> <absolute-control-dir> [--workspace-write-lab]] [--git-status-capture <file>] [--diagnostic-dir <private-directory> [--diagnostic-replay <run-id> <client-id>]]"))?);
     let dir=match args.next(){
         None=>None,
         Some(flag) if flag=="--session-dir"=>Some(PathBuf::from(args.next().ok_or_else(||invalid("missing session directory"))?)),
@@ -1252,7 +1252,8 @@ fn parse_model_args(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result
     Ok((root,dir,slot))
 }
 pub fn model_from_args() -> io::Result<Model> {
-    let (args, diagnostic_dir) = diagnostic_view::split_startup_args(std::env::args_os().skip(1).collect())?;
+    let (args, replay_scope) = diagnostic_view::split_replay_args(std::env::args_os().skip(1).collect())?;
+    let (args, diagnostic_dir) = diagnostic_view::split_startup_args(args)?;
     let (args, git_capture_file) = git_capture::split_startup_args(args)?;
     let (args, workspace_config) = workspace_view::split_startup_args(args)?;
     let (root,dir,slot)=parse_model_args(args.into_iter())?;
@@ -1263,6 +1264,7 @@ pub fn model_from_args() -> io::Result<Model> {
     }
     if let Some(dir) = diagnostic_dir {
         model.diagnostic.configure(dir);
+        if let Some(scope) = replay_scope { model.diagnostic.configure_replay(scope); }
     }
     if let Some(file) = git_capture_file { model.git_capture.configure(file); }
     if let Some((root, control, write)) = workspace_config {

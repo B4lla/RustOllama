@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F01 Auditoría: consulta opt-in de metadatos REPLAY_NEXT en el daemon Linux existente, selectores explícitos run/client, solo desde refresco de Auditoría, validación de respuesta, cursor y siguiente evento tipados, estados ausente/no disponible/fallo diferenciados, sin payload/ACK/grants ni worker adicional. 6 pruebas escritas (2 Linux feature), no ejecutadas.
+- [ ] **Residual auditoría de producto:** descubrimiento autorizado de ejecuciones/clientes, suscripción, ACK y replay de producto, identidad Windows, persistencia y aceptación nativa.
+
 - [x] F00a/F01 diagnóstico IPC compartido: PING/STATUS/OWNER_SUMMARY validados, proyecciones específicas en siete paneles, navegación y cancelación sin duplicar workers, origen en notificaciones y distinción entre cero, desconocido y no disponible. 7 tests escritos (uno Linux feature), dos adaptados, no ejecutados.
 - [ ] **Residual integración IPC de paneles:** Windows/identidad y autorización de producto, estados reales de agentes/jobs, auditoría/replay/ACK autorizado, telemetría, otros servicios y validación física. No se declaran F01 ni F00a aceptadas.
 

@@ -19,6 +19,30 @@ pub(crate) fn split_startup_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsS
     Ok((args, Some(PathBuf::from(dir))))
 }
 
+/// Explicit, window-local selectors. They are not credentials or grants.
+#[derive(Clone)]
+pub(crate) struct ReplayScope { run: String, client: String }
+
+pub(crate) fn split_replay_args(mut args: Vec<OsString>) -> io::Result<(Vec<OsString>, Option<ReplayScope>)> {
+    let occurrences: Vec<_> = args.iter().enumerate()
+        .filter_map(|(i, arg)| (arg == "--diagnostic-replay").then_some(i)).collect();
+    if occurrences.is_empty() { return Ok((args, None)); }
+    let i = occurrences[0];
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput,
+        "--diagnostic-replay requires final run/client IDs after --diagnostic-dir");
+    if occurrences.len() != 1 || i < 3 || i.checked_add(3) != Some(args.len())
+        || args[i-2] != "--diagnostic-dir" { return Err(invalid()); }
+    let mut suffix = args.split_off(i).into_iter().skip(1);
+    // Same bounded ASCII grammar as domain::Id; the transport validates again.
+    let id = |arg: Option<OsString>| -> io::Result<String> {
+        arg.and_then(|s| s.into_string().ok())
+            .filter(|s| !s.is_empty() && s.len() <= 128 &&
+                s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+            .ok_or_else(invalid)
+    };
+    Ok((args, Some(ReplayScope { run: id(suffix.next())?, client: id(suffix.next())? })))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // variants are used by the optional Linux transport
 pub(crate) enum Failure { Io, Invalid, Incompatible, Unsupported, Timeout, Identity, Path, Runtime }
@@ -29,6 +53,35 @@ pub(crate) enum Observation<T> { Unavailable, Failed(Failure), Value(T) }
 pub(crate) struct Storage { schema: u32, wal: bool }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owner { runs: u64, interrupted: u64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayEvent { sequence: u64, timestamp_ms: u64, state: &'static str }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Replay { acknowledged: u64, next: Option<ReplayEvent> }
+
+fn replay_lines(locale: Locale, observation: Observation<Replay>) -> Vec<String> {
+    let mut lines = vec![phrase(locale, "Explicit replay scope · read-only metadata",
+        "Ámbito de replay explícito · metadatos de solo lectura").into()];
+    match observation {
+        Observation::Value(value) => {
+            lines.push(format!("{}: {}", phrase(locale, "Acknowledged cursor", "Cursor confirmado"), value.acknowledged));
+            match value.next {
+                Some(event) => lines.push(format!("{}: {}; {}: {}; {}: {}",
+                    phrase(locale, "Next sequence", "Siguiente secuencia"), event.sequence,
+                    phrase(locale, "Timestamp (Unix ms)", "Marca temporal (Unix ms)"), event.timestamp_ms,
+                    phrase(locale, "Protocol state", "Estado del protocolo"), event.state)),
+                None => lines.push(phrase(locale, "No pending event for this scope at observation time.",
+                    "No hay evento pendiente para este ámbito en el momento de la consulta.").into()),
+            }
+        }
+        Observation::Unavailable => lines.push(phrase(locale,
+            "Unavailable (no authorized metadata returned); not an empty timeline.",
+            "No disponible (sin metadatos autorizados devueltos); no equivale a una cronología vacía.").into()),
+        Observation::Failed(error) => lines.push(format!("{}: {}", phrase(locale, "Unknown", "Desconocido"), failure_text(locale, error))),
+    }
+    lines.push(phrase(locale, "No event payload, acknowledgement, grant or replay execution. Refresh explicitly.",
+        "Sin contenido de evento, ACK, concesión ni ejecución de replay. Actualiza explícitamente.").into());
+    lines
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DiagnosticSnapshot {
@@ -37,7 +90,7 @@ pub(crate) enum DiagnosticSnapshot {
     #[allow(dead_code)]
     Unsupported,
     #[allow(dead_code)]
-    Observed { ping: Observation<()>, storage: Observation<Storage>, owner: Observation<Owner> },
+    Observed { ping: Observation<()>, storage: Observation<Storage>, owner: Observation<Owner>, replay: Option<Observation<Replay>> },
 }
 
 fn phrase(locale: Locale, en: &'static str, es: &'static str) -> &'static str {
@@ -72,14 +125,19 @@ impl DiagnosticSnapshot {
     pub(crate) fn failed(self) -> bool {
         matches!(self, Self::Observed { ping: Observation::Failed(_), .. } |
             Self::Observed { storage: Observation::Failed(_), .. } |
-            Self::Observed { owner: Observation::Failed(_), .. })
+            Self::Observed { owner: Observation::Failed(_), .. } |
+            Self::Observed { replay: Some(Observation::Failed(_)), .. })
     }
     pub(crate) fn capture(dir: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Option<Self> {
+        Self::capture_scoped(dir, cancelled, None)
+    }
+    pub(crate) fn capture_scoped(dir: &Path, cancelled: &std::sync::atomic::AtomicBool,
+        replay: Option<&ReplayScope>) -> Option<Self> {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) { return None; }
         #[cfg(all(feature = "diagnostic-ipc", target_os = "linux"))]
-        { linux::capture(dir, cancelled) }
+        { linux::capture(dir, cancelled, replay) }
         #[cfg(not(all(feature = "diagnostic-ipc", target_os = "linux")))]
-        { let _ = dir; Some(Self::Unsupported) }
+        { let _ = (dir, replay); Some(Self::Unsupported) }
     }
 
     #[cfg(test)]
@@ -96,7 +154,7 @@ impl DiagnosticSnapshot {
             Self::Unsupported => vec![header.into(), phrase(locale,
                 "Unavailable: requires Linux and the diagnostic-ipc feature.",
                 "No disponible: requiere Linux y la feature diagnostic-ipc.").into()],
-            Self::Observed { ping, storage, owner } => {
+            Self::Observed { ping, storage, owner, replay } => {
                 let ping = describe(locale, ping, |_| phrase(locale,
                     "validated reply (not a health or latency measurement)",
                     "respuesta validada (no mide salud ni latencia)").into());
@@ -132,6 +190,9 @@ impl DiagnosticSnapshot {
                         "Observaciones independientes y de solo lectura; no son atómicas ni en vivo. Actualiza explícitamente."),
                 };
                 lines.push(boundary.into());
+                if panel == Panel::Audit {
+                    if let Some(replay) = replay { lines.extend(replay_lines(locale, replay)); }
+                }
                 if panel != Panel::Overview {
                     lines.push(phrase(locale,"Last manual observations; not live. Refresh explicitly.",
                         "Últimas observaciones manuales; no son en vivo. Actualiza explícitamente.").into());
@@ -145,7 +206,7 @@ impl DiagnosticSnapshot {
 #[cfg(all(feature = "diagnostic-ipc", target_os = "linux"))]
 mod linux {
     use super::*;
-    use ai_ipc::{control::{self, ControlError, Operation, Reply, ResultCode}, linux as transport};
+    use ai_ipc::{control::{self, ControlError, Operation, Reply, Request, ResultCode}, linux as transport};
 
     fn failure(error: ControlError) -> Failure {
         match error {
@@ -173,14 +234,43 @@ mod linux {
         else { Observation::Value(project(reply)) }
     }
 
-    pub(super) fn capture(dir: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Option<DiagnosticSnapshot> {
+    fn observe_replay(reply: Result<Reply, ControlError>) -> Observation<Replay> {
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return Observation::Failed(failure(error)),
+        };
+        if let Err(error) = control::validate_reply(Operation::ReplayNext, &reply) {
+            return Observation::Failed(failure(error));
+        }
+        if reply.code == ResultCode::Unavailable as i32 { return Observation::Unavailable; }
+        let Some(metadata) = reply.replay else { return Observation::Failed(Failure::Invalid); };
+        let next = match metadata.next {
+            None => None,
+            Some(event) => {
+                let state = match event.state.as_str() {
+                    "queued" => "queued", "preparing" => "preparing", "model" => "model",
+                    "tool_request" => "tool_request", "approval" => "approval",
+                    "running_tool" => "running_tool", "completed" => "completed",
+                    "failed" => "failed", "cancelled" => "cancelled", "interrupted" => "interrupted",
+                    _ => return Observation::Failed(Failure::Invalid),
+                };
+                Some(ReplayEvent { sequence: event.sequence, timestamp_ms: event.timestamp_ms, state })
+            }
+        };
+        Observation::Value(Replay { acknowledged: metadata.acknowledged, next })
+    }
+
+    pub(super) fn capture(dir: &Path, cancelled: &std::sync::atomic::AtomicBool,
+        replay_scope: Option<&ReplayScope>) -> Option<DiagnosticSnapshot> {
         use std::sync::atomic::Ordering;
         // Executed on a transient worker, never on a native event loop.
-        // Three sequential requests, each with its existing five-second async session deadline.
+        // Three sequential requests, plus one explicit Audit replay probe if scoped;
+        // each uses the existing five-second async session deadline.
         // No resident worker, daemon startup, retries, mutation, replay or fallback.
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             return Some(DiagnosticSnapshot::Observed { ping: Observation::Failed(Failure::Runtime), storage: Observation::Failed(Failure::Runtime),
-                owner: Observation::Failed(Failure::Runtime) });
+                owner: Observation::Failed(Failure::Runtime),
+                replay: replay_scope.map(|_| Observation::Failed(Failure::Runtime)) });
         };
         runtime.block_on(async {
             if cancelled.load(Ordering::Acquire) { return None; }
@@ -191,14 +281,41 @@ mod linux {
             if cancelled.load(Ordering::Acquire) { return None; }
             let owner = observe(Operation::OwnerSummary, transport::request(dir, Operation::OwnerSummary).await,
                 |r| Owner { runs: r.owner_runs, interrupted: r.owner_interrupted });
+            if cancelled.load(Ordering::Acquire) { return None; }
+            let replay = match replay_scope {
+                None => None,
+                Some(scope) => Some(observe_replay(transport::request_message(dir, Request {
+                    operation: Operation::ReplayNext as i32,
+                    run_id: scope.run.clone(), client_id: scope.client.clone(),
+                }).await)),
+            };
             if cancelled.load(Ordering::Acquire) { None }
-            else { Some(DiagnosticSnapshot::Observed { ping, storage, owner }) }
+            else { Some(DiagnosticSnapshot::Observed { ping, storage, owner, replay }) }
         })
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn replay_contract_distinguishes_denied_empty_pending_and_malformed() {
+            use ai_ipc::control::{ReplayMetadata, ReplayEvent as WireEvent};
+            let mut reply = Reply { operation: Operation::ReplayNext as i32,
+                code: ResultCode::Unavailable as i32, ..Default::default() };
+            assert_eq!(observe_replay(Ok(reply.clone())), Observation::Unavailable);
+            reply.code = ResultCode::Ok as i32;
+            assert_eq!(observe_replay(Ok(reply.clone())), Observation::Failed(Failure::Invalid));
+            reply.replay = Some(ReplayMetadata { acknowledged: 2, next: None });
+            assert_eq!(observe_replay(Ok(reply.clone())), Observation::Value(Replay { acknowledged: 2, next: None }));
+            reply.replay = Some(ReplayMetadata { acknowledged: 2, next: Some(WireEvent {
+                sequence: 3, timestamp_ms: 10, state: "model".into(),
+            }) });
+            assert_eq!(observe_replay(Ok(reply.clone())), Observation::Value(Replay { acknowledged: 2,
+                next: Some(ReplayEvent { sequence: 3, timestamp_ms: 10, state: "model" }) }));
+            if let Some(event) = reply.replay.as_mut().and_then(|r| r.next.as_mut()) { event.sequence = 4; }
+            assert_eq!(observe_replay(Ok(reply)), Observation::Failed(Failure::Invalid));
+            assert_eq!(observe_replay(Err(ControlError::Identity)), Observation::Failed(Failure::Identity));
+        }
         #[test]
         fn valid_zero_is_not_unavailable_and_wrong_operation_fails_closed() {
             let reply = Reply { operation: Operation::OwnerSummary as i32, code: ResultCode::Ok as i32, ..Default::default() };
@@ -236,6 +353,53 @@ mod tests {
     use super::*;
     fn args(values: &[&str]) -> Vec<OsString> { values.iter().map(|value| OsString::from(*value)).collect() }
     #[test]
+    fn replay_args_are_explicit_bounded_and_do_not_change_old_parser() -> io::Result<()> {
+        let base = args(&["fixtures", "--diagnostic-dir", "private"]);
+        let (unchanged, scope) = split_replay_args(base.clone())?;
+        assert_eq!(unchanged, base);
+        assert!(scope.is_none());
+        let mut full = base.clone();
+        full.extend(args(&["--diagnostic-replay", "run-1", "client_2"]));
+        let (rest, scope) = split_replay_args(full)?;
+        assert_eq!(rest, base);
+        let Some(scope) = scope else { panic!("missing scope"); };
+        assert_eq!((scope.run.as_str(), scope.client.as_str()), ("run-1", "client_2"));
+        assert_eq!(split_startup_args(rest)?.1, Some(PathBuf::from("private")));
+        Ok(())
+    }
+    #[test]
+    fn replay_rejects_missing_dir_repeated_flag_invalid_ids_and_trailing_args() {
+        for input in [
+            vec!["fixtures", "--diagnostic-replay", "r", "c"],
+            vec!["fixtures", "--diagnostic-dir", "d", "--diagnostic-replay", "r"],
+            vec!["fixtures", "--diagnostic-dir", "d", "--diagnostic-replay", "../r", "c"],
+            vec!["fixtures", "--diagnostic-dir", "d", "--diagnostic-replay", "r", ""],
+            vec!["fixtures", "--diagnostic-dir", "d", "--diagnostic-replay", "r", "c", "extra"],
+            vec!["fixtures", "--diagnostic-dir", "d", "--diagnostic-replay", "--diagnostic-replay", "c"],
+        ] { assert!(split_replay_args(args(&input)).is_err()); }
+        let mut input = args(&["fixtures", "--diagnostic-dir", "d", "--diagnostic-replay", "r"]);
+        input.push(OsString::from("c".repeat(129)));
+        assert!(split_replay_args(input).is_err());
+    }
+    #[test]
+    fn replay_metadata_is_only_rendered_in_audit_and_unavailable_is_not_empty() {
+        let snapshot = |replay| DiagnosticSnapshot::Observed { ping: Observation::Value(()),
+            storage: Observation::Unavailable, owner: Observation::Unavailable, replay: Some(replay) };
+        let value = snapshot(Observation::Value(Replay { acknowledged: 0,
+            next: Some(ReplayEvent { sequence: 1, timestamp_ms: 9, state: "queued" }) }));
+        let audit = value.lines_for(Panel::Audit, Locale::En).join(" ");
+        assert!(audit.contains("Acknowledged cursor: 0"));
+        assert!(audit.contains("Next sequence: 1"));
+        assert!(!value.lines_for(Panel::Overview, Locale::En).join(" ").contains("Next sequence"));
+        assert!(!value.lines_for(Panel::Jobs, Locale::En).join(" ").contains("Acknowledged cursor"));
+        let empty = snapshot(Observation::Value(Replay { acknowledged: 3, next: None }));
+        assert!(empty.lines_for(Panel::Audit, Locale::Es).join(" ").contains("No hay evento pendiente"));
+        let unavailable = snapshot(Observation::Unavailable);
+        assert!(!unavailable.lines_for(Panel::Audit, Locale::Es).join(" ").contains("No hay evento pendiente"));
+        assert!(!unavailable.failed());
+        assert!(snapshot(Observation::Failed(Failure::Timeout)).failed());
+    }
+    #[test]
     fn explicit_final_flag_preserves_existing_session_arguments() -> io::Result<()> {
         let input = args(&["fixtures", "--session-dir", "sessions", "--session-slot", "2"]);
         assert_eq!(split_startup_args(input.clone())?, (input.clone(), None));
@@ -259,7 +423,7 @@ mod tests {
         let snap = DiagnosticSnapshot::Observed {
             ping: Observation::Value(()),
             storage: Observation::Value(Storage { schema: 3, wal: false }),
-            owner: Observation::Unavailable,
+            owner: Observation::Unavailable, replay: None,
         };
         let en = snap.lines(Locale::En);
         let es = snap.lines(Locale::Es);
@@ -275,7 +439,7 @@ mod tests {
         let snap = DiagnosticSnapshot::Observed {
             ping: Observation::Failed(Failure::Identity),
             storage: Observation::Failed(Failure::Timeout),
-            owner: Observation::Value(Owner { runs: 0, interrupted: 0 }),
+            owner: Observation::Value(Owner { runs: 0, interrupted: 0 }), replay: None,
         };
         let rows = snap.lines(Locale::En);
         assert!(rows[1].contains("peer identity rejected"));
@@ -288,7 +452,7 @@ mod tests {
     fn panel_projections_separate_diagnostics_from_product_records() {
         let snap=DiagnosticSnapshot::Observed{
             ping:Observation::Value(()),storage:Observation::Value(Storage{schema:7,wal:true}),
-            owner:Observation::Value(Owner{runs:4,interrupted:2}),
+            owner:Observation::Value(Owner{runs:4,interrupted:2}), replay: None,
         };
         for panel in [Panel::Overview,Panel::Settings,Panel::Security,Panel::Audit,Panel::Agents,Panel::Jobs,Panel::Performance]{
             let en=snap.lines_for(panel,Locale::En).join(" ");
@@ -306,7 +470,7 @@ mod tests {
     fn failed_ping_does_not_erase_independent_observations() {
         let snap=DiagnosticSnapshot::Observed{
             ping:Observation::Failed(Failure::Timeout),storage:Observation::Unavailable,
-            owner:Observation::Value(Owner{runs:0,interrupted:0}),
+            owner:Observation::Value(Owner{runs:0,interrupted:0}), replay: None,
         };
         let rows=snap.lines_for(Panel::Jobs,Locale::En).join(" ");
         assert!(rows.contains("deadline exceeded"));assert!(rows.contains("runs: 0; interrupted: 0"));
