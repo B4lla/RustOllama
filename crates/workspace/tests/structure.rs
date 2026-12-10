@@ -144,11 +144,11 @@ fn undo_rejects_unrelated_external_change_and_corrupt_record() {
 }
 
 #[test]
-fn oversized_nul_and_binary_delete_are_rejected() {
+fn oversized_nul_and_mislabeled_binary_are_rejected() {
     let f = Fixture::new(); let w = f.open();
     fs::write(f.root.join("binary"), [0, 1]).unwrap();
     let rev = w.structure().unwrap().structure_sha256;
-    assert!(w.review_structure(&rev, &delete("binary")).is_err());
+    assert!(w.review_structure(&rev, &StructureOp::CreateBinary { path: "x".into(), bytes: b"text".to_vec() }).is_err());
     assert!(w.review_structure(&rev, &file("x", "\0")).is_err());
     assert!(w.review_structure(&rev, &file("x", &"x".repeat(MAX_FILE + 1))).is_err());
     fs::write(f.root.join("large"), vec![1; MAX_FILE + 1]).unwrap();
@@ -176,4 +176,26 @@ fn link_blocks_structural_observation() {
     fs::write(f.root.join("real"), "text").unwrap();
     std::os::unix::fs::symlink(f.root.join("real"), f.root.join("alias")).unwrap();
     assert!(w.structure().is_err());
+}
+
+#[test]
+fn binary_delete_restore_and_redo_exact_bytes() {
+    let f = Fixture::new(); let w = f.open();
+    let bytes = vec![0, 255, 13, 10, 128];
+    fs::write(f.root.join("binary"), &bytes).unwrap();
+    let deleted = apply(&w, &delete("binary"));
+    assert!(!f.root.join("binary").exists());
+    let restored = w.undo_structure(&deleted.checkpoint, true).unwrap();
+    assert_eq!(fs::read(f.root.join("binary")).unwrap(), bytes);
+    w.undo_structure(&restored.checkpoint, true).unwrap();
+    assert!(!f.root.join("binary").exists());
+}
+
+#[test]
+fn binary_creation_uses_same_review_and_checkpoint() {
+    let f = Fixture::new(); let w = f.open();
+    let result = apply(&w, &StructureOp::CreateBinary { path: "x".into(), bytes: vec![0, 255] });
+    assert_eq!(fs::read(f.root.join("x")).unwrap(), [0, 255]);
+    w.undo_structure(&result.checkpoint, true).unwrap();
+    assert!(!f.root.join("x").exists());
 }

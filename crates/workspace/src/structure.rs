@@ -27,6 +27,7 @@ pub struct Structure {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StructureOp {
     CreateFile { path: String, text: String },
+    CreateBinary { path: String, bytes: Vec<u8> },
     CreateDirectory { path: String },
     Move { from: String, to: String },
     DeleteFile { path: String },
@@ -184,6 +185,16 @@ impl Workspace {
                 affected_paths.push(path.clone());
                 StructureOp::DeleteFile { path: path.clone() }
             }
+            StructureOp::CreateBinary { path, bytes } => {
+                state.destination(path)?;
+                if bytes.len() > MAX_FILE { return Err(Error::Limit); }
+                if as_text(bytes).is_ok() { return Err(Error::Unsupported); }
+                state.entries.insert(path.clone(), StructureEntry::File {
+                    sha256: digest(bytes), bytes: bytes.len() as u64, file_kind: FileKind::Binary,
+                });
+                affected_paths.push(path.clone());
+                StructureOp::DeleteFile { path: path.clone() }
+            }
             StructureOp::CreateDirectory { path } => {
                 state.destination(path)?;
                 state.entries.insert(path.clone(), StructureEntry::Directory { excluded: 0 });
@@ -192,14 +203,22 @@ impl Workspace {
             }
             StructureOp::DeleteFile { path } => {
                 validate_path(path)?;
-                let Some(StructureEntry::File { sha256, file_kind: FileKind::Text, .. }) = state.entries.get(path)
+                let Some(StructureEntry::File { sha256, file_kind, .. }) = state.entries.get(path)
                     else { return Err(Error::Unsupported); };
                 let bytes = self.bytes(path)?;
                 if digest(&bytes) != *sha256 { return Err(Error::Conflict); }
-                let text = as_text(&bytes)?.to_owned();
+                let inverse = match file_kind {
+                    FileKind::Text => StructureOp::CreateFile {
+                        path: path.clone(), text: as_text(&bytes)?.to_owned(),
+                    },
+                    FileKind::Binary => {
+                        if as_text(&bytes).is_ok() { return Err(Error::Conflict); }
+                        StructureOp::CreateBinary { path: path.clone(), bytes }
+                    }
+                };
                 state.entries.remove(path);
                 affected_paths.push(path.clone());
-                StructureOp::CreateFile { path: path.clone(), text }
+                inverse
             }
             StructureOp::DeleteDirectory { path } => {
                 validate_path(path)?;
@@ -290,17 +309,20 @@ impl Workspace {
         sync_directory(&self.control)
     }
 
+    fn create_bytes(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        let destination = self.new_path(path)?;
+        let p = destination.parent().ok_or(Error::UnsafePath)?;
+        let mut stage = tempfile::NamedTempFile::new_in(p)?;
+        stage.write_all(bytes)?;
+        stage.as_file().sync_all()?;
+        stage.persist_noclobber(&destination).map_err(|e| e.error)?;
+        sync_directory(p)
+    }
+
     fn execute_structure(&self, op: &StructureOp) -> Result<()> {
         match op {
-            StructureOp::CreateFile { path, text } => {
-                let destination = self.new_path(path)?;
-                let p = destination.parent().ok_or(Error::UnsafePath)?;
-                let mut stage = tempfile::NamedTempFile::new_in(p)?;
-                stage.write_all(text.as_bytes())?;
-                stage.as_file().sync_all()?;
-                stage.persist_noclobber(&destination).map_err(|e| e.error)?;
-                sync_directory(p)?;
-            }
+            StructureOp::CreateFile { path, text } => self.create_bytes(path, text.as_bytes())?,
+            StructureOp::CreateBinary { path, bytes } => self.create_bytes(path, bytes)?,
             StructureOp::CreateDirectory { path } => {
                 let destination = self.new_path(path)?;
                 fs::create_dir(&destination)?;
@@ -368,4 +390,44 @@ impl Workspace {
         if plan.review.after != record.before { return Err(Error::InvalidCheckpoint); }
         self.commit_structure(&record.inverse, &plan)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StructureChange {
+    pub path: String,
+    pub before: Option<StructureEntry>,
+    pub after: Option<StructureEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StructureDelta {
+    pub before: String,
+    pub after: String,
+    pub root_excluded_before: usize,
+    pub root_excluded_after: usize,
+    pub changes: Vec<StructureChange>,
+}
+
+/// Includes empty folders and type changes. No rename inference or author
+/// attribution. Excluded contents, permissions and ABA remain unobserved.
+pub fn compare_structures(before: &Structure, after: &Structure) -> Result<StructureDelta> {
+    if before.root_sha256 != after.root_sha256 || !valid_hash(&before.root_sha256) {
+        return Err(Error::Conflict);
+    }
+    for state in [before, after] {
+        let mut checked = state.clone();
+        checked.refresh()?;
+        if checked.structure_sha256 != state.structure_sha256 { return Err(Error::Conflict); }
+    }
+    let paths: BTreeSet<_> = before.entries.keys().chain(after.entries.keys()).collect();
+    let changes = paths.into_iter().filter_map(|path| {
+        let a = before.entries.get(path);
+        let b = after.entries.get(path);
+        (a != b).then(|| StructureChange { path: path.clone(), before: a.cloned(), after: b.cloned() })
+    }).collect();
+    Ok(StructureDelta {
+        before: before.structure_sha256.clone(), after: after.structure_sha256.clone(),
+        root_excluded_before: before.root_excluded, root_excluded_after: after.root_excluded,
+        changes,
+    })
 }

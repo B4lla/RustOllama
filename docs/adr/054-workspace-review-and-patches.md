@@ -23,3 +23,7 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 ## Incremento: sesiones y buffers
 - Sesiones efímeras de carpeta por ID compatible con F01, rechazo de solapamiento raíz/control; clasificación de marcador Git local sin leer configuración ni ejecutar Git. El catálogo lógico F01 sigue siendo autoridad futura, sin segundo esquema.
 - Buffer conserva base y texto local, undo/redo acotado y hash de observación de disco. Resolución explícita por reload/keep/merge/manual, con rebase que invalida historial; guardar mediante replace con checkpoint sólo si disco coincide con base. Patch de sesión bloquea cualquier buffer abierto. No autoriza bypass directo del Workspace de laboratorio; integración del broker y UI pendiente. No watcher, persistencia de buffers ni protección OS frente a carreras.
+
+## Incremento: diff de texto, sondeo y binarios
+- Diff de dos versiones exactas por hash, LCS de líneas con límites y fallback exacto no granular; API de buffer selecciona base/local/disco. Sin normalización ni escritura. Comparación de topología incluye directorios vacíos y cambios de tipo. Poll explícito conserva baseline sólo tras observación consistente; consumidor debe programarlo, no watcher OS ni autoría/ABA.
+- Delete-file y checkpoint inverso soportan binarios elegibles hasta 1 MiB; alta binaria no acepta texto mal clasificado. No restauración de metadata/ACL, borrado recursivo, CAS ni garantía contra carreras. PR #5 y #14 llevan CAS y sync; integrar sus contratos al reconciliar ramas, no introducir un segundo CAS.

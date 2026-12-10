@@ -24,3 +24,7 @@ Doce pruebas Rust escritas en structure.rs (una Unix-only), no ejecutadas: alta 
 ## Incremento: sesiones y buffers
 
 Once pruebas Rust escritas en session.rs: apertura múltiple/aislamiento, alias/ID, edición/undo/redo, guardado/checkpoint, recarga, merge disjunto, conflicto manual/deriva, borrado externo, guard de patch, límites de historial y separación disco/buffer. No ejecutadas. Sin UI, daemon, watcher o segundo catálogo persistente.
+
+## Incremento: diff, sondeo y binarios
+
+Ocho pruebas nuevas en diff.rs y dos en structure.rs (50+2=52 acumuladas en review/structure/session/diff): reconstrucción exacta, CRLF/Unicode/newline, altas/bajas y vacíos, fallback DP/líneas, hash/NUL, comparación de topología, sondeo y errores, diff de buffers, restauración/redo binaria y creación revisada. No ejecutadas. Comandos: `cargo test --locked -p ai-workspace --test diff` y `cargo test --locked -p ai-workspace --test structure`.

@@ -2,6 +2,7 @@
 //! project identity/authorization must eventually come from F01.
 use super::{as_text, digest, merge_preview, private_dir, segments, EditResult, Error,
     Listing, Manifest, MergeInput, MergeOutcome, Patch, Result, RevisionPatchReview, TreeSearch, Workspace, MAX_FILE};
+use super::{compare_structures, diff_text, BufferSide, DiffInput, Structure, StructureDelta, TextDiff, TextVersion};
 use serde::Serialize;
 use std::{collections::BTreeMap, fs, io, path::Path};
 
@@ -96,10 +97,20 @@ impl Buffer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectPoll {
+    pub sequence: u64,
+    pub structure_sha256: String,
+    pub changes: Option<StructureDelta>,
+    pub buffers: BTreeMap<String, BufferObservation>,
+}
+
 pub struct ProjectSession {
     workspace: Workspace,
     kind: ProjectKind,
     buffers: BTreeMap<String, Buffer>,
+    last_structure: Option<Structure>,
+    poll_sequence: u64,
 }
 
 fn marker(workspace: &Workspace) -> Result<ProjectKind> {
@@ -118,7 +129,7 @@ fn marker(workspace: &Workspace) -> Result<ProjectKind> {
 impl ProjectSession {
     fn new(workspace: Workspace) -> Result<Self> {
         let kind = marker(&workspace)?;
-        Ok(Self { workspace, kind, buffers: BTreeMap::new() })
+        Ok(Self { workspace, kind, buffers: BTreeMap::new(), last_structure: None, poll_sequence: 0 })
     }
 
     fn view(&self, id: &str) -> ProjectView {
@@ -291,6 +302,39 @@ impl ProjectSession {
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
         b.base.clone_from(&b.text);
         Ok(Some(result))
+    }
+
+    /// One caller-driven poll; no thread, timer, mtime heuristics or implicit writes.
+    /// First poll establishes baseline; errors leave the last successful baseline intact.
+    pub fn poll_changes(&mut self) -> Result<ProjectPoll> {
+        let sequence = self.poll_sequence.checked_add(1).ok_or(Error::Limit)?;
+        let current = self.workspace.structure()?;
+        let mut buffers = BTreeMap::new();
+        for path in self.buffers.keys() {
+            buffers.insert(path.clone(), self.observe(path)?);
+        }
+        if self.workspace.structure()? != current { return Err(Error::Conflict); }
+        let changes = self.last_structure.as_ref().map(|old| compare_structures(old, &current)).transpose()?;
+        let structure_sha256 = current.structure_sha256.clone();
+        self.last_structure = Some(current);
+        self.poll_sequence = sequence;
+        Ok(ProjectPoll { sequence, structure_sha256, changes, buffers })
+    }
+
+    /// Compare any two buffer versions, retaining their exact hashes.
+    pub fn diff_buffer(&self, path: &str, before: BufferSide, after: BufferSide) -> Result<TextDiff> {
+        let buffer = self.buffer(path)?;
+        let disk = if matches!(before, BufferSide::Disk) || matches!(after, BufferSide::Disk) {
+            Some(self.disk(path)?.ok_or(Error::Conflict)?)
+        } else { None };
+        let version = |side| -> Result<TextVersion> {
+            TextVersion::from_text(match side {
+                BufferSide::Base => buffer.base.clone(),
+                BufferSide::Local => buffer.text.clone(),
+                BufferSide::Disk => disk.clone().ok_or(Error::Conflict)?,
+            })
+        };
+        diff_text(&DiffInput { before: version(before)?, after: version(after)? })
     }
 
     pub fn revision(&self) -> Result<Manifest> { self.workspace.revision() }
