@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F04 múltiples borradores de workspace por ventana (máximo 8): colección retenida, listado/activación, exploración sin perder borrador, identidad lógica exacta, buffer/history/conflicto/recovery/receipt por documento, revisión invalidada al cambiar, guardas globales cierre/checkpoint, sin expulsión automática. 6 tests escritos, no ejecutados.
+- [ ] **Residual múltiples archivos:** tabs/splits reales simultáneos, identidad OS/alias Windows, persistencia/recovery, permisos y CAS producto, aceptación GPUI/Floem y pruebas. F00a abierto.
+
 - [x] F00a/F04 conflictos de workspace: captura externa elegible, comparación original/local/observado, revisión y confirmación de conservar/usar/merge separado, rebase solo memoria, recuperación local volátil con restauración revisada, invalidación de receipt, eliminación revisada de copia anterior y guardas ante resultado de escritura incierto. 7 tests escritos, no ejecutados.
 - [ ] **Residual conflictos:** merge arbitrario/multifichero, recuperación durable entre reinicios, broker/identidad/CAS producto, evidencia Windows y aceptación GPUI/Floem. F00a/F04 siguen abiertos.
 

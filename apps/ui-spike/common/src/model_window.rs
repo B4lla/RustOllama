@@ -131,7 +131,7 @@ impl Model {
             r.snapshot.targets.len(),self.text(Text::CloseDirty),r.snapshot.dirty);
         if r.snapshot.composer.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseChatDraft))); }
         if r.snapshot.studio.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::CloseSkillDrafts))); }
-        if r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}",self.text(Text::WorkspaceUnsaved))); }
+        if r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) { summary.push_str(&format!(" · {}: {}",self.text(Text::WorkspaceUnsaved),self.workspace_view.attention_count())); }
         if r.snapshot.dirty > 0 || r.snapshot.composer.is_some_and(|(_,dirty)| dirty)
             || r.snapshot.studio.is_some_and(|(_,dirty)| dirty)
             || r.snapshot.workspace.is_some_and(|(_,dirty)| dirty) {
@@ -142,8 +142,10 @@ impl Model {
     pub fn close_review_tabs(&self) -> Vec<String> {
         let Some(r) = self.close_review.as_ref() else { return Vec::new(); };
         if self.close_confirm_action().is_none() { return Vec::new(); }
-        self.tabs().into_iter().filter(|tab| r.snapshot.targets.iter().any(|t| t.tab == tab.id))
-            .map(|tab| format!("{}{}", tab.name, if tab.dirty { " *" } else { "" })).collect()
+        let mut rows:Vec<_>=self.tabs().into_iter().filter(|tab| r.snapshot.targets.iter().any(|t| t.tab == tab.id))
+            .map(|tab| format!("{}{}", tab.name, if tab.dirty { " *" } else { "" })).collect();
+        if r.scope==CloseScope::Window{rows.extend(self.workspace_view.close_attention_rows(self.locale()));}
+        rows
     }
     /// Consumes exactly one currently valid review. The native adapter owns
     /// the actual window effect; no contents are discarded in this method.
