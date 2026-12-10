@@ -1,6 +1,7 @@
 //! F12/F12a host-side admission and lazy adapter lifecycle.
 //! No authentication, credentials, subprocesses, network, or provider APIs.
 //! All observations and reviews must originate from a trusted host.
+pub mod sessions;
 use crate::{AccountKey, AccountSnapshot, Billing, Binding, Mode, Negotiated, ThreadBinding};
 use ai_domain::{EvidenceId, RunId, Support};
 use std::collections::{BTreeMap, BTreeSet};
@@ -290,6 +291,11 @@ impl Pool {
         if self.retired.values().any(|r| r.thread.id() == thread.id() && r.reconciliation.is_none()) {
             return Err(Error::State);
         }
+        if self.retired.values().any(|r| r.reconciliation.is_none()
+            && (r.thread.binding().selection().scope == review.binding.selection().scope
+                || review.binding.billing() == Billing::Subscription && r.account == review.binding.selection().account)) {
+            return Err(Error::State);
+        }
         let existing = self.workers.iter().find(|(_, w)| w.thread.id() == thread.id())
             .map(|(id, _)| *id);
         if let Some(id) = existing {
@@ -310,6 +316,19 @@ impl Pool {
             current.state = State::Running(lease.clone());
             self.seen_runs.insert(run.as_str().to_owned());
             return Ok(Admission::Reuse(lease));
+        }
+        // Until audited multiplexing exists, a single physical worker per
+        // subscription profile and conversation. Idle workers must exit
+        // before switching; an unresolved effect also retains the fence.
+        let selection = review.binding.selection();
+        if self.workers.values().any(|w| {
+            let other = w.review.binding.selection();
+            (review.binding.billing() == Billing::Subscription && other.account == selection.account)
+                || other.scope == selection.scope
+        }) || self.retired.values().any(|r| r.reconciliation.is_none()
+            && ((review.binding.billing() == Billing::Subscription && r.account == selection.account)
+                || r.thread.binding().selection().scope == selection.scope)) {
+            return Err(Error::State);
         }
         if self.workers.len() >= self.limits.workers { return Err(Error::Limit); }
         self.next_worker = self.next_worker.checked_add(1).ok_or(Error::Overflow)?;

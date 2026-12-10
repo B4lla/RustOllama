@@ -1,0 +1,150 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use ai_provider_gateway::{*, lifecycle as l};
+use ai_domain::{OwnerId, WorkspaceId, ProjectId, ConversationId, EvidenceId, RunId, Version, Support};
+const EPOCH: l::Digest = [1; 32];
+fn ev(s: &str) -> EvidenceId { EvidenceId::parse(s).unwrap() }
+fn run(s: &str) -> RunId { RunId::parse(s).unwrap() }
+fn limits() -> l::Limits { l::Limits { workers: 4, startup_ms: 10, run_ms: 20, idle_ms: 5, stop_ms: 5 } }
+fn pool() -> l::Pool { l::Pool::new(EPOCH, limits(), 0).unwrap() }
+fn inputs(account_id: &str, chat: &str, thread: &str, billing: Billing, profile: u8, identity: u8)
+    -> (ThreadBinding, l::AccessReview, AccountSnapshot, Negotiated) {
+    let owner = OwnerId::parse("owner").unwrap();
+    let scope = Scope { owner: owner.clone(), workspace: WorkspaceId::parse("workspace").unwrap(),
+        project: Some(ProjectId::parse("project").unwrap()), conversation: ConversationId::parse(chat).unwrap() };
+    let key = AccountKey { owner, provider: ProviderId::parse("codex").unwrap(), account: AccountId::parse(account_id).unwrap() };
+    let model = ModelId::parse("model").unwrap();
+    let account = AccountSnapshot { key: key.clone(), scope: scope.clone(), state: AccountState::Active, billing, valid_until_ms: 1000 };
+    let negotiated = Negotiated { account: key.clone(), model: model.clone(), revision: NegotiationId::parse("neg").unwrap(),
+        contract: Version::V1, valid_until_ms: 1000, capabilities: Capabilities {
+            agent: Support::Supported, cancellation: Support::Supported, resume: Support::Supported, ..Capabilities::default()
+        }, efforts: vec![] };
+    let binding = Binding::admit(Selection { scope, account: key, model, mode: Mode::NativeAgent, effort: None },
+        &account, &negotiated, 0).unwrap();
+    let thread = ThreadBinding::new(ThreadId::parse(thread).unwrap(), binding.clone(), ThreadOrigin::New).unwrap();
+    let review = l::AccessReview { binding, surface: l::Surface::CodexAppServer, release: [2; 32],
+        profile_root: [profile; 32], native_identity: [identity; 32], policy_revision: [3; 32],
+        evidence: ev("review"), reviewed_at_ms: 0, expires_at_ms: 100, distribution_authorized: true };
+    (thread, review, account, negotiated)
+}
+fn fixture() -> (ThreadBinding, l::AccessReview, AccountSnapshot, Negotiated) {
+    inputs("a", "chat", "thread", Billing::Subscription, 4, 5)
+}
+fn obs(w: l::WorkerId, seq: u64, review: &l::AccessReview) -> l::Observation {
+    l::Observation { worker: w, release: review.release, profile_root: review.profile_root,
+        native_identity: review.native_identity, policy_revision: review.policy_revision,
+        sequence: seq, evidence: ev(&format!("obs-{seq}")) }
+}
+fn start(p: &mut l::Pool, now: u64, id: &str, f: &(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated)) -> l::Start {
+    let l::Admission::Start(s) = p.admit(now, run(id), f.0.clone(), f.1.clone(), &f.2, &f.3, true).unwrap()
+        else { panic!("expected start") }; s
+}
+fn ready(p: &mut l::Pool, now: u64, s: &l::Start, f: &(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated)) -> l::Lease {
+    p.ready(now, s, obs(s.worker, 1, &f.1), &f.2, &f.3).unwrap()
+}
+fn release(p: &mut l::Pool, now: u64, worker: l::WorkerId) {
+    p.exit(now, l::Exit { worker, resources_released: true, evidence: ev("exit") }).unwrap();
+}
+
+use l::sessions as s;
+fn segment(f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated))->s::Segment{
+    s::Segment{thread:f.0.clone(),workspace_revision:[9;32],policy_revision:f.1.policy_revision,history:[10;32],generation:1}
+}
+fn book(p:&mut l::Pool,f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated))->(s::Book,s::Segment){
+    let mut b=s::Book::new(EPOCH,0).unwrap();let s=segment(f);b.register(p,0,s.clone(),ev("register"),true).unwrap();(b,s)
+}
+fn target(f:&(ThreadBinding,l::AccessReview,AccountSnapshot,Negotiated),source:&s::Segment,generation:u64)->s::Segment{
+    let mut s=segment(f);s.generation=generation;s.history=[11;32];
+    s.thread=ThreadBinding::new(f.0.id().clone(),f.1.binding.clone(),ThreadOrigin::Handoff{previous:source.thread.id().clone(),review:ev("handoff")}).unwrap();s
+}
+fn handoff(source:&s::Segment,target:&s::Segment,kind:s::Kind)->s::Handoff{
+    s::Handoff{source:source.clone(),target:target.clone(),kind,selected:vec![],evidence:ev("handoff"),
+        expires_ms:30,confirmed:true,cloud_transfer_confirmed:false,cross_project_confirmed:false}
+}
+fn fragment(s:&s::Segment)->s::ContextRef{
+    s::ContextRef{source:s.thread.id().clone(),history:s.history,digest:[12;32],bytes:20,evidence:ev("fragment"),redacted:true}
+}
+#[test]
+fn historical_tabs_do_not_launch_or_cancel_workers(){
+    let f=fixture();let mut p=pool();let (mut b,s)=book(&mut p,&f);
+    b.visible(&f.2.scope,true).unwrap();assert!(p.views().is_empty());
+    let l::Admission::Start(st)=b.admit(&mut p,1,&s,run("r"),f.1.clone(),&f.2,&f.3,None,true).unwrap()else{panic!("start")};
+    b.visible(&f.2.scope,false).unwrap();assert_eq!(p.views()[0].worker,st.worker);
+}
+#[test]
+fn physical_profile_and_chat_are_exclusive_until_exit(){
+    let f=fixture();let mut p=pool();let st=start(&mut p,1,"r1",&f);let lease=ready(&mut p,2,&st,&f);
+    let g=inputs("a","other","other-thread",Billing::Subscription,4,5);
+    assert_eq!(p.admit(2,run("r2"),g.0.clone(),g.1.clone(),&g.2,&g.3,true),Err(l::Error::State));
+    let h=inputs("b","chat","new-thread",Billing::Subscription,7,8);
+    assert_eq!(p.admit(2,run("r2"),h.0,h.1,&h.2,&h.3,true),Err(l::Error::State));
+    p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
+    p.stop(4,st.worker).unwrap();release(&mut p,5,st.worker);
+    start(&mut p,6,"r2",&g);
+}
+#[test]
+fn uncertain_profile_prevents_other_chat_until_reconciliation(){
+    let f=fixture();let mut p=pool();let st=start(&mut p,1,"r1",&f);ready(&mut p,2,&st,&f);
+    p.disconnect(3,st.worker).unwrap();release(&mut p,4,st.worker);
+    let g=inputs("a","other","other-thread",Billing::Subscription,4,5);
+    assert_eq!(p.admit(5,run("r2"),g.0.clone(),g.1.clone(),&g.2,&g.3,true),Err(l::Error::State));
+    p.reconcile(l::Reconcile{worker:st.worker,run:run("r1"),evidence:ev("reconciled"),effects_resolved:true},true).unwrap();
+    start(&mut p,6,"r2",&g);
+}
+#[test]
+fn switching_is_new_segment_and_requires_selected_cloud_context_review(){
+    let f=fixture();let mut p=pool();let (mut b,src)=book(&mut p,&f);
+    let g=inputs("b","chat","target",Billing::Subscription,7,8);
+    let dst=target(&g,&src,2);let mut h=handoff(&src,&dst,s::Kind::Switch);h.selected=vec![fragment(&src)];
+    assert_eq!(b.handoff(&mut p,1,h.clone()),Err(l::Error::Denied));
+    h.cloud_transfer_confirmed=true;let transfer=b.handoff(&mut p,1,h).unwrap().unwrap();
+    assert!(b.view(&g.2.scope).unwrap().awaiting_context);
+    assert_eq!(b.admit(&mut p,2,&dst,run("new"),g.1.clone(),&g.2,&g.3,None,true),Err(l::Error::Stale));
+    let mut receipt=s::Imported{transfer,materialized_history:[99;32],evidence:ev("imported"),exact_fragments_verified:true};
+    assert_eq!(b.imported(&mut p,2,receipt.clone()),Err(l::Error::Evidence));receipt.materialized_history=dst.history;
+    b.imported(&mut p,2,receipt).unwrap();assert!(!b.view(&g.2.scope).unwrap().awaiting_context);
+    assert!(b.admit(&mut p,3,&src,run("old"),f.1.clone(),&f.2,&f.3,None,true).is_err());
+    assert!(b.admit(&mut p,3,&dst,run("new"),g.1.clone(),&g.2,&g.3,None,true).is_ok());
+}
+#[test]
+fn switch_requires_physical_quiescence(){
+    let f=fixture();let mut p=pool();let (mut b,src)=book(&mut p,&f);
+    let st=start(&mut p,1,"r",&f);let lease=ready(&mut p,2,&st,&f);
+    let g=inputs("b","chat","target",Billing::Subscription,7,8);let dst=target(&g,&src,2);
+    assert_eq!(b.handoff(&mut p,3,handoff(&src,&dst,s::Kind::Switch)),Err(l::Error::State));
+    p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
+    p.stop(4,st.worker).unwrap();release(&mut p,5,st.worker);
+    assert_eq!(b.handoff(&mut p,6,handoff(&src,&dst,s::Kind::Switch)),Ok(None));
+}
+#[test]
+fn expired_transfer_needs_explicit_discard_and_new_checkpoint(){
+    let f=fixture();let mut p=pool();let (mut b,src)=book(&mut p,&f);
+    let g=inputs("b","chat","target",Billing::Subscription,7,8);let dst=target(&g,&src,2);
+    let mut h=handoff(&src,&dst,s::Kind::Switch);h.selected=vec![fragment(&src)];h.cloud_transfer_confirmed=true;
+    let transfer=b.handoff(&mut p,1,h).unwrap().unwrap();
+    assert_eq!(b.imported(&mut p,30,s::Imported{transfer,materialized_history:dst.history,evidence:ev("imported"),exact_fragments_verified:true}),Err(l::Error::Stale));
+    let updated=b.discard_transfer(&mut p,31,&dst,[15;32],ev("discard"),true).unwrap();
+    assert_eq!(updated.history,[15;32]);assert!(!b.view(&g.2.scope).unwrap().awaiting_context);
+}
+#[test]
+fn native_resume_binds_verified_profile_identity_history_and_ownership(){
+    let f=fixture();let mut p=pool();let (mut b,s)=book(&mut p,&f);
+    let l::Admission::Start(st)=b.admit(&mut p,1,&s,run("r1"),f.1.clone(),&f.2,&f.3,None,true).unwrap()else{panic!("start")};
+    let lease=ready(&mut p,2,&st,&f);
+    let n=s::NativeRef{thread:s.thread.id().clone(),native:[20;32],profile:f.1.profile_root,identity:f.1.native_identity,
+        checkpoint:[21;32],history:s.history,evidence:ev("native")};
+    b.bind_native(&mut p,2,&s,st.worker,n.clone()).unwrap();
+    p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
+    assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::Stale));
+    let mut r=s::ResumeReview{segment:s.clone(),native:n,evidence:ev("resume"),expires_ms:20,
+        official_ownership_verified:false,no_unresolved_effects:true,confirmed:true};
+    assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,Some(r.clone()),true),Err(l::Error::Denied));
+    r.official_ownership_verified=true;
+    assert!(matches!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,Some(r),true),Ok(l::Admission::Reuse(_))));
+}
+#[test]
+fn missing_native_mapping_never_silently_reopens_session(){
+    let f=fixture();let mut p=pool();let (mut b,s)=book(&mut p,&f);
+    let l::Admission::Start(st)=b.admit(&mut p,1,&s,run("r1"),f.1.clone(),&f.2,&f.3,None,true).unwrap()else{panic!("start")};
+    let lease=ready(&mut p,2,&st,&f);p.finish(3,&lease,l::Outcome::Completed,Some(obs(st.worker,2,&f.1))).unwrap();
+    assert_eq!(b.admit(&mut p,4,&s,run("r2"),f.1.clone(),&f.2,&f.3,None,true),Err(l::Error::State));
+}
