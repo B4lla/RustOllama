@@ -44,3 +44,6 @@ F14 preflight físico y reserva local: I/O escrito, sin spawn ni credenciales. A
 
 
 F14 supervisor durable y PreparedHost compuestos; backend Platform y fuente durable de Review pendientes. Ver docs/evidence/f14-claude-durable-supervisor/closure.md.
+
+
+F14 Journal v2 y recover_saved escritos; metadata privada codificada, no cifrada; identidad durable del árbol y backend OS pendientes. Ver docs/evidence/f14-claude-review-recovery/closure.md.

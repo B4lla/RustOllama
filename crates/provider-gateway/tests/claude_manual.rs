@@ -555,3 +555,86 @@ mod durable_tests {
         assert_eq!(h.borrow().launches, 0);
     }
 }
+
+mod record_tests {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{journal as j, supervisor as sup};
+    use std::{fs, path::Path};
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap(); let p = fs::canonicalize(d.path()).unwrap(); (d,p)
+    }
+    fn reservation(root: &Path) -> Review {
+        let mut g = gate(); let mut v = verified();
+        v.account.scope.project = Some(ai_domain::ProjectId::parse("project-a").unwrap());
+        let r = preview(&mut g, &v);
+        let mut j = j::Journal::open(root).unwrap(); j.reserve(&r).unwrap(); r
+    }
+    #[test]
+    fn v2_round_trip_reconstructs_complete_review() {
+        let (_d, root) = root(); let r = reservation(&root);
+        let j = j::Journal::open(&root).unwrap();
+        assert_eq!(j.saved_review().unwrap(), Some(r.clone()));
+        assert!(j.matches_review(&r).unwrap());
+        let mut wrong = r; wrong.verified.account.scope.project = None;
+        assert!(!j.matches_review(&wrong).unwrap());
+    }
+    #[test]
+    fn v2_single_byte_tamper_and_oversize_block_admission() {
+        let (_d, root) = root(); reservation(&root);
+        let p = root.join("claude-manual.pending");
+        let mut bytes = fs::read(&p).unwrap(); let idx = bytes.len() - 2;
+        bytes[idx] = if bytes[idx] == b'a' { b'b' } else { b'a' };
+        fs::write(&p, bytes).unwrap();
+        let j = j::Journal::open(&root).unwrap();
+        assert_eq!(j.saved_review(), Err(j::Error::Corrupt));
+        fs::write(&p, vec![b'a'; 128 * 1024]).unwrap();
+        assert_eq!(j.pending(), Err(j::Error::Corrupt));
+    }
+    #[test]
+    fn legacy_marker_remains_blocked_without_original_review() {
+        let (_d, root) = root();
+        fs::write(root.join("claude-manual.pending"),
+            format!("rust-ai-claude-reservation-v1\n{}\n", "a".repeat(64))).unwrap();
+        let j = j::Journal::open(&root).unwrap();
+        assert!(j.pending().unwrap()); assert_eq!(j.saved_review(), Err(j::Error::Legacy));
+    }
+    struct Host { review: Review, released: bool }
+    impl sup::Host for Host {
+        fn inspect(&mut self, _: &Verified) -> Result<sup::Isolation, sup::BackendError> {
+            Err(sup::BackendError::Unavailable)
+        }
+        fn launch(&mut self, _: &Handoff, _: &sup::Isolation) -> Result<sup::Launch, sup::BackendError> {
+            panic!("recovery must never launch");
+        }
+        fn observe(&mut self, r: &Review) -> Result<sup::Observation, sup::BackendError> {
+            assert_eq!(r, &self.review);
+            if !self.released { self.released = true; return Ok(sup::Observation::Unknown); }
+            let mut proof = release(r); proof.reconciliation = Some(evidence("independent-recovery"));
+            Ok(sup::Observation::Released(proof))
+        }
+        fn stop(&mut self, _: &Review, _: Option<&ProcessRef>) -> Result<(), sup::BackendError> {
+            panic!("recovery must never stop an unowned process");
+        }
+    }
+    #[test]
+    fn recover_saved_after_restart_and_expiry_without_original_caller_review() {
+        let (_d, root) = root(); let r = reservation(&root);
+        let j = j::Journal::open(&root).unwrap();
+        let host = Host { review: r, released: false };
+        let mut s = sup::Supervisor::durable(host, EpochId::parse("restart").unwrap(), 101, j).unwrap();
+        assert!(s.status().recovery_required);
+        assert_eq!(s.recover_saved(102), Err(sup::Error::Uncertain));
+        assert!(s.status().recovery_required);
+        s.recover_saved(103).unwrap();
+        assert_eq!(s.status().phase, Phase::Idle);
+        assert!(!root.join("claude-manual.pending").exists());
+    }
+    #[test]
+    fn saved_review_is_not_admission_and_invalid_billing_cannot_persist() {
+        let (_d, root) = root(); let mut g = gate(); let v = verified();
+        let mut r = preview(&mut g, &v); r.verified.account.billing = Billing::Api;
+        let mut j = j::Journal::open(&root).unwrap();
+        assert_eq!(j.reserve(&r), Err(j::Error::Correlation));
+        assert!(!j.pending().unwrap());
+    }
+}

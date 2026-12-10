@@ -1,5 +1,5 @@
-//! Crash-conservative local reservation marker. No credentials, paths, prompts
-//! or native session IDs are serialized. OS lock is cooperative, not sandbox.
+//! Crash-conservative local reservation marker. No credentials, prompts or
+//! native session IDs are serialized; v2 contains private review metadata. OS lock is cooperative, not sandbox.
 //! A trusted host owns a private directory on a local filesystem. Directory
 //! durability on Windows and ACL/reparse checks need independent validation.
 use super::{End, ReleaseProof, Review};
@@ -7,10 +7,12 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
 
+mod record;
+
 const MAGIC: &[u8] = b"rust-ai-claude-reservation-v1\n";
 const SIZE: usize = MAGIC.len() + 65;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Io, Path, Busy, Pending, Corrupt, Correlation, Reconciliation }
+pub enum Error { Io, Path, Busy, Pending, Corrupt, Correlation, Reconciliation, Legacy }
 
 /// Length-prefixed fields avoid concatenation ambiguity. Account/scope IDs
 /// never appear in plaintext on disk; digest is a correlation key, not auth.
@@ -85,31 +87,43 @@ impl Journal {
         #[cfg(not(unix))]
         { Ok(()) } // directory flush not established on Windows
     }
-    /// Unknown or partial marker never permits a new launch.
-    pub fn pending(&self) -> Result<bool, Error> {
+    /// Bounded read under the cooperative lock. V1 remains readable for
+    /// reconciliation with an independently supplied exact review.
+    fn read_marker(&self) -> Result<Option<Vec<u8>>, Error> {
         self.check_root()?;
         match File::open(&self.marker) {
             Ok(f) => {
                 let mut bytes = Vec::new();
-                f.take((SIZE + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
-                if bytes.len() != MAGIC.len() + 65 || !bytes.starts_with(MAGIC) ||
+                f.take((record::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                if bytes.starts_with(record::MAGIC) {
+                    record::decode(&bytes)?;
+                } else if bytes.len() != SIZE || !bytes.starts_with(MAGIC) ||
                     bytes.last() != Some(&b'\n') ||
                     !bytes[MAGIC.len()..bytes.len()-1].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
                     return Err(Error::Corrupt);
                 }
-                Ok(true)
+                Ok(Some(bytes))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(Error::Io),
         }
     }
-    /// Compare persisted reservation with the exact review; not authentication.
+    pub fn pending(&self) -> Result<bool, Error> { Ok(self.read_marker()?.is_some()) }
+    /// Historical metadata only. Never feed into admission or authorize
+    /// a new process. Expired account snapshots remain recoverable.
+    pub fn saved_review(&self) -> Result<Option<Review>, Error> {
+        match self.read_marker()? {
+            Some(bytes) if bytes.starts_with(record::MAGIC) => Ok(Some(record::decode(&bytes)?)),
+            Some(_) => Err(Error::Legacy),
+            None => Ok(None),
+        }
+    }
     pub fn matches_review(&self, review: &Review) -> Result<bool, Error> {
-        if !self.pending()? { return Ok(false); }
-        let mut bytes = Vec::new();
-        File::open(&self.marker).map_err(|_| Error::Io)?
-            .take((SIZE + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
-        Ok(bytes == encode(review_digest(review)))
+        match self.read_marker()? {
+            Some(bytes) if bytes.starts_with(record::MAGIC) => Ok(record::decode(&bytes)? == *review),
+            Some(bytes) => Ok(bytes == encode(review_digest(review))),
+            None => Ok(false),
+        }
     }
     /// Call AFTER consuming authenticated review and BEFORE native spawn.
     /// create_new prevents replacing an unresolved marker. Sync failure is
@@ -117,9 +131,10 @@ impl Journal {
     pub fn reserve(&mut self, review: &Review) -> Result<(), Error> {
         if self.owned.is_some() || self.pending()? { return Err(Error::Pending); }
         let digest = review_digest(review);
+        let bytes = record::encode(review)?;
         let mut f = OpenOptions::new().write(true).create_new(true).open(&self.marker)
             .map_err(|_| Error::Io)?;
-        f.write_all(&encode(digest)).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
+        f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
         self.sync_parent()?;
         self.owned = Some(digest);
         Ok(())
@@ -141,10 +156,7 @@ impl Journal {
         if proof.reconciliation.as_ref() == Some(&proof.evidence) {
             return Err(Error::Reconciliation);
         }
-        let mut bytes = Vec::new();
-        File::open(&self.marker).map_err(|_| Error::Io)?
-            .take((SIZE + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
-        if bytes != encode(digest) { return Err(Error::Correlation); }
+        if !self.matches_review(&proof.review)? { return Err(Error::Correlation); }
         fs::remove_file(&self.marker).map_err(|_| Error::Io)?;
         self.sync_parent()?;
         self.owned = None;

@@ -122,11 +122,25 @@ impl<H: Host> Supervisor<H> {
         if let Some(j) = &self.journal {
             match j.pending() {
                 Ok(false) => {},
-                Ok(true) => { self.recovery_required = true; return Err(Error::RecoveryRequired); }
+                Ok(true) => {
+                    if let Some(p) = self.preview.take() { self.gate.withdraw(&p.review)?; }
+                    self.recovery_required = true; return Err(Error::RecoveryRequired);
+                }
                 Err(e) => { self.storage_fault = true; return Err(e.into()); }
             }
         }
         Ok(())
+    }
+    /// Read persisted historical review and independently reconcile physical release.
+    /// A legacy digest-only marker requires an external original review.
+    pub fn recover_saved(&mut self, now: u64) -> Result<(), Error> {
+        self.clock(now)?;
+        if !self.recovery_required || self.storage_fault || self.active.is_some() {
+            return Err(Error::RecoveryRequired);
+        }
+        let review = self.journal.as_ref().ok_or(Error::RecoveryRequired)?
+            .saved_review()?.ok_or(Error::Correlation)?;
+        self.recover(&review, now)
     }
     /// Retrieve original review from authenticated durable host storage.
     /// Independently observe physical release; no spawn, adoption or replay.
