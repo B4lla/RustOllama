@@ -8,6 +8,8 @@ mod patch;
 mod tree;
 mod revision;
 mod structure;
+mod session;
+pub use session::{BufferView, BufferStatus, BufferObservation, Resolution, ProjectSession, ProjectSessions, ProjectView, ProjectKind};
 pub use structure::{Structure, StructureEntry, StructureOp, StructureReview, StructureResult};
 pub use revision::RevisionPatchReview;
 pub use patch::{RangeEdit, Patch, Hunk, PatchReview, MergeInput, MergeOutcome, merge_preview};

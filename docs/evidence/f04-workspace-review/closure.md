@@ -20,3 +20,7 @@ Siete pruebas adicionales escritas (19 en review.rs, una Unix-only): búsqueda y
 ## Incremento: estructura y undo
 
 Doce pruebas Rust escritas en structure.rs (una Unix-only), no ejecutadas: alta archivo/directorio y redo, persistencia de checkpoint al reabrir, carpeta vacía, movimiento de árbol/binario, destinos y rutas inválidos, borrado no recursivo, excluidos, deriva y aprobación, corrupción y cambios externos, límites/binarios, separación de raíz y enlaces. Validar en Windows/Linux y fallo de disco/rename; ninguna garantía de atomicidad externa.
+
+## Incremento: sesiones y buffers
+
+Once pruebas Rust escritas en session.rs: apertura múltiple/aislamiento, alias/ID, edición/undo/redo, guardado/checkpoint, recarga, merge disjunto, conflicto manual/deriva, borrado externo, guard de patch, límites de historial y separación disco/buffer. No ejecutadas. Sin UI, daemon, watcher o segundo catálogo persistente.

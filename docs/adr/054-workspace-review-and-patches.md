@@ -19,3 +19,7 @@ Estado: incremento de laboratorio, escrito sin compilación. F00/F01 y dependenc
 ## Incremento: operaciones estructurales
 - Structure v1 añade topología y cuentas excluidas por directorio a los hashes de archivos de la observación estricta. Plan proyecta postestado y checkpoint inverso antes de mutar; approval liga operación, pre/post y checkpoint. Reobservación previa y posterior, confirmación explícita, undo sólo si coincide el postestado; redo con checkpoint inverso.
 - Crear texto/carpeta, mover archivo o árbol elegible (no excluidos en subárbol), borrar texto o carpeta vacía. Sin overwrite ni rename sólo de mayúsculas; no borrado recursivo. No ACL/metadata restaurada, cuota, watcher ni CAS atómico; rename portable no protege frente a terceros. Sigue siendo fixture.
+
+## Incremento: sesiones y buffers
+- Sesiones efímeras de carpeta por ID compatible con F01, rechazo de solapamiento raíz/control; clasificación de marcador Git local sin leer configuración ni ejecutar Git. El catálogo lógico F01 sigue siendo autoridad futura, sin segundo esquema.
+- Buffer conserva base y texto local, undo/redo acotado y hash de observación de disco. Resolución explícita por reload/keep/merge/manual, con rebase que invalida historial; guardar mediante replace con checkpoint sólo si disco coincide con base. Patch de sesión bloquea cualquier buffer abierto. No autoriza bypass directo del Workspace de laboratorio; integración del broker y UI pendiente. No watcher, persistencia de buffers ni protección OS frente a carreras.

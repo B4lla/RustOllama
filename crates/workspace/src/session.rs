@@ -1,0 +1,357 @@
+//! Local session adapter for F04/F04c. No independent persisted catalog:
+//! project identity/authorization must eventually come from F01.
+use super::{as_text, digest, merge_preview, private_dir, segments, EditResult, Error,
+    Listing, MergeInput, MergeOutcome, Patch, Result, TreeSearch, Workspace, MAX_FILE};
+use serde::Serialize;
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+const MAX_PROJECTS: usize = 4;
+const MAX_BUFFERS: usize = 8;
+const MAX_HISTORY: usize = 16;
+const MAX_HISTORY_BYTES: usize = 2 * MAX_FILE;
+const MAX_BUFFER_BYTES: usize = 8 * MAX_FILE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    Folder,
+    /// Marker only, not a validated Git repository. No Git process is run.
+    GitDirectoryMarker,
+    GitFileMarker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectView {
+    pub id: String,
+    pub root_sha256: String,
+    pub kind: ProjectKind,
+    pub open_buffers: usize,
+    pub dirty_buffers: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BufferStatus {
+    Clean,
+    Dirty,
+    ExternalChanged,
+    Conflict,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BufferView {
+    pub path: String,
+    pub base_sha256: String,
+    pub text_sha256: String,
+    pub text: String,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BufferObservation {
+    pub status: BufferStatus,
+    pub base_sha256: String,
+    pub text_sha256: String,
+    pub disk_sha256: Option<String>,
+    /// Binds explicit resolution to project root, path, base, buffer and disk.
+    pub observation_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    Reload,
+    KeepLocal,
+    Merge,
+    Manual(String),
+}
+
+struct Buffer {
+    base: String,
+    text: String,
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+
+fn check_text(text: &str) -> Result<()> {
+    if text.len() > MAX_FILE { return Err(Error::Limit); }
+    as_text(text.as_bytes())?;
+    Ok(())
+}
+
+impl Buffer {
+    fn dirty(&self) -> bool { self.text != self.base }
+    fn bytes(&self) -> usize {
+        self.base.len() + self.text.len() +
+            self.undo.iter().chain(&self.redo).map(String::len).sum::<usize>()
+    }
+    fn view(&self, path: &str) -> BufferView {
+        BufferView {
+            path: path.to_owned(), base_sha256: digest(self.base.as_bytes()),
+            text_sha256: digest(self.text.as_bytes()), text: self.text.clone(),
+            dirty: self.dirty(), can_undo: !self.undo.is_empty(), can_redo: !self.redo.is_empty(),
+        }
+    }
+}
+
+pub struct ProjectSession {
+    workspace: Workspace,
+    kind: ProjectKind,
+    buffers: BTreeMap<String, Buffer>,
+}
+
+fn marker(workspace: &Workspace) -> Result<ProjectKind> {
+    let path = workspace.root.join(".git");
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ProjectKind::Folder),
+        Err(e) => return Err(e.into()),
+    };
+    super::plain(&metadata)?;
+    if metadata.is_dir() { Ok(ProjectKind::GitDirectoryMarker) }
+    else if metadata.is_file() { Ok(ProjectKind::GitFileMarker) }
+    else { Err(Error::Unsupported) }
+}
+
+impl ProjectSession {
+    fn new(workspace: Workspace) -> Result<Self> {
+        let kind = marker(&workspace)?;
+        Ok(Self { workspace, kind, buffers: BTreeMap::new() })
+    }
+
+    fn view(&self, id: &str) -> ProjectView {
+        ProjectView {
+            id: id.to_owned(), root_sha256: digest(self.workspace.root.as_os_str().as_encoded_bytes()),
+            kind: self.kind, open_buffers: self.buffers.len(),
+            dirty_buffers: self.buffers.values().filter(|b| b.dirty()).count(),
+        }
+    }
+    fn bytes(&self) -> usize { self.buffers.values().map(Buffer::bytes).sum() }
+    fn buffer(&self, path: &str) -> Result<&Buffer> {
+        self.buffers.get(path).ok_or(Error::Unsupported)
+    }
+
+    fn disk(&self, path: &str) -> Result<Option<String>> {
+        match self.workspace.bytes(path) {
+            Ok(bytes) => Ok(Some(as_text(&bytes)?.to_owned())),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn list(&self, directory: Option<&str>) -> Result<Listing> {
+        self.workspace.list(directory)
+    }
+
+    pub fn search(&self, needle: &str, limit: usize) -> Result<TreeSearch> {
+        // Disk results only. Unsaved text is never represented as disk content.
+        self.workspace.search_tree(needle, limit)
+    }
+
+    pub fn open_buffer(&mut self, path: &str) -> Result<BufferView> {
+        segments(path)?;
+        if let Some(b) = self.buffers.get(path) { return Ok(b.view(path)); }
+        if self.buffers.len() >= MAX_BUFFERS { return Err(Error::Limit); }
+        if self.buffers.keys().any(|p| p.to_lowercase() == path.to_lowercase()) {
+            return Err(Error::Conflict);
+        }
+        let text = self.disk(path)?.ok_or(Error::Conflict)?;
+        if self.bytes() + text.len() * 2 > MAX_BUFFER_BYTES { return Err(Error::Limit); }
+        let b = Buffer { base: text.clone(), text, undo: Vec::new(), redo: Vec::new() };
+        let view = b.view(path);
+        self.buffers.insert(path.to_owned(), b);
+        Ok(view)
+    }
+
+    pub fn buffer_view(&self, path: &str) -> Result<BufferView> { Ok(self.buffer(path)?.view(path)) }
+
+    /// Optimistic buffer edit; nothing is written to the workspace.
+    pub fn edit(&mut self, path: &str, expected: &str, text: String) -> Result<BufferView> {
+        check_text(&text)?;
+        let b = self.buffer(path)?;
+        if digest(b.text.as_bytes()) != expected { return Err(Error::Conflict); }
+        if b.text == text { return Ok(b.view(path)); }
+        let history_bytes = b.undo.iter().map(String::len).sum::<usize>() + b.text.len();
+        let other = self.bytes() - b.bytes();
+        if other + b.base.len() + text.len() + history_bytes > MAX_BUFFER_BYTES
+            || history_bytes > MAX_HISTORY_BYTES || b.undo.len() >= MAX_HISTORY {
+            return Err(Error::Limit);
+        }
+        let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
+        b.undo.push(std::mem::replace(&mut b.text, text));
+        b.redo.clear();
+        Ok(b.view(path))
+    }
+
+    fn step(&mut self, path: &str, expected: &str, undo: bool) -> Result<BufferView> {
+        let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
+        if digest(b.text.as_bytes()) != expected { return Err(Error::Conflict); }
+        let previous = if undo { b.undo.pop() } else { b.redo.pop() }.ok_or(Error::Unsupported)?;
+        let old = std::mem::replace(&mut b.text, previous);
+        if undo { b.redo.push(old); } else { b.undo.push(old); }
+        Ok(b.view(path))
+    }
+
+    pub fn undo(&mut self, path: &str, expected: &str) -> Result<BufferView> {
+        self.step(path, expected, true)
+    }
+    pub fn redo(&mut self, path: &str, expected: &str) -> Result<BufferView> {
+        self.step(path, expected, false)
+    }
+
+    fn observe_with(&self, path: &str, disk: Option<&str>) -> Result<BufferObservation> {
+        let b = self.buffer(path)?;
+        let status = match disk {
+            None => BufferStatus::Missing,
+            Some(d) if d == b.base && !b.dirty() => BufferStatus::Clean,
+            Some(d) if d == b.base => BufferStatus::Dirty,
+            Some(_) if !b.dirty() => BufferStatus::ExternalChanged,
+            Some(_) => BufferStatus::Conflict,
+        };
+        let base_sha256 = digest(b.base.as_bytes());
+        let text_sha256 = digest(b.text.as_bytes());
+        let disk_sha256 = disk.map(|d| digest(d.as_bytes()));
+        let observation_sha256 = digest(&serde_json::to_vec(&(
+            "rust-ai-workspace-buffer-observation-v1",
+            digest(self.workspace.root.as_os_str().as_encoded_bytes()),
+            path, &base_sha256, &text_sha256, &disk_sha256,
+        ))?);
+        Ok(BufferObservation { status, base_sha256, text_sha256, disk_sha256, observation_sha256 })
+    }
+
+    pub fn observe(&self, path: &str) -> Result<BufferObservation> {
+        self.observe_with(path, self.disk(path)?.as_deref())
+    }
+
+    pub fn preview_merge(&self, path: &str, observation: &str) -> Result<MergeOutcome> {
+        let disk = self.disk(path)?.ok_or(Error::Conflict)?;
+        let fresh = self.observe_with(path, Some(&disk))?;
+        if fresh.observation_sha256 != observation { return Err(Error::Conflict); }
+        let b = self.buffer(path)?;
+        merge_preview(&MergeInput {
+            base_sha256: fresh.base_sha256, base: b.base.clone(),
+            local: b.text.clone(), incoming: disk,
+        })
+    }
+
+    /// Resolve against exact observed disk and local text, without writing.
+    /// Missing files cannot be recreated silently; use reviewed create instead.
+    pub fn resolve(&mut self, path: &str, observation: &str, resolution: Resolution, confirmed: bool)
+        -> Result<BufferView> {
+        if !confirmed { return Err(Error::Conflict); }
+        let disk = self.disk(path)?.ok_or(Error::Conflict)?;
+        let fresh = self.observe_with(path, Some(&disk))?;
+        if fresh.observation_sha256 != observation
+            || !matches!(fresh.status, BufferStatus::ExternalChanged | BufferStatus::Conflict) {
+            return Err(Error::Conflict);
+        }
+        let b = self.buffer(path)?;
+        let text = match resolution {
+            Resolution::Reload => disk.clone(),
+            Resolution::KeepLocal => b.text.clone(),
+            Resolution::Manual(text) => text,
+            Resolution::Merge => match merge_preview(&MergeInput {
+                base_sha256: fresh.base_sha256, base: b.base.clone(),
+                local: b.text.clone(), incoming: disk.clone(),
+            })? {
+                MergeOutcome::Unchanged { .. } => b.text.clone(),
+                MergeOutcome::Merged { text, .. } => text,
+                MergeOutcome::Conflict { .. } => return Err(Error::Conflict),
+            },
+        };
+        check_text(&text)?;
+        if self.bytes() - b.bytes() + disk.len() + text.len() > MAX_BUFFER_BYTES {
+            return Err(Error::Limit);
+        }
+        // Rebase invalidates old undo history; never replay pre-merge state.
+        let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
+        *b = Buffer { base: disk, text, undo: Vec::new(), redo: Vec::new() };
+        Ok(b.view(path))
+    }
+
+    /// Save only if buffer and disk still match the approved observation.
+    /// Existing checkpoint protects the previous on-disk text.
+    pub fn save(&mut self, path: &str, observation: &str, confirmed: bool) -> Result<Option<EditResult>> {
+        if !confirmed { return Err(Error::Conflict); }
+        let fresh = self.observe(path)?;
+        if fresh.observation_sha256 != observation { return Err(Error::Conflict); }
+        if fresh.status == BufferStatus::Clean { return Ok(None); }
+        if fresh.status != BufferStatus::Dirty { return Err(Error::Conflict); }
+        let b = self.buffer(path)?;
+        if self.bytes() - b.base.len() + b.text.len() > MAX_BUFFER_BYTES { return Err(Error::Limit); }
+        let result = self.workspace.replace(path, &fresh.base_sha256, b.text.as_bytes())?;
+        let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
+        b.base.clone_from(&b.text);
+        Ok(Some(result))
+    }
+
+    /// Agent changes cannot target any open buffer, clean or dirty.
+    /// The caller must close the buffer first or use explicit buffer resolution.
+    pub fn apply_closed_patch(&self, revision: &str, patch: &Patch, approval: &str, confirmed: bool)
+        -> Result<EditResult> {
+        if self.buffers.keys().any(|p| p.to_lowercase() == patch.path.to_lowercase()) {
+            return Err(Error::Conflict);
+        }
+        self.workspace.apply_patch_at(revision, patch, approval, confirmed)
+    }
+
+    pub fn close_buffer(&mut self, path: &str, discard_dirty: bool) -> Result<()> {
+        if self.buffer(path)?.dirty() && !discard_dirty { return Err(Error::Conflict); }
+        self.buffers.remove(path);
+        Ok(())
+    }
+}
+
+/// Ephemeral local handles indexed by caller-supplied catalog-compatible ID.
+/// No new SQLite catalog or automatic project discovery, no owner authority.
+#[derive(Default)]
+pub struct ProjectSessions {
+    sessions: BTreeMap<String, ProjectSession>,
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }
+
+impl ProjectSessions {
+    pub fn open_folder(&mut self, id: &str, root: &Path, control: &Path) -> Result<ProjectView> {
+        if id.is_empty() || id.len() > 128 ||
+            !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err(Error::Unsupported);
+        }
+        if self.sessions.contains_key(id) { return Err(Error::Conflict); }
+        if self.sessions.len() >= MAX_PROJECTS { return Err(Error::Limit); }
+        let root = private_dir(root)?;
+        let control = private_dir(control)?;
+        for session in self.sessions.values() {
+            for a in [&root, &control] {
+                for b in [&session.workspace.root, &session.workspace.control] {
+                    if overlaps(a, b) { return Err(Error::Conflict); }
+                }
+            }
+        }
+        let session = ProjectSession::new(Workspace::open(&root, &control)?)?;
+        let view = session.view(id);
+        self.sessions.insert(id.to_owned(), session);
+        Ok(view)
+    }
+
+    pub fn list(&self) -> Vec<ProjectView> {
+        self.sessions.iter().map(|(id, session)| session.view(id)).collect()
+    }
+
+    pub fn project(&self, id: &str) -> Result<&ProjectSession> {
+        self.sessions.get(id).ok_or(Error::Unsupported)
+    }
+
+    pub fn project_mut(&mut self, id: &str) -> Result<&mut ProjectSession> {
+        self.sessions.get_mut(id).ok_or(Error::Unsupported)
+    }
+
+    pub fn close(&mut self, id: &str, discard_dirty: bool) -> Result<()> {
+        let session = self.project(id)?;
+        if !discard_dirty && session.buffers.values().any(Buffer::dirty) { return Err(Error::Conflict); }
+        self.sessions.remove(id);
+        Ok(())
+    }
+}
