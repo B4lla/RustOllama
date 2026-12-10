@@ -44,13 +44,15 @@ pub(crate) struct DiagnosticQueue {
     origin: Option<Panel>,
     replay: Option<ReplayScope>,
     catalog: Option<CatalogCapture>,
+    history: Option<crate::history_capture::HistoryCapture>,
+    history_active: bool,
     catalog_result: Option<Result<CatalogSnapshot, CatalogFailure>>,
     catalog_start: usize,
 }
 impl Default for DiagnosticQueue {
     fn default() -> Self {
         Self { directory: None, revision: 0, phase: Phase::Idle,
-            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, catalog_result: None, catalog_start: 0 }
+            pending: None, running: None, snapshot: None, origin: None, replay: None, catalog: None, history: None, history_active: false, catalog_result: None, catalog_start: 0 }
     }
 }
 impl Drop for DiagnosticQueue {
@@ -72,15 +74,21 @@ impl DiagnosticQueue {
         self.catalog = Some(capture);
         if self.phase == Phase::Idle { self.phase = Phase::Ready; }
     }
-    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog.is_some() && catalog_capture::supports(panel) }
+    pub(crate) fn configure_history(&mut self, capture: crate::history_capture::HistoryCapture) {
+        self.history = Some(capture);
+        if self.phase == Phase::Idle { self.phase = Phase::Ready; }
+    }
+    fn catalog_configured(&self, panel: Panel) -> bool { self.catalog.is_some() && catalog_capture::supports(panel) }
+    fn history_configured(&self, panel: Panel) -> bool { panel == Panel::Chat && self.history.is_some() }
+    fn catalog_panel(&self, panel: Panel) -> bool { self.catalog_configured(panel) || self.history_configured(panel) }
     pub(crate) fn visible(&self, panel: Panel) -> bool {
         self.catalog_panel(panel) || crate::diagnostic_view::supports_panel(panel)
     }
     fn available(&self, panel: Panel) -> bool {
-        if self.catalog_panel(panel) { true } else { crate::diagnostic_view::supports_panel(panel) && self.supported() }
+        self.catalog_configured(panel) || (crate::diagnostic_view::supports_panel(panel) && self.supported())
     }
     fn clear_observation(&mut self) {
-        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0;
+        self.snapshot = None; self.catalog_result = None; self.catalog_start = 0; self.history_active = false;
     }
     fn replay_for(&self, panel: Panel) -> Option<ReplayScope> {
         if panel == Panel::Audit { self.replay.clone() } else { None }
@@ -98,6 +106,10 @@ impl DiagnosticQueue {
             && self.revision < u64::MAX)
             .then_some(Action::DiagnosticRefresh(self.revision))
     }
+    fn history_action(&self, panel: Panel) -> Option<Action> {
+        (self.history_configured(panel) && self.pending.is_none() && self.running.is_none()
+            && self.revision < u64::MAX).then_some(Action::HistoryCaptureRead(self.revision))
+    }
     fn cancel_action(&self) -> Option<Action> {
         (self.phase == Phase::Working && (self.pending.is_some() || self.running.is_some()))
             .then_some(Action::DiagnosticCancel(self.revision))
@@ -109,10 +121,14 @@ impl DiagnosticQueue {
     pub(crate) fn controls_for(&self, panel: Panel) -> Vec<ControlSpec> {
         let capture = self.catalog_panel(panel);
         if !self.visible(panel) || (!capture && self.directory.is_none()) { return Vec::new(); }
-        let mut controls = vec![
-            ControlSpec { id: "diagnostic-refresh", label: if capture { Text::GitCaptureLoad } else { Text::DiagnosticRefresh }, action: self.refresh_action_for(panel), selected: false },
-            ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_action(), selected: false },
-        ];
+        let mut controls = Vec::new();
+        if !capture || self.catalog_configured(panel) {
+            controls.push(ControlSpec { id: "diagnostic-refresh", label: if capture { Text::CatalogRead } else { Text::DiagnosticRefresh }, action: self.refresh_action_for(panel), selected: false });
+        }
+        if self.history_configured(panel) {
+            controls.push(ControlSpec { id: "history-capture-read", label: Text::HistoryCaptureRead, action: self.history_action(panel), selected: false });
+        }
+        controls.push(ControlSpec { id: "diagnostic-cancel", label: if capture { Text::GitCaptureCancel } else { Text::DiagnosticCancel }, action: self.cancel_action(), selected: false });
         if capture {
             for (id, label, next) in [("catalog-previous", Text::Previous, false), ("catalog-next", Text::Next, true)] {
                 controls.push(ControlSpec { id, label, action: self.catalog_page_action(panel, next), selected: false });
@@ -138,12 +154,16 @@ impl DiagnosticQueue {
             self.catalog_start = target;
             return true;
         }
-        if self.refresh_action_for(panel) == Some(action) {
-            let catalog = self.catalog.as_ref().and_then(|capture| capture.request(panel));
+        let history = self.history_action(panel) == Some(action);
+        if history || self.refresh_action_for(panel) == Some(action) {
+            let catalog = if history {
+                self.history.clone().map(CatalogRequest::History)
+            } else { self.catalog.as_ref().and_then(|capture| capture.request(panel)) };
             let directory = if catalog.is_some() { PathBuf::new() }
                 else { let Some(directory) = self.directory.clone() else { return false; }; directory };
             if !self.advance() { return false; }
             self.clear_observation(); // never display a previous result as fresh
+            self.history_active = history;
             self.origin = Some(panel);
             self.phase = Phase::Working;
             self.pending = Some(DiagnosticRequest { revision: self.revision, directory,
@@ -245,11 +265,13 @@ impl DiagnosticQueue {
     }
     fn catalog_lines(&self, panel: Panel, locale: Locale) -> Vec<String> {
         let tr = |en, es| match locale { Locale::En => en, Locale::Es => es };
+        let history = self.history_configured(panel) && (self.history_active || !self.catalog_configured(panel));
+        let header = if history { crate::history_capture::header(locale) } else { catalog_capture::header(locale) };
         if self.origin == Some(panel) {
             if let Some(result) = &self.catalog_result {
                 return match result {
                     Ok(snapshot) => snapshot.lines(locale, self.catalog_start),
-                    Err(error) => vec![catalog_capture::header(locale).into(), catalog_capture::failure_text(locale, *error).into(),
+                    Err(error) => vec![header.into(), catalog_capture::failure_text(locale, *error).into(),
                         tr("No records retained. Read explicitly again.", "Sin registros conservados. Repite la lectura explícitamente.").into()],
                 };
             }
@@ -261,7 +283,7 @@ impl DiagnosticQueue {
             Phase::WorkerFailed => tr("Worker unavailable. Retry explicitly.", "Worker no disponible. Reintenta explícitamente."),
             _ => tr("Ready for explicit capture read; no database connection.", "Preparado para leer captura explícita; sin conexión a la base de datos."),
         };
-        vec![catalog_capture::header(locale).into(), status.into()]
+        vec![header.into(), status.into()]
     }
     fn append_replay_hint(&self, panel: Panel, locale: Locale, lines: &mut Vec<String>) {
         if panel != Panel::Audit { return; }
@@ -290,6 +312,50 @@ mod tests {
         q.phase = Phase::Working;
         q.pending = Some(DiagnosticRequest { revision: q.revision,
             directory: PathBuf::from("unused"), replay: None, catalog: None, cancelled: Arc::new(AtomicBool::new(false)) });
+    }
+    #[test]
+    fn history_capture_is_explicit_inert_and_cleared_on_navigation() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("history");
+        std::fs::write(&file, "sequence=1 message=m role=user created_ms=0 body=local-review-only\n")?;
+        let args = vec!["fixtures".into(), "--history-capture".into(), file.into_os_string(), "chat".into(), "0".into()];
+        let (_, Some(capture)) = crate::history_capture::split_startup_args(args)? else { panic!("missing capture"); };
+        let mut q = DiagnosticQueue::default();
+        q.configure_history(capture);
+        assert!(!q.ready());
+        assert!(q.history_action(Panel::Library).is_none());
+        assert!(q.refresh_action_for(Panel::Chat).is_none());
+        let Some(read) = q.history_action(Panel::Chat) else { panic!("missing read"); };
+        assert!(q.apply_on(Panel::Chat, read));
+        assert!(!q.apply_on(Panel::Chat, read));
+        let Some(request) = q.take() else { panic!("missing work"); };
+        assert!(q.complete(request.run()));
+        assert!(q.lines(Panel::Chat, Locale::En).join(" ").contains("local-review-only"));
+        q.navigate(Panel::Chat, Panel::Overview);
+        assert!(q.catalog_result.is_none());
+        assert!(!q.lines(Panel::Overview, Locale::En).join(" ").contains("local-review-only"));
+        assert!(!q.apply_on(Panel::Chat, read));
+        Ok(())
+    }
+    #[test]
+    fn history_and_catalog_actions_do_not_alias_or_share_results() -> std::io::Result<()> {
+        let args = ["fixtures", "--history-capture", "unused-h", "chat", "0"].into_iter().map(std::ffi::OsString::from).collect();
+        let (_, Some(history)) = crate::history_capture::split_startup_args(args)? else { panic!("missing history"); };
+        let args = ["fixtures", "--catalog-capture", "unused-c", "unused-w", "unused-p", "w"].into_iter().map(std::ffi::OsString::from).collect();
+        let (_, Some(catalog)) = catalog_capture::split_startup_args(args)? else { panic!("missing catalog"); };
+        let mut q = DiagnosticQueue::default();
+        q.configure_history(history); q.configure_catalog(catalog);
+        let Some(read) = q.history_action(Panel::Chat) else { panic!("missing history action"); };
+        let Some(list) = q.refresh_action_for(Panel::Chat) else { panic!("missing catalog action"); };
+        assert_ne!(read, list);
+        assert!(q.apply_on(Panel::Chat, read));
+        assert!(!q.apply_on(Panel::Chat, list));
+        let Some(request) = q.take() else { panic!("missing request"); };
+        q.navigate(Panel::Chat, Panel::Library);
+        assert!(request.cancelled.load(Ordering::Acquire));
+        assert!(q.complete(request.run()));
+        assert!(q.catalog_result.is_none()); assert!(!q.failed());
+        Ok(())
     }
     #[test]
     fn catalog_uses_same_worker_without_ipc_and_rejects_stale_pages() -> std::io::Result<()> {

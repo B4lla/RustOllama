@@ -15,6 +15,7 @@ pub(crate) struct CatalogCapture {
 #[derive(Clone)]
 pub(crate) enum CatalogRequest {
     Chats(PathBuf),
+    History(crate::history_capture::HistoryCapture),
     Library { workspaces: PathBuf, projects: PathBuf, workspace: String },
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,9 +33,9 @@ impl Row {
         match self { Self::Chat { id, .. } | Self::Workspace { id, .. } | Self::Project { id, .. } => id }
     }
 }
-pub(crate) struct Snapshot { rows: Vec<Row>, chats: usize, workspaces: usize, projects: usize, scope: Option<String> }
+pub(crate) struct Snapshot { rows: Vec<Row>, chats: usize, workspaces: usize, projects: usize, scope: Option<String>, history: Option<crate::history_capture::Snapshot> }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 &&
         id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
@@ -128,14 +129,14 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
     }
     true
 }
-fn check(flag: &AtomicBool) -> Result<(), Failure> {
+pub(crate) fn check(flag: &AtomicBool) -> Result<(), Failure> {
     if flag.load(Ordering::Acquire) { Err(Failure::Cancelled) } else { Ok(()) }
 }
-fn read(path: &Path, kind: Kind<'_>, flag: &AtomicBool) -> Result<Vec<Row>, Failure> {
+pub(crate) fn read_bytes(path: &Path, max_bytes: usize, flag: &AtomicBool) -> Result<Vec<u8>, Failure> {
     check(flag)?;
     let before = fs::symlink_metadata(path).map_err(|_| Failure::Io)?;
     if !regular(&before) { return Err(Failure::UnsafeFile); }
-    if before.len() > MAX_BYTES as u64 { return Err(Failure::Limit); }
+    if before.len() > max_bytes as u64 { return Err(Failure::Limit); }
     let mut file = File::open(path).map_err(|_| Failure::Io)?;
     if !same(&before, &file.metadata().map_err(|_| Failure::Io)?) { return Err(Failure::Changed); }
     let mut bytes = Vec::new();
@@ -144,21 +145,26 @@ fn read(path: &Path, kind: Kind<'_>, flag: &AtomicBool) -> Result<Vec<Row>, Fail
         check(flag)?;
         let n = file.read(&mut buf).map_err(|_| Failure::Io)?;
         if n == 0 { break; }
-        if n > MAX_BYTES.saturating_sub(bytes.len()) { return Err(Failure::Limit); }
+        if n > max_bytes.saturating_sub(bytes.len()) { return Err(Failure::Limit); }
         bytes.extend_from_slice(&buf[..n]);
     }
     if bytes.len() as u64 != before.len()
         || !same(&before, &file.metadata().map_err(|_| Failure::Io)?)
         || !same(&before, &fs::symlink_metadata(path).map_err(|_| Failure::Io)?) { return Err(Failure::Changed); }
     check(flag)?;
-    parse(&bytes, kind)
+    Ok(bytes)
+}
+fn read(path: &Path, kind: Kind<'_>, flag: &AtomicBool) -> Result<Vec<Row>, Failure> {
+    parse(&read_bytes(path, MAX_BYTES, flag)?, kind)
 }
 impl CatalogRequest {
     pub(crate) fn run(self, flag: &AtomicBool) -> Result<Snapshot, Failure> {
         let snapshot = match self {
+            Self::History(capture) => Snapshot { rows: Vec::new(), chats: 0, workspaces: 0, projects: 0, scope: None,
+                history: Some(capture.run(flag)?) },
             Self::Chats(path) => {
                 let rows = read(&path, Kind::Chats, flag)?;
-                Snapshot { chats: rows.len(), rows, workspaces: 0, projects: 0, scope: None }
+                Snapshot { chats: rows.len(), rows, workspaces: 0, projects: 0, scope: None, history: None }
             }
             Self::Library { workspaces, projects, workspace } => {
                 let mut rows = read(&workspaces, Kind::Workspaces, flag)?;
@@ -166,7 +172,7 @@ impl CatalogRequest {
                 let projects = read(&projects, Kind::Projects(&workspace), flag)?;
                 let project_count = projects.len();
                 rows.extend(projects);
-                Snapshot { rows, chats: 0, workspaces: count, projects: project_count, scope: Some(workspace) }
+                Snapshot { rows, chats: 0, workspaces: count, projects: project_count, scope: Some(workspace), history: None }
             }
         };
         check(flag)?;
@@ -191,12 +197,15 @@ pub(crate) fn header(locale: Locale) -> &'static str {
 }
 impl Snapshot {
     pub(crate) fn next(&self, start: usize) -> Option<usize> {
+        if let Some(history) = &self.history { return history.next(start); }
         start.checked_add(PAGE).filter(|&n| n < self.rows.len())
     }
     pub(crate) fn previous(&self, start: usize) -> Option<usize> {
+        if let Some(history) = &self.history { return history.previous(start); }
         (start >= PAGE && start < self.rows.len() && start % PAGE == 0).then(|| start - PAGE)
     }
     pub(crate) fn lines(&self, locale: Locale, start: usize) -> Vec<String> {
+        if let Some(history) = &self.history { return history.lines(locale, start); }
         let mut lines = vec![header(locale).into()];
         if let Some(scope) = &self.scope {
             lines.push(format!("{}: {}; {}: {}; {}: {scope}", tr(locale, "Captured workspaces", "Espacios capturados"),

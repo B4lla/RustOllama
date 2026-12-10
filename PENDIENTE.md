@@ -1,5 +1,8 @@
 # Estado de fases
 
+- [x] F00a/F01 historial offline: captura explícita de lab-read-messages, conversación/cursor declarados, lectura compartida con catálogo, revisión de hasta 16 mensajes y 2 MiB de captura, validación estricta de campos, secuencias y escapes, paginación completa del cuerpo escapado sin Markdown ni reutilización, cancelación y descarte al salir de Chat. 8 pruebas escritas, no ejecutadas.
+- [ ] **Residual historial de producto:** autenticación del origen, conversación y cursor reales, IPC autorizado, streaming, selección y edición de conversaciones persistidas; la captura no acredita existencia, permisos ni completitud.
+
 - [x] F00a/F01 catálogo offline de conversaciones, espacios y proyectos: capturas explícitas de los comandos lab-list existentes, lectura portable y acotada en worker compartido, validación de IDs, orden, ámbito, bytes y registros, paginación revisionada, cancelación y separación de fixtures. 9 pruebas escritas (una Unix-only), no ejecutadas.
 - [ ] **Residual catálogo de producto:** IPC autorizado de catálogo/historial, descubrimiento y selección efectivos, paginación remota, identidad, apertura y edición reales; no se certifica origen, completitud ni permisos de las capturas offline.
 
