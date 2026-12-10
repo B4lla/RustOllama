@@ -131,6 +131,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [ ] F13 producto/F13a: F12 abierta. Fijar release oficial y generar schemas, transporte stdio supervisado y acotado, autenticación autorizada y aislamiento real de perfiles, negociación/discovery/paginación de modelos/esfuerzo, mapping durable de IDs, streaming, permisos/diffs/tools/subagentes, eventos redactados, auth/logout, rate limits/usage reales, turn interrupt/resume, compacción y aceptación con proveedor real. No se ha iniciado Codex ni se ha accedido a cuentas.
 
 - [x] F14 laboratorio: `ai-provider-gateway::claude`, binding F12 API nativo, query/worker/session y secuencia, reanudación referencial exacta, solicitud de permiso vinculada a digest/política/expiry y decisión consumible, cancelación no terminal, desconexión Unknown y usage atribuido. 14 tests Rust escritos, no ejecutados.
+- [x] F14 CLI laboratorio: handoff humano separado de SDK, review exacto binario/cwd/config/cuenta y no extra usage, exclusión, fencing de proceso, stop/reconciliación y proyección sin cuota/resume/compacción. 12 pruebas escritas, no ejecutadas. Ver docs/evidence/f14-claude-manual/closure.md.
 - [ ] F14 producto/F14a: F12 abierta. Release SDK oficial, sidecar TS opcional supervisado, schemas/versionado, auth autorizada/vault, CLI sin modificar explícito, hooks/permisos reales y broker, stream/diffs, modelos/esfuerzo/usage/coste, sesiones, MCP/subagentes, cancelación/compacción y aceptación con proveedor. D107–D114.
 
 - [x] F15 laboratorio: registro de roles/modelos por host, DAG con dependencias preexistentes y revisión de fan-in, scope/parent exactos, presupuesto de tokens reservado, límites de concurrencia y deadline, permisos por subconjunto, resultado referencial revisable, cancelación y pérdida de worker; memoria por scope con TTL, edición/borrado y consentimiento semántico. 15 tests escritos, no ejecutados.
@@ -213,6 +214,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 - [ ] F13 laboratorio: ejecutar Rust fmt/clippy/tests/build, verificar clasificación, correlación, límites y lifecycle. Fixture independiente sólo verifica estructura sintética; no demuestra interoperabilidad, redacción efectiva, aislamiento, login, cancelación ni seguridad. Fijar versión y validar los casos de orden concurrente antes de integrar.
 
+- [ ] F14 CLI laboratorio: compilar y ejecutar claude_manual; host PTY/OS, autorización, verificación de facturación y pruebas de cuenta real pendientes.
 - [ ] F14 laboratorio: compilar y ejecutar tests, comprobar orden, permisos y lifecycle. Sin SDK, Node, sidecar, autenticación, cuenta, decoder, callbacks efectivos ni evidencia de seguridad. Validar casos concurrentes y startup/EOF antes de integrar.
 
 - [ ] F15 laboratorio: compilar y ejecutar tests, validar carreras y consumo efectivo, identidad/worker, release real, aislamiento, revisión y pruebas de memoria/retención. Sin ejecución local/remota ni medición.
@@ -286,3 +288,109 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 25. `cargo test --locked -p ai-performance --test experiments`; `python scripts/validation/f24_experiment_contract.py`; seguir `docs/experiments-lab.md`. No integrar F24 hasta sus gates.
 26. F25: `python -B scripts/validation/f25_preflight_contract.py` y `python -B scripts/release_preflight.py` (1 esperado, 2 error de diagnóstico). Seguir `docs/security/RELEASE_AUDIT.md`. Volver a los primeros gates abiertos F00/F00a/F00b y lockfile/build, luego F01/F04/F05. No iniciar release estable.
+
+
+- [x] F14 supervisor host-side: admisión revisada, aislamiento exigido, stop sin replay, polling y conciliación de árbol/terminal escritos. 7 tests adicionales sin ejecutar.
+- [ ] F14 backend físico: terminal no capturada, containment Windows/Linux, configuración efectiva de login y facturación, journal durable y daemon/UI. PR #8 pendiente de reconciliación.
+
+
+- [x] F14 preflight físico: hash streaming, rutas y perfiles, allowlist de entorno sin secretos y reserva local con lock/marker; 8 tests escritos.
+- [ ] F14 preflight: validar ACL/TOCTOU/identidad OS, lockfile, durabilidad Windows, conectar Journal al supervisor y backend PTY/containment; prueba oficial de login/entitlement/gasto.
+
+
+- [x] F14 supervisor durable y PreparedHost: reserva previa a efecto, recovery sin replay, comprobación marker y composición preflight/Platform; 8 tests escritos.
+- [ ] F14 backend físico: fuente durable de Review, aislamiento de credenciales/terminal OS, containment, integración daemon/UI, autorización y gasto, optimización de hash, validación Windows/Linux.
+
+
+- [x] F14 Journal v2: revisión histórica completa y recover_saved sin reconstrucción externa; v1 compatible con revisión externa. 5 pruebas escritas.
+- [ ] F14 identidad durable del proceso/árbol, backend OS, ACL/retención de metadata privada, seguridad de recuperación y validación.
+
+
+- [x] F14 recibos de proceso: identidad de spawn, stop intent/ACK, salida directa y recuperación correlacionada; 6 tests escritos.
+- [ ] F14 identidad OS/boot y árbol físico, terminal no capturada, seguridad ACL/TOCTOU/durabilidad Windows, validación, daemon/UI y autorización/gasto.
+
+
+- [x] F14 observación física Linux: PID/start ticks/boot/ns, executable dev/inode, cgroup v2 populated; sin efectos de proceso.
+- [ ] F14 backend físico Linux/Windows: integrar handles/containment y terminal sin captura, reconciliación OS independiente, autorización/gasto, daemon/UI.
+
+
+- [x] F14 Windows read-only identity (opt-in WinSafe 0.0.24) and ObservedHost physical observation gate; 4 new test functions written.
+- [ ] F14 Windows Job Object/native terminal, Linux containment, handles, optional dependency audit/lockfile/MSRV/build, real account isolation and billing, daemon/UI.
+
+
+- [x] F14 Windows Job Object lab: suspended fixture, assign-before-resume, owned handles, member count, kill-on-close and stop; 3 native test cases plus ignored fixture written.
+- [ ] F14 Windows product custody: atomic JOB_LIST or verified custodian, retained job termination/query, pre-resume persistent receipt, terminal/account security, dependency review and native build; no real CLI start yet.
+
+
+- [x] F14 Windows atomic creation lab: JOB_LIST via windows-spawn opt-in, durable spawn/resume intent/ACK, retained job termination. 6 active tests + ignored fixture written.
+- [ ] F14 native build/crash/nested job verification, dependency audit/lockfile, retained tree membership/terminal release, production two-stage Platform and credential/billing gates, daemon/UI.
+
+
+- [x] F14 two-stage durable supervisor: suspended identity, opt-in mode, resume intent/ACK, exact Preview, clock and drift, host decorators; 8 tests written.
+- [ ] F14 real Platform binding to native Job/PTY and credential isolation, independent release, daemon/UI, authorization/billing, dependency audit and native validation.
+
+
+- [x] F14 Windows native fixture Platform connected to staged supervisor + PreparedHost + ObservedHost; physical effects separate from journal receipts; 3 tests written.
+- [ ] F14 real native terminal/CLI Platform, job accounting and independent release, restart recovery, credential/entitlement, daemon/UI and native validation.
+
+
+- [x] F14 strict human terminal control boundary: sealed surface, post-resume grant, expiry, revoke-before-stop, terminal absence proof; 6 tests written.
+- [ ] F14 real native terminal/renderer and enforcement, credential/OS isolation, job accounting, authorization/billing, daemon/UI, native build and dependency audit; coordinate with F05 rather than use raw replay.
+
+
+- [x] F14 ephemeral terminal data plane: bounded live I/O, human sequence/grant, no replay, deadline/close/drain; 10 tests written.
+- [ ] F14 audited safe ConPTY owner compatible with JOB_LIST suspended creation, native transport/renderer/enforcement, independent release and product authorization; no physical terminal yet.
+
+
+### F14 configuración — desarrollo
+
+- [x] Inventario local, clasificación y revisión exacta de fuentes; preflight opcional.
+- [ ] Observador nativo efectivo autorizado, integración real MCP/hooks y daemon/UI.
+
+### F14 configuración — validación
+
+- [ ] Nueve pruebas escritas, no ejecutadas; comprobar ACL/TOCTOU, configuración efectiva y facturación.
+
+
+### F14 capacidades — desarrollo
+
+- [x] Catálogo A2 de 16 capacidades con evidencia, expiración e invalidación, sin automatización.
+- [ ] Descubrimiento nativo autorizado, integración daemon/UI, dispatcher obligatorio y F12/F07/F10b.
+
+### F14 capacidades — validación
+
+- [ ] Seis pruebas escritas, no ejecutadas; validar soporte por release y cuenta real autorizada.
+
+
+### F14 autorización/dispatcher — desarrollo
+
+- [x] Pin de cuenta/login/entitlement, adaptador Authority, AuthorizedHost y dispatcher estricto con config review obligatoria.
+- [ ] Fuente nativa autenticada y broker F12a, daemon/UI y backend físico.
+
+### F14 autorización/dispatcher — validación
+
+- [ ] Dieciocho pruebas de autorización/dispatcher/catálogo escritas, no ejecutadas; login, coste, aislamiento y revocación real pendientes.
+
+F14: replay acotado del dispatcher, revocación durante creación suspendida y catálogo invalidado de forma irreversible por worker; diez pruebas adicionales escritas, no ejecutadas.
+
+
+### F14 control de sesiones — desarrollo
+
+- [x] Control de sesiones local, propietario/conexión, clave por epoch, secuencia, desconexión, caducidad y estados redacted.
+- [ ] IPC autenticado y registro en daemon, integración de broker/terminal y cliente nativo.
+
+### F14 control de sesiones — validación
+
+- [ ] Siete pruebas escritas, no ejecutadas; validar aislamiento, limpieza y reloj real.
+
+
+### F14 IPC específico — desarrollo
+
+- [x] Payload versionado local, secuencia estricta, autorización de servidor, estados redacted, desconexión.
+- [ ] Integrar transporte autenticado real ai-ipc/daemon, Authority/broker y terminal.
+
+### F14 IPC específico — validación
+
+- [ ] Siete pruebas escritas, no ejecutadas; validar transporte local y ciclo de vida real.
+
+F14 IPC: three more tests written for account/epoch grant binding, status expiry and cross-worker rejection; ten total in this phase, not executed.

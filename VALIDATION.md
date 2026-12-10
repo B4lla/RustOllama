@@ -10,3 +10,91 @@
 | Entrega | Git local, diff, manifiesto SHA-256 |
 
 La evidencia histórica de 0.0.50 se conserva en `docs/evidence/f01-maintenance-windows/validation-0.0.50.md`; no certifica el estado actual. No hay Cargo.lock vigente; toolchain y resolución pendientes. Ver `docs/evidence/f01-maintenance-windows/closure.md` y ADR-053. No se declara ninguna fase cerrada. Sin nuevas dependencias externas.
+
+### F14 CLI humano
+
+12 pruebas de contrato `cargo test --locked -p ai-provider-gateway --test claude_manual` escritas, no ejecutadas. Sin cuenta real, CLI, PTY o evidencia de liberación física. Ver `docs/evidence/f14-claude-manual/closure.md`.
+
+
+### F14 supervisor humano
+
+7 pruebas adicionales escritas (19 acumuladas), no ejecutadas. Sin backend nativo ni cuenta. Ver docs/evidence/f14-claude-supervisor/closure.md.
+
+
+### F14 preflight físico
+
+8 pruebas escritas (27 acumuladas), no ejecutadas; una Unix-only. Sin spawn o login, lockfile pendiente. Ver docs/evidence/f14-claude-native-preflight/closure.md.
+
+
+### F14 supervisor durable
+
+8 pruebas nuevas escritas (35 acumuladas), no ejecutadas. Sin backend físico ni proveedor. Ver docs/evidence/f14-claude-durable-supervisor/closure.md.
+
+
+### F14 registro v2
+
+5 pruebas adicionales escritas (40 acumuladas), no ejecutadas. Sin backend físico. Ver docs/evidence/f14-claude-review-recovery/closure.md.
+
+
+### F14 recibos persistentes
+
+6 pruebas nuevas escritas (46 acumuladas), no ejecutadas. Sin backend físico. Ver docs/evidence/f14-claude-process-receipts/closure.md.
+
+
+### F14 identidad física Linux
+
+7 pruebas nuevas activas Linux, 2 en no-Linux, no ejecutadas. Sin spawn o release físico. Ver docs/evidence/f14-claude-os-identity/closure.md.
+
+
+### F14 Windows observation
+
+4 new test functions written, not run; 58 cumulative across platform variants. Windows feature and third-party dependency unvalidated. Ver docs/evidence/f14-claude-windows-observation/closure.md.
+
+
+### F14 Windows Job lab
+
+3 native test cases and 1 ignored fixture written, not run. 62 test functions cumulative including variants and fixture. No production backend; dependency audit/build pending. Ver docs/evidence/f14-claude-windows-job/closure.md.
+
+
+### F14 Windows atomic lab
+
+6 new active tests + ignored fixture written, not run; 69 total functions incl. platform variants/fixtures. No real provider launch. Ver docs/evidence/f14-claude-windows-atomic/closure.md.
+
+
+### F14 two-stage supervisor
+
+8 additional tests written (77 total incl. platform variants/fixtures), not executed. No production Platform. Ver docs/evidence/f14-claude-staged-supervisor/closure.md.
+
+
+### F14 native staged fixture bridge
+
+3 additional Windows opt-in tests written, not run; 80 cumulative functions including variants/ignored fixtures. No production provider backend. Ver docs/evidence/f14-claude-native-supervisor-bridge/closure.md.
+
+
+### F14 human terminal boundary
+
+6 new tests written (86 cumulative incl. platform variants/fixtures), not executed. No physical PTY or production terminal enforcement. Ver docs/evidence/f14-claude-human-terminal-boundary/closure.md.
+
+
+### F14 live surface
+
+10 new tests written (96 cumulative including platform variants/fixtures), not executed. No ConPTY or CLI execution. Ver docs/evidence/f14-claude-live-surface/closure.md.
+
+
+F14 configuration review inventory and optional preflight written; no real discovery, config mutation or provider invocation. See docs/evidence/f14-claude-config-review/closure.md. Nine tests written, not run.
+
+
+F14 A2 capability catalogue written: native human support vs unknown/unsupported/blocked, no automation or measured telemetry. Six tests written, not run. See docs/evidence/f14-claude-capability-policy/closure.md.
+
+
+F14 account authorization pin and strict route dispatcher written; no actual authority, physical terminal, provider calls or product router. Eight account tests written, not run. See docs/evidence/f14-claude-authorization-dispatch/closure.md.
+
+F14: replay acotado del dispatcher, revocación durante creación suspendida y catálogo invalidado de forma irreversible por worker; diez pruebas adicionales escritas, no ejecutadas.
+
+
+F14 daemon-worker session control written; seven additional tests not run. No IPC/daemon registration or real terminal. See docs/evidence/f14-claude-daemon-session-control/closure.md.
+
+
+F14 versioned Claude-specific IPC payload adapter written; seven mock tests not executed. No authenticated listener or daemon registration. See docs/evidence/f14-claude-ipc-wire/closure.md.
+
+F14 IPC: three more tests written for account/epoch grant binding, status expiry and cross-worker rejection; ten total in this phase, not executed.

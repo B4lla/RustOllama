@@ -184,3 +184,6 @@ impl Query {
         self.pending = None;
     }
 }
+
+/// Human-operated official CLI handoff; no SDK or provider automation.
+pub mod manual;
