@@ -503,3 +503,116 @@ fn driver_confirmed_no_effect_and_wrong_receipt_are_distinct() -> Result<(),Stri
     assert!(driver.raw().is_empty());
     Ok(())
 }
+
+use ai_performance::experiments::campaign::codec as cod;
+struct Authority(bool);
+impl cod::Authority for Authority {
+    fn authorize(&mut self,_:Digest,_:Digest,_:Digest,_:&col::Bundle,_:&[col::Raw])->bool{self.0}
+}
+#[test]
+fn canonical_evidence_checks_bytes_scope_and_authority()->Result<(),String>{
+    let m=manifest(Goal::Speed);let (run,raw)=completed(m)?;
+    let (b,bytes)=cod::seal_bundle(bundle(m),&raw).map_err(|e|format!("{e:?}"))?;
+    let mut verifier=cod::CasVerifier::new(m.key.scope,b.evidence,d(98),bytes.clone(),Authority(true))
+        .map_err(|e|format!("{e:?}"))?;
+    let collected=col::collect(&run,b,&raw,collection_policy(),&mut verifier,100)
+        .map_err(|e|format!("{e:?}"))?;
+    assert_eq!(collected.candidate().candidate.generated_tokens,50);
+    let mut changed=raw.clone();changed[0].quality_evidence=d(99);
+    assert!(matches!(col::collect(&run,b,&changed,collection_policy(),&mut verifier,100),
+        Err(col::Error::Unauthenticated)));
+    assert!(matches!(cod::CasVerifier::new(d(99),b.evidence,d(98),bytes.clone(),Authority(true)),
+        Err(cod::Error::Scope)));
+    let mut verifier=cod::CasVerifier::new(m.key.scope,b.evidence,d(98),bytes,Authority(false))
+        .map_err(|e|format!("{e:?}"))?;
+    assert!(matches!(col::collect(&run,b,&raw,collection_policy(),&mut verifier,100),
+        Err(col::Error::Unauthenticated)));
+    Ok(())
+}
+#[test]
+fn canonical_journal_rejects_noncanonical_and_wrong_scope()->Result<(),String>{
+    let m=manifest(Goal::Speed);
+    let event=r::Event{version:r::JOURNAL_VERSION,revision:1,action:r::Action::Register{
+        attempt:d(60),decision:r::Decision::Discarded{manifest:m,evidence:d(23),reason:r::DiscardReason::Quality}}};
+    let bytes=cod::encode_event(m.key.scope,event).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(cod::decode_event(m.key.scope,&bytes,cod::hash(&bytes)),Ok(event));
+    assert_eq!(cod::decode_event(d(99),&bytes,cod::hash(&bytes)),Err(cod::Error::Scope));
+    assert_eq!(cod::decode_event(m.key.scope,&bytes,d(99)),Err(cod::Error::Integrity));
+    let mut changed=bytes;changed.push(b' ');
+    assert_eq!(cod::decode_event(m.key.scope,&changed,cod::hash(&changed)),Err(cod::Error::NonCanonical));
+    Ok(())
+}
+#[test]
+fn persisted_settings_restore_off_and_keep_revision()->Result<(),String>{
+    let m=manifest(Goal::Speed);let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+    let doc=cod::SettingsDocument::from_settings(m.key.scope,&s,&c).map_err(|e|format!("{e:?}"))?;
+    let bytes=cod::encode_settings(&doc).map_err(|e|format!("{e:?}"))?;
+    let decoded=cod::decode_settings(m.key.scope,&bytes,cod::hash(&bytes)).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(doc,decoded);
+    let restored=decoded.restore_disabled().map_err(|e|format!("{e:?}"))?;
+    assert_eq!(restored.effective(m.key,&c,100,20),i::Mode::Off);
+    assert_eq!(restored.revision(),s.revision());
+    Ok(())
+}
+#[test]
+fn catalog_snapshot_preserves_exact_support_and_scope()->Result<(),String>{
+    let m=manifest(Goal::Speed);let c=catalog(m)?;
+    let doc=cod::CatalogDocument::from_catalog(m.key.scope,&c).map_err(|e|format!("{e:?}"))?;
+    let bytes=cod::encode_catalog(&doc).map_err(|e|format!("{e:?}"))?;
+    assert_eq!(cod::decode_catalog(m.key.scope,&bytes,cod::hash(&bytes)),Ok(doc.clone()));
+    assert_eq!(cod::decode_catalog(d(99),&bytes,cod::hash(&bytes)),Err(cod::Error::Scope));
+    assert_eq!(doc.inspection_catalog().map_err(|e|format!("{e:?}"))?.capability(m.key),Some(support(m)));
+    Ok(())
+}
+#[cfg(feature="sqlite-experiments")]
+mod sqlite_tests {
+    use super::*;
+    use ai_performance::experiments::campaign::sqlite as db;
+    async fn pool()->Result<sqlx::SqlitePool,String>{
+        let p=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.map_err(|e|e.to_string())?;
+        sqlx::raw_sql(include_str!("fixtures/f24_schema.sql")).execute(&p).await.map_err(|e|e.to_string())?;
+        Ok(p)
+    }
+    #[tokio::test]
+    async fn durable_journal_reopens_and_quarantines()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);
+        let mut j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        j.register_speed(d(60),speed(m).map_err(|e|format!("{e:?}"))?).await.map_err(|e|format!("{e:?}"))?;
+        j.admit(review(m,60,61),m,support(m),d(62),true,100).await.map_err(|e|format!("{e:?}"))?;
+        drop(j);
+        let mut j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(j.entries().map_err(|e|format!("{e:?}"))?[0].state,State::Unknown);
+        j.rollback(d(60),m.stable_config,d(63),true).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(j.entries().map_err(|e|format!("{e:?}"))?[0].state,State::RolledBack);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn sqlite_conflict_poison_and_scope_isolation()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);
+        let mut a=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        a.discard(d(60),m,d(23),r::DiscardReason::Quality).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(b.discard(d(61),m,d(24),r::DiscardReason::Other).await,Err(db::Error::Conflict));
+        assert_eq!(b.entries(),Err(db::Error::ReloadRequired));
+        let other=db::Journal::open(p.clone(),d(99)).await.map_err(|e|format!("{e:?}"))?;
+        assert!(other.entries().map_err(|e|format!("{e:?}"))?.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn sqlite_detects_tampered_payload_and_settings_cas()->Result<(),String>{
+        let p=pool().await?;let m=manifest(Goal::Speed);let c=catalog(m)?;
+        let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let doc=cod::SettingsDocument::from_settings(m.key.scope,&s,&c).map_err(|e|format!("{e:?}"))?;
+        db::save_settings(&p,m.key.scope,0,&doc).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(db::save_settings(&p,m.key.scope,0,&doc).await,Err(db::Error::Conflict));
+        let (_,restored)=db::load_settings(&p,m.key.scope).await.map_err(|e|format!("{e:?}"))?.ok_or("missing")?;
+        assert_eq!(restored.effective(m.key,&c,100,20),i::Mode::Off);
+        let mut j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        j.discard(d(60),m,d(23),r::DiscardReason::Other).await.map_err(|e|format!("{e:?}"))?;
+        drop(j);
+        sqlx::query("UPDATE f24_journal_events SET digest=zeroblob(32)").execute(&p).await.map_err(|e|e.to_string())?;
+        assert!(matches!(db::Journal::open(p,m.key.scope).await,Err(db::Error::Codec(cod::Error::Integrity))));
+        Ok(())
+    }
+}

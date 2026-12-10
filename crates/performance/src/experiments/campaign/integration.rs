@@ -49,6 +49,7 @@ impl Catalog {
         *self = next;
         Ok(())
     }
+    pub(super) fn snapshot(&self) -> &[Capability] { &self.entries }
     pub fn capability(&self, key: Key) -> Option<Capability> {
         self.entries.iter().find(|e| e.key == key).copied()
     }
@@ -66,11 +67,11 @@ impl Catalog {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode { Off, TrialOnly, ReviewedUse }
 /// Settings do not authorize execution. An exact reviewed update is required;
 /// both topology and catalog revision are pinned. Empty catalog is default off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Setting {
     pub key: Key,
     pub mode: Mode,
@@ -84,6 +85,11 @@ pub struct Settings {
     entries: Vec<Setting>,
 }
 impl Settings {
+    pub(super) fn snapshot(&self) -> &[Setting] { &self.entries }
+    pub(super) fn restore_disabled(revision: u64, mut entries: Vec<Setting>) -> Self {
+        for entry in &mut entries { entry.mode = Mode::Off; }
+        Self { revision, entries }
+    }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn update(&mut self, expected: u64, setting: Setting, catalog: &Catalog,
         now: u64, max_age: u64) -> Result<(), Error> {

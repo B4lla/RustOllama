@@ -1,7 +1,7 @@
 //! F24 isolated experimental evidence. No inference, routing, cache or activation.
 use crate::transport::{self, Decision, Digest, Policy, Trial};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Workload {
     SingleGeneration,
     ConcurrentGenerations,
@@ -10,7 +10,7 @@ pub enum Workload {
 
 /// Each variant describes one experiment, not a combination of untested changes.
 /// Digests refer to evidence supplied and authenticated by a future host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Strategy {
     Layer,
     Pipeline { microbatches: u32, rpc_gate_failed: Digest },
@@ -66,7 +66,7 @@ pub enum Outcome {
     EligibleForReview(Comparison),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ratio {
     pub numerator: u64,
     pub denominator: u64,
@@ -79,7 +79,7 @@ pub struct ExperimentPolicy {
     pub require_kv_transfer_gain: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Comparison {
     pub strategy: Strategy,
     pub baseline_total_bytes_per_token: Ratio,

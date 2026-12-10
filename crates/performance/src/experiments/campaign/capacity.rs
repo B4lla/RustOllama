@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 pub const MAX_DOMAINS: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Limit {
     pub domain: Digest,
     pub bytes: u64,
@@ -49,7 +49,7 @@ pub struct Run {
     pub ttft_p95_micros: u64,
     pub energy_millijoules: Option<u64>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     pub repeats: usize,
     pub missing_local_bytes: u64,

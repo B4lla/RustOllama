@@ -18,7 +18,7 @@ pub enum Error {
 
 /// Every phase is independently attributed. Counter scope, quality corpus and
 /// observed placement are pinned by the authenticated bundle and methodology.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Raw {
     pub receipt: runner::Receipt,
     pub actual_variant: Digest,
@@ -40,7 +40,7 @@ pub struct Raw {
     pub strategy: Option<Strategy>,
     pub strategy_evidence: Option<Digest>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Bundle {
     pub campaign: Digest,
     pub manifest: Manifest,

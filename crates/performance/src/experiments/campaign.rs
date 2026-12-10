@@ -10,7 +10,7 @@ pub const MAX_REPEATS: usize = 128;
 
 fn present(d: Digest) -> bool { d != [0; 32] }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Layer, Pipeline, Tensor, DataParallel, HybridPlacement, PrefillDecode,
     DistributedKv, Speculative, Moe,
@@ -33,7 +33,7 @@ impl From<Strategy> for Kind {
 
 /// Digests are exact identities, not labels or advertised capabilities.
 /// Scope binds project/workspace and authorized experiment owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Key {
     pub scope: Digest,
     pub kind: Kind,
@@ -54,9 +54,9 @@ impl Key {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Support { Unknown, Unsupported, UpstreamOnly, Physical }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Capability {
     pub key: Key,
     pub support: Support,
@@ -65,15 +65,15 @@ pub struct Capability {
     pub observed_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Temperature { Cold, Warm }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Goal { Speed, Capacity }
 
 /// The host resolves these evidence IDs to exact authenticated manifests.
 /// F23a failure is required only for a custom stage executor, not upstream
 /// pipeline functionality (the existing F24 evaluator has its own RPC gate).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
     pub key: Key,
     pub scenario: Digest,
@@ -183,7 +183,7 @@ fn validate_sample(s: Sample, b: Budget, now: u64, seen: &mut BTreeSet<Digest>)
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     pub repeats: usize,
     /// Median elapsed: upper middle for even counts, documented conservative statistic.
@@ -321,7 +321,7 @@ pub fn assess(
 /// approval are host responsibilities. No method starts or stops a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State { AwaitingReview, Admitted, Stopping, RolledBack, Rejected, Unknown }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Review {
     pub manifest: Manifest,
     pub evidence: Digest,
@@ -404,3 +404,9 @@ pub mod runner;
 pub mod collector;
 /// Runtime-neutral single-step adapter lifecycle.
 pub mod adapter;
+
+/// Canonical scoped evidence, event and settings documents.
+pub mod codec;
+/// Optional adapter over the existing SQLite pool (central migration required).
+#[cfg(feature = "sqlite-experiments")]
+pub mod sqlite;

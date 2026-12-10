@@ -8,9 +8,9 @@ pub const JOURNAL_VERSION: u16 = 1;
 pub const MAX_EVENTS: usize = 4096;
 pub const MAX_ATTEMPTS: usize = 512;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DiscardReason { Incompatible, Quality, Stability, Performance, Capacity, Security, Superseded, Other }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     pub manifest: Manifest,
     pub support: Capability,
@@ -18,14 +18,14 @@ pub struct Binding {
     pub assessed_at: u64,
     pub valid_until: u64,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Decision {
     Speed { binding: Binding, report: super::Report },
     Capacity { binding: Binding, report: capacity::Report },
     Discarded { manifest: Manifest, evidence: Digest, reason: DiscardReason },
 }
 impl Decision {
-    fn manifest(self) -> Manifest {
+    pub(super) fn manifest(self) -> Manifest {
         match self {
             Self::Speed { binding, .. } | Self::Capacity { binding, .. } => binding.manifest,
             Self::Discarded { manifest, .. } => manifest,
@@ -58,7 +58,7 @@ fn valid_binding(b: Binding) -> bool {
         && b.support.observed_at <= b.assessed_at
         && super::capability(b.manifest.key, b.support, b.assessed_at, u64::MAX).is_ok()
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Register { attempt: Digest, decision: Decision },
     Admit { review: Review, scheduler_receipt: Digest, at: u64 },
@@ -67,7 +67,7 @@ pub enum Action {
     Lost { attempt: Digest },
     Rollback { attempt: Digest, stable_config: Digest, cleanup: Digest },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub version: u16,
     pub revision: u64,
@@ -288,5 +288,7 @@ impl<S: Store> Registry<S> {
         if !cleanup_confirmed { return Err(Error::Invalid); }
         self.commit(Action::Rollback { attempt, stable_config, cleanup })
     }
+    #[cfg(feature = "sqlite-experiments")]
+    pub(super) fn store_mut(&mut self) -> &mut S { &mut self.store }
     pub fn into_store(self) -> S { self.store }
 }

@@ -72,3 +72,16 @@ cargo test --locked -p ai-performance --test experiment_campaign_registry
 `campaign::adapter` ofrece driver de un paso sobre Adapter start/poll/request_stop con correlación de ticket, reserva y paso. Un fallo sin efecto termina; un arranque/poll incierto no se reintenta, conserva cuarentena hasta recibo de limpieza externo. No realiza procesos, transporte, reservas físicas ni autenticación por sí mismo; no añade flags de llama.cpp ni presume soporte de modelos. Los fixtures sólo ejercitan el contrato.
 
 8 pruebas Rust nuevas escritas en experiment_campaign_registry, sin ejecutar. No se modifican adaptadores F21–F23, migraciones ni dependencias. El host debe suministrar reloj monotónico para control, verificar evidencia y obtener reserva física antes de start; un resultado elegible sigue siendo sólo revisión.
+
+## Persistencia y evidencia canónica
+
+`campaign::codec` define JSON canónico v1 por tipo y scope, límites antes de decodificar, reserialización exacta y SHA-256. El bundle se sella con evidence cero para evitar autociclo; su digest externo identifica el blob CAS. CasVerifier comprueba bytes, scope, digest y correspondencia exacta con las métricas y exige Authority para autenticar procedencia y referencias. El hash por sí solo no autentica nodos. PR #1 proporciona import/read CAS scoped de Artifact; el daemon debe obtener esos bytes por autorización y resolver Authority, no aceptar un bool del runtime. Snapshots de catálogo/settings son auditables; al restaurar settings se mantienen las revisiones y se fuerzan flags Off hasta revisión del boot actual.
+
+`campaign::sqlite` (feature sqlite-experiments) usa el pool SQLite existente; no crea otra DB ni migra. Staging privado: proyección, transacción CAS y append atómicos; sólo después del commit se devuelve una admisión. Conflicto/commit incierto/cancelación invalidan la proyección; reapertura persiste cuarentena Unknown antes de exponerla. Settings usan CAS por scope y restore Off. El adaptador necesita el lease global del daemon y un scope autorizado, no es frontera de autenticación ni reemplaza las reservas físicas F21. Todavía no está conectado al Scheduler síncrono: el daemon deberá usar la versión async con la reserva física previa y gestionar errores ambiguos. El fixture `crates/performance/tests/fixtures/f24_schema.sql` es candidato SQL, **no migración instalada**; PR #1 asigna numeración, vínculos owner/scope, inventario/backup y auditoría. Sin paquetes de terceros nuevos: serde/serde_json/sha2/sqlx/tokio ya están fijados en el workspace, ahora son dependencias de este crate (SQLx opcional).
+
+7 pruebas nuevas escritas: 4 codec/snapshots y 3 SQLite opcionales. No ejecutadas; las SQLite son in-memory, no certifican durabilidad ante corte físico.
+
+```sh
+cargo test --locked -p ai-performance --test experiment_campaign_registry
+cargo test --locked -p ai-performance --features sqlite-experiments --test experiment_campaign_registry
+```

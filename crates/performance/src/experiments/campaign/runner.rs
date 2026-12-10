@@ -5,7 +5,7 @@ use super::integration::{Catalog, Settings, Mode};
 use crate::transport::Digest;
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase { WarmupBaseline, WarmupCandidate, Baseline(u16), Candidate(u16), Soak }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spec {
@@ -22,7 +22,7 @@ pub struct Review {
     pub spec: Spec,
     pub approval: Digest,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Step {
     pub campaign: Digest,
     pub sequence: u32,
@@ -31,7 +31,7 @@ pub struct Step {
     pub work: Digest,
     pub temperature: Temperature,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
     pub step: Step,
     pub trace: Digest,
