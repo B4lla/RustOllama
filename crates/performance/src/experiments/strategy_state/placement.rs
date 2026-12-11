@@ -133,8 +133,8 @@ impl Placement {
     pub(crate) fn binding(&self) -> Binding { self.binding }
 
     /// Preview only the exact durable reservation for signing by the host.
-    /// The topology digest remains separately authenticated by Authority;
-    /// the backend digest binds the boot, exact pools, job and revisions.
+    /// The backend v2 digest also binds the authenticated topology and its
+    /// effective lifetime, in addition to boot, pools, job and revisions.
     #[cfg(feature = "sqlite-experiments")]
     pub fn durable_plan(&self, boot: Digest) -> Result<crate::experiments::campaign::backend::Plan, Error> {
         if !present(boot) { return Err(Error::Invalid); }
@@ -142,13 +142,14 @@ impl Placement {
         let p = crate::experiments::campaign::backend::Plan {
             attempt: r.attempt, boot, pool_snapshot: r.pool_snapshot, job: r.job,
             catalog_revision: r.catalog_revision, settings_revision: r.settings_revision,
-            expires_at: r.expires_at, demands: self.reservation.demands.clone(),
+            expires_at: self.valid_until, demands: self.reservation.demands.clone(),
+            topology: Some(self.binding.plan_digest),
         };
         p.digest().map_err(|_| Error::Invalid)?;
         Ok(p)
     }
-    pub fn into_reservation(self, now: u64, authority: &mut impl Authority)
-        -> Result<ReservationPlan, Error>
+    pub(crate) fn revalidate(&self, now:u64, authority:&mut impl Authority)
+        -> Result<&ReservationPlan,Error>
     {
         if now < self.prepared_at || now >= self.valid_until {
             return Err(Error::WrongState);
@@ -157,6 +158,10 @@ impl Placement {
             &self.topology, &self.reservation) {
             return Err(Error::Unconfirmed);
         }
+        Ok(&self.reservation)
+    }
+    pub fn into_reservation(self, now:u64, authority:&mut impl Authority)->Result<ReservationPlan,Error>{
+        self.revalidate(now,authority)?;
         Ok(self.reservation)
     }
 }

@@ -22,6 +22,8 @@ pub struct Plan {
     pub settings_revision: u64,
     pub expires_at: u64,
     pub demands: Vec<planning::Demand>,
+    /// Exact reviewed hybrid/tensor topology; None preserves legacy v1 digest.
+    pub topology: Option<Digest>,
 }
 impl Plan {
     /// Canonical, versioned fixed-width encoding. One demand per physical pool;
@@ -35,7 +37,14 @@ impl Plan {
         let mut demands=self.demands.clone();
         demands.sort_unstable_by_key(|d|d.pool);
         let mut seen=BTreeSet::new();
-        let mut bytes=b"rustollama/f24/reservation/v1\0".to_vec();
+        let mut bytes=match self.topology {
+            None=>b"rustollama/f24/reservation/v1\0".to_vec(),
+            Some(t) if super::present(t)=>{
+                let mut v=b"rustollama/f24/reservation/v2\0".to_vec();
+                v.extend_from_slice(&t);v
+            }
+            Some(_)=>return Err(Error::Invalid),
+        };
         for d in [self.attempt,self.boot,self.pool_snapshot] {bytes.extend_from_slice(&d);}
         for n in [self.job,self.catalog_revision,self.settings_revision,self.expires_at,demands.len() as u64] {
             bytes.extend_from_slice(&n.to_le_bytes());
@@ -106,13 +115,14 @@ pub struct Coordinator {
     boot: Digest,
     pool_snapshot: Digest,
     held: BTreeMap<Digest,Held>,
+    placements: BTreeMap<Digest,placement::Placement>,
     uncertain: bool,
 }
 impl Coordinator {
     pub fn new(journal: sqlite::Journal, boot: Digest, pool_snapshot: Digest) -> Result<Self,Error>{
         if !super::present(boot)||!super::present(pool_snapshot){return Err(Error::Invalid);}
         journal.entries().map_err(Error::Journal)?;
-        Ok(Self{journal,boot,pool_snapshot,held:BTreeMap::new(),uncertain:false})
+        Ok(Self{journal,boot,pool_snapshot,held:BTreeMap::new(),placements:BTreeMap::new(),uncertain:false})
     }
     pub fn entries(&self)->Result<&[registry::Entry],Error>{
         if self.uncertain{return Err(Error::RecoveryRequired);}
@@ -141,7 +151,7 @@ impl Coordinator {
         ->Result<registry::Admission,Error>{
         // Hybrid/tensor require a consumed, independently authenticated
         // topology. A raw memory-only Plan is insufficient for either.
-        if matches!(current.key.kind, super::Kind::HybridPlacement | super::Kind::Tensor) {
+        if plan.topology.is_some()||matches!(current.key.kind, super::Kind::HybridPlacement | super::Kind::Tensor) {
             return Err(Error::Unauthorized);
         }
         self.admit_inner(ledger,catalog,settings,current,auth,plan,authority,now,max_age).await
@@ -167,15 +177,19 @@ impl Coordinator {
         {
             return Err(Error::Drift);
         }
-        let reservation = placement.into_reservation(now, placement_authority).map_err(Error::Placement)?;
+        let reservation = placement.revalidate(now, placement_authority).map_err(Error::Placement)?;
         if reservation.review.scheduler_receipt != auth.receipt
             || reservation.review.attempt != auth.review.attempt
             || reservation.review.key != current.key
+            || plan.topology!=Some(binding.plan_digest)
+            || reservation.review.plan!=binding.plan_digest
             || reservation.demands != plan.demands
         {
             return Err(Error::Drift);
         }
-        self.admit_inner(ledger,catalog,settings,current,auth,&plan,authority,now,max_age).await
+        let admission=self.admit_inner(ledger,catalog,settings,current,auth,&plan,authority,now,max_age).await?;
+        self.placements.insert(plan.attempt,placement);
+        Ok(admission)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -231,6 +245,33 @@ impl Coordinator {
     pub async fn prepare_launch(&mut self,permit:registry::Admission,launch:Digest,
         current:Manifest,catalog:&Catalog,settings:&Settings,authority:&mut impl Authority,
         supervisor:&mut impl LaunchAuthority,now:u64,max_age:u64)->Result<LaunchPermit,Error>{
+        if self.placements.contains_key(&permit.attempt())||matches!(current.key.kind,
+            super::Kind::HybridPlacement|super::Kind::Tensor){return Err(Error::Unauthorized);}
+        self.prepare_launch_inner(permit,launch,current,catalog,settings,authority,supervisor,now,max_age).await
+    }
+    /// A topology-aware launch must reauthenticate the same retained plan.
+    /// No generic launch bypass and no reconstruction from a durable hash alone.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_placement_launch(&mut self,permit:registry::Admission,launch:Digest,
+        current:Manifest,catalog:&Catalog,settings:&Settings,authority:&mut impl Authority,
+        placement_authority:&mut impl placement::Authority,supervisor:&mut impl LaunchAuthority,
+        now:u64,max_age:u64)->Result<LaunchPermit,Error>{
+        if self.uncertain||self.unresolved()?{return Err(Error::RecoveryRequired);}
+        let id=permit.attempt();
+        let reviewed=self.placements.get(&id).ok_or(Error::Unauthorized)?;
+        let held=self.held.get(&id).ok_or(Error::Missing)?;
+        let plan=reviewed.durable_plan(self.boot).map_err(Error::Placement)?;
+        if reviewed.binding().key!=current.key||plan.digest()?!=held.reservation.plan
+            ||!matches!(current.key.kind,super::Kind::HybridPlacement|super::Kind::Tensor){
+            return Err(Error::Drift);
+        }
+        reviewed.revalidate(now,placement_authority).map_err(Error::Placement)?;
+        self.prepare_launch_inner(permit,launch,current,catalog,settings,authority,supervisor,now,max_age).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_launch_inner(&mut self,permit:registry::Admission,launch:Digest,
+        current:Manifest,catalog:&Catalog,settings:&Settings,authority:&mut impl Authority,
+        supervisor:&mut impl LaunchAuthority,now:u64,max_age:u64)->Result<LaunchPermit,Error>{
         if self.uncertain||self.unresolved()?||!authority.global_ready(self.boot,self.pool_snapshot){
             return Err(Error::RecoveryRequired);
         }
@@ -256,13 +297,13 @@ impl Coordinator {
     /// Called only after the external physical start. Consumes the permit;
     /// uncertain acknowledgements leave the reservation fenced.
     pub async fn confirm_started(&mut self,permit:LaunchPermit,execution:Digest,
-        supervisor:&mut impl LaunchAuthority)->Result<(),Error>{
+        supervisor:&mut impl LaunchAuthority,now:u64)->Result<(),Error>{
         self.entries()?;
         let e=self.entries()?.iter().find(|e|e.attempt==permit.attempt).ok_or(Error::Missing)?;
         if e.state!=State::Admitted||e.launch!=Some(permit.launch)||e.reservation!=Some(permit.reservation){
             return Err(Error::Drift);
         }
-        if !super::present(execution)||!supervisor.confirm_started(permit.attempt,permit.launch,execution,permit.reservation)
+        if now>=permit.expires_at||!super::present(execution)||!supervisor.confirm_started(permit.attempt,permit.launch,execution,permit.reservation)
             ||self.entries()?.iter().any(|entry|entry.execution==Some(execution)){
             // Persist Unknown instead of permanently disabling local cleanup.
             // A storage failure still poisons the coordinator until recovery.
@@ -316,7 +357,7 @@ impl Coordinator {
         self.uncertain=true;
         self.journal.rollback(c.attempt,c.stable_config,c.receipt,true).await.map_err(Error::Journal)?;
         ledger.release(c.reservation.job,true).map_err(Error::Ledger)?;
-        self.held.remove(&c.attempt);self.uncertain=false;Ok(())
+        self.held.remove(&c.attempt);self.placements.remove(&c.attempt);self.uncertain=false;Ok(())
     }
     /// After restart, durable reservations remain quarantined. A new boot's
     /// ledger is rebuilt by the host; never release an old job ID in it.

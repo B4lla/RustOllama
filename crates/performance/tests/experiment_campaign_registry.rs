@@ -733,11 +733,73 @@ mod backend_tests {
 
     fn reservation_plan()->be::Plan{
         be::Plan{attempt:d(60),boot:d(70),pool_snapshot:d(81),job:1,catalog_revision:1,
-            settings_revision:1,expires_at:112,demands:vec![pl::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
+            settings_revision:1,expires_at:112,demands:vec![pl::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}],topology:None}
     }
     fn authorization(m:Manifest,p:&be::Plan)->Result<be::Authorization,String>{
         Ok(be::Authorization{receipt:d(62),plan:p.digest().map_err(|e|format!("{e:?}"))?,
             boot:p.boot,setting_review:d(80),review:review(m,60,61),support:support(m)})
+    }
+    #[test]
+    fn topology_digest_cannot_alias_a_memory_only_reservation()->Result<(),String>{
+        let mut p=reservation_plan();let legacy=p.digest().map_err(|e|format!("{e:?}"))?;
+        p.topology=Some(d(90));let first=p.digest().map_err(|e|format!("{e:?}"))?;
+        assert_ne!(first,legacy);
+        p.topology=Some(d(91));assert_ne!(p.digest(),Ok(first));
+        p.topology=Some(d(0));assert_eq!(p.digest(),Err(be::Error::Invalid));Ok(())
+    }
+    #[tokio::test]
+    async fn hybrid_launch_revalidates_exact_topology_after_admission()->Result<(),String>{
+        let p=pool().await?;
+        let mut m=manifest(Goal::Speed);m.key.kind=Kind::HybridPlacement;
+        let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),hybrid_speed(m)?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let pl=hybrid_fixture(m)?;
+        let plan=pl.durable_plan(d(70)).map_err(|e|format!("{e:?}"))?;
+        assert_eq!(plan.topology,Some(d(90)));
+        let a=authorization(m,&plan)?;let mut auth=Authority{ready:true,allow:true};
+        let admission=b.admit_placement(&mut l,&c,&s,m,a,pl,&mut PlacementAuthority(true),&mut auth,100,20)
+            .await.map_err(|e|format!("{e:?}"))?;
+        let mut sup=Supervisor(true);
+        assert_eq!(b.prepare_placement_launch(admission,d(86),m,&c,&s,&mut auth,&mut PlacementAuthority(false),
+            &mut sup,101,20).await,Err(be::Error::Placement(StrategyError::Unconfirmed)));
+        let e=b.entries().map_err(|e|format!("{e:?}"))?[0];
+        assert_eq!(e.launch,None);assert_eq!(l.available(1),Ok(30));
+        b.stop(d(60)).await.map_err(|e|format!("{e:?}"))?;
+        b.finish(&mut l,be::Cleanup{attempt:d(60),scope:m.key.scope,stable_config:m.stable_config,
+            reservation:e.reservation.ok_or("missing")?,receipt:d(85),physical_released:true},&mut auth)
+            .await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(80));Ok(())
+    }
+    #[tokio::test]
+    async fn hybrid_cannot_use_generic_launch_and_valid_launch_is_time_bound()->Result<(),String>{
+        for bypass in [true,false]{
+            let p=pool().await?;
+            let mut m=manifest(Goal::Speed);m.key.kind=Kind::HybridPlacement;
+            let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+            let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+            let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+            b.register_speed(d(60),hybrid_speed(m)?).await.map_err(|e|format!("{e:?}"))?;
+            let mut l=ledger()?;let pl=hybrid_fixture(m)?;
+            let plan=pl.durable_plan(d(70)).map_err(|e|format!("{e:?}"))?;
+            let a=authorization(m,&plan)?;let mut auth=Authority{ready:true,allow:true};let mut sup=Supervisor(true);
+            let admission=b.admit_placement(&mut l,&c,&s,m,a,pl,&mut PlacementAuthority(true),&mut auth,100,20)
+                .await.map_err(|e|format!("{e:?}"))?;
+            if bypass{
+                assert_eq!(b.prepare_launch(admission,d(86),m,&c,&s,&mut auth,&mut sup,101,20).await,
+                    Err(be::Error::Unauthorized));
+                assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].launch,None);
+            }else{
+                let permit=b.prepare_placement_launch(admission,d(86),m,&c,&s,&mut auth,&mut PlacementAuthority(true),
+                    &mut sup,101,20).await.map_err(|e|format!("{e:?}"))?;
+                assert_eq!(permit.reservation().plan,plan.digest().map_err(|e|format!("{e:?}"))?);
+                assert_eq!(b.confirm_started(permit,d(87),&mut sup,110).await,Err(be::Error::Unauthorized));
+                assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].state,State::Unknown);
+            }
+            assert_eq!(l.available(1),Ok(30));
+        }
+        Ok(())
     }
     #[test]
     fn canonical_plan_digest_binds_memory_and_boot()->Result<(),String>{
@@ -828,7 +890,7 @@ mod backend_tests {
         let permit=b.prepare_launch(admission,d(86),m,&c,&s,&mut auth,&mut sup,101,20)
             .await.map_err(|e|format!("{e:?}"))?;
         sup.0=false;
-        assert_eq!(b.confirm_started(permit,d(87),&mut sup).await,Err(be::Error::Unauthorized));
+        assert_eq!(b.confirm_started(permit,d(87),&mut sup,102).await,Err(be::Error::Unauthorized));
         assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].state,State::Unknown);
         assert_eq!(l.available(1),Ok(30));
         b.finish(&mut l,clean,&mut auth).await.map_err(|e|format!("{e:?}"))?;
@@ -851,7 +913,7 @@ mod backend_tests {
         let permit=b.prepare_launch(admission,d(86),m,&c,&s,&mut authority,&mut supervisor,101,20)
             .await.map_err(|e|format!("{e:?}"))?;
         assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].launch,Some(d(86)));
-        b.confirm_started(permit,d(87),&mut supervisor).await.map_err(|e|format!("{e:?}"))?;
+        b.confirm_started(permit,d(87),&mut supervisor,102).await.map_err(|e|format!("{e:?}"))?;
         drop(b);
         let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
         let e=j.entries().map_err(|e|format!("{e:?}"))?[0];
