@@ -24,3 +24,20 @@ cargo clippy --locked -p ai-persistence --all-targets
 cargo test --locked -p ai-persistence --test maintenance_jobs
 cargo build --locked -p ai-persistence
 ```
+
+## Incremento 2 — consumidores locales y supervisión
+
+- Gate StartupRecovery común para serve, IPC diagnóstico, worker y ejecución explícita de un ID. Se mantiene la semántica de apertura existente de develop (sin introducir bootstrap implícito).
+- Expiración manual conserva su contrato de no recuperar/ejecutar otros trabajos, pero comprueba el suelo combinado antes de mutar la cola.
+- Stop antes de readiness/claim, drenaje acotado y abortable, recuperación de checks tras reap confirmado bajo lease. Se preservan los campos y recibos del snapshot de develop.
+- Detección Linux por /proc/uptime frente a monotónico, sin dependencia nueva; Windows queda con UTC/monotónico/late-wake y no se acredita detección nativa de suspensión. No se modifica la implementación Windows de la PR original.
+- Seis tests de subproceso y cinco tests adicionales de reloj/gate trasladados; ninguno ejecutado. Se conserva Cargo.lock sin fabricar entradas.
+
+Faltan reconciliación de #1/#5, resolución nativa Windows, auditoría de todos los consumidores y validación. La rama sigue siendo candidata aislada, no merge.
+
+```sh
+cargo test --locked -p ai-daemon --test supervised_maintenance
+cargo test --locked -p ai-daemon maintenance_clock
+cargo clippy --locked -p ai-daemon --all-targets
+cargo build --locked -p ai-daemon
+```

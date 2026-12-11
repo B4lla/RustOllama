@@ -174,3 +174,5 @@ Integración solicitada en develop: se conservan resultados históricos de otras
 ## PR-04 — reconciliación incremental de persistencia
 
 NOT RUN: ocho pruebas trasladadas al candidato sobre develop b9d5e52. No se afirma compilación, ejecución ni aceptación. Cargo.lock y SQL se conservan; todavía faltan los consumidores del daemon. Ver [evidencia](docs/evidence/f01-pr04-develop-reconciliation.md).
+
+NOT RUN: incremento 2 de PR-04; gate común de arranque, supervisor/CLI/IPC, reloj Linux y once pruebas adicionales trasladadas. Sin cambios de dependencias ni lockfile; Windows conserva sólo UTC/monotónico/late-wake hasta resolver suspend-time. No acredita suspensión ni ejecución física.

@@ -320,5 +320,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 ## PR-04 — reconciliación incremental sobre develop (b9d5e52)
 
 - [x] Portar contratos de recuperación común, RunWriter y preflight post-reap a la base actual de persistencia, preservando claim atómico y recibos de PR-02. Ocho pruebas trasladadas.
-- [ ] Portar gate de arranque, clock nativo, supervisor e IPC/CLI y reconciliar contratos #1/#5; integrar productores externos y fencing físico.
+- [x] Portar gate de arranque, detección Linux, supervisor, IPC diagnóstico y CLI manual a la rama candidata, preservando la cola de develop. Seis pruebas de subproceso y cinco pruebas de reloj/arranque trasladadas.
+- [ ] Portar reloj awake nativo Windows con lockfile resuelto y reconciliar contratos #1/#5; integrar productores externos y fencing físico.
 - [ ] Validación separada: fmt, Clippy, tests, build --locked, auditoría dependencia Windows, pruebas físicas de recuperación/suspensión. Ver [evidencia](docs/evidence/f01-pr04-develop-reconciliation.md).

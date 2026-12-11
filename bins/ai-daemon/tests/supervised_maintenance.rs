@@ -532,3 +532,144 @@ async fn offline_expiry_and_direct_claim_reject_future_projection() -> TestResul
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn blocked_supervisor_recovers_unknown_claim_but_does_not_dispatch() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let running = JobId::parse("interrupted")?;
+    let future = JobId::parse("future")?;
+    db.queue_check_job(&running, 100).await?;
+    let mut samples = 0;
+    assert!(matches!(db.run_check_job_guarded(&running, |_| {
+        samples += 1;
+        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await, Err(StoreError::MaintenanceClock)));
+    let prior = db.check_job_status(&running).await?.ok_or(StoreError::Integrity)?;
+    db.queue_check_job(&future, i64::MAX as u64).await?;
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("clock blocked"));
+    let db = Instance::open(dir.path()).await?;
+    let status = db.check_job_status(&running).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(status.state, CheckJobState::Unknown);
+    assert_eq!(status.updated_ms, prior.updated_ms);
+    assert_eq!(db.check_job_status(&future).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn normal_daemon_refuses_readiness_when_durable_clock_floor_is_future() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let job = JobId::parse("future")?;
+    db.queue_check_job(&job, i64::MAX as u64).await?;
+    db.close().await;
+    let output = daemon("serve", dir.path()).await?;
+    assert!(!output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("ready"));
+    assert!(String::from_utf8(output.stderr)?.contains("clock blocked"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_supervisors_never_duplicate_a_durable_check() -> TestResult {
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let id = JobId::parse("one-attempt")?;
+    db.queue_check_job(&id, 100).await?;
+    db.close().await;
+    let (a, b) = tokio::join!(
+        daemon("lab-supervise-maintenance", dir.path()),
+        daemon("lab-supervise-maintenance", dir.path()),
+    );
+    let (a, b) = (a?, b?);
+    assert!(a.status.success() || b.status.success());
+    let db = Instance::open(dir.path()).await?;
+    let state = db.check_job_status(&id).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(state.state, CheckJobState::Passed);
+    let events = db.check_job_history(&id).await?.ok_or(StoreError::Integrity)?;
+    assert_eq!(events.iter().filter(|event| event.state == CheckJobState::Running).count(), 1);
+    assert_eq!(events.len(), 3);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_execution_recovers_interrupted_without_replay() -> TestResult {
+    let dir = private_dir()?;
+    let mut db = Instance::initialize(dir.path()).await?;
+    let interrupted = JobId::parse("interrupted")?;
+    let next = JobId::parse("next")?;
+    db.queue_check_job(&interrupted, 100).await?;
+    db.queue_check_job(&next, 101).await?;
+    let mut samples = 0;
+    assert!(matches!(db.run_check_job_guarded(&interrupted, |_| {
+        samples += 1;
+        if samples == 1 { Ok(()) } else { Err(StoreError::MaintenanceClock) }
+    }).await, Err(StoreError::MaintenanceClock)));
+    db.close().await;
+    let run = |id: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ai-daemon"));
+        command.arg("run-check-job").arg(dir.path()).arg(id).stdin(Stdio::null()).kill_on_drop(true);
+        command
+    };
+    let rejected = timeout(Duration::from_secs(30), run(interrupted.as_str()).output()).await??;
+    assert!(!rejected.status.success());
+    let passed = timeout(Duration::from_secs(30), run(next.as_str()).output()).await??;
+    assert!(passed.status.success());
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&interrupted).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Unknown);
+    assert_eq!(db.check_job_status(&next).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Passed);
+    assert_eq!(db.check_job_history(&interrupted).await?.ok_or(StoreError::Integrity)?.len(), 3);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_expiry_rejects_future_floor() -> TestResult {
+    use ai_persistence::CheckWindow;
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let id = JobId::parse("expired")?;
+    db.schedule_check_job(&id, 100, CheckWindow { not_before_ms: 200, expires_ms: 300 }).await?;
+    db.queue_check_job(&JobId::parse("future")?, i64::MAX as u64).await?;
+    db.close().await;
+    let output = daemon("lab-expire-check-windows", dir.path()).await?;
+    assert!(!output.status.success());
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.check_job_status(&id).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervised_startup_refuses_future_run_floor_and_preserves_queued() -> TestResult {
+    use ai_domain::{CorrelationId, Origin, OwnerId, RunEvent, RunEventInput, RunId, RunState, Version};
+    let dir = private_dir()?;
+    let db = Instance::initialize(dir.path()).await?;
+    let owner = OwnerId::parse("owner")?;
+    let run = RunId::parse("future-run")?;
+    let at = i64::MAX as u64;
+    db.append_event(&RunEvent::new(RunEventInput {
+        run: run.clone(), owner: owner.clone(), correlation: CorrelationId::parse("corr")?,
+        version: Version::V1, sequence: 1, created_ms: at, timestamp_ms: at,
+        origin: Origin::Local, state: RunState::Queued,
+    })?).await?;
+    let job = JobId::parse("queued-check")?;
+    db.queue_check_job(&job, 100).await?;
+    db.close().await;
+    let output = daemon("lab-supervise-maintenance", dir.path()).await?;
+    assert!(!output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("maintenance ready"));
+    let db = Instance::open(dir.path()).await?;
+    assert_eq!(db.events_after(&owner, &run, 0, 10).await?.len(), 1);
+    assert_eq!(db.check_job_status(&job).await?.ok_or(StoreError::Integrity)?.state, CheckJobState::Queued);
+    db.close().await;
+    Ok(())
+}
