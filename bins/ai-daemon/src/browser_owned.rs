@@ -11,7 +11,7 @@ pub fn run(input: impl Read, output: impl Write) -> Result<(),Box<dyn std::error
     run_with_confirmation(input,output,None)
 }
 
-pub fn run_with_confirmation(mut input: impl Read, mut output: impl Write, confirmation: Option<NativeConfirmation>) -> Result<(),Box<dyn std::error::Error>> {
+pub fn run_with_confirmation(mut input: impl Read, mut output: impl Write, mut confirmation: Option<NativeConfirmation>) -> Result<(),Box<dyn std::error::Error>> {
     let started=Instant::now();
     let scope=Scope { owner:OwnerId::parse("owned-windows-lab")?,
         workspace:WorkspaceId::parse("owned-browser")?,project:None,
@@ -43,7 +43,12 @@ pub fn run_with_confirmation(mut input: impl Read, mut output: impl Write, confi
             Err(io::Error::other("invalid owned request"))
         } else {
             last_sequence=request.sequence;
-            let result=if matches!(op,Operation::ReviewLines | Operation::ReviewFragment) {
+            let result=if op==Operation::DisableContext {
+                workbench.cancel_context(&scope,request.revision).and_then(|()| {
+                    confirmation.take();
+                    Ok((workbench.revision(),serde_json::to_vec(&serde_json::json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":"denied","site_permissions":"denied","provider_export":false}))?))
+                })
+            } else if matches!(op,Operation::ReviewLines | Operation::ReviewFragment) {
                 (|| {
                     let helper=confirmation.as_ref().ok_or_else(||io::Error::other("human review disabled"))?;
                     let selection=if op==Operation::ReviewLines {

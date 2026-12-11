@@ -40,6 +40,7 @@ pub enum Operation {
     StaticFrame = 25,
     ReviewLines = 26,
     ReviewFragment = 27,
+    DisableContext = 28,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, prost::Enumeration)]
 #[repr(i32)]

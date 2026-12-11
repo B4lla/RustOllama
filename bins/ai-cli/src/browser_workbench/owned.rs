@@ -103,6 +103,7 @@ fn request(root:&Path,cmd:Command)->io::Result<Wire>{
         Command::PreviewFrame{start}=>{wire.start=u32::try_from(start).map_err(io::Error::other)?;Operation::PreviewFrame},
         Command::StaticFrame=>Operation::StaticFrame,
         Command::ContextItems=>Operation::ContextInventory,
+        Command::DisableContext=>Operation::DisableContext,
         Command::ContextAddLines{start,count}=>{
             wire.start=u32::try_from(start).map_err(io::Error::other)?;
             wire.count=u32::try_from(count).map_err(io::Error::other)?;
@@ -152,9 +153,15 @@ pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,helper:Option
                             && (owned.confirmation_enabled || !matches!(Operation::try_from(wire.operation),Ok(Operation::ReviewLines | Operation::ReviewFragment)))=>{
                             // Transport failures terminate this bridge; never
                             // retry a mutation after an uncertain reply.
+                            let disable=wire.operation==Operation::DisableContext as i32;
                             let reply=owned.call(wire)?;
                             if reply.code==Code::Ok as i32 {
-                                Some(serde_json::from_slice::<Value>(&reply.data)?)
+                                let data=serde_json::from_slice::<Value>(&reply.data)?;
+                                if disable {
+                                    if data["context"]!="denied" {return Err(failure("context revocation unconfirmed"));}
+                                    owned.confirmation_enabled=false;
+                                }
+                                Some(data)
                             } else {None}
                         },
                         _=>None,

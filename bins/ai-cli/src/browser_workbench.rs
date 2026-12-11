@@ -66,6 +66,7 @@ enum Command {
     DiscoverLocalhost,
     AccessState,
     DisableRemote,
+    DisableContext,
     PreviewFrame { start: usize },
     StaticFrame,
     ContextAddLines { start: usize, count: usize },
@@ -90,13 +91,15 @@ trait Transport {
         json!({"schema":1,"type":"browser_session_access",
             "remote":if self.remote_enabled() {"ask"} else {"denied"},
             "loopback":if self.context_enabled() {"review_required"} else {"denied"},
-            "context":if self.context_enabled() {"ask_local_only"} else {"denied"},
+            "context":if self.context_review_enabled() {"ask_local_only"} else {"denied"},
             "site_permissions":"denied","provider_export":false})
     }
     fn discover(&mut self, _: &Path) -> io::Result<Value> {
         Err(failure("workspace discovery not enabled"))
     }
     fn context_enabled(&self) -> bool { false }
+    fn context_review_enabled(&self) -> bool { self.context_enabled() }
+    fn disable_context(&mut self) {}
     fn confirm_context(&mut self, _: HumanReview<'_>) -> io::Result<bool> {
         Err(failure("context confirmation not enabled"))
     }
@@ -121,6 +124,7 @@ struct Graphical<'a> {
     exe: &'a OsStr,
     hash: &'a OsStr,
     remote_enabled: bool,
+    context_review_enabled: bool,
 }
 #[cfg(windows)]
 impl Transport for Graphical<'_> {
@@ -130,6 +134,8 @@ impl Transport for Graphical<'_> {
         crate::browser_remote::discover_workspace(self.exe, self.hash, root)
     }
     fn context_enabled(&self) -> bool { true }
+    fn context_review_enabled(&self) -> bool { self.context_review_enabled }
+    fn disable_context(&mut self) { self.context_review_enabled=false; }
     fn confirm_context(&mut self, review: HumanReview<'_>) -> io::Result<bool> {
         crate::browser_remote::confirm_context(self.exe, self.hash, review)
     }
@@ -222,6 +228,11 @@ fn dispatch(
         AccessState => return Ok(transport.access_state()),
         DisableRemote => {
             transport.disable_remote();
+            return Ok(transport.access_state());
+        }
+        DisableContext => {
+            model.cancel_context(scope, rev)?;
+            transport.disable_context();
             return Ok(transport.access_state());
         }
         Tabs => return model.tabs_view(scope, rev),
@@ -336,7 +347,7 @@ pub(crate) fn online_session(
 ) -> io::Result<()> {
     // Bind the executable at startup; the transport rechecks it before effects.
     crate::browser_owner::reviewed_exe(exe, hash)?;
-    run_session(root_arg, input, output, &mut Graphical { exe, hash, remote_enabled: true })
+    run_session(root_arg, input, output, &mut Graphical { exe, hash, remote_enabled: true, context_review_enabled:true })
 }
 
 fn hex_hash(hash: [u8;32]) -> String {
@@ -373,6 +384,7 @@ fn session_dispatch(
         Command::ContextAddFragment { index } => ContextSelection::Fragment(*index),
         _ => return dispatch(model, scope, root, request, transport),
     };
+    if !transport.context_review_enabled() {return Err(failure("context review revoked"));}
     let context = context.as_mut().ok_or_else(|| failure("context not enabled"))?;
     let policy = Policy::new(vec![Rule {scope:scope.clone(),action:Action::Read,
         decision:Decision::Ask,fingerprint:None}]);

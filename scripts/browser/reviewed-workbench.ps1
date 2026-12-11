@@ -23,7 +23,7 @@ $form.Text = 'RustOllama · Navegador revisado · ' + $profile.name
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
-$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ActiveStage=$null }
+$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ContextReview=$session.ContextReview; ActiveStage=$null }
 try {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
@@ -143,7 +143,7 @@ try {
         $canPreview = $isPage -and $session.HasHelper -and -not $state.PreviewFault
         $preview.Enabled = $canPreview
         $capture.Enabled = $canPreview
-        $contextAdd.Enabled = $isPage -and $session.ContextReview -and $state.Total -gt 0
+        $contextAdd.Enabled = $isPage -and $state.ContextReview -and $state.Total -gt 0
         $contextItems.Enabled = $session.ContextReview -or $session.Owned
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
@@ -167,7 +167,7 @@ try {
     }
     function Send-Command([hashtable]$command) {
         # No navigation while an old view could remain visible.
-        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','discover_localhost','access_state','disable_remote')) {
+        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','discover_localhost','access_state','disable_remote','disable_context')) {
             Close-Preview
             if ($state.PreviewFault) { throw 'Reinicia la sesión: limpieza del renderer no confirmada.' }
         }
@@ -389,7 +389,18 @@ try {
                 $state.RemoteEnabled = $access['remote'] -ceq 'ask'
                 $status.Text = 'HTTPS remoto desactivado para el resto de esta sesión.'
             }
-        } else { [void][Windows.Forms.MessageBox]::Show($form,$detail,'Permisos','OK','Information') }
+        }
+        if ($access['context'] -ceq 'ask_local_only') {
+            $answer = [Windows.Forms.MessageBox]::Show($form,($detail + "`r`n`r`nImpedir nuevas revisiones de contexto hasta reiniciar la sesión? Los elementos ya adjuntados se conservan."),'Permisos de contexto','YesNo','Question','Button2')
+            if ($answer -eq 'Yes') {
+                $access = Send-Command @{op='disable_context'}
+                if ($access['context'] -cne 'denied') { throw 'Revocación de contexto no confirmada.' }
+                $state.ContextReview = $false
+                $status.Text = 'Nuevas revisiones de contexto desactivadas.'
+            }
+        } elseif ($access['remote'] -cne 'ask') {
+            [void][Windows.Forms.MessageBox]::Show($form,$detail,'Permisos','OK','Information')
+        }
     } })
     $preview.Add_Click({ Run-Ui {
         Close-Preview
@@ -506,7 +517,7 @@ try {
         $status.Text = 'Coincidencias: ' + ($found['match_lines'] -join ', ')
     } })
     $contextAdd.Add_Click({ Run-Ui {
-        if (-not $session.ContextReview) { throw 'Revisión humana no habilitada.' }
+        if (-not $state.ContextReview) { throw 'Revisión humana no habilitada.' }
         $count = [Math]::Min(32,$state.Total-$state.Start+1)
         if ($count -lt 1) { throw 'No hay líneas visibles.' }
         $inventory = Send-Command @{op='context_add_lines';start=$state.Start;count=$count}
