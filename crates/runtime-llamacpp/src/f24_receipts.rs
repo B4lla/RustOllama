@@ -22,6 +22,8 @@ pub struct Observation {
     pub actual_variant: Digest,
     pub counter_scope: Digest,
     pub quality_evidence: Digest,
+    /// Independent per-run strategy artifact, absent for baseline/warmup.
+    pub strategy_evidence: Option<Digest>,
     pub observed_at: u64,
     pub elapsed_micros: u64,
     pub ttft_samples_micros: Vec<u64>,
@@ -73,7 +75,7 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
         || observation.ttft_samples_micros.len() > MAX_TTFT_PER_RUN
         || observation.ttft_samples_micros.iter().any(|t| *t == 0 || *t > observation.elapsed_micros)
         || observation.peaks.is_empty() || observation.peaks.len() > MAX_DOMAINS
-        || (observation.peak_ram_bytes == 0 && observation.peak_vram_bytes == 0)
+        || observation.peak_ram_bytes == 0 || observation.energy_millijoules == Some(0)
     {
         return Err(Error::Invalid);
     }
@@ -88,8 +90,15 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
     let aggregate_peak = observation.peak_ram_bytes.checked_add(observation.peak_vram_bytes)
         .ok_or(Error::Overflow)?;
     if total_peak < aggregate_peak { return Err(Error::Drift); }
-    let proof = [receipt.evidence, receipt.placement.evidence, observation.quality_evidence,
-        observation.cleanup_evidence, observation.ticket_execution, observation.reservation];
+    if measured_candidate != observation.strategy_evidence.is_some() {
+        return Err(Error::Drift);
+    }
+    let mut proof = vec![receipt.evidence, receipt.placement.evidence, observation.quality_evidence,
+        observation.cleanup_evidence, observation.ticket_execution, observation.reservation, observation.counter_scope];
+    if let Some(evidence) = observation.strategy_evidence {
+        if !present(evidence) { return Err(Error::Invalid); }
+        proof.push(evidence);
+    }
     for (i,d) in proof.iter().enumerate() {
         if proof[..i].contains(d) { return Err(Error::Drift); }
     }
@@ -134,7 +143,7 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
         peak_ram_bytes: observation.peak_ram_bytes, peak_vram_bytes: observation.peak_vram_bytes,
         peaks: observation.peaks, energy_millijoules: observation.energy_millijoules,
         strategy: measured_candidate.then_some(Strategy::Layer),
-        strategy_evidence: measured_candidate.then_some(receipt.placement.evidence),
+        strategy_evidence: observation.strategy_evidence,
     })
 }
 
@@ -173,7 +182,8 @@ mod tests {
             step:ai_performance::experiments::campaign::runner::Step{campaign:d(26),sequence:1,
                 phase:if baseline {StepPhase::Baseline(0)} else {StepPhase::Candidate(0)},
                 variant,work:d(20),temperature:Temperature::Warm},
-            actual_variant:variant,counter_scope:d(27),quality_evidence:d(28),observed_at:100,
+            actual_variant:variant,counter_scope:d(27),quality_evidence:d(28),
+            strategy_evidence:(!baseline).then_some(d(31)),observed_at:100,
             elapsed_micros:80,ttft_samples_micros:vec![25],peak_ram_bytes:50,peak_vram_bytes:0,
             peaks:vec![Limit{domain:d(29),bytes:50}],energy_millijoules:None,
             quality_passed:true,cleanup_evidence:d(30)};
@@ -191,6 +201,7 @@ mod tests {
         assert_eq!((raw.committed_tokens,raw.prefill_wire_bytes,raw.decode_wire_bytes),(5,30,100));
         assert_eq!((raw.prefill_micros,raw.decode_micros),(20,40));
         assert_eq!(raw.strategy,Some(Strategy::Layer));
+        assert_eq!(raw.strategy_evidence,Some(d(31)));
         assert_eq!(raw.energy_millijoules,None);
         Ok(())
     }
@@ -211,6 +222,16 @@ mod tests {
         assert_eq!(collect_layer(m,&r,o.clone(),limits(),&mut Auth(true)),Err(Error::Incomplete));
         r.cleanup=Cleanup::ConfirmedByHost;r.workload.configuration=d(99);
         assert_eq!(collect_layer(m,&r,o,limits(),&mut Auth(true)),Err(Error::Drift));
+    }
+    #[test]
+    fn rejects_strategy_artifact_alias_and_absent_ram_measurement(){
+        let (m,r,mut o)=fixture(false);
+        o.strategy_evidence=Some(r.placement.evidence);
+        assert_eq!(collect_layer(m,&r,o.clone(),limits(),&mut Auth(true)),Err(Error::Drift));
+        o.strategy_evidence=None;
+        assert_eq!(collect_layer(m,&r,o.clone(),limits(),&mut Auth(true)),Err(Error::Drift));
+        o.strategy_evidence=Some(d(31));o.peak_ram_bytes=0;
+        assert_eq!(collect_layer(m,&r,o,limits(),&mut Auth(true)),Err(Error::Invalid));
     }
     #[test]
     fn refuses_unsupported_strategy_and_missing_host_observations(){
