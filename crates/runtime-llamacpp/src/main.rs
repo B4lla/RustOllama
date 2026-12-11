@@ -2,7 +2,7 @@
 use ai_runtime::{
     BackendRequest, MAX_PROMPT_BYTES, Profile, ReportedUsage, StreamEvent, validate_prompt,
 };
-use ai_runtime_llamacpp::{gguf, sse::Decoder};
+use ai_runtime_llamacpp::{gguf, phase_timings::PhaseTimings, sse::Decoder};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use std::{
@@ -20,6 +20,12 @@ use tokio::{
     process::{Child, Command},
     time::{sleep, timeout},
 };
+
+#[cfg(feature = "arc-lab")]
+mod arc_generation;
+#[cfg(feature = "arc-lab")]
+mod reviewed_probe;
+
 
 const ALIAS: &str = "lab-local";
 const HELP: &str = "llama-probe chat <trusted-llama-server> <trusted-gguf> <private-dir> <cpu|cuda> <port> <context> <max-output> <threads> <gpu-layers> <startup-seconds> <generation-seconds> < prompt.txt\n\nLaboratory only. Inspect the pinned runtime and model first. Backend requested is not proof of actual placement. No daemon or production API. JSONL events on stdout. Timings on stderr.\n";
@@ -222,20 +228,65 @@ async fn ready(child: &mut Child, client: &Client, base: &str, key: &str) -> io:
     }
 }
 
+struct GenerationOptions {
+    load_ms: u128,
+    deterministic: bool,
+    visible_idle_timeout: Option<Duration>,
+    report_buffered_rpc_progress: bool,
+    require_phase_timings: bool,
+}
+
+struct TextProgress {
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl TextProgress {
+    fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            timeout,
+            deadline: None,
+        }
+    }
+
+    fn observe(&mut self, event: &StreamEvent, now: impl FnOnce() -> tokio::time::Instant) -> bool {
+        if !matches!(event, StreamEvent::Text { content } if !content.is_empty()) {
+            return false;
+        }
+        if let Some(timeout) = self.timeout {
+            self.deadline = Some(now() + timeout);
+        }
+        true
+    }
+}
+
 async fn generate(
     client: &Client,
     base: &str,
     key: &str,
     config: &Config,
     prompt: &str,
-    load_ms: u128,
-) -> io::Result<()> {
+    options: GenerationOptions,
+    output: &mut impl Write,
+) -> io::Result<Option<(PhaseTimings, u128)>> {
     let started = Instant::now();
-    let mut response = client.post(format!("{base}/v1/chat/completions"))
+    let mut request = json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
+        "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output});
+    if options.deterministic {
+        request["temperature"] = json!(0);
+        request["seed"] = json!(0);
+    }
+    if options.require_phase_timings {
+        request["cache_prompt"] = json!(false);
+        request["timings_per_token"] = json!(false);
+    }
+    let mut response = client
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(key)
-        .json(&json!({"model": ALIAS, "messages": [{"role":"user","content":prompt}],
-            "stream":true,"stream_options":{"include_usage":true},"max_tokens":config.profile.max_output}))
-        .send().await.map_err(|_| failure("chat transport failed"))?;
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| failure("chat transport failed"))?;
     if !response.status().is_success() {
         return Err(failure("runtime rejected chat request"));
     }
@@ -250,37 +301,85 @@ async fn generate(
     }) {
         return Err(failure("runtime did not return SSE"));
     }
-    let mut decoder = Decoder::default();
+    let mut decoder = if options.require_phase_timings {
+        Decoder::with_pinned_timings()
+    } else {
+        Decoder::default()
+    };
     let mut first_text_ms = None;
     let mut usage: Option<ReportedUsage> = None;
-    let mut output = io::stdout();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| failure("stream transport interrupted"))?
-    {
-        decoder.push(&chunk, |event| {
-            match &event {
-                StreamEvent::Text { .. } if first_text_ms.is_none() => {
-                    first_text_ms = Some(started.elapsed().as_millis())
+    let mut progress = TextProgress::new(options.visible_idle_timeout);
+    loop {
+        let part = if let Some(deadline) = progress.deadline {
+            // Poll the deadline first, so transport chatter cannot defer it.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(failure("distributed generation stopped making text progress"));
                 }
-                StreamEvent::Usage { usage: reported } => usage = Some(*reported),
-                _ => {}
+                next = response.chunk() => next,
+            }
+        } else {
+            response.chunk().await
+        };
+        let Some(chunk) = part.map_err(|_| failure("stream transport interrupted"))? else {
+            break;
+        };
+        decoder.push(&chunk, |event| {
+            if progress.observe(&event, tokio::time::Instant::now) && first_text_ms.is_none() {
+                first_text_ms = Some(started.elapsed().as_millis());
+                if options.report_buffered_rpc_progress {
+                    // Metadata only: stdout remains uncommitted until the
+                    // stream and transport both pass their cleanup gates.
+                    eprintln!("rpc_first_text_buffered_v1");
+                }
+            }
+            if let StreamEvent::Usage { usage: reported } = &event {
+                usage = Some(*reported);
             }
             // JSONL escapes terminal control characters; no untrusted raw ANSI output.
-            serde_json::to_writer(&mut output, &event).map_err(io::Error::other)?;
+            serde_json::to_writer(&mut *output, &event).map_err(io::Error::other)?;
             writeln!(output)?;
             output.flush()
         })?;
     }
-    decoder.finish()?;
+    let phases = if options.require_phase_timings {
+        let sample = decoder.finish_measured()?;
+        if sample.generated_tokens > u64::from(config.profile.max_output)
+            || sample.prompt_tokens + sample.generated_tokens > u64::from(config.profile.context)
+        {
+            return Err(failure(
+                "native phase measurements exceed the reviewed benchmark budget",
+            ));
+        }
+        let visible = first_text_ms
+            .ok_or_else(|| failure("measured generation requires visible generated text"))?;
+        Some((sample, visible))
+    } else {
+        decoder.finish()?;
+        None
+    };
+    if let Some((sample, visible)) = phases {
+        eprintln!(
+            "{}",
+            json!({
+                "measurement": "pinned_llama_cpp_reported_phases",
+                "backend_requested": config.profile.backend,
+                "prefill_ms": sample.prefill_ms,
+                "decode_ms": sample.decode_ms,
+                "prompt_tokens": sample.prompt_tokens,
+                "generated_tokens": sample.generated_tokens,
+                "first_visible_text_ms": visible,
+            })
+        );
+    }
     eprintln!(
         "{}",
         json!({"backend_requested": config.profile.backend,"backend_effective":null,
-        "load_and_auth_ms":load_ms,"first_text_ms":first_text_ms,"generation_ms":started.elapsed().as_millis(),
+        "load_and_auth_ms":options.load_ms,"first_text_ms":first_text_ms,"generation_ms":started.elapsed().as_millis(),
         "usage_reported":usage,"status":"stream_complete"})
     );
-    Ok(())
+    Ok(phases)
 }
 
 async fn stop(child: &mut Child) -> io::Result<()> {
@@ -317,7 +416,8 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
             timeout(config.profile.startup_deadline, ready(&mut child, &client, &base, &key)).await
                 .map_err(|_| failure("runtime startup deadline exceeded"))??;
             let load_ms = start.elapsed().as_millis();
-            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt, load_ms)).await
+            timeout(config.profile.generation_deadline, generate(&client, &base, &key, &config, &prompt,
+                GenerationOptions { load_ms, deterministic: false, require_phase_timings: false, visible_idle_timeout: None, report_buffered_rpc_progress: false }, &mut io::stdout())).await
                 .map_err(|_| failure("generation deadline exceeded"))?
         } => result,
     };
@@ -326,14 +426,26 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
     let removed = key_file.close();
     stopped?;
     removed?;
-    result
+    result.map(|_| ())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(feature = "arc-lab")]
+    if let Some(result) = arc_generation::entry(&args).await {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("llama-probe Arc: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
         print!("{HELP}");
+        #[cfg(feature = "arc-lab")]
+        println!("{}", arc_generation::HELP);
         return ExitCode::SUCCESS;
     }
     let result = async {
@@ -353,5 +465,53 @@ async fn main() -> ExitCode {
             eprintln!("llama-probe: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod text_progress_tests {
+    use super::*;
+
+    #[test]
+    fn only_nonempty_text_arms_or_renews_a_reviewed_idle_deadline() {
+        let now = tokio::time::Instant::now();
+        let limit = Duration::from_secs(2);
+        let mut clock = TextProgress::new(Some(limit));
+        assert_eq!(clock.deadline, None);
+        assert!(!clock.observe(&StreamEvent::Done, || now));
+        assert!(!clock.observe(
+            &StreamEvent::Text {
+                content: String::new()
+            },
+            || now
+        ));
+        assert_eq!(clock.deadline, None);
+        let text = StreamEvent::Text {
+            content: "x".to_owned(),
+        };
+        assert!(clock.observe(&text, || now));
+        let next = now + Duration::from_secs(1);
+        assert!(!clock.observe(
+            &StreamEvent::Finish {
+                reason: "stop".to_owned()
+            },
+            || next
+        ));
+        assert!(!clock.observe(
+            &StreamEvent::Usage {
+                usage: ReportedUsage {
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                    total_tokens: Some(2)
+                },
+            },
+            || next
+        ));
+        assert_eq!(clock.deadline, Some(now + limit));
+        assert!(clock.observe(&text, || next));
+        assert_eq!(clock.deadline, Some(next + limit));
+        let mut disabled = TextProgress::new(None);
+        assert!(disabled.observe(&text, || now));
+        assert_eq!(disabled.deadline, None);
     }
 }

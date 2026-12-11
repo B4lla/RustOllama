@@ -1,5 +1,6 @@
 //! Strict subset of SSE for chat-only OpenAI-compatible streaming.
 //! No tool calls, reasoning, images, or non-text generation are interpreted.
+use crate::phase_timings::PhaseTimings;
 use ai_runtime::{ReportedUsage, StreamEvent};
 use serde_json::Value;
 use std::io;
@@ -23,9 +24,18 @@ pub struct Decoder {
     bytes: usize,
     finished: bool,
     done: bool,
+    require_timings: bool,
+    timings: Option<PhaseTimings>,
 }
 
 impl Decoder {
+    pub fn with_pinned_timings() -> Self {
+        Self {
+            require_timings: true,
+            ..Self::default()
+        }
+    }
+
     /// Call the consumer synchronously for backpressure, without accumulating the transcript.
     pub fn push(
         &mut self,
@@ -92,6 +102,9 @@ impl Decoder {
             return emit(StreamEvent::Done);
         }
         let value: Value = serde_json::from_slice(&self.data).map_err(|_| invalid())?;
+        if self.require_timings && self.timings.is_some() {
+            return Err(invalid());
+        }
         if value.get("error").is_some() {
             return Err(invalid());
         }
@@ -140,6 +153,10 @@ impl Decoder {
                 })?;
             }
         }
+        let native_timings = value.get("timings").filter(|_| self.require_timings);
+        if native_timings.is_some() && (!self.finished || !choices.is_empty()) {
+            return Err(invalid());
+        }
         if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
             let usage = usage.as_object().ok_or_else(invalid)?;
             let count = |key| -> io::Result<Option<u64>> {
@@ -149,13 +166,21 @@ impl Decoder {
                     .map(|v| v.as_u64().ok_or_else(invalid))
                     .transpose()
             };
-            emit(StreamEvent::Usage {
-                usage: ReportedUsage {
-                    prompt_tokens: count("prompt_tokens")?,
-                    completion_tokens: count("completion_tokens")?,
-                    total_tokens: count("total_tokens")?,
-                },
-            })?;
+            let usage = ReportedUsage {
+                prompt_tokens: count("prompt_tokens")?,
+                completion_tokens: count("completion_tokens")?,
+                total_tokens: count("total_tokens")?,
+            };
+            if self.require_timings {
+                if !self.finished || !choices.is_empty() {
+                    return Err(invalid());
+                }
+                self.timings = Some(PhaseTimings::parse(
+                    native_timings.ok_or_else(invalid)?,
+                    usage,
+                )?);
+            }
+            emit(StreamEvent::Usage { usage })?;
         } else if choices.is_empty() {
             return Err(invalid());
         }
@@ -163,7 +188,20 @@ impl Decoder {
     }
 
     pub fn finish(self) -> io::Result<()> {
-        if self.done && self.line.is_empty() && !self.has_data {
+        self.validate_end()
+    }
+
+    pub fn finish_measured(self) -> io::Result<PhaseTimings> {
+        self.validate_end()?;
+        self.timings.ok_or_else(invalid)
+    }
+
+    fn validate_end(&self) -> io::Result<()> {
+        if self.done
+            && self.line.is_empty()
+            && !self.has_data
+            && (!self.require_timings || self.timings.is_some())
+        {
             Ok(())
         } else {
             Err(io::Error::new(
