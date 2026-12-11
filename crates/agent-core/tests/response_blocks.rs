@@ -224,3 +224,49 @@ fn question_projection_expires_without_displaying_an_active_form(){
     assert!(s.question_active(&k,&h,4).unwrap());
     assert!(!s.question_active(&k,&h,33).unwrap());
 }
+
+#[test]
+fn code_copy_is_literal_and_owner_revision_bound(){
+    use b::consumer::CopyKind;
+    let mut s=store();let k=key("code",1);
+    let raw=r#"{"schema_version":1,"provenance":"example","evidence":[],"body":{"kind":"code","payload":{"language":"rust","source":"fn main() {}\n"}}}"#;
+    assert_eq!(s.ingest(k.clone(),"code",raw,&[],1).unwrap(),b::Receipt::Accepted(k.clone()));
+    assert_eq!(s.copy_payload(&k,&owner(),CopyKind::Code).unwrap(),"fn main() {}\n");
+    let other=OwnerId::parse("other").unwrap();
+    assert_eq!(s.copy_payload(&k,&other,CopyKind::Code),Err(b::Error::Scope));
+    s.ingest(key("code",2),"replace",METRIC,&[],2).unwrap();
+    assert_eq!(s.copy_payload(&k,&owner(),CopyKind::Code),Err(b::Error::Stale));
+}
+#[test]
+fn file_changes_are_preview_only_and_reject_bad_paths(){
+    use b::consumer::CopyKind;
+    let mut s=store();let k=key("diff",1);
+    let raw=r#"{"schema_version":1,"provenance":"proposal","evidence":[],"body":{"kind":"file_changes","payload":{"files":[{"path":"src/lib.rs","kind":"modified","lines":[{"kind":"removed","text":"old"},{"kind":"added","text":"new"}]}]}}}"#;
+    assert_eq!(s.ingest(k.clone(),"bad",&raw.replace("src/lib.rs","../lib.rs"),&[],1).unwrap(),b::Receipt::Rejected(b::Error::Schema));
+    assert_eq!(s.ingest(k.clone(),"ok",raw,&[],1).unwrap(),b::Receipt::Accepted(k.clone()));
+    let copy=s.copy_payload(&k,&owner(),CopyKind::Plain).unwrap();
+    assert!(copy.contains("not an applicable patch"));assert!(copy.contains("-old\n+new"));
+    assert_eq!(s.copy_payload(&k,&owner(),CopyKind::Code),Err(b::Error::Schema));
+}
+#[test]
+fn native_question_consumer_uses_live_version_and_explicit_submit(){
+    let mut h=harness("chat");form(&mut h);let mut s=store();let k=key("q",1);
+    s.attach_question(k.clone(),"q",&h).unwrap();
+    let v=s.question_view(&k,&owner(),&h,4).unwrap();
+    assert!(v.interactive);assert!(v.values.is_empty());
+    let other=OwnerId::parse("other").unwrap();
+    assert_eq!(s.question_view(&k,&other,&h,4),Err(b::Error::Scope));
+    let edits=vec![edit("mode",Value::Single("b".into())),edit("count",Value::Number(3))];
+    let receipt=s.edit_question(&k,&owner(),&mut h,4,v.version,"submit".into(),edits.clone(),true).unwrap();
+    assert_eq!(receipt.status,Status::Answered);
+    assert_eq!(s.edit_question(&k,&owner(),&mut h,4,v.version,"submit".into(),edits,true).unwrap(),receipt);
+    assert!(!s.question_view(&k,&owner(),&h,4).unwrap().interactive);
+    assert_eq!(s.copy_payload(&k,&owner(),b::consumer::CopyKind::Plain),Err(b::Error::Schema));
+}
+#[test]
+fn tool_history_is_scope_and_revision_bound(){
+    let h=harness("chat");
+    assert!(b::consumer::tool_history(&context(),&owner(),&h).unwrap().is_empty());
+    let mut wrong=context();wrong.workspace_revision=[3;32];
+    assert!(matches!(b::consumer::tool_history(&wrong,&owner(),&h),Err(b::Error::Scope)));
+}

@@ -3,6 +3,8 @@
 //! No HTML renderer, network, filesystem, grant, or executable action.
 pub mod diagram;
 pub mod stream;
+pub mod consumer;
+pub mod code;
 use crate::{questions,Harness,Revision,tools::digest};
 use ai_domain::{EvidenceId,RunId};
 use ai_tool_broker::Scope;
@@ -157,6 +159,8 @@ pub enum Body{
     Checklist{items:Vec<Check>},
     Metric(Metric),
     Chart(Chart),
+    Code(code::Code),
+    FileChanges(code::FileChanges),
 }
 impl Body{
     pub fn fingerprint(&self)->Result<Revision,Error>{
@@ -181,6 +185,8 @@ impl Body{
             Self::Metric(m) if text(&m.label,160)&&text(&m.unit,32)&&m.value.is_none_or(number)=>Ok(()),
             Self::Metric(_)=>Err(Error::Bounds),
             Self::Chart(c)=>c.validate(),
+            Self::Code(c)=>c.validate(),
+            Self::FileChanges(c)=>c.validate(),
         }
     }
     /// Always plain text, never an HTML/Markdown interpretation of model
@@ -189,6 +195,8 @@ impl Body{
         match self{
             Self::Markdown{source}=>source.clone(),
             Self::Diagram(d)=>d.plain(),
+            Self::Code(c)=>c.source.clone(),
+            Self::FileChanges(c)=>c.plain(),
             Self::Table(t)=>{
                 let mut out=t.columns.iter().map(|c|match &c.unit{Some(u)=>format!("{} ({})",c.label,u),None=>c.label.clone()}).collect::<Vec<_>>().join("\t");
                 for r in &t.rows{out.push('\n');out.push_str(&r.cells.iter().map(Cell::plain).collect::<Vec<_>>().join("\t"));}out
