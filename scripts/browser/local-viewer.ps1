@@ -59,6 +59,8 @@ $script:pageSize = 32
 $script:total = 0
 $script:preview = $null
 $script:previewTimer = $null
+$script:catalogHashes = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$script:currentPath = $null
 
 function Request([hashtable]$request) {
     $reply = Invoke-LocalBrowserRequest $script:session $request
@@ -101,12 +103,16 @@ function RefreshPage {
         $script:doc.Text = 'Selecciona un archivo del lote para ver su fuente.'
         $script:status.Text = 'Sin pestañas abiertas. La navegación web no está habilitada.'
         $script:total = 0
+        $script:currentPath = $null
+        $script:copyExcerpt.Enabled = $false
         $script:prev.Enabled = $false
         $script:next.Enabled = $false
         return
     }
     $view = Request @{ op = 'show'; tab = $script:tab; start = $script:page; lines = $script:pageSize }
     $script:total = $view['total_lines']
+    $script:currentPath = [string]$view['path']
+    $script:copyExcerpt.Enabled = $true
     $viewLines = foreach ($line in $view['lines']) {
         $suffix = if ($line['clipped']) { '  […]' } else { '' }
         '{0,6} | {1}{2}' -f $line['line'], $line['text'], $suffix
@@ -120,6 +126,7 @@ function RefreshPage {
 }
 
 function RefreshTabs {
+    param([switch]$KeepHits)
     $script:updating = $true
     try {
         $script:tabs.Items.Clear()
@@ -138,7 +145,7 @@ function RefreshTabs {
         }
         $script:close.Enabled = $null -ne $script:tab
     } finally { $script:updating = $false }
-    $script:hits.Items.Clear()
+    if (-not $KeepHits) { $script:hits.Items.Clear() }
     $script:page = 1
     RefreshPage
 }
@@ -153,11 +160,57 @@ function MoveSource([bool]$NewTab) {
 
 function FindSource {
     $script:hits.Items.Clear()
-    if ($null -eq $script:tab -or [string]::IsNullOrWhiteSpace($script:query.Text)) { return }
-    $matches = Request @{ op = 'find'; tab = $script:tab; query = $script:query.Text }
-    foreach ($number in $matches['match_lines']) { [void]$script:hits.Items.Add([long]$number) }
+    if ([string]::IsNullOrWhiteSpace($script:query.Text)) { return }
+    if ($script:allSources.Checked) {
+        $matches = Request @{ op = 'find_all'; query = $script:query.Text }
+        foreach ($hit in $matches['hits']) {
+            $path = [string]$hit['path']
+            if (-not $script:catalogHashes.ContainsKey($path) -or $script:catalogHashes[$path] -cne $hit['sha256']) {
+                throw 'El resultado no pertenece al catálogo revisado.'
+            }
+            $number = [long]$hit['line']
+            [void]$script:hits.Items.Add([pscustomobject]@{ Path=$path; Line=$number; Caption="${path}:$number" })
+        }
+    } else {
+        if ($null -eq $script:tab) { return }
+        $matches = Request @{ op = 'find'; tab = $script:tab; query = $script:query.Text }
+        foreach ($number in $matches['match_lines']) {
+            [void]$script:hits.Items.Add([pscustomobject]@{ Path=$script:currentPath; Line=[long]$number; Caption="Línea $number" })
+        }
+    }
     $tail = if ($matches['more']) { ' (hay más)' } else { '' }
     $script:status.Text = 'Coincidencias por línea: {0}{1}. Selecciona una para ir a ella.' -f $script:hits.Items.Count, $tail
+}
+
+function CurrentExcerpt {
+    if ($null -eq $script:tab -or -not $script:currentPath) { throw 'No hay una página seleccionada.' }
+    $count = [Math]::Min($script:pageSize, $script:total - $script:page + 1)
+    $excerpt = Request @{ op='excerpt'; tab=$script:tab; path=$script:currentPath;
+        sha256=$script:catalogHashes[$script:currentPath]; start=$script:page; lines=$count }
+    if ($excerpt['type'] -cne 'reviewed_source_excerpt' -or $excerpt['trust'] -cne 'untrusted_data' -or
+        $excerpt['path'] -cne $script:currentPath -or
+        $excerpt['document_sha256'] -cne $script:catalogHashes[$script:currentPath] -or
+        $excerpt['first_line'] -ne $script:page -or $excerpt['last_line'] -ne ($script:page + $count - 1)) {
+        throw 'El recibo no corresponde a la página seleccionada.'
+    }
+    $bytes = [Text.UTF8Encoding]::new($false,$true).GetBytes([string]$excerpt['text'])
+    if ($bytes.Length -lt 1 -or $bytes.Length -gt 8192 -or
+        $excerpt['end_byte'] - $excerpt['start_byte'] -ne $bytes.Length -or
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $excerpt['excerpt_sha256']) {
+        throw 'La integridad del extracto no coincide.'
+    }
+    return $excerpt
+}
+
+function CopyExcerpt {
+    $excerpt = CurrentExcerpt
+    $answer = [System.Windows.Forms.MessageBox]::Show($script:form,
+        'Copiará bytes originales (pueden incluir contenido no visible o sensible) y su procedencia al portapapeles. No se enviará a la IA.',
+        'Copiar extracto revisado', 'YesNo', 'Warning')
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $json = ConvertTo-Json -InputObject $excerpt -Depth 4 -Compress -EscapeHandling EscapeNonAscii
+    [System.Windows.Forms.Clipboard]::SetText($json)
+    $script:status.Text = 'Extracto y hashes copiados. No se ha enviado a ningún proveedor.'
 }
 
 function UiAction([scriptblock]$action) {
@@ -197,6 +250,7 @@ try {
     $left.Controls.Add($script:catalog, 0, 1)
     foreach ($d in (Request @{ op = 'catalog' })['documents']) {
         [void]$script:catalog.Items.Add([string]$d['path'])
+        $script:catalogHashes.Add([string]$d['path'], [string]$d['sha256'])
     }
     $script:catalog.Add_DoubleClick({ UiAction { MoveSource $false } })
     $openBar = Control FlowLayoutPanel
@@ -210,7 +264,7 @@ try {
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 38))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 36))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
-    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 38))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 72))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 70))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 28))
     $split.Panel2.Controls.Add($right)
@@ -261,25 +315,42 @@ try {
     $right.Controls.Add($script:doc, 0, 2)
 
     $search = Control FlowLayoutPanel
-    $search.WrapContents = $false
+    $search.WrapContents = $true
     $right.Controls.Add($search, 0, 3)
     $script:query = New-Object System.Windows.Forms.TextBox
-    $script:query.Width = 260
+    $script:query.Width = 180
     $script:query.MaxLength = 128
     $script:query.AccessibleName = 'Búsqueda literal en la fuente'
     [void]$search.Controls.Add($script:query)
     [void](Button $search 'Buscar' { UiAction { FindSource } })
+    $script:allSources = New-Object System.Windows.Forms.CheckBox
+    $script:allSources.Text = 'Todo el lote'
+    $script:allSources.AutoSize = $true
+    [void]$search.Controls.Add($script:allSources)
+    $script:copyExcerpt = Button $search 'Copiar extracto' { UiAction { CopyExcerpt } }
     $script:query.Add_KeyDown({
         param($sender, $eventArgs)
         if ($eventArgs.KeyCode -eq 'Enter') { $eventArgs.SuppressKeyPress = $true; UiAction { FindSource } }
     })
 
     $script:hits = Control ListBox
-    $script:hits.AccessibleName = 'Números de línea que coinciden'
+    $script:hits.AccessibleName = 'Documentos y líneas que coinciden'
+    $script:hits.DisplayMember = 'Caption'
     $right.Controls.Add($script:hits, 0, 4)
     $script:hits.Add_SelectedIndexChanged({
-        if ($null -ne $script:hits.SelectedItem -and $null -ne $script:tab) {
-            UiAction { $script:page = [long]$script:hits.SelectedItem; RefreshPage }
+        if ($null -ne $script:hits.SelectedItem) {
+            UiAction {
+                $hit = $script:hits.SelectedItem
+                if ($null -eq $script:tab) {
+                    [void](Request @{op='open';path=$hit.Path})
+                    RefreshTabs -KeepHits
+                } elseif ($script:currentPath -cne $hit.Path) {
+                    [void](Request @{op='navigate';tab=$script:tab;path=$hit.Path})
+                    RefreshTabs -KeepHits
+                }
+                $script:page = [long]$hit.Line
+                RefreshPage
+            }
         }
     })
 
@@ -332,7 +403,7 @@ try {
         }
         $script:query.Text = 'preview-safe text'
         FindSource
-        if ($script:hits.Items.Count -ne 1 -or [long]$script:hits.Items[0] -ne 2) {
+        if ($script:hits.Items.Count -ne 1 -or [long]$script:hits.Items[0].Line -ne 2) {
             throw 'La búsqueda no encontró la segunda línea de localhost.'
         }
         $script:hits.SelectedIndex = 0
@@ -351,13 +422,29 @@ try {
         MoveSource $false
         $script:query.Text = 'marca'
         FindSource
-        if ($script:hits.Items.Count -ne 1 -or [long]$script:hits.Items[0] -ne 2) {
+        if ($script:hits.Items.Count -ne 1 -or [long]$script:hits.Items[0].Line -ne 2) {
             throw 'La búsqueda no encontró la línea verificada del fixture.'
         }
         [void](Request @{op='back';tab=$script:tab})
         RefreshTabs
         if (-not $script:doc.Text.Contains('<script>')) { throw 'Atrás no recuperó la fuente inicial.' }
         Write-Output 'PASS: Rust session and native Windows inert controls'
+        $script:allSources.Checked = $true
+        $script:query.Text = 'marca'
+        FindSource
+        if ($script:hits.Items.Count -ne 1 -or $script:hits.Items[0].Path -cne 'notes.md') {
+            throw 'La búsqueda global no encontró el otro documento.'
+        }
+        $script:hits.SelectedIndex = 0
+        if ($script:currentPath -cne 'notes.md' -or $script:page -ne 2) {
+            throw 'La selección global no abrió el documento y línea correctos.'
+        }
+        $excerpt = CurrentExcerpt
+        if ($excerpt['text'] -cne 'una marca verificable' -or $excerpt['trust'] -cne 'untrusted_data') {
+            throw 'El extracto no contiene los bytes revisados.'
+        }
+        $script:allSources.Checked = $false
+        Write-Output 'PASS: reviewed catalog search, navigation and exact excerpt receipt'
         if ($PreviewHost) {
             # Exercise the same selection and search offset as the GUI.
             $script:catalog.SelectedIndex = 1

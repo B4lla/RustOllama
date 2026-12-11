@@ -10,6 +10,8 @@ pub const MAX_PAGE_LINES: usize = 64;
 const MAX_TABS: usize = 16;
 const MAX_HISTORY: usize = 64;
 const MAX_HITS: usize = 32;
+const MAX_EXCERPT_BYTES: usize = 8192;
+const MAX_EXCERPT_LINES: usize = 32;
 const MAX_DISPLAY_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +159,34 @@ pub struct Page<'a> {
 pub struct Matches {
     pub lines: Vec<usize>,
     pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit<'a> {
+    pub path: &'a str,
+    pub sha256: [u8; 32],
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleMatches<'a> {
+    pub hits: Vec<SearchHit<'a>>,
+    pub more: bool,
+}
+
+/// Exact original bytes, not the clipped or escaped screen representation.
+/// Content is untrusted data and never grants execution or model authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excerpt<'a> {
+    pub path: &'a str,
+    pub kind: RenderKind,
+    pub document_sha256: [u8; 32],
+    pub excerpt_sha256: [u8; 32],
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub first_line: usize,
+    pub last_line: usize,
+    pub text: &'a str,
 }
 
 /// In-memory panel over one immutable operator-reviewed snapshot. The host
@@ -331,9 +361,7 @@ impl Panel {
     }
 
     pub fn find(&self, tab: u64, query: &str) -> Result<Matches, Error> {
-        if query.trim().is_empty() || query.len() > 128 || query.chars().any(char::is_control) {
-            return Err(Error::InvalidQuery);
-        }
+        validate_query(query)?;
         let doc = self.current(tab)?;
         let mut matches = doc
             .content
@@ -347,6 +375,81 @@ impl Panel {
             more: matches.next().is_some(),
         })
     }
+
+    /// Literal search across the already-reviewed catalog, without I/O.
+    /// Stable catalog order, then line order; bounded result metadata only.
+    pub fn find_all(&self, query: &str) -> Result<BundleMatches<'_>, Error> {
+        validate_query(query)?;
+        let mut matches = self.documents.iter().flat_map(|doc| {
+            doc.content.split('\n').enumerate().filter_map(move |(i, line)| {
+                line.contains(query).then_some(SearchHit {
+                    path: &doc.path,
+                    sha256: doc.digest,
+                    line: i + 1,
+                })
+            })
+        });
+        let hits = matches.by_ref().take(MAX_HITS).collect();
+        Ok(BundleMatches { hits, more: matches.next().is_some() })
+    }
+
+    /// Caller explicitly binds the current tab to the reviewed path and hash.
+    /// Returns exact UTF-8 bytes with end-exclusive offsets. Never reopens a
+    /// path or changes the tab. Reject a stale selection or oversized range
+    /// instead of silently clipping or substituting different content.
+    pub fn excerpt(
+        &self,
+        tab: u64,
+        expected_path: &str,
+        expected_hash: [u8; 32],
+        start: usize,
+        count: usize,
+    ) -> Result<Excerpt<'_>, Error> {
+        let doc = self.current(tab)?;
+        if doc.path != expected_path || doc.digest != expected_hash {
+            return Err(Error::Integrity);
+        }
+        if start == 0 || count == 0 || count > MAX_EXCERPT_LINES {
+            return Err(Error::InvalidRange);
+        }
+        let last = start.checked_add(count - 1).ok_or(Error::InvalidRange)?;
+        let mut offset = 0;
+        let mut begin = None;
+        let mut end = None;
+        for (i, line) in doc.content.split_inclusive('\n').enumerate() {
+            if i + 1 == start { begin = Some(offset); }
+            offset += line.len();
+            if i + 1 == last { end = Some(offset); break; }
+        }
+        // split_inclusive omits the final empty display line after LF.
+        // Allow a selection ending there only when it also includes bytes.
+        if end.is_none() && doc.content.ends_with('\n')
+            && last == doc.content.split('\n').count() {
+            end = Some(doc.content.len());
+        }
+        let (begin, end) = begin.zip(end).ok_or(Error::InvalidRange)?;
+        if begin >= end { return Err(Error::InvalidRange); }
+        if end - begin > MAX_EXCERPT_BYTES { return Err(Error::Limit); }
+        let text = doc.content.get(begin..end).ok_or(Error::InvalidRange)?;
+        Ok(Excerpt {
+            path: &doc.path,
+            kind: doc.kind,
+            document_sha256: doc.digest,
+            excerpt_sha256: digest(text.as_bytes()),
+            start_byte: begin,
+            end_byte: end,
+            first_line: start,
+            last_line: last,
+            text,
+        })
+    }
+}
+
+fn validate_query(query: &str) -> Result<(), Error> {
+    if query.trim().is_empty() || query.len() > 128 || query.chars().any(char::is_control) {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(())
 }
 
 /// Make directional controls and inline CR visible rather than letting them

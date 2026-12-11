@@ -108,3 +108,51 @@ fn rejects_aliases_mismatched_hash_and_harmful_controls() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn searches_catalog_in_stable_order_with_one_global_limit() -> io::Result<()> {
+    let repeated = "match\n".repeat(40);
+    let mut panel = check(Panel::load(vec![
+        check(doc("a.txt", "skip\nmatch"))?,
+        check(doc("b.txt", &repeated))?,
+    ]))?;
+    let tab = check(panel.open("a.txt"))?;
+    let found = check(panel.find_all("match"))?;
+    assert_eq!(found.hits.len(), 32);
+    assert!(found.more);
+    assert_eq!((found.hits[0].path, found.hits[0].line), ("a.txt", 2));
+    assert_eq!(found.hits[0].sha256, digest(b"skip\nmatch"));
+    assert_eq!((found.hits[31].path, found.hits[31].line), ("b.txt", 31));
+    assert_eq!(panel.views().find(|t| t.active).map(|t| t.id), Some(tab));
+    assert!(matches!(panel.find_all("  "), Err(Error::InvalidQuery)));
+    assert!(check(panel.find_all("absent"))?.hits.is_empty());
+    Ok(())
+}
+
+#[test]
+fn extracts_exact_reviewed_bytes_and_rejects_stale_or_clipped_selection() -> io::Result<()> {
+    let body = "uno\r\ná🦀\nfin\n";
+    let large = "x".repeat(8193);
+    let mut panel = check(Panel::load(vec![
+        check(doc("a.txt", body))?,
+        check(doc("b.txt", &large))?,
+    ]))?;
+    let tab = check(panel.open("a.txt"))?;
+    let hash = digest(body.as_bytes());
+    let excerpt = check(panel.excerpt(tab, "a.txt", hash, 2, 2))?;
+    assert_eq!(excerpt.text, "á🦀\nfin\n");
+    assert_eq!(excerpt.start_byte, 5);
+    assert_eq!(excerpt.end_byte, body.len());
+    assert_eq!(excerpt.excerpt_sha256, digest(excerpt.text.as_bytes()));
+    assert_eq!(excerpt.document_sha256, hash);
+    assert_eq!(check(panel.excerpt(tab, "a.txt", hash, 3, 2))?.text, "fin\n");
+    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 4, 1), Err(Error::InvalidRange)));
+    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 3, 3), Err(Error::InvalidRange)));
+    assert!(matches!(panel.excerpt(tab, "a.txt", hash, usize::MAX, 2), Err(Error::InvalidRange)));
+    check(panel.navigate(tab, "b.txt"))?;
+    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 1, 1), Err(Error::Integrity)));
+    assert!(matches!(panel.excerpt(tab, "b.txt", digest(large.as_bytes()), 1, 1), Err(Error::Limit)));
+    check(panel.close(tab))?;
+    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 1, 1), Err(Error::UnknownTab)));
+    Ok(())
+}

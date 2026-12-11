@@ -106,3 +106,12 @@ comprueba rechazo de frame no autorizado, PNG decodificable y no uniforme,
 dimensiones, longitud y SHA-256; el host publica sólo después de confirmar
 salida y limpieza. Prueba escrita, ejecución pendiente en CI. No se habilita
 navegación activa, egress ni captura de sitios externos.
+
+## F11 — búsqueda global y extractos revisados
+
+Pruebas Rust y del CLI escritas para orden/límite global, exclusión de archivos
+no declarados, identidad de pestaña/ruta/hash, offsets UTF-8/CRLF, rangos y
+rechazo de instrucciones adicionales. El smoke WinForms prueba salto a otro
+documento y recepción exacta, sin escribir al portapapeles en CI. Se añade
+trigger push específico de la rama para comprobar el código sin merge ref.
+Ejecución pendiente; no se acredita acceso de IA ni integración con develop.

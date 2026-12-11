@@ -1,5 +1,7 @@
 name: F11 local browser checks
 on:
+  push:
+    branches: ['feature/f11-browser-fetch-lifecycle']
   pull_request:
     paths:
       - '.github/workflows/f11-local-browser.yml'

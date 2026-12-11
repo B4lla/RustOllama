@@ -225,3 +225,46 @@ fn preview_uses_current_tab_and_already_verified_bytes() -> io::Result<()> {
     assert!(child.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn searches_reviewed_catalog_and_extracts_only_exact_selected_document() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_, sha) = fixture(tmp.path())?;
+    let notes = "Es un navegador de fuentes.\nPrueba.".as_bytes();
+    let digest = hash(notes);
+    let requests = [
+        json!({"op":"find_all","query":"Prueba"}),
+        json!({"op":"find_all","query":"MUST_NOT_APPEAR"}),
+        json!({"op":"open","path":"notes.md"}),
+        json!({"op":"excerpt","tab":1,"path":"notes.md","sha256":digest,"start":2,"lines":1}),
+        json!({"op":"excerpt","tab":1,"path":"page.html","sha256":digest,"start":1,"lines":1}),
+        json!({"op":"excerpt","tab":1,"path":"notes.md","sha256":"bad","start":1,"lines":1}),
+        json!({"op":"excerpt","tab":1,"path":"notes.md","sha256":digest,"start":1,"lines":3}),
+        json!({"op":"excerpt","tab":1,"path":"notes.md","sha256":digest,"start":1,"lines":1,"send_to_model":true}),
+    ];
+    let mut wire = Vec::new();
+    for request in requests {
+        serde_json::to_writer(&mut wire, &request)?;
+        wire.push(b'\n');
+    }
+    let out = invoke(tmp.path(), &sha, &wire)?;
+    assert!(out.status.success());
+    let rows = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty())
+        .map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0]["data"]["hits"], json!([{"path":"notes.md","sha256":digest,"line":2}]));
+    assert_eq!(rows[1]["data"]["hits"], json!([]));
+    let excerpt = &rows[3]["data"];
+    assert_eq!(excerpt["trust"], "untrusted_data");
+    assert_eq!(excerpt["document_sha256"], digest);
+    assert_eq!(excerpt["excerpt_sha256"], hash(b"Prueba."));
+    assert_eq!(excerpt["text"], "Prueba.");
+    assert_eq!(excerpt["start_byte"], notes.len() - b"Prueba.".len());
+    assert_eq!(excerpt["end_byte"], notes.len());
+    assert_eq!(rows[4]["error"], "integrity");
+    assert_eq!(rows[5]["error"], "invalid_digest");
+    assert_eq!(rows[6]["error"], "invalid_range");
+    assert_eq!(rows[7]["error"], "invalid_request");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("MUST_NOT_APPEAR"));
+    Ok(())
+}

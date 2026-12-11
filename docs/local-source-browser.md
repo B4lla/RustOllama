@@ -107,3 +107,37 @@ abrir otra. Sin parámetro de host el visor funciona como antes.
 cargo test --locked -p ai-cli -p ai-tool-broker
 cargo build --locked -p ai-cli
 ```
+
+## Buscar en el lote y extraer fragmentos con procedencia
+
+Además de `find` en la pestaña activa, `find_all` devuelve hasta 32
+coincidencias globales ordenadas por catálogo y línea. Sólo devuelve
+ruta relativa exacta, SHA-256 del documento y número de línea; no lee
+archivos adicionales ni cambia el historial.
+
+```json
+{"op":"find_all","query":"prefill"}
+{"op":"excerpt","tab":1,"path":"preview.html","sha256":"<SHA-256 del catálogo>","start":1,"lines":2}
+```
+
+`excerpt` requiere pestaña, ruta y hash coincidentes, y un rango de
+1–32 líneas que exista en el snapshot. Devuelve bytes UTF-8 originales,
+incluidos finales de línea, como texto JSON, con offsets de bytes
+semiabiertos, líneas y hashes SHA-256 del documento y del fragmento.
+No recorta rangos: rechaza resultados vacíos o superiores a 8192 bytes.
+Una línea final vacía sólo puede formar parte de un fragmento con bytes.
+No consulta nuevamente el disco ni sigue URLs.
+
+En WinForms, **Todo el lote** permite buscar incluso sin pestañas abiertas.
+Seleccionar un resultado abre o navega a su documento y línea.
+**Copiar extracto** pide confirmación y copia la página actual como recibo
+JSON con caracteres no ASCII escapados; antes de copiar revalida el
+hash del fragmento. Puede incluir bytes originales que la vista recorta
+o representa mediante escapes. El usuario decide si comparte ese contenido.
+No se envía al modelo ni se concede permiso de agente: el campo
+`trust: untrusted_data` distingue procedencia de autoridad.
+La integración con F09/broker y el acceso a contenido web siguen pendientes.
+
+El workflow F11 también se ejecuta en push a la rama de esta PR para
+validar sus cambios aunque el merge ref de GitHub no esté disponible.
+No equivale a validar la integración con develop.

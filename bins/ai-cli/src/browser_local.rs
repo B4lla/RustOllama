@@ -212,6 +212,16 @@ enum Request {
         tab: u64,
         query: String,
     },
+    FindAll {
+        query: String,
+    },
+    Excerpt {
+        tab: u64,
+        path: String,
+        sha256: String,
+        start: usize,
+        lines: usize,
+    },
 }
 
 fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
@@ -255,6 +265,25 @@ fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
         Find { tab, query } => {
             let matches = panel.find(tab, &query).map_err(|e| e.code())?;
             json!({"tab":tab,"match_lines":matches.lines,"more":matches.more})
+        }
+        FindAll { query } => {
+            let found = panel.find_all(&query).map_err(|e| e.code())?;
+            json!({"hits":found.hits.into_iter().map(|h| json!({
+                "path":h.path,"sha256":hex(h.sha256),"line":h.line
+            })).collect::<Vec<_>>(),"more":found.more})
+        }
+        Excerpt { tab, path, sha256, start, lines } => {
+            let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
+            let result = panel.excerpt(tab, &path, expected, start, lines).map_err(|e| e.code())?;
+            json!({
+                "schema":1,"type":"reviewed_source_excerpt","trust":"untrusted_data",
+                "path":result.path,"kind":result.kind.label(),
+                "document_sha256":hex(result.document_sha256),
+                "excerpt_sha256":hex(result.excerpt_sha256),
+                "start_byte":result.start_byte,"end_byte":result.end_byte,
+                "first_line":result.first_line,"last_line":result.last_line,
+                "text":result.text
+            })
         }
     };
     Ok(result)
