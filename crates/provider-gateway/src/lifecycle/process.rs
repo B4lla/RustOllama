@@ -906,7 +906,7 @@ mod tests {
     use ai_domain::{ConversationId, OwnerId, RunId, Support, Version, WorkspaceId};
     use super::super::{AccessReview, Admission, Limits};
 
-    fn fixture() -> (Pool, Start, AccountSnapshot, Negotiated) {
+    pub(super) fn fixture() -> (Pool, Start, AccountSnapshot, Negotiated) {
         let owner = OwnerId::parse("owner").unwrap();
         let scope = Scope { owner: owner.clone(), workspace: WorkspaceId::parse("workspace").unwrap(),
             project: None, conversation: ConversationId::parse("chat").unwrap() };
@@ -935,6 +935,24 @@ mod tests {
     fn review() -> LaunchReview {
         LaunchReview { fingerprint: [9;32], evidence: EvidenceId::parse("launch").unwrap(),
             expires_ms: 20, confirmed: true, release_verified: true, profile_verified: true }
+    }
+    #[test]
+    fn exhausted_revocation_index_quarantines_existing_worker_and_blocks_admission() {
+        let (mut pool, start, account, negotiated) = fixture();
+        for i in 0..super::super::MAX_RUN_IDS {
+            let mut other = account.key.clone();
+            other.account = AccountId::parse(&format!("other-{i}")).unwrap();
+            pool.revoke(2, &other).unwrap();
+        }
+        let view = pool.views()[0].clone();
+        let access = pool.worker(start.worker).unwrap().review.clone();
+        assert_eq!(pool.revoke(3, &account.key), Err(super::super::Error::Limit));
+        assert!(pool.admission_blocked());
+        assert_eq!(pool.views()[0].phase, super::super::Phase::Quarantined);
+        assert!(pool.views()[0].requires_reconciliation);
+        assert!(pool.stage().admission_blocked());
+        assert!(pool.admit(4, RunId::parse("next").unwrap(), view.thread, access,
+            &account, &negotiated, true).is_err());
     }
     #[test]
     fn revocation_preserves_the_in_flight_physical_stop() {

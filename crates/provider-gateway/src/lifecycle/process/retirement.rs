@@ -169,6 +169,54 @@ pub async fn sweep(pool: &mut Pool, processes: &mut [Process], journal: &mut Jou
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    struct Store { head: Anchor, unavailable: bool }
+    impl AnchorStore for Store {
+        fn current(&mut self) -> Result<Anchor, JournalError> {
+            if self.unavailable { Err(JournalError::Io) } else { Ok(self.head) }
+        }
+        fn compare_and_swap(&mut self, _: Anchor, _: Anchor) -> Result<(), JournalError> {
+            Err(JournalError::Uncertain)
+        }
+    }
+    struct Principal { allowed: bool, calls: usize }
+    impl Host for Principal {
+        fn verify_revocation(&mut self, _: &RevocationReview, _: u64) -> Result<(), Error> {
+            self.calls += 1;
+            if self.allowed { Ok(()) } else { Err(Error::Review) }
+        }
+        fn fence_evidence(&mut self, _: &View, _: u64) -> Result<EvidenceId, Error> {
+            Err(Error::Review)
+        }
+        fn review_exit(&mut self, _: &ExitScope, _: DirectExit, _: u64) -> Result<ExitReview, Error> {
+            panic!("missing handle cannot produce a receipt")
+        }
+    }
+    #[tokio::test]
+    async fn central_revocation_is_not_suppressed_by_unavailable_anchor() {
+        let (mut pool, start, account, _) = super::super::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("journal");
+        let mut journal = Journal::create(&path, [9;32]).unwrap();
+        let head = journal.anchor().unwrap();
+        let mut store = Store { head, unavailable: true };
+        let review = RevocationReview { account: account.key, generation: 1, anchor: head,
+            evidence: EvidenceId::parse("central").unwrap(), observed_ms: 2,
+            expires_ms: 10, confirmed: true, central_revocation_verified: true };
+        let mut principal = Principal { allowed: false, calls: 0 };
+        assert!(matches!(revoke_and_stop(&mut pool, &mut [], &mut journal, &mut store,
+            &review, &mut principal, || 2).await, Err(Failure::Process(Error::Review))));
+        assert_eq!(pool.views()[0].phase, Phase::Starting);
+        principal.allowed = true;
+        let result = revoke_and_stop(&mut pool, &mut [], &mut journal, &mut store,
+            &review, &mut principal, || 3).await.unwrap();
+        assert_eq!(result.publication, Err(JournalError::Io));
+        assert_eq!(result.workers.len(), 1);
+        assert_eq!(result.workers[0].worker, start.worker);
+        assert_eq!(result.workers[0].signal, Err(Failure::MissingHandle));
+        assert!(result.workers[0].exit.is_none());
+        assert_eq!(pool.views()[0].phase, Phase::Stopping);
+        assert_eq!(principal.calls, 2);
+    }
     #[test]
     fn missing_process_handle_is_never_an_exit_receipt() {
         let worker = WorkerId { epoch: [1;32], id: 1 };
