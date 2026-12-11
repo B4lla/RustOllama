@@ -82,14 +82,19 @@ impl<H:Host,A:Authority,B:Admission> Endpoint<H,A,B>{
         Self{listener:Some(listener),worker,broker}
     }
     pub fn quiescent(&self)->bool{self.worker.quiescent()}
+    /// Only the trusted daemon owner may reconcile before accepting peers.
+    pub fn recover(&mut self)->Result<(),Error>{self.worker.recover().map_err(Error::Worker)}
     pub fn tick(&mut self)->Result<Progress,Error>{
         // Always poll existing process ownership first, even if accept
         // fails or the socket path has been replaced.
-        let progress=self.worker.tick().map_err(Error::Worker)?;
-        let Some(listener)=self.listener.as_ref() else{return Ok(progress);};
-        if let Err(e)=listener.check(){
-            let _=self.shutdown();return Err(e);
+        let progress=self.worker.tick();
+        if let Some(listener)=self.listener.as_ref(){
+            if let Err(e)=listener.check(){
+                self.shutdown()?;return Err(e);
+            }
         }
+        let progress=progress.map_err(Error::Worker)?;
+        let Some(listener)=self.listener.as_ref() else{return Ok(progress);};
         if self.worker.connected()||!self.worker.quiescent(){return Ok(progress);}
         if let Some((stream,identity))=listener.accept()?{
             let principal=self.broker.principal(identity)?;

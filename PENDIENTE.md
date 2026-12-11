@@ -408,3 +408,5 @@ F14 IPC: three more tests written for account/epoch grant binding, status expiry
 
 ### F14 endpoint Linux — validación
 - Tres pruebas de sockets escritas, no ejecutadas; feature y build locked pendientes. Ver docs/evidence/f14-claude-linux-endpoint/closure.md.
+
+F14 worker recovery: privileged offline recovery path and fail-closed admission implemented; concrete native release/reconciliation and daemon owner still pending. Two mock tests written, not executed.

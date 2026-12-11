@@ -508,6 +508,34 @@ mod ipc_wire{
             assert_eq!(worker.tick().unwrap(),Progress::Idle);assert_eq!(state.borrow().prepare,0);
         }
         #[test]
+        fn recovery_is_not_available_to_a_connected_peer(){
+            let (_d,mut worker,_,state,_io)=fixture();
+            assert_eq!(worker.recover(),Err(Error::Busy));
+            assert_eq!(state.borrow().prepare,0);
+            worker.close().unwrap();
+            assert_eq!(worker.recover(),Err(Error::Uncertain));
+            assert!(worker.quiescent());
+        }
+        #[test]
+        fn response_timeout_after_confirm_requests_stop(){
+            let (_d,mut worker,now,state,io)=fixture();now.set(2);
+            send(&io,1,serde_json::json!({"op":"open"}));
+            let key=reply(&mut worker,&io)["snapshot"]["session"].clone();
+            now.set(3);send(&io,2,serde_json::json!({"op":"confirm","session":key}));
+            io.borrow_mut().stall_write=true;
+            for _ in 0..4096{
+                worker.tick().unwrap();
+                if state.borrow().prepare==1{break;}
+            }
+            assert_eq!(state.borrow().prepare,1);
+            // The account fixture expires at 80, so advance beyond both
+            // entitlement and frame deadline; neither permits more input.
+            now.set(5003);
+            assert!(worker.tick().is_err());
+            assert!(!worker.connected());assert_eq!(state.borrow().resume,0);
+            assert!(state.borrow().stop>=1);
+        }
+        #[test]
         fn rollback_closes_and_latches_admission(){
             let (_d,mut worker,now,_,io)=fixture();now.set(2);
             send(&io,1,serde_json::json!({"op":"open"}));reply(&mut worker,&io);

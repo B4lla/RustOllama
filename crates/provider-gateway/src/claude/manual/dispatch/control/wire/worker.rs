@@ -103,7 +103,7 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
     }
     fn time(&mut self)->Result<u64,Error>{
         match self.authority.now_ms(){
-            Ok(n) if n>=self.control.last_now=>Ok(n),
+            Ok(n) if n>=self.control.last_now&&self.peer.as_ref().is_none_or(|p|n>=p.connection.last_now)=>Ok(n),
             _=>{
                 self.control.fault=true;
                 let _=self.close();
@@ -116,7 +116,7 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
     /// A connection identity may not be recycled within this worker epoch.
     pub fn attach(&mut self,stream:S,principal:Principal)->Result<(),Error>{
         if self.shutdown||self.control.fault{return Err(Error::Closed);}
-        if self.peer.is_some()||self.control.session.is_some(){return Err(Error::Busy);}
+        if self.peer.is_some()||self.control.session.is_some()||!self.control.dispatcher.can_reselect(){return Err(Error::Busy);}
         if self.seen.len()>=MAX_CONNECTIONS{return Err(Error::Limit);}
         if self.seen.contains(&principal.connection){return Err(Error::Denied);}
         self.control.principal(&principal).map_err(|_|Error::Denied)?;
@@ -140,11 +140,21 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
     pub fn shutdown(&mut self)->Result<(),Error>{
         self.shutdown=true;self.close()
     }
-    pub fn tick(&mut self)->Result<Progress,Error>{
+    /// Privileged daemon reconciliation only, never a socket operation.
+    /// A recovered reservation grants no login, input or session adoption.
+    pub fn recover(&mut self)->Result<(),Error>{
+        if self.peer.is_some()||self.control.session.is_some(){return Err(Error::Busy);}
+        if self.control.fault{return Err(Error::Clock);}
         let now=self.time()?;
+        self.control.recover(now).map_err(|_|Error::Uncertain)
+    }
+    pub fn tick(&mut self)->Result<Progress,Error>{
+        self.time()?;
         // Revoke on authentication loss even when no requests arrive.
         let denied=self.peer.as_ref().is_some_and(|p|
             self.authority.authenticate_local_human(&p.connection.principal).is_err());
+        // Authentication may take time; sample again before expiry/poll.
+        let now=self.time()?;
         if denied{
             let cleanup=self.close();
             let poll=self.control.poll(now);
@@ -157,6 +167,9 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
             self.close()?;
             return Err(Error::Uncertain);
         }
+        // Poll may perform bounded physical I/O. Never use its old sample
+        // to accept a frame or deliver a reply beyond the frame deadline.
+        let now=self.time()?;
         let Some(peer)=self.peer.as_mut() else{return Ok(Progress::Idle);};
         let step=peer.step(&mut self.control,&mut self.authority,now);
         match step{
