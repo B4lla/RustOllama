@@ -414,7 +414,9 @@ impl ResidentTurn {
                         if text_event {
                             if !live() {
                                 revoked = true;
-                                return Err(io::Error::other("agent display authorization revoked"));
+                                return Err(io::Error::other(
+                                    "agent display authorization revoked",
+                                ));
                             }
                             if let Some(preview) = driver.stream_preview() {
                                 observe(preview);

@@ -1284,8 +1284,7 @@ mod resident_tests {
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
         "data: [DONE]\n\n"
     );
-    const TRUNCATED: &str =
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+    const TRUNCATED: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
 
     fn transport_turn(d: &mut Driver<Sink>, p: &mut pool::Pool) -> (ResidentTurn, pool::Start) {
         let mut a = admission(d);
