@@ -222,3 +222,6 @@ impl<T: Transport,V: View,C: Clock> Surface<T,V,C> {
 impl<T: Transport,V: View,C: Clock> Drop for Surface<T,V,C> {
     fn drop(&mut self) { let _ = self.begin_close(); }
 }
+
+/// Bounded local terminal display, not a transcript or model interface.
+pub mod screen;

@@ -450,3 +450,5 @@ F14 Windows: adaptadores de named pipes reales cliente/servidor sobre Tokio con 
 F14 perfiles: catálogo JSON v2 compatible con lectura v1, retirada persistente del home al eliminar un perfil y rechazo de solapamientos posteriores; no borra archivos ni limpia credenciales. Falta política de reprovisión/retención, reconciliar copias A4 y verificar aliases/ACL Windows. No recupera bajas anteriores a v2. Validación aplazada por petición explícita.
 
 F14 rutas Windows/Linux: preflight de ancestros rechaza enlaces/reparse points y verifica forma local canónica; clave de comparación de unidad/componentes Windows para perfiles activos/retirados y cwd/ejecutable. Windows ACL/SID, identidad física/alias y TOCTOU siguen abiertos. Desarrollo únicamente por petición explícita.
+
+F14 terminal: pantalla efímera VT acotada implementada sobre View, sin scrollback/OSC/clipboard/respuestas automáticas. Pendiente pintura UI real, soporte Unicode/VT completo y PTY/ConPTY, input humano y login. No compilación/pruebas por petición explícita.
