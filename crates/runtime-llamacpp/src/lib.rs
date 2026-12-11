@@ -2,6 +2,8 @@
 pub mod distributed;
 pub mod gguf;
 pub mod phase_timings;
+#[cfg(feature = "rpc-journal")]
+pub mod placement_profile;
 pub mod placement_search;
 #[cfg(feature = "rpc-journal")]
 pub mod rpc_journal;

@@ -25,3 +25,13 @@ el automático, y permite planificación exclusivamente local. La selección
 automática rechaza búsquedas incompletas; ninguna propuesta concede una reserva
 ni autoriza el lanzamiento. La integración con inventario autenticado, perfiles
 persistentes, scheduler y UI queda pendiente.
+
+## Perfiles de distribución versionados
+
+Con `rpc-journal`, `placement_profile::Profile` permite guardar y cargar
+preferencias JSON en una ruta controlada por el llamador. El archivo está
+limitado a 64 KiB, se sustituye mediante un temporal del mismo directorio y
+se comprueba su versión, cobertura, IDs y workload. No contiene credenciales,
+endpoints ni permisos de memoria; `plan` revalida el workload, coordinador y
+los presupuestos actuales. El daemon todavía debe gestionar el directorio,
+identidades estables y concurrencia de escritura; no hay migración SQL ni UI.

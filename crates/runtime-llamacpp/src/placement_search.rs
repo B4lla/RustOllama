@@ -513,11 +513,19 @@ pub fn select(
             ids.contains(&d.id)
                 && (mode != SelectionMode::LocalOnly || d.node == policy.coordinator)
         })
-        .cloned()
         .collect();
     if selected.is_empty() {
         return Err(SelectionError::NoFeasiblePlacement);
     }
+    if workload.layer_count == 0
+        || workload.layer_count as usize > MAX_LAYERS
+        || selected
+            .iter()
+            .any(|d| d.layers.len() != workload.layer_count as usize)
+    {
+        return Err(SelectionError::Input(Error::Invalid));
+    }
+    let selected: Vec<_> = selected.into_iter().cloned().collect();
     let pools: BTreeSet<_> = selected.iter().map(|d| d.pool).collect();
     let nodes: BTreeSet<_> = selected.iter().map(|d| d.node).collect();
     let selected_ids: BTreeSet<_> = selected.iter().map(|d| d.id).collect();
