@@ -13,6 +13,7 @@ struct Owned {
     sequence: u64,
     revision: u64,
     handle: u64,
+    confirmation_enabled: bool,
 }
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -26,24 +27,33 @@ impl Drop for Owned {
     }
 }
 impl Owned {
-    fn launch(exe:&OsStr,hash:&OsStr)->io::Result<Self>{
+    fn launch(exe:&OsStr,hash:&OsStr,helper:Option<(&OsStr,&OsStr)>)->io::Result<Self>{
         let exe=crate::browser_owner::reviewed_exe(exe,hash)?;
         let mut command=Process::new(&exe);
         command.arg("lab-browser-owned").stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::null()).env_clear();
+        if let Some((helper,hash))=helper {
+            let helper=crate::browser_owner::reviewed_exe(helper,hash)?;
+            command.arg(helper).arg(hash);
+        }
         if let Some(parent)=exe.parent(){command.current_dir(parent);}
-        for name in ["SystemRoot","WINDIR","TEMP","TMP"] {
+        for name in ["SystemRoot","WINDIR","TEMP","TMP","DOTNET_ROOT","DOTNET_ROOT_X64","DOTNET_ROOT_ARM64"] {
             if let Some(value)=std::env::var_os(name){command.env(name,value);}
         }
         let mut child=command.spawn()?;
         let (Some(input),Some(output))=(child.stdin.take(),child.stdout.take()) else {
             let _=child.kill();let _=child.wait();return Err(failure("daemon pipes unavailable"));
         };
-        let mut owned=Self{child,input:Some(input),output,sequence:1,revision:0,handle:0};
+        let mut owned=Self{child,input:Some(input),output,sequence:1,revision:0,handle:0,confirmation_enabled:false};
         let reply=owned.call(Wire{operation:Operation::Attach as i32,session:"owned-session".into(),..Default::default()})?;
         if reply.code!=Code::Ok as i32 || reply.handle!=1 || reply.revision!=0 {
             return Err(failure("daemon attach rejected"));
         }
+        let info:Value=serde_json::from_slice(&reply.data)?;
+        if info["type"]!="browser_attached" || info["mode"]!="owned_offline" || info["network_authorized"]!=false || info["approval_authorized"]!=helper.is_some() {
+            return Err(failure("daemon capability mismatch"));
+        }
+        owned.confirmation_enabled=helper.is_some();
         owned.handle=reply.handle;
         Ok(owned)
     }
@@ -93,6 +103,12 @@ fn request(root:&Path,cmd:Command)->io::Result<Wire>{
         Command::PreviewFrame{start}=>{wire.start=u32::try_from(start).map_err(io::Error::other)?;Operation::PreviewFrame},
         Command::StaticFrame=>Operation::StaticFrame,
         Command::ContextItems=>Operation::ContextInventory,
+        Command::ContextAddLines{start,count}=>{
+            wire.start=u32::try_from(start).map_err(io::Error::other)?;
+            wire.count=u32::try_from(count).map_err(io::Error::other)?;
+            Operation::ReviewLines
+        },
+        Command::ContextAddFragment{index}=>{wire.tab=u64::try_from(index).map_err(io::Error::other)?;Operation::ReviewFragment},
         Command::ImportLocal{path,kind,sha256}=>{
             wire.receipt=checked_file(root,&path,&sha256,browser::MAX_IMPORT)?;
             wire.relative_path=path;wire.render_kind=kind;wire.sha256=sha256;Operation::ImportLocal
@@ -118,9 +134,9 @@ fn receipt(root:&Path,wire:&mut Wire,path:&str,hash:String)->io::Result<()>{
     wire.receipt=checked_file(root,path,&hash,browser::MAX_IMPORT)?;
     wire.sha256=hash;Ok(())
 }
-pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,mut input:impl BufRead,mut output:impl Write)->io::Result<()>{
+pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,helper:Option<(&OsStr,&OsStr)>,mut input:impl BufRead,mut output:impl Write)->io::Result<()>{
     let root=root(Path::new(root_arg))?;
-    let mut owned=Owned::launch(exe,hash)?;
+    let mut owned=Owned::launch(exe,hash,helper)?;
     let mut line=Vec::new();
     for seq in 1..=MAX_REQUESTS {
         line.clear();
@@ -130,9 +146,10 @@ pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,mut input:imp
         let result=match serde_json::from_slice::<Request>(&line) {
             Ok(request) if request.revision==owned.revision=>{
                 match request.command {
-                    Command::AccessState|Command::DisableRemote=>Some(json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":"denied","site_permissions":"denied","provider_export":false})),
+                    Command::AccessState|Command::DisableRemote=>Some(json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":if owned.confirmation_enabled {"ask_local_only"} else {"denied"},"site_permissions":"denied","provider_export":false})),
                     cmd=>match self::request(&root,cmd) {
-                        Ok(wire) if browser::validate_request(&owned.prepare(wire.clone())).is_ok()=>{
+                        Ok(wire) if browser::validate_request(&owned.prepare(wire.clone())).is_ok()
+                            && (owned.confirmation_enabled || !matches!(Operation::try_from(wire.operation),Ok(Operation::ReviewLines | Operation::ReviewFragment)))=>{
                             // Transport failures terminate this bridge; never
                             // retry a mutation after an uncertain reply.
                             let reply=owned.call(wire)?;

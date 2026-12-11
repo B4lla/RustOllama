@@ -4,6 +4,12 @@ use ai_ipc::browser::{self, Operation, Request};
 use ai_tool_broker::{Scope,web_policy::browser::{local_view::RenderKind,reviewed::workbench::Workbench}};
 use serde_json::{Value,json};
 use std::io;
+fn hex(hash:[u8;32])->String {
+    use std::fmt::Write as _;
+    let mut value=String::with_capacity(64);
+    for b in hash {let _=write!(value,"{b:02x}");}
+    value
+}
 pub(crate) fn apply(workbench: &mut Workbench, context: &mut BrowserContext, scope: &Scope,
     op: Operation, request: &Request) -> io::Result<(u64,Vec<u8>)> {
     let denied = || io::Error::other("browser request unavailable");
@@ -25,10 +31,10 @@ pub(crate) fn apply(workbench: &mut Workbench, context: &mut BrowserContext, sco
         Operation::ContextInventory => {
             let snapshot = context.snapshot();
             let items = context.items(scope,snapshot)?.into_iter().map(|item| json!({
-                "id":item.id,"sha256":item.content,"bytes":item.bytes,
+                "id":item.id,"sha256":hex(item.content),"bytes":item.bytes,
                 "confidentiality":"local_only","tokens":"unknown"
             })).collect::<Vec<_>>();
-            json!({"type":"browser_context_inventory","snapshot":snapshot,"items":items,
+            json!({"schema":1,"type":"browser_context_inventory","snapshot":hex(snapshot),"items":items,
                 "provider_export_authorized":false,"model_invoked":false})
         }
         Operation::Close => json!({"type":"browser_detached"}),

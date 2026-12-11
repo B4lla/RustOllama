@@ -140,11 +140,11 @@ try {
         $find.Enabled = $isPage
         $copy.Enabled = $isPage -and $state.Total -gt 0
         $localhost.Enabled = $session.Online
-        $canPreview = $isPage -and $session.Online -and -not $state.PreviewFault
+        $canPreview = $isPage -and $session.HasHelper -and -not $state.PreviewFault
         $preview.Enabled = $canPreview
         $capture.Enabled = $canPreview
-        $contextAdd.Enabled = $isPage -and $session.Online -and $state.Total -gt 0
-        $contextItems.Enabled = $session.Online
+        $contextAdd.Enabled = $isPage -and $session.ContextReview -and $state.Total -gt 0
+        $contextItems.Enabled = $session.ContextReview -or $session.Owned
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $activeArtifact.Enabled = $profile.active_artifact_ask -and $isPage -and $null -eq $state.ActiveStage -and
@@ -492,6 +492,8 @@ try {
         if ($state.Kind -ceq 'imported_page_review' -and $state.Origin['type'] -ceq 'imported_local_source') {
             $request = Review-Local $state.Origin['path'] $state.Origin['render_kind']
             if ($null -ne $request) { $request.op='reload_local'; Show-Tabs (Send-Command $request) }
+        } elseif ($state.Kind -ceq 'imported_page_review' -and $state.Origin['type'] -ceq 'imported_loopback_source') {
+            Request-Loopback $true
         } else { Show-Tabs (Send-Command @{op='online_reload'}) }
     } })
     $previous.Add_Click({ Run-Ui { $state.Start=[Math]::Max(1,$state.Start-32); Show-Page } })
@@ -503,6 +505,19 @@ try {
         Show-Page
         $status.Text = 'Coincidencias: ' + ($found['match_lines'] -join ', ')
     } })
+    $contextAdd.Add_Click({ Run-Ui {
+        if (-not $session.ContextReview) { throw 'Revisión humana no habilitada.' }
+        $count = [Math]::Min(32,$state.Total-$state.Start+1)
+        if ($count -lt 1) { throw 'No hay líneas visibles.' }
+        $inventory = Send-Command @{op='context_add_lines';start=$state.Start;count=$count}
+        $status.Text = "Contexto local adjuntado: $($inventory['added']). No se ha invocado el modelo."
+    } })
+    $contextItems.Add_Click({ Run-Ui {
+        $inventory = Send-Command @{op='context_items'}
+        $detail = (@('Contexto local de esta sesión; sin exportación ni inferencia.',"Snapshot: $($inventory['snapshot'])","") +
+            @($inventory['items'] | ForEach-Object { "$($_['id']) | $($_['bytes']) B | SHA-256 $($_['sha256'])" })) -join [Environment]::NewLine
+        [void][Windows.Forms.MessageBox]::Show($form,$detail,'Contexto adjunto','OK','Information')
+    } })
     $copy.Add_Click({ Run-Ui {
         $count = [Math]::Min(32,$state.Total-$state.Start+1)
         $excerpt = Send-Command @{op='excerpt';start=$state.Start;count=$count}
@@ -512,7 +527,18 @@ try {
             $status.Text='Extracto copiado. No se ha enviado al modelo.'
         }
     } })
+    if (-not $profile.remote_ask -and $session.Online) {
+        $access = Send-Command @{op='disable_remote'}
+        $state.RemoteEnabled = $access['remote'] -ceq 'ask'
+        if ($state.RemoteEnabled) { throw 'No se aplicó la restricción del perfil.' }
+    }
     Show-Tabs (Send-Command @{op='tabs'})
+    if ($null -ne $InitialLoopback) {
+        if (-not $session.Online) { throw 'Registro de localhost no disponible en modo offline.' }
+        Show-Tabs (Send-Command @{op='owned_localhost';port=[int]$InitialLoopback['port'];
+            route=[string]$InitialLoopback['route'];pid=[long]$InitialLoopback['pid'];
+            started_utc_ticks=[long]$InitialLoopback['started_utc_ticks'];sha256=[string]$InitialLoopback['sha256']})
+    }
     Update-Controls
     $monitor = [Windows.Forms.Timer]::new()
     $monitor.Interval = 1000
@@ -538,5 +564,9 @@ try {
     $monitor.Start()
     try { [Windows.Forms.Application]::Run($form) } finally { $monitor.Stop(); $monitor.Dispose() }
 } finally {
-    try { Stop-ReviewedWorkbench $session } finally { $form.Dispose() }
+    try {
+        if ($null -ne $state.Preview) { Close-Preview }
+    } finally {
+        try { Stop-ReviewedWorkbench $session } finally { $form.Dispose() }
+    }
 }

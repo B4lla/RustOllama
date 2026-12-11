@@ -8,11 +8,12 @@ function Start-ReviewedWorkbench {
         [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256,[string]$Daemon,[string]$DaemonSha256)
     if (-not $IsWindows) { throw 'El workbench gráfico requiere Windows.' }
     $binary = Get-ReviewedGuiExe $Cli $CliSha256
-    $online = -not [string]::IsNullOrEmpty($Helper)
-    if ($online -ne (-not [string]::IsNullOrEmpty($HelperSha256))) { throw 'Helper y hash deben indicarse juntos.' }
+    $hasHelper = -not [string]::IsNullOrEmpty($Helper)
+    if ($hasHelper -ne (-not [string]::IsNullOrEmpty($HelperSha256))) { throw 'Helper y hash deben indicarse juntos.' }
     $owned = -not [string]::IsNullOrEmpty($Daemon)
     if ($owned -ne (-not [string]::IsNullOrEmpty($DaemonSha256))) { throw 'Daemon y hash deben indicarse juntos.' }
-    if ($owned -and $online) { throw 'El modo daemon privado es offline; no admite helper online.' }
+    $online = $hasHelper -and -not $owned
+    if ($hasHelper) { $reviewed = Get-ReviewedGuiExe $Helper $HelperSha256 }
     if ($owned) { $daemonBinary = Get-ReviewedGuiExe $Daemon $DaemonSha256 }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $binary.FullName
@@ -30,8 +31,10 @@ function Start-ReviewedWorkbench {
         $v = [Environment]::GetEnvironmentVariable($name)
         if ($v) { $info.Environment[$name] = $v }
     }
-    $argv = if ($owned) { @('browser','owned-workbench',$Root,$daemonBinary.FullName,$DaemonSha256) } elseif ($online) {
-        $reviewed = Get-ReviewedGuiExe $Helper $HelperSha256
+    $argv = if ($owned) {
+        @('browser','owned-workbench',$Root,$daemonBinary.FullName,$DaemonSha256)
+        if ($hasHelper) { @($reviewed.FullName,$HelperSha256) }
+    } elseif ($online) {
         @('browser','online-workbench',$Root,$reviewed.FullName,$HelperSha256)
     } else { @('browser','reviewed-workbench',$Root) }
     foreach ($arg in $argv) { $info.ArgumentList.Add($arg) }
@@ -40,7 +43,7 @@ function Start-ReviewedWorkbench {
     # Drain diagnostics without displaying untrusted URLs or accumulating their text.
     $drain = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
     $child.StandardInput.AutoFlush = $true
-    return [pscustomobject]@{ Child=$child; Drain=$drain; Revision=[long]0; Seq=[long]1; Closed=$false; Online=$online }
+    return [pscustomobject]@{ Child=$child; Drain=$drain; Revision=[long]0; Seq=[long]1; Closed=$false; Online=$online; Owned=$owned; HasHelper=$hasHelper; ContextReview=$hasHelper }
 }
 
 function Stop-ReviewedWorkbench {
