@@ -876,6 +876,18 @@ impl Process {
         self.tree.signal(&mut self.child)
     }
 
+    /// Emergency physical signal for an exact locally owned worker. Used
+    /// only after central revocation/expiry when a stop intent could not
+    /// be issued. No Pool exit, release, or evidence is synthesized.
+    pub(super) fn emergency_stop(&mut self, worker: WorkerId) -> Result<(), Error> {
+        if worker != self.start.worker { return Err(Error::State); }
+        self.closed = true;
+        self.parked.take();
+        self.input.take();
+        self.output.take();
+        self.tree.signal(&mut self.child)
+    }
+
     pub async fn stop(&mut self, pool: &mut Pool, now: u64, stop: Stop) -> Result<DirectExit, Error> {
         self.request_stop(pool, now, stop)?;
         let duration = Self::budget(stop.deadline_ms, now, MAX_IO_MS)?;

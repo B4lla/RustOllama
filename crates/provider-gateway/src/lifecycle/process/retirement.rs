@@ -47,6 +47,10 @@ pub struct RevocationReport {
 /// No defaults: the caller must produce independent cleanup evidence and
 /// fresh fence evidence. An absent handle never becomes a synthetic exit.
 pub trait Host {
+    /// Independently confirm the current central revocation of this exact
+    /// account/generation even if the local anchor is unavailable. A
+    /// caller-supplied flag alone is insufficient to stop another account.
+    fn verify_revocation(&mut self, review: &RevocationReview, now: u64) -> Result<(), Error>;
     fn fence_evidence(&mut self, worker: &View, now: u64) -> Result<EvidenceId, Error>;
     fn review_exit(&mut self, scope: &ExitScope, direct: DirectExit, now: u64) -> Result<ExitReview, Error>;
 }
@@ -77,7 +81,8 @@ async fn drain(pool: &mut Pool, processes: &mut [Process],
         let signal = match stop {
             Ok(stop) => process_index(processes, view.worker).and_then(|i|
                 processes[i].request_stop(pool, now, stop).map_err(Failure::from)),
-            Err(e) => Err(e),
+            Err(_) => process_index(processes, view.worker).and_then(|i|
+                processes[i].emergency_stop(view.worker).map_err(Failure::from)),
         };
         reports.push(WorkerReport { worker: view.worker, fence, stop, signal, exit: None });
     }
@@ -105,17 +110,24 @@ pub async fn revoke_and_stop(pool: &mut Pool, processes: &mut [Process],
     pool.advance(now).map_err(Error::from)?;
     if review.account.provider.as_str() != "codex" || !review.confirmed || !review.central_revocation_verified
         || review.observed_ms > now || now >= review.expires_ms
-        || review.expires_ms.saturating_sub(review.observed_ms) > MAX_REVIEW_MS
-        || journal.require_published(store)? != review.anchor {
+        || review.expires_ms.saturating_sub(review.observed_ms) > MAX_REVIEW_MS {
         return Err(JournalError::Review.into());
     }
-    let slot = journal.view(&review.account)?.ok_or(JournalError::State)?;
-    if slot.generation != review.generation || matches!(slot.status, Status::Removed | Status::LoggedOut | Status::LoggingOut) {
-        return Err(JournalError::Stale.into());
-    }
-    let publication = if slot.status == Status::Revoked { Ok(review.anchor) } else {
-        journal.commit_revoke(store, now, &review.account, review.generation, true, &review.evidence)
-    };
+    host.verify_revocation(review, now)?;
+    // An independently verified central revocation remains binding when
+    // local storage is unavailable or stale. Never write an unreviewed
+    // anchor, but also never leave a known-revoked account running.
+    let publication = (|| {
+        if journal.require_published(store)? != review.anchor { return Err(JournalError::Stale); }
+        let slot = journal.view(&review.account)?.ok_or(JournalError::State)?;
+        if slot.generation != review.generation
+            || matches!(slot.status, Status::Removed | Status::LoggedOut | Status::LoggingOut) {
+            return Err(JournalError::Stale);
+        }
+        if slot.status == Status::Revoked { Ok(review.anchor) } else {
+            journal.commit_revoke(store, now, &review.account, review.generation, true, &review.evidence)
+        }
+    })();
     // A failed append/CAS does not make the centrally revoked account safe.
     let pool_result = pool.revoke(now, &review.account).map_err(Error::from);
     let mut targets = Vec::new();

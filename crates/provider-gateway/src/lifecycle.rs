@@ -215,13 +215,14 @@ pub struct Pool {
     profiles: BTreeMap<AccountIndex, ProfileIdentity>,
     threads: BTreeMap<String, ThreadBinding>,
     revoked: BTreeSet<AccountIndex>,
+    admission_blocked: bool,
 }
 impl Pool {
     pub fn new(epoch: Digest, limits: Limits, now_ms: u64) -> Result<Self, Error> {
         if !nonzero(epoch) || !limits.valid() { return Err(Error::Invalid); }
         Ok(Self { epoch, limits, now: now_ms, next_worker: 0, next_stop: 0, workers: BTreeMap::new(),
             retired: BTreeMap::new(), seen_runs: BTreeSet::new(), profiles: BTreeMap::new(),
-            threads: BTreeMap::new(), revoked: BTreeSet::new() })
+            threads: BTreeMap::new(), revoked: BTreeSet::new(), admission_blocked: false })
     }
     // Internal candidate only; never export a second live Pool authority.
     pub(crate) fn stage(&self) -> Self {
@@ -229,7 +230,7 @@ impl Pool {
             next_worker: self.next_worker, next_stop: self.next_stop,
             workers: self.workers.clone(), retired: self.retired.clone(),
             seen_runs: self.seen_runs.clone(), profiles: self.profiles.clone(),
-            threads: self.threads.clone(), revoked: self.revoked.clone() }
+            threads: self.threads.clone(), revoked: self.revoked.clone(), admission_blocked: self.admission_blocked }
     }
     fn handle(&self, id: u64) -> WorkerId { WorkerId { epoch: self.epoch, id } }
     fn worker(&self, id: WorkerId) -> Result<&Worker, Error> {
@@ -260,6 +261,8 @@ impl Pool {
         }
         Ok(())
     }
+    /// A failed revocation index write disables admission for this epoch.
+    pub fn admission_blocked(&self) -> bool { self.admission_blocked }
     pub fn views(&self) -> Vec<View> {
         self.workers.iter().map(|(id, w)| View {
             worker: self.handle(*id), thread: w.thread.clone(), surface: w.review.surface,
@@ -276,7 +279,7 @@ impl Pool {
     fn isolation(&self, review: &AccessReview) -> Result<(), Error> {
         let key = account_index(&review.binding.selection().account);
         let candidate = ProfileIdentity::from_review(review);
-        if self.revoked.contains(&key) { return Err(Error::Denied); }
+        if self.admission_blocked || self.revoked.contains(&key) { return Err(Error::Denied); }
         for (account, profile) in &self.profiles {
             if account == &key && profile != &candidate
                 || account != &key && (profile.root == candidate.root || profile.native == candidate.native) {
@@ -526,13 +529,12 @@ impl Pool {
     pub fn revoke(&mut self, now: u64, account: &AccountKey) -> Result<Vec<WorkerId>, Error> {
         self.advance(now)?;
         let key = account_index(account);
-        if !self.revoked.contains(&key) && self.revoked.len() >= MAX_RUN_IDS {
-            return Err(Error::Limit);
-        }
+        let full = !self.revoked.contains(&key) && self.revoked.len() >= MAX_RUN_IDS;
+        if full { self.admission_blocked = true; }
         // Latch revocation even after the last worker is gone. This lab
         // has no authenticated re-enrollment; a new reconciled epoch is
         // required rather than trusting a formerly valid snapshot.
-        self.revoked.insert(key);
+        if !full { self.revoked.insert(key); }
         let mut affected = Vec::new();
         for (id, w) in &mut self.workers {
             if &w.review.binding.selection().account == account {
@@ -546,6 +548,7 @@ impl Pool {
                 affected.push(WorkerId { epoch: self.epoch, id: *id });
             }
         }
+        if full { return Err(Error::Limit); }
         Ok(affected)
     }
     /// Retire an admitted reservation which never claimed a launch.
