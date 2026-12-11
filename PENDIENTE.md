@@ -473,3 +473,6 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 custodia TLS tipada Linux/Windows y consumidor de admisión por locator exacto. Pendiente emisión CA, principal/lease F01, daemon, prueba OS y lockfile global.
 
 - [x] F23 ciclo durable de custodia Pending/Ready/Deleting/Deleted, readback exacto, gating de admisión, borrado tras cleanup y reconciliación sin reintento. Falta autoridad F01, emisión CA, daemon, prueba OS y persistencia Windows de ledger.
+
+### Prueba mTLS de identidad F18/F19
+- Protocolo control ALPN separado, challenge revisado, node estable, pines, propósito, epoch y secuencia; prueba lineal con deadline, sin mensajes arbitrarios ni grants. No confiere autorización de trabajo. Prueba de separación de frames escrita; sin ejecución. Pendiente registro durable del host y orquestación de challenge.

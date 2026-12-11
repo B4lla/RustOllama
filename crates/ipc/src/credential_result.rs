@@ -9,6 +9,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, time::{self, Instant}};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+pub mod control;
+
 pub type Hash = [u8; 32];
 const ALPN: &[u8] = b"rustollama-credential-result/1";
 const MAGIC: &[u8; 8] = b"ROCRSL01";
