@@ -1,0 +1,127 @@
+//! Local human terminal panel adapter. Only trusted native application code
+//! may call these functions. This is not a GUI widget, IPC endpoint, human
+//! authentication mechanism or a route for models, web content or automation.
+use super::{Clock,Error,HumanGesture,Phase,Status,Surface,Transport,View,WriteProgress};
+use super::screen::{Cell,Screen};
+use crate::claude::manual::terminal_access::{Binding,Observation};
+
+/// One physical key event, not a string of pasted text or an arbitrary VT
+/// payload. Control keys are explicit and cannot be synthesized from output.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum Key{
+    Text(char),Enter,Backspace,Tab,Escape,Up,Down,Left,Right,
+    Home,End,Delete,PageUp,PageDown,Interrupt,EndOfInput,
+}
+impl Key{
+    fn encode(self,buf:&mut [u8;8])->Result<&[u8],Error>{
+        let fixed:&[u8]=match self{
+            Self::Text(c)=>{
+                if c.is_control(){return Err(Error::Denied);}
+                return Ok(c.encode_utf8(buf).as_bytes());
+            }
+            Self::Enter=>b"\r",Self::Backspace=>b"\x7f",Self::Tab=>b"\t",
+            Self::Escape=>b"\x1b",Self::Up=>b"\x1b[A",Self::Down=>b"\x1b[B",
+            Self::Right=>b"\x1b[C",Self::Left=>b"\x1b[D",Self::Home=>b"\x1b[H",
+            Self::End=>b"\x1b[F",Self::Delete=>b"\x1b[3~",
+            Self::PageUp=>b"\x1b[5~",Self::PageDown=>b"\x1b[6~",
+            Self::Interrupt=>b"\x03",Self::EndOfInput=>b"\x04",
+        };
+        buf[..fixed.len()].copy_from_slice(fixed);
+        Ok(&buf[..fixed.len()])
+    }
+}
+/// The renderer is called synchronously with a borrowed visible grid only.
+/// It must not retain/capture/export cells or return raw terminal contents.
+pub trait Painter{
+    fn paint(&mut self,cells:&[Cell],rows:usize,cols:usize,cursor:(usize,usize))->Result<(),Error>;
+    fn clear(&mut self)->Result<(),Error>;
+}
+/// Owns the sealed surface, screen and transport together. Neither the
+/// backing PTY nor mutable screen is returned to the UI.
+pub struct Panel<T:Transport,C:Clock>{surface:Surface<T,Screen,C>}
+impl<T:Transport,C:Clock> Panel<T,C>{
+    pub fn new(binding:Binding,transport:T,clock:C,rows:usize,cols:usize)->Result<Self,Error>{
+        let mut transport=transport;
+        let screen=match Screen::new(rows,cols){
+            Ok(screen)=>screen,
+            Err(_)=>{let _=transport.request_close();return Err(Error::Limit);}
+        };
+        Ok(Self{surface:Surface::new(binding,transport,screen,clock)?})
+    }
+    pub fn status(&self)->Status{self.surface.status()}
+    pub fn observation(&self)->Observation{self.surface.observation()}
+    /// Must be invoked only by the native supervisor after persisted resume
+    /// acknowledgment, never as a direct UI button or inferred from status.
+    pub fn grant(&mut self,binding:&Binding,until_ms:u64)->Result<Observation,Error>{
+        self.surface.grant(binding,until_ms)
+    }
+    /// The OS/UI input boundary supplies the exact binding and unique
+    /// physical-event sequence; this adapter never generates a new sequence
+    /// for a partial write or retries Pending. No paste or bulk input path.
+    pub fn key(&mut self,binding:&Binding,sequence:u64,key:Key)->Result<WriteProgress,Error>{
+        let mut buf=[0u8;8];
+        let result=match key.encode(&mut buf){
+            Ok(bytes)=>self.surface.submit(HumanGesture{binding,sequence,bytes}),
+            Err(e)=>Err(e),
+        };
+        buf.fill(0);
+        result
+    }
+    /// Poll on the owning UI/native worker even when there is no user
+    /// input. Painting a stale grant is forbidden: sample the clock again
+    /// immediately before borrowing visible cells. Painter failure revokes
+    /// the terminal; an independent native custodian still owns the process.
+    pub fn tick(&mut self,painter:&mut impl Painter)->Result<Status,Error>{
+        let result=self.surface.poll();
+        if let Err(e)=result{
+            let _=painter.clear();
+            return Err(e);
+        }
+        if matches!(self.surface.phase,Phase::Sealed|Phase::HumanOnly){
+            if let Err(e)=self.surface.active_time(){
+                let _=painter.clear();
+                return Err(e);
+            }
+            let (cells,rows,cols)=self.surface.view.visible();
+            if painter.paint(cells,rows,cols,self.surface.view.cursor()).is_err(){
+                let _=painter.clear();
+                return Err(self.surface.fail(Error::Renderer));
+            }
+        }else if painter.clear().is_err(){
+            return Err(self.surface.fail(Error::Renderer));
+        }
+        Ok(self.surface.status())
+    }
+    /// Close on disconnect, revocation or owner loss. Clear the actual
+    /// painter independently of the in-memory screen and native close ACK.
+    pub fn revoke(&mut self,binding:&Binding,painter:&mut impl Painter)->Result<(),Error>{
+        if binding!=&self.surface.binding{return Err(Error::Correlation);}
+        let revoked=self.surface.revoke(binding);
+        let cleared=painter.clear();
+        if cleared.is_err(){return Err(self.surface.fail(Error::Renderer));}
+        revoked
+    }
+}
+#[cfg(all(target_os="linux",feature="claude-linux-pty-lab"))]
+impl<C:Clock,D:Clock> Panel<super::linux_pty::Master<C>,D>{
+    /// Resize both the actual master and its visible grid. New grid is
+    /// intentionally cleared (no history/replay/reflow of sensitive cells).
+    /// Failure closes instead of exposing mismatched screen/PTY state.
+    pub fn resize(&mut self,binding:&Binding,size:super::linux_pty::Size,painter:&mut impl Painter)->Result<(),Error>{
+        if binding!=&self.surface.binding{return Err(Error::Correlation);}
+        if let Err(e)=self.surface.active_time(){
+            let _=painter.clear();return Err(e);
+        }
+        let (rows,cols)=size.dimensions();
+        let screen=Screen::new(rows,cols).map_err(|_|Error::Limit)?;
+        if self.surface.transport.resize(size).is_err(){
+            let _=painter.clear();return Err(self.surface.fail(Error::Io));
+        }
+        self.surface.view=screen;
+        if painter.clear().is_err(){return Err(self.surface.fail(Error::Renderer));}
+        if let Err(e)=self.surface.active_time(){
+            let _=painter.clear();return Err(e);
+        }
+        Ok(())
+    }
+}

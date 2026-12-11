@@ -228,3 +228,6 @@ pub mod screen;
 
 #[cfg(all(target_os="linux",feature="claude-linux-pty-lab"))]
 pub mod linux_pty;
+
+/// Trusted UI-only typed keyboard and screen painting adapter.
+pub mod local_panel;

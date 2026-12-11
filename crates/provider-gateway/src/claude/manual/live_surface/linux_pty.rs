@@ -15,6 +15,7 @@ impl Size{
         if rows==0||rows>80||cols==0||cols>240{return Err(Error::Size);}
         Ok(Self{rows,cols})
     }
+    pub fn dimensions(self)->(usize,usize){(usize::from(self.rows),usize::from(self.cols))}
     fn native(self)->Winsize{Winsize{ws_row:self.rows,ws_col:self.cols,ws_xpixel:0,ws_ypixel:0}}
 }
 /// Only the trusted native process launcher may consume the user side.
