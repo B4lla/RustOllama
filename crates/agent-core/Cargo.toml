@@ -9,9 +9,35 @@ license.workspace = true
 [dependencies]
 ai-domain = { path = "../domain" }
 ai-tool-broker = { path = "../tool-broker" }
+ai-workspace = { path = "../workspace", optional = true }
+ai-git-inspect = { path = "../git-inspect", optional = true }
+ai-persistence = { path = "../persistence", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+yaml-rust2 = { version = "=0.10.4", default-features = false, optional = true }
+
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+ai-provider-gateway = { path = "../provider-gateway", optional = true }
+ai-runtime = { path = "../runtime", optional = true }
+ai-runtime-llamacpp = { path = "../runtime-llamacpp", optional = true }
+reqwest = { workspace = true, optional = true }
+
+[features]
+agent-history-lab = ["dep:ai-persistence"]
+agent-manual-tools-lab = ["dep:ai-workspace", "dep:ai-git-inspect"]
+agent-resident-lab = ["dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]
+skill-studio-lab = ["dep:yaml-rust2"]
+skill-studio-storage = ["skill-studio-lab", "dep:sqlx", "dep:tempfile", "dep:tokio"]
+skill-studio-provider = ["skill-studio-lab", "dep:ai-provider-gateway"]
+skill-studio-local = ["skill-studio-provider", "dep:ai-runtime", "dep:ai-runtime-llamacpp", "dep:reqwest", "dep:tokio"]
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
