@@ -29,7 +29,11 @@ use tokio::{
     time::sleep_until,
 };
 
-pub const WORKER: &str = "lab-f15-llama-pipe-v1";
+mod progress;
+use progress::Publisher;
+pub use progress::{Progress, ProgressReceiver};
+
+pub const WORKER: &str = "lab-f15-llama-pipe-v2";
 const CONTEXT: u64 = 512;
 const MAX_PROMPT: usize = 4096;
 const MAX_TEXT: usize = 8192;
@@ -110,7 +114,7 @@ impl Files {
 
 /// Exact policy for the lab profile, separate from runtime and weights hashes.
 pub fn configuration() -> Digest {
-    Sha256::digest(b"rustollama/f15/llama-pipe/v1/cpu/ctx512/threads1/greedy/no-tools").into()
+    Sha256::digest(b"rustollama/f15/llama-pipe/v2/cpu/ctx512/threads1/greedy/no-tools").into()
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -130,6 +134,7 @@ pub enum Outcome {
 
 #[must_use]
 pub struct Running {
+    progress: Publisher,
     child: Child,
     dispatch: Dispatch,
     prompt: String,
@@ -220,6 +225,7 @@ fn spawn(
         .spawn()
         .map_err(HostError::Spawn)?;
     Ok(Running {
+        progress: Publisher::new(),
         child,
         dispatch: dispatch.clone(),
         prompt,
@@ -235,6 +241,11 @@ impl Running {
         agent_catalog::record_local_launch(catalog, &self.dispatch.reservation.scope, intent, pid)
             .map_err(HostError::Journal)?;
         Ok(())
+    }
+
+    /// Only the trusted host holding this actual local worker can observe it.
+    pub fn subscribe_progress(&self) -> ProgressReceiver {
+        self.progress.subscribe()
     }
 
     pub async fn finish(
@@ -257,7 +268,7 @@ impl Running {
                 biased;
                 _ = &mut cancel => Outcome::Cancelled,
                 _ = sleep_until(self.deadline.into()) => Outcome::TimedOut,
-                value = generate(&mut self.child, self.prompt.as_bytes(), self.budget) =>
+                value = generate(&mut self.child, self.prompt.as_bytes(), self.budget, &self.progress) =>
                     value.map_or(Outcome::Failed, Outcome::AwaitingReview),
             }
         };
@@ -294,6 +305,12 @@ impl Running {
                 coordinator.confirm_stop(&r.scope, &r.parent, release, Completion::Failed)?;
             }
         }
+        self.progress.publish(match &outcome {
+            Outcome::AwaitingReview(g) => review_progress(g),
+            Outcome::Cancelled => Progress::Cancelled,
+            Outcome::TimedOut => Progress::TimedOut,
+            Outcome::Failed => Progress::Failed,
+        });
         Ok(outcome)
     }
 }
@@ -340,42 +357,130 @@ fn report(dispatch: &Dispatch, g: &Generation) -> Result<(Report, Vec<u8>), Erro
 
 pub mod gateway;
 
-// Direct child with no listener and no descendants. The response is a fixed
-// little-endian frame, not logs; stderr is never mixed into model output.
-async fn generate(child: &mut Child, prompt: &[u8], budget: u64) -> Result<Generation, Error> {
+fn review_progress(g: &Generation) -> Progress {
+    Progress::AwaitingReview {
+        prompt_tokens: g.prompt_tokens,
+        completion_tokens: g.completion_tokens,
+    }
+}
+
+fn frame_word(frame: &[u8], offset: usize) -> Result<u64, Error> {
+    let bytes = frame
+        .get(offset..offset + 4)
+        .ok_or(Error::Protocol)?
+        .try_into()
+        .map_err(|_| Error::Protocol)?;
+    Ok(u32::from_le_bytes(bytes).into())
+}
+
+#[derive(Default)]
+struct Sequence {
+    phase: u64,
+    prompt: u64,
+    sampled: u64,
+}
+
+impl Sequence {
+    fn progress(&mut self, frame: &[u8; HEADER], budget: u64) -> Result<Progress, Error> {
+        let phase = frame_word(frame, 4)?;
+        let prompt = frame_word(frame, 8)?;
+        let sampled = frame_word(frame, 12)?;
+        if frame.get(..4) != Some(b"F15P") || prompt + sampled > budget.min(CONTEXT) || sampled > 64
+        {
+            return Err(Error::Protocol);
+        }
+        let value = match (self.phase, phase) {
+            (0, 1) if prompt == 0 && sampled == 0 => Progress::LoadingModel,
+            (1, 2) if prompt > 0 && prompt < budget.min(CONTEXT) && sampled == 0 => {
+                Progress::EvaluatingPrompt {
+                    prompt_tokens: prompt,
+                }
+            }
+            (2 | 3, 3) if prompt == self.prompt && sampled == self.sampled + 1 => {
+                Progress::Generating {
+                    prompt_tokens: prompt,
+                    sampled_tokens: sampled,
+                }
+            }
+            _ => return Err(Error::Protocol),
+        };
+        (self.phase, self.prompt, self.sampled) = (phase, prompt, sampled);
+        Ok(value)
+    }
+
+    fn accepts(&self, generation: &Generation) -> bool {
+        self.phase == 3
+            && self.prompt == generation.prompt_tokens
+            && self.sampled == generation.completion_tokens
+    }
+}
+
+// Direct child with no listener or descendants. Fixed-size progress headers
+// contain counters only. A complete matching final frame, EOF and successful
+// exit are all required before the result is considered for local review.
+async fn generate(
+    child: &mut Child,
+    prompt: &[u8],
+    budget: u64,
+    progress: &Publisher,
+) -> Result<Generation, Error> {
     let mut stdin = child.stdin.take().ok_or(Error::Protocol)?;
-    let stdout = child.stdout.take().ok_or(Error::Protocol)?;
+    let mut stdout = child.stdout.take().ok_or(Error::Protocol)?;
     stdin.write_all(prompt).await.map_err(|_| Error::Protocol)?;
     drop(stdin);
-    let mut bytes = Vec::new();
+    let generation = read_generation(&mut stdout, budget, progress).await?;
+    if !child.wait().await.map_err(|_| Error::Protocol)?.success() {
+        return Err(Error::Protocol);
+    }
+    Ok(generation)
+}
+
+async fn read_generation(
+    stdout: &mut (impl tokio::io::AsyncRead + Unpin),
+    budget: u64,
+    progress: &Publisher,
+) -> Result<Generation, Error> {
+    let mut frames = Sequence::default();
+    let mut header = [0; HEADER];
+    loop {
+        stdout
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| Error::Protocol)?;
+        if header.get(..4) == Some(b"F15G") {
+            break;
+        }
+        progress.publish(frames.progress(&header, budget)?);
+        // Keep cancellation/deadline responsive even if a small model has
+        // already put all progress frames in the pipe.
+        tokio::task::yield_now().await;
+    }
+    let size = usize::try_from(frame_word(&header, 12)?).map_err(|_| Error::Protocol)?;
+    if size == 0 || size > MAX_TEXT {
+        return Err(Error::Protocol);
+    }
+    let mut bytes = header.to_vec();
+    bytes.resize(HEADER + size, 0);
     stdout
-        .take((HEADER + MAX_TEXT + 1) as u64)
-        .read_to_end(&mut bytes)
+        .read_exact(&mut bytes[HEADER..])
         .await
         .map_err(|_| Error::Protocol)?;
-    if bytes.len() > HEADER + MAX_TEXT
-        || !child.wait().await.map_err(|_| Error::Protocol)?.success()
+    let generation = validate_completion(&bytes, budget)?;
+    if !frames.accepts(&generation)
+        || stdout.read(&mut [0]).await.map_err(|_| Error::Protocol)? != 0
     {
         return Err(Error::Protocol);
     }
-    validate_completion(&bytes, budget)
+    Ok(generation)
 }
 
 fn validate_completion(raw: &[u8], budget: u64) -> Result<Generation, Error> {
-    let word = |offset| -> Result<u64, Error> {
-        let bytes = raw
-            .get(offset..offset + 4)
-            .ok_or(Error::Protocol)?
-            .try_into()
-            .map_err(|_| Error::Protocol)?;
-        Ok(u32::from_le_bytes(bytes).into())
-    };
     if raw.get(..4) != Some(b"F15G") {
         return Err(Error::Protocol);
     }
-    let prompt_tokens = word(4)?;
-    let completion_tokens = word(8)?;
-    let size = word(12)? as usize;
+    let prompt_tokens = frame_word(raw, 4)?;
+    let completion_tokens = frame_word(raw, 8)?;
+    let size = frame_word(raw, 12)? as usize;
     let text = std::str::from_utf8(raw.get(HEADER..).ok_or(Error::Protocol)?)
         .map_err(|_| Error::Protocol)?;
     if prompt_tokens == 0
@@ -400,6 +505,85 @@ fn validate_completion(raw: &[u8], budget: u64) -> Result<Generation, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn progress_frames_are_bounded_ordered_and_match_the_final_result() -> Result<(), Error> {
+        fn frame(kind: &[u8; 4], a: u32, b: u32, c: u32) -> Vec<u8> {
+            [
+                kind.as_slice(),
+                &a.to_le_bytes(),
+                &b.to_le_bytes(),
+                &c.to_le_bytes(),
+            ]
+            .concat()
+        }
+        let frames = [
+            frame(b"F15P", 1, 0, 0),
+            frame(b"F15P", 2, 4, 0),
+            frame(b"F15P", 3, 4, 1),
+            frame(b"F15P", 3, 4, 2),
+            frame(b"F15G", 4, 2, 2),
+            b"ok".to_vec(),
+        ];
+        let publisher = Publisher::new();
+        let receiver = publisher.subscribe();
+        assert_eq!(receiver.current(), Progress::Started);
+        assert_eq!(
+            read_generation(&mut frames.concat().as_slice(), 6, &publisher)
+                .await?
+                .text,
+            "ok"
+        );
+        assert_eq!(
+            receiver.current(),
+            Progress::Generating {
+                prompt_tokens: 4,
+                sampled_tokens: 2
+            }
+        );
+        drop(publisher);
+        assert_eq!(receiver.current(), Progress::UnconfirmedExit);
+
+        let valid = frames.concat();
+        let cases = [
+            frames[4..].concat(), // old bridge without progress
+            [
+                frames[..2].concat(),
+                frame(b"F15P", 3, 4, 2),
+                frames[3..].concat(),
+            ]
+            .concat(), // skip
+            [frames[..3].concat(), frames[2..].concat()].concat(), // replay
+            [
+                frames[..3].concat(),
+                frame(b"F15P", 3, 5, 2),
+                frames[4..].concat(),
+            ]
+            .concat(), // changed prompt
+            [
+                frames[..4].concat(),
+                frame(b"F15G", 4, 1, 2),
+                b"ok".to_vec(),
+            ]
+            .concat(), // mismatch
+            [frames[..4].concat(), frame(b"F15G", 4, 2, 8193)].concat(), // oversized
+            valid[..valid.len() - 1].to_vec(), // truncated
+            [valid.clone(), vec![0]].concat(), // trailing bytes
+        ];
+        for invalid in cases {
+            assert!(
+                read_generation(&mut invalid.as_slice(), 6, &Publisher::new())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            read_generation(&mut valid.as_slice(), 5, &Publisher::new())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_a_complete_bounded_reply_can_be_reviewed() -> Result<(), Error> {
         let sample = b"F15G\x02\0\0\0\x03\0\0\0\x06\0\0\0sample";

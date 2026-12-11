@@ -1,5 +1,8 @@
 //! Trusted daemon adapter for an admitted gateway task, not a provider tool.
-use super::{Error as WorkerError, Files, Generation, Running, prepare, release, report, spawn};
+use super::{
+    Error as WorkerError, Files, Generation, Progress, ProgressReceiver, Running, prepare, release,
+    report, review_progress, spawn,
+};
 use crate::{
     agent_catalog,
     delegation_worker::{elapsed_ms, reap},
@@ -15,7 +18,7 @@ use ai_domain::EvidenceId;
 use sha2::{Digest as _, Sha256};
 use std::{
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::time::sleep_until;
@@ -44,6 +47,7 @@ pub struct GatewayRun {
     running: Running,
     handle: Handle,
     session: Session,
+    catalog: PathBuf,
 }
 
 pub enum Outcome {
@@ -74,6 +78,7 @@ pub fn start(
     parent_start: Instant,
     prompt: String,
 ) -> Result<GatewayRun, Error> {
+    let catalog = std::path::absolute(catalog).map_err(|error| journal(error.into()))?;
     let r = &dispatch.reservation;
     if handle.instance != gateway.instance()
         || handle.task != r.task
@@ -96,20 +101,44 @@ pub fn start(
     if budget < 2 || Instant::now() >= deadline {
         return Err(WorkerError::Invalid.into());
     }
-    agent_catalog::record_dispatch_intent(catalog, &r.scope, &intent)
-        .map_err(crate::delegation_worker::Error::Journal)
-        .map_err(WorkerError::Host)?;
+    agent_catalog::record_dispatch_intent(&catalog, &r.scope, &intent).map_err(journal)?;
     gateway.checkpoint_dispatch(elapsed(parent_start)?, live, dispatch)?;
     let running = spawn(files, dispatch, parent_start, prompt, deadline, budget)?;
-    running.record_launch(catalog, &intent)?;
+    running.record_launch(&catalog, &intent)?;
     Ok(GatewayRun {
         running,
         handle: handle.clone(),
         session: live.session.clone(),
+        catalog,
     })
 }
 
+fn journal(error: agent_catalog::Error) -> Error {
+    WorkerError::Host(crate::delegation_worker::Error::Journal(error)).into()
+}
+
 impl GatewayRun {
+    /// An exact, live handle is required at subscription time. The receiver
+    /// stays inside the trusted local host and is never offered to providers.
+    pub fn subscribe_progress(
+        &self,
+        gateway: &mut Gateway,
+        live: &Live,
+        handle: &Handle,
+    ) -> Result<ProgressReceiver, Error> {
+        if self.handle != *handle
+            || self.session != live.session
+            || gateway.instance() != self.handle.instance
+        {
+            return Err(Error::Scope);
+        }
+        let status = gateway.status(elapsed(self.running.parent_start)?, live, handle)?;
+        if status.state != State::Running || status.waiting_for_user {
+            return Err(g::Error::Busy.into());
+        }
+        Ok(self.running.subscribe_progress())
+    }
+
     /// The host must signal cancellation if the live grant is revoked before
     /// expiry. This worker cannot refresh the old grant or resume execution.
     pub async fn finish(
@@ -137,7 +166,7 @@ impl GatewayRun {
                 biased;
                 _ = &mut cancel => outcome = Outcome::Cancelled,
                 _ = sleep_until(running.deadline.into()) => outcome = Outcome::TimedOut,
-                result = super::generate(&mut running.child, running.prompt.as_bytes(), running.budget) =>
+                result = super::generate(&mut running.child, running.prompt.as_bytes(), running.budget, &running.progress) =>
                     match result {
                         Ok(g) => generated = Some(g),
                         Err(_) => outcome = Outcome::Failed,
@@ -168,6 +197,7 @@ impl GatewayRun {
                 let result = report.result.evidence.clone();
                 let digest = Sha256::digest(&bytes).into();
                 gateway.report(now, live, receipt, report)?;
+                running.progress.publish(review_progress(&generation));
                 return Ok(Outcome::AwaitingReview(Box::new(PendingOutput {
                     generation,
                     bytes,
@@ -175,6 +205,7 @@ impl GatewayRun {
                     result,
                     task: self.handle,
                     session: self.session,
+                    catalog: self.catalog,
                 })));
             }
         }
@@ -183,6 +214,13 @@ impl GatewayRun {
         } else {
             gateway.abandon_reaped(receipt)?;
         }
+        running.progress.publish(match outcome {
+            Outcome::Cancelled => Progress::Cancelled,
+            Outcome::TimedOut => Progress::TimedOut,
+            Outcome::Failed => Progress::Failed,
+            Outcome::AuthorizationLost => Progress::AuthorizationLost,
+            Outcome::AwaitingReview(_) => return Err(g::Error::State.into()),
+        });
         Ok(outcome)
     }
 }
@@ -196,6 +234,7 @@ pub struct PendingOutput {
     result: EvidenceId,
     task: Handle,
     session: Session,
+    catalog: PathBuf,
 }
 
 impl PendingOutput {
@@ -210,6 +249,33 @@ impl PendingOutput {
     }
     pub fn artifact_bytes(&self) -> u64 {
         self.bytes.len() as u64
+    }
+
+    /// Store the exact local review on the catalog that admitted this task.
+    /// The caller must review first; retrying a failed write neither repeats
+    /// the review nor exposes the result. A receipt is not an export grant.
+    pub fn checkpoint_reviewed(
+        &self,
+        gateway: &mut Gateway,
+        now: u64,
+        live: &Live,
+    ) -> Result<(), Error> {
+        if self.task.instance != gateway.instance() || self.session != live.session {
+            return Err(Error::Scope);
+        }
+        let status = gateway.status(now, live, &self.task)?;
+        if !matches!(status.state, State::Accepted | State::Rejected) || status.waiting_for_user {
+            return Err(g::Error::State.into());
+        }
+        let receipt = gateway.capture_terminal_task(now, live, &self.task)?;
+        let [task] = receipt.record().tasks() else {
+            return Err(g::Error::State.into());
+        };
+        if task.result_evidence.as_deref() != Some(self.result.as_str()) {
+            return Err(Error::Scope);
+        }
+        agent_catalog::record_terminal_task(&self.catalog, &self.session.scope, &receipt)
+            .map_err(journal)
     }
 
     /// The caller can return these exact reviewed bytes to the parent only

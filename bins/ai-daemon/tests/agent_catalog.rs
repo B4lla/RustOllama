@@ -1596,7 +1596,7 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
     };
     use ai_daemon::{
         agent_catalog,
-        inference_worker::{Files, gateway as host},
+        inference_worker::{Files, Progress, gateway as host},
     };
     use ai_domain::EvidenceId;
     use sha2::{Digest, Sha256};
@@ -1676,11 +1676,40 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
     )
     .map_err(core_error)?;
     assert!(gateway.capture_terminal_task(now(), &live, &first).is_err());
-    let host::Outcome::AwaitingReview(first_output) = run
-        .finish(&mut gateway, &live, std::future::pending())
-        .await
-        .map_err(core_error)?
-    else {
+    assert!(
+        run.subscribe_progress(&mut gateway, &live, &followup)
+            .is_err()
+    );
+    let mut progress = run
+        .subscribe_progress(&mut gateway, &live, &first)
+        .map_err(core_error)?;
+    assert_eq!(progress.current(), Progress::Started);
+    let watch = async {
+        let mut observations = Vec::new();
+        while let Some(state) = progress.changed().await {
+            observations.push(state);
+        }
+        observations
+    };
+    let (result, observed) = tokio::join!(
+        run.finish(&mut gateway, &live, std::future::pending()),
+        watch
+    );
+    assert!(observed.iter().any(|state| matches!(
+        state,
+        Progress::Generating {
+            prompt_tokens: 5,
+            sampled_tokens: 1..=3
+        }
+    )));
+    assert_eq!(
+        observed.last(),
+        Some(&Progress::AwaitingReview {
+            prompt_tokens: 5,
+            completion_tokens: 3
+        })
+    );
+    let host::Outcome::AwaitingReview(first_output) = result.map_err(core_error)? else {
         return Err(io::Error::other("first task did not produce output").into());
     };
     assert_eq!(
@@ -1691,6 +1720,12 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
         State::Queued
     );
     assert!(gateway.capture_terminal_task(now(), &live, &first).is_err());
+    assert!(
+        first_output
+            .checkpoint_reviewed(&mut gateway, now(), &live)
+            .is_err()
+    );
+
     assert!(
         gateway
             .start(
@@ -1747,15 +1782,16 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
         recovery(dir.path())?["unresolved"].as_array().map(Vec::len),
         Some(1)
     );
-    let receipt = gateway
-        .capture_terminal_task(now(), &live, &first)
-        .map_err(core_error)?;
     assert!(
         gateway.seal_history(now(), &live).is_err(),
         "dependent dispatch still holds its slot"
     );
-    agent_catalog::record_terminal_task(dir.path(), &live.session.scope, &receipt)?;
-    agent_catalog::record_terminal_task(dir.path(), &live.session.scope, &receipt)?;
+    first_output
+        .checkpoint_reviewed(&mut gateway, now(), &live)
+        .map_err(core_error)?;
+    first_output
+        .checkpoint_reviewed(&mut gateway, now(), &live)
+        .map_err(core_error)?;
     assert_eq!(recovery(dir.path())?["terminal_intents"], 1);
     let key_index = catalog_status(dir.path(), &[])?;
     let key = key_index["runs"][0]["run_key"]
@@ -1826,6 +1862,9 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
             },
             true,
         )
+        .map_err(core_error)?;
+    second
+        .checkpoint_reviewed(&mut gateway, now(), &live)
         .map_err(core_error)?;
     let aggregate = gateway
         .aggregate_local(&[first, followup])
@@ -2147,5 +2186,75 @@ async fn real_gguf_crash_recovers_capacity_without_replaying_or_publishing() -> 
         serde_json::from_str::<Value>(&good(result(dir, "history", "owner", &[], None)?)?)?["runs"],
         serde_json::json!([])
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn real_gateway_gguf_cancels_during_sampled_progress_without_leaking_usage() -> TestResult {
+    use ai_daemon::{
+        agent_catalog,
+        inference_worker::{Progress, gateway as host},
+    };
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (files, runtime, model) = crash_gguf_files()?;
+    let (mut gateway, live, handle, dispatch) =
+        gateway_launch(53, runtime, model, Sha256::digest(b"hello").into())?;
+    let clock = Instant::now() - Duration::from_millis(5);
+    let active = host::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        dir.path(),
+        &files,
+        clock,
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    let mut sampling = active
+        .subscribe_progress(&mut gateway, &live, &handle)
+        .map_err(core_error)?;
+    let final_state = active
+        .subscribe_progress(&mut gateway, &live, &handle)
+        .map_err(core_error)?;
+    let saw_sampling = std::cell::Cell::new(false);
+    let outcome = active
+        .finish(&mut gateway, &live, async {
+            while let Some(state) = sampling.changed().await {
+                if matches!(
+                    state,
+                    Progress::Generating {
+                        prompt_tokens: 5,
+                        sampled_tokens: 1..=3
+                    }
+                ) {
+                    saw_sampling.set(true);
+                    return;
+                }
+            }
+            std::future::pending().await
+        })
+        .await
+        .map_err(core_error)?;
+    assert!(saw_sampling.get());
+    assert!(matches!(outcome, host::Outcome::Cancelled));
+    assert_eq!(final_state.current(), Progress::Cancelled);
+    assert!(!serde_json::to_string(&final_state.current())?.contains("tokens"));
+    let sealed = gateway
+        .seal_history(clock.elapsed().as_millis() as u64, &live)
+        .map_err(core_error)?;
+    agent_catalog::record_history(dir.path(), &live.session.scope, &sealed)?;
+    let index = catalog_status(dir.path(), &[])?;
+    let key = index["runs"][0]["run_key"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing run key"))?;
+    let details = catalog_status(dir.path(), &["--run", key])?;
+    assert_eq!(details["run"]["tasks"][0]["outcome"], "cancelled");
+    assert!(details["run"]["tasks"][0]["reported_tokens"].is_null());
     Ok(())
 }

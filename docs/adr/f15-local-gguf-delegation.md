@@ -1,5 +1,7 @@
 # F15: delegación local con GGUF en Linux
 
+Para el protocolo actual del bridge, véase [progreso local v2](f15-live-progress.md). Los comandos de compilación siguen siendo los mismos; volver a compilar y verificar la nueva huella.
+
 El supervisor del daemon admite un perfil experimental CPU. Vincula la
 reserva al hash del ejecutable nativo, el GGUF, la configuración fija y los
 bytes exactos del prompt; solo se entrega contexto congelado y autorizado por

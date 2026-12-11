@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Progreso del bridge y recibos del resultado revisado
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 28 del daemon y cinco opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. Las integraciones observaron contadores reales antes de la revisión, probaron dos tareas consecutivas con recibos exactos y verificaron que cancelar durante generación no guarda uso parcial. Se rechazaron el protocolo antiguo sin progreso, secuencias inválidas, salida truncada, contadores contradictorios y bytes sobrantes. [Comandos y límites](docs/adr/f15-live-progress.md). No se acredita UI, proveedor real, Windows ni remoto.
+
 ## PR-12 — Vista de estado durable de delegaciones
 
 Linux, Rust 1.85.1: 51 pruebas de núcleo, 27 del daemon y cuatro opt-in con llama.cpp y GGUF sintético. Formato de archivos modificados, Clippy estricto y build correctos. La CLI devuelve 34 runs en dos páginas sin duplicados, rechaza ámbito ajeno y registros contradictorios; los casos GGUF distinguen recibo parcial, archivo completo y salida física sin resultado, sin mostrar prompts, contenido, evidencias ni desafíos. [Uso y reproducción](docs/adr/f15-delegation-status.md). No se acredita UI, telemetría continua, Windows ni remoto.

@@ -1,6 +1,6 @@
 // Fixed offline libllama bridge. Build only against the pinned API in the ADR.
 // No shell, listener, chat template, tools, downloads, or runtime options from
-// stdin. Input: frozen UTF-8 prompt then EOF. Output: one final F15G frame.
+// stdin. Input: frozen UTF-8 prompt then EOF. Output: bounded F15P counters, then F15G.
 #include "llama.h"
 
 #include <algorithm>
@@ -27,6 +27,11 @@ bool write_word(uint32_t value) {
         static_cast<unsigned char>(value >> 16), static_cast<unsigned char>(value >> 24)
     };
     return std::fwrite(b, 1, sizeof(b), stdout) == sizeof(b);
+}
+
+bool progress(uint32_t phase, uint32_t prompt, uint32_t sampled) {
+    return std::fwrite("F15P", 1, 4, stdout) == 4 && write_word(phase)
+        && write_word(prompt) && write_word(sampled) && std::fflush(stdout) == 0;
 }
 
 bool eval(llama_context * ctx, llama_batch_ext * batch,
@@ -61,6 +66,7 @@ int main(int argc, char ** argv) {
     if (std::ferror(stdin) || size == 0 || size > max_prompt
         || std::string_view(prompt.data(), size).find('\0') != std::string_view::npos) return 2;
 
+    if (!progress(1, 0, 0)) return 5;
     llama_log_set(quiet, nullptr);
     llama_backend_init();
     const struct Backend { ~Backend() { llama_backend_free(); } } backend;
@@ -87,6 +93,7 @@ int main(int argc, char ** argv) {
     const int used_context = std::min(context, llama_model_n_ctx_train(model.get()));
     budget = std::min(budget, used_context);
     if (n <= 0 || n >= budget) return 4;
+    if (!progress(2, n, 0)) return 5;
     auto params = llama_context_default_params();
     params.n_ctx = used_context;
     params.n_batch = context;
@@ -112,6 +119,7 @@ int main(int argc, char ** argv) {
         const llama_token token = llama_sampler_sample(sampler.get(), ctx.get(), -1);
         if (token < 0) return 4;
         ++generated; // count even a sampled EOS, not just displayed pieces
+        if (!progress(3, n, generated)) return 5;
         if (llama_vocab_is_eog(vocab, token)) break;
         std::array<char, max_text> piece{};
         const int count = llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, false);
