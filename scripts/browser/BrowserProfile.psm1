@@ -121,13 +121,15 @@ function New-BrowserProfile {
     $bytes=[Text.UTF8Encoding]::new($false,$true).GetBytes((ConvertTo-Json -InputObject $value -Compress -Depth 6))
     # Apply the same strict schema before writing; no partial valid revision.
     $null=ConvertFrom-BrowserProfileBytes $bytes
+    $created=$false
     $temp=[IO.Path]::Combine([IO.Path]::GetDirectoryName($path),'.rustollama-profile-'+[Guid]::NewGuid().ToString('N')+'.tmp')
     try {
         $stream=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $created=$true
         try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush($true) } finally {$stream.Dispose()}
         # Same-directory move; never overwrite an existing profile revision.
         [IO.File]::Move($temp,$path,$false)
-    } finally { if ([IO.File]::Exists($temp)) {[IO.File]::Delete($temp)} }
+    } finally { if ($created -and [IO.File]::Exists($temp)) {[IO.File]::Delete($temp)} }
     return [pscustomobject]@{Path=$path;Sha256=(Get-ProfileHash $bytes)}
 }
 

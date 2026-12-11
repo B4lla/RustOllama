@@ -23,7 +23,7 @@ $form.Text = 'RustOllama · Navegador revisado · ' + $browserProfile.name
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
-$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ContextReview=$session.ContextReview; ActiveStage=$null; Bookmarks=@($browserProfile.bookmarks); ProfileDirty=$false }
+$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ContextReview=$session.ContextReview; ActiveStage=$null; Bookmarks=@($browserProfile.bookmarks); ProfileDirty=$false; DraftName=$(if ($browserProfile.name -eq 'Sesión temporal') {'Personal'} else {$browserProfile.name}); DraftRemote=[bool]$browserProfile.remote_ask; DraftActive=[bool]$browserProfile.active_artifact_ask; DraftContext=[bool]$browserProfile.context_ask }
 try {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
@@ -412,16 +412,21 @@ try {
         $dialogState=@{Open=$null}
         try {
             $top=[Windows.Forms.FlowLayoutPanel]::new()
-            $top.Dock='Top';$top.Height=82;$top.WrapContents=$true
+            $top.Dock='Top';$top.Height=108;$top.WrapContents=$true
             $name=New-Input $top 210 'Nombre de perfil' 48
-            $name.Text=if ($browserProfile.name -eq 'Sesión temporal') {'Personal'} else {$browserProfile.name}
+            $name.Text=$state.DraftName
             $askRemote=[Windows.Forms.CheckBox]::new();$askRemote.Text='HTTPS con revisión';$askRemote.AutoSize=$true
-            $askRemote.Checked=[bool]$browserProfile.remote_ask
+            $askRemote.Checked=$state.DraftRemote
             $askActive=[Windows.Forms.CheckBox]::new();$askActive.Text='HTML/JS aislado';$askActive.AutoSize=$true
-            $askActive.Checked=[bool]$browserProfile.active_artifact_ask
+            $askActive.Checked=$state.DraftActive
             $askContext=[Windows.Forms.CheckBox]::new();$askContext.Text='Contexto con revisión';$askContext.AutoSize=$true
-            $askContext.Checked=[bool]$browserProfile.context_ask
+            $askContext.Checked=$state.DraftContext
             foreach ($option in @($askRemote,$askActive,$askContext)) {$top.Controls.Add($option)}
+            $notice=[Windows.Forms.Label]::new();$notice.AutoSize=$true;$notice.Text='Preferencias para la próxima sesión. No modifican los permisos actuales.';$top.Controls.Add($notice)
+            $name.Add_TextChanged({$state.DraftName=$name.Text;$state.ProfileDirty=$true})
+            $askRemote.Add_CheckedChanged({$state.DraftRemote=$askRemote.Checked;$state.ProfileDirty=$true})
+            $askActive.Add_CheckedChanged({$state.DraftActive=$askActive.Checked;$state.ProfileDirty=$true})
+            $askContext.Add_CheckedChanged({$state.DraftContext=$askContext.Checked;$state.ProfileDirty=$true})
             $list=[Windows.Forms.ListBox]::new();$list.Dock='Fill';$list.HorizontalScrollbar=$true
             $list.AccessibleName='Marcadores revisados'
             $bar=[Windows.Forms.FlowLayoutPanel]::new();$bar.Dock='Bottom';$bar.Height=46
@@ -735,7 +740,7 @@ try {
     })
     $form.Add_FormClosing({
         param($sender,$eventArgs)
-        if ($state.ProfileDirty -and [Windows.Forms.MessageBox]::Show($form,'Hay cambios de marcadores sin guardar. ¿Cerrar igualmente?','Perfil no guardado','YesNo','Warning','Button2') -ne 'Yes') {
+        if ($state.ProfileDirty -and [Windows.Forms.MessageBox]::Show($form,'Hay cambios de perfil o marcadores sin guardar. ¿Cerrar igualmente?','Perfil no guardado','YesNo','Warning','Button2') -ne 'Yes') {
             $eventArgs.Cancel=$true;return
         }
         if ($null -ne $state.ActiveStage) {
