@@ -3,6 +3,7 @@
 //! The caller owns authorization, OS isolation, pinning and retention.
 pub mod overlay;
 pub mod source;
+pub mod apply;
 use super::{Encoding, Error, Hash, LineEndings, Mirror, Revision, Scope, Stage};
 use sha2::{Digest, Sha256};
 use std::{

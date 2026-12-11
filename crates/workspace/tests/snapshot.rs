@@ -632,3 +632,71 @@ fn pipeline_reviewed_bundle_publishes_disjoint_changes_without_touching_source()
     assert_eq!(ok(fs::read(local.path().join("b"))),b"base");
     assert_eq!(ok(journal.read()).map(|o|o.revision().hash()),Some(report.revision));
 }
+
+#[cfg(unix)]
+#[test]
+fn approved_text_batch_applies_and_rolls_back_without_touching_excluded_files() {
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply::{self,Outcome}};
+    let local=dir(); let staging=dir(); let control=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    ok(fs::write(local.path().join("b"),b"abc"));
+    ok(fs::write(local.path().join(".env"),b"private"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true));
+    let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100)); receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"abc"),b"abc".to_vec())]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    ok(fs::write(overlay.path().join("code/a"),b"new"));
+    ok(fs::write(overlay.path().join("code/b"),b"next"));
+    let rules=ok(Rules::new(base,vec![]));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    let target=candidate.revision().hash();
+    assert!(matches!(apply::apply_text_updates(&source,base,&candidate,base.hash(),target,&controls,[25;32],false,true),Err(apply::ApplyError::Protocol(Error::Scope))));
+    let Outcome::Applied{receipts}=ok(apply::apply_text_updates(&source,base,&candidate,base.hash(),target,&controls,[25;32],true,true)) else {panic!("expected complete application")};
+    assert_eq!(receipts.len(),2);
+    assert_eq!(ok(fs::read(local.path().join("a"))),b"new");
+    assert_eq!(ok(fs::read(local.path().join("b"))),b"next");
+    assert_eq!(ok(fs::read(local.path().join(".env"))),b"private");
+    ok(apply::rollback_text_update(&source,&receipts[1],control.path(),true,true));
+    assert_eq!(ok(fs::read(local.path().join("b"))),b"abc");
+    ok(fs::write(local.path().join("a"),b"intervening"));
+    assert!(matches!(apply::rollback_text_update(&source,&receipts[0],control.path(),true,true),Err(apply::ApplyError::Protocol(Error::Conflict))));
+}
+#[cfg(unix)]
+#[test]
+fn text_batch_preflight_refuses_stale_source_and_unsupported_additions() {
+    use ai_workspace::sync::Pin;
+    use snapshot::{source::Source as LocalSource,overlay::{Rules,capture},apply};
+    let local=dir(); let staging=dir(); let control=dir();
+    ok(fs::write(local.path().join("a"),b"abc"));
+    let source=ok(LocalSource::open(scope(),BTreeMap::from([("code".into(),local.path().to_path_buf())]),vec![],true));
+    let first=ok(source.capture(None,[20;32],true)); let base=first.revision();
+    let mut m=ok(Mirror::new(scope(),Node{id:[6;32],epoch:[7;32]},0));
+    let stage=ok(m.stage(0,base.clone(),None,true,100)); receipts(&mut m,&stage);
+    ok(m.publish(2,Publication{stage:stage.clone(),manifest:base.manifest().hash(),evidence:[21;32],committed_and_pinned:true}));
+    let mut blobs=Source{scope:scope(),blobs:BTreeMap::from([(hash(b"abc"),b"abc".to_vec())]),reads:0};
+    let overlay=ok(snapshot::prepare_overlay(&mut m,3,base.hash(),staging.path(),&mut blobs));
+    let lease=ok(m.pin(4,Pin{scope:scope(),node:stage.node,job:"job".into(),revision:base.hash(),evidence:[22;32],verified_overlay_and_pin:true},90));
+    let rules=ok(Rules::new(base,vec![]));
+    ok(fs::write(overlay.path().join("code/a"),b"new"));
+    let bundle=ok(capture(&mut m,5,&lease,&overlay,&rules,[23;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[24;32],true,staging.path(),&mut blobs));
+    let controls=BTreeMap::from([("code".into(),control.path().to_path_buf())]);
+    ok(fs::write(local.path().join("a"),b"local"));
+    assert!(matches!(apply::apply_text_updates(&source,base,&candidate,base.hash(),candidate.revision().hash(),&controls,[25;32],true,true),Err(apply::ApplyError::Protocol(Error::Conflict))));
+    assert_eq!(ok(fs::read(local.path().join("a"))),b"local");
+    ok(fs::write(local.path().join("a"),b"abc"));
+    ok(fs::write(overlay.path().join("code/added"),b"new"));
+    let bundle=ok(capture(&mut m,6,&lease,&overlay,&rules,[26;32],true));
+    let candidate=ok(bundle.prepare_candidate(base,base,base.hash(),[27;32],true,staging.path(),&mut blobs));
+    assert!(matches!(apply::apply_text_updates(&source,base,&candidate,base.hash(),candidate.revision().hash(),&controls,[28;32],true,true),Err(apply::ApplyError::Unsupported)));
+    assert_eq!(ok(fs::read(local.path().join("a"))),b"abc");
+    assert!(!local.path().join("added").exists());
+}

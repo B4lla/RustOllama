@@ -171,6 +171,9 @@ impl Capture {
 /// Read-only access for the host to map configured roots to local paths.
 /// No path received from a remote peer may be passed as a root.
 impl Source {
+    pub(super) fn roots_overlap(&self, path: &Path) -> bool {
+        self.roots.values().any(|root| root.starts_with(path) || path.starts_with(root))
+    }
     pub fn scope(&self) -> &Scope { &self.scope }
     pub fn root(&self, id: &str) -> Option<&Path> {
         self.roots.get(id).map(PathBuf::as_path)
