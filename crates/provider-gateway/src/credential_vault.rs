@@ -7,6 +7,8 @@ pub mod lifecycle;
 pub mod redaction;
 #[cfg(all(windows, feature = "windows-credential-store"))]
 pub mod windows_store;
+#[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
+pub mod linux_store;
 use crate::{
     AccountKey,
     credential_broker::{Broker, CredentialRef, Dispatch, Hash, Live, Service},
