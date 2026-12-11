@@ -9,6 +9,8 @@ use super::{
 use crate::{Error, Hash, Scope, MAX_ITEMS};
 use std::collections::BTreeSet;
 
+pub mod presentation;
+
 pub const PAGE_SIZE: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +171,7 @@ impl PanelModel {
         if result.page.total != total { return Err(self.fail(Error::Stale)); }
         let Some(v) = self.visible.as_mut() else { return Err(Error::Stale); };
         let p = v.list_mut(list);
-        if forward { p.previous.push((p.start, p.cursor)); } else { p.previous.pop(); }
+        if forward { p.previous.push((p.start, p.cursor)); } else { let _ = p.previous.pop(); }
         p.start = start;
         p.cursor = cursor;
         p.current = result;

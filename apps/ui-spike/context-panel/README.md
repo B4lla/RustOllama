@@ -39,3 +39,15 @@ version its lockfile when the UI toolkit is selected. No GUI build or
 visual acceptance claimed yet. Integrate with the workbench after reconciling
 PR #3, and connect F01/F06 authority/notifications before enabling product
 data. Do not send private context over the diagnostic IPC.
+
+## Alternative native candidate: Floem
+
+F07 UI candidatos: manifiesto publicado GPUI 0.2.2 exige serde>=1.0.221 y serde_json>=1.0.144, incompatibles con pins workspace =1.0.219/=1.0.140; no se modifican pins globales. Se conserva adapter GPUI y se añade candidato Floem 0.2.0 (vger, sin editor ni formatos extra), ambos consumen PanelModel y presentación ES/EN/paletas compartidas. Preview fixture compartida sin recuento inventado, navegación/refresh/invalidación y límites visualizados. Floem sólo candidato, resolución transitiva/compilación y Windows pendientes. Fuentes: https://docs.rs/crate/gpui/0.2.2/source/Cargo.toml y https://docs.rs/crate/floem/0.2.0/source/Cargo.toml.
+
+```sh
+cargo +1.85.1 metadata --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --format-version 1
+cargo +1.85.1 check --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --all-targets
+cargo +1.85.1 run --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --example preview
+```
+
+GPUI preview commands remain blocked by its published serde requirements until workspace compatibility is resolved. Floem uses an isolated resolver and existing candidate version; do not claim platform support or product selection from its manifest. The two preview windows share the same synthetic source and core model.
