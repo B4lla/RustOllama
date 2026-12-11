@@ -221,3 +221,5 @@ F04 creación revisada de worktrees: ocho pruebas nuevas (153 acumuladas, 5 de i
 F04 intención durable y recuperación de creación de worktrees: ocho pruebas nuevas (161 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test binding`. Fixtures simulan efectos inciertos/autoridad, no evidencian supervisor real ni checkout, fsync físico o recuperación ante fallo de energía.
 
 F04 clonación remota revisada: nueve pruebas nuevas (170 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test remote_binding`. Fixtures no acreditan red, credenciales, checkout real ni supervisor. Pendientes política host y validación física.
+
+F04 auditoría y comparación de checkpoints: nueve pruebas nuevas (179 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test checkpoint`. MemoryStore de prueba no acredita almacenamiento durable, ACL ni integración F03/F01. Verificar staging/restore en Windows/Linux.

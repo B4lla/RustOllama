@@ -496,6 +496,16 @@ impl ProjectSession {
         self.workspace.create_checkpoint(expected, confirmed, store)
     }
 
+    /// This comparison is disk-only; dirty buffers remain untouched and
+    /// must be displayed separately by the host.
+    pub fn changes_since_checkpoint(
+        &self,
+        store: &mut impl super::CheckpointStore,
+        checkpoint: &str,
+    ) -> Result<StructureDelta> {
+        self.workspace.changes_since_checkpoint(store, checkpoint)
+    }
+
     pub fn structure(&self) -> Result<Structure> {
         self.workspace.structure()
     }

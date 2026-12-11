@@ -2,11 +2,11 @@
 //! Restore is a staged copy to a new path, never an in-place cutover.
 use super::{
     Error, FileKind, MAX_FILE, Result, Structure, StructureEntry, Workspace, as_text, digest,
-    private_dir, segments, sync_directory, valid_hash,
+    plain, private_dir, read_bounded, segments, sync_directory, valid_hash,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -44,19 +44,27 @@ impl CheckpointManifest {
         if checked != self.source {
             return Err(Error::InvalidCheckpoint);
         }
-        let objects: BTreeSet<_> = self
-            .source
-            .entries
-            .values()
-            .filter_map(|e| match e {
-                StructureEntry::File { sha256, .. } => Some(sha256.clone()),
-                StructureEntry::Directory { .. } => None,
-            })
-            .collect();
-        if self.objects.iter().ne(objects.iter()) {
+        let objects = self.object_entries()?;
+        if self.objects.iter().ne(objects.keys()) {
             return Err(Error::InvalidCheckpoint);
         }
         Ok(())
+    }
+
+    // Equal object IDs must have the same size and type descriptor.
+    // Reject inconsistent deduplication before reading any object.
+    fn object_entries(&self) -> Result<BTreeMap<String, &StructureEntry>> {
+        let mut objects = BTreeMap::new();
+        for entry in self.source.entries.values() {
+            if let StructureEntry::File { sha256, .. } = entry {
+                if let Some(old) = objects.insert(sha256.clone(), entry) {
+                    if old != entry {
+                        return Err(Error::InvalidCheckpoint);
+                    }
+                }
+            }
+        }
+        Ok(objects)
     }
 
     pub fn id(&self) -> Result<String> {
@@ -143,6 +151,156 @@ fn load(store: &mut impl CheckpointStore, id: &str) -> Result<CheckpointManifest
         return Err(Error::InvalidCheckpoint);
     }
     Ok(manifest)
+}
+
+/// Metadata-only inspection. A successful result does not verify payloads.
+pub fn inspect_checkpoint(
+    store: &mut impl CheckpointStore,
+    id: &str,
+) -> Result<CheckpointManifest> {
+    load(store, id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckpointAudit {
+    pub checkpoint: String,
+    pub entries: usize,
+    pub files: usize,
+    pub directories: usize,
+    pub unique_objects: usize,
+    pub logical_bytes: u64,
+    pub unique_bytes: u64,
+    pub excluded: usize,
+}
+
+fn audit_summary(id: &str, manifest: &CheckpointManifest) -> Result<CheckpointAudit> {
+    let objects = manifest.object_entries()?;
+    let mut files = 0usize;
+    let mut logical_bytes = 0u64;
+    let mut unique_bytes = 0u64;
+    for entry in manifest.source.entries.values() {
+        if let StructureEntry::File { bytes, .. } = entry {
+            files += 1;
+            logical_bytes = logical_bytes.checked_add(*bytes).ok_or(Error::Limit)?;
+        }
+    }
+    for entry in objects.values() {
+        if let StructureEntry::File { bytes, .. } = entry {
+            unique_bytes = unique_bytes.checked_add(*bytes).ok_or(Error::Limit)?;
+        }
+    }
+    Ok(CheckpointAudit {
+        checkpoint: id.to_owned(),
+        entries: manifest.source.entries.len(),
+        files,
+        directories: manifest.source.entries.len() - files,
+        unique_objects: objects.len(),
+        logical_bytes,
+        unique_bytes,
+        excluded: excluded(&manifest.source)?,
+    })
+}
+
+/// Read each unique payload once, with its exact size limit and hash/type
+/// check. No restore, retention mutation, or automatic object deletion.
+/// This is an observation of the authorized backend, not a durability proof.
+pub fn audit_checkpoint(
+    store: &mut impl CheckpointStore,
+    id: &str,
+) -> Result<CheckpointAudit> {
+    let manifest = load(store, id)?;
+    for (hash, entry) in manifest.object_entries()? {
+        let StructureEntry::File { bytes, .. } = entry else {
+            return Err(Error::InvalidCheckpoint);
+        };
+        let content = store.get_object(&hash, *bytes as usize)?;
+        verify_object(entry, &content)?;
+    }
+    Ok(audit_summary(id, &manifest)?)
+}
+
+/// Compare two manifests of the same original workspace. Only metadata
+/// is inspected; use audit_checkpoint separately for payload integrity.
+pub fn compare_checkpoints(
+    store: &mut impl CheckpointStore,
+    before: &str,
+    after: &str,
+) -> Result<super::StructureDelta> {
+    let before = load(store, before)?;
+    let after = load(store, after)?;
+    super::compare_structures(&before.source, &after.source)
+}
+
+impl Workspace {
+    /// Compare a stored checkpoint to the current eligible on-disk tree.
+    /// Source root identity must match. No payload reads or writes.
+    pub fn changes_since_checkpoint(
+        &self,
+        store: &mut impl CheckpointStore,
+        checkpoint: &str,
+    ) -> Result<super::StructureDelta> {
+        let manifest = load(store, checkpoint)?;
+        super::compare_structures(&manifest.source, &self.structure()?)
+    }
+}
+
+/// Exact audit of a materialized eligible tree. Unlike workspace scanning,
+/// excluded extras are not silently ignored: any unlisted entry fails.
+/// Compare actual directory children, not paths supplied by the backend
+/// without parent checks. All expected parents precede their descendants.
+fn verify_materialized(root: &Path, manifest: &CheckpointManifest) -> Result<()> {
+    let root = private_dir(root)?;
+    let mut children = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for logical in manifest.source.entries.keys() {
+        let (parent, name) = logical.rsplit_once('/').unwrap_or(("", logical));
+        children.entry(parent).or_default().insert(name);
+    }
+    let verify_directory = |directory: &Path, logical: &str| -> Result<()> {
+        let meta = fs::symlink_metadata(directory)?;
+        plain(&meta)?;
+        if !meta.is_dir() {
+            return Err(Error::Conflict);
+        }
+        let expected = children.get(logical);
+        let mut count = 0usize;
+        for child in fs::read_dir(directory)? {
+            let name = child?.file_name();
+            let name = name.to_str().ok_or(Error::UnsafePath)?;
+            if !expected.is_some_and(|names| names.contains(name)) {
+                return Err(Error::Conflict);
+            }
+            count += 1;
+        }
+        if count != expected.map_or(0, BTreeSet::len) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    };
+    verify_directory(&root, "")?;
+    for (logical, entry) in &manifest.source.entries {
+        let path = root.join(logical);
+        match entry {
+            StructureEntry::Directory { .. } => verify_directory(&path, logical)?,
+            StructureEntry::File { .. } => {
+                let content = read_bounded(&path, MAX_FILE)?;
+                verify_object(entry, &content)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify an already restored tree against its original checkpoint
+/// manifest. No object reads and no modification of the destination.
+/// Excluded entries and filesystem metadata are not reconstructed.
+pub fn audit_restored_checkpoint(
+    store: &mut impl CheckpointStore,
+    id: &str,
+    path: &Path,
+) -> Result<CheckpointAudit> {
+    let manifest = load(store, id)?;
+    verify_materialized(path, &manifest)?;
+    audit_summary(id, &manifest)
 }
 
 fn destination(path: &Path) -> Result<PathBuf> {
@@ -262,6 +420,9 @@ pub fn restore_checkpoint(
         }
     }
     sync_directory(stage.path())?;
+    // Verify actual staging topology and bytes before publication, not
+    // merely the bytes returned by the backend before each write.
+    verify_materialized(stage.path(), &manifest)?;
     destination(&review.destination)?;
     fs::rename(stage.path(), &review.destination)?;
     // The old staging name no longer exists; TempDir cleanup is harmless.
