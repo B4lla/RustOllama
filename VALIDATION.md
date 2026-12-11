@@ -423,3 +423,8 @@ Se incorpora la corrección F20 db57260 y se recupera literalmente Cargo.lock ge
 ### Integración: formato y Clippy heredados de F09
 
 Se propaga íntegramente el formato mecánico de 41 archivos de F09 (3f0cb93) y el ajuste Clippy de F20 (3e81f7a), sin cambiar APIs ni gates globales. Se cotejan los manifiestos de origen antes del traslado y se actualizan los hashes. El helper Git solo se compila con su feature consumidora; cuatro excepciones locales de too_many_arguments conservan explícitos los argumentos de los contratos de confianza. CI pendiente.
+
+
+### F09: lifetime redundante de test
+
+CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó needless_lifetimes en el helper changed del test index_reconcile. Se aplica la elisión indicada por Clippy, sin modificar lógica ni añadir excepciones. CI posterior pendiente.
