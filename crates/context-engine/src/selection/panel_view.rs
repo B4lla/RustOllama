@@ -9,7 +9,7 @@ use super::{
     },
     panel::{Cursor, Filter, Sort},
 };
-use crate::{Error, Hash, MAX_ITEMS, Scope};
+use crate::{Error, Hash, MAX_ITEMS, Receipt, Scope};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 pub mod presentation;
@@ -169,7 +169,23 @@ pub struct DurableSource<A> {
     scope: Scope,
     access: A,
     capacity: Rc<RefCell<Option<CapacityReport>>>,
-    captured_instance: Option<u64>,
+    captured: Option<DurableCapture>,
+}
+struct DurableCapture {
+    instance: u64,
+    receipt: Option<Receipt>,
+    capacity: Option<CapacityReport>,
+}
+fn same_receipt(previous: Option<&Receipt>, current: Option<&Receipt>) -> bool {
+    match (previous, current) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.snapshot == b.snapshot
+                && a.serialized_prompt == b.serialized_prompt
+                && a.total == b.total
+        }
+        _ => false,
+    }
 }
 impl<A: PanelAccess> DurableSource<A> {
     pub fn new(
@@ -183,19 +199,23 @@ impl<A: PanelAccess> DurableSource<A> {
             scope,
             access,
             capacity,
-            captured_instance: None,
+            captured: None,
         }
     }
 }
 impl<A: PanelAccess> PanelSource for DurableSource<A> {
     fn capture(&mut self, limit: usize) -> Result<IncludedCapture, Error> {
-        self.captured_instance = None;
+        self.captured = None;
         let durable = self.session.try_borrow().map_err(|_| Error::Busy)?;
         let session = durable.session()?;
         let capacity = self.capacity.try_borrow().map_err(|_| Error::Busy)?;
         let capture =
             session.capture_included(&self.scope, &mut self.access, capacity.as_ref(), limit)?;
-        self.captured_instance = Some(session.instance());
+        self.captured = Some(DurableCapture {
+            instance: session.instance(),
+            receipt: session.ledger.receipt.clone(),
+            capacity: capacity.as_ref().cloned(),
+        });
         Ok(capture)
     }
     fn page(
@@ -209,9 +229,15 @@ impl<A: PanelAccess> PanelSource for DurableSource<A> {
         let durable = self.session.try_borrow().map_err(|_| Error::Busy)?;
         let session = durable.session()?;
         let current = session.current();
-        if self.captured_instance != Some(session.instance())
+        let capacity = self.capacity.try_borrow().map_err(|_| Error::Busy)?;
+        let captured = self.captured.as_ref().ok_or(Error::Stale)?;
+        // A measured count or live capacity report can change without a
+        // new ledger revision. Do not mix the old header with new rows.
+        if captured.instance != session.instance()
             || current.fingerprint() != snapshot
             || current.revision() != revision
+            || captured.capacity.as_ref() != capacity.as_ref()
+            || !same_receipt(captured.receipt.as_ref(), session.ledger.receipt.as_ref())
         {
             return Err(Error::Stale);
         }

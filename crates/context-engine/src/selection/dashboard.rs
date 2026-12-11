@@ -14,6 +14,7 @@ pub const CONTRACT_VERSION: u16 = 1;
 
 /// Read-only verified runtime facts supplied by the host. This type is
 /// not used for dispatch admission. A missing report stays unknown.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CapacityReport {
     pub binding: Binding,
     pub budget: Budget,

@@ -349,10 +349,11 @@ fn durable_workbench_projection_tracks_live_receipts_and_publication() {
             deny: Rc::new(Cell::new(false)),
             revision: [4; 32],
         },
-        capacity,
+        capacity.clone(),
     );
     let mut model = PanelModel::default();
     model.refresh(&mut source).unwrap();
+    let snapshot = model.header().unwrap().snapshot;
     assert_eq!(model.header().unwrap().context.measured_input, None);
     {
         let mut host = host.borrow_mut();
@@ -367,9 +368,55 @@ fn durable_workbench_projection_tracks_live_receipts_and_publication() {
             )
             .unwrap();
         host.record_rendered(&rendered, c::Activity::Idle).unwrap();
+        assert_eq!(host.session().unwrap().current().fingerprint(), snapshot);
     }
+    assert_eq!(
+        model.move_page(&mut source, List::Files, true),
+        Err(c::Error::Stale)
+    );
+    assert!(model.header().is_none());
     model.refresh(&mut source).unwrap();
     assert!(model.header().unwrap().context.measured_input.is_some());
+
+    *capacity.borrow_mut() = Some(s::dashboard::CapacityReport {
+        binding: c::Binding {
+            model: [1; 32],
+            tokenizer: [2; 32],
+            template_and_tools: [3; 32],
+        },
+        budget: c::Budget {
+            window: 1000,
+            output_reserve: 100,
+            margin: 20,
+        },
+        reported_slot_tokens: 2048,
+        declared_model_tokens: None,
+        configured_cap: 1000,
+        runtime_evidence: ev("fixture-runtime"),
+        declared_evidence: None,
+    });
+    assert_eq!(
+        model.move_page(&mut source, List::Files, true),
+        Err(c::Error::Stale)
+    );
+    assert!(model.header().is_none());
+    model.refresh(&mut source).unwrap();
+    assert_eq!(model.header().unwrap().snapshot, snapshot);
+    assert_eq!(
+        model.header().unwrap().context.reported_runtime_window,
+        Some(2048)
+    );
+    assert!(model.move_page(&mut source, List::Files, true).unwrap());
+    // Withdraw the capacity report while on a later page. Even returning
+    // to the first page must discard the outdated report.
+    *capacity.borrow_mut() = None;
+    assert_eq!(
+        model.move_page(&mut source, List::Files, false),
+        Err(c::Error::Stale)
+    );
+    assert!(model.header().is_none());
+    model.refresh(&mut source).unwrap();
+    assert_eq!(model.header().unwrap().context.reported_runtime_window, None);
     {
         let mut host = host.borrow_mut();
         let session = host.session().unwrap();
