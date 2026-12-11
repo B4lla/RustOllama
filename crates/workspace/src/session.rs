@@ -2,7 +2,7 @@
 //! project identity/authorization must eventually come from F01.
 use super::{as_text, digest, merge_preview, private_dir, segments, EditResult, Error,
     Listing, Manifest, MergeInput, MergeOutcome, Patch, Result, RevisionPatchReview, TreeSearch, Workspace, MAX_FILE};
-use super::{compare_structures, diff_text, BufferSide, DiffInput, Structure, StructureDelta, TextDiff, TextVersion};
+use super::{compare_structures, diff_text, BufferSide, DiffInput, Structure, StructureDelta, StructureOp, StructureReview, StructureResult, TextDiff, TextVersion};
 use serde::Serialize;
 use std::{collections::BTreeMap, fs, io, path::Path, time::{Duration, Instant}};
 
@@ -378,6 +378,55 @@ impl ProjectSession {
         self.workspace.apply_patch_at(revision, patch, approval, confirmed)
     }
 
+    /// Structural mutations must not invalidate an open buffer, even if
+    /// clean or currently missing on disk. Check both ancestors and
+    /// descendants, with portable case folding and component boundaries.
+    fn guard_structure(&self, review: &StructureReview) -> Result<()> {
+        for buffer in self.buffers.keys() {
+            let buffer = buffer.to_lowercase();
+            for affected in &review.affected_paths {
+                let affected = affected.to_lowercase();
+                if logical_overlap(&buffer, &affected) { return Err(Error::Conflict); }
+            }
+        }
+        Ok(())
+    }
+
+    /// Review against disk and the current set of open buffers.
+    /// A caller must explicitly close affected buffers (with the existing
+    /// dirty-buffer confirmation) before requesting a fresh review.
+    pub fn review_structure(&self, expected: &str, op: &StructureOp) -> Result<StructureReview> {
+        let review = self.workspace.review_structure(expected, op)?;
+        self.guard_structure(&review)?;
+        Ok(review)
+    }
+
+    /// Re-evaluate the open-buffer guard at application time, not only
+    /// when a review was rendered. Unrelated unsaved buffers are retained.
+    /// The host must serialize session operations and publish a change hint.
+    pub fn apply_structure(&mut self, expected: &str, op: &StructureOp, approval: &str,
+        confirmed: bool) -> Result<StructureResult> {
+        if !confirmed { return Err(Error::Conflict); }
+        let review = self.review_structure(expected, op)?;
+        if review.approval != approval { return Err(Error::Conflict); }
+        self.workspace.apply_structure(expected, op, approval, true)
+    }
+
+    /// Both undo and redo are structural operations with the same guard.
+    pub fn review_structure_undo(&self, checkpoint: &str) -> Result<StructureReview> {
+        let review = self.workspace.review_structure_undo(checkpoint)?;
+        self.guard_structure(&review)?;
+        Ok(review)
+    }
+
+    pub fn apply_structure_undo(&mut self, checkpoint: &str, approval: &str, confirmed: bool)
+        -> Result<StructureResult> {
+        if !confirmed { return Err(Error::Conflict); }
+        let review = self.review_structure_undo(checkpoint)?;
+        if review.approval != approval { return Err(Error::Conflict); }
+        self.workspace.apply_structure_undo(checkpoint, approval, true)
+    }
+
     pub fn close_buffer(&mut self, path: &str, discard_dirty: bool) -> Result<()> {
         if self.buffer(path)?.dirty() && !discard_dirty { return Err(Error::Conflict); }
         self.buffers.remove(path);
@@ -391,6 +440,11 @@ impl ProjectSession {
 pub struct ProjectSessions {
     sessions: BTreeMap<String, ProjectSession>,
     last_schedule_time: Option<Instant>,
+}
+
+fn logical_overlap(a: &str, b: &str) -> bool {
+    a == b || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }

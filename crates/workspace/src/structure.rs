@@ -566,10 +566,8 @@ impl Workspace {
         self.commit_structure(op, &plan)
     }
 
-    /// Undo only when the entire observable post-state still matches.
-    /// The inverse itself publishes a checkpoint, allowing explicit redo.
-    pub fn undo_structure(&self, checkpoint: &str, confirmed: bool) -> Result<StructureResult> {
-        if !confirmed || !valid_hash(checkpoint) { return Err(Error::InvalidCheckpoint); }
+    fn plan_structure_undo(&self, checkpoint: &str) -> Result<(StructureOp, Plan)> {
+        if !valid_hash(checkpoint) { return Err(Error::InvalidCheckpoint); }
         let bytes = read_bounded(&self.control.join(format!("structure-{checkpoint}.json")), MAX_CHECKPOINT)?;
         if digest(&bytes) != checkpoint { return Err(Error::InvalidCheckpoint); }
         let record: Record = serde_json::from_slice(&bytes)?;
@@ -579,7 +577,30 @@ impl Workspace {
         }
         let plan = self.plan_structure(&record.after, &record.inverse)?;
         if plan.review.after != record.before { return Err(Error::InvalidCheckpoint); }
-        self.commit_structure(&record.inverse, &plan)
+        Ok((record.inverse, plan))
+    }
+
+    /// Preview the inverse, including every affected source/destination path.
+    /// Does not expose checkpoint contents or mutate disk.
+    pub fn review_structure_undo(&self, checkpoint: &str) -> Result<StructureReview> {
+        Ok(self.plan_structure_undo(checkpoint)?.1.review)
+    }
+
+    /// Explicit approval of the inverse, bound to its fresh structural plan.
+    pub fn apply_structure_undo(&self, checkpoint: &str, approval: &str, confirmed: bool)
+        -> Result<StructureResult> {
+        if !confirmed || !valid_hash(approval) { return Err(Error::Conflict); }
+        let (op, plan) = self.plan_structure_undo(checkpoint)?;
+        if plan.review.approval != approval { return Err(Error::Conflict); }
+        self.commit_structure(&op, &plan)
+    }
+
+    /// Legacy fixture undo: exact post-state and explicit confirmation.
+    /// The inverse itself publishes a checkpoint, allowing explicit redo.
+    pub fn undo_structure(&self, checkpoint: &str, confirmed: bool) -> Result<StructureResult> {
+        if !confirmed { return Err(Error::InvalidCheckpoint); }
+        let (op, plan) = self.plan_structure_undo(checkpoint)?;
+        self.commit_structure(&op, &plan)
     }
 }
 

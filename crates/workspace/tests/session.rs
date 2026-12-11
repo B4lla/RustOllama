@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ai_workspace::{digest, BufferStatus, MergeOutcome, Patch, ProjectKind, ProjectSessions,
-    RangeEdit, Resolution, Workspace, MAX_FILE};
+    RangeEdit, Resolution, StructureOp, Workspace, MAX_FILE};
 use std::{fs, path::PathBuf};
 
 struct Fixture { _dir: tempfile::TempDir, root: PathBuf, control: PathBuf }
@@ -178,4 +178,148 @@ fn search_exposes_disk_not_unsaved_buffer() {
     p.edit("a", &a.text_sha256, "unsaved".into()).unwrap();
     assert!(p.search("unsaved", 5).unwrap().hits.is_empty());
     assert_eq!(p.search("abc", 5).unwrap().hits.len(), 1);
+}
+
+#[test]
+fn structural_review_rejects_clean_dirty_and_nested_buffers() {
+    let f = Fixture::new(); let mut s = f.sessions();
+    fs::create_dir_all(f.root.join("src/nested")).unwrap();
+    fs::write(f.root.join("src/nested/a"), "base").unwrap();
+    let p = s.project_mut("p").unwrap();
+    let b = p.open_buffer("src/nested/a").unwrap();
+    let rev = p.structure().unwrap().structure_sha256;
+    let ops = [
+        StructureOp::DeleteFile { path: "src/nested/a".into() },
+        StructureOp::DeleteTree { path: "src".into() },
+        StructureOp::Move { from: "src".into(), to: "other".into() },
+    ];
+    for op in &ops { assert!(p.review_structure(&rev, op).is_err()); }
+    p.edit("src/nested/a", &b.text_sha256, "unsaved".into()).unwrap();
+    for op in &ops { assert!(p.review_structure(&rev, op).is_err()); }
+    assert!(p.close_buffer("src/nested/a", false).is_err());
+    assert_eq!(fs::read_to_string(f.root.join("src/nested/a")).unwrap(), "base");
+    assert_eq!(p.buffer_view("src/nested/a").unwrap().text, "unsaved");
+}
+
+#[test]
+fn structural_apply_rechecks_buffers_opened_after_review() {
+    let f = Fixture::new(); let mut s = f.sessions(); let p = s.project_mut("p").unwrap();
+    let rev = p.structure().unwrap().structure_sha256;
+    let op = StructureOp::DeleteFile { path: "a".into() };
+    let review = p.review_structure(&rev, &op).unwrap();
+    p.open_buffer("a").unwrap();
+    assert!(p.apply_structure(&rev, &op, &review.approval, true).is_err());
+    assert_eq!(fs::read(f.root.join("a")).unwrap(), b"abc\r\n");
+    p.close_buffer("a", false).unwrap();
+    assert!(p.apply_structure(&rev, &op, &review.approval, false).is_err());
+    assert!(p.apply_structure(&rev, &op, &"0".repeat(64), true).is_err());
+    let fresh = p.review_structure(&rev, &op).unwrap();
+    p.apply_structure(&rev, &op, &fresh.approval, true).unwrap();
+    assert!(!f.root.join("a").exists());
+}
+
+#[test]
+fn unrelated_dirty_buffer_survives_structure_and_inverse() {
+    let f = Fixture::new(); let mut s = f.sessions();
+    fs::create_dir_all(f.root.join("src")).unwrap();
+    fs::create_dir_all(f.root.join("src2")).unwrap();
+    fs::write(f.root.join("src/a"), "delete").unwrap();
+    fs::write(f.root.join("src2/a"), "keep").unwrap();
+    let p = s.project_mut("p").unwrap();
+    let b = p.open_buffer("src2/a").unwrap();
+    let edited = p.edit("src2/a", &b.text_sha256, "unsaved".into()).unwrap();
+    let rev = p.structure().unwrap().structure_sha256;
+    let op = StructureOp::DeleteTree { path: "src".into() };
+    let review = p.review_structure(&rev, &op).unwrap();
+    let done = p.apply_structure(&rev, &op, &review.approval, true).unwrap();
+    let undo = p.review_structure_undo(&done.checkpoint).unwrap();
+    let restored = p.apply_structure_undo(&done.checkpoint, &undo.approval, true).unwrap();
+    assert_eq!(restored.after, rev);
+    assert_eq!(p.buffer_view("src2/a").unwrap(), edited);
+    assert_eq!(fs::read(f.root.join("src2/a")).unwrap(), b"keep");
+    assert_eq!(fs::read(f.root.join("src/a")).unwrap(), b"delete");
+}
+
+#[test]
+fn undo_and_redo_recheck_open_buffers_and_approval() {
+    let f = Fixture::new(); let mut s = f.sessions(); let p = s.project_mut("p").unwrap();
+    let op = StructureOp::CreateFile { path: "new".into(), text: "new".into() };
+    let rev = p.structure().unwrap().structure_sha256;
+    let r = p.review_structure(&rev, &op).unwrap();
+    let done = p.apply_structure(&rev, &op, &r.approval, true).unwrap();
+    let undo = p.review_structure_undo(&done.checkpoint).unwrap();
+    assert!(p.apply_structure_undo(&done.checkpoint, &r.approval, true).is_err());
+    assert!(p.apply_structure_undo(&done.checkpoint, &undo.approval, false).is_err());
+    p.open_buffer("new").unwrap();
+    assert!(p.review_structure_undo(&done.checkpoint).is_err());
+    assert!(p.apply_structure_undo(&done.checkpoint, &undo.approval, true).is_err());
+    p.close_buffer("new", false).unwrap();
+    let fresh = p.review_structure_undo(&done.checkpoint).unwrap();
+    let undone = p.apply_structure_undo(&done.checkpoint, &fresh.approval, true).unwrap();
+    assert!(!f.root.join("new").exists());
+    let redo = p.review_structure_undo(&undone.checkpoint).unwrap();
+    p.apply_structure_undo(&undone.checkpoint, &redo.approval, true).unwrap();
+    assert_eq!(fs::read(f.root.join("new")).unwrap(), b"new");
+}
+
+#[test]
+fn missing_buffer_blocks_move_destination_and_case_alias() {
+    let f = Fixture::new(); let mut s = f.sessions();
+    fs::create_dir_all(f.root.join("src")).unwrap();
+    fs::create_dir_all(f.root.join("dest/nested")).unwrap();
+    fs::write(f.root.join("src/a"), "source").unwrap();
+    fs::write(f.root.join("dest/nested/a"), "local").unwrap();
+    let p = s.project_mut("p").unwrap();
+    p.open_buffer("dest/nested/a").unwrap();
+    fs::remove_dir_all(f.root.join("dest")).unwrap();
+    assert_eq!(p.observe("dest/nested/a").unwrap().status, BufferStatus::Missing);
+    let rev = p.structure().unwrap().structure_sha256;
+    for target in ["dest", "DEST"] {
+        let op = StructureOp::Move { from: "src".into(), to: target.into() };
+        assert!(p.review_structure(&rev, &op).is_err());
+    }
+    assert_eq!(p.buffer_view("dest/nested/a").unwrap().text, "local");
+}
+
+#[test]
+fn stale_inverse_rejected_after_unrelated_disk_change() {
+    let f = Fixture::new(); let mut s = f.sessions(); let p = s.project_mut("p").unwrap();
+    let op = StructureOp::DeleteFile { path: "a".into() };
+    let rev = p.structure().unwrap().structure_sha256;
+    let review = p.review_structure(&rev, &op).unwrap();
+    let result = p.apply_structure(&rev, &op, &review.approval, true).unwrap();
+    let inverse = p.review_structure_undo(&result.checkpoint).unwrap();
+    fs::write(f.root.join("external"), "drift").unwrap();
+    assert!(p.apply_structure_undo(&result.checkpoint, &inverse.approval, true).is_err());
+    assert!(!f.root.join("a").exists());
+}
+
+#[test]
+fn session_structural_checkpoints_cannot_cross_projects() {
+    let f = Fixture::new(); let g = Fixture::new(); let mut s = f.sessions();
+    s.open_folder("other", &g.root, &g.control).unwrap();
+    let p = s.project_mut("p").unwrap();
+    let rev = p.structure().unwrap().structure_sha256;
+    let op = StructureOp::DeleteFile { path: "a".into() };
+    let r = p.review_structure(&rev, &op).unwrap();
+    let result = p.apply_structure(&rev, &op, &r.approval, true).unwrap();
+    let name = format!("structure-{}.json", result.checkpoint);
+    fs::copy(f.control.join(&name), g.control.join(&name)).unwrap();
+    let other = s.project_mut("other").unwrap();
+    assert!(other.review_structure_undo(&result.checkpoint).is_err());
+    assert_eq!(fs::read(g.root.join("a")).unwrap(), b"abc\r\n");
+}
+
+#[test]
+fn successful_structure_is_visible_to_next_poll_without_resetting_baseline() {
+    let f = Fixture::new(); let mut s = f.sessions(); let p = s.project_mut("p").unwrap();
+    let before = p.poll_changes().unwrap();
+    let op = StructureOp::CreateDirectory { path: "new".into() };
+    let r = p.review_structure(&before.structure_sha256, &op).unwrap();
+    p.apply_structure(&before.structure_sha256, &op, &r.approval, true).unwrap();
+    let after = p.poll_changes().unwrap();
+    assert_eq!(after.sequence, before.sequence + 1);
+    let changes = after.changes.unwrap();
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes[0].path, "new");
 }
