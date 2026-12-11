@@ -416,7 +416,10 @@ fn durable_workbench_projection_tracks_live_receipts_and_publication() {
     );
     assert!(model.header().is_none());
     model.refresh(&mut source).unwrap();
-    assert_eq!(model.header().unwrap().context.reported_runtime_window, None);
+    assert_eq!(
+        model.header().unwrap().context.reported_runtime_window,
+        None
+    );
     {
         let mut host = host.borrow_mut();
         let session = host.session().unwrap();
