@@ -73,7 +73,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Skills / toolset lazy | Catálogos puros, selección exacta por scope, revisión/hash y gate de exposición, TTL tools | 14 tests escritos; fixture independiente; Rust no ejecutado |
 | Agent Skills YAML/Studio, AGENTS.md y comandos (opt-in) | Parser, biblioteca SQLite, recursos, import/export, asignaciones, comandos, contexto local HTTP/SSE, journal y ejecutor Linux Podman | 61 pruebas escritas, no ejecutadas; sin aceptación de aislamiento, daemon/UI, Windows o MCP runtime |
 | Política de acceso web | Laboratorio puro: Off, allowlist, DNS/GET separados, peer, redirects y caps | 10 tests escritos; fixture SHA-256 independiente; sin Rust, red ni SSRF real |
-| Search/fetch/preview localhost/WebView2 | No integrado; no DNS, HTTP, navegador o IPC | N/D |
+| Search/fetch/preview localhost/WebView2 | Fetch supervisado, browser lifecycle, preview localhost y contrato artefacto aislado | 34 pruebas escritas, no ejecutadas; sin DNS, HTTP, navegador, IPC o aislamiento efectivo |
 | Subagentes / delegación | Registro y DAG puro, presupuesto, revisión, lifecycle | 11 tests escritos; sin Rust, runners, scheduler físico ni permisos efectivos |
 | Memoria de agentes | Registros en memoria, scope exacto, TTL, opt-in y edición/borrado | 4 tests escritos; sin Rust, persistencia, retrieval ni borrado físico |
 | Programación / automatizaciones | Contrato puro de ocurrencias, leases y recuperación; experimento SQL aislado | 13 tests Rust escritos; SQLite independiente PASS; sin TZDB, daemon, ejecución, persistencia integrada ni notificaciones |
@@ -89,6 +89,11 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Respuestas visuales y preguntas V6 | Question Broker, bloques declarativos, streaming, cliente v1, archivo histórico, entrega correlacionada; integración de producto pendiente | Pruebas Rust escritas; SQL smoke de fixture; CI pendiente |
 
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
+
+Endurecimiento: Intent expone URL exacta y revalida approval expiry durante efecto; revalidate permite detectar revocación del broker antes de continuar. Browser revalidate comprueba modo/target y autoridad viva, conserva identidades de host retiradas dentro de pool y cuarentena ante reuse. Tres pruebas adicionales escritas, no ejecutadas. El adapter debe invocar revalidate y garantizar parada física/atomicidad de revocación con transporte; no garantía OS ni persistencia.
+
+Ampliación F11c: origen e ID de revisión únicos en el Pool incluso entre Gate distintos; alias de directorios por casefold rechazados, no renovar evidencia ya expirada, inicio/idle acotados, máximo 256 recursos servidos/8 MiB acumulados por preview, mismatch de hash cuarentena. Calculator nativa de enteros acotados con inputs/rango/paso, DAG de operaciones tipadas sin eval, cambios atómicos y revisión local. Export de un archivo nuevo exclusivamente con Write/Ask y aprobación distinta, source/destino/policy/scope/TTL exactos, create-new verificado, Unknown/reconcile sin replay. No escritura/ejecución física, UI, ZIP o publicación. Seis pruebas adicionales escritas, no ejecutadas; integración F06b, host y journal pendientes. Límites provisionales.
+
 
 ## F08a — revisión offline
 

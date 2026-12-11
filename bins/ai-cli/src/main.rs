@@ -1,3 +1,11 @@
+mod browser_local;
+mod browser_loopback;
+mod browser_owner;
+mod browser_receipt;
+mod browser_remote;
+mod browser_search;
+mod browser_workbench;
+
 use ai_domain::Version;
 use std::{
     env,
@@ -7,7 +15,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
+const HELP: &str = "ai-cli (F00/F01 foundation + F02 lab development build)\n\nUSAGE:\n  ai-cli doctor [--json]\n  ai-cli perf fixtures <new-directory>\n  ai-cli browser reviewed-workbench <absolute-root>\n  [Windows] ai-cli browser online-workbench <absolute-root> <helper-exe> <helper-sha256>\n  ai-cli browser remote-receipt-session <absolute-root> <receipt-relative-path> <receipt-sha256>\n  ai-cli browser session <absolute-root> <manifest-relative-path> <manifest-sha256>\n  ai-cli browser preview-frame <absolute-root> <manifest-relative-path> <manifest-sha256> <document> <start-line>\n  ai-cli browser localhost-session <port> <relative-route> <source-sha256>\n  ai-cli browser localhost-source-frame <port> <relative-route> <source-sha256> <start-line>\n  [Windows] ai-cli browser localhost-owned-session <port> <relative-route> <source-sha256> <pid> <started-utc-ticks> <verifier-exe> <verifier-sha256>\n  [Windows] ai-cli browser remote-text|remote-html <https-url> <reviewed-helper-exe> <helper-sha256>\n  [Windows] ai-cli browser search|search-gui <https-searxng-endpoint> <query> <reviewed-helper-exe> <helper-sha256>\n  ai-cli browser search-results <absolute-root> <receipt> <receipt-sha256>\n  ai-cli browser search-select <absolute-root> <receipt> <receipt-sha256> <index>\n  [Windows] ai-cli browser search-open|search-open-gui <absolute-root> <receipt> <receipt-sha256> <index> <helper-exe> <helper-sha256>\n  ai-cli --help\n  ai-cli --version\n\nDoctor is a build diagnostic, not hardware detection or daemon status.\n";
 
 fn doctor(mut out: impl Write, json: bool) -> io::Result<()> {
     let protocol = ai_ipc::negotiate(Version::V1, Version::V1).map_err(io::Error::other)?;
@@ -61,6 +69,114 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         [command, subcommand, destination] if command == "perf" && subcommand == "fixtures" => {
             ai_performance::generate(Path::new(destination))?;
             writeln!(out, "Synthetic fixtures generated. No measurements taken.")?;
+        }
+        #[cfg(windows)]
+        [command, sub, root, helper, sha] if command == "browser" && sub == "online-workbench" => {
+            browser_workbench::online_session(root, helper, sha, io::stdin().lock(), &mut out)?;
+        }
+        [command, sub, root] if command == "browser" && sub == "reviewed-workbench" => {
+            browser_workbench::session(root, io::stdin().lock(), &mut out)?;
+        }
+        [command, sub, root, receipt, sha]
+            if command == "browser" && sub == "remote-receipt-session" =>
+        {
+            browser_receipt::session(root, receipt, sha, io::stdin().lock(), &mut out)?;
+        }
+        [command, sub, root, manifest, sha] if command == "browser" && sub == "session" => {
+            browser_local::session(root, manifest, sha, io::stdin().lock(), &mut out)?;
+        }
+        [command, sub, root, manifest, sha, document, start]
+            if command == "browser" && sub == "preview-frame" =>
+        {
+            browser_local::preview_frame(root, manifest, sha, document, start, &mut out)?;
+        }
+        [command, sub, port, path, sha] if command == "browser" && sub == "localhost-session" => {
+            let review = browser_loopback::Review::new(port, path, sha)?;
+            browser_local::run_panel(|| review.capture(), io::stdin().lock(), &mut out)?;
+        }
+        [command, sub, port, path, sha, start]
+            if command == "browser" && sub == "localhost-source-frame" =>
+        {
+            let review = browser_loopback::Review::new(port, path, sha)?;
+            let start = browser_local::preview_start(start)?;
+            browser_local::write_frame(review.capture()?, review.path(), start, &mut out)?;
+        }
+        #[cfg(windows)]
+        [
+            command,
+            sub,
+            port,
+            path,
+            sha,
+            pid,
+            started,
+            helper,
+            helper_sha,
+        ] if command == "browser" && sub == "localhost-owned-session" => {
+            let review = browser_loopback::Review::new(port, path, sha)?;
+            let owner = browser_owner::OwnerCheck::new(helper, helper_sha, pid, started)?;
+            browser_local::run_panel(
+                || review.capture_owned(&owner),
+                io::stdin().lock(),
+                &mut out,
+            )?;
+        }
+        #[cfg(windows)]
+        [command, sub, url, helper, helper_sha]
+            if command == "browser" && (sub == "remote-text" || sub == "remote-html") =>
+        {
+            browser_remote::run(
+                url,
+                helper,
+                helper_sha,
+                sub == "remote-html",
+                false,
+                &mut out,
+            )?;
+        }
+        #[cfg(windows)]
+        [command, sub, endpoint, query, helper, helper_sha]
+            if command == "browser" && (sub == "search" || sub == "search-gui") =>
+        {
+            browser_remote::search(
+                endpoint,
+                query,
+                helper,
+                helper_sha,
+                sub == "search-gui",
+                &mut out,
+            )?;
+        }
+        [command, sub, root, receipt, sha] if command == "browser" && sub == "search-results" => {
+            let reviewed = browser_search::load(root, receipt, sha)?;
+            serde_json::to_writer(&mut out, &reviewed.view())?;
+            writeln!(out)?;
+        }
+        [command, sub, root, receipt, sha, index]
+            if command == "browser" && sub == "search-select" =>
+        {
+            let reviewed = browser_search::load(root, receipt, sha)?;
+            let selection = reviewed.select(browser_search::index(index)?)?;
+            serde_json::to_writer(&mut out, &selection)?;
+            writeln!(out)?;
+        }
+        #[cfg(windows)]
+        [command, sub, root, receipt, sha, index, helper, helper_sha]
+            if command == "browser" && (sub == "search-open" || sub == "search-open-gui") =>
+        {
+            let reviewed = browser_search::load(root, receipt, sha)?;
+            let selected = reviewed.select(browser_search::index(index)?)?;
+            let url = selected["result"]["url"]
+                .as_str()
+                .ok_or_else(|| browser_local::failure("missing reviewed result URL"))?;
+            browser_remote::run(
+                std::ffi::OsStr::new(url),
+                helper,
+                helper_sha,
+                true,
+                sub == "search-open-gui",
+                &mut out,
+            )?;
         }
         _ => return Ok(false),
     }
