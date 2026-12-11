@@ -1,0 +1,106 @@
+//! Native Windows byte-mode named pipe transport. No default DACL or
+//! remote/TCP fallback. Only a trusted OS provisioner may supply handles;
+//! product activation requires an independent concrete SID/DACL verifier.
+use super::{Authority,Error as WorkerError,Host,Principal,Progress,Worker};
+use std::{future::Future,io::{self,Read,Write},task::{Context,Poll,Waker}};
+use tokio::net::windows::named_pipe::{NamedPipeServer,PipeEnd,PipeMode};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error{Security,Shape,Io,Busy,Closed,Worker(WorkerError)}
+/// The native implementation must establish protected owner-specific DACL,
+/// local-only first-instance creation, non-inheritable handles, and actual
+/// client SID/session/process identity from the accepted pipe/OS token.
+/// No caller-supplied SID, PID, boolean attestation or wire grant suffices.
+/// These methods must be bounded and must not expose raw terminal data.
+pub trait Security{
+    fn verify_listener(&mut self,pipe:&NamedPipeServer)->Result<(),Error>;
+    fn admit(&mut self,pipe:&NamedPipeServer)->Result<Principal,Error>;
+    fn revalidate(&mut self,pipe:&NamedPipeServer,principal:&Principal)->Result<(),Error>;
+}
+/// Actual unbuffered nonblocking pipe adapter, consumed by the shared worker.
+/// There is no constructor accepting raw/unverified handles for general use.
+pub struct Stream{pipe:NamedPipeServer}
+impl Read for Stream{
+    fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+        match self.pipe.try_read(out){
+            Err(e) if e.kind()==io::ErrorKind::BrokenPipe=>Ok(0),
+            other=>other,
+        }
+    }
+}
+impl Write for Stream{
+    fn write(&mut self,bytes:&[u8])->io::Result<usize>{self.pipe.try_write(bytes)}
+    // No user-space buffer and no blocking FlushFileBuffers. Successful
+    // write means bytes accepted by transport, not consumed by a client.
+    fn flush(&mut self)->io::Result<()>{Ok(())}
+}
+fn check_shape(pipe:&NamedPipeServer)->Result<(),Error>{
+    let info=pipe.info().map_err(|_|Error::Io)?;
+    if !matches!(info.end,PipeEnd::Server)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
+        return Err(Error::Shape);
+    }
+    Ok(())
+}
+/// One server handle at a time. Rearming is explicit and requires a newly
+/// provisioned, independently verified handle; never reconnect an old peer.
+pub struct Endpoint<H:Host,A:Authority,B:Security>{
+    worker:Worker<H,A,Stream>,waiting:Option<NamedPipeServer>,security:B,closed:bool,
+}
+impl<H:Host,A:Authority,B:Security> Endpoint<H,A,B>{
+    pub fn new(worker:Worker<H,A,Stream>,security:B)->Self{
+        Self{worker,waiting:None,security,closed:false}
+    }
+    /// Takes ownership only after the actual security/shape check.
+    /// No default ServerOptions::create path is exposed.
+    pub fn arm(&mut self,pipe:NamedPipeServer)->Result<(),Error>{
+        if self.closed{return Err(Error::Closed);}
+        if self.waiting.is_some()||!self.worker.quiescent(){return Err(Error::Busy);}
+        check_shape(&pipe)?;self.security.verify_listener(&pipe)?;
+        self.waiting=Some(pipe);Ok(())
+    }
+    pub fn quiescent(&self)->bool{self.worker.quiescent()}
+    pub fn recover(&mut self)->Result<(),Error>{
+        if self.waiting.is_some(){return Err(Error::Busy);}
+        self.worker.recover().map_err(Error::Worker)
+    }
+    pub fn shutdown(&mut self)->Result<(),Error>{
+        self.closed=true;self.waiting.take();
+        self.worker.shutdown().map_err(Error::Worker)
+    }
+    pub fn tick(&mut self)->Result<Progress,Error>{
+        // Physical peer security is checked even when idle or no frame
+        // arrives; the worker independently checks human authorization.
+        let peer_check=match self.worker.peer.as_ref(){
+            Some(peer)=>self.security.revalidate(&peer.stream.pipe,&peer.connection.principal),
+            None=>Ok(()),
+        };
+        if let Err(e)=peer_check{
+            let cleanup=self.shutdown();
+            let _=self.worker.tick();
+            cleanup?;
+            return Err(e);
+        }
+        let progress=self.worker.tick().map_err(Error::Worker)?;
+        if self.closed||self.worker.connected()||!self.worker.quiescent(){return Ok(progress);}
+        let Some(pipe)=self.waiting.as_ref() else{return Ok(progress);};
+        // connect() is cancellation-safe; the outer daemon drives periodic
+        // ticks. Poll once without waiting or holding a mutable worker borrow.
+        let ready={
+            let mut cx=Context::from_waker(Waker::noop());
+            let mut future=std::pin::pin!(pipe.connect());
+            future.as_mut().poll(&mut cx)
+        };
+        match ready{
+            Poll::Pending=>return Ok(progress),
+            Poll::Ready(Err(_))=>{self.waiting.take();return Err(Error::Io);}
+            Poll::Ready(Ok(()))=>{}
+        }
+        let pipe=self.waiting.take().ok_or(Error::Io)?;
+        check_shape(&pipe)?;
+        self.security.verify_listener(&pipe)?;
+        let principal=self.security.admit(&pipe)?;
+        self.security.revalidate(&pipe,&principal)?;
+        self.worker.attach(Stream{pipe},principal).map_err(Error::Worker)?;
+        Ok(progress)
+    }
+}

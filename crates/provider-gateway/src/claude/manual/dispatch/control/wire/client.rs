@@ -178,3 +178,6 @@ mod tests{
 
 #[cfg(all(target_os="linux",feature="claude-linux-ipc-lab"))]
 pub mod linux;
+
+#[cfg(all(windows,feature="claude-windows-ipc-lab"))]
+pub mod windows;

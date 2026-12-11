@@ -1,0 +1,56 @@
+//! Native Windows named-pipe client for a trusted local human UI. The
+//! launcher/provisioner owns secure pipe creation and peer-token checks.
+//! This adapter never opens an arbitrary path or inherits an unverified pipe.
+use super::{Client,Operation,Snapshot,MAX_FRAME};
+use crate::claude::manual::{ProcessRef,os_identity::{self,Comparison}};
+use std::time::Duration;
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
+
+const DEADLINE:Duration=Duration::from_secs(5);
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
+/// Must query actual server PID/token SID, local endpoint and protected DACL
+/// against trusted launcher identity. No wire field or name-only proof.
+pub trait Security{
+    fn verify_server(&mut self,pipe:&NamedPipeClient,daemon:&ProcessRef)->Result<(),Error>;
+}
+pub struct Session<B:Security>{pipe:NamedPipeClient,client:Client,daemon:ProcessRef,security:B}
+impl<B:Security> Session<B>{
+    fn verify(&mut self)->Result<(),Error>{
+        let info=self.pipe.info().map_err(|_|Error::Io)?;
+        if !matches!(info.end,PipeEnd::Client)||!matches!(info.mode,PipeMode::Byte)||info.max_instances!=1{
+            return Err(Error::Shape);
+        }
+        match os_identity::compare(&self.daemon){
+            Ok(Comparison::Same(sample)) if sample.state!=os_identity::ProcessState::ZombieOrDead=>{},
+            _=>return Err(Error::Peer),
+        }
+        self.security.verify_server(&self.pipe,&self.daemon)
+    }
+    /// Accept only a handle opened by a trusted local launcher. Verify
+    /// before the first byte; no automatic reconnect or provider login.
+    pub fn from_open_pipe(pipe:NamedPipeClient,daemon:ProcessRef,security:B)->Result<Self,Error>{
+        let mut session=Self{pipe,client:Client::new(),daemon,security};
+        session.verify()?;Ok(session)
+    }
+    pub fn snapshot(&self)->Option<&Snapshot>{self.client.snapshot()}
+    /// Consuming exchange closes on cancellation or ambiguity. No replay.
+    pub async fn exchange(mut self,operation:Operation)->Result<Self,Error>{
+        self.verify()?;
+        let request=self.client.request(operation).map_err(Error::Protocol)?;
+        let response=timeout(DEADLINE,async{
+            self.pipe.write_all(&request).await.map_err(|_|Error::Io)?;
+            let mut header=[0u8;4];
+            self.pipe.read_exact(&mut header).await.map_err(|_|Error::Io)?;
+            let n=u32::from_be_bytes(header) as usize;
+            if n==0||n>MAX_FRAME{return Err(Error::Protocol(super::Error::Frame));}
+            let mut frame=vec![0;4+n];frame[..4].copy_from_slice(&header);
+            self.pipe.read_exact(&mut frame[4..]).await.map_err(|_|Error::Io)?;
+            Ok::<_,Error>(frame)
+        }).await.map_err(|_|Error::Timeout)??;
+        self.verify()?;
+        self.client.accept(&response).map_err(Error::Protocol)?;
+        Ok(self)
+    }
+    pub fn disconnect(self){drop(self);}
+}

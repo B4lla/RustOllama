@@ -185,3 +185,6 @@ impl<H:Host,A:Authority,S:Read+Write> Drop for Worker<H,A,S>{
 
 #[cfg(all(target_os="linux",feature="claude-linux-ipc-lab"))]
 pub mod linux;
+
+#[cfg(all(windows,feature="claude-windows-ipc-lab"))]
+pub mod windows;

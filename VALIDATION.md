@@ -132,3 +132,5 @@ F14 Linux socket client implementation added; no compilation/tests requested or 
 F14 Linux daemon service composition added; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/daemon-service.md.
 
 F14 startup recovery service and explicit stale socket maintenance implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/startup-recovery.md.
+
+F14 Windows named-pipe I/O adapters implemented; no build/tests run by request. Concrete ACL/token verifier pending. See docs/evidence/f14-claude-ipc-wire/windows-pipe.md.
