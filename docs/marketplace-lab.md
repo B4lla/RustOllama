@@ -104,3 +104,7 @@ Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entra
 ## Controles offline de descargas
 
 `model-store-probe downloads ROOT OWNER_HASH LIBRARY_HASH MAX_JOBS MAX_ITEMS` muestra inventario, progreso y readiness. `preview-pause` / `apply-pause` y `preview-recovery` / `apply-recovery` usan revisión exacta de 60 s con nonce explícito y fingerprint. `quota` muestra admisión lógica, sin prometer reserva de volumen compartido. Ver `--help`. La pausa no interrumpe writer activo ni concede reanudación; requiere lock libre. No ejecuta descarga ni borra blobs.
+
+## Consultas públicas de modelos
+
+`cargo run --locked -p ai-model-store --features download-http-lab --bin model-store-probe -- hf-search OWNER WORKSPACE - CONVERSATION QUERY` consulta Hugging Face; `hf-revision OWNER WORKSPACE - CONVERSATION REPO COMMIT_SHA` consulta artefactos de revisión fija; `ollama-manifest OWNER WORKSPACE - CONVERSATION NAMESPACE MODEL TAG` consulta el Registry Ollama. Terminal interactiva obligatoria y revisión por efecto DNS/GET; salida JSON de metadatos acotados, sin credenciales ni descarga. Consulta pública únicamente, sin soporte para repos privados o autenticación registry.

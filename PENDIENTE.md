@@ -356,3 +356,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 alta revisada de MCP remoto personalizado y proyección de instalación remota tras receipt del journal. Pendiente persistencia atómica PR #1, autoridad PR #13, conexión y UI. Sin validación ejecutada por petición de sólo desarrollo.
 
 - [x] F17 integración CLI de gestión de parciales offline: inventario/readiness, pausa restrictiva, recuperación y cuota. Pendiente reanudación con Spec vivo, scheduler/daemon, cancelación activa, UI y validación diferida.
+
+- [x] F17 integración CLI de consultas públicas Hugging Face y Ollama con transporte HTTPS existente y Ask separado por DNS/GET. Pendiente integración en catálogo persistente/daemon, selección de artefacto y descarga, autenticación/compatibilidad proveedor y validación diferida.

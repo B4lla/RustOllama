@@ -11,3 +11,7 @@ cargo test --locked -p ai-model-store --test upstream --features download-http-l
 ## Cache y merge
 
 Proyección serializable canónica acotada a 512 KiB, owner y digest externo, query/payload estructuralmente revalidados, TTL y ETag. Restore offline sin promoción hasta 200/304 de transporte fresco sobre plan exacto. No raw JSON ni confianza persistida; guardado de bytes/huella en cache host todavía pendiente. Catalog::merge_upstream CAS conserva registros previos y marks, rechaza colisión de misma key con digest distinto, TTL común conservador mínimo y ningún retiro por ausentes. No extiende TTL de entradas antiguas; renovación completa de catálogo sigue explícita. Dos pruebas más escritas, no ejecutadas; sin prueba real de red.
+
+## CLI de consultas públicas upstream
+
+`model-store-probe hf-search`, `hf-revision` (commit exacto) y `ollama-manifest` (namespace/model/tag) enlazan Plan/RemotePolicy/upstream_http y muestran únicamente la proyección tipada con SHA de snapshot/fuente y caducidad. Feature download-http-lab opt-in, terminal interactiva y Ask separado para DNS y GET con TTL, dominio fijo, sin proxy/redirect/retry/credenciales, Ctrl-C durante I/O. Identidad CLI sólo namespace metadata, no UID/CAS autorizado; ninguna promoción, descarga, firma ni compatibilidad inferida. No se consultaron proveedores ni se ejecutaron pruebas/compilación en este incremento.

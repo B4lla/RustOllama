@@ -33,6 +33,17 @@ pub struct Scope {
     pub conversation: Option<ConversationId>,
 }
 
+impl Scope {
+    /// Parse exact typed scope identifiers for local operator adapters.
+    /// This validates syntax only; it confers no authentication or grant.
+    pub fn parse_operator_scope(owner:&str,workspace:&str,project:Option<&str>,conversation:&str)
+        -> Result<Self,ai_domain::ContractError>{
+        Ok(Self{owner:OwnerId::parse(owner)?,workspace:WorkspaceId::parse(workspace)?,
+            project:project.map(ProjectId::parse).transpose()?,
+            conversation:Some(ConversationId::parse(conversation)?)})
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Read, Write, Execute, Network, Credential, Delete, GitMutation, Install,

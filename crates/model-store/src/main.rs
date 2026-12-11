@@ -1,5 +1,6 @@
 mod browse;
 mod download_cli;
+mod upstream_cli;
 use ai_model_store::{Limits, Store};
 use std::{error::Error, path::Path, process::ExitCode};
 
@@ -17,7 +18,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .map(|arg| arg.into_string().map_err(|_| "non-UTF-8 argument"))
         .collect::<Result<_, _>>()?;
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
-        println!("{HELP}\n{}\n{}",browse::HELP,download_cli::HELP);
+        println!("{HELP}\n{}\n{}\n{}",browse::HELP,download_cli::HELP,upstream_cli::HELP);
         return Ok(());
     }
     if let Some(result)=browse::run(&args)? {
@@ -25,6 +26,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     if let Some(result)=download_cli::run(&args)? {
+        println!("{}",serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    if let Some(result)=upstream_cli::run(&args)? {
         println!("{}",serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
