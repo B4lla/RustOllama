@@ -45,9 +45,9 @@ data. Do not send private context over the diagnostic IPC.
 F07 UI candidatos: manifiesto publicado GPUI 0.2.2 exige serde>=1.0.221 y serde_json>=1.0.144, incompatibles con pins workspace =1.0.219/=1.0.140; no se modifican pins globales. Se conserva adapter GPUI y se añade candidato Floem 0.2.0 (vger, sin editor ni formatos extra), ambos consumen PanelModel y presentación ES/EN/paletas compartidas. Preview fixture compartida sin recuento inventado, navegación/refresh/invalidación y límites visualizados. Floem sólo candidato, resolución transitiva/compilación y Windows pendientes. Fuentes: https://docs.rs/crate/gpui/0.2.2/source/Cargo.toml y https://docs.rs/crate/floem/0.2.0/source/Cargo.toml.
 
 ```sh
-cargo +1.85.1 metadata --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --format-version 1
-cargo +1.85.1 check --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --all-targets
-cargo +1.85.1 run --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --example preview
+cargo +1.85.1 metadata --locked --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --format-version 1
+cargo +1.85.1 check --locked --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --all-targets
+cargo +1.85.1 run --locked --manifest-path apps/ui-spike/context-panel/floem/Cargo.toml --example preview
 ```
 
 GPUI preview commands remain blocked by its published serde requirements until workspace compatibility is resolved. Floem uses an isolated resolver and existing candidate version; do not claim platform support or product selection from its manifest. The two preview windows share the same synthetic source and core model.
@@ -59,3 +59,5 @@ F07 UI: Floem validado por cargo check --all-targets en Windows y Ubuntu, CI 488
 Use `DurableSource::new` for a workbench that owns an `Rc<RefCell<DurableSession>>` and a shared optional capacity report. Refresh after an acknowledged publication or measurement; invalidate immediately when the host lease or metadata grants change. This adapter does not replace the authentication boundary or the F10 reviewed source. Do not retain it across scope changes.
 
 F07 UI: recuperados artefactos 16550976696 (Ubuntu) y 16550917707 (Windows) de 48835494519. SHA-256 ZIP contrastados; Cargo.lock interno idéntico en ambos, 98.934 bytes, 401 paquetes, SHA-256 4a46c86fa49a67e2491e8cac4b3d486ea128d0a2b43d47c844e3778509c13471. Resolución aislada mantiene serde/serde_json 1.0.219/1.0.140 y Floem 0.2.0. Aún no versionado: CI emite bytes exactos para recuperación y revisión en siguiente ejecución. Se añade build/link de preview Linux y prueba de ventana visible Xvfb/X11, con captura del fixture sin datos privados; no se afirma que haya arrancado hasta observar resultado. Windows sigue con cargo check; aceptación visual e interacción real pendientes.
+
+F07 UI: lockfile aislado Floem versionado con bytes exactos emitidos por CI 48837257983 (98.934 bytes, 401 paquetes, SHA-256 4a46c86fa49a67e2491e8cac4b3d486ea128d0a2b43d47c844e3778509c13471, idéntico a artefactos previos Windows/Linux). Metadata y build/check usan --locked y verifican ambos lockfiles. Build Linux enlazó correctamente en 316e950; arranque Xvfb falló con SurfaceCreationError en floem context.rs:1229 (artefacto 16550284838, preview.log). Se prueba Mesa Vulkan software, tiny-skia y XDG_RUNTIME_DIR privado; registra vulkaninfo y error del proceso sin ocultar fallo. No se afirma éxito visual hasta comprobar nuevo CI. PR #3 no se modifica ni se elige toolkit de producto.
