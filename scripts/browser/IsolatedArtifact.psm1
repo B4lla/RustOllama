@@ -176,4 +176,64 @@ function Start-IsolatedArtifact {
     $child.Dispose()
     return $Stage.Directory
 }
-Export-ModuleMember -Function New-IsolatedArtifactStage,Read-IsolatedArtifactBundle,Start-IsolatedArtifact
+function Remove-IsolatedArtifactStage {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Stage,[switch]$GuestClosed)
+    if (-not $GuestClosed) { throw 'No se confirmó cierre del guest.' }
+    $directory = Get-ArtifactOrdinaryPath $Stage.Directory $true
+    $temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+    if ([IO.Path]::GetDirectoryName($directory) -ine $temp -or
+        [IO.Path]::GetFileName($directory) -notmatch '^RustOllama\.ActiveArtifact\.[A-Za-z0-9_-]+$') {
+        throw 'No es una copia temporal de artefacto.'
+    }
+    # Walk without descending into a reparse point. Refuse unexpected files
+    # at the stage root; do not recursively delete any external tree.
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($directory)
+    $count = 0
+    while ($pending.Count -gt 0) {
+        $current = $pending.Pop()
+        foreach ($child in Get-ChildItem -LiteralPath $current -Force) {
+            if (++$count -gt 1024 -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'La copia temporal contiene entradas no previstas.'
+            }
+            if ($current -eq $directory -and $child.Name -notin @('guest','preview.wsb')) { throw 'Raíz de copia modificada.' }
+            if ($child.PSIsContainer) { $pending.Push($child.FullName) }
+        }
+    }
+    [IO.Directory]::Delete($directory,$true)
+}
+
+# Explicit file list selected by the operator. Read and hash bounded bytes
+# once; the review dialog displays the resulting paths/digests before staging.
+function New-ReviewedArtifactSelection {
+    param([Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Entry,[Parameter(Mandatory)][string[]]$Paths,
+        [Parameter(Mandatory)][string]$EntrySha256)
+    $rootPath = Get-ArtifactOrdinaryPath $Root $true
+    $prefix = [IO.Path]::TrimEndingDirectorySeparator($rootPath).TrimEnd('\') + '\'
+    if ($Paths.Count -lt 1 -or $Paths.Count -gt 64) { throw 'Selecciona entre 1 y 64 archivos.' }
+    $files = @{}
+    $hashes = @{}
+    $size = 0L
+    foreach ($path in $Paths) {
+        $source = Get-ArtifactOrdinaryPath $path $false
+        if (-not $source.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Recurso fuera del workspace.' }
+        $relative = Get-ArtifactRelativePath ([IO.Path]::GetRelativePath($rootPath,$source).Replace('\','/'))
+        if ($files.ContainsKey($relative)) { throw 'Recurso duplicado.' }
+        $stream = [IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try {
+            if ($stream.Length -lt 1 -or $stream.Length -gt 2MB -or $size + $stream.Length -gt 8MB) { throw 'Límite de recursos superado.' }
+            $bytes = [byte[]]::new([int]$stream.Length)
+            $stream.ReadExactly($bytes)
+            $size += $bytes.Length
+        } finally { $stream.Dispose() }
+        $files[$relative] = $bytes
+        $hashes[$relative] = Get-ArtifactHash $bytes
+    }
+    if (-not $files.ContainsKey($Entry) -or $hashes[$Entry] -cne $EntrySha256) {
+        throw 'El HTML seleccionado no coincide con la pestaña revisada.'
+    }
+    return [pscustomobject]@{ Entry=$Entry; Files=$files; Hashes=$hashes; Bytes=$size }
+}
+Export-ModuleMember -Function New-IsolatedArtifactStage,Read-IsolatedArtifactBundle,Start-IsolatedArtifact,Remove-IsolatedArtifactStage,New-ReviewedArtifactSelection

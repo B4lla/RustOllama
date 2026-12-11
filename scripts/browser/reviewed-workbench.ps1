@@ -101,6 +101,7 @@ try {
     $capture = New-Button $tools 'Capturar PNG'
     $activeArtifact = New-Button $tools 'HTML/JS aislado'
     $activeCleanup = New-Button $tools 'Liberar copia aislada'
+    $activeBundle = New-Button $tools 'Artefacto con recursos'
     $contextAdd = New-Button $tools 'Adjuntar contexto local'
     $contextItems = New-Button $tools 'Contexto adjunto'
 
@@ -150,6 +151,7 @@ try {
             $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $activeCleanup.Enabled = $null -ne $state.ActiveStage
+        $activeBundle.Enabled = $activeArtifact.Enabled -and $state.Origin['type'] -ceq 'imported_local_source'
         $openResult.Enabled = $state.RemoteEnabled -and $isSearch -and $results.SelectedIndex -ge 0
         $reload.Enabled = ($isPage -and $state.Origin['type'] -ceq 'imported_local_source') -or
             ($session.Online -and $isPage -and $state.Origin['type'] -ceq 'imported_loopback_source') -or
@@ -421,16 +423,47 @@ try {
         $location = Start-IsolatedArtifact $stage
         $status.Text = "Sandbox solicitado. Cierra la VM antes de liberar la copia: $location"
     } })
+    $activeBundle.Add_Click({ Run-Ui {
+        if (-not $profile.active_artifact_ask -or $null -ne $state.ActiveStage -or
+            $state.Origin['type'] -cne 'imported_local_source') { throw 'Vista activa no disponible.' }
+        $frame = Send-Command @{op='static_frame'}
+        $entry = [string]$frame['path']
+        $dialog = [Windows.Forms.OpenFileDialog]::new()
+        $dialog.InitialDirectory = $Root
+        $dialog.Multiselect = $true
+        $dialog.Filter = 'Recursos HTML/CSS/JS|*.html;*.htm;*.css;*.js;*.mjs;*.json;*.png;*.jpg;*.jpeg;*.webp;*.svg;*.txt'
+        try {
+            if ($dialog.ShowDialog($form) -ne 'OK') { return }
+            $selection = New-ReviewedArtifactSelection -Root $Root -Entry $entry -Paths $dialog.FileNames -EntrySha256 ([string]$frame['sha256'])
+        } finally { $dialog.Dispose() }
+        $review = [Windows.Forms.Form]::new()
+        $review.Text = 'Revisar recursos del sandbox'
+        $review.Size = [Drawing.Size]::new(900,500)
+        $review.StartPosition = 'CenterParent'
+        try {
+            $text = [Windows.Forms.TextBox]::new()
+            $text.Multiline = $true; $text.ReadOnly = $true; $text.ScrollBars = 'Both'; $text.WordWrap = $false; $text.Dock = 'Fill'
+            $text.Text = (@("Entrada: $entry","Total: $($selection.Bytes) bytes","Servidor HTTP dentro de la VM, sin red del host.","") +
+                @($selection.Hashes.Keys | Sort-Object | ForEach-Object { "$($selection.Hashes[$_])  $_" })) -join [Environment]::NewLine
+            $bar = [Windows.Forms.FlowLayoutPanel]::new()
+            $bar.Dock = 'Bottom'; $bar.Height = 45
+            $cancel = New-Button $bar 'Cancelar'; $cancel.DialogResult = 'Cancel'
+            $open = New-Button $bar 'Abrir servidor aislado'; $open.DialogResult = 'OK'
+            $review.Controls.Add($text); $review.Controls.Add($bar)
+            $review.AcceptButton = $cancel; $review.CancelButton = $cancel
+            if ($review.ShowDialog($form) -ne 'OK') { return }
+        } finally { $review.Dispose() }
+        $state.ActiveStage = New-IsolatedArtifactStage -Entry $entry -Files $selection.Files -Hashes $selection.Hashes -Serve
+        $location = Start-IsolatedArtifact $state.ActiveStage
+        $status.Text = "Servidor de artefactos solicitado dentro de Sandbox. Copia: $location"
+    } })
     $activeCleanup.Add_Click({ Run-Ui {
         if ($null -eq $state.ActiveStage) { return }
         $answer = [Windows.Forms.MessageBox]::Show($form,
             'Confirma que la ventana de Windows Sandbox ha terminado por completo. ¿Eliminar únicamente su copia temporal?',
             'Liberar copia aislada','YesNo','Warning','Button2')
         if ($answer -ne 'Yes') { return }
-        $directory = $state.ActiveStage.Directory
-        $item = Get-Item -LiteralPath $directory
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'La copia temporal cambió; eliminación rechazada.' }
-        [IO.Directory]::Delete($directory,$true)
+        Remove-IsolatedArtifactStage -Stage $state.ActiveStage -GuestClosed
         $state.ActiveStage = $null
         $status.Text = 'Copia temporal eliminada tras confirmación humana.'
     } })
