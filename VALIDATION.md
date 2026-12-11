@@ -100,3 +100,5 @@ F14 versioned Claude-specific IPC payload adapter written; seven mock tests not 
 F14 IPC: three more tests written for account/epoch grant binding, status expiry and cross-worker rejection; ten total in this phase, not executed.
 
 F14 framed local worker ownership: six mock transport tests written, not executed. No OS listener, daemon registration, real authority or CLI. See docs/evidence/f14-claude-framed-worker/closure.md.
+
+F14 Linux human endpoint: three native local socket test functions written, not executed; no real daemon registration or consent broker. See docs/evidence/f14-claude-linux-endpoint/closure.md.

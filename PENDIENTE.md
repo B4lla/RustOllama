@@ -401,3 +401,10 @@ F14 IPC: three more tests written for account/epoch grant binding, status expiry
 
 ### F14 worker con framing — validación
 - Seis pruebas mock escritas, no ejecutadas; falta build locked y validación física. Ver docs/evidence/f14-claude-framed-worker/closure.md.
+
+### F14 endpoint Linux — desarrollo
+- Endpoint separado y listener Unix privado opt-in con identidad de kernel, integración genérica Worker/Admission y cierre conservador.
+- Pendiente registro en ai-daemon con lease/event loop, broker de aprobación humana real, IPC Windows y validación nativa.
+
+### F14 endpoint Linux — validación
+- Tres pruebas de sockets escritas, no ejecutadas; feature y build locked pendientes. Ver docs/evidence/f14-claude-linux-endpoint/closure.md.

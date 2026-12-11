@@ -169,3 +169,6 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
 impl<H:Host,A:Authority,S:Read+Write> Drop for Worker<H,A,S>{
     fn drop(&mut self){let _=self.close();}
 }
+
+#[cfg(all(target_os="linux",feature="claude-linux-ipc-lab"))]
+pub mod linux;
