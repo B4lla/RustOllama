@@ -6,6 +6,7 @@ pub mod stream;
 pub mod consumer;
 pub mod conversation;
 pub mod presentation;
+pub mod delivery;
 pub mod archive;
 pub mod code;
 use crate::{questions,Harness,Revision,tools::digest};

@@ -464,3 +464,65 @@ fn copy_action_calls_host_only_after_scope_and_revision_validation(){
     assert_eq!(c.copy_to(&k,&owner(),CopyKind::Plain,&mut sink),Err(CopyError::Block(b::Error::Stale)));
     assert_eq!(sink.writes.len(),1);
 }
+
+fn answered_conversation()->(Harness,b::conversation::Conversation,b::Key){
+    let mut h=harness("chat");let mut c=b::conversation::Conversation::new(&h).unwrap();
+    form(&mut h);
+    let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("rejected")};
+    c.answer(&q,&owner(),&mut h,4,0,"submit".into(),vec![
+        edit("mode",Value::Single("b".into())),edit("count",Value::Number(3))],true).unwrap();
+    (h,c,q)
+}
+fn delivery_route()->b::delivery::Route{
+    let ctx=context();b::delivery::Route{scope:ctx.scope,run:ctx.run,binding:[7;32],policy_revision:P,valid_until_ms:25}
+}
+struct TestAnswerTransport{
+    route:b::delivery::Route,outcome:b::delivery::Outcome,calls:usize,payload:Vec<u8>,
+}
+impl b::delivery::AnswerTransport for TestAnswerTransport{
+    fn live_route(&self)->Option<b::delivery::Route>{Some(self.route.clone())}
+    fn submit(&mut self,p:&b::delivery::AnswerPacket)->b::delivery::Outcome{
+        self.calls+=1;self.payload=p.payload().to_vec();assert_eq!(p.deadline_ms(),25);self.outcome.clone()
+    }
+}
+#[test]
+fn answer_delivery_is_bound_to_route_and_consumes_only_once(){
+    use b::delivery::{Outcome,Status,DeliveryError};
+    let (mut h,c,q)=answered_conversation();let route=delivery_route();
+    let mut wrong=route.clone();wrong.binding=[8;32];
+    let mut t=TestAnswerTransport{route:wrong,outcome:Outcome::Accepted{observed_ms:6,evidence:EvidenceId::parse("ack").unwrap()},calls:0,payload:vec![]};
+    let ev=EvidenceId::parse("resume").unwrap();
+    assert_eq!(c.deliver_answer(&q,&owner(),&mut h,5,1,&route,ev.clone(),true,&mut t),Err(DeliveryError::Route));
+    assert_eq!(t.calls,0);assert!(h.question().is_some());
+    t.route=route.clone();
+    let receipt=c.deliver_answer(&q,&owner(),&mut h,5,1,&route,ev.clone(),true,&mut t).unwrap();
+    assert_eq!(receipt.status,Status::Accepted);assert_eq!(t.calls,1);
+    let payload:serde_json::Value=serde_json::from_slice(&t.payload).unwrap();
+    assert_eq!(payload["answers"]["count"]["value"],3);
+    assert!(payload.get("policy_revision").is_none());
+    assert!(c.deliver_answer(&q,&owner(),&mut h,6,1,&route,ev,true,&mut t).is_err());
+    assert_eq!(t.calls,1);assert!(!h.delivery_in_progress());
+    h.begin_model(7,10,10).unwrap();
+}
+#[test]
+fn ambiguous_answer_delivery_cannot_resume_or_retry(){
+    use b::delivery::{Outcome,Status};
+    let (mut h,c,q)=answered_conversation();let route=delivery_route();
+    let mut t=TestAnswerTransport{route:route.clone(),outcome:Outcome::Unknown{observed_ms:6},calls:0,payload:vec![]};
+    let ev=EvidenceId::parse("resume").unwrap();
+    let receipt=c.deliver_answer(&q,&owner(),&mut h,5,1,&route,ev.clone(),true,&mut t).unwrap();
+    assert_eq!(receipt.status,Status::Unknown);assert!(receipt.evidence.is_none());
+    assert!(h.needs_reconciliation());assert_eq!(h.state(),ai_domain::RunState::Cancelled);
+    assert!(h.begin_model(7,10,10).is_err());
+    assert!(c.deliver_answer(&q,&owner(),&mut h,7,1,&route,ev,true,&mut t).is_err());
+    assert_eq!(t.calls,1);
+}
+#[test]
+fn stale_acknowledgement_is_unknown_even_if_adapter_reports_success(){
+    use b::delivery::{Outcome,Status};
+    let (mut h,c,q)=answered_conversation();let route=delivery_route();
+    let mut t=TestAnswerTransport{route:route.clone(),outcome:Outcome::Accepted{observed_ms:25,evidence:EvidenceId::parse("ack").unwrap()},calls:0,payload:vec![]};
+    let receipt=c.deliver_answer(&q,&owner(),&mut h,5,1,&route,EvidenceId::parse("resume").unwrap(),true,&mut t).unwrap();
+    assert_eq!(receipt.status,Status::Unknown);assert!(receipt.evidence.is_none());
+    assert!(h.needs_reconciliation());assert_eq!(h.state(),ai_domain::RunState::Cancelled);
+}
