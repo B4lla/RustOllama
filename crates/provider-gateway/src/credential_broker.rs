@@ -13,6 +13,8 @@ pub mod local_process;
 pub mod remote_result;
 pub mod git_adapter;
 pub mod connector_adapter;
+#[cfg(feature = "connector-https")]
+pub mod connector_https;
 pub mod native_adapter;
 use super::{AccountKey,AccountSnapshot,Billing,Binding,Mode,Negotiated,Scope,ThreadBinding};
 use ai_domain::{EvidenceId,JobId,RunId};

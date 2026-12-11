@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+connector-https = ["dep:reqwest"]
+
 [dependencies]
 ai-domain = { path = "../domain" }
 serde.workspace = true
@@ -13,6 +17,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
 
 [lints]
 workspace = true
