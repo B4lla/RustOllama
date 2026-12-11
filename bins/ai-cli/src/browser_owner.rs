@@ -37,11 +37,7 @@ impl OwnerCheck {
             .filter(|&s| s > 0 && s <= i64::MAX as u64)
             .ok_or_else(|| failure("invalid reviewed server start time"))?;
         let exe = reviewed_exe(exe, hash)?;
-        Ok(Self {
-            exe,
-            pid,
-            start,
-        })
+        Ok(Self { exe, pid, start })
     }
 
     pub(crate) fn check(

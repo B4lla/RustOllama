@@ -5,6 +5,7 @@
 mod framing {
     use crate::browser_local::failure;
     use std::io;
+    use ai_tool_broker::web_policy::fetch::Media;
 
     pub const MAX_BODY: usize = 256 * 1024;
     pub const MAX_HEADER: usize = 8192;
@@ -12,7 +13,7 @@ mod framing {
 
     // Accept one complete, uncompressed HTTP/1.x 200 text/plain response.
     // The TLS helper supplies the raw decrypted HTTP bytes after EOF.
-    pub fn plain_body(wire: &[u8]) -> io::Result<&[u8]> {
+    pub fn source_body(wire: &[u8], media: Media) -> io::Result<&[u8]> {
         if wire.len() > MAX_HTTP {
             return Err(failure("remote HTTP response exceeds limit"));
         }
@@ -36,21 +37,31 @@ mod framing {
                 if length.is_some() {
                     return Err(failure("duplicate remote content length"));
                 }
-                let s = std::str::from_utf8(h.value).map_err(|_| failure("invalid length"))?.trim();
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit())
+                let s = std::str::from_utf8(h.value)
+                    .map_err(|_| failure("invalid length"))?
+                    .trim();
+                if s.is_empty()
+                    || !s.bytes().all(|b| b.is_ascii_digit())
                     || (s.len() > 1 && s.starts_with('0'))
                 {
                     return Err(failure("invalid remote content length"));
                 }
                 length = Some(s.parse::<usize>().map_err(|_| failure("invalid length"))?);
             } else if h.name.eq_ignore_ascii_case("content-type") {
-                let s = std::str::from_utf8(h.value).map_err(|_| failure("invalid media type"))?.trim();
+                let s = std::str::from_utf8(h.value)
+                    .map_err(|_| failure("invalid media type"))?
+                    .trim();
                 let mut parts = s.split(';');
-                if kind || !parts.next().is_some_and(|p| p.trim().eq_ignore_ascii_case("text/plain"))
-                    || parts.next().is_some_and(|p| !p.trim().eq_ignore_ascii_case("charset=utf-8"))
+                if kind
+                    || !parts
+                        .next()
+                        .is_some_and(|p| p.trim().eq_ignore_ascii_case(media.mime()))
+                    || parts
+                        .next()
+                        .is_some_and(|p| !p.trim().eq_ignore_ascii_case("charset=utf-8"))
                     || parts.next().is_some()
                 {
-                    return Err(failure("remote text requires plain UTF-8"));
+                    return Err(failure("remote source requires the reviewed UTF-8 media"));
                 }
                 kind = true;
             } else if h.name.eq_ignore_ascii_case("connection") {
@@ -58,11 +69,24 @@ mod framing {
                     return Err(failure("remote connection must close"));
                 }
                 connection = true;
-            } else if ["transfer-encoding", "content-encoding", "content-disposition",
-                "set-cookie", "set-cookie2", "upgrade", "location", "www-authenticate",
-                "proxy-authenticate", "trailer"].iter().any(|n| h.name.eq_ignore_ascii_case(n))
+            } else if [
+                "transfer-encoding",
+                "content-encoding",
+                "content-disposition",
+                "set-cookie",
+                "set-cookie2",
+                "upgrade",
+                "location",
+                "www-authenticate",
+                "proxy-authenticate",
+                "trailer",
+            ]
+            .iter()
+            .any(|n| h.name.eq_ignore_ascii_case(n))
             {
-                return Err(failure("unsupported stateful or ambiguous remote HTTP framing"));
+                return Err(failure(
+                    "unsupported stateful or ambiguous remote HTTP framing",
+                ));
             }
         }
         let body = &wire[offset..];
@@ -81,9 +105,18 @@ mod framing {
             let body = "café\n".as_bytes();
             let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
             wire.extend_from_slice(body);
-            assert_eq!(plain_body(&wire)?, body);
+            assert_eq!(source_body(&wire, Media::Plain)?, body);
             wire.push(b'x');
-            assert!(plain_body(&wire).is_err());
+            assert!(source_body(&wire, Media::Plain).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn html_requires_explicit_media_review() -> io::Result<()> {
+            let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 8\r\n\r\n<p>x</p>";
+            assert_eq!(source_body(wire, Media::Html)?, b"<p>x</p>");
+            assert!(source_body(wire, Media::Plain).is_err());
+            assert!(source_body(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx", Media::Html).is_err());
             Ok(())
         }
 
@@ -100,7 +133,7 @@ mod framing {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nx",
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1\r\nContent-Encoding: gzip\r\n\r\nx",
             ] {
-                assert!(plain_body(wire.as_bytes()).is_err());
+                assert!(source_body(wire.as_bytes(), Media::Plain).is_err());
             }
         }
     }
@@ -108,7 +141,7 @@ mod framing {
 
 #[cfg(windows)]
 mod operator {
-    use super::framing::{MAX_BODY, MAX_HTTP, plain_body};
+    use super::framing::{MAX_BODY, MAX_HTTP, source_body};
     use crate::browser_local::failure;
     use crate::browser_owner::reviewed_exe;
     use ai_domain::{ConversationId, OwnerId, WorkspaceId};
@@ -125,6 +158,10 @@ mod operator {
 
     fn lab_error<T: std::fmt::Debug>(_: T) -> io::Error {
         failure("remote request denied or invalid")
+    }
+
+    fn hex(hash: f::Hash) -> String {
+        hash.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn elapsed(start: Instant) -> u64 {
@@ -144,14 +181,19 @@ mod operator {
         revision: f::Hash,
         start: Instant,
     ) -> io::Result<(f::Intent, Policy)> {
-        let intent = fetch.preview(remote, revision, elapsed(start)).map_err(lab_error)?;
+        let intent = fetch
+            .preview(remote, revision, elapsed(start))
+            .map_err(lab_error)?;
         let policy = Policy::new(vec![Rule {
             scope: intent.request.scope.clone(),
             action: Action::Network,
             decision: Decision::Ask,
             fingerprint: Some(intent.request.fingerprint),
         }]);
-        eprintln!("Reviewed {:?}: {} peer {:?}", intent.effect, intent.url, intent.peer);
+        eprintln!(
+            "Reviewed {:?}: {} peer {:?}",
+            intent.effect, intent.url, intent.peer
+        );
         eprint!("Type YES to authorize this single network effect: ");
         io::stderr().flush()?;
         let mut answer = String::new();
@@ -161,30 +203,41 @@ mod operator {
         }
         let now = elapsed(start);
         let expiry = intent.deadline_ms.min(now.saturating_add(12_000));
-        let grant = policy.approve(&intent.request, now, expiry).map_err(lab_error)?;
-        let authorized = fetch.authorize(remote, revision, &policy, &intent, Some(grant), now).map_err(lab_error)?;
+        let grant = policy
+            .approve(&intent.request, now, expiry)
+            .map_err(lab_error)?;
+        let authorized = fetch
+            .authorize(remote, revision, &policy, &intent, Some(grant), now)
+            .map_err(lab_error)?;
         Ok((authorized, policy))
     }
 
-    fn helper(
-        exe: &OsStr,
-        sha: &OsStr,
-        args: &[&str],
-        limit: usize,
-    ) -> io::Result<Vec<u8>> {
+    fn helper(exe: &OsStr, sha: &OsStr, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
         let reviewed = reviewed_exe(exe, sha)?;
         let mut command = Command::new(&reviewed);
-        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped())
-            .stderr(Stdio::null()).env_clear();
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env_clear();
         if let Some(parent) = reviewed.parent() {
             command.current_dir(parent);
         }
-        for name in ["SystemRoot", "WINDIR", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"] {
+        for name in [
+            "SystemRoot",
+            "WINDIR",
+            "DOTNET_ROOT",
+            "DOTNET_ROOT_X64",
+            "DOTNET_ROOT_ARM64",
+        ] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
         }
-        let mut child = command.spawn().map_err(|_| failure("reviewed remote helper did not start"))?;
+        let mut child = command
+            .spawn()
+            .map_err(|_| failure("reviewed remote helper did not start"))?;
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -215,19 +268,26 @@ mod operator {
         if !reader.is_finished() {
             return Err(failure("remote helper pipe closure not confirmed"));
         }
-        let bytes = reader.join().map_err(|_| failure("remote helper reader failed"))??;
+        let bytes = reader
+            .join()
+            .map_err(|_| failure("remote helper reader failed"))??;
         if !success || bytes.is_empty() || bytes.len() > limit || Instant::now() >= until {
             return Err(failure("remote helper failed or exceeded its bounds"));
         }
         Ok(bytes)
     }
 
-    pub fn run(url: &OsStr, exe: &OsStr, sha: &OsStr, mut out: impl Write) -> io::Result<()> {
+    pub fn run(url: &OsStr, exe: &OsStr, sha: &OsStr, html: bool, mut out: impl Write) -> io::Result<()> {
+        let media = if html { f::Media::Html } else { f::Media::Plain };
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() || io::stdout().is_terminal() {
-            return Err(failure("remote-text requires interactive stdin/stderr and redirected stdout"));
+            return Err(failure(
+                "remote-text requires interactive stdin/stderr and redirected stdout",
+            ));
         }
         let url = url.to_str().ok_or_else(|| failure("invalid URL"))?;
-        let (host, tail) = url.strip_prefix("https://").and_then(|u| u.split_once('/'))
+        let (host, tail) = url
+            .strip_prefix("https://")
+            .and_then(|u| u.split_once('/'))
             .ok_or_else(|| failure("explicit HTTPS path required"))?;
         let scope = Scope {
             owner: OwnerId::parse("local-operator").map_err(lab_error)?,
@@ -235,28 +295,66 @@ mod operator {
             project: None,
             conversation: Some(ConversationId::parse("remote-text").map_err(lab_error)?),
         };
-        let mut remote = RemotePolicy::new(scope.clone(), vec![host.to_owned()], Limits {
-            redirects: 0, wire_bytes: MAX_HTTP as u64, decoded_bytes: MAX_BODY as u64,
-        }).map_err(lab_error)?;
+        let mut remote = RemotePolicy::new(
+            scope.clone(),
+            vec![host.to_owned()],
+            Limits {
+                redirects: 0,
+                wire_bytes: MAX_HTTP as u64,
+                decoded_bytes: MAX_BODY as u64,
+            },
+        )
+        .map_err(lab_error)?;
         remote.set_enabled(true);
         // No network before URL policy and executable review.
         remote.check_target(&scope, url, 0).map_err(lab_error)?;
         reviewed_exe(exe, sha)?;
-        let revision = digest(b"f11-human-remote-text-v1");
+        let revision = digest(b"f11-human-remote-source-v2");
         let start = Instant::now();
-        let mut fetch = f::Fetch::new(&remote, scope, url.to_owned(), revision, 0, 120_000).map_err(lab_error)?;
+        let mut fetch = f::Fetch::new_for(&remote, scope, url.to_owned(), revision, 0, 120_000, media)
+            .map_err(lab_error)?;
+        eprintln!("Reviewed media: {}", media.mime());
         let (dns, policy) = approve(&mut fetch, &remote, revision, start)?;
-        fetch.revalidate(&remote, revision, &policy, elapsed(start)).map_err(lab_error)?;
+        fetch
+            .revalidate(&remote, revision, &policy, elapsed(start))
+            .map_err(lab_error)?;
         let result = helper(exe, sha, &["--remote-dns", host], 2048);
-        let dns_bytes = match result { Ok(b) => b, Err(e) => { fetch.cancel(); return Err(e); } };
-        fetch.revalidate(&remote, revision, &policy, elapsed(start)).map_err(lab_error)?;
+        let dns_bytes = match result {
+            Ok(b) => b,
+            Err(e) => {
+                fetch.cancel();
+                return Err(e);
+            }
+        };
+        fetch
+            .revalidate(&remote, revision, &policy, elapsed(start))
+            .map_err(lab_error)?;
         let answers: Vec<IpAddr> = serde_json::from_slice::<Vec<String>>(&dns_bytes)
-            .map_err(lab_error)?.into_iter().map(|s| s.parse().map_err(lab_error)).collect::<io::Result<_>>()?;
-        let selected = answers.iter().find_map(|ip| match ip { IpAddr::V4(v) => Some(*v), _ => None })
+            .map_err(lab_error)?
+            .into_iter()
+            .map(|s| s.parse().map_err(lab_error))
+            .collect::<io::Result<_>>()?;
+        let selected = answers
+            .iter()
+            .find_map(|ip| match ip {
+                IpAddr::V4(v) => Some(*v),
+                _ => None,
+            })
             .ok_or_else(|| failure("no reviewed IPv4 answer"))?;
-        fetch.resolved(&remote, revision, elapsed(start), f::DnsReceipt {
-            evidence: evidence(&dns, b"dns", &dns_bytes), intent: dns, answers, selected, trusted_resolution: true,
-        }).map_err(lab_error)?;
+        fetch
+            .resolved(
+                &remote,
+                revision,
+                elapsed(start),
+                f::DnsReceipt {
+                    evidence: evidence(&dns, b"dns", &dns_bytes),
+                    intent: dns,
+                    answers,
+                    selected,
+                    trusted_resolution: true,
+                },
+            )
+            .map_err(lab_error)?;
         let (get, policy) = approve(&mut fetch, &remote, revision, start)?;
         let peer = get.peer.ok_or_else(|| failure("missing reviewed peer"))?;
         if peer.ip() != IpAddr::V4(selected) || peer.port() != 443 {
@@ -264,27 +362,85 @@ mod operator {
         }
         let address: Ipv4Addr = selected;
         let target = format!("/{tail}");
-        fetch.revalidate(&remote, revision, &policy, elapsed(start)).map_err(lab_error)?;
-        let result = helper(exe, sha, &["--remote-get", host, &address.to_string(), &target], MAX_HTTP);
-        let wire = match result { Ok(b) => b, Err(e) => { fetch.cancel(); return Err(e); } };
-        fetch.revalidate(&remote, revision, &policy, elapsed(start)).map_err(lab_error)?;
-        let body = plain_body(&wire)?;
-        let response = f::ResponseStart {
-            intent: get.clone(), evidence: evidence(&get, b"headers", &wire),
-            peer, status: 200, kind: f::ResponseKind::PlainUtf8, transport_verified: true,
+        fetch
+            .revalidate(&remote, revision, &policy, elapsed(start))
+            .map_err(lab_error)?;
+        let result = helper(
+            exe,
+            sha,
+            &[if html { "--remote-html-get" } else { "--remote-get" }, host, &address.to_string(), &target],
+            MAX_HTTP,
+        );
+        let wire = match result {
+            Ok(b) => b,
+            Err(e) => {
+                fetch.cancel();
+                return Err(e);
+            }
         };
-        fetch.response(&remote, revision, elapsed(start), response).map_err(lab_error)?;
-        fetch.chunk(&remote, revision, elapsed(start), &get, wire.len() as u64, body).map_err(lab_error)?;
-        let f::Progress::Document(doc) = fetch.finish(&remote, revision, elapsed(start), &get,
-            evidence(&get, b"eof", &wire), true).map_err(lab_error)? else {
+        fetch
+            .revalidate(&remote, revision, &policy, elapsed(start))
+            .map_err(lab_error)?;
+        let body = source_body(&wire, media)?;
+        let response = f::ResponseStart {
+            intent: get.clone(),
+            evidence: evidence(&get, b"headers", &wire),
+            peer,
+            status: 200,
+            kind: if html { f::ResponseKind::HtmlUtf8 } else { f::ResponseKind::PlainUtf8 },
+            transport_verified: true,
+        };
+        fetch
+            .response(&remote, revision, elapsed(start), response)
+            .map_err(lab_error)?;
+        fetch
+            .chunk(
+                &remote,
+                revision,
+                elapsed(start),
+                &get,
+                wire.len() as u64,
+                body,
+            )
+            .map_err(lab_error)?;
+        let f::Progress::Document(doc) = fetch
+            .finish(
+                &remote,
+                revision,
+                elapsed(start),
+                &get,
+                evidence(&get, b"eof", &wire),
+                true,
+            )
+            .map_err(lab_error)?
+        else {
             return Err(failure("unexpected remote redirect"));
         };
-        let hash: String = doc.sha256().iter().map(|b| format!("{b:02x}")).collect();
-        serde_json::to_writer(&mut out, &json!({
-            "schema":1,"type":"reviewed_remote_plain_text","trust":"untrusted_data",
-            "url":doc.final_url(),"sha256":hash,"text":doc.text(),"http_bytes":wire.len(),
-            "body_bytes":body.len()
-        }))?;
+        let hash = hex(doc.sha256());
+        let excerpts = if html {
+            match doc.html_source_runs() {
+                Ok(found) => json!({
+                    "status":"lexical_source_only","more":found.more,
+                    "runs":found.runs.into_iter().map(|run| json!({
+                        "text":run.text,"start_byte":run.citation.start,"end_byte":run.citation.end,
+                        "sha256":hex(run.citation.excerpt_sha256)
+                    })).collect::<Vec<_>>()
+                }),
+                Err(_) => json!({"status":"unsupported_markup","more":false,"runs":[]}),
+            }
+        } else {
+            serde_json::Value::Null
+        };
+        serde_json::to_writer(
+            &mut out,
+            &json!({
+                "schema":1,"type":if html {"reviewed_remote_html_source"} else {"reviewed_remote_plain_text"},
+                "trust":"untrusted_data","media":media.mime(),"url":doc.final_url(),
+                "sha256":hash,"text":doc.text(),"http_bytes":wire.len(),
+                "body_bytes":body.len(),"transport_evidence":hex(evidence(&get,b"eof",&wire)),
+                "extraction":excerpts
+            }),
+        )?;
         writeln!(out)
     }
 }

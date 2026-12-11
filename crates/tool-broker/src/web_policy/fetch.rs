@@ -1,6 +1,8 @@
 //! F11 supervised fetch state machine. No DNS, sockets, HTTP client, TLS,
 //! HTML parsing or authentication. Host must enforce transport and live
 //! policy independently, including while a blocking effect is in progress.
+mod source;
+pub use source::{SourceRun, SourceRuns};
 use super::{BodyBudget, Error as PolicyError, RemotePolicy};
 use crate::{Action, Approval, Policy, Request, Scope};
 use sha2::{Digest, Sha256};
@@ -91,6 +93,7 @@ pub struct DnsReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseKind {
     PlainUtf8,
+    HtmlUtf8,
     Redirect(String),
 }
 #[derive(Debug, Clone)]
@@ -114,14 +117,33 @@ pub struct Citation {
     pub end: usize,
     pub excerpt_sha256: Hash,
 }
-/// Plain text only, not trusted instructions. Never auto-log URL/body.
+/// Reviewed media selection, bound to the network effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    Plain,
+    Html,
+}
+impl Media {
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Plain => "text/plain",
+            Self::Html => "text/html",
+        }
+    }
+}
+
+/// Exact inert UTF-8 source, not trusted instructions. Never auto-log URL/body.
 pub struct Document {
     final_url: String,
+    media: Media,
     body: String,
     sha256: Hash,
     evidence: Hash,
 }
 impl Document {
+    pub fn media(&self) -> Media {
+        self.media
+    }
     pub fn text(&self) -> &str {
         &self.body
     }
@@ -169,6 +191,7 @@ pub struct Fetch {
     scope: Scope,
     instance: u64,
     policy_revision: Hash,
+    media: Media,
     policy: Hash,
     deadline: u64,
     now: u64,
@@ -190,6 +213,19 @@ impl Fetch {
         now: u64,
         ttl: u64,
     ) -> Result<Self, Error> {
+        Self::new_for(policy, scope, url, policy_revision, now, ttl, Media::Plain)
+    }
+
+    /// The caller's reviewed media selection is immutable and bound to effects.
+    pub fn new_for(
+        policy: &RemotePolicy,
+        scope: Scope,
+        url: String,
+        policy_revision: Hash,
+        now: u64,
+        ttl: u64,
+        media: Media,
+    ) -> Result<Self, Error> {
         policy.check_target(&scope, &url, 0)?;
         if !nonzero(policy_revision) || !(1..=MAX_TTL).contains(&ttl) {
             return Err(Error::Limit);
@@ -202,6 +238,7 @@ impl Fetch {
             scope,
             instance,
             policy_revision,
+            media,
             policy: policy_hash(policy),
             deadline,
             now,
@@ -276,6 +313,7 @@ impl Fetch {
         field(&mut h, &self.instance.to_be_bytes());
         field(&mut h, &self.policy_revision);
         field(&mut h, &self.policy);
+        field(&mut h, self.media.mime().as_bytes());
         field(
             &mut h,
             &[
@@ -428,7 +466,8 @@ impl Fetch {
         }
         self.evidence(start.evidence)?;
         match &start.kind {
-            ResponseKind::PlainUtf8 if start.status == 200 => {}
+            ResponseKind::PlainUtf8 if start.status == 200 && self.media == Media::Plain => {}
+            ResponseKind::HtmlUtf8 if start.status == 200 && self.media == Media::Html => {}
             ResponseKind::Redirect(url) if matches!(start.status, 301 | 302 | 303 | 307 | 308) => {
                 let next = self.hop.checked_add(1).ok_or(Error::Limit)?;
                 if self.visited.contains(url)
@@ -471,7 +510,7 @@ impl Fetch {
             self.interrupt_state();
             return Err(e.into());
         }
-        if matches!(start.kind, ResponseKind::PlainUtf8) {
+        if matches!(start.kind, ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8) {
             if body
                 .len()
                 .checked_add(decoded.len())
@@ -522,7 +561,7 @@ impl Fetch {
                 self.state = State::NeedDns;
                 Ok(Progress::Redirect)
             }
-            ResponseKind::PlainUtf8 => {
+            ResponseKind::PlainUtf8 | ResponseKind::HtmlUtf8 => {
                 let body = String::from_utf8(body).map_err(|_| Error::Content)?;
                 if body
                     .chars()
@@ -534,6 +573,7 @@ impl Fetch {
                 self.state = State::Done;
                 Ok(Progress::Document(Document {
                     final_url: self.url.clone(),
+                    media: self.media,
                     body,
                     sha256,
                     evidence,

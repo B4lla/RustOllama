@@ -139,3 +139,7 @@ de diferencias ajenas a esta PR. Validación posterior pendiente.
 ## F11 — transporte HTTPS manual de texto
 
 Pruebas offline escritas para framing HTTP estricto y rechazos del helper antes de DNS/TCP, y negativa de aprobación por stdin redirigido. CI anterior F11 15 verde en Windows y Ubuntu tras formato. Nuevo CI pendiente; prueba pública TLS explícitamente manual, sin prueba de aislamiento OS ni integración F05/F09. No se habilita el transporte para agentes.
+
+## F11 — HTML remoto y corrección CI
+
+CI 48817208141: Ubuntu verde; Windows compiló Rust/.NET y los negativos imprimieron PASS, pero el script devolvió el último exit 1 esperado. Se corrige con exit 0 explícito después de assertions y se aplica rustfmt del CI anterior a browser_owner/browser_remote. Añadidas pruebas de media y extracción exacta/rechazo, además de negativos del modo HTML. Nuevo CI pendiente; no se acredita acceso TLS público.

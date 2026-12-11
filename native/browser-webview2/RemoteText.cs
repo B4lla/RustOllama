@@ -24,13 +24,13 @@ internal static class RemoteText
             Console.WriteLine(JsonSerializer.Serialize(addresses.Select(ip => ip.ToString())));
             return 0;
         }
-        if (args is ["--remote-get", var host, var peer, var target])
+        if (args is [var mode, var host, var peer, var target] && mode is ("--remote-get" or "--remote-html-get"))
         {
             ValidateHost(host);
             if (!IPAddress.TryParse(peer, out var address) || address.ToString() != peer || !PublicV4(address))
                 throw new InvalidDataException("Remote peer not allowed.");
             ValidateTarget(target);
-            byte[] wire = GetAsync(host, address, target, limit.Token).GetAwaiter().GetResult();
+            byte[] wire = GetAsync(host, address, target, mode == "--remote-html-get" ? "text/html" : "text/plain", limit.Token).GetAwaiter().GetResult();
             using Stream output = Console.OpenStandardOutput();
             output.Write(wire);
             output.Flush();
@@ -85,7 +85,7 @@ internal static class RemoteText
             a == 203 && second == 0 && c == 113 || a == 168 && second == 63 && c == 129 && d == 16);
     }
 
-    private static async Task<byte[]> GetAsync(string host, IPAddress address, string target, CancellationToken ct)
+    private static async Task<byte[]> GetAsync(string host, IPAddress address, string target, string media, CancellationToken ct)
     {
         using var client = new TcpClient(AddressFamily.InterNetwork);
         await client.ConnectAsync(address, 443, ct).ConfigureAwait(false);
@@ -105,7 +105,7 @@ internal static class RemoteText
             tls.NegotiatedApplicationProtocol != default && tls.NegotiatedApplicationProtocol != SslApplicationProtocol.Http11)
             throw new InvalidDataException("TLS verification did not complete.");
         byte[] request = Encoding.ASCII.GetBytes("GET " + target + " HTTP/1.1\r\nHost: " + host +
-            "\r\nConnection: close\r\nAccept: text/plain\r\nAccept-Encoding: identity\r\n\r\n");
+            "\r\nConnection: close\r\nAccept: " + media + "\r\nAccept-Encoding: identity\r\n\r\n");
         await tls.WriteAsync(request, ct).ConfigureAwait(false);
         await tls.FlushAsync(ct).ConfigureAwait(false);
         using var wire = new MemoryStream();

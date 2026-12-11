@@ -79,3 +79,17 @@ generar egress adicional. Los contadores son HTTP descifrado, no bytes
 de TLS. No existe revocación concurrente del daemon durante la operación
 ni autenticación real del scope. F05/F09, aislamiento OS, contenido HTML,
 búsqueda, UI remota y acceso de agentes siguen pendientes.
+
+## HTML remoto como fuente y citas
+
+`browser remote-html` usa el mismo transporte y confirmaciones que `remote-text`,
+pero exige text/html UTF-8. La selección de media queda ligada al fingerprint
+y no se acepta HTML en una revisión de texto. El helper envía Accept explícito.
+El recibo contiene fuente exacta, media, URL, SHA-256, evidencia de transporte
+y extracción léxica de hasta 64 fragmentos de 8192 bytes con offsets originales
+semiabiertos y SHA-256 individual. No se decodifican entidades ni se deduce
+visibilidad CSS; se omiten comentarios, script/style y cabecera, y se rechaza
+la extracción de sintaxis ambigua (la fuente original sigue disponible).
+No es un parser HTML5, DOM, motor de búsqueda ni renderizado activo; los datos
+no son instrucciones y nunca se insertan como HTML. Sigue siendo Windows y
+operador manual. No se ha verificado TLS público; CI no realiza egress público.
