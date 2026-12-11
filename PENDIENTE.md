@@ -425,3 +425,5 @@ F14 perfiles: recuperación offline explícita de staging implementada (review e
 F14 perfiles: comandos offline Linux registrados en ai-daemon feature claude-profile-lab (alta/listado/baja y revisión/descarte staging) con owner persistido y doble lease. Pendientes UI, login, selección online/IPC, Windows y validación física/backup.
 
 F14 IPC: Intent de aprobación vincula target Verified y Preview exacto privado, revalidado tras broker; falta UI/broker nativos autenticados, no se expone por wire. Tres pruebas escritas, no ejecutadas.
+
+F14 IPC: cliente tipado UI metadata-only con framing y una petición pendiente, correlación estricta y cierre sin replay; falta transport/UI real, aprobación y validación. Cuatro pruebas escritas, no ejecutadas.

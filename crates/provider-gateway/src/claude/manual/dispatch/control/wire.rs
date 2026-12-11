@@ -42,7 +42,7 @@ impl WireKey{
 impl From<&SessionKey> for WireKey{
     fn from(k:&SessionKey)->Self{Self{epoch:k.epoch().as_str().into(),serial:k.serial()}}
 }
-#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 enum WireStage{Idle,Review,Preparing,Suspended,Interactive,Stopping,Uncertain,RecoveryRequired}
 impl From<Stage> for WireStage{
@@ -51,7 +51,8 @@ impl From<Stage> for WireStage{
         Stage::Suspended=>Self::Suspended,Stage::Interactive=>Self::Interactive,Stage::Stopping=>Self::Stopping,
         Stage::Uncertain=>Self::Uncertain,Stage::RecoveryRequired=>Self::RecoveryRequired}}
 }
-#[derive(Debug,Serialize)]
+#[derive(Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireSnapshot{
     session:Option<WireKey>,stage:WireStage,sampled_at_ms:u64,preview_expires_at_ms:Option<u64>,
     human_input_observed:bool,can_confirm:bool,can_resume:bool,can_stop:bool,disconnected:bool,
@@ -62,7 +63,8 @@ impl From<Snapshot> for WireSnapshot{
         human_input_observed:s.human_input_observed,can_confirm:s.can_confirm,can_resume:s.can_resume,
         can_stop:s.can_stop,disconnected:s.disconnected}}
 }
-#[derive(Serialize)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Response{version:u16,sequence:u64,snapshot:WireSnapshot}
 #[derive(Clone,PartialEq,Eq)]
 pub enum Action{Open,Confirm(SessionKey),Resume(SessionKey)}
@@ -257,3 +259,6 @@ impl Connection{
 
 /// Nonblocking framed connection owner; OS listener and authority remain external.
 pub mod worker;
+
+/// Typed metadata-only client for a trusted local human UI.
+pub mod client;
