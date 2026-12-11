@@ -952,7 +952,9 @@ mod admission {
         ai_node_agent::control::Coordinator,
         ai_runtime_llamacpp::rpc_node_control::RamBinding,
     ) {
-        use ai_node_agent::control::{self, Coordinator, Endpoint, Heartbeat, LinkMetrics, Metrics};
+        use ai_node_agent::control::{
+            self, Coordinator, Endpoint, Heartbeat, LinkMetrics, Metrics,
+        };
         let mut f = Fixture::new();
         let mut control = Coordinator::new(control::Limits {
             peers: 3,
@@ -1036,7 +1038,9 @@ mod admission {
         let memory =
             rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).unwrap();
         assert_eq!(memory.request.bytes, 190);
-        assert!(rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).is_err());
+        assert!(
+            rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).is_err()
+        );
         let data = control
             .grant_data(binding.session, f.links[0].id, Objective::Activations, 245)
             .unwrap();

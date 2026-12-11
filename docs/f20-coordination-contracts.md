@@ -165,3 +165,13 @@ en journal antes de devolver error. El host debe invocarlo y despachar Stop,
 conservar el bloqueo hasta evidencia real de ausencia y liberar las leases
 exactas. No renueva leases ni simula liberación. Dos regresiones recorren
 admisión, pérdida de sesión, parada y marcador parcial sin journal.
+
+## Host de ciclo de vida protegido
+
+ManagedRun conserva las leases remotas exactas de la admisión y vuelve a
+validarlas antes de cada batch de dispatch y cada evento del host. Una
+sesión perdida o binding discordante obliga a parada durable antes de
+cualquier Start. Stop sigue permitido ante desconexión; aceptación del
+comando no significa liberación. No permite renovación unilateral del
+journal sin renovación F19. El adaptador de procesos y transporte sigue
+siendo responsabilidad del host autenticado; no hay ejecución automática.
