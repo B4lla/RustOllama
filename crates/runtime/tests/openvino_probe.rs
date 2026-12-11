@@ -186,3 +186,144 @@ fn mismatched_build_model_shape_and_cpu_rejected() {
         Err(Error::Incomparable)
     );
 }
+
+fn reviewed_key() -> ai_runtime::accelerator::Key {
+    use ai_runtime::accelerator::{Backend, Device, Format, Key, Task};
+    Key {
+        node: 1,
+        device_id: [1; 32],
+        device: Device::IntelNpu,
+        backend: Backend::OpenVinoGenAi,
+        format: Format::OpenVinoIr,
+        model: [2; 32],
+        runtime: [3; 32],
+        driver: [4; 32],
+        configuration: [5; 32],
+        task: Task::Embedding,
+    }
+}
+
+const REVIEWED_INVENTORY: &[u8] =
+    b"OVP1\tinventory\t7631\nD\tCPU\t-\nD\tNPU\t-\nEND\t2\n";
+
+fn inventory_review() -> InventoryReview<'static> {
+    use sha2::{Digest, Sha256};
+    InventoryReview {
+        key: reviewed_key(),
+        alias: "NPU",
+        runtime_build: "v1",
+        capture_sha256: Sha256::digest(REVIEWED_INVENTORY).into(),
+        identity_evidence: [6; 32],
+        observed_at: 10,
+    }
+}
+
+#[test]
+fn enumeration_is_detection_not_task_compatibility() {
+    use ai_runtime::accelerator::{self, Support};
+    let review = inventory_review();
+    let observed = reviewed_inventory(REVIEWED_INVENTORY, review, 11, 5).unwrap();
+    assert!(observed.detected);
+    assert_eq!(observed.support, Support::Unknown);
+    assert_eq!(
+        accelerator::eligible(review.key, observed, 11, 5),
+        Err(accelerator::Error::Unverified)
+    );
+}
+
+#[test]
+fn inventory_rejects_mismatched_review_and_stale_capture() {
+    let review = inventory_review();
+    for invalid in [
+        InventoryReview {
+            alias: "CPU",
+            ..review
+        },
+        InventoryReview {
+            runtime_build: "v2",
+            ..review
+        },
+        InventoryReview {
+            identity_evidence: [0; 32],
+            ..review
+        },
+        InventoryReview {
+            capture_sha256: [9; 32],
+            ..review
+        },
+    ] {
+        assert!(reviewed_inventory(REVIEWED_INVENTORY, invalid, 11, 5).is_err());
+    }
+    assert_eq!(
+        reviewed_inventory(REVIEWED_INVENTORY, review, 16, 5),
+        Err(ReviewError::Stale)
+    );
+    let absent = reviewed_inventory(
+        REVIEWED_INVENTORY,
+        InventoryReview {
+            alias: "NPU.1",
+            ..review
+        },
+        11,
+        5,
+    )
+    .unwrap();
+    assert!(!absent.detected);
+}
+
+#[test]
+fn compatibility_requires_exact_task_and_current_identity() {
+    use ai_runtime::accelerator::{self, Support, Task};
+    let review = inventory_review();
+    let detected = reviewed_inventory(REVIEWED_INVENTORY, review, 11, 5).unwrap();
+    let task = TaskReview {
+        key: review.key,
+        inventory_evidence: detected.evidence,
+        task_evidence: [7; 32],
+        observed_at: 12,
+        support: Support::Verified,
+    };
+    let supported = reviewed_task(detected, task, 12, 5).unwrap();
+    assert_eq!(accelerator::eligible(review.key, supported, 12, 5), Ok(()));
+    assert_eq!(supported.observed_at, 10);
+    assert_eq!(
+        accelerator::eligible(review.key, supported, 16, 5),
+        Err(accelerator::Error::Stale)
+    );
+    let wrong = TaskReview {
+        key: accelerator::Key {
+            task: Task::Classification,
+            ..review.key
+        },
+        ..task
+    };
+    assert_eq!(reviewed_task(detected, wrong, 12, 5), Err(ReviewError::Task));
+    assert_eq!(
+        reviewed_task(detected, task, 16, 5),
+        Err(ReviewError::Stale)
+    );
+}
+
+#[test]
+fn rejected_task_and_wrong_inventory_never_become_eligible() {
+    use ai_runtime::accelerator::{self, Support};
+    let review = inventory_review();
+    let detected = reviewed_inventory(REVIEWED_INVENTORY, review, 11, 5).unwrap();
+    let task = TaskReview {
+        key: review.key,
+        inventory_evidence: detected.evidence,
+        task_evidence: [7; 32],
+        observed_at: 12,
+        support: Support::Rejected,
+    };
+    let rejected = reviewed_task(detected, task, 12, 5).unwrap();
+    assert_eq!(
+        accelerator::eligible(review.key, rejected, 12, 5),
+        Err(accelerator::Error::Unsupported)
+    );
+    let wrong = TaskReview {
+        inventory_evidence: [8; 32],
+        ..task
+    };
+    assert_eq!(reviewed_task(detected, wrong, 12, 5), Err(ReviewError::Task));
+}

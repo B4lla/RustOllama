@@ -1,6 +1,7 @@
 //! Strict reader for opt-in native OpenVINO diagnostic protocol OVP1.
 //! Captures are observations, not compatibility, identity, authorization or cleanup.
-use crate::accelerator::Digest;
+use crate::accelerator::{self, Digest};
+use sha2::{Digest as Hash, Sha256};
 use std::collections::BTreeSet;
 
 pub const MAX_CAPTURE_BYTES: usize = 256 * 1024;
@@ -479,5 +480,155 @@ pub fn parse_roundtrip(raw: &[u8]) -> Result<Roundtrip, Error> {
         export_ns,
         fresh,
         imported,
+    })
+}
+
+/// Host-reviewed binding of an exact OpenVINO alias to a physical device.
+/// The caller must authenticate OS identity, driver, runtime and capture
+/// provenance. An alias or marketing name alone is not a hardware identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InventoryReview<'a> {
+    pub key: accelerator::Key,
+    pub alias: &'a str,
+    pub runtime_build: &'a str,
+    pub capture_sha256: Digest,
+    pub identity_evidence: Digest,
+    pub observed_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewError {
+    Invalid,
+    Capture,
+    Identity,
+    Stale,
+    Task,
+}
+
+/// The exact capture must be bound to the reviewed alias and build. Missing
+/// aliases are reported as undetected, not proof of physical absence.
+/// Enumeration never grants task compatibility, even for an Intel NPU.
+pub fn reviewed_inventory(
+    raw: &[u8],
+    review: InventoryReview<'_>,
+    now: u64,
+    max_age: u64,
+) -> Result<accelerator::Observation, ReviewError> {
+    use accelerator::{Backend, Device, Observation, Support};
+    review.key.validate().map_err(|_| ReviewError::Invalid)?;
+    if !matches!(
+        review.key.backend,
+        Backend::OpenVinoGenAi | Backend::OpenVinoGguf
+    ) || review.identity_evidence == [0; 32]
+        || review.capture_sha256 == [0; 32]
+        || review.runtime_build.is_empty()
+    {
+        return Err(ReviewError::Invalid);
+    }
+    if max_age == 0
+        || review.observed_at == 0
+        || now
+            .checked_sub(review.observed_at)
+            .is_none_or(|age| age > max_age)
+    {
+        return Err(ReviewError::Stale);
+    }
+    let family = device_family(review.alias).map_err(|_| ReviewError::Identity)?;
+    if !matches!(
+        (review.key.device, family),
+        (Device::Cpu, Family::Cpu)
+            | (Device::IntelArc, Family::Gpu)
+            | (Device::IntelNpu, Family::Npu)
+    ) {
+        return Err(ReviewError::Identity);
+    }
+    if raw.len() > MAX_CAPTURE_BYTES {
+        return Err(ReviewError::Capture);
+    }
+    let digest: Digest = Sha256::digest(raw).into();
+    if digest != review.capture_sha256 {
+        return Err(ReviewError::Capture);
+    }
+    let Capture::Inventory(inventory) = parse(raw).map_err(|_| ReviewError::Capture)? else {
+        return Err(ReviewError::Capture);
+    };
+    if inventory.runtime_build != review.runtime_build {
+        return Err(ReviewError::Identity);
+    }
+    let detected = inventory
+        .devices
+        .iter()
+        .any(|device| device.id == review.alias && device.family == family);
+    // Canonically bind both pieces of reviewed evidence to the exact alias
+    // and physical identity. No compatibility or authorization is inferred.
+    let mut hash = Sha256::new();
+    hash.update(b"rustollama:openvino-inventory-review:v1\0");
+    hash.update(digest);
+    hash.update(review.identity_evidence);
+    hash.update(review.key.node.to_be_bytes());
+    hash.update(review.key.device_id);
+    hash.update(review.key.runtime);
+    hash.update(review.key.driver);
+    hash.update(review.alias.as_bytes());
+    Ok(Observation {
+        key: review.key,
+        detected,
+        support: Support::Unknown,
+        observed_at: review.observed_at,
+        evidence: hash.finalize().into(),
+    })
+}
+
+/// A separate, reviewed compatibility result for the full model/task key.
+/// This contract checks binding and freshness, not authenticity or quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskReview {
+    pub key: accelerator::Key,
+    pub inventory_evidence: Digest,
+    pub task_evidence: Digest,
+    pub observed_at: u64,
+    pub support: accelerator::Support,
+}
+
+pub fn reviewed_task(
+    detection: accelerator::Observation,
+    review: TaskReview,
+    now: u64,
+    max_age: u64,
+) -> Result<accelerator::Observation, ReviewError> {
+    use accelerator::{Observation, Support};
+    detection.key.validate().map_err(|_| ReviewError::Invalid)?;
+    if detection.key != review.key
+        || detection.support != Support::Unknown
+        || !detection.detected
+        || detection.evidence == [0; 32]
+        || review.inventory_evidence != detection.evidence
+        || review.task_evidence == [0; 32]
+        || review.support == Support::Unknown
+    {
+        return Err(ReviewError::Task);
+    }
+    if max_age == 0
+        || detection.observed_at == 0
+        || review.observed_at < detection.observed_at
+        || now
+            .checked_sub(detection.observed_at)
+            .is_none_or(|age| age > max_age)
+        || now
+            .checked_sub(review.observed_at)
+            .is_none_or(|age| age > max_age)
+    {
+        return Err(ReviewError::Stale);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rustollama:openvino-task-review:v1\0");
+    hash.update(detection.evidence);
+    hash.update(review.task_evidence);
+    // Keep the older inventory timestamp, so a fresh task review cannot
+    // extend the lifetime of stale hardware identity evidence.
+    Ok(Observation {
+        support: review.support,
+        evidence: hash.finalize().into(),
+        ..detection
     })
 }

@@ -316,7 +316,8 @@ impl Session {
             }
             if self.state != State::Running(l)
                 || r.quality.is_none_or(|q| q.policy != self.request.policy)
-                || r.shared_peak_bytes.is_none_or(|peak| peak == 0 || peak > l.peak)
+                || r.shared_peak_bytes
+                    .is_none_or(|peak| peak == 0 || peak > l.peak)
                 || accelerator::completed(r, now, self.request.max_age).is_err()
             {
                 self.finish(Terminal::Failed);

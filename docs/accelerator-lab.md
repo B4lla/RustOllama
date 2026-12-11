@@ -109,3 +109,15 @@ que no supere la reserva del intento. Siete regresiones adicionales pendientes
 de CI. Este coordinador no es un lease físico/durable: F21/F15/F19 aún deben
 unificar admisión y asegurar un propietario único por pool y reloj fiable.
 No se habilita el scheduler de producto ni se afirma soporte físico.
+
+## F22 — enlace de inventario y compatibilidad OpenVINO
+
+`reviewed_inventory` enlaza una captura OVP1 exacta (SHA-256), alias,
+versión reportada, revisión de identidad física y clave del dispositivo/driver.
+La enumeración sólo produce detección y soporte desconocido; un alias ausente
+no demuestra ausencia física. `reviewed_task` exige una revisión independiente
+para el modelo, configuración y tarea exactos, vinculada a la evidencia de
+inventario. Conserva la antigüedad de la observación original y distingue
+rechazo de soporte positivo. Cuatro regresiones pendientes de CI. No autentica
+las revisiones, no mide calidad ni selecciona un modelo; la autoridad física y
+el consumidor de producto permanecen pendientes.
