@@ -39,3 +39,7 @@ Journal SQLite: historial acotado y paginado por conversación exacta con cursor
 python -B scripts/validation/tool_dispatch_sqlite_contract.py crates/tool-broker/sql/tool_dispatch_v1.sql
 cargo test --locked -p ai-tool-broker --test dispatch_sqlite
 ```
+
+## Entrega de resultado estructurado
+
+Entrega estructurada efímera: allowlist revisada por host (hasta 16 campos escalares booleanos/enteros acotados, sin texto ni valores arbitrarios), requiere outputSchema válido, default deny; no resultado en error. Dispatcher devuelve proyección únicamente tras commit terminal y comprobación final de política/tiempo/cancelación; revocación tardía suprime entrega sin alterar evidencia ni reintentar. No autoriza egress al modelo remoto ni detecta secretos numéricos; la semántica de cada campo debe revisarse por host. Dos pruebas Rust nuevas escritas, no ejecutadas. D135: rama oficial SDK moderna declara rust-version 1.88 (https://github.com/modelcontextprotocol/rust-sdk/blob/main/Cargo.toml), workspace declara 1.85; no elegir release antigua ni subir MSRV sin decisión coordinada y auditoría. #18/#23 aún abiertas; integración física y migración F01 pendientes.

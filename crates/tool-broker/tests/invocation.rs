@@ -312,7 +312,7 @@ mod dispatcher_contract {
             assert_eq!(call.key().name, "fixture");
             assert_eq!(call.binding().key.account, "a");
             if self.fail { return Err(dp::TransportError); }
-            Ok(dp::Report { outcome: i::Outcome::Completed, output: b"fixture".to_vec(),
+            Ok(dp::Report { result:None, outcome: i::Outcome::Completed, output: b"fixture".to_vec(),
                 evidence: ev("transport-result"), effects_resolved: true })
         }
     }
@@ -440,6 +440,7 @@ mod mcp_contract {
         quarantines: Rc<Cell<usize>>,
         mode: u8,
         cancellation: Option<dp::Cancellation>,
+        structured: bool,
     }
     impl mcp::SdkSession for SessionFixture {
         fn live(&self) -> Result<mcp::Session, mcp::Error> { Ok(self.session.clone()) }
@@ -454,7 +455,8 @@ mod mcp_contract {
             if self.mode == 1 { return Err(mcp::Error::Closed); }
             let request_id = if self.mode == 2 { [9;32] } else { call.request_id };
             let incarnation = if self.mode == 3 { [9;32] } else { call.session.incarnation };
-            let output = if self.mode == 4 { vec![0;i::MAX_OUTPUT_BYTES+1] } else { br#"{"content":[{"type":"text","text":"secret-canary"}]}"#.to_vec() };
+            let output = if self.mode == 4 { vec![0;i::MAX_OUTPUT_BYTES+1] } else if self.structured { br#"{"content":[],"structuredContent":{"count":12,"name":"secret-canary"}}"#.to_vec() }
+                else { br#"{"content":[{"type":"text","text":"secret-canary"}]}"#.to_vec() };
             if self.mode == 5 { self.session.incarnation = [8;32]; }
             Ok(mcp::Reply { incarnation, request_id,
                 kind: if self.mode == 6 { mcp::ReplyKind::Uncertain } else { mcp::ReplyKind::Result { is_error: self.mode == 7, output } },
@@ -486,7 +488,7 @@ mod mcp_contract {
         mcp::Session { binding:b.clone(), incarnation:[7;32], protocol_revision:"fixture-revision".into() }
     }
     fn sdk(s:&mcp::Session,mode:u8)->SessionFixture {
-        SessionFixture { session:s.clone(),calls:Rc::new(Cell::new(0)),quarantines:Rc::new(Cell::new(0)),mode,cancellation:None }
+        SessionFixture { session:s.clone(),calls:Rc::new(Cell::new(0)),quarantines:Rc::new(Cell::new(0)),mode,cancellation:None,structured:false }
     }
     #[test]
     fn exact_call_through_dispatcher_and_uncertain_responses() {
@@ -495,7 +497,7 @@ mod mcp_contract {
             let s=session(&b);
             let backend=sdk(&s,mode);
             let calls=backend.calls.clone(); let quarantines=backend.quarantines.clone();
-            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256,output_schema:None}]).unwrap();
+            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256,output_schema:None,consumer_fields:vec![]}]).unwrap();
             let mut dispatch=dp::Dispatcher::new(&m,RunId::parse("mcp-run").unwrap(),Journal::default()).unwrap();
             dispatch.replace_permissions(0,vec![dp::ScopedRule {scope:scope("chat"),key:d.key.clone(),action:d.action,decision:Decision::Ask}],3).unwrap();
             let h=r.search("fixture",1,3).unwrap().remove(0).handle;
@@ -519,12 +521,36 @@ mod mcp_contract {
     fn wrong_session_account_or_duplicate_catalog_rejected() {
         let (_,_,b,d)=fixture();
         let s=session(&b);
-        let tool=mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256,output_schema:None};
+        let tool=mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256,output_schema:None,consumer_fields:vec![]};
         assert!(mcp::McpTransport::new(sdk(&s,0),s.clone(),vec![tool.clone(),tool.clone()]).is_err());
         let mut foreign=tool.clone(); foreign.key.account="other".into();
         assert!(mcp::McpTransport::new(sdk(&s,0),s.clone(),vec![foreign]).is_err());
         let mut stale=s.clone(); stale.incarnation=[8;32];
         assert!(mcp::McpTransport::new(sdk(&s,0),stale,vec![tool]).is_err());
+    }
+    #[test]
+    fn projection_released_only_after_terminal_commit() {
+        let (mut m,mut r,b,d)=fixture();
+        let s=session(&b); let mut backend=sdk(&s,0); backend.structured=true;
+        let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {
+            key:d.key.clone(),schema_sha256:d.schema_sha256,
+            output_schema:Some(r#"{"type":"object","properties":{"count":{"type":"integer"},"name":{"type":"string"}},"required":["count","name"],"additionalProperties":false}"#.into()),
+            consumer_fields:vec![mcp::FieldRule{name:"count".into(),kind:mcp::FieldKind::Integer{min:0,max:20}}]
+        }]).unwrap();
+        let mut dispatch=dp::Dispatcher::new(&m,RunId::parse("mcp-run").unwrap(),Journal::default()).unwrap();
+        dispatch.replace_permissions(0,vec![dp::ScopedRule{scope:scope("chat"),key:d.key.clone(),action:d.action,decision:Decision::Ask}],3).unwrap();
+        let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+        let snapshot=r.snapshot(1,vec![(h,SCHEMA.into())],1024,3).unwrap();
+        dispatch.begin_turn(&mut r,snapshot,3).unwrap();
+        let review=dispatch.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20).unwrap();
+        let approval=dispatch.confirm(&review,true,3,10).unwrap();
+        let done=dispatch.execute_with_result(&mut m,&mut r,&b,approval,&mut adapter,&dp::Cancellation::default(),||4).unwrap();
+        assert_eq!(done.audit.outcome,i::Outcome::Completed);
+        assert!(dispatch.journal().pending.is_none());
+        assert_eq!(dispatch.journal().terminal.borrow().len(),1);
+        let result=done.result.unwrap();
+        assert_eq!(result.fields().get("count"),Some(&dp::Scalar::Integer(12)));
+        assert_eq!(result.fields().len(),1);
     }
     #[test]
     fn cancellation_before_dispatch_and_during_sdk_call() {
@@ -534,7 +560,7 @@ mod mcp_contract {
             let s=session(&b); let mut backend=sdk(&s,0);
             backend.cancellation=Some(cancel.clone());
             let calls=backend.calls.clone(); let quarantines=backend.quarantines.clone();
-            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256,output_schema:None}]).unwrap();
+            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:d.schema_sha256,output_schema:None,consumer_fields:vec![]}]).unwrap();
             let mut dispatch=dp::Dispatcher::new(&m,RunId::parse("mcp-run").unwrap(),Journal::default()).unwrap();
             dispatch.replace_permissions(0,vec![dp::ScopedRule {scope:scope("chat"),key:d.key.clone(),action:d.action,decision:Decision::Ask}],3).unwrap();
             let h=r.search("fixture",1,3).unwrap().remove(0).handle;
@@ -555,7 +581,7 @@ mod mcp_contract {
             let (mut m,mut r,b,d)=fixture();
             let s=session(&b); let backend=sdk(&s,0); let calls=backend.calls.clone();
             let digest=if invalidated {d.schema_sha256} else {[9;32]};
-            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:digest,output_schema:None}]).unwrap();
+            let mut adapter=mcp::McpTransport::new(backend,s,vec![mcp::Tool {key:d.key.clone(),schema_sha256:digest,output_schema:None,consumer_fields:vec![]}]).unwrap();
             if invalidated {adapter.invalidate();}
             let mut dispatch=dp::Dispatcher::new(&m,RunId::parse("mcp-run").unwrap(),Journal::default()).unwrap();
             dispatch.replace_permissions(0,vec![dp::ScopedRule {scope:scope("chat"),key:d.key.clone(),action:d.action,decision:Decision::Ask}],3).unwrap();

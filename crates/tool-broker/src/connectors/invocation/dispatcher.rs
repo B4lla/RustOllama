@@ -140,7 +140,22 @@ impl Cancellation {
     pub fn cancel(&self) { self.0.store(true, Ordering::Release); }
     pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::Acquire) }
 }
+/// Restricted projection of host-approved structured fields, never raw text.
+/// Not an authorization to send this data to a remote model or worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scalar { Bool(bool), Integer(i64) }
+pub struct ConsumerResult {
+    fields: std::collections::BTreeMap<String, Scalar>,
+}
+impl ConsumerResult {
+    pub fn fields(&self) -> &std::collections::BTreeMap<String, Scalar> { &self.fields }
+}
+pub struct Execution {
+    pub audit: Output,
+    pub result: Option<ConsumerResult>,
+}
 pub struct Report {
+    pub result: Option<ConsumerResult>,
     pub outcome: Outcome,
     pub output: Vec<u8>,
     pub evidence: EvidenceId,
@@ -277,6 +292,15 @@ impl<J: Journal> Dispatcher<J> {
     pub fn execute_cancellable<T: Transport, C: FnMut() -> u64>(&mut self, manager: &mut ConnectorManager,
         registry: &mut ToolRegistry, binding: &Binding, confirmation: Confirmation,
         transport: &mut T, cancellation: &Cancellation, mut clock: C) -> Result<Output, Error> {
+        self.execute_with_result(manager, registry, binding, confirmation, transport, cancellation, &mut clock)
+            .map(|execution| execution.audit)
+    }
+    /// Return ephemeral projection only after durable terminal recording and
+    /// final policy/clock checks. The host still controls consumer egress.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_result<T: Transport, C: FnMut() -> u64>(&mut self, manager: &mut ConnectorManager,
+        registry: &mut ToolRegistry, binding: &Binding, confirmation: Confirmation,
+        transport: &mut T, cancellation: &Cancellation, mut clock: C) -> Result<Execution, Error> {
         self.ready()?;
         let now = clock();
         self.gate.advance(now)?;
@@ -358,9 +382,25 @@ impl<J: Journal> Dispatcher<J> {
         if let Err(e) = self.gate.finish(ticket, report.outcome, &report.output, report.evidence, report.effects_resolved, finished_at) {
             transport.quarantine(id); self.uncertain(); return Err(e.into());
         }
-        let terminal = self.commit_terminal(&intent);
-        if terminal.is_err() { transport.quarantine(id); }
-        terminal
+        let audit = match self.commit_terminal(&intent) {
+            Ok(output) => output,
+            Err(error) => { transport.quarantine(id); return Err(error); }
+        };
+        // The effect is already terminal: suppress delivery rather than
+        // rewrite the audit or trigger an automatic retry on late revocation.
+        let result = if audit.outcome == Outcome::Completed && report.result.is_some() {
+            let before = clock();
+            let valid = !cancellation.is_cancelled() && before >= finished_at && before < deadline
+                && self.current_policy().is_ok();
+            let after = clock();
+            if valid && !cancellation.is_cancelled() && after >= before && after < deadline {
+                report.result
+            } else {
+                transport.quarantine(id);
+                None
+            }
+        } else { None };
+        Ok(Execution { audit, result })
     }
     fn commit_terminal(&mut self, intent: &Intent) -> Result<Output, Error> {
         let Some(output) = self.gate.records().last().cloned() else {

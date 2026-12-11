@@ -2,6 +2,7 @@
 //! a negotiated, authenticated rmcp session adapter. No wire codec, network,
 //! OAuth, credentials, SDK version claim or automatic connection here.
 use super::{Invocation, Report, Transport, TransportError};
+pub use output::{FieldKind, FieldRule};
 mod output;
 use crate::{connectors::Binding, toolset::ToolKey};
 use crate::connectors::invocation::{MAX_OUTPUT_BYTES, Outcome};
@@ -28,6 +29,8 @@ pub struct Tool {
     pub schema_sha256: [u8;32],
     /// Host-reviewed output schema, restricted to the supported subset.
     pub output_schema: Option<String>,
+    /// Explicit host-reviewed disclosure allowlist. Empty is default deny.
+    pub consumer_fields: Vec<FieldRule>,
 }
 /// SDK adapter maps this to exactly one tools/call, with the approved name
 /// and arguments, no resource callbacks, sampling, elicitation or task replay.
@@ -70,9 +73,14 @@ pub trait SdkSession {
 pub struct McpTransport<S> {
     sdk: S,
     session: Session,
-    tools: BTreeMap<ToolKey,([u8;32],Option<crate::schema::Schema>)>,
+    tools: BTreeMap<ToolKey,VerifiedTool>,
     used: BTreeSet<[u8;32]>,
     closed: bool,
+}
+struct VerifiedTool {
+    input: [u8;32],
+    output: Option<crate::schema::Schema>,
+    fields: Vec<FieldRule>,
 }
 fn valid_part(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s != "." && s != ".."
@@ -95,7 +103,9 @@ impl<S: SdkSession> McpTransport<S> {
             if !names.insert(tool.key.name.clone()) { return Err(Error::Invalid); }
             let output_schema = tool.output_schema.as_deref().map(crate::schema::Schema::parse)
                 .transpose().map_err(|_| Error::Invalid)?;
-            if verified.insert(tool.key,(tool.schema_sha256,output_schema)).is_some() { return Err(Error::Invalid); }
+            output::validate_fields(&tool.consumer_fields, output_schema.is_some()).map_err(|_| Error::Invalid)?;
+            if verified.insert(tool.key,VerifiedTool { input:tool.schema_sha256, output:output_schema,
+                fields:tool.consumer_fields }).is_some() { return Err(Error::Invalid); }
         }
         Ok(Self { sdk, session: expected, tools: verified, used: BTreeSet::new(), closed: false })
     }
@@ -116,7 +126,7 @@ impl<S: SdkSession> Transport for McpTransport<S> {
         if self.used.len() >= MAX_CALLS || id == [0;32] || self.used.contains(&id)
             || call.binding() != &self.session.binding
             || self.sdk.live().ok().as_ref() != Some(&self.session)
-            || self.tools.get(call.key()).is_none_or(|(digest,_)| *digest != call.schema_sha256())
+            || self.tools.get(call.key()).is_none_or(|tool| tool.input != call.schema_sha256())
             || <[u8;32]>::from(Sha256::digest(call.canonical_arguments().as_bytes())) != call.arguments_sha256()
             || call.deadline_ms() == 0 {
             return self.fail(id);
@@ -135,9 +145,10 @@ impl<S: SdkSession> Transport for McpTransport<S> {
             ReplyKind::Result { is_error, output } if output.len() <= MAX_OUTPUT_BYTES => {
                 // A failed tool result alone never implies resolved effects.
                 // This branch requires the independent host cleanup observation above.
-                let schema = self.tools.get(call.key()).and_then(|(_,s)| s.as_ref());
-                let Ok(metadata) = output::project(&output, is_error, schema) else { return self.fail(id); };
-                Ok(Report { outcome: if is_error { Outcome::FailedClean } else { Outcome::Completed },
+                let Some(tool) = self.tools.get(call.key()) else { return self.fail(id); };
+                let Ok((metadata,result)) = output::project_with_fields(&output, is_error, tool.output.as_ref(), &tool.fields)
+                    else { return self.fail(id); };
+                Ok(Report { result, outcome: if is_error { Outcome::FailedClean } else { Outcome::Completed },
                     output: metadata, evidence: reply.evidence, effects_resolved: true })
             }
             _ => self.fail(id),
