@@ -195,3 +195,7 @@ cuando todos los nodos están ausentes y el journal es terminal; outcome
 derivado del journal. La resolución nombre-modelo, actualización de ambos
 relojes, almacenamiento del scheduler y efectos físicos son del host.
 Una adquisición parcial mantiene slot e intento bloqueados. No hay replay.
+
+Regresiones de scheduler: revocación, pausa, lease discordante, reducción de
+plazo sin renovación, modelo discordante y bloqueo durable de nueva admisión
+tras una adquisición interrumpida. No simulan ejecución física.
