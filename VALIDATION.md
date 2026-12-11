@@ -1,5 +1,19 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: aceptación remota con guardia de instalaciones distintas
+
+Linux, Rust 1.85.1: 96 pruebas enfocadas (56 de núcleo, 36 del daemon
+y 4 de contrato SSH), 20 opt-in y dos recorridos con OpenSSH real en
+loopback. En el recorrido manual se ejecutó el perfil y luego se comprobó
+que el script de aceptación entre instalaciones rechaza el mismo
+loopback antes de crear otro intento. Los tests del contrato rechazan
+identidades iguales o ausentes, loopback IPv4/IPv6, direcciones iguales,
+pruebas cambiadas en el recibo y enlaces a otro intento. Build offline
+con lockfile, C++17 con avisos como error, formato y Clippy estricto de
+targets modificados correctos. No se ejecutó la aceptación positiva entre
+dos máquinas distintas. [Procedimiento](docs/adr/f15-two-host-acceptance.md).
+
+
 ## PR-12 F15: selección automática por disponibilidad SSH
 
 Linux, Rust 1.85.1: 95 pruebas enfocadas (56 de núcleo, 36 del daemon

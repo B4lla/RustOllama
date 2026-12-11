@@ -16,6 +16,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, Read, Write},
+    net::IpAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -52,6 +53,8 @@ struct Offer {
     model_sha256: String,
     prompt_sha256: String,
     tokens: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    require_distinct_host: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +62,8 @@ struct Offer {
 struct Prepare {
     offer: Offer,
     challenge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation_proof: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -75,6 +80,8 @@ struct Launch {
 struct ResultFrame {
     offer: Offer,
     challenge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation_proof: Option<String>,
     status: Terminal,
     result_sha256: Option<String>,
     result: Option<WireResult>,
@@ -157,6 +164,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Failure> {
             hash_arg(bridge_hash)?,
             hash_arg(gguf_hash)?,
             crate::parse_number(tokens)?,
+            false,
         )
         .await?;
         // A terminal result can be reviewed locally. There are no tools,
@@ -174,6 +182,7 @@ pub(super) struct ProfileRemote {
     endpoint: String,
     executable: String,
     tokens: u64,
+    require_distinct_host: bool,
 }
 
 impl ProfileRemote {
@@ -190,6 +199,7 @@ impl ProfileRemote {
             bridge_hash,
             tokens,
             consent,
+            verification @ ..,
         ] = args
         else {
             return Err(bad("usage: run-remote REV AGENT HOST PORT USER KNOWN_HOSTS IDENTITY ENDPOINT BRIDGE_SHA TOKENS --confirm-remote").into());
@@ -199,6 +209,11 @@ impl ProfileRemote {
                 bad("explicit consent is required before sending a prompt off-host").into(),
             );
         }
+        let require_distinct_host = match verification {
+            [] => false,
+            [flag] if flag == "--require-distinct-host" => true,
+            _ => return Err(bad("expected optional --require-distinct-host").into()),
+        };
         let agent = agent
             .to_str()
             .filter(|s| ai_ipc::delegation::valid_task_id(s))
@@ -210,6 +225,7 @@ impl ProfileRemote {
             endpoint: hash_arg(node)?.into(),
             executable: hash_arg(bridge_hash)?.into(),
             tokens: crate::parse_number(tokens)?,
+            require_distinct_host,
         })
     }
 
@@ -227,6 +243,7 @@ impl ProfileRemote {
             &self.executable,
             selected.blob_sha256,
             self.tokens,
+            self.require_distinct_host,
         )
         .await?;
         Ok(serde_json::to_string(&serde_json::json!({
@@ -241,6 +258,7 @@ async fn run_job(
     executable: &str,
     weights: &str,
     tokens: u64,
+    require_distinct_host: bool,
 ) -> Result<ResultFrame, Failure> {
     if !(2..=512).contains(&tokens) {
         return Err(bad("expected 2–512 tokens").into());
@@ -254,6 +272,7 @@ async fn run_job(
         model_sha256: weights.into(),
         prompt_sha256: digest(prompt.as_bytes()),
         tokens,
+        require_distinct_host,
     };
     eprintln!("F15 remote attempt: {}", offer.attempt);
     timeout(TOTAL, exchange(peer.command(), offer, prompt))
@@ -303,6 +322,17 @@ impl Endpoint<'_> {
         {
             return Err(bad("remote endpoint or pinned assets do not match").into());
         }
+        let installation_proof = if offer.require_distinct_host {
+            let channel = std::env::var("SSH_CONNECTION").map_err(|_| {
+                bad("distinct-host proof requires an authenticated SSH network session")
+            })?;
+            if !non_loopback_ssh(&channel) {
+                return Err(bad("distinct-host proof requires non-loopback SSH addresses").into());
+            }
+            Some(local_installation_proof(&offer.attempt)?)
+        } else {
+            None
+        };
         let slot = Slot::lock(self.dir)?;
         slot.check_available(&offer.attempt)?;
         crate::local_subagent::check_memory(fs::symlink_metadata(self.model)?.len())?;
@@ -318,6 +348,7 @@ impl Endpoint<'_> {
         write_stdout(&Prepare {
             offer: offer.clone(),
             challenge: challenge.clone(),
+            installation_proof: installation_proof.clone(),
         })?;
         let request: Launch = tokio::select! {
             biased;
@@ -350,6 +381,7 @@ impl Endpoint<'_> {
         write_stdout(&ResultFrame {
             offer,
             challenge,
+            installation_proof,
             status,
             result_sha256,
             result,
@@ -525,6 +557,7 @@ struct PreparedPeer {
     output: BufReader<tokio::process::ChildStdout>,
     offer: Offer,
     challenge: String,
+    installation_proof: Option<String>,
 }
 
 impl PreparedPeer {
@@ -547,12 +580,23 @@ impl PreparedPeer {
         if prepared.offer != offer || !valid_hash(&prepared.challenge) {
             return Err(bad("remote preparation does not match; no prompt sent").into());
         }
+        let local = offer
+            .require_distinct_host
+            .then(|| local_installation_proof(&offer.attempt))
+            .transpose()?;
+        if !valid_peer_installation(local.as_deref(), prepared.installation_proof.as_deref()) {
+            return Err(bad(
+                "remote installation could not be verified as distinct; no prompt sent",
+            )
+            .into());
+        }
         Ok(Self {
             child,
             input,
             output,
             offer,
             challenge: prepared.challenge,
+            installation_proof: prepared.installation_proof,
         })
     }
 
@@ -563,6 +607,7 @@ impl PreparedPeer {
             mut output,
             offer,
             challenge,
+            installation_proof,
         } = self;
         let launch = Launch {
             challenge: challenge.clone(),
@@ -582,7 +627,7 @@ impl PreparedPeer {
         let mut tail = [0_u8; 1];
         if output.read(&mut tail).await? != 0
             || !child.wait().await?.success()
-            || !reply.matches(&offer, &challenge)
+            || !reply.matches(&offer, &challenge, installation_proof.as_deref())
         {
             return Err(bad("remote outcome unknown: invalid completion or SSH exit").into());
         }
@@ -616,8 +661,12 @@ impl Offer {
 }
 
 impl ResultFrame {
-    fn matches(&self, offer: &Offer, challenge: &str) -> bool {
-        if &self.offer != offer || self.challenge != challenge {
+    fn matches(&self, offer: &Offer, challenge: &str, proof: Option<&str>) -> bool {
+        if &self.offer != offer
+            || self.challenge != challenge
+            || self.installation_proof.as_deref() != proof
+            || offer.require_distinct_host != proof.is_some()
+        {
             return false;
         }
         match (&self.status, &self.result_sha256, &self.result) {
@@ -720,6 +769,69 @@ fn atom(value: &OsStr, character: impl Fn(u8) -> bool) -> Result<&str, Failure> 
         .ok_or_else(|| bad("invalid SSH argument"))?)
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn valid_peer_installation(local: Option<&str>, remote: Option<&str>) -> bool {
+    match (local, remote) {
+        (None, None) => true,
+        (Some(local), Some(remote)) => valid_hash(remote) && local != remote,
+        _ => false,
+    }
+}
+
+fn local_installation_proof(attempt: &str) -> io::Result<String> {
+    let mut machine = String::new();
+    File::open("/etc/machine-id")?
+        .take(64)
+        .read_to_string(&mut machine)?;
+    installation_proof(attempt, machine.trim_end())
+        .ok_or_else(|| bad("stable Linux installation identity unavailable"))
+}
+
+fn installation_proof(attempt: &str, machine: &str) -> Option<String> {
+    if !valid_hash(attempt)
+        || machine.len() != 32
+        || machine.bytes().all(|b| b == b'0')
+        || !machine
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut sha = Sha256::new();
+    sha.update(b"rustollama/f15/distinct-linux-installation/v1\0");
+    sha.update(attempt.as_bytes());
+    sha.update(machine.as_bytes());
+    Some(format!("{:x}", sha.finalize()))
+}
+
+fn non_loopback_ssh(connection: &str) -> bool {
+    let mut fields = connection.split_whitespace();
+    let (Some(client), Some(client_port), Some(server), Some(server_port), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return false;
+    };
+    let (Ok(client), Ok(server)) = (client.parse::<IpAddr>(), server.parse::<IpAddr>()) else {
+        return false;
+    };
+    let usable = |ip: IpAddr| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast();
+    let client = client.to_canonical();
+    let server = server.to_canonical();
+    usable(client)
+        && usable(server)
+        && client != server
+        && [client_port, server_port]
+            .iter()
+            .all(|s| s.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
 fn valid_prompt(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= PROMPT_LIMIT && !text.contains('\0')
 }
@@ -816,6 +928,7 @@ mod tests {
             model_sha256: gguf_hash.clone(),
             prompt_sha256: digest(prompt.as_bytes()),
             tokens: 8,
+            require_distinct_host: false,
         };
         let mut wrong_peer = offer.clone();
         wrong_peer.endpoint = random_key()?;
@@ -925,6 +1038,7 @@ mod tests {
             model_sha256: random_key()?,
             prompt_sha256: random_key()?,
             tokens: 8,
+            require_distinct_host: false,
         };
         let nonce = random_key()?;
         let good = WireResult {
@@ -935,14 +1049,25 @@ mod tests {
         let mut terminal = ResultFrame {
             offer: offer.clone(),
             challenge: nonce.clone(),
+            installation_proof: None,
             status: Terminal::Complete,
             result_sha256: Some(digest(&serde_json::to_vec(&good)?)),
             result: Some(good),
         };
-        assert!(terminal.matches(&offer, &nonce));
-        assert!(!terminal.matches(&offer, &random_key()?));
+        assert!(terminal.matches(&offer, &nonce, None));
+        assert!(!terminal.matches(&offer, &random_key()?, None));
+        let proof = random_key()?;
+        assert!(!terminal.matches(&offer, &nonce, Some(&proof)));
+        terminal.installation_proof = Some(proof.clone());
+        let mut guarded = offer.clone();
+        guarded.require_distinct_host = true;
+        terminal.offer = guarded.clone();
+        assert!(!terminal.matches(&guarded, &nonce, Some(&random_key()?)));
+        assert!(terminal.matches(&guarded, &nonce, Some(&proof)));
+        terminal.installation_proof = None;
+        terminal.offer = offer.clone();
         terminal.status = Terminal::Failed;
-        assert!(!terminal.matches(&offer, &nonce));
+        assert!(!terminal.matches(&offer, &nonce, None));
         terminal.status = Terminal::Complete;
         let over = WireResult {
             text: "ok".into(),
@@ -951,7 +1076,7 @@ mod tests {
         };
         terminal.result_sha256 = Some(digest(&serde_json::to_vec(&over)?));
         terminal.result = Some(over);
-        assert!(!terminal.matches(&offer, &nonce));
+        assert!(!terminal.matches(&offer, &nonce, None));
         Ok(())
     }
     #[test]
@@ -968,6 +1093,7 @@ mod tests {
             executable_sha256: random_key()?,
             model_sha256: random_key()?,
             tokens: 8,
+            require_distinct_host: false,
         };
         assert_ne!(offer.prompt_sha256, digest(prompt.as_bytes()));
         let mut launch = Launch {
@@ -987,6 +1113,31 @@ mod tests {
         let mut other = offer;
         other.attempt = random_key()?;
         assert!(!other.matches_prompt(&launch));
+        Ok(())
+    }
+    #[test]
+    fn host_proof_is_attempt_scoped_and_rejects_same_installation_or_loopback()
+    -> Result<(), Failure> {
+        let attempt = "a".repeat(64);
+        let local = installation_proof(&attempt, &"1".repeat(32))
+            .ok_or_else(|| bad("missing fixture proof"))?;
+        let remote = installation_proof(&attempt, &"2".repeat(32))
+            .ok_or_else(|| bad("missing fixture proof"))?;
+        assert_ne!(local, remote);
+        assert_ne!(
+            Some(local.clone()),
+            installation_proof(&"b".repeat(64), &"1".repeat(32))
+        );
+        assert!(installation_proof(&attempt, &"0".repeat(32)).is_none());
+        assert!(!valid_peer_installation(Some(&local), Some(&local)));
+        assert!(!valid_peer_installation(Some(&local), None));
+        assert!(!valid_peer_installation(None, Some(&remote)));
+        assert!(valid_peer_installation(Some(&local), Some(&remote)));
+        assert!(non_loopback_ssh("192.0.2.8 42800 192.0.2.9 22"));
+        assert!(!non_loopback_ssh("192.0.2.8 42800 192.0.2.8 22"));
+        assert!(!non_loopback_ssh("::ffff:127.0.0.1 42800 192.0.2.9 22"));
+        assert!(!non_loopback_ssh("::1 42800 2001:db8::1 22"));
+        assert!(!non_loopback_ssh("192.0.2.8 broken 192.0.2.9 22"));
         Ok(())
     }
 }

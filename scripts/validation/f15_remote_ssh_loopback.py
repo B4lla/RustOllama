@@ -8,6 +8,7 @@ import secrets
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -132,13 +133,24 @@ def main():
                 assert reply["profile"] == "reader" and reply["revision"] == 2
                 assert reply["remote"]["result"] == response["result"]
                 assert reply["remote"]["offer"]["model_sha256"] == gguf_sha
+                _, db, chat, catalog = prefix
+                verify = Path(__file__).with_name("f15_two_host_acceptance.py")
+                guarded = subprocess.run([
+                    sys.executable, str(verify), "--daemon", DAEMON, "--instance", str(db),
+                    "--chat", chat, "--catalog", str(catalog), "--revision", "2", "--agent", "reader",
+                    "--host", "127.0.0.1", "--port", str(port), "--user", USER,
+                    "--known-hosts", str(root / "known"), "--identity", str(root / "client"),
+                    "--endpoint", ENDPOINT, "--bridge-sha256", bridge_sha, "--confirm-authorized-node",
+                ], capture_output=True, timeout=15)
+                assert guarded.returncode and not guarded.stdout, guarded.stdout
+                assert len(list(state.glob("receipt-*"))) == 2, "loopback proof must fail before launch"
                 inventory = json.loads(daemon(*prefix, "nodes"))
                 daemon(*prefix, "select-node", "2", "reader", "--confirm", "local-cpu", inventory["nodes"][0]["host_key"])
                 denied = subprocess.run([DAEMON, *map(str, prefix), "run-remote", "3", "reader", *connection],
                                         input=b"hello\n", capture_output=True, timeout=10)
                 assert denied.returncode and not denied.stdout and b"cannot replace a pinned node" in denied.stderr
                 assert len(list(state.glob("receipt-*"))) == 2
-                print("PASS: real OpenSSH + llama.cpp, pinned host/endpoint/model, local profile and durable release")
+                print("PASS: real OpenSSH + llama.cpp, pinned host/endpoint/model, durable release, and guarded same-host refusal")
             finally:
                 server.terminate()
                 try:

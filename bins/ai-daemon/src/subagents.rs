@@ -28,7 +28,7 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-chain 
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-parent <revision> <subagent-id> <parent-agent-id> <model-store> <bridge-path> <bridge-sha256> <child-tokens> <parent-tokens> --confirm-isolated-cpu [--control-stdin] [--with-context <context-sha256> <sequence>...]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-delegate <revision> <principal-id> <subagent-id> <model-store> <bridge-path> <bridge-sha256> <proposal-tokens> <subagent-tokens> --confirm-isolated-cpu [--control-stdin]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-parallel <revision> <first-agent> <second-agent> <model-store> <bridge-path> <bridge-sha256> <first-tokens> <second-tokens> --confirm-isolated-cpu
-ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-remote <revision> <agent-id> <host> <port> <user> <known-hosts> <identity> <endpoint> <bridge-sha256> <tokens> --confirm-remote
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-remote <revision> <agent-id> <host> <port> <user> <known-hosts> <identity> <endpoint> <bridge-sha256> <tokens> --confirm-remote [--require-distinct-host]
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-auto <revision> <agent-id> <private-inventory.json> <tokens> --confirm-auto-remote
 Linux offline. Use a separate, existing private catalog directory per chat.
 run-local reads one explicit prompt line; run-local-chain reads exactly two prompt lines before dispatch.

@@ -105,6 +105,7 @@ impl ProfileAuto {
                 executable_sha256: candidate.bridge,
                 model_sha256: model.blob_sha256.into(),
                 tokens: self.tokens,
+                require_distinct_host: false,
             };
             let prepared = timeout(
                 HANDSHAKE,

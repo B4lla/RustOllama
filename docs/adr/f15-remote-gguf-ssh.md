@@ -96,7 +96,7 @@ fijado; llama.cpp genera 3 tokens después de 5 de entrada. La prueba de
 frames también rechaza un prompt alterado, un intento repetido y una plaza
 sin conciliar.
 
-**Pendiente de cierre:** repetir cliente y endpoint en dos equipos distintos
-e instalar el servicio en el nodo elegido. El loopback no acredita la LAN
+**Pendiente de cierre:** ejecutar la [prueba de aceptación entre dos
+equipos](f15-two-host-acceptance.md) con el servicio instalado en el nodo elegido. El loopback no acredita la LAN
 del usuario, identidad física, inventario de nodos vivos, cancelación remota
 dirigida, selección automática, F21 global, Windows ni la UI.
