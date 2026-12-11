@@ -26,9 +26,11 @@ mod lsp;
 mod lsp_transport;
 mod syntax;
 pub use checkpoint::{
-    CheckpointAudit, CheckpointManifest, CheckpointStore, FileModified, MetadataCheckpointReview,
+    CheckpointAudit, CheckpointManifest, CheckpointMetadataDelta, CheckpointStore, FileModified,
+    MetadataCheckpointReview, TimestampChange,
     RestoreReceipt, RestoreReview,
-    audit_checkpoint, audit_restored_checkpoint, compare_checkpoints, inspect_checkpoint,
+    audit_checkpoint, audit_restored_checkpoint, compare_checkpoint_manifests,
+    compare_checkpoint_metadata, compare_checkpoints, inspect_checkpoint,
     restore_checkpoint, review_restore,
 };
 pub use diff::{BufferSide, DiffHunk, DiffInput, TextDiff, TextVersion, diff_text};

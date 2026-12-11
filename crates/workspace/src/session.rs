@@ -504,6 +504,13 @@ impl ProjectSession {
         self.workspace.review_metadata_checkpoint()
     }
 
+    pub fn review_tree_metadata_checkpoint(&self) -> Result<super::MetadataCheckpointReview> {
+        if self.buffers.values().any(Buffer::dirty) {
+            return Err(Error::Conflict);
+        }
+        self.workspace.review_tree_metadata_checkpoint()
+    }
+
     pub fn create_metadata_checkpoint(
         &self,
         review: &super::MetadataCheckpointReview,
@@ -524,6 +531,15 @@ impl ProjectSession {
         checkpoint: &str,
     ) -> Result<StructureDelta> {
         self.workspace.changes_since_checkpoint(store, checkpoint)
+    }
+
+    /// Disk-only metadata comparison; never modifies or saves buffers.
+    pub fn metadata_changes_since_checkpoint(
+        &self,
+        store: &mut impl super::CheckpointStore,
+        checkpoint: &str,
+    ) -> Result<super::CheckpointMetadataDelta> {
+        self.workspace.metadata_changes_since_checkpoint(store, checkpoint)
     }
 
     pub fn structure(&self) -> Result<Structure> {

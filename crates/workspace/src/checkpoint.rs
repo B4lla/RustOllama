@@ -27,7 +27,7 @@ pub trait CheckpointStore {
     fn get_manifest(&mut self, sha256: &str, max_bytes: usize) -> Result<Vec<u8>>;
 }
 
-/// Portable modification timestamp of an eligible regular file.
+/// Portable modification timestamp of an eligible regular file or directory.
 /// Provisional scope: nonnegative Unix epoch; reject unsupported precision
 /// or platform range rather than silently rounding or guessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,10 +38,10 @@ pub struct FileModified {
 }
 
 impl FileModified {
-    fn from_path(path: &Path) -> Result<Self> {
+    fn from_path(path: &Path, directory: bool) -> Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
         plain(&metadata)?;
-        if !metadata.is_file() {
+        if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
             return Err(Error::Conflict);
         }
         let elapsed = metadata.modified()?.duration_since(UNIX_EPOCH)
@@ -62,6 +62,8 @@ impl FileModified {
 pub struct MetadataCheckpointReview {
     pub structure_sha256: String,
     pub modified: BTreeMap<String, FileModified>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory_modified: Option<BTreeMap<String, FileModified>>,
     pub approval: String,
 }
 
@@ -73,6 +75,8 @@ pub struct CheckpointManifest {
     pub objects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<BTreeMap<String, FileModified>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_modified: Option<BTreeMap<String, FileModified>>,
 }
 
 impl CheckpointManifest {
@@ -85,20 +89,16 @@ impl CheckpointManifest {
         if checked != self.source {
             return Err(Error::InvalidCheckpoint);
         }
-        match (self.version, &self.modified) {
-            (1, None) => {}
-            (2, Some(modified)) => {
-                let paths = self.source.entries.iter().filter_map(|(path, entry)| {
-                    matches!(entry, StructureEntry::File { .. }).then_some(path)
-                });
-                if modified.keys().ne(paths) {
-                    return Err(Error::InvalidCheckpoint);
-                }
-                for value in modified.values() {
-                    value.to_time()?;
-                }
-            }
+        match (self.version, &self.modified, &self.directory_modified) {
+            (1, None, None) => {}
+            (2, Some(_), None) | (3, Some(_), Some(_)) => {}
             _ => return Err(Error::InvalidCheckpoint),
+        }
+        if let Some(modified) = &self.modified {
+            validate_modified_map(&self.source, modified, false)?;
+        }
+        if let Some(modified) = &self.directory_modified {
+            validate_modified_map(&self.source, modified, true)?;
         }
         let objects = self.object_entries()?;
         if self.objects.iter().ne(objects.keys()) {
@@ -133,6 +133,23 @@ impl CheckpointManifest {
     }
 }
 
+fn validate_modified_map(
+    state: &Structure,
+    modified: &BTreeMap<String, FileModified>,
+    directory: bool,
+) -> Result<()> {
+    let paths = state.entries.iter().filter_map(|(path, entry)| {
+        (matches!(entry, StructureEntry::Directory { .. }) == directory).then_some(path)
+    });
+    if modified.keys().ne(paths) {
+        return Err(Error::InvalidCheckpoint);
+    }
+    for value in modified.values() {
+        value.to_time()?;
+    }
+    Ok(())
+}
+
 fn verify_object(entry: &StructureEntry, bytes: &[u8]) -> Result<()> {
     let StructureEntry::File {
         sha256,
@@ -162,14 +179,14 @@ impl Workspace {
         confirmed: bool,
         store: &mut impl CheckpointStore,
     ) -> Result<CheckpointManifest> {
-        self.capture_checkpoint(expected, None, confirmed, store)
+        self.capture_checkpoint(expected, None, None, confirmed, store)
     }
 
-    fn observe_file_modified(&self, state: &Structure) -> Result<BTreeMap<String, FileModified>> {
+    fn observe_modified(&self, state: &Structure, directory: bool) -> Result<BTreeMap<String, FileModified>> {
         let mut modified = BTreeMap::new();
         for (path, entry) in &state.entries {
-            if matches!(entry, StructureEntry::File { .. }) {
-                let value = FileModified::from_path(&self.resolve(path)?)?;
+            if matches!(entry, StructureEntry::Directory { .. }) == directory {
+                let value = FileModified::from_path(&self.resolve(path)?, directory)?;
                 value.to_time()?;
                 modified.insert(path.clone(), value);
             }
@@ -180,20 +197,53 @@ impl Workspace {
     /// Opt-in metadata review: no writes to the store or source.
     /// No timestamps of excluded entries, directories or root are captured.
     pub fn review_metadata_checkpoint(&self) -> Result<MetadataCheckpointReview> {
-        let state = self.structure()?;
-        let modified = self.observe_file_modified(&state)?;
-        if self.structure()? != state || self.observe_file_modified(&state)? != modified {
-            return Err(Error::Conflict);
-        }
-        let approval = digest(&serde_json::to_vec(&(
-            "rust-ai-workspace-metadata-checkpoint-v2",
-            &state.structure_sha256,
-            &modified,
-        ))?);
-        Ok(MetadataCheckpointReview { structure_sha256: state.structure_sha256, modified, approval })
+        self.review_modified(false)
     }
 
-    /// Capture V2 only after an exact review including per-file timestamps.
+    /// V3 opt-in adds modification times of eligible directories.
+    /// Root and excluded entries are not captured.
+    pub fn review_tree_metadata_checkpoint(&self) -> Result<MetadataCheckpointReview> {
+        self.review_modified(true)
+    }
+
+    fn review_modified(&self, directories: bool) -> Result<MetadataCheckpointReview> {
+        let state = self.structure()?;
+        let modified = self.observe_modified(&state, false)?;
+        let directory_modified = if directories {
+            Some(self.observe_modified(&state, true)?)
+        } else {
+            None
+        };
+        if self.structure()? != state
+            || self.observe_modified(&state, false)? != modified
+            || directories && Some(self.observe_modified(&state, true)?) != directory_modified
+        {
+            return Err(Error::Conflict);
+        }
+        // Keep V2 approval bytes unchanged.
+        let approval = if let Some(dirs) = &directory_modified {
+            digest(&serde_json::to_vec(&(
+                "rust-ai-workspace-metadata-checkpoint-v3",
+                &state.structure_sha256,
+                &modified,
+                dirs,
+            ))?)
+        } else {
+            digest(&serde_json::to_vec(&(
+                "rust-ai-workspace-metadata-checkpoint-v2",
+                &state.structure_sha256,
+                &modified,
+            ))?)
+        };
+        Ok(MetadataCheckpointReview {
+            structure_sha256: state.structure_sha256,
+            modified,
+            directory_modified,
+            approval,
+        })
+    }
+
+    /// Capture V2/V3 only after an exact review of selected timestamps.
     /// Any ordinary drift invalidates the review before publication.
     pub fn create_metadata_checkpoint(
         &self,
@@ -201,16 +251,23 @@ impl Workspace {
         confirmed: bool,
         store: &mut impl CheckpointStore,
     ) -> Result<CheckpointManifest> {
-        if !confirmed || self.review_metadata_checkpoint()? != *review {
+        if !confirmed || self.review_modified(review.directory_modified.is_some())? != *review {
             return Err(Error::Conflict);
         }
-        self.capture_checkpoint(&review.structure_sha256, Some(&review.modified), true, store)
+        self.capture_checkpoint(
+            &review.structure_sha256,
+            Some(&review.modified),
+            review.directory_modified.as_ref(),
+            true,
+            store,
+        )
     }
 
     fn capture_checkpoint(
         &self,
         expected: &str,
         modified: Option<&BTreeMap<String, FileModified>>,
+        directory_modified: Option<&BTreeMap<String, FileModified>>,
         confirmed: bool,
         store: &mut impl CheckpointStore,
     ) -> Result<CheckpointManifest> {
@@ -221,9 +278,11 @@ impl Workspace {
         if state.structure_sha256 != expected {
             return Err(Error::Conflict);
         }
-        if let Some(expected_modified) = modified {
-            if &self.observe_file_modified(&state)? != expected_modified {
-                return Err(Error::Conflict);
+        for (directory, expected_modified) in [(false, modified), (true, directory_modified)] {
+            if let Some(expected_modified) = expected_modified {
+                if &self.observe_modified(&state, directory)? != expected_modified {
+                    return Err(Error::Conflict);
+                }
             }
         }
         let mut objects = BTreeSet::new();
@@ -239,16 +298,22 @@ impl Workspace {
         if self.structure()? != state {
             return Err(Error::Conflict);
         }
-        if let Some(expected_modified) = modified {
-            if &self.observe_file_modified(&state)? != expected_modified || self.structure()? != state {
-                return Err(Error::Conflict);
+        for (directory, expected_modified) in [(false, modified), (true, directory_modified)] {
+            if let Some(expected_modified) = expected_modified {
+                if &self.observe_modified(&state, directory)? != expected_modified {
+                    return Err(Error::Conflict);
+                }
             }
         }
+        if modified.is_some() && self.structure()? != state {
+            return Err(Error::Conflict);
+        }
         let manifest = CheckpointManifest {
-            version: if modified.is_some() { 2 } else { 1 },
+            version: if directory_modified.is_some() { 3 } else if modified.is_some() { 2 } else { 1 },
             source: state,
             objects: objects.into_iter().collect(),
             modified: modified.cloned(),
+            directory_modified: directory_modified.cloned(),
         };
         let id = manifest.id()?;
         let bytes = serde_json::to_vec(&manifest)?;
@@ -291,6 +356,7 @@ pub struct CheckpointAudit {
     pub unique_bytes: u64,
     pub excluded: usize,
     pub modified_files: usize,
+    pub modified_directories: usize,
 }
 
 fn audit_summary(id: &str, manifest: &CheckpointManifest) -> Result<CheckpointAudit> {
@@ -319,6 +385,7 @@ fn audit_summary(id: &str, manifest: &CheckpointManifest) -> Result<CheckpointAu
         unique_bytes,
         excluded: excluded(&manifest.source)?,
         modified_files: manifest.modified.as_ref().map_or(0, BTreeMap::len),
+        modified_directories: manifest.directory_modified.as_ref().map_or(0, BTreeMap::len),
     })
 }
 
@@ -365,6 +432,91 @@ impl Workspace {
     }
 }
 
+/// Metadata comparison is independent of content hashes. Missing coverage
+/// is explicit (None), not an empty list that could imply identical times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TimestampChange {
+    pub path: String,
+    pub before: Option<FileModified>,
+    pub after: Option<FileModified>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckpointMetadataDelta {
+    pub structure: super::StructureDelta,
+    pub files: Option<Vec<TimestampChange>>,
+    pub directories: Option<Vec<TimestampChange>>,
+}
+
+fn timestamp_changes(
+    before: Option<&BTreeMap<String, FileModified>>,
+    after: Option<&BTreeMap<String, FileModified>>,
+) -> Option<Vec<TimestampChange>> {
+    let (before, after) = (before?, after?);
+    let paths: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    Some(paths.into_iter().filter_map(|path| {
+        let a = before.get(path).copied();
+        let b = after.get(path).copied();
+        (a != b).then(|| TimestampChange { path: path.clone(), before: a, after: b })
+    }).collect())
+}
+
+/// Compare already-validated manifests (also useful with separately opened
+/// CAS handles). Same original root required. No payload reads.
+pub fn compare_checkpoint_manifests(
+    before: &CheckpointManifest,
+    after: &CheckpointManifest,
+) -> Result<CheckpointMetadataDelta> {
+    before.id()?;
+    after.id()?;
+    Ok(CheckpointMetadataDelta {
+        structure: super::compare_structures(&before.source, &after.source)?,
+        files: timestamp_changes(before.modified.as_ref(), after.modified.as_ref()),
+        directories: timestamp_changes(before.directory_modified.as_ref(), after.directory_modified.as_ref()),
+    })
+}
+
+pub fn compare_checkpoint_metadata(
+    store: &mut impl CheckpointStore,
+    before: &str,
+    after: &str,
+) -> Result<CheckpointMetadataDelta> {
+    let before = load(store, before)?;
+    let after = load(store, after)?;
+    compare_checkpoint_manifests(&before, &after)
+}
+
+impl Workspace {
+    /// Compare only metadata captured by the selected checkpoint, without
+    /// reading payloads or changing the workspace. V1 observes content only.
+    pub fn metadata_changes_since_checkpoint(
+        &self,
+        store: &mut impl CheckpointStore,
+        id: &str,
+    ) -> Result<CheckpointMetadataDelta> {
+        let before = load(store, id)?;
+        let state = self.structure()?;
+        let structure = super::compare_structures(&before.source, &state)?;
+        let files = if before.modified.is_some() {
+            Some(self.observe_modified(&state, false)?)
+        } else { None };
+        let directories = if before.directory_modified.is_some() {
+            Some(self.observe_modified(&state, true)?)
+        } else { None };
+        if self.structure()? != state
+            || files.is_some() && Some(self.observe_modified(&state, false)?) != files
+            || directories.is_some() && Some(self.observe_modified(&state, true)?) != directories
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(CheckpointMetadataDelta {
+            structure,
+            files: timestamp_changes(before.modified.as_ref(), files.as_ref()),
+            directories: timestamp_changes(before.directory_modified.as_ref(), directories.as_ref()),
+        })
+    }
+}
+
 /// Exact audit of a materialized eligible tree. Unlike workspace scanning,
 /// excluded extras are not silently ignored: any unlisted entry fails.
 /// Compare actual directory children, not paths supplied by the backend
@@ -401,13 +553,21 @@ fn verify_materialized(root: &Path, manifest: &CheckpointManifest) -> Result<()>
     for (logical, entry) in &manifest.source.entries {
         let path = root.join(logical);
         match entry {
-            StructureEntry::Directory { .. } => verify_directory(&path, logical)?,
+            StructureEntry::Directory { .. } => {
+                verify_directory(&path, logical)?;
+                if let Some(modified) = &manifest.directory_modified {
+                    let expected = modified.get(logical).ok_or(Error::InvalidCheckpoint)?;
+                    if FileModified::from_path(&path, true)? != *expected {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
             StructureEntry::File { .. } => {
                 let content = read_bounded(&path, MAX_FILE)?;
                 verify_object(entry, &content)?;
                 if let Some(modified) = &manifest.modified {
                     let expected = modified.get(logical).ok_or(Error::InvalidCheckpoint)?;
-                    if FileModified::from_path(&path)? != *expected {
+                    if FileModified::from_path(&path, false)? != *expected {
                         return Err(Error::Conflict);
                     }
                 }
@@ -419,8 +579,8 @@ fn verify_materialized(root: &Path, manifest: &CheckpointManifest) -> Result<()>
 
 /// Verify an already restored tree against its original checkpoint
 /// manifest. No object reads and no modification of the destination.
-/// V2 also verifies regular-file modification times; other metadata and
-/// excluded entries are not reconstructed.
+/// V2 verifies regular-file modification times; V3 also verifies eligible
+/// directories. Root, other metadata and excluded entries are not reconstructed.
 pub fn audit_restored_checkpoint(
     store: &mut impl CheckpointStore,
     id: &str,
@@ -458,6 +618,7 @@ pub struct RestoreReview {
     pub entries: usize,
     pub excluded: usize,
     pub modified_files: usize,
+    pub modified_directories: usize,
     pub approval: String,
 }
 
@@ -469,6 +630,7 @@ pub struct RestoreReceipt {
     pub bytes: u64,
     pub excluded: usize,
     pub modified_files: usize,
+    pub modified_directories: usize,
 }
 
 fn excluded(source: &Structure) -> Result<usize> {
@@ -503,8 +665,44 @@ pub fn review_restore(
         entries: manifest.source.entries.len(),
         excluded: count,
         modified_files: manifest.modified.as_ref().map_or(0, BTreeMap::len),
+        modified_directories: manifest.directory_modified.as_ref().map_or(0, BTreeMap::len),
         approval,
     })
+}
+
+/// Apply directory mtime only after materializing all children. On Windows,
+/// use the documented directory handle flag and write-attributes access;
+/// no ACL or ownership changes. Directory fsync remains unsupported there.
+fn set_directory_modified(path: &Path, timestamp: FileModified) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    plain(&metadata)?;
+    if !metadata.is_dir() {
+        return Err(Error::Conflict);
+    }
+    #[cfg(unix)]
+    let file = fs::File::open(path)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+    };
+    #[cfg(any(unix, windows))]
+    {
+        file.set_modified(timestamp.to_time()?)?;
+        #[cfg(unix)]
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = timestamp;
+        Err(Error::Unsupported)
+    }
 }
 
 /// Reconstruct in a temporary directory on the destination volume. Every
@@ -512,7 +710,8 @@ pub fn review_restore(
 /// succeed. No overwriting existing files, no source modification.
 /// Trusted, quiescent parent only: portable rename is not atomic no-clobber
 /// against an external writer racing the final check. V2 restores regular-file
-/// modification times only; no permission, ownership or ACL changes.
+/// modification times; V3 additionally restores eligible directory times.
+/// No permission, ownership or ACL changes.
 pub fn restore_checkpoint(
     store: &mut impl CheckpointStore,
     review: &RestoreReview,
@@ -552,7 +751,12 @@ pub fn restore_checkpoint(
     // Sync children before parents. No original data is removed on failure.
     for (logical, entry) in manifest.source.entries.iter().rev() {
         if matches!(entry, StructureEntry::Directory { .. }) {
-            sync_directory(&stage.path().join(logical))?;
+            let path = stage.path().join(logical);
+            if let Some(modified) = &manifest.directory_modified {
+                let timestamp = modified.get(logical).ok_or(Error::InvalidCheckpoint)?;
+                set_directory_modified(&path, *timestamp)?;
+            }
+            sync_directory(&path)?;
         }
     }
     sync_directory(stage.path())?;
@@ -571,5 +775,6 @@ pub fn restore_checkpoint(
         bytes: total,
         excluded: review.excluded,
         modified_files: review.modified_files,
+        modified_directories: review.modified_directories,
     })
 }

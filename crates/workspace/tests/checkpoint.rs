@@ -2,6 +2,7 @@
 use ai_workspace::{
     CheckpointStore, Error, ProjectSessions, Result, Workspace, digest, restore_checkpoint,
     review_restore, audit_checkpoint, audit_restored_checkpoint, compare_checkpoints, inspect_checkpoint,
+    compare_checkpoint_metadata, compare_checkpoint_manifests,
 };
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -475,4 +476,173 @@ fn metadata_checkpoint_session_rechecks_dirty_buffers_after_review() {
     assert!(p.review_metadata_checkpoint().is_err());
     assert!(p.create_metadata_checkpoint(&r, true, &mut s).is_err());
     assert!(s.objects.is_empty());
+}
+
+#[cfg(any(unix, windows))]
+fn set_dir_mtime(path: &std::path::Path, seconds: u64) {
+    #[cfg(unix)]
+    let file = fs::File::open(path).unwrap();
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().access_mode(0x100).custom_flags(0x02000000).open(path).unwrap()
+    };
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn v3_roundtrip_restores_directory_times_after_children() {
+    let f = Fixture::new();
+    set_dir_mtime(&f.root.join("src/empty"), 1_700_000_000);
+    set_dir_mtime(&f.root.join("src"), 1_700_000_002);
+    let w = f.open();
+    let r = w.review_tree_metadata_checkpoint().unwrap();
+    assert_eq!(r.directory_modified.as_ref().unwrap().len(), 2);
+    let mut s = MemoryStore::default();
+    let m = w.create_metadata_checkpoint(&r, true, &mut s).unwrap();
+    assert_eq!(m.version, 3);
+    assert_eq!(s.puts, 2);
+    let id = m.id().unwrap();
+    let restore = review_restore(&mut s, &id, &f.target).unwrap();
+    assert_eq!(restore.modified_files, 3);
+    assert_eq!(restore.modified_directories, 2);
+    assert_eq!(restore_checkpoint(&mut s, &restore, true).unwrap().modified_directories, 2);
+    for path in ["src", "src/empty"] {
+        assert_eq!(fs::metadata(f.root.join(path)).unwrap().modified().unwrap(),
+            fs::metadata(f.target.join(path)).unwrap().modified().unwrap());
+    }
+    assert_eq!(audit_restored_checkpoint(&mut s, &id, &f.target).unwrap().modified_directories, 2);
+    set_dir_mtime(&f.target.join("src/empty"), 1_700_000_004);
+    assert!(audit_restored_checkpoint(&mut s, &id, &f.target).is_err());
+}
+
+#[test]
+fn v2_remains_file_only_and_serialization_omits_directory_field() {
+    let f = Fixture::new();
+    let w = f.open();
+    let mut s = MemoryStore::default();
+    let r = w.review_metadata_checkpoint().unwrap();
+    assert!(r.directory_modified.is_none());
+    let m = w.create_metadata_checkpoint(&r, true, &mut s).unwrap();
+    assert_eq!(m.version, 2);
+    let id = m.id().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&s.manifests[&id]).unwrap();
+    assert!(json.get("directory_modified").is_none());
+    assert_eq!(inspect_checkpoint(&mut s, &id).unwrap().id().unwrap(), id);
+    assert_eq!(review_restore(&mut s, &id, &f.target).unwrap().modified_directories, 0);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn directory_only_drift_invalidates_v3_review_without_object_writes() {
+    let f = Fixture::new();
+    set_dir_mtime(&f.root.join("src"), 1_700_000_000);
+    let w = f.open();
+    let review = w.review_tree_metadata_checkpoint().unwrap();
+    set_dir_mtime(&f.root.join("src"), 1_700_000_002);
+    assert_eq!(w.structure().unwrap().structure_sha256, review.structure_sha256);
+    let mut s = MemoryStore::default();
+    assert!(w.create_metadata_checkpoint(&review, true, &mut s).is_err());
+    assert_eq!(s.puts, 0);
+}
+
+#[test]
+fn v3_manifest_rejects_directory_fields_for_files_and_incomplete_maps() {
+    let f = Fixture::new();
+    let w = f.open();
+    let mut s = MemoryStore::default();
+    let r = w.review_tree_metadata_checkpoint().unwrap();
+    let m = w.create_metadata_checkpoint(&r, true, &mut s).unwrap();
+    let mut invalid = m.clone();
+    invalid.directory_modified.as_mut().unwrap().remove("src");
+    assert!(invalid.id().is_err());
+    let mut invalid = m.clone();
+    let time = invalid.directory_modified.as_ref().unwrap()["src"];
+    invalid.directory_modified.as_mut().unwrap().insert("copy".into(), time);
+    assert!(invalid.id().is_err());
+    let mut invalid = m.clone();
+    invalid.directory_modified.as_mut().unwrap().get_mut("src").unwrap().nanos = 1_000_000_000;
+    assert!(invalid.id().is_err());
+    let mut invalid = m.clone();
+    invalid.version = 2;
+    assert!(invalid.id().is_err());
+    let mut invalid = m;
+    invalid.directory_modified = None;
+    assert!(invalid.id().is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn metadata_comparison_distinguishes_content_from_file_and_directory_time_changes() {
+    let f = Fixture::new();
+    set_mtime(&f.root.join("copy"), 1_700_000_000);
+    set_dir_mtime(&f.root.join("src"), 1_700_000_000);
+    let w = f.open();
+    let mut s = MemoryStore::default();
+    let a = w.create_metadata_checkpoint(&w.review_tree_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    set_mtime(&f.root.join("copy"), 1_700_000_002);
+    set_dir_mtime(&f.root.join("src"), 1_700_000_004);
+    let b = w.create_metadata_checkpoint(&w.review_tree_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    let delta = compare_checkpoint_metadata(&mut s, &a.id().unwrap(), &b.id().unwrap()).unwrap();
+    assert!(delta.structure.changes.is_empty());
+    assert_eq!(delta.files.as_ref().unwrap()[0].path, "copy");
+    assert_eq!(delta.directories.as_ref().unwrap()[0].path, "src");
+    assert_eq!(compare_checkpoint_manifests(&a, &b).unwrap(), delta);
+    assert_eq!(w.metadata_changes_since_checkpoint(&mut s, &a.id().unwrap()).unwrap(), delta);
+    assert_eq!(s.reads, 0);
+}
+
+#[test]
+fn comparison_reports_missing_coverage_instead_of_equal_metadata() {
+    let f = Fixture::new();
+    let w = f.open();
+    let mut s = MemoryStore::default();
+    let a = w.create_checkpoint(&w.structure().unwrap().structure_sha256, true, &mut s).unwrap();
+    let b = w.create_metadata_checkpoint(&w.review_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    let c = w.create_metadata_checkpoint(&w.review_tree_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    let ab = compare_checkpoint_manifests(&a, &b).unwrap();
+    assert!(ab.files.is_none() && ab.directories.is_none());
+    let bc = compare_checkpoint_manifests(&b, &c).unwrap();
+    assert!(bc.files.unwrap().is_empty());
+    assert!(bc.directories.is_none());
+    let cc = compare_checkpoint_manifests(&c, &c).unwrap();
+    assert!(cc.files.unwrap().is_empty());
+    assert!(cc.directories.unwrap().is_empty());
+}
+
+#[test]
+fn metadata_comparison_distinguishes_added_and_removed_paths() {
+    let f = Fixture::new();
+    let w = f.open();
+    let mut s = MemoryStore::default();
+    let a = w.create_metadata_checkpoint(&w.review_tree_metadata_checkpoint().unwrap(), true, &mut s).unwrap();
+    fs::remove_dir(f.root.join("src/empty")).unwrap();
+    fs::write(f.root.join("new"), "new").unwrap();
+    let delta = w.metadata_changes_since_checkpoint(&mut s, &a.id().unwrap()).unwrap();
+    let files = delta.files.unwrap();
+    let new = files.iter().find(|c| c.path == "new").unwrap();
+    assert!(new.before.is_none() && new.after.is_some());
+    let dirs = delta.directories.unwrap();
+    let removed = dirs.iter().find(|c| c.path == "src/empty").unwrap();
+    assert!(removed.before.is_some() && removed.after.is_none());
+}
+
+#[test]
+fn tree_metadata_review_rejects_dirty_session_and_comparison_preserves_buffer() {
+    let f = Fixture::new();
+    let mut sessions = ProjectSessions::default();
+    sessions.open_folder("p", &f.root, &f.control).unwrap();
+    let p = sessions.project_mut("p").unwrap();
+    let r = p.review_tree_metadata_checkpoint().unwrap();
+    let mut s = MemoryStore::default();
+    let id = p.create_metadata_checkpoint(&r, true, &mut s).unwrap().id().unwrap();
+    let b = p.open_buffer("copy").unwrap();
+    p.edit("copy", &b.text_sha256, "unsaved".into()).unwrap();
+    assert!(p.review_tree_metadata_checkpoint().is_err());
+    assert!(p.create_metadata_checkpoint(&r, true, &mut s).is_err());
+    let delta = p.metadata_changes_since_checkpoint(&mut s, &id).unwrap();
+    assert!(delta.structure.changes.is_empty());
+    assert!(delta.files.unwrap().is_empty());
+    assert_eq!(p.buffer_view("copy").unwrap().text, "unsaved");
 }
