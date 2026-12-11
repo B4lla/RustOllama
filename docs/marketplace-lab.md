@@ -142,3 +142,7 @@ connector_session::refresh y disconnect consumen custodia viva; rotación y revo
 ## Biblioteca vinculada al daemon
 
 Feature `model-marketplace` de ai-daemon: `model_marketplace::Host` es contrato in-process para resolver binding estable/privado y mantener fence; `open`, `inventory`, `assess`, `verify_preferred`, `preview_policy` y `PolicyReview::apply` enlazan persistencia owner y CAS establecido. No se crea layout ni se deriva path de hash. No habilita biblioteca fuera de cuota. Pendiente implementación host OS, migración #1, reservas/runtime/IPC y regenerar Cargo.lock coordinadamente. No compilado.
+
+## Observación Linux de bibliotecas registradas
+
+Con feature model-marketplace, `ai-daemon lab-probe-library-binding DIR OWNER LIBRARY_SHA CAS_ROOT FILESYSTEM_UUID` obtiene binding candidato de dispositivo de bloques y directorio privado establecido, sin registrarlo. `lab-inspect-model-library` usa los mismos argumentos para inventario; `lab-assess-model-library` añade bytes de reserva/staging; `lab-verify-preferred-library` añade scope-kind/id. Los últimos tres requieren binding persistido exacto habilitado. UUID root-managed, st_dev/rdev y ruta/inode comprobados; no adopta bindings anteriores. No soporte universal de FS, reserva física, runtime, quiescencia ni traslado. Schema y registro autoritativo pendientes.

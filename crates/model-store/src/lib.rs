@@ -7,6 +7,8 @@ pub mod download_retry;
 pub mod download_dispatch;
 pub mod storage;
 pub mod relocation;
+#[cfg(target_os = "linux")]
+pub mod local_binding;
 pub mod installed;
 pub mod gc_marks;
 pub mod volume_quota;

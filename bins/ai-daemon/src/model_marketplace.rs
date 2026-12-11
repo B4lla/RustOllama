@@ -1,6 +1,7 @@
 //! Trusted in-process model-library adapter. The caller must implement an
-//! authenticated host resolver and hold a fence excluding policy changes,
-//! relocation, runtime consumers and competing volume reservations.
+//! authenticated host resolver and hold the appropriate host fence. Read-only
+//! observations require stable identity; mutations require exclusion of
+//! policy changes, relocation, runtime consumers and volume reservations.
 //! No caller-supplied path, guessed device ID, automatic initialization,
 //! network action, runtime activation or deletion.
 use ai_model_store::{Store,Error as CasError,installed::{Inventory,VerifiedObservation},
@@ -127,3 +128,6 @@ pub async fn preview_policy(instance:&Instance,host:&mut impl Host,uid:u32,owner
     let review=instance.preview_model_library(uid,binding,expected,requested,true).await?;
     Ok(PolicyReview{uid,owner:owner.to_owned(),binding,identity:location.identity,store,review})
 }
+
+#[cfg(target_os = "linux")]
+pub mod linux;

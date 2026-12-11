@@ -28,6 +28,8 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(feature = "model-marketplace")]
+    if library_observation_command(args).await? { return Ok(true); }
     if safety_settings_command(args).await? { return Ok(true); }
     if default_model_command(args).await? { return Ok(true); }
     if operational_command(args).await? { return Ok(true); }
@@ -463,6 +465,61 @@ async fn safety_settings_command(args:&[OsString])->Result<bool,Box<dyn std::err
         println!("mask_bits=write:1,execute:2,local_git:4,network:8,credential:16,delete:32,install:64; set=ask_if_authorized,unset=deny");
         println!("grants_created=false runtime_activated=false");
         Ok::<(),io::Error>(())
+    }.await;
+    db.close().await;result?;Ok(true)
+}
+
+#[cfg(feature = "model-marketplace")]
+async fn library_observation_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    use ai_daemon::model_marketplace::{self as m,linux::Observer};
+    let [cmd,dir,owner,library,root,uuid,rest @ ..]=args else{return Ok(false);};
+    let Some(command)=cmd.to_str() else{return Ok(false);};
+    if !matches!(command,"lab-probe-library-binding"|"lab-inspect-model-library"|"lab-assess-model-library"|"lab-verify-preferred-library"){return Ok(false);}
+    let owner=owner.to_str().ok_or_else(rejected)?;
+    let library=fingerprint(library)?;
+    let uuid=uuid.to_str().ok_or_else(rejected)?;
+    enum Action{Probe,Inventory,Quota(u64,u64),Preferred(PreferenceScope)}
+    let action=match(command,rest){
+        ("lab-probe-library-binding",[])=>Action::Probe,
+        ("lab-inspect-model-library",[])=>Action::Inventory,
+        ("lab-assess-model-library",[reserve,staging])=>Action::Quota(number(reserve)?,number(staging)?),
+        ("lab-verify-preferred-library",[kind,id])=>Action::Preferred(scope(kind,id).map_err(|_|rejected())?),
+        _=>return Err(rejected().into()),
+    };
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
+    let uid=ai_ipc::linux::local_uid()?;
+    let db=Instance::open(&dir).await?;
+    let result=async{
+        // Resolve OS UID against the stored owner before observing a path.
+        let prior=db.model_library_for_owner(uid,owner,library).await.map_err(|_|rejected())?;
+        let mut host=Observer::new(uid,owner,library,Path::new(root),uuid).map_err(|_|rejected())?;
+        if matches!(&action,Action::Probe){
+            let candidate=host.candidate().map_err(|_|rejected())?;
+            println!("library={} volume={} locator={} cas_owner={} registered_match={}",
+                hex(candidate.binding.library),hex(candidate.binding.volume),hex(candidate.binding.locator),
+                hex(candidate.identity.owner),prior.is_some_and(|p|p.binding==candidate.binding));
+            println!("registration_performed=false runtime_quiescence_verified=false");
+            return Ok::<(),io::Error>(());
+        }
+        let lib=m::open(&db,&mut host,uid,owner,library,true).await.map_err(|_|rejected())?;
+        match action{
+            Action::Inventory=>{
+                let i=lib.inventory(&db,&mut host,||false).await.map_err(|_|rejected())?;
+                println!("inventory={} model_count={} unique_model_bytes={}",hex(i.fingerprint()),i.rows().len(),i.unique_model_bytes());
+                for row in i.rows(){println!("manifest={} blob={} bytes={} active_aliases={:?} historical_aliases={:?}",row.manifest,row.blob,row.bytes,row.active_aliases,row.historical_aliases);}
+            },
+            Action::Quota(additional_reservation,staging_copy)=>{
+                let a=lib.assess(&db,&mut host,ai_model_store::volume_quota::Demand{additional_reservation,staging_copy},||false).await.map_err(|_|rejected())?;
+                println!("assessment={a:?} admitted_logically={} reservation_acquired=false",a.admitted());
+            },
+            Action::Preferred(scope)=>{
+                let o=lib.verify_preferred(&db,&mut host,&scope,|_|true).await.map_err(|_|rejected())?;
+                println!("manifest={} blob={} bytes={} inventory={} hash_verified=true",o.manifest,o.blob,o.bytes,hex(o.inventory));
+            },
+            Action::Probe=>return Err(rejected()),
+        }
+        println!("runtime_activated=false runtime_quiescence_verified=false");
+        Ok(())
     }.await;
     db.close().await;result?;Ok(true)
 }
