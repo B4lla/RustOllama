@@ -410,3 +410,39 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 ## F11 — cierre e integración
 
 CI F11 24 validó el ledger F07 local y cierre supervisado. Reconciliación de develop e2052a9 realizada en la rama F11; CI de la combinación pendiente. Restan navegación activa con aislamiento OS, TLS público/SearXNG real, integración visual PR #3 y daemon/modelo autenticados. Las capacidades de laboratorio no sustituyen esos objetivos de producto.
+
+
+## F09 — integración de rama
+
+- [x] F09 (rama independiente): decodificación PNG/JPEG/WebP opt-in, límites explícitos, hash/scope/revisión, miniaturas lazy autorizadas y ruta multimodal local candidata; siete pruebas escritas, no ejecutadas.
+- [x] F09 ingesta Unicode streaming (UTF8/BOM/UTF16), lineage de derivado, preview de líneas, BM25 local por grants/carpeta y cancelación; siete pruebas nuevas escritas, sin ejecución.
+- [x] F09 fragmentación UTF-8 opt-in con columnas de byte, derivados documentales por página/método, límites y adaptador manual pdftotext para fixtures confiables; diez pruebas escritas, sin ejecución.
+- [x] F09 selección explícita de referencias archivo/carpeta/líneas, dedup y presupuesto, cancelación e invalidación exacta por lote con lineage documental; cinco pruebas escritas, no ejecutadas.
+- [x] F09 FTS5 persistente opt-in en DB dedicada, reemplazo/retirada transaccionales, búsqueda literal/BM25 según grants, materialización verificada y lineage de derivados; siete pruebas escritas, no ejecutadas.
+- [x] F09 Tree-sitter opt-in Rust/Python/JS/TS/TSX, catálogo de declaraciones y rangos, búsqueda por símbolo, hints coalescidos y reconciliación exacta incremental; once pruebas escritas, sin ejecución.
+- [x] F09 persistencia estructural FTS5 esquema 2, reemplazo texto/símbolos transaccional, búsqueda combinada y retirada de derivados por original exacto; siete pruebas escritas, no ejecutadas.
+- [x] F09 fragmentación AST FTS5 opt-in, inventario persistente y watcher nativo candidato con canal acotado, rescan/ACK; siete pruebas escritas, no ejecutadas.
+- [x] F09 embeddings lazy opt-in, esquema caché v3, validación de vectores, almacenamiento/invalidation atómicos y búsqueda coseno/RRF combinada; seis pruebas escritas, sin ejecución.
+- [x] F09 reconciliación transaccional por scan autorizado, retiro de derivados obsoletos, inventario relativo, fence cooperativo y ACK watcher; siete pruebas escritas, no ejecutadas.
+- [x] F09 adaptadores manuales OCR Tesseract y raster PDF pdftocairo para fixtures confiables, lineage y puente a FTS/Item de contexto local; cinco pruebas escritas, no ejecutadas.
+- [x] F09 preparación payload local RGBA8 y receipt caption, handoff @diff por hunk exacto, estado de selección nativa/revisión con grants; cinco pruebas escritas, no ejecutadas.
+- [x] F09 lifecycle local con revocación antes de cleanup, tickets de retirada y gate opt-in de exportación textual con aprobación exacta; cuatro pruebas escritas, no ejecutadas.
+- [ ] F09 residual: CAS/ACL autenticado, revocación durable y retención, sandbox y cuotas reales, sandbox PDF y validación del extractor, sandbox OCR y productor captioning/vision real, integración FTS5 con CAS/ACL, productor local de embeddings efectivo, adaptación CAS/ACL y lifecycle daemon/workspace, escaneo autenticado y fence durable, tokenizer, adaptar parser F08 y handlers selector/UI y adaptador de transporte con permiso/journal durable; ver `docs/evidence/f09-image-attachments/closure.md` y `docs/evidence/f09-text-retrieval/closure.md` y `docs/evidence/f09-document-extraction/closure.md` y `docs/evidence/f09-attachment-selection/closure.md` y `docs/evidence/f09-fts-index/closure.md` y `docs/evidence/f09-structural-retrieval/closure.md` y `docs/evidence/f09-combined-retrieval/closure.md` y `docs/evidence/f09-native-watcher/closure.md` y `docs/evidence/f09-embedding-retrieval/closure.md` y `docs/evidence/f09-index-cycle/closure.md` y `docs/evidence/f09-ocr-context/closure.md` y `docs/evidence/f09-multimodal-draft/closure.md` y `docs/evidence/f09-attachment-lifecycle/closure.md`.
+- [ ] F09 validación diferida: resolver lockfile, licencias/advisories y ejecutar pruebas de feature, corpus y límites Windows/Linux. No se declara F09 cerrada.
+
+
+- F09 PR #22: puente terminal host-fed y attach/detach atómico en Ledger escritos; pendientes captura terminal real, receipts durables, CAS/ACL/daemon/UI y ejecución de pruebas. No considerar cerrados los checks de producto.
+
+
+- F09 PR #22: journal-lab de revocaciones históricas, recuperación de pasos y retirada FTS exacta implementados; pendiente conectar autoridad CAS/ACL, fence daemon, gate de todos los efectos, receipts de contexto/CAS durables, checkpoint confiable y validación. No cerrar aún objetivo de eliminación de producto.
+
+
+- F09 PR #22: listado explícito no recursivo y captura real UTF-8 de ai-workspace, materialización con journal y lote FTS transaccional revisado implementados. Pendientes autoridad real, fence daemon, CAS de PR #1, lectura binaria, UI, cobertura watcher y validación. No cerrar aún objetivos de producto.
+
+
+- F09 PR #22: recorrido recursivo acotado, resolución de referencias tipadas y attach multisource implementados. Pendientes parser F08/UI, revisión de spans, CAS, receipts durables, daemon/ACL y validación.
+
+
+- F09 PR #22: puente ExecResult y name-status/hunks verificados a contexto local, pendiente captura auténtica del daemon, parser F08 completo, UI, CAS y validación.
+
+- F09: integración de develop e2052a9 con rama F09, pendiente regenerar lockfile y ejecutar CI. CAS PR #1 todavía abierta; no certificar cierre de objetivos principales.
