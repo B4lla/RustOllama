@@ -1,5 +1,12 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-05 — Scheduler del HEAD d03f7ef
+
+Rust 1.85.1 en Windows x64. Cargo resolvió el lockfile a partir de develop b9d5e52. Se reprodujo el error E0308 al asignar un array al catálogo SQLite declarado como referencia. Se corrigió el préstamo y cargo test --locked -p ai-agent-core --all-features --no-fail-fast pasó con 176 pruebas.
+
+La evidencia corresponde al scheduler sobre el HEAD nuevo y su corrección local. Quedan la separación de F16/F03 para este HEAD, la reconciliación con persistencia de PR-01 y la validación de rotación y purga en Windows.
+
+
 **Desarrollo sin ejecución**, por petición del usuario. No se ha compilado, arrancado el proyecto, ejecutado CI, pruebas Rust, Python de validación o SQLite. Sólo edición, revisión estática, control de versiones e integridad de distribución.
 
 Incremento posterior sobre 0.0.51: observación de cola (ADR-054). Tres pruebas Rust adicionales escritas, no ejecutadas; consultar `docs/evidence/f01-queue-observation/closure.md`.
