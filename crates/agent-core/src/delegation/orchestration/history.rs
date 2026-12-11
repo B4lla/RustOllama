@@ -123,22 +123,76 @@ impl CapturedRun {
     }
 }
 
+/// A single terminal task, captured from a coordinator without freezing its
+/// run. The same row must appear later in the complete run archive.
+pub struct CapturedTask(CapturedRun);
+
+impl CapturedTask {
+    pub fn record(&self) -> &RunHistory {
+        self.0.history()
+    }
+}
+
 impl Coordinator {
     /// Freeze a nonempty terminal run with no held dispatch. A failed
     /// attempt to seal changes nothing; successful repeat calls are stable.
     pub fn seal_history(&mut self, scope: &Scope, parent: &RunId) -> Result<CapturedRun, Error> {
+        let record = self.terminal_record(scope, parent, None)?;
+        self.dag.stopped = true;
+        Ok(record)
+    }
+
+    /// Checkpoint one settled dispatch so the same node may be used for
+    /// another admitted task before the whole DAG closes. No release is
+    /// asserted for an active, unreviewed, or unknown task.
+    pub fn capture_terminal_task(
+        &self,
+        scope: &Scope,
+        parent: &RunId,
+        id: &str,
+    ) -> Result<CapturedTask, Error> {
+        self.dag.check(scope, parent)?;
+        if !self.intent_fingerprints.contains_key(id) {
+            return Err(Error::Stale);
+        }
+        Ok(CapturedTask(self.terminal_record(
+            scope,
+            parent,
+            Some(id),
+        )?))
+    }
+
+    fn terminal_record(
+        &self,
+        scope: &Scope,
+        parent: &RunId,
+        only: Option<&str>,
+    ) -> Result<CapturedRun, Error> {
         let progress = self.progress(scope, parent)?;
-        if !self.dispatches.is_empty() || progress.tasks.is_empty() {
+        if only.map_or_else(
+            || !self.dispatches.is_empty(),
+            |id| self.dispatches.contains_key(id),
+        ) {
             return Err(Error::Busy);
         }
         let scope_hash = scope_digest(scope)?;
-        let mut tasks = Vec::with_capacity(progress.tasks.len());
-        for task in progress.tasks {
+        let mut tasks = Vec::new();
+        for task in progress
+            .tasks
+            .into_iter()
+            .filter(|task| only.is_none_or(|id| id == task.task))
+        {
             let outcome = Outcome::from_state(task.state)?;
-            let result_evidence = self
-                .reports
-                .get(&task.task)
-                .map(|report| report.report.result.evidence.as_str().to_owned());
+            // A cancellation can discard an already reaped but unreviewed
+            // result. Do not retain its usage or evidence in a cancelled row.
+            let reviewed = matches!(outcome, Outcome::Accepted | Outcome::Rejected);
+            let result_evidence = if reviewed {
+                self.reports
+                    .get(&task.task)
+                    .map(|report| report.report.result.evidence.as_str().to_owned())
+            } else {
+                None
+            };
             tasks.push(ClosedTask {
                 intent_fingerprint: self.intent_fingerprints.get(&task.task).copied(),
                 task: task.task,
@@ -147,9 +201,12 @@ impl Coordinator {
                 outcome,
                 node: task.node,
                 token_budget: task.token_budget,
-                reported_tokens: task.reported_tokens,
+                reported_tokens: if reviewed { task.reported_tokens } else { None },
                 result_evidence,
             });
+        }
+        if tasks.is_empty() {
+            return Err(Error::Busy);
         }
         let record = RunHistory {
             version: VERSION,
@@ -160,7 +217,6 @@ impl Coordinator {
             tasks,
         };
         record.validate_for(scope)?;
-        self.dag.stopped = true;
         Ok(CapturedRun(record))
     }
 }

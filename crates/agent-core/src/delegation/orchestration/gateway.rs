@@ -387,6 +387,26 @@ impl Gateway {
             dispatch,
         )?)
     }
+    /// Host-only terminal receipt. Does not close the run or create a grant
+    /// for the dependent task; that launch must pass the normal gates.
+    pub fn capture_terminal_task(
+        &mut self,
+        now: u64,
+        live: &Live,
+        handle: &Handle,
+    ) -> Result<super::history::CapturedTask, Error> {
+        self.live(live, now)?;
+        self.handle(handle)?;
+        if self.waiting(&handle.task) {
+            return Err(Error::Busy);
+        }
+        Ok(self.coordinator.capture_terminal_task(
+            &self.session.scope,
+            &self.session.parent,
+            &handle.task,
+        )?)
+    }
+
     /// Host-only archive; no provider wire request can invoke it.
     pub fn seal_history(
         &mut self,

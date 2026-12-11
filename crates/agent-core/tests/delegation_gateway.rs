@@ -665,3 +665,30 @@ fn closing_the_gateway_archives_only_after_an_exact_physical_release() {
     assert_eq!(end.history().tasks()[0].result_evidence, None);
     assert!(x.abandon_reaped(release(&d, "replayed-reap")).is_err());
 }
+
+#[test]
+fn cancelled_dependency_does_not_run_and_discarded_output_is_not_archived() {
+    let s = session();
+    let mut x = gateway(s.clone());
+    let live = live(&s);
+    let h = send(&mut x, &s, "chain", vec![spec("a", &[]), spec("b", &["a"])]);
+    let first = launch(&mut x, &s, &h[0], 1);
+    assert!(x.capture_terminal_task(3, &live, &h[0]).is_err());
+    x.report(4, &live, release(&first, "chain"), report("a"))
+        .unwrap();
+    assert!(x.capture_terminal_task(5, &live, &h[0]).is_err());
+    x.cancel(6, &live, &h[0], true).unwrap();
+    let captured = x.capture_terminal_task(7, &live, &h[0]).unwrap();
+    let row = &captured.record().tasks()[0];
+    assert_eq!(row.outcome, o::history::Outcome::Cancelled);
+    assert!(row.reported_tokens.is_none());
+    assert!(row.result_evidence.is_none());
+    assert_eq!(x.status(8, &live, &h[1]).unwrap().state, d::State::Blocked);
+    assert!(x.capture_terminal_task(9, &live, &h[1]).is_err());
+    let archive = x.seal_history(10, &live).unwrap();
+    assert_eq!(&archive.history().tasks()[0], row);
+    assert_eq!(
+        archive.history().tasks()[1].outcome,
+        o::history::Outcome::Blocked
+    );
+}

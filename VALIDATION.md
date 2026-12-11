@@ -58,6 +58,12 @@ NOT RUN en esta ronda: validación en Linux, smoke de producto, hardware, UI y C
 
 El incremento 0.0.51 se entregó inicialmente con las comprobaciones de ejecución diferidas.
 
+## PR-12: delegación GGUF secuencial en un nodo
+
+Linux: 51 pruebas del núcleo, 24 del daemon y tres integraciones con
+GGUF real. Dos procesos sucesivos en el mismo nodo, solo tras revisión y
+cierre durable de la primera tarea. [Comandos](docs/adr/f15-sequential-delegation.md).
+
 ## PR-12: devolver resultados GGUF desde el gateway local
 
 Linux: 50 pruebas enfocadas de núcleo, 24 del daemon y dos integraciones

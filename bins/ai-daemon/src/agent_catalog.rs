@@ -4,7 +4,7 @@ use ai_agent_core::{
     delegation::orchestration::{
         Error as CoreError,
         catalog::{AgentCatalog, AgentProfile, MAX_SNAPSHOT_BYTES},
-        history::{CapturedRun, RunHistory},
+        history::{CapturedRun, CapturedTask, RunHistory},
         recovery::{CapturedIntent, DispatchIntent},
     },
     tools::ToolKind,
@@ -312,6 +312,9 @@ pub fn record_history(dir: &Path, scope: &Scope, captured: &CapturedRun) -> Resu
             if !intent.covered_by(record) {
                 return Err(Error::IntentConflict);
             }
+            if let Some(task) = task_record(&intents, intent) {
+                agrees_with_archive(task, record)?;
+            }
         }
     }
     let stored = read_history(dir, uid, scope)?;
@@ -346,6 +349,8 @@ pub fn record_history(dir: &Path, scope: &Scope, captured: &CapturedRun) -> Resu
 struct IntentFile {
     version: u16,
     entries: Vec<DispatchIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closed: Vec<RunHistory>,
 }
 
 fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile>, Error> {
@@ -353,13 +358,29 @@ fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile
         return Ok(None);
     };
     let store: IntentFile = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-    if store.version != INTENT_VERSION || store.entries.len() > MAX_INTENTS {
+    if store.version != INTENT_VERSION
+        || store.entries.len() > MAX_INTENTS
+        || store.closed.len() > store.entries.len()
+    {
         return Err(Error::Invalid);
     }
     let mut keys = BTreeSet::new();
     for intent in &store.entries {
         intent.validate_for(scope)?;
         if !keys.insert((intent.run_key(), intent.task())) {
+            return Err(Error::IntentConflict);
+        }
+    }
+    let mut closed_keys = BTreeSet::new();
+    for terminal in &store.closed {
+        terminal.validate_for(scope)?;
+        let task = only_task(terminal)?;
+        if !closed_keys.insert((terminal.key(), task))
+            || !store
+                .entries
+                .iter()
+                .any(|intent| intent.covered_by(terminal))
+        {
             return Err(Error::IntentConflict);
         }
     }
@@ -387,6 +408,7 @@ pub fn record_dispatch_intent(
     let mut store = stored.unwrap_or_else(|| IntentFile {
         version: INTENT_VERSION,
         entries: Vec::new(),
+        closed: Vec::new(),
     });
     if store
         .entries
@@ -399,21 +421,105 @@ pub fn record_dispatch_intent(
         return Err(Error::IntentConflict);
     }
     for old in &store.entries {
-        match terminal_record(&history, old) {
-            Some(run) if !old.covered_by(run) => return Err(Error::IntentConflict),
-            None if old.node() == intent.node() => return Err(Error::IntentConflict),
-            _ => {}
+        let closed = settled(&store, &history, old)?;
+        if old.node() == intent.node() && !closed {
+            return Err(Error::IntentConflict);
         }
     }
     if store.entries.len() >= MAX_INTENTS {
         return Err(Error::Limit);
     }
     store.entries.push(intent.clone());
-    let bytes = serde_json::to_vec(&store).map_err(|_| Error::Invalid)?;
+    write_intents(dir, uid, &store, create)
+}
+
+fn only_task(record: &RunHistory) -> Result<&str, Error> {
+    let [task] = record.tasks() else {
+        return Err(Error::IntentConflict);
+    };
+    Ok(&task.task)
+}
+
+fn write_intents(dir: &Path, uid: u32, store: &IntentFile, create: bool) -> Result<(), Error> {
+    let bytes = serde_json::to_vec(store).map_err(|_| Error::Invalid)?;
     if bytes.len() > MAX_INTENT_BYTES {
         return Err(Error::Limit);
     }
     publish(dir, &dir.join(INTENTS), uid, &bytes, create)
+}
+
+/// Deduplicate an exact terminal receipt. It never allows replay of its own
+/// intent. Only the trusted host can capture terminal metadata.
+pub fn record_terminal_task(
+    dir: &Path,
+    scope: &Scope,
+    captured: &CapturedTask,
+) -> Result<(), Error> {
+    let record = captured.record();
+    record.validate_for(scope)?;
+    let task = only_task(record)?;
+    let uid = kernel_uid();
+    let _lease = lock(dir, uid)?;
+    load(dir, uid, scope)?;
+    let history = read_history(dir, uid, scope)?;
+    let mut intents = read_intents(dir, uid, scope)?.ok_or(Error::IntentConflict)?;
+    let intent = intents
+        .entries
+        .iter()
+        .find(|intent| intent.run_key() == record.key() && intent.task() == task)
+        .ok_or(Error::IntentConflict)?;
+    if !intent.covered_by(record) {
+        return Err(Error::IntentConflict);
+    }
+    let previous = task_record(&intents, intent);
+    if previous.is_some_and(|old| old != record) {
+        return Err(Error::IntentConflict);
+    }
+    if let Some(archived) = terminal_record(&history, intent) {
+        agrees_with_archive(record, archived)?;
+    } else if previous.is_none() {
+        intents.closed.push(record.clone());
+        return write_intents(dir, uid, &intents, false);
+    }
+    File::open(dir)?
+        .sync_all()
+        .map_err(|_| Error::PublicationUnknown)
+}
+
+fn task_record<'a>(store: &'a IntentFile, intent: &DispatchIntent) -> Option<&'a RunHistory> {
+    store.closed.iter().find(|record| {
+        record.key() == intent.run_key()
+            && only_task(record).is_ok_and(|task| task == intent.task())
+    })
+}
+
+fn agrees_with_archive(task: &RunHistory, archive: &RunHistory) -> Result<(), Error> {
+    let id = only_task(task)?;
+    if task.key() != archive.key()
+        || task.run() != archive.run()
+        || archive.tasks().iter().find(|row| row.task == id) != task.tasks().first()
+    {
+        return Err(Error::IntentConflict);
+    }
+    Ok(())
+}
+
+fn settled(
+    store: &IntentFile,
+    history: &Option<HistoryFile>,
+    intent: &DispatchIntent,
+) -> Result<bool, Error> {
+    let partial = task_record(store, intent);
+    if let Some(run) = terminal_record(history, intent) {
+        if !intent.covered_by(run) {
+            return Err(Error::IntentConflict);
+        }
+        if let Some(task) = partial {
+            agrees_with_archive(task, run)?;
+        }
+        return Ok(true);
+    }
+    Ok(partial.is_some())
 }
 
 #[derive(Serialize)]
@@ -442,11 +548,11 @@ fn recovery_view(dir: &Path, uid: u32, scope: &Scope) -> Result<RecoveryView, Er
     };
     let history = read_history(dir, uid, scope)?;
     if let Some(store) = read_intents(dir, uid, scope)? {
-        for intent in store.entries {
-            match terminal_record(&history, &intent) {
-                Some(run) if intent.covered_by(run) => view.terminal_intents += 1,
-                Some(_) => return Err(Error::IntentConflict),
-                None => view.unresolved.push(intent),
+        for intent in &store.entries {
+            if settled(&store, &history, intent)? {
+                view.terminal_intents += 1;
+            } else {
+                view.unresolved.push(intent.clone());
             }
         }
     }

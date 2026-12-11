@@ -1491,3 +1491,249 @@ async fn real_gateway_gguf_returns_only_the_explicitly_reviewed_parent_artifact(
     assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(0));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult {
+    use ai_agent_core::delegation::{
+        State,
+        orchestration::{self as o, Review, gateway as g},
+    };
+    use ai_daemon::{
+        agent_catalog,
+        inference_worker::{Files, gateway as host},
+    };
+    use ai_domain::EvidenceId;
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    let read = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = read("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = read("RUSTOLLAMA_F15_GGUF")?;
+    let rt = Sha256::digest(fs::read(&executable)?).into();
+    let model = Sha256::digest(fs::read(&gguf)?).into();
+    let files = Files::verify(&executable, rt, &gguf, model).map_err(core_error)?;
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let prompt = "hello";
+    let snapshot = Sha256::digest(prompt.as_bytes()).into();
+    let (mut gateway, live, first, initial) = gateway_launch(24, rt, model, snapshot)?;
+    let clock = Instant::now()
+        .checked_sub(Duration::from_millis(5))
+        .ok_or_else(|| io::Error::other("clock"))?;
+    let now = || clock.elapsed().as_millis() as u64;
+    let submission = g::Submission {
+        version: 1,
+        request_id: "dependent".into(),
+        snapshot,
+        tasks: vec![g::TaskSpec {
+            id: "followup".into(),
+            agent: "reader".into(),
+            goal: "Inspect the same approved text".into(),
+            acceptance: "Review independently".into(),
+            dependencies: vec![first.task.clone()],
+            tools: vec![],
+            isolated_write: false,
+            tokens: 8,
+            deadline_ms: 9_990,
+            test_profile: None,
+        }],
+    };
+    let approval = g::Admission {
+        session: live.session.clone(),
+        instance: gateway.instance(),
+        submission: submission.fingerprint().map_err(core_error)?,
+        evidence: EvidenceId::parse("approve-followup")?,
+        expires_ms: 9_000,
+        user_confirmed: true,
+        low_risk_reviewed: false,
+    };
+    let followup = gateway
+        .submit(now(), &live, submission, approval)
+        .map_err(core_error)?
+        .pop()
+        .ok_or_else(|| io::Error::other("missing followup"))?;
+    let plan = o::Constraints {
+        choice: o::Choice::Manual(initial.candidate.id),
+        allow_local_secondary: true,
+        allow_principal: false,
+        policy_revision: initial.reservation.policy_revision,
+        quality_policy: initial.reservation.quality_policy,
+        context_tokens: 1,
+        max_observation_age_ms: 10_000,
+    };
+    let mut next = initial.reservation.clone();
+    next.task = followup.task.clone();
+    next.fence = [25; 32];
+    next.evidence = EvidenceId::parse("followup-reservation")?;
+    let run = host::start(
+        &mut gateway,
+        &live,
+        &first,
+        &initial,
+        dir.path(),
+        &files,
+        clock,
+        prompt.into(),
+    )
+    .map_err(core_error)?;
+    assert!(gateway.capture_terminal_task(now(), &live, &first).is_err());
+    let host::Outcome::AwaitingReview(first_output) = run
+        .finish(&mut gateway, &live, std::future::pending())
+        .await
+        .map_err(core_error)?
+    else {
+        return Err(io::Error::other("first task did not produce output").into());
+    };
+    assert_eq!(
+        gateway
+            .status(now(), &live, &followup)
+            .map_err(core_error)?
+            .state,
+        State::Queued
+    );
+    assert!(gateway.capture_terminal_task(now(), &live, &first).is_err());
+    assert!(
+        gateway
+            .start(
+                now(),
+                &live,
+                &followup,
+                &[initial.candidate.clone()],
+                plan,
+                next.clone(),
+                true
+            )
+            .is_err()
+    );
+    gateway
+        .review_result(
+            now(),
+            &live,
+            Review {
+                task: first.task.clone(),
+                result_evidence: first_output.result_evidence().clone(),
+                snapshot,
+                evidence: EvidenceId::parse("review-first")?,
+                accepted: true,
+            },
+            true,
+        )
+        .map_err(core_error)?;
+
+    let dispatch = gateway
+        .start(
+            now(),
+            &live,
+            &followup,
+            &[initial.candidate.clone()],
+            plan,
+            next,
+            true,
+        )
+        .map_err(core_error)?;
+    assert!(
+        host::start(
+            &mut gateway,
+            &live,
+            &followup,
+            &dispatch,
+            dir.path(),
+            &files,
+            clock,
+            prompt.into()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        recovery(dir.path())?["unresolved"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let receipt = gateway
+        .capture_terminal_task(now(), &live, &first)
+        .map_err(core_error)?;
+    assert!(
+        gateway.seal_history(now(), &live).is_err(),
+        "dependent dispatch still holds its slot"
+    );
+    agent_catalog::record_terminal_task(dir.path(), &live.session.scope, &receipt)?;
+    agent_catalog::record_terminal_task(dir.path(), &live.session.scope, &receipt)?;
+    assert_eq!(recovery(dir.path())?["terminal_intents"], 1);
+
+    // Check that an altered receipt is rejected instead of releasing the node.
+    let journal = dir.path().join("dispatch-intents.v1.json");
+    let exact = fs::read(&journal)?;
+    let mut corrupted: Value = serde_json::from_slice(&exact)?;
+    corrupted["closed"][0]["tasks"][0]["intent_fingerprint"] = serde_json::to_value([0u8; 32])?;
+    fs::write(&journal, serde_json::to_vec(&corrupted)?)?;
+    assert!(
+        host::start(
+            &mut gateway,
+            &live,
+            &followup,
+            &dispatch,
+            dir.path(),
+            &files,
+            clock,
+            prompt.into()
+        )
+        .is_err()
+    );
+    fs::write(&journal, exact)?;
+
+    let run = host::start(
+        &mut gateway,
+        &live,
+        &followup,
+        &dispatch,
+        dir.path(),
+        &files,
+        clock,
+        prompt.into(),
+    )
+    .map_err(core_error)?;
+    let host::Outcome::AwaitingReview(second) = run
+        .finish(&mut gateway, &live, std::future::pending())
+        .await
+        .map_err(core_error)?
+    else {
+        return Err(io::Error::other("dependent task did not produce output").into());
+    };
+    assert_eq!(second.for_local_review().text, "aaa");
+    assert_ne!(second.result_evidence(), first_output.result_evidence());
+    gateway
+        .review_result(
+            now(),
+            &live,
+            Review {
+                task: followup.task.clone(),
+                result_evidence: second.result_evidence().clone(),
+                snapshot,
+                evidence: EvidenceId::parse("review-second")?,
+                accepted: true,
+            },
+            true,
+        )
+        .map_err(core_error)?;
+    let aggregate = gateway
+        .aggregate_local(&[first, followup])
+        .map_err(core_error)?;
+    assert_eq!(aggregate.confirmed_tokens, 16);
+    assert_eq!(aggregate.results.len(), 2);
+    let sealed = gateway.seal_history(now(), &live).map_err(core_error)?;
+    let original = fs::read(&journal)?;
+    let mut conflicting: Value = serde_json::from_slice(&original)?;
+    conflicting["closed"][0]["tasks"][0]["reported_tokens"] = serde_json::json!(7);
+    fs::write(&journal, serde_json::to_vec(&conflicting)?)?;
+    assert!(matches!(
+        agent_catalog::record_history(dir.path(), &live.session.scope, &sealed),
+        Err(agent_catalog::Error::IntentConflict)
+    ));
+    fs::write(&journal, original)?;
+    agent_catalog::record_history(dir.path(), &live.session.scope, &sealed)?;
+    assert_eq!(recovery(dir.path())?["terminal_intents"], 2);
+    Ok(())
+}
