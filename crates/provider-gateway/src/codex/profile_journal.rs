@@ -105,6 +105,9 @@ enum Change {
     Revoke { key: Key, generation: u64 },
     Fence { key: Key, generation: u64 },
     Reconcile { key: Key, generation: u64, logged_out: bool },
+    RecoverScoped { key: Key, generation: u64, run: String, stamp: Stamp,
+        physical: String, effects: String, registry: String, history_review: String,
+        history: Digest, workspace: Digest },
     BeginLogout { key: Key, generation: u64 },
     FinishLogout { key: Key, generation: u64, claim: String },
 }
@@ -147,7 +150,7 @@ impl State {
             | Change::ActivateRegistration { key, .. } | Change::Remove { key, .. }
             | Change::SwitchAccount { key, .. } | Change::Acquire { key, .. }
             | Change::Release { key, .. } | Change::Revoke { key, .. } | Change::Fence { key, .. }
-            | Change::Reconcile { key, .. } | Change::BeginLogout { key, .. }
+            | Change::Reconcile { key, .. } | Change::RecoverScoped { key, .. } | Change::BeginLogout { key, .. }
             | Change::FinishLogout { key, .. } | Change::AcquireScoped { key, .. }
             | Change::ReleaseCheckpoint { key, .. } | Change::ParkCheckpoint { key, .. }
             | Change::ReacquireParked { key, .. } | Change::ReleaseParked { key, .. } => key,
@@ -384,6 +387,31 @@ impl State {
                 p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
                 p.status = Status::LoggedOut;
                 p.hold = None;
+            },
+            Change::RecoverScoped { generation, run, stamp, physical, effects, registry,
+                history_review, history, workspace, .. } => {
+                let p = self.profiles.get_mut(key).ok_or(Error::State)?;
+                let claim = self.scoped.get(key).ok_or(Error::State)?;
+                if p.generation != *generation || p.hold.as_ref() != Some(run)
+                    || !matches!(p.status, Status::InUse | Status::Uncertain | Status::Revoked)
+                    || &claim.stamp != stamp || !nonzero(*history) || !nonzero(*workspace)
+                    || self.parked.contains_key(key) {
+                    return Err(Error::Stale);
+                }
+                let ids = [physical, effects, registry, history_review];
+                if ids.iter().enumerate().any(|(i, id)| !valid_id(id)
+                    || *id == &e.evidence || self.evidence.contains(*id)
+                    || ids[..i].contains(id)) {
+                    return Err(Error::Review);
+                }
+                for id in ids { self.evidence.insert(id.clone()); }
+                // Failed reservations never restore native permissions or a
+                // previous credential generation, even if no child spawned.
+                p.generation = p.generation.checked_add(1).ok_or(Error::Limit)?;
+                p.status = Status::Revoked;
+                p.hold = None;
+                self.scoped.remove(key);
+                self.retained_active.remove(key);
             },
             Change::Reconcile { generation, logged_out, .. } => {
                 let p = self.profiles.get_mut(key).ok_or(Error::State)?;
@@ -1070,6 +1098,98 @@ impl Journal {
         self.revoke(now, account, generation, confirmed, evidence)?;
         self.publish_current(store, previous)
     }
+    /// Recover an exact failed scoped admission without replay. The host
+    /// supplies independent physical, effects, registry and history reviews.
+    /// A failed append/CAS leaves live Pool/Book unchanged and blocks
+    /// subsequent composed operations until protected-anchor reconciliation.
+    pub fn recover_scoped(&mut self, store: &mut impl AnchorStore, pool: &mut Pool,
+        book: &mut Book, now: u64, review: &ScopedRecoveryReview,
+        authority: &mut impl ScopedRecoveryAuthority,
+    ) -> Result<Anchor, Error> {
+        let previous = self.require_published(store)?;
+        let account = &review.segment.thread.binding().selection().account;
+        let scope = &review.segment.thread.binding().selection().scope;
+        let thread = review.segment.thread.id();
+        let key = Key::from(account);
+        let stamp = Stamp::from_segment(&review.segment).ok_or(Error::Review)?;
+        let slot = self.state.profiles.get(&key).ok_or(Error::State)?;
+        let claim = self.state.scoped.get(&key).ok_or(Error::State)?;
+        if review.anchor != previous || review.observed_ms > now || now >= review.expires_ms
+            || review.expires_ms.saturating_sub(review.observed_ms) > MAX_TTL_MS
+            || slot.generation != review.generation || slot.profile != review.profile
+            || slot.identity != Some(review.identity) || slot.release != review.release
+            || slot.hold.as_deref() != Some(review.run.as_str())
+            || !matches!(slot.status, Status::InUse | Status::Uncertain | Status::Revoked)
+            || claim.stamp != stamp || !nonzero(review.history) || !nonzero(review.workspace)
+            || self.parked.contains_key(&key) {
+            return Err(Error::Review);
+        }
+        let mut next_pool = pool.stage();
+        let mut next_book = book.stage();
+        next_pool.advance(now).map_err(|_| Error::Review)?;
+        let relevant = |t: &crate::ThreadBinding| {
+            let s = t.binding().selection();
+            &s.account == account || &s.scope == scope
+        };
+        // At most the exact never-launched worker can remain live. A
+        // claimed launch (even one that returned an error) needs real reap.
+        for view in next_pool.views().into_iter().filter(|v| relevant(&v.thread)) {
+            if Some(view.worker) != review.worker || view.thread != review.segment.thread
+                || view.last_run != review.run {
+                return Err(Error::Busy);
+            }
+            next_pool.abandon_unlaunched(now, view.worker, &review.segment.thread,
+                &review.run, review.physical.clone()).map_err(|_| Error::Busy)?;
+        }
+        let retired: Vec<_> = next_pool.retired().filter(|r| relevant(&r.thread)
+            && r.reconciliation.is_none()).cloned().collect();
+        for r in retired {
+            if Some(r.worker) != review.worker || r.thread != review.segment.thread
+                || r.run != review.run {
+                return Err(Error::Busy);
+            }
+            next_pool.reconcile(crate::lifecycle::Reconcile { worker: r.worker,
+                run: review.run.clone(), evidence: review.effects.clone(), effects_resolved: true },
+                true).map_err(|_| Error::Review)?;
+        }
+        match next_book.pending_run(thread).cloned() {
+            Some(pending) => {
+                if Some(pending.worker) != review.worker || pending.run != review.run
+                    || pending.segment != review.segment
+                    || !next_pool.retired().any(|r| r.worker == pending.worker
+                        && r.thread == review.segment.thread && r.run == review.run
+                        && r.reconciliation.is_some()) {
+                    return Err(Error::Review);
+                }
+                next_book.recover(&mut next_pool, now, crate::lifecycle::sessions::Recovery {
+                    pending, history: review.history, workspace_revision: review.workspace,
+                    evidence: review.history_review.clone(), confirmed: true,
+                    authoritative_history_verified: true,
+                }).map_err(|_| Error::Review)?;
+            },
+            // Only a genuinely absent logical session can take the restart
+            // route. Do not silently drop a checkpoint or a different chat.
+            None if review.worker.is_none() && next_book.view(scope).is_none() => {},
+            None => return Err(Error::Review),
+        }
+        next_pool.revoke(now, account).map_err(|_| Error::Review)?;
+        // A trusted authority must bind all observations to this exact
+        // reservation and attest that central admission is disabled.
+        authority.revalidate(review, now)?;
+        if self.require_published(store)? != previous { return Err(Error::Stale); }
+        self.append(now, &review.evidence, Change::RecoverScoped {
+            key: key.clone(), generation: review.generation, run: review.run.as_str().into(),
+            stamp, physical: review.physical.as_str().into(), effects: review.effects.as_str().into(),
+            registry: review.registry.as_str().into(), history_review: review.history_review.as_str().into(),
+            history: review.history, workspace: review.workspace,
+        })?;
+        self.live_parks.remove(&key);
+        let anchor = self.publish_current(store, previous)?;
+        *pool = next_pool;
+        *book = next_book;
+        Ok(anchor)
+    }
+
     pub fn commit_reconcile(&mut self, store: &mut impl AnchorStore, now: u64,
         review: &ReconcileReview) -> Result<Anchor, Error> {
         let previous = self.require_published(store)?;
@@ -1293,6 +1413,25 @@ pub struct ReleaseReview {
     pub account: AccountKey, pub generation: u64, pub run: RunId, pub evidence: EvidenceId,
     pub exit_verified: bool, pub effects_resolved: bool, pub checkpoint_verified: bool,
 }
+/// Principal-only observations for a failed scoped reservation. No RPC,
+/// new credential, native mapping or permission is recovered by this action.
+pub struct ScopedRecoveryReview {
+    pub anchor: Anchor, pub segment: Segment, pub run: RunId,
+    pub generation: u64, pub profile: Digest, pub identity: Digest, pub release: Digest,
+    pub worker: Option<crate::lifecycle::WorkerId>,
+    pub observed_ms: u64, pub expires_ms: u64,
+    pub evidence: EvidenceId, pub physical: EvidenceId, pub effects: EvidenceId,
+    pub registry: EvidenceId, pub history_review: EvidenceId,
+    pub history: Digest, pub workspace: Digest,
+}
+pub trait ScopedRecoveryAuthority {
+    /// Verify the actual absence of all owned processes, released handles
+    /// and drained callbacks, resolved effects, disabled central admission
+    /// and authoritative history for this exact anchor/account/run/scope.
+    /// No default implementation and no trust in caller-supplied flags.
+    fn revalidate(&mut self, review: &ScopedRecoveryReview, now: u64) -> Result<(), Error>;
+}
+
 pub struct ReconcileReview {
     pub account: AccountKey, pub generation: u64, pub evidence: EvidenceId,
     pub confirmed: bool, pub exit_verified: bool, pub effects_resolved: bool,
@@ -1333,6 +1472,11 @@ mod tests {
             }
         }
         struct Principal(bool);
+        impl ScopedRecoveryAuthority for Principal {
+            fn revalidate(&mut self, _: &ScopedRecoveryReview, _: u64) -> Result<(), Error> {
+                if self.0 { Ok(()) } else { Err(Error::Review) }
+            }
+        }
         impl Authority for Principal {
             fn revalidate(&mut self, _: &SelectionReview, _: &Segment, _: &AccessReview, _: u64)
                 -> Result<(), ProcessError> {
@@ -1387,6 +1531,41 @@ mod tests {
                 assert_eq!(pool.views()[0].worker, permit.start().worker);
                 assert_eq!(book.pending_run(segment.thread.id()).unwrap().run, permit.start().run);
                 assert!(j.check_run(&account, 1, &permit.start().run).is_ok());
+                let mut recovery = ScopedRecoveryReview {
+                    anchor: store.head, segment: segment.clone(), run: permit.start().run.clone(),
+                    generation: 1, profile: [1;32], identity: [6;32], release: [2;32],
+                    worker: Some(permit.start().worker), observed_ms: 4, expires_ms: 20,
+                    evidence: ev("recover"), physical: ev("physical"), effects: ev("effects"),
+                    registry: ev("revoked-registry"), history_review: ev("history-review"),
+                    history: [10;32], workspace: [7;32],
+                };
+                drop(permit);
+                assert!(j.recover_scoped(&mut store, &mut pool, &mut book, 4,
+                    &recovery, &mut Principal(false)).is_err());
+                assert_eq!(pool.views().len(), 1);
+                assert!(book.pending_run(segment.thread.id()).is_some());
+                recovery.effects = recovery.physical.clone();
+                assert!(j.recover_scoped(&mut store, &mut pool, &mut book, 4,
+                    &recovery, &mut Principal(true)).is_err());
+                recovery.effects = ev("effects");
+                let anchor = j.recover_scoped(&mut store, &mut pool, &mut book, 4,
+                    &recovery, &mut Principal(true)).unwrap();
+                assert_eq!(anchor, store.head);
+                assert!(pool.views().is_empty());
+                assert!(pool.retired().next().unwrap().reconciliation.is_some());
+                assert!(book.pending_run(segment.thread.id()).is_none());
+                let v = j.view(&account).unwrap().unwrap();
+                assert_eq!(v.status, Status::Revoked);
+                assert_eq!(v.generation, 2);
+                assert!(!v.held);
+                assert!(j.recover_scoped(&mut store, &mut pool, &mut book, 5,
+                    &recovery, &mut Principal(true)).is_err());
+                drop(j);
+                let j = Journal::open(&path, [9;32]).unwrap();
+                assert_eq!(j.anchor().unwrap(), anchor);
+                assert!(!j.view(&account).unwrap().unwrap().held);
+                assert!(j.state.evidence.contains("physical"));
+                assert!(j.state.evidence.contains("history-review"));
             }
         }
     }

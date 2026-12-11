@@ -548,6 +548,22 @@ impl Pool {
         }
         Ok(affected)
     }
+    /// Retire an admitted reservation which never claimed a launch.
+    /// The principal has independently verified absence of processes and
+    /// callbacks. A claimed launch must use the physical retirement path.
+    pub(crate) fn abandon_unlaunched(&mut self, now: u64, worker: WorkerId,
+        thread: &ThreadBinding, run: &RunId, evidence: EvidenceId) -> Result<(), Error> {
+        self.advance(now)?;
+        let w = self.worker_mut(worker)?;
+        if w.review.surface != Surface::CodexAppServer || &w.thread != thread
+            || &w.last_run != run || w.launch_claimed || w.dispatch_claimed
+            || !matches!(&w.state, State::Starting(_) | State::Quarantined(_)) {
+            return Err(Error::Denied);
+        }
+        Self::quarantine(w, Uncertain::Ambiguous);
+        self.exit(now, Exit { worker, resources_released: true, evidence })
+    }
+
     /// Process exit alone does not establish that all descendants and
     /// callbacks are gone. Trusted physical cleanup is mandatory.
     pub fn exit(&mut self, now: u64, receipt: Exit) -> Result<(), Error> {
