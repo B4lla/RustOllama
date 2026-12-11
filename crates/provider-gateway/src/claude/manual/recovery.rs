@@ -35,6 +35,7 @@ impl<P:Platform> Host for RecoveryHost<P>{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Status{
     pub recovery_required:bool,pub recorded_process:bool,pub resume_requested:bool,
+    pub group_planned:bool,pub group_created:bool,pub group_removed:bool,
     pub resume_acknowledged:bool,pub stop_requested:bool,pub stop_acknowledged:bool,
     pub direct_child_exited:bool,
 }
@@ -57,6 +58,8 @@ impl<P:Platform> Recovery<P>{
     pub fn status(&self)->Status{
         Status{recovery_required:self.supervisor.status().recovery_required,
             recorded_process:self.historical.process.is_some(),resume_requested:self.historical.resume_requested,
+            group_planned:self.historical.group_plan.is_some(),group_created:self.historical.group_created.is_some(),
+            group_removed:self.historical.group_removed,
             resume_acknowledged:self.historical.resume_acknowledged,stop_requested:self.historical.stop_requested,
             stop_acknowledged:self.historical.stop_acknowledged,direct_child_exited:self.historical.direct_child_exited}
     }

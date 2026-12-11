@@ -464,3 +464,5 @@ F14 terminal: Panel local une Surface/Screen/PTY, teclas tipadas de gesto único
 - Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
 
 F14 Linux: custodia cgroup v2 física opt-in con grupo recién creado, fd retenido, membresía/identidad del proceso, cgroup.kill y retirada no recursiva si vacío; falta delegación exclusiva comprobada, spawn atómico suspendido, vinculación persistida al journal y evidencia de terminal/árbol. No equivale a sandbox ni lanzamiento Claude. Sin pruebas/build por petición explícita.
+
+F14 custodia Linux: journal guarda intención previa a mkdir, identidad de grupo y retirada, correlacionados con reserva exacta y boot; recuperación observa grupo histórico sin adoptarlo ni señalizar. Falta integrar journal del supervisor con lanzador atómico y delegación exclusiva, evidencia independiente de liberación. Desarrollo sin compilación ni pruebas.

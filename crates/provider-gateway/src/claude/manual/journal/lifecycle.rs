@@ -6,8 +6,34 @@ use ai_domain::EvidenceId;
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_BYTES: usize = 4096;
+/// Historical correlation only, not a retained kernel handle or authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupIdentity { pub device: u64, pub inode: u64 }
+impl GroupIdentity {
+    fn valid(self) -> bool { self.inode != 0 }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupPlan {
+    pub boot_id: String,
+    pub parent: GroupIdentity,
+    pub name: String,
+}
+impl GroupPlan {
+    fn valid(&self) -> bool {
+        let boot = self.boot_id.as_bytes();
+        let boot_valid = boot.len() == 36 && boot.iter().enumerate().all(|(i,b)|
+            if matches!(i,8|13|18|23) { *b == b'-' }
+            else { b.is_ascii_digit() || (b'a'..=b'f').contains(b) });
+        let name_valid = self.name.strip_prefix("rust-ai-claude-").is_some_and(|s|
+            s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        boot_valid && name_valid && self.parent.valid()
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Lifecycle {
+    pub group_plan: Option<GroupPlan>,
+    pub group_created: Option<GroupIdentity>,
+    pub group_removed: bool,
     pub process: Option<ProcessRef>,
     pub spawn_evidence: Option<EvidenceId>,
     pub resume_requested: bool,
@@ -17,6 +43,9 @@ pub struct Lifecycle {
     pub direct_child_exited: bool,
 }
 pub(super) enum Event<'a> {
+    GroupPlan(&'a GroupPlan),
+    GroupCreated(GroupIdentity),
+    GroupRemoved,
     Spawn(&'a ProcessRef, &'a EvidenceId),
     Resume,
     ResumeAck,
@@ -39,14 +68,23 @@ fn process(pid: &str, start: &str) -> Result<ProcessRef, Error> {
 impl Lifecycle {
     fn apply(&mut self, e: Event<'_>) -> Result<(), Error> {
         match e {
+            Event::GroupPlan(plan) if self.group_plan.is_none() && self.process.is_none() &&
+                !self.stop_requested && plan.valid() => self.group_plan = Some(plan.clone()),
+            Event::GroupCreated(id) if self.group_plan.as_ref().is_some_and(|p|
+                id.valid() && p.parent.device == id.device && p.parent != id) &&
+                self.group_created.is_none() && self.process.is_none() &&
+                !self.stop_requested => self.group_created = Some(id),
+            Event::GroupRemoved if self.group_created.is_some() && !self.group_removed =>
+                self.group_removed = true,
             Event::Spawn(p, ev) if self.process.is_none() && !self.stop_requested &&
-                p.pid != 0 && p.start_identity != 0 => {
+                p.pid != 0 && p.start_identity != 0 && !self.group_removed &&
+                (self.group_plan.is_none() || self.group_created.is_some()) => {
                 self.process = Some(p.clone()); self.spawn_evidence = Some(ev.clone());
             }
             Event::Resume if self.process.is_some() && !self.resume_requested &&
-                !self.stop_requested && !self.direct_child_exited => self.resume_requested = true,
+                !self.stop_requested && !self.direct_child_exited && !self.group_removed => self.resume_requested = true,
             Event::ResumeAck if self.resume_requested && !self.resume_acknowledged &&
-                !self.stop_requested && !self.direct_child_exited => self.resume_acknowledged = true,
+                !self.stop_requested && !self.direct_child_exited && !self.group_removed => self.resume_acknowledged = true,
             Event::Stop if !self.stop_requested => self.stop_requested = true,
             Event::StopAck if self.stop_requested && !self.stop_acknowledged =>
                 self.stop_acknowledged = true,
@@ -72,9 +110,26 @@ pub(super) fn decode(bytes: &[u8], review: &[u8;32]) -> Result<(Lifecycle, usize
     let mut state = Lifecycle::default(); let mut count = 0usize;
     for raw in text.lines() {
         count += 1;
-        if count > 6 { return Err(Error::Corrupt); }
+        if count > 9 { return Err(Error::Corrupt); }
         let fields: Vec<&str> = raw.split(' ').collect();
         let event = match fields.as_slice() {
+            ["v1", _, _, "group-plan", boot, dev, ino, name, _] => {
+                let plan = GroupPlan { boot_id: (*boot).into(), parent: GroupIdentity {
+                    device: dev.parse().map_err(|_| Error::Corrupt)?,
+                    inode: ino.parse().map_err(|_| Error::Corrupt)?,
+                }, name: (*name).into() };
+                state.apply(Event::GroupPlan(&plan)).map_err(|_| Error::Corrupt)?;
+                format!("group-plan {} {} {} {}", plan.boot_id, plan.parent.device, plan.parent.inode, plan.name)
+            }
+            ["v1", _, _, "group-created", dev, ino, _] => {
+                let id = GroupIdentity { device: dev.parse().map_err(|_| Error::Corrupt)?,
+                    inode: ino.parse().map_err(|_| Error::Corrupt)? };
+                state.apply(Event::GroupCreated(id)).map_err(|_| Error::Corrupt)?;
+                format!("group-created {} {}", id.device, id.inode)
+            }
+            ["v1", _, _, "group-removed", _] => {
+                state.apply(Event::GroupRemoved).map_err(|_| Error::Corrupt)?; "group-removed".into()
+            }
             ["v1", _, _, "spawn", pid, start, ev, _] => {
                 let p = process(pid, start)?;
                 let e = EvidenceId::parse(ev).map_err(|_| Error::Corrupt)?;
@@ -109,6 +164,10 @@ pub(super) fn decode(bytes: &[u8], review: &[u8;32]) -> Result<(Lifecycle, usize
 pub(super) fn append(bytes: &[u8], review: &[u8;32], event: Event<'_>) -> Result<Vec<u8>, Error> {
     let (mut state, count) = decode(bytes, review)?;
     let body = match &event {
+        Event::GroupPlan(plan) => format!("group-plan {} {} {} {}", plan.boot_id,
+            plan.parent.device, plan.parent.inode, plan.name),
+        Event::GroupCreated(id) => format!("group-created {} {}", id.device, id.inode),
+        Event::GroupRemoved => "group-removed".into(),
         Event::Spawn(p, ev) => format!("spawn {} {} {}", p.pid, p.start_identity, ev.as_str()),
         Event::Resume => "resume".into(),
         Event::ResumeAck => "resume-ack".into(),

@@ -9,7 +9,7 @@ use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf
 
 mod record;
 mod lifecycle;
-pub use lifecycle::Lifecycle;
+pub use lifecycle::{Lifecycle,GroupIdentity,GroupPlan};
 use lifecycle::Event;
 
 const MAGIC: &[u8] = b"rust-ai-claude-reservation-v1\n";
@@ -164,6 +164,17 @@ impl Journal {
         f.write_all(&next).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
         self.sync_parent()
     }
+    /// Persist the exact randomly named group intent before mkdir. A crash
+    /// after intent but before creation acknowledgment requires reconciliation.
+    pub(super) fn record_group_plan(&mut self, review: &Review, plan: &GroupPlan) -> Result<(), Error> {
+        self.append_event(review, Event::GroupPlan(plan))
+    }
+    pub(super) fn record_group_created(&mut self, review: &Review, identity: GroupIdentity) -> Result<(), Error> {
+        self.append_event(review, Event::GroupCreated(identity))
+    }
+    pub(super) fn record_group_removed(&mut self, review: &Review) -> Result<(), Error> {
+        self.append_event(review, Event::GroupRemoved)
+    }
     pub fn record_spawn(&mut self, proof: &SpawnProof) -> Result<(), Error> {
         if proof.observed_target != proof.review.verified.target { return Err(Error::Correlation); }
         self.append_event(&proof.review, Event::Spawn(&proof.process, &proof.evidence))
@@ -241,6 +252,11 @@ impl Journal {
         }
         if ((events.stop_requested && !events.stop_acknowledged) ||
             (events.resume_requested && !events.resume_acknowledged)) && proof.reconciliation.is_none() {
+            return Err(Error::Reconciliation);
+        }
+        // A planned or created group without a durable removal receipt
+        // is not cleared by an ordinary no-spawn or process-exit assertion.
+        if events.group_plan.is_some() && !events.group_removed && proof.reconciliation.is_none() {
             return Err(Error::Reconciliation);
         }
         // Remove receipts only after validated release, then reservation.

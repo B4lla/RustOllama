@@ -2,7 +2,7 @@
 //! sandbox, permission broker, or atomic spawn capability. The caller must
 //! own a trusted exclusively delegated parent (no external migration or
 //! provider write access). No adoption of an existing group or bare-PID kill.
-use super::{ProcessRef,Review,os_identity::{self,ProcessState}};
+use super::{ProcessRef,Review,os_identity::{self,ProcessState},journal::{self,Journal,GroupPlan,GroupIdentity,Lifecycle}};
 use rustix::fs::{self,AtFlags,Mode,OFlags};
 use std::{fs::File,io::{Read,Write},os::{fd::{AsFd,BorrowedFd},unix::fs::MetadataExt},path::{Component,Path}};
 
@@ -10,9 +10,19 @@ const MAX_EVENTS:u64=4096;
 const MAX_MEMBERS:u64=64*1024;
 const CGROUP2_MAGIC:i64=0x63677270;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Path,Io,Identity,Busy,Correlation,Unknown,Limit}
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub struct Identity{pub device:u64,pub inode:u64}
+pub enum Error{Path,Io,Identity,Busy,Correlation,Unknown,Limit,Journal(journal::Error)}
+impl From<journal::Error> for Error{fn from(e:journal::Error)->Self{Self::Journal(e)}}
+pub type Identity=GroupIdentity;
+fn boot_id()->Result<String,Error>{
+    let mut value=String::new();
+    File::open("/proc/sys/kernel/random/boot_id").map_err(|_|Error::Io)?
+        .take(64).read_to_string(&mut value).map_err(|_|Error::Io)?;
+    let boot=value.trim_end_matches('\n');
+    if boot.len()!=36||!boot.bytes().enumerate().all(|(i,b)|if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_digit()||(b'a'..=b'f').contains(&b)}){
+        return Err(Error::Identity);
+    }
+    Ok(boot.into())
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Population{Empty,Populated}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -90,17 +100,22 @@ fn direct_member(group:&File,pid:u32)->Result<bool,Error>{
 /// is intentionally not an automatic kill or evidence of release.
 pub struct Custody{
     parent:File,group:File,name:String,id:Identity,review:Review,
+    plan:GroupPlan,
     process:Option<ProcessRef>,stop:Stop,removed:bool,
 }
 impl Custody{
     /// Called only after the supervisor has reserved the exact review and
     /// trusted host has established exclusive delegation. Generate a fresh
     /// child; mkdirat must succeed, never reuse or adopt an old name.
-    pub fn create(delegated_parent:&Path,review:&Review)->Result<Self,Error>{
+    pub fn create(delegated_parent:&Path,review:&Review,journal:&mut Journal)->Result<Self,Error>{
         let parent=parent_dir(delegated_parent)?;
         let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
         let suffix=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         let name=format!("rust-ai-claude-{suffix}");
+        let plan=GroupPlan{boot_id:boot_id()?,parent:identity(&parent)?,name:name.clone()};
+        // The journal verifies exact review and in-process reservation ownership.
+        // No physical group creation until durable intent succeeds.
+        journal.record_group_plan(review,&plan)?;
         fs::mkdirat(&parent,name.as_str(),Mode::RUSR|Mode::WUSR|Mode::XUSR).map_err(|_|Error::Io)?;
         // A failure after mkdir leaves the new group for trusted offline
         // inspection; no automatic deletion based on a stale name.
@@ -112,11 +127,13 @@ impl Custody{
         // Require domain group and working control-file access before spawn.
         if read_control(&group,"cgroup.type",MAX_EVENTS)?.trim()!="domain"{return Err(Error::Path);}
         let _kill=open_control(&group,"cgroup.kill",OFlags::WRONLY)?;
-        Ok(Self{parent,group,name,id,review:review.clone(),process:None,stop:Stop::NotRequested,removed:false})
+        journal.record_group_created(review,id)?;
+        Ok(Self{parent,group,name,id,review:review.clone(),plan,process:None,stop:Stop::NotRequested,removed:false})
     }
     fn check(&self,review:&Review)->Result<(),Error>{
         if self.removed||&self.review!=review{return Err(Error::Correlation);}
-        if identity(&self.group)?!=self.id||identity(&child_dir(&self.parent,&self.name)?)?!=self.id{
+        if boot_id()?!=self.plan.boot_id||identity(&self.parent)?!=self.plan.parent||
+            identity(&self.group)?!=self.id||identity(&child_dir(&self.parent,&self.name)?)?!=self.id{
             return Err(Error::Identity);
         }
         Ok(())
@@ -170,8 +187,12 @@ impl Custody{
     /// Remove only the exact empty directory, no recursive cleanup. Empty
     /// population is not proof of terminal absence or escaped descendants.
     /// Keep ownership if a child group exists or removal fails.
-    pub fn remove_empty(&mut self,review:&Review)->Result<(),Error>{
+    pub fn remove_empty(&mut self,review:&Review,journal:&mut Journal)->Result<(),Error>{
         self.check(review)?;
+        let history=journal.lifecycle(review)?;
+        if history.group_plan.as_ref()!=Some(&self.plan)||history.group_created!=Some(self.id)||history.group_removed{
+            return Err(Error::Correlation);
+        }
         if population(&self.group)?!=Population::Empty{return Err(Error::Busy);}
         if self.process.as_ref().is_some_and(|p|!matches!(os_identity::compare(p),
             Ok(os_identity::Comparison::Different|os_identity::Comparison::NotObserved)|
@@ -180,6 +201,32 @@ impl Custody{
         }
         self.check(review)?;
         fs::unlinkat(&self.parent,self.name.as_str(),AtFlags::REMOVEDIR).map_err(|_|Error::Unknown)?;
-        self.removed=true;Ok(())
+        self.removed=true;
+        // If this receipt fails, the group is physically removed but the
+        // reservation must remain uncertain. Never repeat the unlink.
+        journal.record_group_removed(review)?;
+        Ok(())
     }
+}
+
+/// Read-only historical group observation. No adoption, signals, removal or
+/// admission. A missing/replaced group or a different boot is unknown, not
+/// proof of release. Caller supplies its independently trusted parent path.
+pub fn observe_historical(delegated_parent:&Path,history:&Lifecycle)->Result<Population,Error>{
+    let plan=history.group_plan.as_ref().ok_or(Error::Correlation)?;
+    let expected=history.group_created.ok_or(Error::Unknown)?;
+    if history.group_removed||boot_id()?!=plan.boot_id{return Err(Error::Unknown);}
+    // The supplied history must come from the journal decoder. Recheck
+    // the name independently before using it as an openat component.
+    if !plan.name.strip_prefix("rust-ai-claude-").is_some_and(|s|s.len()==32&&
+        s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){return Err(Error::Path);}
+    let parent=parent_dir(delegated_parent)?;
+    if identity(&parent)?!=plan.parent{return Err(Error::Identity);}
+    let group=child_dir(&parent,&plan.name)?;
+    if identity(&group)?!=expected{return Err(Error::Identity);}
+    let value=population(&group)?;
+    if identity(&group)?!=expected||identity(&child_dir(&parent,&plan.name)?)?!=expected{
+        return Err(Error::Identity);
+    }
+    Ok(value)
 }

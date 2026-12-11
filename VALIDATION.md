@@ -146,3 +146,5 @@ F14 Linux PTY transport implemented; no tests/build or lockfile resolution execu
 F14 local terminal Panel adapter implemented; no builds/tests executed by request. See docs/evidence/f14-claude-ipc-wire/local-terminal-panel.md.
 
 F14 Linux cgroup custody primitive implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/linux-cgroup.md.
+
+F14 cgroup journal correlation and read-only historical observation implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/cgroup-journal.md.
