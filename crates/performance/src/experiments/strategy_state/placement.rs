@@ -128,6 +128,25 @@ pub struct Placement {
 
 impl Placement {
     pub fn demands(&self) -> &[Demand] { &self.reservation.demands }
+
+    #[cfg(feature = "sqlite-experiments")]
+    pub(crate) fn binding(&self) -> Binding { self.binding }
+
+    /// Preview only the exact durable reservation for signing by the host.
+    /// The topology digest remains separately authenticated by Authority;
+    /// the backend digest binds the boot, exact pools, job and revisions.
+    #[cfg(feature = "sqlite-experiments")]
+    pub fn durable_plan(&self, boot: Digest) -> Result<crate::experiments::campaign::backend::Plan, Error> {
+        if !present(boot) { return Err(Error::Invalid); }
+        let r = self.reservation.review;
+        let p = crate::experiments::campaign::backend::Plan {
+            attempt: r.attempt, boot, pool_snapshot: r.pool_snapshot, job: r.job,
+            catalog_revision: r.catalog_revision, settings_revision: r.settings_revision,
+            expires_at: r.expires_at, demands: self.reservation.demands.clone(),
+        };
+        p.digest().map_err(|_| Error::Invalid)?;
+        Ok(p)
+    }
     pub fn into_reservation(self, now: u64, authority: &mut impl Authority)
         -> Result<ReservationPlan, Error>
     {

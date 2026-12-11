@@ -638,6 +638,99 @@ mod backend_tests {
         sqlx::raw_sql(include_str!("fixtures/f24_schema.sql")).execute(&p).await.map_err(|e|e.to_string())?;
         Ok(p)
     }
+    use ai_performance::experiments::strategy_state::{placement as place, Error as StrategyError};
+
+    struct PlacementAuthority(bool);
+    impl place::Authority for PlacementAuthority {
+        fn verify(&mut self, _: place::Binding, _: &[place::Device], _: &[pl::Pool],
+            _: &place::Topology, _: &i::ReservationPlan) -> bool { self.0 }
+    }
+
+    fn hybrid_fixture(m: Manifest) -> Result<place::Placement, String> {
+        let binding = place::Binding { key:m.key, snapshot:d(81), plan_digest:d(90),
+            review:d(61), upstream:d(91), quality:d(92), observed_at:95,
+            expires_at:120, opt_in:true };
+        let r = i::ReservationReview {attempt:d(60),key:m.key,catalog_revision:1,
+            settings_revision:1,pool_snapshot:d(81),plan:d(90),scheduler_receipt:d(62),
+            job:1,expires_at:112};
+        let devices = [
+            place::Device {id:d(93),node:1,kind:place::DeviceKind::Cpu,pool:1,
+                driver:d(94),effective_support:d(95)},
+            place::Device {id:d(96),node:1,kind:place::DeviceKind::IntegratedGpu,pool:1,
+                driver:d(97),effective_support:d(98)},
+        ];
+        let pools = [pl::Pool{id:1,node:1,kind:pl::PoolKind::HostRam,budget:100,
+            os_reserve:10,margin:10}];
+        let mem=place::Memory{weights:15,kv:5,scratch:2,other:3};
+        let topology=place::Topology::Hybrid{total_layers:4,segments:vec![
+            place::Segment{device:d(93),first_layer:0,end_layer:2,tensor_manifest:d(101),
+                support:d(102),memory:mem},
+            place::Segment{device:d(96),first_layer:2,end_layer:4,tensor_manifest:d(103),
+                support:d(104),memory:mem},
+        ]};
+        place::prepare(binding,&devices,&pools,topology,r,100,20,&mut PlacementAuthority(true))
+            .map_err(|e|format!("{e:?}"))
+    }
+    fn hybrid_speed(m: Manifest) -> Result<Eligible, String> {
+        let mut e=experiment(m); e.strategy=Strategy::HybridPlacement;
+        campaign::assess(m,support(m),budget(),speed_policy(),measurement(m,false),
+            e,d(22),soak(m),&pairs(),d(23),100).map_err(|e|format!("{e:?}"))
+    }
+
+    #[tokio::test]
+    async fn hybrid_admission_consumes_exact_placement_and_persists_one_reservation()->Result<(),String>{
+        let p=pool().await?;
+        let mut m=manifest(Goal::Speed);m.key.kind=Kind::HybridPlacement;
+        let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p.clone(),m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),hybrid_speed(m)?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let placement=hybrid_fixture(m)?;
+        let plan=placement.durable_plan(d(70)).map_err(|e|format!("{e:?}"))?;
+        let a=authorization(m,&plan)?;let mut authority=Authority{ready:true,allow:true};
+        assert_eq!(b.admit(&mut l,&c,&s,m,a,&plan,&mut authority,100,20).await,
+            Err(be::Error::Unauthorized));
+        assert_eq!(l.available(1),Ok(80));
+        b.admit_placement(&mut l,&c,&s,m,a,placement,&mut PlacementAuthority(true),
+            &mut authority,100,20).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(30));
+        let res=b.entries().map_err(|e|format!("{e:?}"))?[0].reservation.ok_or("missing")?;
+        assert_eq!(res.plan,a.plan);
+        b.stop(d(60)).await.map_err(|e|format!("{e:?}"))?;
+        b.finish(&mut l,be::Cleanup{attempt:d(60),scope:m.key.scope,
+            stable_config:m.stable_config,reservation:res,receipt:d(85),physical_released:true},
+            &mut authority).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(l.available(1),Ok(80));
+        drop(b);
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(j.entries().map_err(|e|format!("{e:?}"))?[0].state,State::RolledBack);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hybrid_admission_rejects_revocation_and_receipt_drift_before_reserve()->Result<(),String>{
+        let p=pool().await?;
+        let mut m=manifest(Goal::Speed);m.key.kind=Kind::HybridPlacement;
+        let c=catalog(m)?;let s=settings(m,&c,i::Mode::ReviewedUse)?;
+        let j=db::Journal::open(p,m.key.scope).await.map_err(|e|format!("{e:?}"))?;
+        let mut b=be::Coordinator::new(j,d(70),d(81)).map_err(|e|format!("{e:?}"))?;
+        b.register_speed(d(60),hybrid_speed(m)?).await.map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let placement=hybrid_fixture(m)?;
+        let plan=placement.durable_plan(d(70)).map_err(|e|format!("{e:?}"))?;
+        let mut a=authorization(m,&plan)?;let mut authority=Authority{ready:true,allow:true};
+        assert_eq!(b.admit_placement(&mut l,&c,&s,m,a,placement,&mut PlacementAuthority(false),
+            &mut authority,100,20).await,Err(be::Error::Placement(StrategyError::Unconfirmed)));
+        a.receipt=d(99);
+        assert_eq!(b.admit_placement(&mut l,&c,&s,m,a,hybrid_fixture(m)?,&mut PlacementAuthority(true),
+            &mut authority,100,20).await,Err(be::Error::Drift));
+        a.receipt=d(62);a.review.approval=d(99);
+        assert_eq!(b.admit_placement(&mut l,&c,&s,m,a,hybrid_fixture(m)?,&mut PlacementAuthority(true),
+            &mut authority,100,20).await,Err(be::Error::Drift));
+        assert_eq!(l.available(1),Ok(80));
+        assert_eq!(b.entries().map_err(|e|format!("{e:?}"))?[0].state,State::AwaitingReview);
+        Ok(())
+    }
+
     fn reservation_plan()->be::Plan{
         be::Plan{attempt:d(60),boot:d(70),pool_snapshot:d(81),job:1,catalog_revision:1,
             settings_revision:1,expires_at:112,demands:vec![pl::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}

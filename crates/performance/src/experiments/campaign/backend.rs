@@ -3,13 +3,14 @@
 //! physical leases, authenticated receipts and instance lease. No UI or RPC.
 use super::{ codec, integration::{Catalog, Settings, Mode, MAX_DEMANDS},
     registry::{self, Reservation}, sqlite, Capability, Manifest, Review, State};
-use crate::{planning, transport::Digest};
+use crate::{experiments::strategy_state::placement, planning, transport::Digest};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Invalid, Drift, Disabled, Expired, Busy, RecoveryRequired, Unauthorized,
     Duplicate, Missing, Ledger(planning::Error), Journal(sqlite::Error),
+    Placement(crate::experiments::strategy_state::Error),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -136,6 +137,49 @@ impl Coordinator {
     /// Dropping the future after reserve leaves the coordinator quarantined.
     #[allow(clippy::too_many_arguments)]
     pub async fn admit(&mut self,ledger:&mut planning::Ledger,catalog:&Catalog,settings:&Settings,
+        current:Manifest,auth:Authorization,plan:&Plan,authority:&mut impl Authority,now:u64,max_age:u64)
+        ->Result<registry::Admission,Error>{
+        // Hybrid/tensor require a consumed, independently authenticated
+        // topology. A raw memory-only Plan is insufficient for either.
+        if matches!(current.key.kind, super::Kind::HybridPlacement | super::Kind::Tensor) {
+            return Err(Error::Unauthorized);
+        }
+        self.admit_inner(ledger,catalog,settings,current,auth,plan,authority,now,max_age).await
+    }
+
+    /// Bind the independently reviewed topology to the actual durable
+    /// reservation, then use the same journal, global barrier and F21 ledger.
+    /// No second reservation, no alternate launch or physical dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_placement(&mut self, ledger: &mut planning::Ledger,
+        catalog: &Catalog, settings: &Settings, current: Manifest, auth: Authorization,
+        placement: placement::Placement, placement_authority: &mut impl placement::Authority,
+        authority: &mut impl Authority, now: u64, max_age: u64)
+        -> Result<registry::Admission, Error>
+    {
+        if self.uncertain || self.unresolved()? { return Err(Error::RecoveryRequired); }
+        let binding = placement.binding();
+        let plan = placement.durable_plan(self.boot).map_err(Error::Placement)?;
+        if binding.key != current.key || !matches!(current.key.kind,
+            super::Kind::HybridPlacement | super::Kind::Tensor)
+            || binding.review != auth.review.approval
+            || auth.plan != plan.digest()?
+        {
+            return Err(Error::Drift);
+        }
+        let reservation = placement.into_reservation(now, placement_authority).map_err(Error::Placement)?;
+        if reservation.review.scheduler_receipt != auth.receipt
+            || reservation.review.attempt != auth.review.attempt
+            || reservation.review.key != current.key
+            || reservation.demands != plan.demands
+        {
+            return Err(Error::Drift);
+        }
+        self.admit_inner(ledger,catalog,settings,current,auth,&plan,authority,now,max_age).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_inner(&mut self,ledger:&mut planning::Ledger,catalog:&Catalog,settings:&Settings,
         current:Manifest,auth:Authorization,plan:&Plan,authority:&mut impl Authority,now:u64,max_age:u64)
         ->Result<registry::Admission,Error>{
         if self.uncertain||self.unresolved()?{return Err(Error::RecoveryRequired);}

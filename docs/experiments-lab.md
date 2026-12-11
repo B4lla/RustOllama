@@ -190,3 +190,7 @@ Pipeline contabiliza entradas pendientes hasta consumo confirmado, adicional a c
 ## Hybrid placement y tensor parallelism (D198)
 
 `strategy_state::placement` valida segmentos contiguos completos en dispositivos heterogéneos y, para tensor, ranks/manifests upstream y malla de enlaces medida (máximo 16 dispositivos). Conservador: CPU/iGPU/NPU requieren RAM física compartida del nodo; no crear pools host duplicados. Rechaza tensor remoto sobre 1GbE o inferior; políticas de throughput/p95 explícitas, evidencia fresca, opt-in y revisión autenticada. Produce ReservationPlan exacto con demandas agregadas para el scheduler F21, no una reserva paralela ni permiso de ejecución. La autoridad debe vincular inventario físico, manifiestos, digest del plan, prueba colectiva y calidad; el scheduler conserva admisión durable y disponibilidad real. No corta GGUF ni implementa collectives. Seis tests escritos. CI anterior bd45ede 162 tests por plataforma Linux/Windows.
+
+### Admisión durable hybrid/tensor
+
+Con sqlite-experiments, `Placement::durable_plan(boot)` prepara el digest de reserva que firma el host. `backend::Coordinator::admit_placement` consume Placement, verifica aprobación y scheduler receipt exactos y reautentica el plan de topología antes de entrar al mismo Ledger y journal durable. `admit` raw rechaza hybrid/tensor, sin ruta alternativa de reserva. No autoriza ejecución física ni sustituye prepare_launch. Dos nuevas pruebas SQLite de admisión, rollback, revocación y drift. Linux 92f33b4 pasó 168 tests; Windows pendiente al consultar.
