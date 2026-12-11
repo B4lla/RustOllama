@@ -69,6 +69,7 @@ pub struct Journal {
     owned: Option<[u8; 32]>,
 }
 impl Journal {
+    pub(super) fn root(&self) -> &Path { &self.root }
     pub fn open(root: &Path) -> Result<Self, Error> {
         if !root.is_absolute() || fs::canonicalize(root).map_err(|_| Error::Path)? != root ||
             !fs::symlink_metadata(root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }

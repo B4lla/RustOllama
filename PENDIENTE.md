@@ -410,3 +410,10 @@ F14 IPC: three more tests written for account/epoch grant binding, status expiry
 - Tres pruebas de sockets escritas, no ejecutadas; feature y build locked pendientes. Ver docs/evidence/f14-claude-linux-endpoint/closure.md.
 
 F14 worker recovery: privileged offline recovery path and fail-closed admission implemented; concrete native release/reconciliation and daemon owner still pending. Two mock tests written, not executed.
+
+### F14 perfiles — desarrollo
+- Catálogo offline versionado, alta/listado/baja de registro y selección exacta mediante Authority fresca, lease Journal transferido al dispatcher.
+- Pendiente autoridad real, UI/daemon, login nativo, provisión de directorios, ACL/durabilidad Windows y recuperación explícita de staging.
+
+### F14 perfiles — validación
+- Cuatro pruebas escritas, no ejecutadas; ver docs/evidence/f14-claude-profile-catalog/closure.md.

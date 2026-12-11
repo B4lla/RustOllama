@@ -97,6 +97,7 @@ impl Profile {
 
 /// Exact account-to-directory registry for one daemon incarnation.
 /// Overlapping directories are denied even for distinct accounts.
+#[derive(Clone)]
 pub struct Profiles { values: Vec<Profile> }
 impl Default for Profiles {
     fn default() -> Self { Self::new() }
@@ -105,6 +106,7 @@ impl Profiles {
     pub fn new() -> Self { Self { values: Vec::new() } }
     pub fn register(&mut self, profile: Profile) -> Result<(), Error> {
         profile.check()?;
+        if profile.account.provider.as_str() != "claude" { return Err(Error::Account); }
         if self.values.iter().any(|p| p.account == profile.account) { return Err(Error::Account); }
         if self.values.iter().any(|p| overlap(&p.home, &profile.home)) { return Err(Error::Overlap); }
         if self.values.len() >= MAX_PROFILES { return Err(Error::Limit); }
@@ -169,3 +171,6 @@ impl Prepared {
         Ok(())
     }
 }
+
+/// Offline metadata catalogue and explicit authorized account selection.
+pub mod catalog;

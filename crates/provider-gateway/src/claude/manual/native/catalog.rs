@@ -1,0 +1,257 @@
+//! Offline Claude profile metadata, serialized by the same journal lease as
+//! native sessions. Only trusted daemon/maintenance callers may use this.
+//! Paths and opaque account IDs are private metadata, not credentials.
+//! No login, deletion of native files, or authorization from saved metadata.
+use super::{Profile,Profiles,Prepared,Error as NativeError,MAX_PROFILES};
+use super::super::{EpochId,authorization::{self,Authority,Pin},config_review,
+    dispatch::{self,NativeDispatcher},host::Platform,journal::Journal};
+use ai_domain::OwnerId;
+use crate::{AccountId,AccountKey,ProviderId,Scope};
+use serde::{Deserialize,Serialize};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}};
+
+const NAME:&str="claude-profiles-v1.json";
+const STAGING:&str="claude-profiles-v1.pending";
+const MAX_BYTES:usize=1024*1024;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error { Busy,Identity,Missing,Corrupt,Path,Io,Uncertain,Clock,Native(NativeError),Authorization(authorization::Error) }
+impl From<NativeError> for Error{fn from(e:NativeError)->Self{Self::Native(e)}}
+impl From<authorization::Error> for Error{fn from(e:authorization::Error)->Self{Self::Authorization(e)}}
+
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record { account:String,home:PathBuf,config:PathBuf,temp:PathBuf }
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document { version:u16,owner:String,profiles:Vec<Record> }
+
+fn root_check(root:&Path)->Result<(),Error>{
+    if fs::canonicalize(root).map_err(|_|Error::Path)?!=root{return Err(Error::Path);}
+    let meta=fs::symlink_metadata(root).map_err(|_|Error::Path)?;
+    if !meta.is_dir(){return Err(Error::Path);}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode()&0o077!=0{return Err(Error::Path);}
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()&0x400!=0{return Err(Error::Path);}
+    }
+    Ok(())
+}
+fn checked_file(root:&Path,path:&Path)->Result<bool,Error>{
+    let meta=match fs::symlink_metadata(path){
+        Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),
+        Err(_)=>return Err(Error::Io),
+    };
+    if !meta.is_file()||meta.file_type().is_symlink(){return Err(Error::Path);}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        let parent=fs::metadata(root).map_err(|_|Error::Io)?;
+        if meta.mode()&0o077!=0||meta.nlink()!=1||meta.uid()!=parent.uid(){return Err(Error::Path);}
+    }
+    #[cfg(windows)]{
+        let _=root;
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()&0x400!=0{return Err(Error::Path);}
+    }
+    Ok(true)
+}
+fn available(journal:&Journal)->Result<(),Error>{
+    match journal.pending(){
+        Ok(false)=>Ok(()),Ok(true)=>Err(Error::Busy),Err(_)=>Err(Error::Uncertain),
+    }
+}
+/// Owns the cooperative reservation lease. A live dispatcher cannot open the
+/// same journal concurrently. Never open separate roots for the same daemon.
+/// OS ACLs and hostile same-user replacement are external security gates.
+pub struct Catalog{
+    journal:Journal,owner:OwnerId,profiles:Profiles,fault:bool,
+}
+impl Catalog{
+    pub fn open(journal:Journal,owner:OwnerId)->Result<Self,Error>{
+        available(&journal)?;
+        let root=journal.root();root_check(root)?;
+        if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
+        let mut profiles=Profiles::new();let path=root.join(NAME);
+        if checked_file(root,&path)?{
+            let mut raw=Vec::new();
+            File::open(&path).map_err(|_|Error::Io)?.take((MAX_BYTES+1) as u64)
+                .read_to_end(&mut raw).map_err(|_|Error::Io)?;
+            if raw.is_empty()||raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
+            let data:Document=serde_json::from_slice(&raw).map_err(|_|Error::Corrupt)?;
+            if data.version!=1||data.profiles.len()>MAX_PROFILES{return Err(Error::Corrupt);}
+            if data.owner!=owner.as_str(){return Err(Error::Identity);}
+            for item in data.profiles{
+                let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,
+                    account:AccountId::parse(&item.account).map_err(|_|Error::Corrupt)?};
+                profiles.register(Profile::new(key,&item.home,&item.config,&item.temp)?)?;
+            }
+        }
+        Ok(Self{journal,owner,profiles,fault:false})
+    }
+    fn ready(&self)->Result<(),Error>{
+        if self.fault{return Err(Error::Uncertain);}
+        available(&self.journal)?;
+        root_check(self.journal.root())?;
+        if checked_file(self.journal.root(),&self.journal.root().join(STAGING))?{return Err(Error::Uncertain);}
+        Ok(())
+    }
+    fn identity(&self,key:&AccountKey)->Result<(),Error>{
+        if key.owner!=self.owner||key.provider.as_str()!="claude"{return Err(Error::Identity);}
+        Ok(())
+    }
+    /// Account references only, without private paths or login assertions.
+    pub fn accounts(&self)->Result<Vec<AccountKey>,Error>{
+        self.ready()?;
+        Ok(self.profiles.values.iter().map(|p|p.account.clone()).collect())
+    }
+    pub fn register(&mut self,profile:Profile)->Result<(),Error>{
+        self.ready()?;self.identity(profile.account())?;
+        let mut next=self.profiles.clone();next.register(profile)?;
+        self.commit(next)
+    }
+    /// Forget only the RustOllama registration; the user's native files,
+    /// credentials and provider account remain untouched.
+    pub fn remove(&mut self,key:&AccountKey)->Result<(),Error>{
+        self.ready()?;self.identity(key)?;
+        let mut next=self.profiles.clone();
+        let index=next.values.iter().position(|p|&p.account==key).ok_or(Error::Missing)?;
+        next.values.remove(index);self.commit(next)
+    }
+    fn commit(&mut self,next:Profiles)->Result<(),Error>{
+        self.ready()?;
+        let document=Document{version:1,owner:self.owner.as_str().into(),
+            profiles:next.values.iter().map(|p|Record{account:p.account.account.as_str().into(),
+                home:p.home.clone(),config:p.config.clone(),temp:p.temp.clone()}).collect()};
+        let raw=serde_json::to_vec(&document).map_err(|_|Error::Corrupt)?;
+        if raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
+        let result=(||{
+            let root=self.journal.root();let path=root.join(NAME);let staged=root.join(STAGING);
+            checked_file(root,&path)?;
+            let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+            #[cfg(unix)]{
+                use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);
+            }
+            let mut file=opts.open(&staged).map_err(|_|Error::Io)?;
+            file.write_all(&raw).and_then(|()|file.sync_all()).map_err(|_|Error::Io)?;
+            drop(file);
+            root_check(root)?;
+            checked_file(root,&path)?;
+            if !checked_file(root,&staged)?{return Err(Error::Uncertain);}
+            fs::rename(&staged,&path).map_err(|_|Error::Io)?;
+            #[cfg(unix)]
+            File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Io)?;
+            // Windows directory durability and ACL validation are external.
+            Ok(())
+        })();
+        if let Err(e)=result{self.fault=true;return Err(e);}
+        self.profiles=next;Ok(())
+    }
+    /// Explicit exact selection from a fresh trusted native observation.
+    /// No account rotation, saved login state, API or extra-charge fallback.
+    /// The catalog consumes its lease into the selected dispatcher.
+    pub fn select<A:Authority>(self,key:&AccountKey,scope:&Scope,mut authority:A,
+        mut clock:impl FnMut()->Result<u64,Error>)->Result<Selection<A>,Error>{
+        self.ready()?;self.identity(key)?;
+        if scope.owner!=self.owner{return Err(Error::Identity);}
+        self.profiles.select(key)?;
+        let before=clock()?;
+        let observed=authority.current(key,scope)?;
+        let after=clock()?;
+        if after<before{return Err(Error::Clock);}
+        if &observed.verified.account.key!=key||&observed.verified.account.scope!=scope{return Err(Error::Identity);}
+        let pin=Pin::new(observed,after)?;
+        Prepared::verify(pin.verified(),&self.profiles,after)?;
+        let now=clock()?;
+        if now<after{return Err(Error::Clock);}
+        let live=authority.current(key,scope)?;
+        let final_now=clock()?;
+        if final_now<now{return Err(Error::Clock);}
+        pin.matches(&live,final_now)?;
+        self.ready()?;
+        Ok(Selection{journal:self.journal,profiles:self.profiles,pin,authority,now:final_now})
+    }
+}
+/// One selected account, the exact source and exclusive journal lease.
+/// Only construct the strict staged native dispatcher; no launch here.
+pub struct Selection<A:Authority>{journal:Journal,profiles:Profiles,pin:Pin,authority:A,now:u64}
+impl<A:Authority> Selection<A>{
+    pub fn account(&self)->&AccountKey{&self.pin.verified().account.key}
+    pub fn into_dispatcher<P:Platform>(self,platform:P,observer:Box<dyn config_review::Observer>,
+        epoch:EpochId)->Result<NativeDispatcher<P,A>,dispatch::Error>{
+        let now=platform.now_ms();
+        if now<self.now{return Err(dispatch::Error::Account(authorization::Error::Clock));}
+        NativeDispatcher::native(platform,self.profiles,observer,self.authority,self.pin,epoch,now,self.journal)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used,clippy::expect_used)]
+mod tests{
+    use super::*;
+    fn root()->tempfile::TempDir{
+        let d=tempfile::tempdir().unwrap();
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        d
+    }
+    fn owner()->OwnerId{OwnerId::parse("owner").unwrap()}
+    fn key(account:&str)->AccountKey{AccountKey{owner:owner(),provider:ProviderId::parse("claude").unwrap(),
+        account:AccountId::parse(account).unwrap()}}
+    fn profile(root:&Path,account:&str)->Profile{
+        let home=root.join(account);let config=home.join("config");let temp=home.join("temp");
+        fs::create_dir_all(&config).unwrap();fs::create_dir_all(&temp).unwrap();
+        Profile::new(key(account),&home,&config,&temp).unwrap()
+    }
+    #[test]
+    fn register_reopen_remove_without_deleting_native_files(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();c.register(profile(&root,"second")).unwrap();
+        assert_eq!(c.accounts().unwrap(),vec![key("first"),key("second")]);
+        assert!(Journal::open(&root).is_err());drop(c);
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.remove(&key("first")).unwrap();assert_eq!(c.remove(&key("first")),Err(Error::Missing));drop(c);
+        let c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        assert_eq!(c.accounts().unwrap(),vec![key("second")]);
+        assert!(root.join("first/config").is_dir());
+    }
+    #[test]
+    fn foreign_owner_and_duplicate_profiles_are_rejected(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        let p=profile(&root,"first");c.register(p.clone()).unwrap();
+        assert_eq!(c.register(p),Err(Error::Native(NativeError::Account)));
+        let mut foreign=key("first");foreign.owner=OwnerId::parse("foreign").unwrap();
+        assert_eq!(c.remove(&foreign),Err(Error::Identity));drop(c);
+        assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),foreign.owner),Err(Error::Identity)));
+    }
+    #[test]
+    fn leftover_staging_never_replaces_catalog(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();drop(c);
+        let before=fs::read(root.join(NAME)).unwrap();
+        let mut opts=OpenOptions::new();opts.create_new(true).write(true);
+        #[cfg(unix)]{
+            use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);
+        }
+        opts.open(root.join(STAGING)).unwrap().write_all(b"partial").unwrap();
+        assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),owner()),Err(Error::Uncertain)));
+        assert_eq!(fs::read(root.join(NAME)).unwrap(),before);
+    }
+    #[test]
+    fn malformed_catalog_is_not_replaced_with_empty(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut opts=OpenOptions::new();opts.create_new(true).write(true);
+        #[cfg(unix)]{
+            use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);
+        }
+        opts.open(root.join(NAME)).unwrap().write_all(b"{").unwrap();
+        assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),owner()),Err(Error::Corrupt)));
+        assert_eq!(fs::read(root.join(NAME)).unwrap(),b"{");
+    }
+}
