@@ -10,7 +10,8 @@ license.workspace = true
 default = []
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
 rpc-layer-trace = []
-rpc-transport = ["tokio/net"]
+rpc-transport = ["tokio/net", "dep:serde"]
+rpc-lab-runner = ["rpc-layer-trace", "rpc-transport", "dep:sha2"]
 rpc-mtls = ["rpc-transport", "dep:rustls", "dep:tokio-rustls", "dep:sha2"]
 
 [dependencies]

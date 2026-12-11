@@ -160,3 +160,20 @@ Sin SSH real, red física ni medición de throughput en esta extracción.
 ### F23: extracción de campaña de enlace
 
 Trasladados desde `0c0386c` el script de campaña, sus pruebas offline y la documentación; CI Linux ejecutará el contrato Python. El fixture de integración OpenSSH/CPU y el launcher que consume la herramienta siguen en #21. Sin ejecución de pruebas en esta extracción ni evidencia de LAN física.
+
+
+### F20: extracción de timings y SSE
+
+Se trasladan desde `0c0386c` el decodificador SSE, las medidas nativas prefill/decode, los límites del bucle de generación y los tests de streaming. CI pendiente, sin ejecución local.
+
+### F20: extracción del launcher RPC
+
+Runner worker/coordinador y comparación local/distribuida desde `0c0386c`, con trazas previas al prompt y cierre gestionado. Se promueve el proxy loopback de la PR #29 como dependencia mínima del runner, sin cambiar su contenido. `rpc-lab-runner` opt-in. No se ha compilado ni probado esta extracción.
+
+### F20: fixtures del runner extraído
+
+Se trasladan ambos fixtures de ejecución CPU/RPC nativa sobre un único host, la guía y el job reproducible de CI con revisión upstream fijada. No se han ejecutado durante la edición. No prueba dos máquinas físicas ni integración con el daemon.
+
+### F23: reconciliación de la base F20
+
+Se integra la rama F20 en la rama apilada F23 conservando ambos padres, dependencias TLS y el proxy compartido. Se combina `rpc-lab-runner` con `rpc-transport` y la dependencia serde requerida por el perfil. CI pendiente.
