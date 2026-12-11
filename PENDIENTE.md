@@ -486,3 +486,5 @@ F14: aprobación pendiente no bloqueante con intent exacto de un uso, polling f�
 F14: corrección de cierre local tras fallo latched, parcial de tecla cierra sin replay, flags correlacionados con etapa y cleanup de aprobación pendiente; tres funciones de regresión escritas sin ejecutar. Aún falta launcher/NativeUi real, Windows y validación general.
 
 F14: pidfd retenido para UI/daemon y proceso cgroup Linux, observación no bloqueante y retirada requiere salida directa observada; sin fallback PID. Falta lanzador atómico/delegación exclusiva y recuperación tras pérdida de handle. Sin pruebas/build.
+
+F14: renderizador VT con regiones scroll, edición línea/celda, cursor, autowrap y paleta 256/RGB aproximada; sin historial alternativo, respuestas ni clipboard. Falta compatibilidad Unicode/VT completa, Painter real y launch físico. Desarrollo sin pruebas/build.

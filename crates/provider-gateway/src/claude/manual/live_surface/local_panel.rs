@@ -53,6 +53,9 @@ impl Key{
 pub trait Painter{
     fn paint(&mut self,cells:&[Cell],rows:usize,cols:usize,cursor:(usize,usize))->Result<(),Error>;
     fn clear(&mut self)->Result<(),Error>;
+    /// Existing painters remain compatible; a native widget may hide the
+    /// cursor without inventing a sentinel coordinate or copying the grid.
+    fn cursor_visible(&mut self,_visible:bool)->Result<(),Error>{Ok(())}
 }
 /// Owns the sealed surface, screen and transport together. Neither the
 /// backing PTY nor mutable screen is returned to the UI.
@@ -110,7 +113,8 @@ impl<T:Transport,C:Clock> Panel<T,C>{
                 return Err(e);
             }
             let (cells,rows,cols)=self.surface.view.visible();
-            if painter.paint(cells,rows,cols,self.surface.view.cursor()).is_err(){
+            if painter.cursor_visible(self.surface.view.cursor_visible()).is_err()||
+                painter.paint(cells,rows,cols,self.surface.view.cursor()).is_err(){
                 let _=painter.clear();
                 return Err(self.surface.fail(Error::Renderer));
             }

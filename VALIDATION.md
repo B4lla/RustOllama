@@ -168,3 +168,5 @@ F14 deferred nonblocking approval routing implemented; no builds/tests executed 
 F14 terminal failure cleanup, coherent status flags and deferred-approval regression code added. No tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/terminal-failure-cleanup.md.
 
 F14 retained pidfd process observation implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/pidfd-custody.md.
+
+F14 bounded VT editing and cursor modes implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/vt-screen-editing.md.
