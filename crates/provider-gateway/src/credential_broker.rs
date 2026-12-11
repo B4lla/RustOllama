@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod maintenance;
 pub mod host;
 pub mod recovery;
+pub mod startup;
 pub mod supervised;
 pub mod local_process;
 pub mod remote_result;

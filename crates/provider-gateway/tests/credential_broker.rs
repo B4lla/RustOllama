@@ -775,6 +775,91 @@ mod durable_vault_tests {
     fn binding(store:&AnchorFixture,kind:c::anchor::Kind)->c::anchor::Binding {
         c::anchor::Binding::new(c::anchor::Key::new([90;32],scope("chat").owner,kind).unwrap(),Box::new(store.clone()))
     }
+    fn startup_config(p:&sqlx::SqlitePool,anchor:&AnchorFixture,path:&std::path::Path)
+        ->c::startup::Configuration {
+        c::startup::Configuration::new(p.clone(),scope("chat").owner,[90;32],
+            std::sync::Arc::new(anchor.clone()),c::startup::Lease::acquire(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_explicit_provision_reopen_and_lease_lifetime() {
+        use c::startup::{Lease,Started};
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("credential.lease");
+        std::fs::File::create(&path).unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(Lease::acquire(&path).is_err());
+        let Started::Suspended(mut service)=cfg.provision(&HostClock(1),true,||Ok(store.clone())).await.unwrap()
+            else {panic!("unexpected recovery");};
+        assert!(!service.available());assert!(Lease::acquire(&path).is_err());
+        service.set_available(2,true,true).await.unwrap();
+        let s=slot(&access());service.create(3,s.clone(),secret(),true).await.unwrap();
+        let previous=service.revisions();let shared=service.shared();let retained=shared.clone();drop(shared);
+        assert!(Lease::acquire(&path).is_err());drop(retained);
+        let cfg=startup_config(&p,&anchor,&path);
+        let Started::Suspended(mut service)=cfg.reopen(&HostClock(4),||Ok(store.clone())).await.unwrap()
+            else {panic!("unexpected recovery");};
+        assert!(!service.available());assert!(service.revisions().0>previous.0);
+        let inv=service.account_inventory(4,&s.account,0).await.unwrap();
+        assert_eq!(inv.slots.len(),1);assert!(!inv.available);
+        drop(service);assert!(Lease::acquire(&path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_missing_or_partial_external_state_without_opening_backend() {
+        use c::startup::Error;
+        let p=pool().await;let anchor=AnchorFixture::default();let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("credential.lease");std::fs::File::create(&path).unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(matches!(cfg.reopen(&HostClock(1),||->Result<Store,v::BackendError>{panic!("backend opened")}).await,Err(Error::Anchor)));
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(matches!(cfg.provision(&HostClock(1),false,||->Result<Store,v::BackendError>{panic!("backend opened")}).await,Err(Error::Invalid)));
+        let _vault=j::DurableVault::initialize(Store::default(),vault_journal(&p,&anchor),1).await.unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(matches!(cfg.provision(&HostClock(2),true,||->Result<Store,v::BackendError>{panic!("backend opened")}).await,Err(Error::Anchor)));
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(matches!(cfg.reopen(&HostClock(2),||->Result<Store,v::BackendError>{panic!("backend opened")}).await,Err(Error::Anchor)));
+    }
+
+    #[tokio::test]
+    async fn startup_returns_recovery_not_live_service_for_interrupted_dispatch() {
+        use c::startup::{Lease,Started};
+        let p=pool().await;let anchor=AnchorFixture::default();let store=Store::default();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("credential.lease");std::fs::File::create(&path).unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        let Started::Suspended(mut service)=cfg.provision(&HostClock(0),true,||Ok(store.clone())).await.unwrap()
+            else {panic!("unexpected recovery");};
+        service.set_available(1,true,true).await.unwrap();
+        let a=access();let l=live(&a);let s=slot(&a);service.create(1,s,secret(),true).await.unwrap();
+        let review=service.review(2,a.clone(),&l,ev("review"),20).await.unwrap();
+        let grant=service.issue(2,review,&l,[11;32],true,false).await.unwrap();
+        let _dispatch=service.redeem(3,grant,a.node,&l).await.unwrap();drop(service);
+        let cfg=startup_config(&p,&anchor,&path);
+        let Started::Recovery(session)=cfg.reopen(&HostClock(4),||Ok(store.clone())).await.unwrap()
+            else {panic!("recovery required");};
+        assert!(Lease::acquire(&path).is_err());
+        let plan=session.plan().await.unwrap();assert!(plan.effect.is_some());
+        let service=session.reconcile(5,approval(plan)).await.unwrap();
+        assert!(!service.available());assert!(Lease::acquire(&path).is_err());
+        drop(service);assert!(Lease::acquire(&path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn startup_tampered_vault_blocks_authority_epoch_advance() {
+        use c::startup::Started;
+        let p=pool().await;let anchor=AnchorFixture::default();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("credential.lease");std::fs::File::create(&path).unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        let Started::Suspended(service)=cfg.provision(&HostClock(0),true,||Ok(Store::default())).await.unwrap()
+            else {panic!("unexpected recovery");};
+        let rev=service.revisions().0;drop(service);
+        sqlx::query("UPDATE credential_registry SET revision=revision+1,snapshot=snapshot||' '").execute(&p).await.unwrap();
+        let cfg=startup_config(&p,&anchor,&path);
+        assert!(cfg.reopen(&HostClock(1),||Ok(Store::default())).await.is_err());
+        let actual:i64=sqlx::query_scalar("SELECT revision FROM credential_authority").fetch_one(&p).await.unwrap();
+        assert_eq!(actual,rev as i64);
+    }
+
     #[tokio::test]
     async fn anchored_journals_reopen_and_reject_modified_snapshot() {
         use c::{anchor::Kind,journal as authority};
