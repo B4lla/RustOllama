@@ -17,9 +17,13 @@ pub fn run(mut input: impl Read, mut output: impl Write) -> Result<(),Box<dyn st
     },Budget {window:4096,output_reserve:512,margin:128},Vec::new())?;
     let mut attached=false;
     let mut last_sequence=0;
-    for _ in 0..513 {
+    // Attach + up to 512 commands + a reserved final detach frame.
+    for slot in 0..514 {
         let Some(request)=browser::read_owned_request(&mut input)? else {return Ok(());};
         let op=browser::validate_request(&request)?;
+        if slot == 513 && op != Operation::Close {
+            return Err(io::Error::other("owned request limit reached").into());
+        }
         let mut close=false;
         let result=if !attached {
             if op!=Operation::Attach || request.session!="owned-session" {
