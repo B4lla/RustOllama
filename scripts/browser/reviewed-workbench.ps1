@@ -12,18 +12,18 @@ Import-Module (Join-Path $PSScriptRoot 'ReviewedWorkbench.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'LocalPreviewHost.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'IsolatedArtifact.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'BrowserProfile.psm1') -Force
-$profile = @{name='Sesión temporal';remote_ask=$true;active_artifact_ask=$true}
+$browserProfile = @{schema=2;name='Sesión temporal';remote_ask=$true;active_artifact_ask=$true;context_ask=$true;bookmarks=@()}
 if ([bool]$ProfileFile -ne [bool]$ProfileSha256) { throw 'Perfil y SHA-256 deben indicarse juntos.' }
-if ($ProfileFile) { $profile = Read-BrowserProfile -Path $ProfileFile -Sha256 $ProfileSha256 }
+if ($ProfileFile) { $browserProfile = Read-BrowserProfile -Path $ProfileFile -Sha256 $ProfileSha256 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $session = Start-ReviewedWorkbench -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Helper $Helper -HelperSha256 $HelperSha256 -Daemon $Daemon -DaemonSha256 $DaemonSha256
 $form = [Windows.Forms.Form]::new()
-$form.Text = 'RustOllama · Navegador revisado · ' + $profile.name
+$form.Text = 'RustOllama · Navegador revisado · ' + $browserProfile.name
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
-$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ContextReview=$session.ContextReview; ActiveStage=$null }
+$state = @{ View=$null; TabIds=@(); Updating=$false; Start=1; Total=0; Busy=$false; Origin=$null; Kind=''; Preview=$null; PreviewFault=$false; RemoteEnabled=$session.Online; ContextReview=$session.ContextReview; ActiveStage=$null; Bookmarks=@($browserProfile.bookmarks); ProfileDirty=$false }
 try {
     $layout = [Windows.Forms.TableLayoutPanel]::new()
     $layout.Dock = 'Fill'
@@ -76,6 +76,7 @@ try {
     $reset = New-Button $navigation 'Cerrar todo'
     $localhost = New-Button $navigation 'Localhost'
     $permissions = New-Button $navigation 'Permisos'
+    $profiles = New-Button $navigation 'Perfil y marcadores'
 
     $onlineBar = New-Bar 1
     $address = New-Input $onlineBar 350 'URL HTTPS completa' 2048
@@ -147,7 +148,7 @@ try {
         $contextItems.Enabled = $session.ContextReview -or $session.Owned
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
-        $activeArtifact.Enabled = $profile.active_artifact_ask -and $isPage -and $null -eq $state.ActiveStage -and
+        $activeArtifact.Enabled = $browserProfile.active_artifact_ask -and $isPage -and $null -eq $state.ActiveStage -and
             $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $activeCleanup.Enabled = $null -ne $state.ActiveStage
@@ -376,6 +377,107 @@ try {
         } finally { $dialog.Dispose() }
     }
     $localhost.Add_Click({ Run-Ui { Request-Loopback $false } })
+    # Bookmarks are references, not receipts or previously approved grants.
+    # No automatic reopening at launch or when reading a profile.
+    function Open-Bookmark($bookmark) {
+        if ($bookmark.kind -ceq 'local') {
+            $request = Review-Local $bookmark.target $bookmark.media
+            if ($null -ne $request) { $request.op='import_local'; Show-Tabs (Send-Command $request) }
+        } elseif ($bookmark.kind -ceq 'remote' -and $state.RemoteEnabled) {
+            Show-Tabs (Send-Command @{op='online_page';url=[string]$bookmark.target;media=[string]$bookmark.media})
+        } else { throw 'El perfil o transporte no permite abrir este marcador.' }
+    }
+    function Save-CurrentProfile($owner,[string]$name,[bool]$remote,[bool]$active,[bool]$context) {
+        $save = [Windows.Forms.SaveFileDialog]::new()
+        $save.Filter='Perfil JSON|*.json';$save.FileName='browser-profile.json'
+        $save.OverwritePrompt=$true
+        try {
+            if ($save.ShowDialog($owner) -ne 'OK') {return $false}
+            if ([IO.File]::Exists($save.FileName)) {throw 'Selecciona un archivo nuevo; no se sobrescriben revisiones.'}
+            $detail="Nombre: $name`r`nHTTPS Ask: $remote`r`nArtefactos Ask: $active`r`nContexto Ask: $context`r`nMarcadores: $($state.Bookmarks.Count)`r`n`r`nSe guardarán sólo preferencias y referencias visibles. Las referencias pueden revelar nombres de archivos o rutas web."
+            if ([Windows.Forms.MessageBox]::Show($owner,$detail,'Guardar perfil','YesNo','Question','Button2') -ne 'Yes') {return $false}
+            $saved=New-BrowserProfile -Path $save.FileName -Name $name -RemoteAsk:$remote -ActiveArtifactAsk:$active -ContextAsk:$context -Bookmarks $state.Bookmarks
+            $state.ProfileDirty=$false
+            $status.Text='Perfil guardado como nueva revisión.'
+            $result="Archivo: $($saved.Path)`r`nSHA-256: $($saved.Sha256)`r`n`r`nPara cargarlo al iniciar, indica -ProfileFile y -ProfileSha256. No concede permisos a esta sesión."
+            [void][Windows.Forms.MessageBox]::Show($owner,$result,'Perfil guardado','OK','Information')
+            return $true
+        } finally {$save.Dispose()}
+    }
+    $profiles.Add_Click({ Run-Ui {
+        $dialog=[Windows.Forms.Form]::new()
+        $dialog.Text='Perfil y marcadores'
+        $dialog.StartPosition='CenterParent';$dialog.Size=[Drawing.Size]::new(860,540)
+        $dialog.MinimumSize=[Drawing.Size]::new(640,420)
+        $dialogState=@{Open=$null}
+        try {
+            $top=[Windows.Forms.FlowLayoutPanel]::new()
+            $top.Dock='Top';$top.Height=82;$top.WrapContents=$true
+            $name=New-Input $top 210 'Nombre de perfil' 48
+            $name.Text=if ($browserProfile.name -eq 'Sesión temporal') {'Personal'} else {$browserProfile.name}
+            $askRemote=[Windows.Forms.CheckBox]::new();$askRemote.Text='HTTPS con revisión';$askRemote.AutoSize=$true
+            $askRemote.Checked=[bool]$browserProfile.remote_ask
+            $askActive=[Windows.Forms.CheckBox]::new();$askActive.Text='HTML/JS aislado';$askActive.AutoSize=$true
+            $askActive.Checked=[bool]$browserProfile.active_artifact_ask
+            $askContext=[Windows.Forms.CheckBox]::new();$askContext.Text='Contexto con revisión';$askContext.AutoSize=$true
+            $askContext.Checked=[bool]$browserProfile.context_ask
+            foreach ($option in @($askRemote,$askActive,$askContext)) {$top.Controls.Add($option)}
+            $list=[Windows.Forms.ListBox]::new();$list.Dock='Fill';$list.HorizontalScrollbar=$true
+            $list.AccessibleName='Marcadores revisados'
+            $bar=[Windows.Forms.FlowLayoutPanel]::new();$bar.Dock='Bottom';$bar.Height=46
+            $add=New-Button $bar 'Guardar referencia actual'
+            $remove=New-Button $bar 'Quitar marcador'
+            $open=New-Button $bar 'Abrir con revisión'
+            $save=New-Button $bar 'Guardar nuevo perfil'
+            $done=New-Button $bar 'Cerrar';$done.DialogResult='Cancel';$dialog.CancelButton=$done
+            $dialog.Controls.Add($list);$dialog.Controls.Add($top);$dialog.Controls.Add($bar)
+            $refresh={
+                $list.Items.Clear()
+                foreach ($bookmark in $state.Bookmarks) {[void]$list.Items.Add(("{0} · {1} · {2}" -f $bookmark.kind,$bookmark.target,$bookmark.media))}
+                $add.Enabled=$state.Bookmarks.Count -lt 32 -and $state.Kind -ceq 'imported_page_review' -and $null -ne $state.Origin -and
+                    $state.Origin['type'] -in @('imported_local_source','imported_remote_receipt')
+                $remove.Enabled=$false;$open.Enabled=$false
+            }
+            $list.Add_SelectedIndexChanged({
+                $remove.Enabled=$list.SelectedIndex -ge 0
+                $open.Enabled=$list.SelectedIndex -ge 0 -and ($state.Bookmarks[$list.SelectedIndex].kind -ceq 'local' -or $state.RemoteEnabled)
+            })
+            $add.Add_Click({
+                try {
+                    $bookmark=if ($state.Origin['type'] -ceq 'imported_local_source') {
+                        New-BrowserBookmark -Kind local -Target ([string]$state.Origin['path']) -Media ([string]$state.Origin['render_kind'])
+                    } elseif ($state.Origin['type'] -ceq 'imported_remote_receipt') {
+                        New-BrowserBookmark -Kind remote -Target ([string]$state.Origin['url']) -Media ([string]$state.Origin['media'])
+                    } else {throw 'La fuente actual no es apta para marcador.'}
+                    if ($state.Bookmarks.Count -ge 32 -or @($state.Bookmarks | Where-Object {
+                        $_.kind -ceq $bookmark.kind -and $_.target -ceq $bookmark.target -and $_.media -ceq $bookmark.media
+                    }).Count -gt 0) {throw 'Marcador duplicado o límite alcanzado.'}
+                    if ([Windows.Forms.MessageBox]::Show($dialog,"Guardar esta referencia localmente? `r`n$($bookmark.target)",'Marcador','YesNo','Question','Button2') -ne 'Yes') {return}
+                    $state.Bookmarks+= $bookmark;$state.ProfileDirty=$true
+                    & $refresh
+                } catch {[void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'Marcador rechazado','OK','Warning')}
+            })
+            $remove.Add_Click({
+                $index=$list.SelectedIndex
+                if ($index -lt 0) {return}
+                $state.Bookmarks=@(for ($i=0;$i -lt $state.Bookmarks.Count;$i++) {if ($i -ne $index) {$state.Bookmarks[$i]}})
+                $state.ProfileDirty=$true;& $refresh
+            })
+            $open.Add_Click({
+                if ($list.SelectedIndex -lt 0) {return}
+                $dialogState.Open=$state.Bookmarks[$list.SelectedIndex]
+                $dialog.DialogResult='OK';$dialog.Close()
+            })
+            $save.Add_Click({
+                try {
+                    [void](Save-CurrentProfile $dialog $name.Text $askRemote.Checked $askActive.Checked $askContext.Checked)
+                } catch {[void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'Perfil no guardado','OK','Warning')}
+            })
+            & $refresh
+            [void]$dialog.ShowDialog($form)
+            if ($null -ne $dialogState.Open) {Open-Bookmark $dialogState.Open}
+        } finally {$dialog.Dispose()}
+    } })
     $permissions.Add_Click({ Run-Ui {
         $access = Send-Command @{op='access_state'}
         $detail = "HTTPS remoto: $($access['remote']) (DNS y GET con aprobación independiente).`r`n" +
@@ -415,7 +517,7 @@ try {
         $state.Preview = Start-LocalPreviewHost -Path $Helper -Sha256 $HelperSha256 -Frame $frame -Visual
     } })
     $activeArtifact.Add_Click({ Run-Ui {
-        if (-not $profile.active_artifact_ask) { throw 'El perfil deniega la vista activa.' }
+        if (-not $browserProfile.active_artifact_ask) { throw 'El perfil deniega la vista activa.' }
         if ($null -ne $state.ActiveStage) { throw 'Cierra primero el sandbox previo.' }
         $frame = Send-Command @{op='static_frame'}
         $entry = [string]$frame['path']
@@ -435,7 +537,7 @@ try {
         $status.Text = "Sandbox solicitado. Cierra la VM antes de liberar la copia: $location"
     } })
     $activeBundle.Add_Click({ Run-Ui {
-        if (-not $profile.active_artifact_ask -or $null -ne $state.ActiveStage -or
+        if (-not $browserProfile.active_artifact_ask -or $null -ne $state.ActiveStage -or
             $state.Origin['type'] -cne 'imported_local_source') { throw 'Vista activa no disponible.' }
         $frame = Send-Command @{op='static_frame'}
         $entry = [string]$frame['path']
@@ -601,10 +703,15 @@ try {
             $status.Text='Extracto copiado. No se ha enviado al modelo.'
         }
     } })
-    if (-not $profile.remote_ask -and $session.Online) {
+    if (-not $browserProfile.remote_ask -and $session.Online) {
         $access = Send-Command @{op='disable_remote'}
         $state.RemoteEnabled = $access['remote'] -ceq 'ask'
         if ($state.RemoteEnabled) { throw 'No se aplicó la restricción del perfil.' }
+    }
+    if (-not $browserProfile.context_ask -and $state.ContextReview) {
+        $access=Send-Command @{op='disable_context'}
+        if ($access['context'] -cne 'denied') {throw 'No se aplicó la restricción de contexto.'}
+        $state.ContextReview=$false
     }
     Show-Tabs (Send-Command @{op='tabs'})
     if ($null -ne $InitialLoopback) {
@@ -628,6 +735,9 @@ try {
     })
     $form.Add_FormClosing({
         param($sender,$eventArgs)
+        if ($state.ProfileDirty -and [Windows.Forms.MessageBox]::Show($form,'Hay cambios de marcadores sin guardar. ¿Cerrar igualmente?','Perfil no guardado','YesNo','Warning','Button2') -ne 'Yes') {
+            $eventArgs.Cancel=$true;return
+        }
         if ($null -ne $state.ActiveStage) {
             $answer = [Windows.Forms.MessageBox]::Show($form,
                 ("Hay una copia de sandbox pendiente. No se borrará automáticamente.`r`n" + $state.ActiveStage.Directory + "`r`nCerrar el workbench igualmente?"),

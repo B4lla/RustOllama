@@ -85,7 +85,7 @@ function ConvertFrom-BrowserProfileBytes([byte[]]$Bytes) {
             $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             foreach ($row in $rows.EnumerateArray()) {
                 Assert-ProfileFields $row @('kind','target','media')
-                $bookmark=New-BrowserBookmark -Kind $row.GetProperty('kind').GetString() -Target $row.GetProperty('target').GetString() -Media $row.GetProperty('media').GetString()
+                $bookmark=New-BrowserBookmark -Kind ($row.GetProperty('kind').GetString()) -Target ($row.GetProperty('target').GetString()) -Media ($row.GetProperty('media').GetString())
                 $key=$bookmark.kind+'|'+$bookmark.target+'|'+$bookmark.media
                 if (-not $seen.Add($key)) { throw 'Marcador duplicado.' }
                 $result.bookmarks += $bookmark
