@@ -1,3 +1,6 @@
 //! Trusted in-process host composition; no public IPC endpoint.
 #[cfg(feature = "credential-result-host")]
 pub mod credential_transport;
+
+#[cfg(all(feature = "rpc-transport-host", target_os = "linux"))]
+pub mod inference_transport;

@@ -9,7 +9,11 @@ license.workspace = true
 [features]
 credential-result-host = ["ai-ipc/credential-result-tls", "dep:ai-node-agent", "dep:ai-provider-gateway", "dep:sha2"]
 
+rpc-transport-host = ["dep:ai-node-agent", "ai-node-agent/rpc-tls-custody", "dep:ai-runtime-llamacpp"]
+rpc-transport-linux = ["rpc-transport-host", "ai-node-agent/rpc-tls-custody-linux"]
+
 [dependencies]
+ai-runtime-llamacpp = { path = "../../crates/runtime-llamacpp", optional = true, features = ["rpc-mtls", "rpc-journal"] }
 ai-node-agent = { path = "../node-agent", optional = true }
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
 sha2 = { workspace = true, optional = true }

@@ -101,6 +101,11 @@ impl TransportHost {
         })
     }
 
+    /// Exact local tracking lookup, not a release or admission receipt.
+    pub fn tracks(&self, participant: Participant) -> bool {
+        self.tracked.values().any(|entry| entry.participant == participant)
+    }
+
     pub fn status(&self) -> Result<Status, Error> {
         Ok(Status {
             tracked: self.tracked.len(),

@@ -480,3 +480,7 @@ Una prueba de namespace/límites escrita, no ejecución ni roundtrip OS. Depende
 ### F23 — ciclo durable de custodia
 
 Tres pruebas escritas: transiciones y reinicio, bloqueo de borrado por intento pendiente y readback exacto. No ejecutadas; falta prueba OS, compilación y lockfile. No se afirma atomicidad entre OS y journal.
+
+### F23 — composición daemon Linux
+
+Dos pruebas de contrato escritas para run ausente y conjunto vacío de stops. No ejecutadas; falta prueba integrada del supervisor remoto y autenticación/dispatch OS. Dependencia interna opcional y entrada local de Cargo.lock; resolución general pendiente.

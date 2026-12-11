@@ -207,3 +207,7 @@ Namespace de claves específico, backends OS Linux/Windows y consumidor de revis
 ### F23 — ciclo durable de custodia
 
 Estados persistentes de clave, admisión Ready obligatoria, retiro y borrado con confirmación de ausencia, reconciliación de fallos sin reintento. Ledger Unix; tres pruebas escritas, no validación OS ni daemon.
+
+### F23 — composición daemon Linux opt-in
+
+Recovery y DaemonTransport enlazan ledger, control, journals y monitor; sólo Stop durante recuperación, ausencia autenticada externa y cierre sellado. No entrypoint activo ni efectos remotos incorporados. Dos pruebas escritas; CI pendiente.

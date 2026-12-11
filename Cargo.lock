@@ -86,8 +86,12 @@ version = "0.0.51"
 dependencies = [
  "ai-domain",
  "ai-ipc",
+ "ai-node-agent",
  "ai-persistence",
+ "ai-provider-gateway",
+ "ai-runtime-llamacpp",
  "fs2",
+ "sha2",
  "tempfile",
  "tokio",
 ]

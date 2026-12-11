@@ -1,0 +1,326 @@
+//! Linux principal-local F23/F20 lifecycle composition. No public IPC,
+//! implicit startup, pairing authentication, remote process or listener.
+//! Caller owns authenticated control, OS isolation and the stop adapter.
+use ai_node_agent::{
+    control::Coordinator,
+    transport::{self, TransportHost},
+    transport_monitor::{self, Clock, LinuxCollector},
+};
+use ai_runtime_llamacpp::{
+    rpc_journal::{self, DispatchUnconfirmed, Event, Journal},
+    rpc_relay::{Budget, Report},
+    rpc_route_ledger::{self, Ledger},
+    rpc_supervisor::{Absence, Intent, NodeState, Participant, Phase, RunId, View},
+};
+use std::{path::{Path, PathBuf}, time::Duration};
+use tokio::sync::oneshot;
+
+const MAX_RUNS: usize = 128;
+
+#[derive(Debug)]
+pub enum Error {
+    Config,
+    Binding,
+    Recovery,
+    StartForbidden,
+    Dispatch,
+    Ledger(rpc_route_ledger::Error),
+    Journal(rpc_journal::Error),
+    Host(transport::Error),
+    Monitor(transport_monitor::Error),
+}
+
+/// Only Stop reaches this adapter. Acknowledgement is not proof of absence.
+pub trait StopAdapter {
+    fn dispatch_stop(&mut self, intent: Intent) -> Result<(), DispatchUnconfirmed>;
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StopProgress {
+    pub requested: usize,
+    pub unconfirmed: usize,
+}
+
+fn journal_index(journals: &[Journal], run: RunId) -> Result<usize, Error> {
+    let mut found = None;
+    for (index, journal) in journals.iter().enumerate() {
+        if journal.view().map_err(Error::Journal)?.id == run && found.replace(index).is_some() {
+            return Err(Error::Binding);
+        }
+    }
+    found.ok_or(Error::Binding)
+}
+
+fn exact_node(view: &View, participant: Participant) -> bool {
+    view.nodes.iter().any(|node| node.participant == participant)
+}
+
+fn stop_batch(
+    journal: &mut Journal,
+    now: u64,
+    adapter: &mut impl StopAdapter,
+) -> Result<StopProgress, Error> {
+    let view = journal.view().map_err(Error::Journal)?;
+    match view.phase {
+        Phase::Terminal => return Ok(StopProgress::default()),
+        Phase::Stopping => {}
+        _ => return Err(Error::StartForbidden),
+    }
+    let batch = journal.poll(now).map_err(Error::Journal)?;
+    if batch.intents.iter().any(|intent| !matches!(intent, Intent::Stop { .. })) {
+        return Err(Error::StartForbidden);
+    }
+    let mut progress = StopProgress::default();
+    for intent in batch.intents {
+        progress.requested += 1;
+        if adapter.dispatch_stop(intent).is_err() {
+            progress.unconfirmed += 1;
+        }
+    }
+    Ok(progress)
+}
+
+fn drive_stops(
+    journals: &mut [Journal],
+    now: u64,
+    adapter: &mut impl StopAdapter,
+) -> Result<StopProgress, Error> {
+    let mut progress = StopProgress::default();
+    let mut failure = None;
+    for journal in journals {
+        let result = (|| {
+            if journal.view().map_err(Error::Journal)?.phase != Phase::Stopping {
+                return Ok(StopProgress::default());
+            }
+            stop_batch(journal, now, adapter)
+        })();
+        match result {
+            Ok(p) => {
+                progress.requested += p.requested;
+                progress.unconfirmed += p.unconfirmed;
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(progress),
+    }
+}
+
+/// Recovery retains exclusive leases and never exposes admission. Journals
+/// are explicitly supplied by the authenticated host.
+pub struct Recovery {
+    ledger: Ledger,
+    journals: Vec<Journal>,
+    clock_floor: u64,
+}
+
+impl Recovery {
+    pub fn open(ledger_dir: &Path, run_dirs: &[PathBuf], now: u64) -> Result<Self, Error> {
+        if run_dirs.len() > MAX_RUNS {
+            return Err(Error::Config);
+        }
+        let ledger = Ledger::recover(ledger_dir).map_err(Error::Ledger)?;
+        let mut journals: Vec<Journal> = Vec::new();
+        let mut clock_floor = now;
+        for path in run_dirs {
+            let journal = Journal::recover(path, now).map_err(Error::Journal)?;
+            let view = journal.view().map_err(Error::Journal)?;
+            if !matches!(view.phase, Phase::Stopping | Phase::Terminal) {
+                return Err(Error::StartForbidden);
+            }
+            for existing in &journals {
+                if existing.view().map_err(Error::Journal)?.id == view.id {
+                    return Err(Error::Binding);
+                }
+            }
+            clock_floor = clock_floor.max(view.now);
+            journals.push(journal);
+        }
+        for participant in ledger.pending_cleanup().map_err(Error::Ledger)? {
+            let index = journal_index(&journals, participant.fence.run)?;
+            if !exact_node(&journals[index].view().map_err(Error::Journal)?, participant) {
+                return Err(Error::Binding);
+            }
+        }
+        Ok(Self { ledger, journals, clock_floor })
+    }
+
+    pub fn clock_floor(&self) -> u64 {
+        self.clock_floor
+    }
+
+    pub fn pending(&self) -> Result<Vec<Participant>, Error> {
+        self.ledger.pending_cleanup().map_err(Error::Ledger)
+    }
+
+    pub fn step(&mut self, now: u64, adapter: &mut impl StopAdapter) -> Result<StopProgress, Error> {
+        if now < self.clock_floor {
+            return Err(Error::Recovery);
+        }
+        self.clock_floor = now;
+        for journal in &self.journals {
+            self.ledger.reconcile_journal(journal).map_err(Error::Ledger)?;
+        }
+        drive_stops(&mut self.journals, now, adapter)
+    }
+
+    /// Caller must authenticate this exact positive receipt externally.
+    pub fn absent(&mut self, absence: Absence, now: u64) -> Result<(), Error> {
+        if now < self.clock_floor {
+            return Err(Error::Recovery);
+        }
+        self.clock_floor = now;
+        let index = journal_index(&self.journals, absence.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.event(Event::Absent(absence), now).map_err(Error::Journal)?;
+        self.ledger.reconcile_journal(journal).map_err(Error::Ledger)?;
+        Ok(())
+    }
+
+    pub fn ready(&self) -> Result<bool, Error> {
+        if !self.pending()?.is_empty() {
+            return Ok(false);
+        }
+        for journal in &self.journals {
+            if journal.view().map_err(Error::Journal)?.phase != Phase::Terminal {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Caller independently fences prior F19 epochs and authenticates the
+    /// new control owner. No recovery method issues a Start.
+    pub fn finish(mut self, buffers: Budget, mut control: Coordinator) -> Result<DaemonTransport, Error> {
+        if !self.ready()? {
+            return Err(Error::Recovery);
+        }
+        control.tick(self.clock_floor).map_err(|e| Error::Host(transport::Error::Control(e)))?;
+        self.ledger.enable_after_recovery().map_err(Error::Ledger)?;
+        let host = TransportHost::new(self.ledger, buffers).map_err(Error::Host)?;
+        Ok(DaemonTransport { host, control, journals: self.journals })
+    }
+}
+
+/// Only trusted local orchestration may use parts().
+pub struct DaemonTransport {
+    host: TransportHost,
+    control: Coordinator,
+    journals: Vec<Journal>,
+}
+
+impl DaemonTransport {
+    pub fn new(host: TransportHost, control: Coordinator) -> Self {
+        Self { host, control, journals: Vec::new() }
+    }
+
+    pub fn parts(&mut self) -> (&mut TransportHost, &mut Coordinator) {
+        (&mut self.host, &mut self.control)
+    }
+
+    pub fn add_journal(&mut self, journal: Journal) -> Result<(), Error> {
+        if self.journals.len() >= MAX_RUNS {
+            return Err(Error::Config);
+        }
+        let view = journal.view().map_err(Error::Journal)?;
+        for existing in &self.journals {
+            if existing.view().map_err(Error::Journal)?.id == view.id {
+                return Err(Error::Binding);
+            }
+        }
+        self.journals.push(journal);
+        Ok(())
+    }
+
+    pub fn observe_relay(&mut self, report: &Report, now: u64) -> Result<(), Error> {
+        let index = journal_index(&self.journals, report.fence.run)?;
+        self.host.observe_relay(&mut self.journals[index], report, now).map_err(Error::Host)
+    }
+
+    /// Persist authenticated absence first, then reconcile the exact local
+    /// tracked participant. If the grant is active the receipt may be
+    /// presented again after it drops; no release is inferred.
+    pub fn absent(&mut self, absence: Absence, now: u64) -> Result<(), Error> {
+        let index = journal_index(&self.journals, absence.fence.run)?;
+        let journal = &mut self.journals[index];
+        journal.event(Event::Absent(absence), now).map_err(Error::Journal)?;
+        let view = journal.view().map_err(Error::Journal)?;
+        let participant = view.nodes.iter().find(|node| {
+            node.state == NodeState::Absent && node.absence == Some(absence)
+        }).ok_or(Error::Binding)?.participant;
+        if self.host.tracks(participant) {
+            self.host.reconcile(&mut self.control, journal, absence).map_err(Error::Host)?;
+        }
+        Ok(())
+    }
+
+    /// Explicit foreground monitoring; no Start dispatch or admission retry.
+    /// Callback must be a trusted, bounded adapter. Retain the journals if
+    /// any stop is unconfirmed. Shutdown does not prove remote absence.
+    pub async fn monitor(
+        &mut self,
+        collector: &LinuxCollector,
+        clock: &Clock,
+        period: Duration,
+        max_age_ms: u64,
+        shutdown: oneshot::Receiver<()>,
+        adapter: &mut impl StopAdapter,
+    ) -> Result<(), Error> {
+        let journals = &mut self.journals;
+        let result = transport_monitor::run(
+            &mut self.host, &mut self.control, collector, clock, period, max_age_ms,
+            shutdown,
+            |host, _, now| {
+                for journal in journals.iter_mut() {
+                    host.propagate_stops(journal, now).map_err(transport_monitor::Error::Host)?;
+                }
+                drive_stops(journals, now, adapter).map_err(|_| transport_monitor::Error::Dispatch)?;
+                Ok(())
+            },
+        ).await;
+        // Seal even if configuration was invalid before entering the loop.
+        let sealed = self.host.request_shutdown(&mut self.control);
+        let drained = clock.now().map_err(Error::Monitor).and_then(|now| {
+            for journal in &mut self.journals {
+                let phase = journal.view().map_err(Error::Journal)?.phase;
+                if !matches!(phase, Phase::Stopping | Phase::Terminal) {
+                    journal.event(Event::Cancel, now).map_err(Error::Journal)?;
+                }
+            }
+            drive_stops(&mut self.journals, now, adapter)
+        });
+        result.map_err(Error::Monitor)?;
+        sealed.map_err(Error::Host)?;
+        let progress = drained?;
+        if progress.unconfirmed != 0 {
+            return Err(Error::Dispatch);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_run_is_not_inferred_from_empty_journal_set() {
+        assert!(matches!(
+            journal_index(&[], RunId { incarnation: 1, job: 1 }),
+            Err(Error::Binding)
+        ));
+    }
+    #[test]
+    fn empty_stop_set_has_no_dispatch_or_release() {
+        struct NoDispatch;
+        impl StopAdapter for NoDispatch {
+            fn dispatch_stop(&mut self, _: Intent) -> Result<(), DispatchUnconfirmed> {
+                panic!("unexpected dispatch")
+            }
+        }
+        let mut adapter = NoDispatch;
+        let result = drive_stops(&mut [], 1, &mut adapter);
+        assert!(matches!(result, Ok(StopProgress { requested: 0, unconfirmed: 0 })));
+    }
+}
