@@ -98,3 +98,5 @@ F14 daemon-worker session control written; seven additional tests not run. No IP
 F14 versioned Claude-specific IPC payload adapter written; seven mock tests not executed. No authenticated listener or daemon registration. See docs/evidence/f14-claude-ipc-wire/closure.md.
 
 F14 IPC: three more tests written for account/epoch grant binding, status expiry and cross-worker rejection; ten total in this phase, not executed.
+
+F14 framed local worker ownership: six mock transport tests written, not executed. No OS listener, daemon registration, real authority or CLI. See docs/evidence/f14-claude-framed-worker/closure.md.

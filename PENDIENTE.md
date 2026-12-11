@@ -394,3 +394,10 @@ F14: replay acotado del dispatcher, revocación durante creación suspendida y c
 - [ ] Siete pruebas escritas, no ejecutadas; validar transporte local y ciclo de vida real.
 
 F14 IPC: three more tests written for account/epoch grant binding, status expiry and cross-worker rejection; ten total in this phase, not executed.
+
+### F14 worker con framing — desarrollo
+- Worker propietario de conexión, framing acotado y limpieza/poll independientes implementados como contrato genérico.
+- Pendiente listener OS autenticado, broker humano concreto, registro/scheduling daemon, terminal nativa y ruta real Claude; no exponer a modelos ni diagnóstico one-shot.
+
+### F14 worker con framing — validación
+- Seis pruebas mock escritas, no ejecutadas; falta build locked y validación física. Ver docs/evidence/f14-claude-framed-worker/closure.md.

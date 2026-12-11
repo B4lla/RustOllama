@@ -227,3 +227,6 @@ impl Connection{
         self.close_failed=result.is_err();result
     }
 }
+
+/// Nonblocking framed connection owner; OS listener and authority remain external.
+pub mod worker;

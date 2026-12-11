@@ -1,0 +1,171 @@
+//! Owns one unbuffered, nonblocking local byte stream and its wire session.
+//! The caller must supply a kernel-authenticated peer, trusted human authority
+//! and periodic scheduling even after disconnect. Same-UID is not human consent.
+//! No listener, provider launch, background thread, remote route or replay.
+use super::{Authority,Connection,Error as WireError,MAX_FRAME};
+use super::super::{Control,Principal};
+use super::super::super::Host;
+use ai_domain::EvidenceId;
+use std::io::{self,Read,Write};
+
+const MAX_CONNECTIONS:usize=256;
+const FRAME_TIMEOUT_MS:u64=5_000;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error { Busy,Closed,Denied,Limit,Clock,Frame,Transport,Timeout,Uncertain,Wire(WireError) }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Progress { Idle,Pending,ReplyDelivered,Disconnected }
+struct Peer<S>{
+    stream:S,connection:Connection,header:[u8;4],header_len:usize,
+    body:[u8;MAX_FRAME],body_len:usize,expected:usize,
+    output:Vec<u8>,sent:usize,deadline:Option<u64>,
+}
+impl<S:Read+Write> Peer<S>{
+    fn new(stream:S,connection:Connection)->Self{
+        Self{stream,connection,header:[0;4],header_len:0,body:[0;MAX_FRAME],
+            body_len:0,expected:0,output:Vec::new(),sent:0,deadline:None}
+    }
+    fn pending(e:&io::Error)->bool{
+        matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)
+    }
+    fn start_deadline(&mut self,now:u64)->Result<(),Error>{
+        if self.deadline.is_none(){self.deadline=Some(now.checked_add(FRAME_TIMEOUT_MS).ok_or(Error::Clock)?);}
+        Ok(())
+    }
+    fn step<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,now:u64)
+        ->Result<Progress,Error>{
+        if self.deadline.is_some_and(|end|now>=end){return Err(Error::Timeout);}
+        if !self.output.is_empty(){
+            match self.stream.write(&self.output[self.sent..]){
+                Ok(0)=>return Err(Error::Transport),
+                Ok(n) if n<=self.output.len()-self.sent=>self.sent+=n,
+                Ok(_)=>return Err(Error::Transport),
+                Err(e) if Self::pending(&e)=>return Ok(Progress::Pending),
+                Err(_)=>return Err(Error::Transport),
+            }
+            if self.sent==self.output.len(){
+                self.output.clear();self.sent=0;self.deadline=None;
+                return Ok(Progress::ReplyDelivered);
+            }
+            return Ok(Progress::Pending);
+        }
+        if self.header_len<4{
+            match self.stream.read(&mut self.header[self.header_len..]){
+                Ok(0) if self.header_len==0=>return Ok(Progress::Disconnected),
+                Ok(0)=>return Err(Error::Frame),
+                Ok(n) if n<=4-self.header_len=>self.header_len+=n,
+                Ok(_)=>return Err(Error::Transport),
+                Err(e) if Self::pending(&e)=>return Ok(Progress::Pending),
+                Err(_)=>return Err(Error::Transport),
+            }
+            self.start_deadline(now)?;
+            if self.header_len==4{
+                self.expected=u32::from_be_bytes(self.header) as usize;
+                if self.expected==0||self.expected>MAX_FRAME{return Err(Error::Frame);}
+            }
+            return Ok(Progress::Pending);
+        }
+        match self.stream.read(&mut self.body[self.body_len..self.expected]){
+            Ok(0)=>return Err(Error::Frame),
+            Ok(n) if n<=self.expected-self.body_len=>self.body_len+=n,
+            Ok(_)=>return Err(Error::Transport),
+            Err(e) if Self::pending(&e)=>return Ok(Progress::Pending),
+            Err(_)=>return Err(Error::Transport),
+        }
+        if self.body_len==self.expected{
+            let reply=self.connection.handle(control,authority,&self.body[..self.expected])
+                .map_err(Error::Wire)?;
+            // No pipelining or request retry. Retain at most one bounded
+            // metadata reply until the unbuffered stream accepts all bytes.
+            self.output.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+            self.output.extend_from_slice(&reply);
+            self.body[..self.body_len].fill(0);
+            self.header_len=0;self.body_len=0;self.expected=0;
+            // Keep the original frame deadline, including approval time.
+        }
+        Ok(Progress::Pending)
+    }
+}
+/// Dedicated worker. The event loop must call tick regularly; streams must
+/// not block, buffer writes or be swapped under a connected principal.
+/// Authority and Host effects must also be bounded by the integrating daemon.
+pub struct Worker<H:Host,A:Authority,S:Read+Write>{
+    control:Control<H>,authority:A,peer:Option<Peer<S>>,seen:Vec<EvidenceId>,
+    shutdown:bool,
+}
+impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
+    pub fn new(control:Control<H>,authority:A)->Self{
+        Self{control,authority,peer:None,seen:Vec::new(),shutdown:false}
+    }
+    pub fn connected(&self)->bool{self.peer.is_some()}
+    /// Release is not inferred from a closed socket or from stop acceptance.
+    pub fn quiescent(&self)->bool{
+        self.peer.is_none()&&self.control.session.is_none()&&self.control.dispatcher.can_reselect()
+    }
+    fn time(&mut self)->Result<u64,Error>{
+        match self.authority.now_ms(){
+            Ok(n) if n>=self.control.last_now=>Ok(n),
+            _=>{
+                self.control.fault=true;
+                let _=self.close();
+                let _=self.control.disconnect_internal(self.control.last_now);
+                Err(Error::Clock)
+            }
+        }
+    }
+    /// Principal is minted by the trusted transport, never parsed from bytes.
+    /// A connection identity may not be recycled within this worker epoch.
+    pub fn attach(&mut self,stream:S,principal:Principal)->Result<(),Error>{
+        if self.shutdown||self.control.fault{return Err(Error::Closed);}
+        if self.peer.is_some()||self.control.session.is_some(){return Err(Error::Busy);}
+        if self.seen.len()>=MAX_CONNECTIONS{return Err(Error::Limit);}
+        if self.seen.contains(&principal.connection){return Err(Error::Denied);}
+        self.control.principal(&principal).map_err(|_|Error::Denied)?;
+        self.authority.authenticate_local_human(&principal).map_err(|_|Error::Denied)?;
+        let now=self.time()?;
+        self.seen.push(principal.connection.clone());
+        let mut connection=Connection::new(principal,now);
+        connection.bound_epoch=Some(self.control.epoch.clone());
+        self.peer=Some(Peer::new(stream,connection));
+        Ok(())
+    }
+    /// Drop the physical transport before cleanup; no resynchronization.
+    pub fn close(&mut self)->Result<(),Error>{
+        let Some(peer)=self.peer.take() else{return Ok(());};
+        let Peer{stream,mut connection,..}=peer;
+        drop(stream);
+        connection.disconnect(&mut self.control).map_err(|_|Error::Uncertain)
+    }
+    /// Irreversible admission shutdown; keep ticking until quiescent or
+    /// report unresolved recovery to the daemon. Never silently adopt.
+    pub fn shutdown(&mut self)->Result<(),Error>{
+        self.shutdown=true;self.close()
+    }
+    pub fn tick(&mut self)->Result<Progress,Error>{
+        let now=self.time()?;
+        // Revoke on authentication loss even when no requests arrive.
+        let denied=self.peer.as_ref().is_some_and(|p|
+            self.authority.authenticate_local_human(&p.connection.principal).is_err());
+        if denied{
+            let cleanup=self.close();
+            let poll=self.control.poll(now);
+            cleanup?;
+            poll.map_err(|_|Error::Uncertain)?;
+            return Err(Error::Denied);
+        }
+        // Physical observation and expiry progress independently of I/O.
+        if self.control.poll(now).is_err(){
+            self.close()?;
+            return Err(Error::Uncertain);
+        }
+        let Some(peer)=self.peer.as_mut() else{return Ok(Progress::Idle);};
+        let step=peer.step(&mut self.control,&mut self.authority,now);
+        match step{
+            Ok(Progress::Disconnected)=>{self.close()?;Ok(Progress::Disconnected)},
+            Ok(p)=>Ok(p),
+            Err(e)=>{self.close()?;Err(e)},
+        }
+    }
+}
+impl<H:Host,A:Authority,S:Read+Write> Drop for Worker<H,A,S>{
+    fn drop(&mut self){let _=self.close();}
+}

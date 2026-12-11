@@ -408,4 +408,112 @@ mod ipc_wire{
         // Original worker still owns its preview and must be cleaned up by
         // its original transport owner, never through the new worker.
     }
+
+    mod worker_transport{
+        use super::*;
+        use std::{collections::VecDeque,io::{self,Read,Write}};
+        use w::worker::{Worker,Error,Progress};
+        #[derive(Default)]
+        struct Io { input:VecDeque<u8>,output:Vec<u8>,eof:bool,fail_write:bool,stall_write:bool }
+        #[derive(Clone)]
+        struct Stream(Rc<RefCell<Io>>);
+        impl Read for Stream{
+            fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+                let mut s=self.0.borrow_mut();
+                if let Some(b)=s.input.pop_front(){out[0]=b;Ok(1)}
+                else if s.eof{Ok(0)}else{Err(io::ErrorKind::WouldBlock.into())}
+            }
+        }
+        impl Write for Stream{
+            fn write(&mut self,input:&[u8])->io::Result<usize>{
+                let mut s=self.0.borrow_mut();
+                if s.fail_write{return Err(io::ErrorKind::BrokenPipe.into());}
+                if s.stall_write{return Err(io::ErrorKind::WouldBlock.into());}
+                s.output.push(input[0]);Ok(1)
+            }
+            fn flush(&mut self)->io::Result<()>{Ok(())}
+        }
+        type W=Worker<AuthorizedHost<Mock,Source>,Auth,Stream>;
+        fn principal(id:&str)->Principal{Principal{owner:account().verified.account.key.owner,connection:ev(id)}}
+        fn fixture()->(tempfile::TempDir,W,Rc<Cell<u64>>,Rc<RefCell<State>>,Rc<RefCell<Io>>){
+            let (d,c,_,a,state)=setup_wire();let now=a.now.clone();
+            let io=Rc::new(RefCell::new(Io::default()));
+            let mut worker=Worker::new(c,a);
+            worker.attach(Stream(io.clone()),principal("transport")).unwrap();
+            (d,worker,now,state,io)
+        }
+        fn send(io:&Rc<RefCell<Io>>,seq:u64,action:serde_json::Value){
+            let body=message(seq,action);let mut s=io.borrow_mut();
+            s.input.extend((body.len() as u32).to_be_bytes());s.input.extend(body);
+        }
+        fn reply(worker:&mut W,io:&Rc<RefCell<Io>>)->serde_json::Value{
+            for _ in 0..8192{
+                if worker.tick().unwrap()==Progress::ReplyDelivered{
+                    let bytes=std::mem::take(&mut io.borrow_mut().output);
+                    let size=u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+                    assert_eq!(size,bytes.len()-4);
+                    return serde_json::from_slice(&bytes[4..]).unwrap();
+                }
+            }
+            panic!("fixture did not deliver response");
+        }
+        #[test]
+        fn fragmented_io_and_eof_withdraw_review(){
+            let (_d,mut worker,now,state,io)=fixture();now.set(2);
+            send(&io,1,serde_json::json!({"op":"open"}));
+            assert_eq!(reply(&mut worker,&io)["snapshot"]["stage"],"review");
+            io.borrow_mut().eof=true;
+            assert_eq!(worker.tick().unwrap(),Progress::Disconnected);
+            assert!(worker.quiescent());assert_eq!(state.borrow().prepare,0);
+            assert_eq!(worker.attach(Stream(io.clone()),principal("transport")),Err(Error::Denied));
+        }
+        #[test]
+        fn oversized_header_closes_before_body(){
+            let (_d,mut worker,_,state,io)=fixture();
+            io.borrow_mut().input.extend(((w::MAX_FRAME+1) as u32).to_be_bytes());
+            io.borrow_mut().input.push_back(42);
+            for _ in 0..3{worker.tick().unwrap();}
+            assert_eq!(worker.tick(),Err(Error::Frame));
+            assert_eq!(io.borrow().input.len(),1);assert!(!worker.connected());
+            assert_eq!(state.borrow().prepare,0);
+        }
+        #[test]
+        fn partial_frame_deadline_does_not_reset(){
+            let (_d,mut worker,now,_,io)=fixture();
+            io.borrow_mut().input.push_back(0);worker.tick().unwrap();
+            now.set(5000);io.borrow_mut().input.push_back(0);worker.tick().unwrap();
+            now.set(5001);assert_eq!(worker.tick(),Err(Error::Timeout));
+            assert!(!worker.connected());
+        }
+        #[test]
+        fn failed_confirm_reply_stops_and_keeps_polling(){
+            let (_d,mut worker,now,state,io)=fixture();now.set(2);
+            send(&io,1,serde_json::json!({"op":"open"}));
+            let key=reply(&mut worker,&io)["snapshot"]["session"].clone();
+            now.set(3);send(&io,2,serde_json::json!({"op":"confirm","session":key}));
+            io.borrow_mut().fail_write=true;
+            for _ in 0..4096{
+                match worker.tick(){Err(Error::Transport)=>break,Ok(_)=>{},other=>panic!("{other:?}")}
+            }
+            assert!(!worker.connected());assert!(!worker.quiescent());
+            assert_eq!(state.borrow().stop,1);assert_eq!(state.borrow().resume,0);
+            assert_eq!(worker.tick().unwrap(),Progress::Idle);
+        }
+        #[test]
+        fn shutdown_closes_and_disallows_reconnect(){
+            let (_d,mut worker,now,state,io)=fixture();now.set(2);
+            send(&io,1,serde_json::json!({"op":"open"}));reply(&mut worker,&io);
+            worker.shutdown().unwrap();assert!(worker.quiescent());
+            assert_eq!(worker.attach(Stream(io.clone()),principal("another")),Err(Error::Closed));
+            assert_eq!(worker.tick().unwrap(),Progress::Idle);assert_eq!(state.borrow().prepare,0);
+        }
+        #[test]
+        fn rollback_closes_and_latches_admission(){
+            let (_d,mut worker,now,_,io)=fixture();now.set(2);
+            send(&io,1,serde_json::json!({"op":"open"}));reply(&mut worker,&io);
+            now.set(1);assert_eq!(worker.tick(),Err(Error::Clock));
+            assert!(!worker.connected());
+            assert_eq!(worker.attach(Stream(io.clone()),principal("another")),Err(Error::Closed));
+        }
+    }
 }
