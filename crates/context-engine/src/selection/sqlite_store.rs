@@ -24,11 +24,11 @@ pub struct SqliteStore<'a> {
 fn integer(value: u64) -> Result<i64,Error> {
     i64::try_from(value).map_err(|_| Error::Overflow)
 }
-fn scope_key(scope: &Scope) -> [&str;4] {
+pub(super) fn scope_key(scope: &Scope) -> [&str;4] {
     [scope.owner.as_str(),scope.workspace.as_str(),
         scope.project.as_ref().map_or("",|p| p.as_str()),scope.conversation.as_str()]
 }
-fn worker() -> Result<(),Error> {
+pub(super) fn worker() -> Result<(),Error> {
     if Handle::try_current().is_ok() { Err(Error::Busy) } else { Ok(()) }
 }
 fn record(row: SqliteRow, scope: &Scope) -> Result<Record,Error> {

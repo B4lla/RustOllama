@@ -17,6 +17,8 @@ pub mod configuration;
 pub mod llama_codec;
 #[cfg(feature = "sqlite-store")]
 pub mod sqlite_store;
+#[cfg(feature = "sqlite-store")]
+pub mod content_store;
 
 const MAX_DEPS:usize=32;
 const MAX_CHANGES:usize=256;

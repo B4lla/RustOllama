@@ -33,3 +33,16 @@ CREATE TABLE context_compaction_policy_v1 (
     document BLOB NOT NULL CHECK (length(document) BETWEEN 1 AND 262144),
     PRIMARY KEY (owner, workspace)
 ) STRICT;
+
+-- Scoped CAS of authenticated ciphertext. Keys live outside SQLite.
+CREATE TABLE context_content_v1 (
+    owner TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    project TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    plain_bytes INTEGER NOT NULL CHECK (plain_bytes BETWEEN 1 AND 8388608),
+    sealed_bytes INTEGER NOT NULL CHECK (sealed_bytes BETWEEN 1 AND 16777216),
+    sealed BLOB NOT NULL CHECK (length(sealed) = sealed_bytes),
+    PRIMARY KEY (owner, workspace, project, conversation, digest)
+) STRICT;
