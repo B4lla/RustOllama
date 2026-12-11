@@ -2837,3 +2837,121 @@ async fn native_client_observes_only_a_confirmed_cancel_of_its_exact_worker() ->
     assert!(status["task"]["reported_tokens"].is_null());
     Ok(())
 }
+
+#[test]
+fn bound_conversation_can_create_change_and_remove_subagent_profiles() -> TestResult {
+    let instance = directory()?;
+    let profiles = directory()?;
+    let binary = env!("CARGO_BIN_EXE_ai-daemon");
+    let instance_command = |verb: &str, args: &[&str]| {
+        Command::new(binary)
+            .arg(verb)
+            .arg(instance.path())
+            .args(args)
+            .output()
+    };
+    let change = |chat: &str, args: &[&str], body: Option<&str>| {
+        let mut cmd = Command::new(binary);
+        cmd.arg("subagents")
+            .arg(instance.path())
+            .arg(chat)
+            .arg(profiles.path())
+            .args(args)
+            .stdin(if body.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        if let Some(body) = body {
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("no stdin"))?
+                .write_all(body.as_bytes())?;
+        }
+        child.wait_with_output()
+    };
+
+    good(instance_command("init", &[])?)?;
+    assert!(!change("chat", &["init"], None)?.status.success());
+    assert_eq!(fs::read_dir(profiles.path())?.count(), 0);
+    for (verb, args) in [
+        ("bind-local-owner", vec!["owner"]),
+        ("lab-create-workspace", vec!["workspace"]),
+        ("lab-create-project", vec!["project", "workspace"]),
+        ("lab-create-chat", vec!["chat"]),
+        ("lab-create-chat", vec!["other"]),
+    ] {
+        good(instance_command(verb, &args)?)?;
+    }
+    assert!(!change("chat", &["init"], None)?.status.success());
+    good(instance_command("lab-bind-project", &["chat", "project"])?)?;
+    good(instance_command("lab-bind-project", &["other", "project"])?)?;
+    let initialized: Value = serde_json::from_str(&good(change("chat", &["init"], None)?)?)?;
+    assert_eq!(initialized["revision"], 0);
+    assert!(!change("chat", &["init"], None)?.status.success());
+    assert!(!change("other", &["list"], None)?.status.success());
+
+    let saved: Value =
+        serde_json::from_str(&good(change("chat", &["create", "0"], Some(PROFILE))?)?)?;
+    assert_eq!(saved["revision"], 1);
+    let list = || -> Result<Value, Box<dyn Error>> {
+        Ok(serde_json::from_str(&good(change(
+            "chat",
+            &["list"],
+            None,
+        )?)?)?)
+    };
+    assert_eq!(list()?["profiles"][0]["role"], "reviewer");
+    assert!(
+        !change("other", &["update", "1"], Some(EDIT))?
+            .status
+            .success()
+    );
+    assert!(
+        !change("chat", &["update", "0"], Some(EDIT))?
+            .status
+            .success()
+    );
+    let unsafe_profile = EDIT.replace("search", "write");
+    assert!(
+        !change("chat", &["update", "1"], Some(&unsafe_profile))?
+            .status
+            .success()
+    );
+    assert_eq!(list()?["revision"], 1);
+
+    good(change("chat", &["update", "1"], Some(EDIT))?)?;
+    let edited = list()?;
+    assert_eq!(edited["revision"], 2);
+    assert_eq!(edited["profiles"][0], serde_json::from_str::<Value>(EDIT)?);
+    let catalog_bytes = fs::read(profiles.path().join(DATA))?;
+    assert!(!profiles.path().join("dispatch-intents.v1.json").exists());
+    assert!(!profiles.path().join("delegation-history.v1.json").exists());
+    assert!(
+        !change("chat", &["remove", "2", "reader"], None)?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(profiles.path().join(DATA))?, catalog_bytes);
+    good(change(
+        "chat",
+        &["remove", "2", "reader", "--confirm"],
+        None,
+    )?)?;
+    assert_eq!(list()?, serde_json::json!({"revision":3,"profiles":[]}));
+
+    good(instance_command("lab-delete-chat", &["chat", "--confirm"])?)?;
+    assert!(!change("chat", &["list"], None)?.status.success());
+    assert!(
+        !change("chat", &["create", "3"], Some(PROFILE))?
+            .status
+            .success()
+    );
+    assert!(!change("other", &["list"], None)?.status.success());
+    assert!(!profiles.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}

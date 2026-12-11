@@ -25,6 +25,7 @@ use std::{
 };
 
 mod process;
+pub mod profiles;
 mod status;
 use process::{Observation, ProcessPair};
 
@@ -768,15 +769,11 @@ fn revision(raw: &OsStr) -> Result<u64, Error> {
 }
 
 enum Change {
-    Init,
-    Show,
+    Profiles(profiles::ProfileChange),
     History,
     Recovery,
     Status(status::Query),
     ReconcileReboot(String),
-    Create(u64, AgentProfile),
-    Update(u64, AgentProfile),
-    Remove(u64, String),
 }
 
 pub fn run(args: &[OsString]) -> Result<bool, Error> {
@@ -803,8 +800,10 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
     // Read a manual change before taking the lease. A stalled stdin won't
     // hold the catalog unavailable.
     let change = match (action.to_str(), input) {
-        (Some("init"), []) => Change::Init,
-        (Some("show"), []) => Change::Show,
+        (Some("show"), []) => Change::Profiles(profiles::ProfileChange::List),
+        (Some("init" | "create" | "update" | "remove"), _) => Change::Profiles(
+            profiles::ProfileChange::parse(action, input, io::stdin().lock())?,
+        ),
         (Some("history"), []) => Change::History,
         (Some("recovery"), []) => Change::Recovery,
         (Some("status"), []) => Change::Status(status::Query::Index(None)),
@@ -835,50 +834,30 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
             }
             Change::ReconcileReboot(code.into())
         }
-        (Some("create" | "update"), [expected]) => {
-            let expected = revision(expected)?;
-            let bytes = bounded_read(io::stdin().lock(), PROFILE_LIMIT)?;
-            let profile: AgentProfile =
-                serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-            if action == "create" {
-                Change::Create(expected, profile)
-            } else {
-                Change::Update(expected, profile)
-            }
-        }
-        (Some("remove"), [expected, id, flag]) if flag == "--confirm" => Change::Remove(
-            revision(expected)?,
-            id.to_str().ok_or(Error::Invalid)?.into(),
-        ),
         _ => return Err(Error::Invalid),
     };
 
-    let uid = kernel_uid();
-    let _lease = lock(dir, uid)?;
-    if matches!(change, Change::Init) {
-        if exists_private(&dir.join(HISTORY), uid)? || exists_private(&dir.join(INTENTS), uid)? {
-            return Err(Error::HistoryConflict);
-        }
-        let catalog = AgentCatalog::new(scope.clone(), ceiling())?;
-        save(dir, uid, &catalog, &scope, true)?;
-        println!("revision=0");
-        return Ok(true);
-    }
-    let mut catalog = load(dir, uid, &scope)?;
-    let result = match change {
-        Change::Show => {
-            let (revision, profiles) = catalog.list(&scope)?;
+    if let Change::Profiles(change) = change {
+        let result = change.apply(dir, &scope)?;
+        if result.profiles.is_some() {
             println!(
                 "{}",
-                serde_json::json!({ "revision": revision, "profiles": profiles })
+                serde_json::to_string(&result).map_err(|_| Error::Invalid)?
             );
-            return Ok(true);
+        } else {
+            println!("revision={}", result.revision);
         }
+        return Ok(true);
+    }
+    let uid = kernel_uid();
+    let _lease = lock(dir, uid)?;
+    load(dir, uid, &scope)?;
+    match change {
         Change::History => {
             let history = read_history(dir, uid, &scope)?;
             let runs = history.map(|stored| stored.runs).unwrap_or_default();
             println!("{}", serde_json::json!({ "runs": runs }));
-            return Ok(true);
+            Ok(true)
         }
         Change::Recovery => {
             let view = recovery_view(dir, uid, &scope)?;
@@ -886,23 +865,17 @@ pub fn run(args: &[OsString]) -> Result<bool, Error> {
                 "{}",
                 serde_json::to_string(&view).map_err(|_| Error::Invalid)?
             );
-            return Ok(true);
+            Ok(true)
         }
         Change::Status(query) => {
             status::print(dir, uid, &scope, query)?;
-            return Ok(true);
+            Ok(true)
         }
         Change::ReconcileReboot(challenge) => {
             reconcile_reboot(dir, uid, &scope, &challenge)?;
             println!("operator_attested_exit");
-            return Ok(true);
+            Ok(true)
         }
-        Change::Create(expected, profile) => catalog.create(&scope, expected, profile)?,
-        Change::Update(expected, profile) => catalog.update(&scope, expected, profile)?,
-        Change::Remove(expected, id) => catalog.remove(&scope, expected, &id)?,
-        Change::Init => return Err(Error::Invalid),
-    };
-    save(dir, uid, &catalog, &scope, false)?;
-    println!("revision={result}");
-    Ok(true)
+        Change::Profiles(_) => Err(Error::Invalid),
+    }
 }

@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Gestión local de perfiles por conversación
+
+Linux, Rust 1.85.1: 52 pruebas de núcleo, 29 del daemon y diez opt-in con llama.cpp y GGUF sintético. Procesos separados hicieron alta, cambio de rol y baja por la CLI contra SQLite y el catálogo privados. Se rechazaron otra conversación, una edición obsoleta, una herramienta fuera del límite y operaciones tras borrar el chat. No se crearon intenciones de ejecución. Build con lockfile, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-local-profile-management.md). Sin acreditar UI, Windows, backup integrado ni selección desde el inventario real.
+
 ## PR-12 — Cancelación confirmada desde el host local
 
 Linux, Rust 1.85.1: 52 pruebas de núcleo, 28 del daemon y diez opt-in con llama.cpp y GGUF sintético. Se rechazó cancelar sin confirmación, con otra cuenta, con otro handle o después del cierre. Una petición retirada no detuvo el worker; la petición correcta esperó a que saliera y la CLI de sólo lectura recibió el cierre. La prueba con el catálogo bloqueado distinguió salida confirmada de recibo no guardado. Build con lockfile, compilación del bridge con avisos como error, formato de los Rust modificados y Clippy estricto correctos. [Comandos y límites](docs/adr/f15-host-cancel-control.md). Sin integrar al cliente gráfico, al daemon de producto o a plataformas remotas.

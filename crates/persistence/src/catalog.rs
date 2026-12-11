@@ -1,6 +1,6 @@
 //! Offline owner-scoped catalog. No filesystem or runtime authority.
 use crate::{Instance, Result, StoreError};
-use ai_domain::{ConversationId, ProjectId, SessionId, WorkspaceId};
+use ai_domain::{ConversationId, OwnerId, ProjectId, SessionId, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRecord {
@@ -160,6 +160,26 @@ impl Instance {
                 .await?;
         row.map(reference).transpose()
     }
+    /// Resolve scope from the bound OS principal and a live conversation,
+    /// not from owner, project or workspace claims supplied by a caller.
+    pub async fn live_subagent_scope(
+        &self,
+        uid: u32,
+        chat: &ConversationId,
+    ) -> Result<Option<(OwnerId, ProjectRef)>> {
+        let row: Option<(String, String, String)> =
+            sqlx::query_as(include_str!("../queries/live_subagent_scope.sql"))
+                .bind(i64::from(uid))
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(owner, workspace, project)| {
+            let owner = OwnerId::parse(&owner).map_err(|_| StoreError::Integrity)?;
+            Ok((owner, reference((workspace, project))?))
+        })
+        .transpose()
+    }
+
     pub async fn session_project(
         &self,
         uid: u32,
