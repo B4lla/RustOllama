@@ -86,3 +86,10 @@ routes, overhead y policy. Devuelve un candidato local/distribuido,
 capas, pools y tiempos estimados, marcado authority=none y execution_enabled=false.
 El reloj y las observaciones son de fixture, no evidencia de disponibilidad
 real; el resultado no admite reservas ni ejecuta procesos. No modifica perfiles.
+
+`lab-rpc-recovery-queue <dir>` inspecciona hasta 256 directorios canónicos
+de intentos cerrados al escritor. Devuelve fases pendientes y número de
+participantes sin liberación; un journal ocupado, inválido o renombrado
+produce error en vez de indicar que la cola está libre. El indicador
+admission_blocked es diagnóstico: todavía no está conectado al scheduler.
+No se recupera, ejecuta, libera ni elimina un intento desde este comando.

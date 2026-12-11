@@ -3,6 +3,7 @@
 use ai_runtime_llamacpp::{
     distributed::{Backend, DeviceReceipt, LayerRange, Limits, LinkReceipt, Placement, Workload},
     placement_profile::{Mode, Profile},
+    placement_search::{Budget, DeviceCost, LayerCost, Policy as SearchPolicy},
     rpc_journal::Journal,
     rpc_supervisor::{DataGrant, Fence, Participant, Policy, RunId, Spec},
 };
@@ -213,5 +214,143 @@ fn journal_status_is_read_only_and_refuses_live_or_mismatched_run() -> io::Resul
     assert_eq!(fs::read(run.join("rpc-journal.json"))?, record);
     fs::rename(&run, runs.join("1-43"))?;
     assert!(!status("43")?.status.success());
+    Ok(())
+}
+
+
+fn invoke_json(root: &Path, args: &[&str], data: &serde_json::Value) -> io::Result<Output> {
+    let mut child = command(root, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?
+        .write_all(&serde_json::to_vec(data).map_err(io::Error::other)?)?;
+    child.wait_with_output()
+}
+
+#[test]
+fn catalogue_and_preview_use_saved_profile_without_authority() -> io::Result<()> {
+    let dir = init()?;
+    let root = dir.path();
+    bind(root)?;
+    let list = || command(root, &["lab-list-rpc-profiles"]).output();
+    assert_eq!(list()?.stdout, b"[]\n");
+    let profile = Profile {
+        version: 1,
+        workload: workload(),
+        coordinator: 1,
+        allowed_devices: vec![1],
+        mode: Mode::LocalOnly,
+    };
+    assert!(put(root, "z", &profile)?.status.success());
+    assert!(put(root, "a", &profile)?.status.success());
+    assert_eq!(list()?.stdout, b"[\"a\",\"z\"]\n");
+    let device = DeviceCost {
+        id: 1,
+        node: 1,
+        backend: Backend::Cpu,
+        pool: 1,
+        workload: workload(),
+        build_evidence: [5; 32],
+        calibration: [6; 32],
+        observed_at: 100,
+        fixed_bytes: 10,
+        layers: vec![
+            LayerCost {
+                weights: 20,
+                kv: 5,
+                scratch: 5,
+                predicted_prefill_us: 2,
+                predicted_decode_us: 4,
+            };
+            4
+        ],
+    };
+    let budget = Budget {
+        pool: 1,
+        node: 1,
+        available_bytes: 130,
+        evidence: [7; 32],
+        observed_at: 100,
+    };
+    let policy = SearchPolicy {
+        coordinator: 1,
+        now: 100,
+        max_age: 10,
+        max_devices: 1,
+        max_nodes: 1,
+        evaluation_budget: 10,
+        top_k: 1,
+    };
+    let mut snapshot = serde_json::json!({
+        "workload": workload(),
+        "devices": [device],
+        "budgets": [budget],
+        "routes": [],
+        "overhead": [],
+        "policy": policy,
+    });
+    let args = ["lab-preview-rpc-profile", "a"];
+    let result = invoke_json(root, &args, &snapshot)?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let preview: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(preview["authority"], "none");
+    assert_eq!(preview["execution_enabled"], false);
+    assert_eq!(preview["kind"], "local");
+    assert_eq!(preview["candidate"]["pools"], serde_json::json!([[1, 130]]));
+    snapshot["budgets"][0]["available_bytes"] = serde_json::json!(129);
+    assert!(!invoke_json(root, &args, &snapshot)?.status.success());
+    snapshot["budgets"][0]["available_bytes"] = serde_json::json!(130);
+    snapshot["policy"]["evaluation_budget"] = serde_json::json!(100_001);
+    assert!(!invoke_json(root, &args, &snapshot)?.status.success());
+    assert_eq!(
+        Profile::load(&root.join("rpc-profiles/a.json")).unwrap(),
+        profile
+    );
+    assert!(!root.join("rpc-runs").exists());
+    symlink(
+        root.join("rpc-profiles/a.json"),
+        root.join("rpc-profiles/link.json"),
+    )?;
+    assert!(!list()?.status.success());
+    Ok(())
+}
+
+#[test]
+fn recovery_queue_reports_unreleased_runs_and_fails_on_uncertainty() -> io::Result<()> {
+    let dir = init()?;
+    let root = dir.path();
+    bind(root)?;
+    let queue = || command(root, &["lab-rpc-recovery-queue"]).output();
+    let empty: serde_json::Value =
+        serde_json::from_slice(&queue()?.stdout).map_err(io::Error::other)?;
+    assert_eq!(empty["admission_blocked"], false);
+    let runs = root.join("rpc-runs");
+    private_directory(&runs)?;
+    let run = runs.join("1-42");
+    private_directory(&run)?;
+    let journal = Journal::begin(&run, spec(), 10).unwrap();
+    assert!(!queue()?.status.success());
+    drop(journal);
+    let before = fs::read(run.join("rpc-journal.json"))?;
+    let result = queue()?;
+    assert!(result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).map_err(io::Error::other)?;
+    assert_eq!(report["admission_blocked"], true);
+    assert_eq!(report["entries"][0]["pending_release"], 2);
+    assert_eq!(report["entries"][0]["job"], 42);
+    assert_eq!(fs::read(run.join("rpc-journal.json"))?, before);
+    fs::rename(&run, runs.join("1-43"))?;
+    assert!(!queue()?.status.success());
     Ok(())
 }

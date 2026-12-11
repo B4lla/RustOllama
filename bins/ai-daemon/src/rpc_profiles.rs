@@ -4,8 +4,9 @@ use ai_persistence::Instance;
 use ai_runtime_llamacpp::{
     placement_profile::{MAX_PROFILE_BYTES, Profile},
     rpc_journal,
-    rpc_supervisor::{NodeState, RunId},
+    rpc_supervisor::{NodeState, Phase, RunId},
 };
+use serde::Serialize;
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder},
@@ -117,9 +118,7 @@ fn list_profiles(root: &Path, uid: u32) -> io::Result<()> {
             return Err(invalid());
         }
         let path = entry.path();
-        if path.extension().and_then(|v| v.to_str()) != Some("json")
-            || !regular_profile(&path, uid)?
-        {
+        if path.extension().and_then(|v| v.to_str()) != Some("json") || !regular_profile(&path, uid)? {
             return Err(invalid());
         }
         let raw = path.file_stem().ok_or_else(invalid)?.to_os_string();
@@ -159,6 +158,92 @@ fn journal_status(root: &Path, incarnation: &OsString, job: &OsString) -> io::Re
     Ok(())
 }
 
+const MAX_RUN_ENTRIES: usize = 256;
+
+#[derive(Serialize)]
+struct RecoveryEntry {
+    incarnation: u64,
+    job: u64,
+    revision: u64,
+    phase: String,
+    pending_release: usize,
+}
+
+#[derive(Serialize)]
+struct RecoveryQueue {
+    read_only: bool,
+    admission_blocked: bool,
+    entries: Vec<RecoveryEntry>,
+}
+
+fn run_id(component: &OsString) -> io::Result<RunId> {
+    let value = component.to_str().ok_or_else(invalid)?;
+    let (a, b) = value.split_once('-').ok_or_else(invalid)?;
+    let incarnation: u64 = a.parse().map_err(|_| invalid())?;
+    let job: u64 = b.parse().map_err(|_| invalid())?;
+    if incarnation == 0 || job == 0 || format!("{incarnation}-{job}") != value {
+        return Err(invalid());
+    }
+    Ok(RunId { incarnation, job })
+}
+
+fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
+    let mut queue = RecoveryQueue {
+        read_only: true,
+        admission_blocked: false,
+        entries: Vec::new(),
+    };
+    match fs::symlink_metadata(root.join("rpc-runs")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(queue),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let folder = private_subdir(root, "rpc-runs", false)?;
+    for (index, entry) in fs::read_dir(&folder)?.enumerate() {
+        if index >= MAX_RUN_ENTRIES {
+            return Err(invalid());
+        }
+        let entry = entry?;
+        let id = run_id(&entry.file_name())?;
+        let component = format!("{}-{}", id.incarnation, id.job);
+        let path = private_subdir(&folder, &component, false)?;
+        let (revision, view) = rpc_journal::inspect(&path)
+            .map_err(|_| io::Error::other("RPC recovery inventory unavailable or busy"))?;
+        if view.id != id {
+            return Err(invalid());
+        }
+        let pending_release = view
+            .nodes
+            .iter()
+            .filter(|node| node.state != NodeState::Absent)
+            .count();
+        if view.phase == Phase::Terminal && pending_release == 0 {
+            continue;
+        }
+        queue.entries.push(RecoveryEntry {
+            incarnation: id.incarnation,
+            job: id.job,
+            revision,
+            phase: format!("{:?}", view.phase),
+            pending_release,
+        });
+    }
+    queue
+        .entries
+        .sort_by_key(|entry| (entry.incarnation, entry.job));
+    queue.admission_blocked = !queue.entries.is_empty();
+    Ok(queue)
+}
+
+fn print_recovery_queue(root: &Path) -> io::Result<()> {
+    let queue = recovery_queue(root)?;
+    println!(
+        "{}",
+        serde_json::to_string(&queue).map_err(|_| invalid())?
+    );
+    Ok(())
+}
+
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     let [cmd, root, rest @ ..] = args else {
         return Ok(false);
@@ -168,7 +253,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
     };
     match (command, rest) {
         ("lab-set-rpc-profile" | "lab-get-rpc-profile" | "lab-preview-rpc-profile", [_]) => {}
-        ("lab-list-rpc-profiles", []) => {}
+        ("lab-list-rpc-profiles" | "lab-rpc-recovery-queue", []) => {}
         ("lab-clear-rpc-profile", [_, confirm]) if confirm == "--confirm" => {}
         ("lab-rpc-status", [_, _]) => {}
         _ => return Ok(false),
@@ -184,6 +269,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         match (command, rest) {
             ("lab-rpc-status", [incarnation, job]) => journal_status(&root, incarnation, job)?,
             ("lab-list-rpc-profiles", []) => list_profiles(&root, uid)?,
+            ("lab-rpc-recovery-queue", []) => print_recovery_queue(&root)?,
             (_, [name] | [name, _]) => profile_command(command, &root, name, uid)?,
             _ => return Err(invalid().into()),
         }
