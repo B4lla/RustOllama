@@ -259,6 +259,11 @@ impl LocalTask {
         self.handle
     }
 
+    /// Independent signal for maintenance, not reap evidence.
+    pub fn stop_signal(&self) -> Result<host::StopSignal, host::Error> {
+        host::StopSignal::new(self.grant, self.handle, self.stop.clone())
+    }
+
     /// Nonblocking stop request. An accepted signal is not proof of
     /// termination. Idempotent for the same grant, rejects other grants.
     pub fn request_stop(&self, grant: &Grant) -> Result<(), TaskError> {

@@ -3140,6 +3140,8 @@ mod durable_vault_tests {
         launch: ConnectorLaunch,
         mode: u8,
         ready: Option<tokio::sync::oneshot::Receiver<()>>,
+        signal: Option<c::host::StopSignal>,
+        stopped: tokio::sync::watch::Receiver<bool>,
     }
     impl c::supervised::ConnectorSupervisor for ManagedCollector {
         fn launch(
@@ -3149,10 +3151,23 @@ mod durable_vault_tests {
             secret: &[u8],
             control: c::supervised::Control,
         ) -> Result<c::Hash, c::supervised::LaunchError> {
-            c::supervised::ConnectorSupervisor::launch(&mut self.launch, g, p, secret, control)
+            let handle = c::supervised::ConnectorSupervisor::launch(
+                &mut self.launch, g, p, secret, control,
+            )?;
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            self.stopped = rx;
+            self.signal = Some(
+                c::host::StopSignal::new(*g, handle, tx)
+                    .map_err(|_| c::supervised::LaunchError::Unavailable)?,
+            );
+            Ok(handle)
         }
     }
     impl c::host::ConnectorCollector for ManagedCollector {
+        fn stop_signal(&self) -> Option<c::host::StopSignal> {
+            self.signal.clone()
+        }
+
         fn collect_terminal(
             &mut self,
             grant: c::Grant,
@@ -3167,7 +3182,7 @@ mod durable_vault_tests {
                 if self.mode == 1 {
                     return Err(c::host::Error::Recovery);
                 }
-                let stopped = self
+                let stopped = *self.stopped.borrow() || self
                     .launch
                     .control
                     .as_ref()
@@ -3198,8 +3213,102 @@ mod durable_vault_tests {
             },
             mode,
             ready,
+            signal: None,
+            stopped: tokio::sync::watch::channel(false).1,
         }
     }
+    #[tokio::test]
+    async fn registered_connector_scheduler_routes_stop_and_retains_hold() {
+        use c::host::{ConnectorRun, Schedule, StopRegistry, Stopper, maintain};
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let store = Store::default();
+        let (a, req) = connector_access();
+        let l = live(&a);
+        let mut s = slot(&a);
+        s.purpose = v::Purpose::Connector;
+        let mut h = anchored_service(&p, &anchor, store).await;
+        h.create(1, s, secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let registry = StopRegistry::default();
+        let mut run = ConnectorRun::start_registered(
+            shared.clone(),
+            &HostClock(3),
+            g,
+            a.node,
+            &l,
+            &req,
+            &connector_host(&a, &req),
+            managed(0, Some(rx)),
+            registry.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stopper = registry.clone();
+        let mut wrong = g;
+        wrong.id += 1;
+        assert!(stopper.request_stop(&wrong).is_err());
+        let (_shutdown, shutdown) = tokio::sync::watch::channel(true);
+        let (collected, ()) = tokio::join!(run.collect(), async {
+            maintain(
+                shared.clone(),
+                &HostClock(4),
+                &mut stopper,
+                Schedule::new(100, 0).unwrap(),
+                shutdown,
+            )
+            .await
+            .unwrap();
+            tx.send(()).unwrap();
+        });
+        collected.unwrap();
+        assert!(run.finish(&HostClock(5), &l, ev("done")).await.is_err());
+        let mut h = shared.lock().await;
+        assert!(h.dispatch_held());
+        assert!(registry.clear_reconciled(&mut h, &g, [73; 32]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn registered_connector_releases_signal_after_durable_completion() {
+        use c::host::{ConnectorRun, StopRegistry, Stopper};
+        let p = pool().await;
+        let anchor = AnchorFixture::default();
+        let store = Store::default();
+        let (a, req) = connector_access();
+        let l = live(&a);
+        let mut s = slot(&a);
+        s.purpose = v::Purpose::Connector;
+        let mut h = anchored_service(&p, &anchor, store).await;
+        h.create(1, s, secret(), true).await.unwrap();
+        let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
+        let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
+        let shared = h.shared();
+        let registry = StopRegistry::default();
+        let mut run = ConnectorRun::start_registered(
+            shared.clone(),
+            &HostClock(3),
+            g,
+            a.node,
+            &l,
+            &req,
+            &connector_host(&a, &req),
+            managed(0, None),
+            registry.clone(),
+        )
+        .await
+        .unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let duplicate = c::host::StopSignal::new(g, [73; 32], tx).unwrap();
+        assert!(registry.register(&g, [73; 32], duplicate).is_err());
+        run.collect().await.unwrap();
+        let _receipt = run.finish(&HostClock(5), &l, ev("done")).await.unwrap();
+        assert!(!shared.lock().await.dispatch_held());
+        assert!(registry.clone().request_stop(&g).is_err());
+    }
+
     #[tokio::test]
     async fn managed_connector_collects_without_lock_and_finishes_exact_receipt() {
         let p = pool().await;

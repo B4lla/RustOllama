@@ -335,6 +335,24 @@ impl HttpsSupervisor {
         .await
     }
 
+    /// Registered launch for a host running the maintenance loop.
+    pub async fn start_registered<B: crate::credential_vault::OsStore>(
+        service: std::sync::Arc<tokio::sync::Mutex<host::Service<B>>>,
+        clock: &impl host::Clock,
+        grant: Grant,
+        peer: super::Node,
+        live: &super::Live,
+        observation: &super::connector_adapter::HostObservation,
+        target: Target,
+        registry: host::StopRegistry,
+    ) -> Result<host::ConnectorRun<B, Self>, host::Error> {
+        let request = target.request().clone();
+        host::ConnectorRun::start_registered(
+            service, clock, grant, peer, live, &request, observation, Self::new(target), registry,
+        )
+        .await
+    }
+
     /// Local correlation only; this handle is not an authorization or
     /// a credential. Never send the supervisor itself to an IPC client.
     pub fn handle(&self) -> Option<Hash> {
@@ -428,6 +446,11 @@ impl ConnectorSupervisor for HttpsSupervisor {
     }
 }
 impl host::ConnectorCollector for HttpsSupervisor {
+    fn stop_signal(&self) -> Option<host::StopSignal> {
+        let flight = self.flight.as_ref()?;
+        host::StopSignal::new(flight.grant, flight.handle, flight.stop.clone()).ok()
+    }
+
     fn collect_terminal(
         &mut self,
         grant: Grant,

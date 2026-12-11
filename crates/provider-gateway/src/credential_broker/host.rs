@@ -718,6 +718,87 @@ pub trait Stopper {
     fn request_stop(&mut self, grant: &Grant) -> Result<(), Error>;
 }
 
+/// A local stop signal, not a terminal observation or bearer grant.
+#[derive(Clone)]
+pub struct StopSignal {
+    grant: Grant,
+    handle: Hash,
+    sender: watch::Sender<bool>,
+}
+impl StopSignal {
+    pub fn new(grant: Grant, handle: Hash, sender: watch::Sender<bool>) -> Result<Self, Error> {
+        if handle == [0; 32] {
+            return Err(Error::StopFailed);
+        }
+        Ok(Self {
+            grant,
+            handle,
+            sender,
+        })
+    }
+
+    fn matches(&self, grant: &Grant, handle: Hash) -> bool {
+        self.grant == *grant && self.handle == handle
+    }
+}
+
+/// One independent cancellation signal per principal-wide dispatch.
+/// The scheduler may clone this registry without borrowing the running
+/// supervisor. Uncertain effects retain their registration until recovery.
+#[derive(Clone, Default)]
+pub struct StopRegistry {
+    active: Arc<std::sync::Mutex<Option<StopSignal>>>,
+}
+impl StopRegistry {
+    fn empty(&self) -> Result<bool, Error> {
+        Ok(self.active.lock().map_err(|_| Error::StopFailed)?.is_none())
+    }
+
+    pub fn register(&self, grant: &Grant, handle: Hash, signal: StopSignal) -> Result<(), Error> {
+        let mut active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        if active.is_some() || !signal.matches(grant, handle) {
+            return Err(Error::StopFailed);
+        }
+        *active = Some(signal);
+        Ok(())
+    }
+
+    fn release(&self, grant: &Grant, handle: Hash) -> Result<(), Error> {
+        let mut active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        if !active.as_ref().is_some_and(|s| s.matches(grant, handle)) {
+            return Err(Error::StopFailed);
+        }
+        *active = None;
+        Ok(())
+    }
+
+    /// Requires the same service lock as launch and an already reconciled
+    /// durable hold. A signal acknowledgement is never proof of cleanup.
+    pub async fn clear_reconciled<B: OsStore>(
+        &self,
+        service: &mut Service<B>,
+        grant: &Grant,
+        handle: Hash,
+    ) -> Result<(), Error> {
+        service.verify().await?;
+        if service.dispatch_held() {
+            return Err(Error::Recovery);
+        }
+        self.release(grant, handle)
+    }
+}
+impl Stopper for StopRegistry {
+    fn request_stop(&mut self, grant: &Grant) -> Result<(), Error> {
+        let active = self.active.lock().map_err(|_| Error::StopFailed)?;
+        let signal = active.as_ref().ok_or(Error::StopFailed)?;
+        if signal.grant != *grant {
+            return Err(Error::StopFailed);
+        }
+        signal.sender.send_replace(true);
+        Ok(())
+    }
+}
+
 /// Trusted collector paired with its actual local supervisor. The returned
 /// future must be cancellation-safe: dropping the wait cannot lose the
 /// running task or consume its terminal result.
@@ -727,6 +808,10 @@ pub trait ConnectorCollector: supervised::ConnectorSupervisor {
         grant: Grant,
         handle: Hash,
     ) -> impl std::future::Future<Output = Result<supervised::Observation, Error>> + '_;
+
+    fn stop_signal(&self) -> Option<StopSignal> {
+        None
+    }
 }
 
 /// Local-only linear execution session. Owns the exact service, dispatch,
@@ -744,6 +829,7 @@ pub struct ConnectorRun<B, S> {
     supervisor: S,
     terminal: Option<supervised::Observation>,
     collection_failed: bool,
+    registry: Option<StopRegistry>,
 }
 
 impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
@@ -758,10 +844,48 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         live: &Live,
         request: &connector_adapter::Request,
         host: &connector_adapter::HostObservation,
+        supervisor: S,
+    ) -> Result<Self, Error> {
+        Self::start_inner(service, clock, grant, peer, live, request, host, supervisor, None).await
+    }
+
+    /// Register the actual cancellation channel before releasing the
+    /// durable service mutex. Collection remains outside that mutex.
+    pub async fn start_registered(
+        service: Arc<Mutex<Service<B>>>,
+        clock: &impl Clock,
+        grant: Grant,
+        peer: Node,
+        live: &Live,
+        request: &connector_adapter::Request,
+        host: &connector_adapter::HostObservation,
+        supervisor: S,
+        registry: StopRegistry,
+    ) -> Result<Self, Error> {
+        Self::start_inner(
+            service, clock, grant, peer, live, request, host, supervisor, Some(registry),
+        )
+        .await
+    }
+
+    async fn start_inner(
+        service: Arc<Mutex<Service<B>>>,
+        clock: &impl Clock,
+        grant: Grant,
+        peer: Node,
+        live: &Live,
+        request: &connector_adapter::Request,
+        host: &connector_adapter::HostObservation,
         mut supervisor: S,
+        registry: Option<StopRegistry>,
     ) -> Result<Self, Error> {
         let (dispatch, ticket) = {
             let mut authority = service.lock().await;
+            if let Some(registry) = &registry {
+                if !registry.empty()? {
+                    return Err(Error::Recovery);
+                }
+            }
             let now = match clock.now_ms() {
                 Ok(now) => now,
                 Err(_) => {
@@ -791,6 +915,17 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                     return Err(error);
                 }
             };
+            if let Some(registry) = &registry {
+                let registered = supervisor
+                    .stop_signal()
+                    .ok_or(Error::StopFailed)
+                    .and_then(|signal| registry.register(&grant, ticket.handle, signal));
+                if let Err(error) = registered {
+                    let _ = authority.interrupt(now, &grant).await;
+                    authority.fail_closed();
+                    return Err(error);
+                }
+            }
             (dispatch, ticket)
         };
         Ok(Self {
@@ -800,6 +935,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
             supervisor,
             terminal: None,
             collection_failed: false,
+            registry,
         })
     }
 
@@ -847,6 +983,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
             supervisor: _supervisor,
             terminal,
             collection_failed,
+            registry,
         } = self;
         let mut authority = service.lock().await;
         let now = match clock.now_ms() {
@@ -866,6 +1003,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                 return Err(Error::Recovery);
             }
         };
+        let handle = ticket.handle;
         let outcome = authority
             .accept_terminal(now, &dispatch, live, ticket, event)
             .await?;
@@ -879,7 +1017,7 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                 return Err(Error::Clock);
             }
         };
-        authority
+        let receipt = authority
             .complete(
                 now,
                 dispatch,
@@ -892,7 +1030,14 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
                 },
                 live,
             )
-            .await
+            .await?;
+        if let Some(registry) = registry {
+            if let Err(error) = registry.release(&grant, handle) {
+                authority.fail_closed();
+                return Err(error);
+            }
+        }
+        Ok(receipt)
     }
 }
 
