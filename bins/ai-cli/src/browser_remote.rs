@@ -186,6 +186,7 @@ mod operator {
         remote: &RemotePolicy,
         revision: f::Hash,
         start: Instant,
+        dialog: Option<(&OsStr, &OsStr, f::Media)>,
     ) -> io::Result<(f::Intent, Policy)> {
         let intent = fetch
             .preview(remote, revision, elapsed(start))
@@ -196,16 +197,32 @@ mod operator {
             decision: Decision::Ask,
             fingerprint: Some(intent.request.fingerprint),
         }]);
-        eprintln!(
-            "Reviewed {:?}: {} peer {:?}",
-            intent.effect, intent.url, intent.peer
-        );
-        eprint!("Type YES to authorize this single network effect: ");
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        io::stdin().lock().take(16).read_line(&mut answer)?;
-        if answer.trim_end_matches(['\r', '\n']) != "YES" {
-            return Err(failure("remote effect not approved"));
+        if let Some((exe, sha, media)) = dialog {
+            let effect = match intent.effect {
+                f::Effect::Dns => "DNS",
+                f::Effect::Get => "GET",
+            };
+            let peer = intent.peer.map(|p| p.to_string()).unwrap_or_default();
+            let fingerprint = hex(intent.request.fingerprint);
+            let remaining = intent.deadline_ms.saturating_sub(elapsed(start));
+            let timeout = Duration::from_millis(remaining.min(45_000));
+            let reply = helper_with_timeout(
+                exe, sha,
+                &["--remote-confirm", effect, &intent.url, &peer, media.mime(), &fingerprint],
+                128, timeout,
+            )?;
+            if reply != format!("APPROVED {fingerprint}\n").as_bytes() {
+                return Err(failure("remote dialog not approved"));
+            }
+        } else {
+            eprintln!("Reviewed {:?}: {} peer {:?}", intent.effect, intent.url, intent.peer);
+            eprint!("Type YES to authorize this single network effect: ");
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            io::stdin().lock().take(16).read_line(&mut answer)?;
+            if answer.trim_end_matches(['\r', '\n']) != "YES" {
+                return Err(failure("remote effect not approved"));
+            }
         }
         let now = elapsed(start);
         let expiry = intent.deadline_ms.min(now.saturating_add(12_000));
@@ -219,6 +236,19 @@ mod operator {
     }
 
     fn helper(exe: &OsStr, sha: &OsStr, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
+        helper_with_timeout(exe, sha, args, limit, Duration::from_secs(10))
+    }
+
+    fn helper_with_timeout(
+        exe: &OsStr,
+        sha: &OsStr,
+        args: &[&str],
+        limit: usize,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        if timeout.is_zero() {
+            return Err(failure("remote helper deadline expired"));
+        }
         let reviewed = reviewed_exe(exe, sha)?;
         let mut command = Command::new(&reviewed);
         command
@@ -254,7 +284,7 @@ mod operator {
             stdout.take((limit + 1) as u64).read_to_end(&mut bytes)?;
             Ok::<_, io::Error>(bytes)
         });
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + timeout;
         let success = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
@@ -288,8 +318,11 @@ mod operator {
         exe: &OsStr,
         sha: &OsStr,
         media: f::Media,
+        graphical: bool,
     ) -> io::Result<(f::Document, usize, f::Hash)> {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() || io::stdout().is_terminal() {
+        if io::stdout().is_terminal()
+            || !graphical && (!io::stdin().is_terminal() || !io::stderr().is_terminal())
+        {
             return Err(failure(
                 "remote-text requires interactive stdin/stderr and redirected stdout",
             ));
@@ -319,13 +352,13 @@ mod operator {
         // No network before URL policy and executable review.
         remote.check_target(&scope, url, 0).map_err(lab_error)?;
         reviewed_exe(exe, sha)?;
-        let revision = digest(b"f11-human-remote-source-v2");
+        let revision = if graphical { digest(b"f11-gui-remote-source-v1") } else { digest(b"f11-human-remote-source-v2") };
         let start = Instant::now();
         let mut fetch =
             f::Fetch::new_for(&remote, scope, url.to_owned(), revision, 0, 120_000, media)
                 .map_err(lab_error)?;
         eprintln!("Reviewed media: {}", media.mime());
-        let (dns, policy) = approve(&mut fetch, &remote, revision, start)?;
+        let (dns, policy) = approve(&mut fetch, &remote, revision, start, graphical.then_some((exe, sha, media)))?;
         fetch
             .revalidate(&remote, revision, &policy, elapsed(start))
             .map_err(lab_error)?;
@@ -366,7 +399,7 @@ mod operator {
                 },
             )
             .map_err(lab_error)?;
-        let (get, policy) = approve(&mut fetch, &remote, revision, start)?;
+        let (get, policy) = approve(&mut fetch, &remote, revision, start, graphical.then_some((exe, sha, media)))?;
         let peer = get.peer.ok_or_else(|| failure("missing reviewed peer"))?;
         if peer.ip() != IpAddr::V4(selected) || peer.port() != 443 {
             return Err(failure("reviewed peer mismatch"));
@@ -448,6 +481,7 @@ mod operator {
         exe: &OsStr,
         sha: &OsStr,
         html: bool,
+        graphical: bool,
         mut out: impl Write,
     ) -> io::Result<()> {
         let media = if html {
@@ -455,7 +489,7 @@ mod operator {
         } else {
             f::Media::Plain
         };
-        let (doc, http_bytes, transport_evidence) = fetch_source(url, exe, sha, media)?;
+        let (doc, http_bytes, transport_evidence) = fetch_source(url, exe, sha, media, graphical)?;
         let hash = hex(doc.sha256());
         let excerpts = if html {
             match doc.html_source_runs() {
@@ -489,6 +523,7 @@ mod operator {
         query: &OsStr,
         exe: &OsStr,
         sha: &OsStr,
+        graphical: bool,
         mut out: impl Write,
     ) -> io::Result<()> {
         let endpoint = endpoint
@@ -498,7 +533,7 @@ mod operator {
             .to_str()
             .ok_or_else(|| failure("invalid search query"))?;
         let url = crate::browser_search::search_url(endpoint, query)?;
-        let (doc, http_bytes, evidence) = fetch_source(OsStr::new(&url), exe, sha, f::Media::Json)?;
+        let (doc, http_bytes, evidence) = fetch_source(OsStr::new(&url), exe, sha, f::Media::Json, graphical)?;
         let result =
             crate::browser_search::result_receipt(endpoint, query, &doc, http_bytes, evidence)?;
         serde_json::to_writer(&mut out, &result)?;

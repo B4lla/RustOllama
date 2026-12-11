@@ -39,7 +39,7 @@ internal static class RemoteText
         return 2;
     }
 
-    private static void ValidateHost(string host)
+    internal static void ValidateHost(string host)
     {
         var labels = host.Split('.');
         if (host.Length > 253 || labels.Length < 2 || labels[^1].Length < 2 ||
@@ -51,7 +51,7 @@ internal static class RemoteText
             throw new InvalidDataException("Invalid remote host.");
     }
 
-    private static void ValidateTarget(string target)
+    internal static void ValidateTarget(string target)
     {
         if (target.Length is < 1 or > 4096 || target[0] != '/' || target.StartsWith("//", StringComparison.Ordinal))
             throw new InvalidDataException("Invalid request target.");
@@ -72,7 +72,7 @@ internal static class RemoteText
         }
     }
 
-    private static bool PublicV4(IPAddress ip)
+    internal static bool PublicV4(IPAddress ip)
     {
         if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
         byte[] b = ip.GetAddressBytes();

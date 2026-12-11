@@ -8,7 +8,9 @@ use std::process::{Command, Output};
 
 fn hash(bytes: &[u8]) -> String {
     let mut s = String::new();
-    for b in digest(bytes) { let _ = write!(s, "{b:02x}"); }
+    for b in digest(bytes) {
+        let _ = write!(s, "{b:02x}");
+    }
     s
 }
 
@@ -18,7 +20,8 @@ fn receipt() -> Value {
         {"url":"http://127.0.0.1/","title":"private"},
         {"url":"https://example.com/a","title":"duplicate"},
         {"url":"https://example.org/b","title":"B"}
-    ]}).to_string();
+    ]})
+    .to_string();
     json!({
         "schema":1,"type":"reviewed_search_results","provider":"searxng","trust":"untrusted_data",
         "endpoint":"https://search.example.com/search","query":"rust",
@@ -32,14 +35,22 @@ fn receipt() -> Value {
     })
 }
 
-fn invoke(root: &Path, r: &Value, sub: &str, extra: &[&str], expected: Option<&str>) -> io::Result<Output> {
+fn invoke(
+    root: &Path,
+    r: &Value,
+    sub: &str,
+    extra: &[&str],
+    expected: Option<&str>,
+) -> io::Result<Output> {
     let bytes = serde_json::to_vec(r)?;
     fs::write(root.join("search.json"), &bytes)?;
     let checksum = hash(&bytes);
     Command::new(env!("CARGO_BIN_EXE_ai-cli"))
-        .args(["browser",sub]).arg(root)
-        .args(["search.json",expected.unwrap_or(&checksum)])
-        .args(extra).output()
+        .args(["browser", sub])
+        .arg(root)
+        .args(["search.json", expected.unwrap_or(&checksum)])
+        .args(extra)
+        .output()
 }
 
 #[test]
@@ -56,7 +67,7 @@ fn offline_import_and_selection_rederive_provider_results() -> io::Result<()> {
     let v: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(v["result"]["url"], "https://example.org/b");
     assert_eq!(v["network_authorized"], false);
-    for index in ["2","01","-1","999"] {
+    for index in ["2", "01", "-1", "999"] {
         let bad = invoke(tmp.path(), &r, "search-select", &[index], None)?;
         assert!(!bad.status.success() && bad.stdout.is_empty());
     }
@@ -67,9 +78,20 @@ fn offline_import_and_selection_rederive_provider_results() -> io::Result<()> {
 fn rejects_mutated_results_even_after_outer_rehash() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let original = receipt();
-    let bad = invoke(tmp.path(), &original, "search-results", &[], Some(&"0".repeat(64)))?;
+    let bad = invoke(
+        tmp.path(),
+        &original,
+        "search-results",
+        &[],
+        Some(&"0".repeat(64)),
+    )?;
     assert!(!bad.status.success() && bad.stdout.is_empty());
-    for (field, value) in [("query",json!("different")),("body_bytes",json!(1)),("more",json!(true)),("trust",json!("trusted"))] {
+    for (field, value) in [
+        ("query", json!("different")),
+        ("body_bytes", json!(1)),
+        ("more", json!(true)),
+        ("trust", json!("trusted")),
+    ] {
         let mut r = receipt();
         r[field] = value;
         let bad = invoke(tmp.path(), &r, "search-results", &[], None)?;
@@ -87,7 +109,13 @@ fn rejects_mutated_results_even_after_outer_rehash() -> io::Result<()> {
 fn search_open_does_not_authorize_noninteractive_fetch() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = receipt();
-    let bad = invoke(tmp.path(), &r, "search-open", &["0","missing.exe",&"0".repeat(64)], None)?;
+    let bad = invoke(
+        tmp.path(),
+        &r,
+        "search-open",
+        &["0", "missing.exe", &"0".repeat(64)],
+        None,
+    )?;
     assert!(!bad.status.success() && bad.stdout.is_empty());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("interactive stdin/stderr"));
     Ok(())

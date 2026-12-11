@@ -2,16 +2,16 @@
 //! Results are inert claims by the provider, not fetched pages or verified facts.
 use crate::browser_local::{failure, read_file, root, sha};
 use crate::browser_receipt::validate_url;
+use ai_tool_broker::web_policy::browser::local_view::digest;
 #[cfg(any(windows, test))]
 use ai_tool_broker::web_policy::fetch::{Document, Hash, Media};
-use ai_tool_broker::web_policy::browser::local_view::digest;
-use std::ffi::OsStr;
-use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io;
+use std::path::Path;
 
 const MAX_QUERY: usize = 512;
 const MAX_RESULTS: usize = 20;
@@ -155,7 +155,10 @@ impl ReviewedSearch {
     }
 
     pub(crate) fn select(&self, index: usize) -> io::Result<Value> {
-        let hit = self.hits.get(index).ok_or_else(|| failure("search result index out of range"))?;
+        let hit = self
+            .hits
+            .get(index)
+            .ok_or_else(|| failure("search result index out of range"))?;
         Ok(json!({
             "schema":1,"type":"reviewed_search_selection","trust":"untrusted_data",
             "origin":self.origin,"index":index,"result":hit,
@@ -170,14 +173,18 @@ pub(crate) fn load(
     expected: &OsStr,
 ) -> io::Result<ReviewedSearch> {
     let root = root(Path::new(root_arg))?;
-    let receipt = receipt.to_str().ok_or_else(|| failure("invalid search receipt path"))?;
-    let expected = expected.to_str().ok_or_else(|| failure("invalid search receipt digest"))?;
+    let receipt = receipt
+        .to_str()
+        .ok_or_else(|| failure("invalid search receipt path"))?;
+    let expected = expected
+        .to_str()
+        .ok_or_else(|| failure("invalid search receipt digest"))?;
     let bytes = read_file(&root, receipt, 4 * 1024 * 1024)?;
     if digest(&bytes) != sha(expected)? {
         return Err(failure("search receipt digest mismatch"));
     }
-    let saved: SavedSearch = serde_json::from_slice(&bytes)
-        .map_err(|_| failure("invalid search receipt schema"))?;
+    let saved: SavedSearch =
+        serde_json::from_slice(&bytes).map_err(|_| failure("invalid search receipt schema"))?;
     if saved.schema != 1
         || saved.kind != "reviewed_search_results"
         || saved.provider != "searxng"
@@ -208,8 +215,12 @@ pub(crate) fn load(
 }
 
 pub(crate) fn index(value: &OsStr) -> io::Result<usize> {
-    let value = value.to_str().ok_or_else(|| failure("invalid result index"))?;
-    if value.is_empty() || value.len() > 2 || !value.bytes().all(|b| b.is_ascii_digit())
+    let value = value
+        .to_str()
+        .ok_or_else(|| failure("invalid result index"))?;
+    if value.is_empty()
+        || value.len() > 2
+        || !value.bytes().all(|b| b.is_ascii_digit())
         || value.len() > 1 && value.starts_with('0')
     {
         return Err(failure("invalid result index"));

@@ -13,6 +13,8 @@ internal static class Program
     {
         try
         {
+            if (args.Length > 0 && args[0] is ("--remote-confirm" or "--verify-remote-confirm"))
+                return RemoteConfirmation.Run(args);
             if (args.Length > 0 && args[0] is ("--remote-dns" or "--remote-get" or "--remote-html-get" or "--remote-json-get"))
                 return RemoteText.Run(args);
             if (args is ["--workspace-launch", var review, var reviewSha])

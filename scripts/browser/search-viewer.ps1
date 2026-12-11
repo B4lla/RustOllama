@@ -6,6 +6,8 @@ param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Receipt,
     [Parameter(Mandatory)][string]$ReceiptSha256,
+    [string]$Helper,
+    [string]$HelperSha256,
     [switch]$SmokeTest
 )
 Set-StrictMode -Version Latest
@@ -15,6 +17,9 @@ if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -n
 }
 if ($Cli -cnotmatch '^[A-Za-z]:[\\/]' -or $CliSha256 -cnotmatch '^[a-f0-9]{64}$' -or
     $ReceiptSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Se requieren rutas y hashes revisados.' }
+if ([bool]$Helper -ne [bool]$HelperSha256) { throw 'Indica helper y hash juntos.' }
+Import-Module (Join-Path $PSScriptRoot 'RemoteSearchGui.psm1') -Force
+if ($Helper) { [void](Get-ReviewedGuiExe $Helper $HelperSha256) }
 $binary = Get-Item -LiteralPath $Cli
 if ($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
     $binary.Extension -ine '.exe' -or $binary.Length -le 0 -or $binary.Length -gt 256MB -or
@@ -102,7 +107,19 @@ $copy = [Windows.Forms.Button]::new()
 $copy.Dock = 'Fill'
 $copy.Text = 'Copiar selección revisada (sin abrir)'
 $copy.Enabled = $false
-$layout.Controls.Add($copy,0,3)
+$actions = [Windows.Forms.TableLayoutPanel]::new()
+$actions.Dock = 'Fill'
+$actions.ColumnCount = 2
+[void]$actions.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',50))
+[void]$actions.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',50))
+$layout.Controls.Add($actions,0,3)
+$actions.Controls.Add($copy,0,0)
+$open = [Windows.Forms.Button]::new()
+$open.Dock = 'Fill'
+$open.Text = 'Consultar página (nueva autorización)'
+$open.Enabled = $false
+$open.Visible = [bool]$Helper
+$actions.Controls.Add($open,1,0)
 function SelectedReceipt {
     if ($list.SelectedIndex -lt 0) { throw 'Selecciona un resultado.' }
     $index = $list.SelectedIndex
@@ -116,6 +133,7 @@ function SelectedReceipt {
 }
 $list.Add_SelectedIndexChanged({
     $copy.Enabled = $list.SelectedIndex -ge 0
+    $open.Enabled = [bool]$Helper -and $copy.Enabled
     if ($copy.Enabled) {
         $hit = $reviewed['results'][$list.SelectedIndex]
         $details.Text = "URL: $($hit['url'])" + [Environment]::NewLine + [Environment]::NewLine +
@@ -131,12 +149,33 @@ $copy.Add_Click({
         }
     } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'Selección rechazada') }
 })
+$open.Add_Click({
+    $save = [Windows.Forms.SaveFileDialog]::new()
+    $save.Filter = 'Recibo JSON (*.json)|*.json'
+    $save.FileName = 'page.json'
+    try {
+        $selected = SelectedReceipt
+        if ($save.ShowDialog($form) -ne 'OK') { return }
+        if ([IO.File]::Exists($save.FileName)) { throw 'Selecciona un archivo nuevo.' }
+        $form.Hide()
+        $wire = Invoke-GuiSearchOperation -Cli $Cli -CliSha256 $CliSha256 -Helper $Helper -HelperSha256 $HelperSha256 -Operation search-open-gui -Arguments @($Root,$Receipt,$ReceiptSha256,[string]$selected['index'])
+        $page = ConvertFrom-Json -InputObject $wire -AsHashtable -Depth 16
+        if ($page['url'] -cne $selected['result']['url']) { throw 'La página no coincide con la selección.' }
+        $sha = Save-GuiSearchReceipt $save.FileName $wire
+        $argv = @('-NoProfile','-STA','-File',(Join-Path $PSScriptRoot 'local-viewer.ps1'),'-Cli',$Cli,'-CliSha256',$CliSha256,
+            '-Root',([IO.Path]::GetDirectoryName($save.FileName)),'-Receipt',([IO.Path]::GetFileName($save.FileName)),'-ReceiptSha256',$sha)
+        & (Join-Path $PSHOME 'pwsh.exe') @argv
+        if ($LASTEXITCODE -ne 0) { throw 'El visor rechazó el recibo.' }
+    } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'Consulta rechazada') }
+    finally { $save.Dispose(); $form.Show() }
+})
 try {
     if ($SmokeTest) {
         if ($list.Items.Count -ne 2) { throw 'Catálogo sintético incorrecto.' }
         $list.SelectedIndex = 0
         if (-not $copy.Enabled -or -not $details.ReadOnly -or $details.DetectUrls -or
             -not $details.Text.Contains('<script>literal</script>')) { throw 'Vista de resultados no inerte.' }
+        if ($open.Enabled -ne [bool]$Helper) { throw 'Control de consulta no coincide con helper.' }
         $selected = SelectedReceipt
         if ($selected['result']['url'] -cne 'https://example.com/a' -or $selected['network_authorized']) {
             throw 'Selección inesperada.'

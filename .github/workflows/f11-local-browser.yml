@@ -16,6 +16,7 @@ on:
       - 'scripts/validation/f11_workspace_preview_smoke.ps1'
       - 'scripts/validation/f11_remote_text_smoke.ps1'
       - 'scripts/validation/f11_search_viewer_smoke.ps1'
+      - 'scripts/validation/f11_online_search_smoke.ps1'
       - 'scripts/validation/fixtures/f11_workspace_server.rs'
       - 'native/browser-webview2/**'
 permissions:
@@ -59,6 +60,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/validation/f11_remote_text_smoke.ps1
+      - name: Exercise graphical search form and offline confirmation validation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f11_online_search_smoke.ps1
       - name: Check reviewed Rust frame and optional installed WebView2 runtime
         if: runner.os == 'Windows'
         shell: pwsh

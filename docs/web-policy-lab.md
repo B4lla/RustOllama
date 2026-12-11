@@ -148,3 +148,7 @@ confirmaciones interactivas nuevas. No realiza una conexión al seleccionar.
 No se conserva automáticamente la relación entre el recibo de búsqueda y el
 recibo HTML resultante: conservar ambos si se necesita. CI sintético sin acceso
 externo; UI de consulta online y workbench pendientes.
+
+## Consulta gráfica de laboratorio
+
+`pwsh -NoProfile -STA -File scripts/browser/online-search.ps1 -Cli <exe> -CliSha256 <sha> -Helper <exe> -HelperSha256 <sha>` abre un formulario sin proveedor por defecto. El usuario elige instancia y consulta, un nuevo archivo de recibo y confirma DNS y GET en cuadros nativos separados del helper revisado (Denegar por defecto, 45 s por diálogo, fingerprint exacto). `search-gui` y `search-open-gui` son entradas explícitas de operador gráfico; no aceptan respuestas por pipe, ni reutilizan la aprobación anterior. El visor de resultados puede abrir la página seleccionada con nuevas confirmaciones y guardar un recibo HTML nuevo, después abrirlo como fuente offline. No se sobrescriben archivos. La ventana se oculta durante la operación modal. El helper pertenece al host confiable, no constituye frontera de privilegios; faltan autenticación real del usuario, aislamiento OS y revocación del daemon. CI sólo valida controles y argumentos sin abrir diálogos de aprobación reales ni hacer red pública. No hay integración de workbench definitiva, agentes ni TLS público validado.

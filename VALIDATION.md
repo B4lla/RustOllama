@@ -159,3 +159,7 @@ Nuevo CI pendiente; prueba de instancia SearXNG real y TLS público pendientes.
 ## F11 — resultados offline y selección de página
 
 CI 48822963710: Ubuntu verde, Rust Windows verde, smoke gráfico falló por Items; se corrige colisión `$catalog` con `$script:catalog`. Se aplica formato anterior. Pruebas escritas para recibo y recálculo, manipulación, selección por índice, apertura no interactiva rechazada y visor gráfico offline. CI nuevo pendiente; no se acredita tráfico TLS o SearXNG público.
+
+## F11 — búsqueda y apertura gráficas
+
+CI 48823939525 verde Windows/Ubuntu para importación, selección y visor offline. Aplicados hunks rustfmt anteriores en search y tests. Nuevo formulario, bridge, confirmación gráfica y smoke offline de controles y validación de argumentos. No se prueba clic real de autorización ni TLS público en CI; nuevo CI pendiente.
