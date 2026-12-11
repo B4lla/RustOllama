@@ -2136,12 +2136,8 @@ mod durable_vault_tests {
                 p.clone(),
                 scope("chat").owner,
                 c::anchor::Binding::new(
-                    c::anchor::Key::new(
-                        [90; 32],
-                        scope("chat").owner,
-                        c::anchor::Kind::Authority,
-                    )
-                    .unwrap(),
+                    c::anchor::Key::new([90; 32], scope("chat").owner, c::anchor::Kind::Authority)
+                        .unwrap(),
                     Box::new(anchor),
                 ),
             )
@@ -2179,7 +2175,10 @@ mod durable_vault_tests {
         assert_ne!(s.locator, [0; 32]);
         let target = format!(
             "RustOllama.v1.{}",
-            s.locator.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            s.locator
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
         let Started::Suspended(mut service) = startup_config(&p, &anchor, &path)
             .provision_windows(&HostClock(1), true)
@@ -2226,7 +2225,10 @@ mod durable_vault_tests {
         drop(service);
         let _lease = Lease::acquire(&path).unwrap();
         let mut backend = WindowsStore::open().unwrap();
-        assert!(matches!(backend.read(&target), Err(v::BackendError::NotFound)));
+        assert!(matches!(
+            backend.read(&target),
+            Err(v::BackendError::NotFound)
+        ));
     }
 
     /// Actual OS custody through the supervised connector and scheduled
@@ -2328,7 +2330,8 @@ mod durable_vault_tests {
                                 status.slot.locator == next.locator
                                     && matches!(
                                         status.health,
-                                        v::lifecycle::Health::Expired | v::lifecycle::Health::Revoked
+                                        v::lifecycle::Health::Expired
+                                            | v::lifecycle::Health::Revoked
                                     )
                             }) {
                                 break;
@@ -2361,9 +2364,15 @@ mod durable_vault_tests {
         for locator in [s.locator, next.locator] {
             let target = format!(
                 "RustOllama.v1.{}",
-                locator.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                locator
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
             );
-            assert!(matches!(backend.read(&target), Err(v::BackendError::NotFound)));
+            assert!(matches!(
+                backend.read(&target),
+                Err(v::BackendError::NotFound)
+            ));
         }
     }
 
@@ -3152,7 +3161,11 @@ mod durable_vault_tests {
             control: c::supervised::Control,
         ) -> Result<c::Hash, c::supervised::LaunchError> {
             let handle = c::supervised::ConnectorSupervisor::launch(
-                &mut self.launch, g, p, secret, control,
+                &mut self.launch,
+                g,
+                p,
+                secret,
+                control,
             )?;
             let (tx, rx) = tokio::sync::watch::channel(false);
             self.stopped = rx;
@@ -3182,11 +3195,12 @@ mod durable_vault_tests {
                 if self.mode == 1 {
                     return Err(c::host::Error::Recovery);
                 }
-                let stopped = *self.stopped.borrow() || self
-                    .launch
-                    .control
-                    .as_ref()
-                    .is_some_and(|control| control.stop_requested());
+                let stopped = *self.stopped.borrow()
+                    || self
+                        .launch
+                        .control
+                        .as_ref()
+                        .is_some_and(|control| control.stop_requested());
                 Ok(c::supervised::Observation {
                     grant,
                     handle: if self.mode == 2 { [74; 32] } else { handle },
@@ -3219,7 +3233,7 @@ mod durable_vault_tests {
     }
     #[tokio::test]
     async fn registered_connector_scheduler_routes_stop_and_retains_hold() {
-        use c::host::{ConnectorRun, Schedule, StopRegistry, Stopper, maintain};
+        use c::host::{ConnectorRun, Schedule, Stopper, maintain_registered};
         let p = pool().await;
         let anchor = AnchorFixture::default();
         let store = Store::default();
@@ -3233,7 +3247,7 @@ mod durable_vault_tests {
         let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
         let shared = h.shared();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let registry = StopRegistry::default();
+        let registry = shared.lock().await.stop_registry();
         let mut run = ConnectorRun::start_registered(
             shared.clone(),
             &HostClock(3),
@@ -3253,10 +3267,9 @@ mod durable_vault_tests {
         assert!(stopper.request_stop(&wrong).is_err());
         let (_shutdown, shutdown) = tokio::sync::watch::channel(true);
         let (collected, ()) = tokio::join!(run.collect(), async {
-            maintain(
+            maintain_registered(
                 shared.clone(),
                 &HostClock(4),
-                &mut stopper,
                 Schedule::new(100, 0).unwrap(),
                 shutdown,
             )
@@ -3268,7 +3281,12 @@ mod durable_vault_tests {
         assert!(run.finish(&HostClock(5), &l, ev("done")).await.is_err());
         let mut h = shared.lock().await;
         assert!(h.dispatch_held());
-        assert!(registry.clear_reconciled(&mut h, &g, [73; 32]).await.is_err());
+        assert!(
+            registry
+                .clear_reconciled(&mut h, &g, [73; 32])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -3286,7 +3304,24 @@ mod durable_vault_tests {
         let r = h.review(2, a.clone(), &l, ev("review"), 20).await.unwrap();
         let g = h.issue(2, r, &l, [11; 32], true, false).await.unwrap();
         let shared = h.shared();
-        let registry = StopRegistry::default();
+        let registry = shared.lock().await.stop_registry();
+        // An unrelated registry must fail before consuming the grant.
+        assert!(
+            ConnectorRun::start_registered(
+                shared.clone(),
+                &HostClock(3),
+                g,
+                a.node,
+                &l,
+                &req,
+                &connector_host(&a, &req),
+                managed(0, None),
+                StopRegistry::default(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!shared.lock().await.dispatch_held());
         let mut run = ConnectorRun::start_registered(
             shared.clone(),
             &HostClock(3),

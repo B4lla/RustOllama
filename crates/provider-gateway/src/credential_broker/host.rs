@@ -70,6 +70,7 @@ pub struct Service<B> {
     emergency: Vec<Grant>,
     requested: Vec<Grant>,
     git_outcome: Option<(Grant, Outcome)>,
+    stop_registry: StopRegistry,
 }
 
 impl<B: OsStore> Service<B> {
@@ -87,12 +88,19 @@ impl<B: OsStore> Service<B> {
             emergency: Vec::new(),
             requested: Vec::new(),
             git_outcome: None,
+            stop_registry: StopRegistry::default(),
         })
     }
 
     pub fn shared(self) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(self))
     }
+    /// One registry for the full lifetime of this service. A clone shares
+    /// the exact signal slot; never construct a second registry for it.
+    pub fn stop_registry(&self) -> StopRegistry {
+        self.stop_registry.clone()
+    }
+
     pub fn available(&self) -> bool {
         self.broker.available()
     }
@@ -750,6 +758,10 @@ pub struct StopRegistry {
     active: Arc<std::sync::Mutex<Option<StopSignal>>>,
 }
 impl StopRegistry {
+    fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.active, &other.active)
+    }
+
     fn empty(&self) -> Result<bool, Error> {
         Ok(self.active.lock().map_err(|_| Error::StopFailed)?.is_none())
     }
@@ -780,6 +792,9 @@ impl StopRegistry {
         grant: &Grant,
         handle: Hash,
     ) -> Result<(), Error> {
+        if !self.same_instance(&service.stop_registry) {
+            return Err(Error::StopFailed);
+        }
         service.verify().await?;
         if service.dispatch_held() {
             return Err(Error::Recovery);
@@ -846,7 +861,10 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         host: &connector_adapter::HostObservation,
         supervisor: S,
     ) -> Result<Self, Error> {
-        Self::start_inner(service, clock, grant, peer, live, request, host, supervisor, None).await
+        Self::start_inner(
+            service, clock, grant, peer, live, request, host, supervisor, None,
+        )
+        .await
     }
 
     /// Register the actual cancellation channel before releasing the
@@ -863,7 +881,15 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         registry: StopRegistry,
     ) -> Result<Self, Error> {
         Self::start_inner(
-            service, clock, grant, peer, live, request, host, supervisor, Some(registry),
+            service,
+            clock,
+            grant,
+            peer,
+            live,
+            request,
+            host,
+            supervisor,
+            Some(registry),
         )
         .await
     }
@@ -882,9 +908,14 @@ impl<B: OsStore, S: ConnectorCollector> ConnectorRun<B, S> {
         let (dispatch, ticket) = {
             let mut authority = service.lock().await;
             if let Some(registry) = &registry {
-                if !registry.empty()? {
-                    return Err(Error::Recovery);
+                if !registry.same_instance(&authority.stop_registry) {
+                    return Err(Error::StopFailed);
                 }
+            }
+            // Even the laboratory entrypoint cannot overtake a retained
+            // signal while the previous effect needs reconciliation.
+            if !authority.stop_registry.empty()? {
+                return Err(Error::Recovery);
             }
             let now = match clock.now_ms() {
                 Ok(now) => now,
@@ -1058,6 +1089,18 @@ impl Schedule {
     }
 }
 
+/// The production host uses the registry owned by the service itself.
+/// This future must be awaited through shutdown, not aborted.
+pub async fn maintain_registered<B: OsStore>(
+    service: Arc<Mutex<Service<B>>>,
+    clock: &impl Clock,
+    schedule: Schedule,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    let mut registry = service.lock().await.stop_registry();
+    maintain(service, clock, &mut registry, schedule, shutdown).await
+}
+
 /// Run until shutdown or failure, without cancellation of a journal write.
 /// The caller must await this future rather than abort the task. Closing
 /// the watch sender also requests shutdown. No background task is spawned.
@@ -1071,9 +1114,11 @@ pub async fn maintain<B: OsStore>(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     loop {
-        let stop = *shutdown.borrow() || shutdown.has_changed().is_err();
         let delay = {
             let mut service = service.lock().await;
+            // A shutdown may arrive while another operation holds the lock.
+            // Observe it after acquiring the lock, before any maintenance.
+            let stop = *shutdown.borrow() || shutdown.has_changed().is_err();
             let now = match clock.now_ms() {
                 Ok(now) => now,
                 Err(_) => {

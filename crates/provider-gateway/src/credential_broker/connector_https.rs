@@ -348,7 +348,15 @@ impl HttpsSupervisor {
     ) -> Result<host::ConnectorRun<B, Self>, host::Error> {
         let request = target.request().clone();
         host::ConnectorRun::start_registered(
-            service, clock, grant, peer, live, &request, observation, Self::new(target), registry,
+            service,
+            clock,
+            grant,
+            peer,
+            live,
+            &request,
+            observation,
+            Self::new(target),
+            registry,
         )
         .await
     }

@@ -5,9 +5,9 @@
 //! lifetime. This module cannot establish that identity or lease by itself.
 //! Other programs running as the same Windows user remain trusted.
 use super::{BackendError, MAX_SECRET, OsStore, Secret};
-use keyring_core::{Entry, Error as KeyringError, api::CredentialStoreApi};
 use crate::credential_broker::{Hash, anchor};
 use ai_domain::OwnerId;
+use keyring_core::{Entry, Error as KeyringError, api::CredentialStoreApi};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -259,9 +259,7 @@ impl WindowsApplicationAnchor {
         if installation == [0; 32] {
             return Err(anchor::Error::Invalid);
         }
-        let store = Store::new()
-            .map_err(map_error)
-            .map_err(anchor_error)?;
+        let store = Store::new().map_err(map_error).map_err(anchor_error)?;
         Ok(Self {
             owner,
             installation,
@@ -281,17 +279,19 @@ impl WindowsApplicationAnchor {
             .map_err(anchor_error)
     }
 
-    fn read_entry(
-        entry: &Entry,
-        key_digest: Hash,
-    ) -> Result<Option<anchor::Stamp>, anchor::Error> {
+    fn read_entry(entry: &Entry, key_digest: Hash) -> Result<Option<anchor::Stamp>, anchor::Error> {
         match require_local(entry, ANCHOR_USER) {
             Err(BackendError::NotFound) => return Ok(None),
             Err(error) => return Err(anchor_error(error)),
             Ok(()) => {}
         }
         // Once observed, disappearance is a mismatch, never a new slot.
-        let bytes = Secret(entry.get_secret().map_err(map_error).map_err(anchor_error)?);
+        let bytes = Secret(
+            entry
+                .get_secret()
+                .map_err(map_error)
+                .map_err(anchor_error)?,
+        );
         require_local(entry, ANCHOR_USER).map_err(anchor_error)?;
         Ok(Some(decode_stamp(key_digest, &bytes.0)?))
     }
@@ -374,10 +374,14 @@ mod tests {
 
     #[test]
     fn application_anchor_encoding_binds_owner_installation_and_kind() {
-        let owner = OwnerId::parse("fixture-owner").unwrap_or_else(|_| panic!("fixture operation failed"));
-        let authority = anchor::Key::new([1; 32], owner.clone(), anchor::Kind::Authority).unwrap_or_else(|_| panic!("fixture operation failed"));
-        let vault = anchor::Key::new([1; 32], owner.clone(), anchor::Kind::Vault).unwrap_or_else(|_| panic!("fixture operation failed"));
-        let other = anchor::Key::new([2; 32], owner, anchor::Kind::Authority).unwrap_or_else(|_| panic!("fixture operation failed"));
+        let owner =
+            OwnerId::parse("fixture-owner").unwrap_or_else(|_| panic!("fixture operation failed"));
+        let authority = anchor::Key::new([1; 32], owner.clone(), anchor::Kind::Authority)
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
+        let vault = anchor::Key::new([1; 32], owner.clone(), anchor::Kind::Vault)
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
+        let other = anchor::Key::new([2; 32], owner, anchor::Kind::Authority)
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
         let stamp = anchor::Stamp {
             revision: 23,
             digest: [3; 32],
@@ -398,9 +402,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable Windows logon and exclusive writer"]
     async fn windows_application_anchor_rejects_restored_sqlite() {
+        use super::super::{Purpose, Slot};
         use crate::credential_broker::{host, startup};
         use crate::{AccountId, AccountKey, ProviderId};
-        use super::super::{Purpose, Slot};
         use sqlx::sqlite::SqlitePoolOptions;
 
         struct Clock(u64);
@@ -427,7 +431,8 @@ mod tests {
 
         let db = pool().await;
         let restored = pool().await;
-        let owner = OwnerId::parse("fixture-owner").unwrap_or_else(|_| panic!("fixture operation failed"));
+        let owner =
+            OwnerId::parse("fixture-owner").unwrap_or_else(|_| panic!("fixture operation failed"));
         let mut installation = [0; 32];
         getrandom::fill(&mut installation).unwrap_or_else(|_| panic!("fixture operation failed"));
         let dir = tempfile::tempdir().unwrap_or_else(|_| panic!("fixture operation failed"));
@@ -438,7 +443,8 @@ mod tests {
                 db.clone(),
                 owner.clone(),
                 installation,
-                startup::Lease::acquire(&path).unwrap_or_else(|_| panic!("fixture operation failed")),
+                startup::Lease::acquire(&path)
+                    .unwrap_or_else(|_| panic!("fixture operation failed")),
                 true,
             )
             .unwrap_or_else(|_| panic!("fixture operation failed"))
@@ -476,7 +482,10 @@ mod tests {
             .execute(&restored)
             .await
             .unwrap_or_else(|_| panic!("fixture operation failed"));
-        service.set_available(2, true, true).await.unwrap_or_else(|_| panic!("fixture operation failed"));
+        service
+            .set_available(2, true, true)
+            .await
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
         let mut locator = [0; 32];
         getrandom::fill(&mut locator).unwrap_or_else(|_| panic!("fixture operation failed"));
         let slot = Slot {
@@ -484,17 +493,28 @@ mod tests {
             generation: 1,
             account: AccountKey {
                 owner: owner.clone(),
-                provider: ProviderId::parse("fixture").unwrap_or_else(|_| panic!("fixture operation failed")),
-                account: AccountId::parse("fixture-account").unwrap_or_else(|_| panic!("fixture operation failed")),
+                provider: ProviderId::parse("fixture")
+                    .unwrap_or_else(|_| panic!("fixture operation failed")),
+                account: AccountId::parse("fixture-account")
+                    .unwrap_or_else(|_| panic!("fixture operation failed")),
             },
             purpose: Purpose::Git,
             expires_ms: 100,
         };
         service
-            .create(3, slot.clone(), Secret::from_bytes(vec![7; 32]).unwrap_or_else(|_| panic!("fixture operation failed")), true)
+            .create(
+                3,
+                slot.clone(),
+                Secret::from_bytes(vec![7; 32])
+                    .unwrap_or_else(|_| panic!("fixture operation failed")),
+                true,
+            )
             .await
             .unwrap_or_else(|_| panic!("fixture operation failed"));
-        service.remove(4, &slot, true).await.unwrap_or_else(|_| panic!("fixture operation failed"));
+        service
+            .remove(4, &slot, true)
+            .await
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
         let revisions = service.revisions();
         assert!(revisions.0 > 0 && revisions.1 > 0);
         drop(service);
@@ -516,14 +536,25 @@ mod tests {
         assert!(!service.available());
         drop(service);
         // Fixture cleanup only: never expose deletion of real stamps.
-        let _lease = startup::Lease::acquire(&path).unwrap_or_else(|_| panic!("fixture operation failed"));
-        let witness = WindowsApplicationAnchor::new(owner.clone(), installation).unwrap_or_else(|_| panic!("fixture operation failed"));
-        let store = witness.store.lock().unwrap_or_else(|_| panic!("fixture operation failed"));
+        let _lease =
+            startup::Lease::acquire(&path).unwrap_or_else(|_| panic!("fixture operation failed"));
+        let witness = WindowsApplicationAnchor::new(owner.clone(), installation)
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
+        let store = witness
+            .store
+            .lock()
+            .unwrap_or_else(|_| panic!("fixture operation failed"));
         for kind in [anchor::Kind::Authority, anchor::Kind::Vault] {
-            let key = anchor::Key::new(installation, owner.clone(), kind).unwrap_or_else(|_| panic!("fixture operation failed"));
-            let entry = witness.entry(&store, &key).unwrap_or_else(|_| panic!("fixture operation failed"));
-            require_local(&entry, ANCHOR_USER).unwrap_or_else(|_| panic!("fixture operation failed"));
-            entry.delete_credential().unwrap_or_else(|_| panic!("fixture operation failed"));
+            let key = anchor::Key::new(installation, owner.clone(), kind)
+                .unwrap_or_else(|_| panic!("fixture operation failed"));
+            let entry = witness
+                .entry(&store, &key)
+                .unwrap_or_else(|_| panic!("fixture operation failed"));
+            require_local(&entry, ANCHOR_USER)
+                .unwrap_or_else(|_| panic!("fixture operation failed"));
+            entry
+                .delete_credential()
+                .unwrap_or_else(|_| panic!("fixture operation failed"));
         }
     }
 
