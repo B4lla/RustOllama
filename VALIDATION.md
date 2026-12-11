@@ -1,5 +1,12 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12: inferencia local GGUF delegada
+
+Linux: 88 pruebas de núcleo, 24 de daemon en suites enfocadas y build.
+Prueba opt-in adicional con CPU/llama.cpp: 5 tokens de prompt y 3 de
+generación; cancelación y falta de presupuesto no publican resultados.
+[Comandos y alcance](docs/adr/f15-local-gguf-delegation.md).
+
 ## PR-12: ciclo físico del worker local de solo lectura
 
 Linux: 88 pruebas del núcleo y 23 del daemon en las suites enfocadas,

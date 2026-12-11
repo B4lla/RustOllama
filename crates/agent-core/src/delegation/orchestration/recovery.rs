@@ -36,6 +36,10 @@ impl DispatchIntent {
         &self.task
     }
 
+    pub fn token_budget(&self) -> u64 {
+        self.token_budget
+    }
+
     pub fn node(&self) -> u64 {
         self.node
     }

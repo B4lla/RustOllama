@@ -84,7 +84,7 @@ pub struct Running {
     deadline: Instant,
 }
 
-fn elapsed_ms(parent_start: Instant) -> Result<u64, Error> {
+pub(crate) fn elapsed_ms(parent_start: Instant) -> Result<u64, Error> {
     let elapsed = Instant::now()
         .checked_duration_since(parent_start)
         .ok_or(Error::Clock)?;
@@ -303,7 +303,7 @@ async fn exchange(child: &mut Child, input: &[u8]) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn reap(child: &mut Child) -> bool {
+pub(crate) async fn reap(child: &mut Child) -> bool {
     drop(child.stdin.take());
     drop(child.stdout.take());
     if matches!(child.try_wait(), Ok(Some(_))) {

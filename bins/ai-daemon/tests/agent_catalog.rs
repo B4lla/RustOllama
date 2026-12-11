@@ -389,28 +389,54 @@ fn launched_for(
     ),
     Box<dyn Error>,
 > {
+    let runtime = if local {
+        (
+            ai_daemon::delegation_worker::WORKER,
+            ai_daemon::delegation_worker::profile_digest(),
+        )
+    } else {
+        ("case-worker", [7; 32])
+    };
+    placed(
+        epoch, fence, snapshot, ttl, local, runtime, [6; 32], [8; 32], 10,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placed(
+    epoch: u8,
+    fence: u8,
+    snapshot: [u8; 32],
+    ttl: u64,
+    local: bool,
+    runtime: (&str, [u8; 32]),
+    model_digest: [u8; 32],
+    configuration: [u8; 32],
+    tokens: u64,
+) -> Result<
+    (
+        ai_agent_core::delegation::orchestration::Coordinator,
+        ai_agent_core::delegation::orchestration::Dispatch,
+    ),
+    Box<dyn Error>,
+> {
     use ai_agent_core::delegation::{Model, orchestration as o};
     use ai_domain::{EvidenceId, RunId};
     use std::collections::BTreeSet;
 
     let scope = host_scope()?;
     let parent = RunId::parse("review-run")?;
-    let model = if local {
+    let model = if runtime.0 == ai_daemon::delegation_worker::WORKER {
         ai_daemon::delegation_worker::PROFILE_MODEL
     } else {
         "fixture"
     };
-    let mut coordinator = queued_snapshot(epoch, 10, snapshot, ttl, model)?;
+    let mut coordinator = queued_snapshot(epoch, tokens, snapshot, ttl, model)?;
     let candidate = o::Candidate {
         id: 1,
         node: 7,
         node_epoch: [5; 32],
-        worker: if local {
-            ai_daemon::delegation_worker::WORKER
-        } else {
-            "case-worker"
-        }
-        .into(),
+        worker: runtime.0.into(),
         location: if local {
             o::Location::LocalSecondary
         } else {
@@ -420,13 +446,9 @@ fn launched_for(
         model: Model::Local {
             model: model.into(),
         },
-        model_digest: [6; 32],
-        runtime_digest: if local {
-            ai_daemon::delegation_worker::profile_digest()
-        } else {
-            [7; 32]
-        },
-        configuration: [8; 32],
+        model_digest,
+        runtime_digest: runtime.1,
+        configuration,
         policy_revision: [3; 32],
         quality_policy: [4; 32],
         evidence: EvidenceId::parse("candidate")?,
@@ -991,5 +1013,180 @@ async fn spawn_failure_keeps_the_attempt_pending_without_retry() -> TestResult {
         recovery(dir.path())?["unresolved"].as_array().map(Vec::len),
         Some(1)
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Linux llama.cpp bridge and a GGUF fixture; see F15 ADR"]
+async fn real_gguf_delegation_generates_reviews_and_cancels() -> TestResult {
+    use ai_agent_core::delegation::{State, orchestration::Review};
+    use ai_daemon::inference_worker::{self as worker, Files, Outcome};
+    use ai_domain::EvidenceId;
+    use sha2::{Digest, Sha256};
+    let read = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = read("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = read("RUSTOLLAMA_F15_GGUF")?;
+    let runtime_digest = Sha256::digest(fs::read(&executable)?).into();
+    let model_digest = Sha256::digest(fs::read(&gguf)?).into();
+    assert!(matches!(
+        Files::verify(&executable, [1; 32], &gguf, model_digest),
+        Err(worker::Error::Identity)
+    ));
+    let files =
+        Files::verify(&executable, runtime_digest, &gguf, model_digest).map_err(core_error)?;
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let prompt = "hello";
+    let snapshot = Sha256::digest(prompt.as_bytes()).into();
+    let route = (worker::WORKER, runtime_digest);
+    let config = worker::configuration();
+    let (mut coord, d) = placed(
+        19,
+        19,
+        snapshot,
+        10_000,
+        true,
+        route,
+        model_digest,
+        config,
+        8,
+    )?;
+    let r = &d.reservation;
+    assert!(matches!(
+        worker::start(
+            &mut coord,
+            dir.path(),
+            &files,
+            &d,
+            std::time::Instant::now(),
+            "other".into()
+        ),
+        Err(worker::Error::Invalid)
+    ));
+    let running = worker::start(
+        &mut coord,
+        dir.path(),
+        &files,
+        &d,
+        std::time::Instant::now(),
+        prompt.into(),
+    )
+    .map_err(core_error)?;
+    assert_eq!(
+        recovery(dir.path())?["unresolved"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let outcome = running
+        .finish(&mut coord, std::future::pending())
+        .await
+        .map_err(core_error)?;
+    let Outcome::AwaitingReview(g) = outcome else {
+        return Err(io::Error::other(format!("runtime did not generate: {outcome:?}")).into());
+    };
+    assert_eq!(
+        (g.prompt_tokens, g.completion_tokens, g.text.as_str()),
+        (5, 3, "aaa")
+    );
+    assert_eq!(
+        coord
+            .state(&r.scope, &r.parent, &r.task)
+            .map_err(core_error)?,
+        State::AwaitingReview
+    );
+    assert!(
+        coord
+            .active(&r.scope, &r.parent)
+            .map_err(core_error)?
+            .is_empty()
+    );
+    let report = coord
+        .pending(&r.scope, &r.parent, &r.task)
+        .map_err(core_error)?;
+    assert_eq!(
+        report.result.tokens,
+        Some(g.prompt_tokens + g.completion_tokens)
+    );
+    eprintln!(
+        "GGUF proof: prompt={}, completion={}, text_bytes={}",
+        g.prompt_tokens,
+        g.completion_tokens,
+        g.text.len()
+    );
+    let review = Review {
+        task: r.task.clone(),
+        result_evidence: report.result.evidence.clone(),
+        snapshot,
+        evidence: EvidenceId::parse("explicit-gguf-review")?,
+        accepted: true,
+    };
+    coord
+        .review(&r.scope, &r.parent, review, true)
+        .map_err(core_error)?;
+    ai_daemon::agent_catalog::record_history(
+        dir.path(),
+        &r.scope,
+        &coord
+            .seal_history(&r.scope, &r.parent)
+            .map_err(core_error)?,
+    )?;
+
+    for (epoch, budget, cancel) in [(20, 8, true), (21, 2, false)] {
+        let (mut coord, d) = placed(
+            epoch,
+            epoch,
+            snapshot,
+            10_000,
+            true,
+            route,
+            model_digest,
+            config,
+            budget,
+        )?;
+        let r = &d.reservation;
+        let running = worker::start(
+            &mut coord,
+            dir.path(),
+            &files,
+            &d,
+            std::time::Instant::now(),
+            prompt.into(),
+        )
+        .map_err(core_error)?;
+        let outcome = running
+            .finish(&mut coord, async move {
+                if !cancel {
+                    std::future::pending::<()>().await;
+                }
+            })
+            .await
+            .map_err(core_error)?;
+        assert_eq!(
+            outcome,
+            if cancel {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            }
+        );
+        assert!(
+            coord
+                .active(&r.scope, &r.parent)
+                .map_err(core_error)?
+                .is_empty()
+        );
+        assert!(coord.pending(&r.scope, &r.parent, &r.task).is_err());
+        ai_daemon::agent_catalog::record_history(
+            dir.path(),
+            &r.scope,
+            &coord
+                .seal_history(&r.scope, &r.parent)
+                .map_err(core_error)?,
+        )?;
+    }
+    assert_eq!(recovery(dir.path())?["terminal_intents"], 3);
     Ok(())
 }
