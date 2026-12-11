@@ -20,7 +20,7 @@ type NativeHost<P,A>=AuthorizedHost<ObservedHost<PreparedHost<P>>,A>;
 pub enum Error{
     Directory,Owner,Store(StoreError),Journal(journal::Error),
     Catalog(catalog::Error),Dispatch(dispatch::Error),Control(control::Error),
-    Endpoint(linux::Error),Clock,Unresolved,
+    Endpoint(linux::Error),Broker(wire::Error),Clock,Unresolved,
 }
 /// Parameters supplied by trusted application code after explicit account
 /// selection. No network request decoder or caller-supplied identity grant.
@@ -221,4 +221,47 @@ where
     let platform=ai_provider_gateway::claude::manual::linux_platform::LinuxPlatform::new(
         launcher,clock,painter,parent,size);
     Service::open(dir,request,platform,authority,observer,broker,admission).await
+}
+
+/// Concrete process-pinned broker composition for the trusted application.
+/// The same clock must have been supplied to account/config observers before
+/// selection. No default launcher, approval UI or synthetic event source.
+#[cfg(feature="claude-native-linux-lab")]
+pub mod pinned {
+    use super::*;
+    use ai_provider_gateway::claude::manual::{
+        ProcessRef,linux_platform::{AtomicLauncher,LinuxPlatform},
+        live_surface::{SessionClock,local_panel::Painter,linux_pty::Size},
+        dispatch::control::wire::worker::linux::broker::{self,Admit,Broker,NativeUi,Revocation},
+    };
+    pub type PinnedService<L,V,A,U> = Service<LinuxPlatform<L,SessionClock,V>,A,
+        Broker<SessionClock,U>,Admit<SessionClock,U>>;
+    pub struct NativeRequest {
+        pub session:Request,
+        pub ui_process:ProcessRef,
+        pub ui_executable:std::path::PathBuf,
+        pub delegated_parent:std::path::PathBuf,
+        pub size:Size,
+    }
+    /// The caller obtains UI process identity from its trusted launcher,
+    /// not from an IPC request. Service::open verifies the persisted owner.
+    pub async fn open<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi>(
+        dir:&Path,request:NativeRequest,clock:SessionClock,launcher:L,painter:V,
+        authority:A,observer:Box<dyn config_review::Observer>,ui:U)
+        ->Result<(PinnedService<L,V,A,U>,Revocation<SessionClock,U>),Error>{
+        let (admit,broker,revoke)=broker::bind(clock.clone(),ui,request.session.scope.owner.clone(),
+            request.ui_process,request.ui_executable).map_err(Error::Broker)?;
+        let service=open_native_linux(dir,request.session,launcher,clock,painter,
+            request.delegated_parent,request.size,authority,observer,broker,admit).await?;
+        Ok((service,revoke))
+    }
+    /// Explicit owner loss/shutdown. Do not rely on the next poll alone.
+    /// Both revocation and stop admission run even if one of them fails.
+    /// The caller still owns service and must drain/reconcile before close.
+    pub fn revoke_and_stop<L:AtomicLauncher,V:Painter,A:authorization::Authority,U:NativeUi>(
+        service:&mut PinnedService<L,V,A,U>,revoke:&Revocation<SessionClock,U>)->Result<(),Error>{
+        let denied=revoke.revoke().map_err(Error::Broker);
+        let stopped=service.stop_admission();
+        stopped.and(denied)
+    }
 }

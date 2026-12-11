@@ -133,7 +133,11 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
         let Some(peer)=self.peer.take() else{return Ok(());};
         let Peer{stream,mut connection,..}=peer;
         drop(stream);
-        connection.disconnect(&mut self.control).map_err(|_|Error::Uncertain)
+        let revoked=self.authority.connection_closed(&connection.principal).map_err(Error::Wire);
+        let cleanup=connection.disconnect(&mut self.control).map_err(|_|Error::Uncertain);
+        // Cleanup is mandatory even if broker revocation failed. Prioritize
+        // unresolved native ownership over the connection error.
+        cleanup.and(revoked)
     }
     /// Irreversible admission shutdown; keep ticking until quiescent or
     /// report unresolved recovery to the daemon. Never silently adopt.
@@ -164,12 +168,19 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
             peer.connection.principal.clone()
         };
         self.control.key(&principal,key).map_err(|_|Error::Denied)?;
+        if !self.control.snapshot(&principal).map_err(|_|Error::Denied)?.human_input_observed{
+            return Err(Error::Busy);
+        }
         if self.authority.authenticate_local_human(&principal).is_err(){
             self.close()?;return Err(Error::Denied);
         }
         self.time()?;
-        self.authority.authenticate_terminal_event(&principal,key,sequence,&action)
-            .map_err(Error::Wire)?;
+        if let Err(e)=self.authority.authenticate_terminal_event(&principal,key,sequence,&action){
+            // Authentication failures cannot be converted into a later retry
+            // of the same input. Close first, then report the denial.
+            self.close()?;
+            return Err(Error::Wire(e));
+        }
         let now=self.time()?;
         if self.authority.authenticate_local_human(&principal).is_err(){
             self.close()?;return Err(Error::Denied);

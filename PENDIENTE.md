@@ -478,3 +478,5 @@ F14: ruta local tipada supervisor/host/Platform para tecla y resize, preflight y
 F14: ruta de eventos locales Worker/Control/Dispatcher/Endpoint/Service conectada, broker de gesto exacto por defecto deniega, secuencia separada y sin frame de terminal. Helper Linux opt-in compone platform/daemon; faltan implementaciones reales AtomicLauncher, origen de eventos autenticado, Painter GUI y broker. No compilar/pruebas por petición explícita.
 
 F14: broker Linux de admisión por UID/PID de kernel y proceso/ejecutable fijado, recibos aleatorios, aprobación exacta con plazo, revocación y secuencia de evento. Falta NativeUi real con origen de gesto confiable, AtomicLauncher, GUI y autenticación proveedor. Desarrollo sin compilación/pruebas.
+
+F14: composición pinned del servicio Linux con broker real de proceso fijado, reloj monotónico compartido, revocación en EOF/error y cierre explícito de admisión con limpieza independiente; faltan NativeUi real, AtomicLauncher, Painter y login proveedor. Sólo desarrollo sin pruebas/build.

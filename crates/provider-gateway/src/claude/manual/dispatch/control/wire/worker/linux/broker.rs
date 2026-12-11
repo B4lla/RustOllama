@@ -104,6 +104,14 @@ impl<C:Clock,U:NativeUi> Authority for Broker<C,U>{
     fn authenticate_local_human(&mut self,p:&Principal)->Result<(),Error>{
         self.0.try_borrow_mut().map_err(|_|Error::Busy)?.authenticate(p).map(|_|())
     }
+    fn connection_closed(&mut self,p:&Principal)->Result<(),Error>{
+        let mut s=self.0.try_borrow_mut().map_err(|_|Error::Busy)?;
+        // A prior explicit revocation already destroyed the principal.
+        if s.revoked&&s.principal.is_none(){return Ok(());}
+        if s.principal.as_ref()!=Some(p){return Err(Error::Denied);}
+        s.revoked=true;s.principal=None;s.last_event=None;
+        Ok(())
+    }
     fn authorize(&mut self,intent:&Intent)->Result<Grant,Error>{
         let mut s=self.0.try_borrow_mut().map_err(|_|Error::Busy)?;
         let before=s.authenticate(&intent.principal)?;
@@ -157,6 +165,6 @@ impl<C:Clock,U:NativeUi> Revocation<C,U>{
     /// the service must continue polling and stopping retained resources.
     pub fn revoke(&self)->Result<(),Error>{
         let mut s=self.0.try_borrow_mut().map_err(|_|Error::Busy)?;
-        s.revoked=true;s.principal=None;Ok(())
+        s.revoked=true;s.principal=None;s.last_event=None;Ok(())
     }
 }

@@ -100,6 +100,9 @@ pub trait Authority{
     fn now_ms(&self)->Result<u64,Error>;
     fn authenticate_local_human(&mut self,principal:&Principal)->Result<(),Error>;
     fn authorize(&mut self,intent:&Intent)->Result<Grant,Error>;
+    /// Notification after the physical connection closes. Must revoke only
+    /// this connection and never prevent independent native cleanup.
+    fn connection_closed(&mut self,_principal:&Principal)->Result<(),Error>{Ok(())}
     /// In-process UI event boundary only. Implementations must verify the
     /// exact event/session against native human input, not a caller's flag
     /// or possession of a session ID. Never log the key. Default deny.

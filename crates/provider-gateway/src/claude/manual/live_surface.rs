@@ -40,6 +40,21 @@ pub trait View {
 pub trait Clock {
     fn now_ms(&self) -> Result<u64, Error>;
 }
+/// A shared monotonic time domain for account evidence, broker, daemon and
+/// terminal. Clone retains the original epoch; never restore these times
+/// from disk or mix samples from distinct daemon incarnations.
+#[derive(Clone)]
+pub struct SessionClock { origin:std::time::Instant }
+impl SessionClock {
+    pub fn new()->Self{Self{origin:std::time::Instant::now()}}
+}
+impl Default for SessionClock {fn default()->Self{Self::new()}}
+impl Clock for SessionClock {
+    fn now_ms(&self)->Result<u64,Error>{
+        let elapsed=std::time::Instant::now().checked_duration_since(self.origin).ok_or(Error::Clock)?;
+        u64::try_from(elapsed.as_millis()).map_err(|_|Error::Clock)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase { Sealed, HumanOnly, Closing, Closed, Uncertain }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
