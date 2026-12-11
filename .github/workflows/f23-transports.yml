@@ -1,10 +1,14 @@
 name: F23 inference transport contracts
 on:
+  push:
+    branches: [feature/f23-transportes]
   pull_request:
     paths:
       - '.github/workflows/f23-transports.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/runtime/**'
       - 'crates/persistence/tests/product_cursor.rs'
       - 'crates/runtime-llamacpp/**'
       - 'scripts/validation/f23_route_campaign*.py'
@@ -26,8 +30,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
-      - run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features rpc-mtls,rpc-lab-runner
-      - run: cargo +1.85.1 clippy --locked -p ai-runtime-llamacpp --features rpc-mtls,rpc-lab-runner --all-targets -- -D warnings
+      - run: cargo +1.85.1 test --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features
+      - run: cargo +1.85.1 clippy --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features --all-targets -- -D warnings
+
+      - run: cargo +1.85.1 build --locked -p ai-runtime -p ai-runtime-llamacpp --all-features --bins
 
   migration-regression:
     runs-on: ubuntu-latest
