@@ -53,6 +53,8 @@ scheduler-probe message-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSA
 scheduler-probe message-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVISIONS.json REVIEW_SHA --confirm-copy
 scheduler-probe result-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA
 scheduler-probe result-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE DEST OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVIEW_SHA --confirm-copy
+scheduler-probe approval-rotation-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- OLD_KEY OLD_SHA NEW_KEY NEW_SHA
+scheduler-probe approval-rotation-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- OLD_KEY OLD_SHA NEW_KEY NEW_SHA REVIEW_SHA --confirm-retire-authority
 scheduler-probe approval-init ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- KEY_REF KEY_SHA --confirm-require-approval
 scheduler-probe approval-issue ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR CONFIG.json CONFIG_SHA --confirm-issue
 scheduler-probe approval-status ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG_SHA
@@ -320,6 +322,26 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
             let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
             let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
             vault_rotation::results(&root,&scope,Path::new(src),Path::new(dst),&old,&new,Some(review)).await?;
+        },
+        ("approval-rotation-preview",[old,oldsha,new,newsha])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope.clone()).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
+            let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
+            local_approval::rotate(&root,&scope,&old,&new,None)?;
+        },
+        ("approval-rotation-apply",[old,oldsha,new,newsha,review,c]) if c=="--confirm-retire-authority"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let mut conn=root.connect(false,true).await?;
+            let store=SqliteCheckpointStore::open(&mut conn).await.map_err(error)?;
+            let q=EditorSession::open(store,scope.clone()).await.map_err(error)?;
+            drop(q);conn.close().await?;
+            let old=sealed_result::KeySpec{path:PathBuf::from(old),sha256:oldsha.clone()};
+            let new=sealed_result::KeySpec{path:PathBuf::from(new),sha256:newsha.clone()};
+            local_approval::rotate(&root,&scope,&old,&new,Some(review))?;
         },
         ("approval-init",[key,sha,c]) if c=="--confirm-require-approval"=>{
             let root=Root::lock(Path::new(&a[1]))?;

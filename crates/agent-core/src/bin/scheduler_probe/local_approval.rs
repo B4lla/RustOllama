@@ -58,10 +58,103 @@ fn verify(t:&Ticket,body:&Body,key:&[u8;32])->Result<()>{
         .map_err(|_|"approval authentication failed")?;
     if !plain.is_empty(){return Err("approval payload invalid".into());}Ok(())
 }
-fn load_policy(root:&Root)->Result<Option<Policy>>{
-    read(&root.path.join(POLICY))?.map(|raw|serde_json::from_slice(&raw).map_err(|_|"invalid launch policy".into())).transpose()
+fn raw_policy(root:&Root)->Result<Option<Policy>>{
+    let p:Option<Policy>=read(&root.path.join(POLICY))?.map(|raw|serde_json::from_slice(&raw)).transpose()?;
+    if let Some(p)=&p{digest(&p.key_sha256)?;if p.version!=1{return Err("invalid launch policy version".into());}}
+    Ok(p)
 }
+fn retirement(root:&Root,sha:&str)->Result<PathBuf>{
+    digest(sha)?;Ok(root.path.join(format!("authority-retire-{sha}.json")))
+}
+fn load_policy(root:&Root)->Result<Option<Policy>>{
+    let p=raw_policy(root)?;
+    if let Some(p)=&p{
+        if read(&retirement(root,&p.key_sha256)?)?.is_some(){return Err("authority rotation pending; explicit resume required".into());}
+    }else{
+        for e in fs::read_dir(&root.path)?{
+            if e?.file_name().to_str().is_some_and(|s|s.starts_with("authority-retire-")){
+                return Err("authority policy missing with retirement history".into());
+            }
+        }
+    }
+    Ok(p)
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rotation{old:Policy,new:Policy}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement{rotation:Rotation,old_nonce:[u8;24],old_tag:[u8;16],new_nonce:[u8;24],new_tag:[u8;16]}
+fn rotation_digest(r:&Rotation)->Result<String>{
+    Ok(hash(&serde_json::to_vec(&("rustollama-authority-rotation-v1",r))?))
+}
+fn rotation_tag(r:&Rotation,key:&[u8;32],nonce:&[u8;24],role:&str)->Result<[u8;16]>{
+    let cipher=XChaCha20Poly1305::new_from_slice(key).map_err(|_|"authority key invalid")?;
+    let aad=serde_json::to_vec(&("rustollama-authority-retirement-v1",role,r))?;
+    let ct=cipher.encrypt(XNonce::from_slice(nonce),Payload{msg:&[],aad:&aad}).map_err(|_|"authority tag failed")?;
+    ct.try_into().map_err(|_|"authority tag length".into())
+}
+impl Retirement{
+    fn create(rotation:Rotation,old:&[u8;32],new:&[u8;32])->Result<Self>{
+        let mut old_nonce=[0;24];let mut new_nonce=[0;24];
+        getrandom::fill(&mut old_nonce).map_err(|_|"OS randomness unavailable")?;
+        getrandom::fill(&mut new_nonce).map_err(|_|"OS randomness unavailable")?;
+        Ok(Self{old_tag:rotation_tag(&rotation,old,&old_nonce,"old")?,
+            new_tag:rotation_tag(&rotation,new,&new_nonce,"new")?,rotation,old_nonce,new_nonce})
+    }
+    fn verify(&self,r:&Rotation,old:&[u8;32],new:&[u8;32])->Result<()>{
+        if &self.rotation!=r{return Err("authority retirement context mismatch".into());}
+        for (role,key,nonce,tag) in [("old",old,&self.old_nonce,&self.old_tag),("new",new,&self.new_nonce,&self.new_tag)]{
+            let cipher=XChaCha20Poly1305::new_from_slice(key).map_err(|_|"authority key invalid")?;
+            let aad=serde_json::to_vec(&("rustollama-authority-retirement-v1",role,r))?;
+            let plain=cipher.decrypt(XNonce::from_slice(nonce),Payload{msg:tag,aad:&aad}).map_err(|_|"authority retirement authentication failed")?;
+            if !plain.is_empty(){return Err("authority retirement payload invalid".into());}
+        }
+        Ok(())
+    }
+}
+fn replace_policy(root:&Root,p:&Policy)->Result<()>{
+    let mut t=tempfile::NamedTempFile::new_in(&root.path)?;
+    t.write_all(&serde_json::to_vec(p)?)?;t.as_file().sync_all()?;
+    t.persist(root.path.join(POLICY)).map_err(|_|"authority policy replacement failed")?;
+    #[cfg(unix)] File::open(&root.path)?.sync_all()?;
+    Ok(())
+}
+/// Called only under the scheduler root lock and a quiescent EditorSession.
+/// Publish retirement intent first: current binaries deny launch until the
+/// exact reviewed replacement has been completed. No automatic rollback.
+pub(super) fn rotate(root:&Root,s:&Scope,old:&KeySpec,new:&KeySpec,expected:Option<&str>)->Result<()>{
+    if old.sha256==new.sha256{return Err("authority rotation requires a distinct key".into());}
+    let r=Rotation{old:policy(root,s,&old.sha256),new:policy(root,s,&new.sha256)};
+    let current=raw_policy(root)?.ok_or("launch policy missing")?;
+    if current!=r.old&&current!=r.new{return Err("authority rotation scope/key mismatch".into());}
+    if read(&retirement(root,&new.sha256)?)?.is_some(){return Err("retired authority cannot be reused".into());}
+    let old_key=sealed_result::key(old,&[root.path.as_path()])?;
+    let new_key=sealed_result::key(new,&[root.path.as_path()])?;
+    let path=retirement(root,&old.sha256)?;
+    let receipt=read(&path)?.map(|raw|serde_json::from_slice::<Retirement>(&raw)).transpose()?;
+    if let Some(receipt)=&receipt{receipt.verify(&r,&old_key,&new_key)?;}
+    if current==r.new&&receipt.is_none(){return Err("authority replacement lacks retirement evidence".into());}
+    let review=rotation_digest(&r)?;
+    if let Some(expected)=expected{
+        digest(expected)?;
+        if expected!=review{return Err("authority rotation review changed".into());}
+        if current==r.old{
+            if receipt.is_none(){
+                let intent=Retirement::create(r.clone(),&old_key,&new_key)?;
+                write(&path,&serde_json::to_vec(&intent)?)?;
+            }
+            replace_policy(root,&r.new)?;
+        }
+        if load_policy(root)?!=Some(r.new.clone()){return Err("authority replacement verification failed".into());}
+    }
+    output(&serde_json::json!({"review_sha256":review,"old_key_sha256":old.sha256,"new_key_sha256":new.sha256,
+        "state":if expected.is_some()||current==r.new{"applied"}else if receipt.is_some(){"pending"}else{"preview"},
+        "old_tickets_invalidated":expected.is_some()||receipt.is_some(),"keys_deleted":false,"product_authority":false}))
+}
+
 pub(super) fn init(root:&Root,s:&Scope,spec:&KeySpec)->Result<()>{
+    if load_policy(root)?.is_some(){return Err("launch policy already initialized".into());}
     let _k=sealed_result::key(spec,&[root.path.as_path()])?;
     write(&root.path.join(POLICY),&serde_json::to_vec(&policy(root,s,&spec.sha256))?)?;
     output(&serde_json::json!({"required":true,"key_sha256":spec.sha256,"product_authority":false}))
@@ -124,7 +217,14 @@ pub(super) fn status(root:&Root,s:&Scope,sha:&str,revoke:bool)->Result<()>{
     let (ticket,closed)=paths(root,sha)?;
     let raw=read(&ticket)?.ok_or("approval missing")?;
     let t:Ticket=serde_json::from_slice(&raw).map_err(|_|"invalid approval record")?;
-    if t.body.policy!=p||t.body.config_sha256!=sha{return Err("approval mismatch".into());}
+    if t.body.config_sha256!=sha||t.body.policy!=policy(root,s,&t.body.policy.key_sha256){return Err("approval mismatch".into());}
+    let retired=t.body.policy!=p;
+    if retired{
+        let record=read(&retirement(root,&t.body.policy.key_sha256)?)?.ok_or("approval authority mismatch")?;
+        let record:Retirement=serde_json::from_slice(&record)?;
+        if record.rotation.old!=t.body.policy{return Err("approval retirement mismatch".into());}
+        if revoke{return Err("retired authority ticket cannot be revoked again".into());}
+    }
     let fingerprint=hash(&raw);
     let status=match read(&closed)?{
         Some(raw)=>{
@@ -134,9 +234,10 @@ pub(super) fn status(root:&Root,s:&Scope,sha:&str,revoke:bool)->Result<()>{
             state
         },
         None if revoke=>{write(&closed,&serde_json::to_vec(&("revoked",fingerprint))?)?;"revoked".into()},
+        None if retired=>"retired".into(),
         None=>"issued".into()
     };
-    output(&serde_json::json!({"config_sha256":sha,"state":status,"expires_ms":t.body.expires_ms,"tag_verified":false,"live_worker_authenticated":false}))
+    output(&serde_json::json!({"config_sha256":sha,"state":status,"authority_retired":retired,"expires_ms":t.body.expires_ms,"tag_verified":false,"live_worker_authenticated":false}))
 }
 #[cfg(test)]
 mod tests{
@@ -155,6 +256,38 @@ mod tests{
         changed=b.clone();changed.max_runs=2;assert!(verify(&t,&changed,&key).is_err());
         t.body=changed.clone();assert!(verify(&t,&changed,&key).is_err());
         t.body=b.clone();t.tag[0]^=1;assert!(verify(&t,&b,&key).is_err());Ok(())
+    }
+    #[test]
+    fn retirement_requires_both_keys_and_exact_context()->Result<()>{
+        let old=body().policy;
+        let mut new=old.clone();new.key_sha256="b".repeat(64);
+        let r=Rotation{old,new};let receipt=Retirement::create(r.clone(),&[7;32],&[8;32])?;
+        receipt.verify(&r,&[7;32],&[8;32])?;
+        assert!(receipt.verify(&r,&[9;32],&[8;32]).is_err());
+        assert!(receipt.verify(&r,&[7;32],&[9;32]).is_err());
+        let mut other=r.clone();other.new.workspace="different".into();
+        assert_ne!(rotation_digest(&r)?,rotation_digest(&other)?);
+        assert!(receipt.verify(&other,&[7;32],&[8;32]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn pending_retirement_blocks_policy_until_replaced()->Result<()>{
+        let d=tempfile::tempdir()?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700))?;}
+        let root=Root::lock(d.path())?;
+        let old=body().policy;
+        let mut new=old.clone();new.key_sha256="b".repeat(64);
+        write(&root.path.join(POLICY),&serde_json::to_vec(&old)?)?;
+        assert_eq!(load_policy(&root)?,Some(old.clone()));
+        let r=Rotation{old:old.clone(),new:new.clone()};
+        let intent=Retirement::create(r,&[7;32],&[8;32])?;
+        let path=retirement(&root,&old.key_sha256)?;
+        write(&path,&serde_json::to_vec(&intent)?)?;
+        assert!(load_policy(&root).is_err());
+        replace_policy(&root,&new)?;
+        assert_eq!(load_policy(&root)?,Some(new));
+        assert!(read(&path)?.is_some());
+        Ok(())
     }
     #[test]
     fn immutable_closure_never_overwrites()->Result<()>{

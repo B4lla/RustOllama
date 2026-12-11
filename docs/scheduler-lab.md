@@ -104,3 +104,7 @@ SQLite lab v3 es la instalación nueva; `upgrade` migra v1 y `upgrade_v2` migra 
 ## Presentación de automatizaciones (ADR-063)
 
 `presentation` provee modelos acotados de listado, detalle, calendario UTC, filtros y estado de referencia/worker/cobertura; coste de proveedor pendiente de comprobación live. `presentation::editor` (feature calendar) transforma recurrencia simplificada en RRULE y preview local/UTC/DST, contexto explícito y borrador de calendario; no guarda ni autoriza. `ui_review` + `ui_apply_review` requieren revisión/generación exactas y confirmación del host; sólo pausa/reanuda/cancela en lab. `ui_occurrence_history` pagina hasta generación fija sin payload crudo. `notice` propone mensajes genéricos no sensibles; no envía ni garantiza dedup tras restart. No hay shell gráfico; ADR-001 abierto. No usar estos contratos como permisos, autenticación ni evidencia de worker físico.
+
+## Rotación de autoridad local (ADR-112)
+
+`approval-rotation-preview` y `approval-rotation-apply ... REVIEW_SHA --confirm-retire-authority` requieren ambas claves y sesión quiescente. El intent de retiro bloquea los lanzamientos hasta completar el reemplazo exacto. No reemitir ni borrar tickets; conservar claves antiguas y usar configuración nueva aprobada. No combinar con binarios anteriores a ADR-112. Ver `docs/adr/112-scheduler-local-authority-rotation.md`.

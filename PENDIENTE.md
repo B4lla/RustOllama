@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-112): rotación de autoridad local con preview/apply, intención autenticada por ambas claves, bloqueo de lanzamiento durante transición, reanudación exacta y conservación de tickets. Dos tests escritos no ejecutados.
+- [ ] F16 producto: política de retención/depuración, exclusión de consumidores antiguos, custodia y autoridad real del broker/worker, pruebas físicas y compilación/lockfile.
+
 - [x] F16 (ADR-111): rotación copy-only de vaults sellados de mensajes/resultados, revisión por digest, verificación completa, publicación marker al final y conservación de origen/claves. Dos tests escritos no ejecutados.
 - [ ] F16 producto: cutover y política de retención/destrucción de claves, rotación de autoridad, broker/worker, proveedores, IPC, compilación/lockfile y pruebas físicas.
 
