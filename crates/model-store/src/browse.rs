@@ -18,7 +18,7 @@ model-store-probe apply-version ROOT OWNER_HASH LIBRARY_HASH MAX_ITEMS TAG EXPEC
   ACTION=create|update (manifest), rollback (revision), adopt|retire (-); new tag EXPECTED_TAG_HASH is 64 zeros.\n\
 Use only on a trusted operator-owned private CAS. Owner/library hashes are asserted bindings, not authentication.";
 
-fn hash(s:&str)->Result<[u8;32]>{
+pub(super) fn hash(s:&str)->Result<[u8;32]>{
     if s.len()!=64||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("invalid SHA-256".into());}
     let mut out=[0;32];
     for (i,pair) in s.as_bytes().chunks_exact(2).enumerate(){
@@ -26,8 +26,8 @@ fn hash(s:&str)->Result<[u8;32]>{
     }
     Ok(out)
 }
-fn hex(h:[u8;32])->String{h.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
-fn now()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)}
+pub(super) fn hex(h:[u8;32])->String{h.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+pub(super) fn now()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)}
 fn model(m:&Model)->Value{
     json!({"manifest":m.manifest,"blob":m.blob,"bytes":m.bytes,"architecture":m.architecture,
         "context":m.context,"file_type":m.file_type,"license":m.license,

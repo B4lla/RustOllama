@@ -25,3 +25,7 @@ installed_models proyecta manifests CAS observados (incluye imports sin alias), 
 ## Integración CLI de modelos locales
 
 La herramienta existente model-store-probe proyecta inventario local, rehash puntual y catálogo offline filtrado desde snapshot con SHA/TTL originales. Reutiliza Store, installed_models y Catalog, sin dependencia nueva. JSON diferencia manifest observado, hash verificado y runtime desconocido; catálogo sin firma de publisher ni red. Identidades declaradas por operador confiable, no auth OS o IPC. No sustituye el host de bibliotecas. Desarrollo sin compilación/validación en este incremento.
+
+## Gestión local de trabajos
+
+La CLI model-store-probe presenta inventario de checkpoints, readiness, progreso, reserva y cuota lógica; permite pausa offline y recuperación revisada mediante fingerprint. Identidad de operador declarada, sin autoridad IPC, ningún URL/ETag expuesto. Reanudación/instalación exigen Spec fresco y autorización propia; no se interrumpe writer activo. Sin scheduler/daemon y UI.

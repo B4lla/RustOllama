@@ -6,6 +6,7 @@ use serde::{Deserialize,Serialize};
 use sha2::{Sha256,Digest};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom,BufReader},path::{Path,PathBuf}};
 use tempfile::NamedTempFile;
+pub mod offline;
 pub const MAX_RANGE:u64=8*1024*1024;
 const MAX_JOBS:usize=64;
 #[derive(Debug)]

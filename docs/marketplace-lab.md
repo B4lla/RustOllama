@@ -100,3 +100,7 @@ Los comandos `lab-export-settings`, `lab-preview-settings`, `lab-apply-settings`
 ## MCP manual y journal de instalación remoto
 
 Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entrada `custom-ID`, versión y endpoint exactos, sin confianza de publisher ni permisos. Revisión aparte para instalación. `installation_journal::Plan::authorize_commit` y `Catalog::apply_committed_remote` conectan revisión/receipt con la proyección de install/update/rollback/remove y retirada de exposures. El host debe persistir atómicamente primero (PR #1), autenticar scope y reconciliar ante fallo; sin UI ni ejecución.
+
+## Controles offline de descargas
+
+`model-store-probe downloads ROOT OWNER_HASH LIBRARY_HASH MAX_JOBS MAX_ITEMS` muestra inventario, progreso y readiness. `preview-pause` / `apply-pause` y `preview-recovery` / `apply-recovery` usan revisión exacta de 60 s con nonce explícito y fingerprint. `quota` muestra admisión lógica, sin prometer reserva de volumen compartido. Ver `--help`. La pausa no interrumpe writer activo ni concede reanudación; requiere lock libre. No ejecuta descarga ni borra blobs.
