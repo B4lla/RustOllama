@@ -642,6 +642,43 @@ F06b/F04d (ADR-055 en rama questions): ResponseBlock v1 usa envelope host scope/
 
 Incremento F06b/F04d: Frame host-owned recibe UTF-8 fragmentado por secuencia, límite 64 KiB/1024 chunks y TTL, sólo publica al completar; poison/cancel/timeout conserva bloque anterior y fallback constante. Orden de creación estable, pregunta activa sólo antes de expiración. SourceRef revisada por host liga bloque/body/node/root/path/rango/hash/evidencia, reutiliza validación de read y devuelve Current/Stale/Unknown sólo con permiso externo y observación exacta; no abre archivo. SVG generado con elementos fijos, texto XML escapado, sin scripts/links/recursos externos, tamaño de salida y viewport acotados, provenance visible y descripción textual; preview simple sin layout general, routing avanzado, rasterización o renderer. Seis pruebas adicionales escritas, no ejecutadas; host debe verificar fuente/evidencia, permisos, reloj, stream y renderer. Sin nuevas dependencias.
 
+### F09 — decisiones de implementación aún abiertas
+
+- Selección y fijación de release Poppler/pdftotext, licencia/distribución por OS, aislamiento de proceso real, staging y pruebas adversarias; el adaptador manual candidato no autoriza entradas no confiables. No se resuelve por suposición D68/D73.
+- D71/D72: política de búsqueda a través de fronteras de fragmentos, visualización de columna Unicode, namespace reservado y mapeo durable por página/derivado; preservar columnas de byte hasta integrar editor. Ver `docs/evidence/f09-document-extraction/closure.md`.
+
+### F09 FTS5 — implementación candidata
+
+- D69–D71: DB dedicada por scope, caché reconstruible opt-in con contenido textual. No aprobar almacenamiento sensible hasta resolver cifrado/ACL, cuotas físicas, retención y eliminación de remanentes FTS/WAL. Integrar CAS y revisiones de PR #1 sin duplicar esquema autoritativo. Ranking de subconjunto estable hasta disponer de BM25 aislado por corpus autorizado. Ver `docs/evidence/f09-fts-index/closure.md`.
+
+### F09 símbolos y watcher — implementación candidata
+
+- D71: gramáticas fijadas opt-in (Rust/Python/JS/TS/TSX), catálogo sintáctico parcial explícito; selección de lenguajes final, MSRV/ABI/licencias/toolchain, símbolos estructurales persistentes y LSP opcional pendientes. Hints no son autoridad: definir adaptador OS, debounce, scan completo bajo ACL y transacción de aplicación/ACK; sin asumir que rename preserva identidad. Ver `docs/evidence/f09-structural-retrieval/closure.md`.
+
+### F09 watcher nativo candidato
+
+- notify 8.2.0 opt-in: revisar lockfile/licencias/advisories, backend Windows/Linux, raíces y ACL, límites físicos y estrategia de debounce/rescan antes de activar. Hints conservadores no sustituyen lectura autenticada ni prueba de cobertura. Ver `docs/evidence/f09-native-watcher/closure.md`.
+
+### F09 embeddings locales candidatos
+
+- D71: recepción lazy de vectores desde productor local autorizado, sin elegir modelo; norma, binding de modelo/configuración/dimensión, coseno exacto y RRF candidato. Definir modelo, pooling/prefijos, tokenizer, backend probado, privacidad/cifrado, calidad y coste antes de activar; ANN/rerank sólo si benchmark justifica. No asumir NPU ni inferencia efectiva. Ver `docs/evidence/f09-embedding-retrieval/closure.md`.
+
+### F09 ciclo de indexación
+
+- D69/D71: namespace reservado, escaneo completo por cobertura y fence cooperativo del host para aplicar caché en una transacción. Resolver mapping PreferenceScope/WorkspaceSnapshot/uid y autoridad efectiva CAS/daemon tras integración PR #1; no interpretar ausencia en lectura fallida como retirada. Ver `docs/evidence/f09-index-cycle/closure.md`.
+
+### F09 OCR local y contexto
+
+- D68–D74: candidatos manuales pdftocairo/Tesseract, eng/spa LSTM fijado por hash, staging de host y approvals separados. Resolver versiones, licencias, aislamiento OS/dependencias dinámicas, ACL y cuota/retención antes de uso no confiable. Item de contexto LocalOnly con tokens Unknown; renderer, captioning y autorización efectiva pendientes. Ver `docs/evidence/f09-ocr-context/closure.md`.
+
+### F09 multimodal y referencias
+
+- D72–D74: payload RGBA8 bajo grant y capacidad modelo/proyector/runtime/config exacta; caption receipt local, sin productor seleccionado. Adaptar parser F08, picker/drop/clipboard y UI nativa, ACL y consentimiento export separado. Folder sólo referencia explícita. Ver `docs/evidence/f09-multimodal-draft/closure.md`.
+
+### F09 lifecycle y transferencia
+
+- D69/D70/D74: export-lab sólo fragmentos textuales, Ask explícito por destino/contenido exacto, nonce de host, TTL candidato 5 min y revalidación. Integrar journal durable y transporte, ACL y CAS. Aislamiento extractor continúa bloqueado para entrada no confiable; no sustituir sandbox por flags. Ver `docs/evidence/f09-attachment-lifecycle/closure.md`.
+
 ## Transición #21 — decisiones históricas recuperadas
 
 Se conservan las decisiones de laboratorio de la rama fuente `0c0386c` a continuación. Sus referencias a pruebas pendientes, falta de resolución del lockfile o revisión upstream describen el momento del incremento original; no son el estado actual. No se cierran decisiones ni se modifica A1–A5. Los resultados nuevos se registran en VALIDATION.md y en las PR #27/#28/#29. Las versiones TLS siguen fijadas, y las features nativas son opt-in.
