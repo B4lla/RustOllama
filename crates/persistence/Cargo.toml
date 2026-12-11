@@ -6,7 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+credential-host = ["dep:ai-provider-gateway"]
+
 [dependencies]
+ai-provider-gateway = { path = "../provider-gateway", optional = true }
 ai-domain = { path = "../domain" }
 ai-gguf-format = { path = "../gguf-format" }
 ai-tool-broker = { path = "../tool-broker" }

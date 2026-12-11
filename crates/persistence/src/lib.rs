@@ -58,6 +58,8 @@ mod persisted_inventory;
 mod node_metadata;
 mod node_authority;
 mod credential_broker;
+#[cfg(all(target_os = "linux", feature = "credential-host"))]
+mod credential_host;
 mod delegation_metadata;
 mod delegation_admission;
 mod delegation_lifecycle;

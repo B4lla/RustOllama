@@ -73,7 +73,7 @@ fn reject_link(meta: &fs::Metadata) -> Result<()> {
 // environment variables. These checks address other local users, not hostile
 // concurrent path replacement by the same UID or authenticated app identity.
 #[cfg(target_os = "linux")]
-fn local_uid() -> Result<u32> {
+pub(super) fn local_uid() -> Result<u32> {
     let (a, _b) = tokio::net::UnixStream::pair()?;
     Ok(a.peer_cred()?.uid())
 }

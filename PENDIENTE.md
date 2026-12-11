@@ -478,3 +478,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 - Desarrollo incorporado: módulos originales credential_broker y credential_vault, pruebas y evidencia; exports de provider-gateway y dependencias de esta rama reconciliados sin activar los backends opt-in.
 - Pendiente de desarrollo: componer el servicio bajo lease, identidad/ACL y frontera de backups F01; la migración 0044 existente se conserva como única autoridad SQL.
 - Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
+
+### F01: composición local del broker bajo el lease existente
+- Desarrollo: feature credential-host en ai-persistence (Linux), Instance consume su lease canónico y selecciona propietario por SO_PEERCRED y binding durable. Configuración de #18 usa su mismo pool, mantiene el guard hasta cierre/recovery; dos regresiones con migración 0044 real y fixtures de ancla/backend escritas. No se crea un segundo lock ni otra migración.
+- Pendiente de desarrollo: autoridad Windows/ACL y anchor de instalación productivo, backend Linux real, conexión del supervisor daemon y consumidores. No se habilita ninguna ruta pública ni se declara aceptación.
+- Validación: Cargo.lock y pruebas pendientes; no se ha compilado.
