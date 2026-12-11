@@ -321,6 +321,20 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         }
     }
 
+    /// Clean close of an idle retained session; keeps checkpoint/history
+    /// and releases the hold only after the independent registry review.
+    pub async fn close_retained(&mut self, clock: impl FnMut() -> u64)
+        -> Result<super::retirement::CloseReport, Error>
+        where A: super::retirement::RetainedExitAuthority
+    {
+        if !self.retained() { return Err(Error::State); }
+        let report = self.host.close_retained(self.pool,
+            self.process.as_mut().ok_or(Error::State)?, clock).await?;
+        self.process.take();
+        self.transport.take();
+        Ok(report)
+    }
+
     /// Route an independently confirmed account revocation through the
     /// exact central authority and owned process, even on storage failure.
     pub async fn revoke(&mut self, review: &super::retirement::RevocationReview,

@@ -127,6 +127,60 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
         }
     }
 
+    /// Clean retained shutdown. Only an independently reviewed physical
+    /// exit of the exact parked incarnation may release its journal hold.
+    pub(crate) async fn close_retained(&mut self, pool: &mut crate::lifecycle::Pool,
+        child: &mut process::Process, mut clock: impl FnMut() -> u64,
+    ) -> Result<process::retirement::CloseReport, process::retirement::Failure>
+        where A: process::retirement::RetainedExitAuthority
+    {
+        let (retention, generation) = match &self.state {
+            State::Retained { retention, generation, .. } => (retention.clone(), *generation),
+            _ => return Err(process::Error::State.into()),
+        };
+        let worker = retention.previous.worker;
+        let now = clock();
+        pool.advance(now).map_err(process::Error::from)?;
+        if child.worker() != worker || child.parked_identity()? != retention.child
+            || !pool.views().iter().any(|w| w.worker == worker
+                && w.last_run == retention.previous.run
+                && w.thread == retention.segment.thread
+                && w.phase == crate::lifecycle::Phase::Idle && !w.requires_reconciliation) {
+            return Err(process::Error::Review.into());
+        }
+        let previous = self.journal.check_retained_admission(self.store, &retention, generation)?;
+        // Set the irreversible in-memory latch before the first physical
+        // stop. A cancelled close leaves the hold and cannot resume.
+        self.state = State::Blocked;
+        let stop = pool.stop(now, worker).map_err(process::Error::from)?;
+        let mut physical = None;
+        let direct = child.stop_reviewed(pool, stop, &mut clock, |scope, direct, now| {
+            let receipt = self.authority.review_exit(scope, direct, now)?;
+            physical = Some(receipt.evidence.clone());
+            Ok(receipt)
+        }).await?;
+        let publication = (|| {
+            let physical = physical.as_ref().ok_or(JournalError::Review)?;
+            if pool.views().iter().any(|w| w.worker == worker)
+                || pool.retired().any(|r| r.worker == worker)
+                || self.journal.require_published(self.store)? != previous {
+                return Err(JournalError::Review);
+            }
+            let now = clock();
+            let review = self.authority.review_retained_exit(&retention, generation, direct, physical, now)?;
+            let account = &retention.segment.thread.binding().selection().account;
+            if &review.account != account || review.generation != generation
+                || review.run != retention.previous.run || review.child != retention.child
+                || &review.evidence == physical || review.evidence == retention.terminal
+                || review.evidence == retention.checkpoint_evidence
+                || self.journal.require_published(self.store)? != previous {
+                return Err(JournalError::Review);
+            }
+            self.journal.commit_parked_exit(clock(), self.store, &review)
+        })();
+        Ok(process::retirement::CloseReport { direct, publication })
+    }
+
     /// Supervise an exact active/retained worker without exposing the inner
     /// journal or authority. A successful central revocation blocks this
     /// host even when local publication or physical cleanup fails.

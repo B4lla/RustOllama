@@ -44,6 +44,19 @@ pub struct RevocationReport {
     pub workers: Vec<WorkerReport>,
 }
 
+/// A clean retained close is distinct from a stop or account revocation.
+/// Publication failure means the process is gone but the durable hold
+/// still requires reconciliation. Never treat direct exit as release.
+pub struct CloseReport {
+    pub direct: DirectExit,
+    pub publication: Result<Anchor, JournalError>,
+}
+pub trait RetainedExitAuthority: Host {
+    fn review_retained_exit(&mut self, retention: &super::reuse::Retention,
+        generation: u64, direct: DirectExit, physical_evidence: &EvidenceId,
+        now: u64) -> Result<crate::codex::profile_journal::ParkExitReview, JournalError>;
+}
+
 /// Retirement-only capability. No access to Process, stdio or RPC.
 pub struct RetiringProcess { process: Option<Process>, worker: WorkerId }
 impl RetiringProcess {
