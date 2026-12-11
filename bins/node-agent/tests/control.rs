@@ -438,3 +438,29 @@ fn memory_disconnect_reconnect_and_expiry_require_positive_release() {
     assert_eq!(c.uncertain_memory(peer()), Some(new_lease));
     assert_eq!(c.confirmed_memory_released(new_lease, [9; 32]), Ok(()));
 }
+
+#[test]
+fn joint_release_validates_both_leases_before_releasing_either() {
+    let mut c = coordinator();
+    let s = online(&mut c);
+    assert_eq!(c.heartbeat(s, ram_beat(2, Some(1024))), Ok(()));
+    let r = route(&mut c, s, 2, link(10, 100, 100));
+    let memory = c
+        .reserve_memory(s, memory_request())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let data = c
+        .grant_data(s, r, Objective::Activations, 15)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut wrong = data;
+    wrong.generation += 1;
+    assert_eq!(
+        c.confirmed_joint_release(memory, wrong, [8; 32]),
+        Err(Error::Stale)
+    );
+    assert_eq!(c.validate_memory(memory), Ok(()));
+    assert_eq!(c.validate_data(data), Ok(()));
+    c.disconnected(s).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.confirmed_joint_release(memory, data, [8; 32]), Ok(()));
+    assert_eq!(c.uncertain_memory(peer()), None);
+    assert_eq!(c.uncertain_transfer(peer()), None);
+}

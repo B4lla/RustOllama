@@ -54,6 +54,15 @@ pub struct ScheduledAdmission<'a> {
     lease: Lease,
 }
 
+/// Trusted inputs to bind the physical reservations after scheduling.
+pub struct Acquired<'a> {
+    pub local_peer: Peer,
+    pub local: ReservationReceipt,
+    pub remotes: &'a [RemoteReceipt],
+    pub active_links: &'a [LinkReceipt],
+    pub policy: Policy,
+}
+
 impl<'a> ScheduledAdmission<'a> {
     /// Check durable blockers before consuming a scheduler slot. Once claimed,
     /// any failure is conservative: no implicit retry or release of the slot.
@@ -107,21 +116,17 @@ impl<'a> ScheduledAdmission<'a> {
         scheduler: &mut Scheduler,
         auth: &Authorization,
         control: &Coordinator,
-        local_peer: Peer,
-        local: ReservationReceipt,
-        remotes: &[RemoteReceipt],
-        active_links: &[LinkReceipt],
-        policy: Policy,
+        acquired: Acquired<'_>,
     ) -> Result<ScheduledRun, Error> {
         scheduler.authorize_running(&self.scope, &self.lease, auth)?;
         let run = ManagedRun::begin(
             self.pending,
             control,
-            local_peer,
-            local,
-            remotes,
-            active_links,
-            policy,
+            acquired.local_peer,
+            acquired.local,
+            acquired.remotes,
+            acquired.active_links,
+            acquired.policy,
         )?;
         Ok(ScheduledRun {
             run,

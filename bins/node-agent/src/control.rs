@@ -509,6 +509,41 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Atomically return both cooperative leases after trusted physical
+    /// absence and transport closure. Validate both before changing either.
+    pub fn confirmed_joint_release(
+        &mut self,
+        memory: MemoryLease,
+        data: DataLease,
+        release_evidence: [u8; 32],
+    ) -> Result<(), Error> {
+        if memory.session != data.session
+            || data.objective != Objective::Activations
+            || release_evidence == [0; 32]
+        {
+            return Err(Error::Denied);
+        }
+        let p = self
+            .peers
+            .get_mut(&memory.session.peer)
+            .ok_or(Error::Unknown)?;
+        if (p.memory != Some(memory) && p.uncertain_memory != Some(memory))
+            || (p.data != Some(data) && p.uncertain != Some(data))
+        {
+            return Err(Error::Stale);
+        }
+        p.memory = None;
+        p.uncertain_memory = None;
+        p.data = None;
+        p.uncertain = None;
+        if let Some((_, heartbeat)) = p.last.as_mut() {
+            if let Some(metrics) = heartbeat.metrics.as_mut() {
+                metrics.ram_reservable_bytes = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Host must validate real interface binding and allowlist before registration.
     pub fn add_route(&mut self, session: Session, endpoint: Endpoint) -> Result<RouteId, Error> {
         let p = self.online(session)?;

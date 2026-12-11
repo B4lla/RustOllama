@@ -348,7 +348,7 @@ impl ManagedRun {
         absence: Absence,
     ) -> Result<(), Error> {
         let view = self.view()?;
-        if view.phase != Phase::Stopping {
+        if !matches!(view.phase, Phase::Stopping | Phase::Terminal) {
             return Err(Error::Binding);
         }
         let remote = self
@@ -379,8 +379,7 @@ impl ManagedRun {
         }
         // Exact active/uncertain leases must be returned, not a new session's
         // resources. If either call fails, do not acknowledge journal absence.
-        control.confirmed_stopped(remote.data)?;
-        control.confirmed_memory_released(remote.memory, absence.reservation_release)?;
+        control.confirmed_joint_release(remote.memory, remote.data, absence.reservation_release)?;
         self.journal
             .event(Event::Absent(absence), control.now())
             .map_err(Error::Journal)

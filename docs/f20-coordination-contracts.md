@@ -199,3 +199,8 @@ Una adquisición parcial mantiene slot e intento bloqueados. No hay replay.
 Regresiones de scheduler: revocación, pausa, lease discordante, reducción de
 plazo sin renovación, modelo discordante y bloqueo durable de nueva admisión
 tras una adquisición interrumpida. No simulan ejecución física.
+
+La devolución conjunta F19 valida ambas leases antes de modificar ninguna;
+evita que un recibo discordante deje liberado sólo el transporte. ManagedRun
+usa esta operación y acepta repetición exacta de ausencia ya persistida.
+El fallo de persistencia sigue requiriendo reconciliación externa.
