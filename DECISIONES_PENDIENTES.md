@@ -633,6 +633,9 @@ D33–D39: manifest v1 sólo metadatos de raíz canónica y filtro de laboratori
 
 D47–D53: modo review explícito antes de prepare, recibos host por binding exacto y artefacto <=1 MiB, evidencia única por run, pre/post hash de replace, test exit/profile y revisión. TransientNoEffect sólo read/search con <=2 reintentos por call/revision y cap total configurable 0..16, sin auto-retry ni ampliación de permisos; ciclos de resultados exactos en sufijo de longitud 1..4 repetidos 2..4, independiente del límite de argumentos. FinalReviewed clasifica spans completos y valida refs exitosas de revisión actual y todos los perfiles exigidos, no prueba veracidad semántica. Interrupción/timeout/cancel guardan binding incierto; reconciliación manual terminal con evidencia y confirmación, sin cambiar éxito/revisión/reabrir. Todo en memoria, adapter confiable pendiente; límites candidatos, no defaults ni métricas. F00/F01/F02/F04/F05, autenticación, journal, backoff/circuit breaker, evals y verificación real abiertos. A1–A5 intactos.
 
+## PR-04 — Recuperación y protección temporal del supervisor
+
+D125–D130, D227–D228 y D247 siguen abiertas para producto. El umbral de 2 s pertenece al supervisor fijo de laboratorio. Se conserva el timestamp de proyección al recuperar con UTC bloqueado y se deniega el arranque. La admisión local de runs exige el estado y la secuencia previos. Quedan la política de suspensión/reanudación y trabajos vencidos, autoridad de productores externos, fencing de efectos, integración del scheduler y la aceptación física. A1–A5 siguen vigentes.
 ## Avances de PR #15 — interacción estructurada
 
 ## F06c — Question Broker (ADR-054 independiente)

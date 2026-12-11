@@ -1,9 +1,11 @@
 # Estado de fases
 
-Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ventanas persistentes de mantenimiento (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
+Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Candidato de integración **0.0.52: F01 recuperación y protección temporal + F06 harness (F00–F25 parciales)**; F00 y F01 siguen abiertas. Ninguna fase está cerrada.
 
 ## Desarrollo
 
+- [x] PR-04: API de escritor live con muestra guardada y suelo combinado transaccional, sellado ante fallo y uso del suelo compartido para claim/finish/expiración de checks; integración de productores y scheduler externo todavía pendiente.
+- [x] **PR-04, desarrollo:** gate de recuperación y admisión para el daemon, IPC de diagnóstico, supervisor y ejecución manual. Conserva la selección y claim atómicos de PR-02. Ver [ADR](docs/adr/054-maintenance-clock-guard.md).
 - [x] F07 incremento local: agrupar configuración del runtime y límites; invalidar paginación ante cambios de recibo/capacidad sin nueva revisión. Ver `d0b4f7c`, `7197e02` y evidencia F07.
 
 - [x] PR-02: seis objetivos de código de la cola fija local: admisión/cancelación atómica de lotes, inventario paginado, selección y claim en una sola transacción, expiración y recuperación sin replay, guard UTC/monotónico y suelo durable. Ver ADR-054 de observación de cola.
@@ -253,6 +255,8 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Validación y bloqueos (no son funcionalidades implementadas)
 
+- [ ] **PR-04, aceptación:** suspensión real de Windows/Linux, integración del scheduler y productores externos y fencing físico. Ver [procedimiento](docs/evidence/f01-maintenance-clock/closure.md).
+- [ ] PR-04 + PR-09: validar CI de la reconciliación, lockfile combinado, tests de historial y recuperación; no equivale a aceptación de producto.
 - [ ] F07: ejecutar las regresiones HTTP/panel y revalidar Clippy y formato; quedan lints compartidos y conexión de producto. No se han ejecutado validadores en este incremento.
 
 - [ ] F01-R7: Rust/SQLx y CLI, migración v1–v5→v6, pruebas adversariales y crash, Unicode/terminal, rendimiento y cuotas, restauración y borrado coordinado. 21 scripts independientes exit 0; no compilación.
