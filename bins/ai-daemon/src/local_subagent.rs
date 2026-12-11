@@ -1204,7 +1204,7 @@ fn boot_fingerprint() -> io::Result<o::Digest> {
     Ok(Sha256::digest(value.as_bytes()).into())
 }
 
-fn check_memory(bytes: u64) -> io::Result<()> {
+pub(super) fn check_memory(bytes: u64) -> io::Result<()> {
     let mut report = String::new();
     File::open("/proc/meminfo")?
         .take(16 * 1024)

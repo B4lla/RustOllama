@@ -441,6 +441,58 @@ pub async fn finish_pair(
     Ok([first?, second?])
 }
 
+/// Operator-owned remote endpoint engine. The caller must fence its local
+/// slot durably. A returned outcome always implies confirmed direct-child
+/// reap; an error must not be used to claim remote release.
+pub async fn endpoint_once(
+    files: &Files,
+    prompt: &str,
+    budget: u64,
+    cancel: impl Future<Output = ()>,
+) -> Result<Outcome, Error> {
+    if prompt.trim().is_empty()
+        || prompt.len() > MAX_PROMPT
+        || prompt.contains('\0')
+        || !(2..=CONTEXT).contains(&budget)
+    {
+        return Err(Error::Invalid);
+    }
+    let mut child = Command::new(&files.executable)
+        .env_clear()
+        .current_dir("/")
+        .arg(&files.model)
+        .arg(budget.to_string())
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(HostError::Spawn)?;
+    let progress = Publisher::new();
+    let deadline = Instant::now() + MAX_RUN;
+    tokio::pin!(cancel);
+    let mut outcome = tokio::select! {
+        biased;
+        _ = &mut cancel => Outcome::Cancelled,
+        _ = sleep_until(deadline.into()) => Outcome::TimedOut,
+        value = generate(&mut child, prompt.as_bytes(), budget, &progress) =>
+            value.map_or(Outcome::Failed, Outcome::AwaitingReview),
+    };
+    if !reap(&mut child).await {
+        return Err(HostError::UnconfirmedExit.into());
+    }
+    if matches!(outcome, Outcome::AwaitingReview(_)) {
+        outcome = tokio::select! {
+            biased;
+            _ = &mut cancel => Outcome::Cancelled,
+            _ = sleep_until(deadline.into()) => Outcome::TimedOut,
+            value = std::future::ready(outcome) => value,
+        };
+    }
+    Ok(outcome)
+}
+
 fn evidence(dispatch: &Dispatch, kind: &str) -> Result<EvidenceId, Error> {
     use std::fmt::Write as _;
     let mut id = format!("f15-llama-{kind}-");

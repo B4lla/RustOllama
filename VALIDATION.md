@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: perfil remoto GGUF con SSH fijado
+
+Linux, Rust 1.85.1: 94 pruebas enfocadas (56 de núcleo, 36 del daemon
+y 2 del contrato SSH) y 20 opt-in. Además se ejecutó OpenSSH real en
+loopback por un comando forzado. El cliente de perfil local comprobó host,
+endpoint y modelo fijados; llama.cpp procesó cinco tokens y generó tres,
+con el marcador activo liberado tras reap. Se rechazaron una clave de host
+incorrecta, otro endpoint, sustituir un perfil fijado, un prompt cambiado,
+replay y una plaza que seguía sin conciliar. Build offline con lockfile,
+Clippy estricto y formato de los Rust modificados correctos.
+No se acreditan dos equipos físicos, selección automática, instalación
+del servicio en el nodo del usuario ni historial remoto F15.
+[Comandos](docs/adr/f15-remote-gguf-ssh.md).
+
+
 ## PR-12 F15: dos workers simultáneos en un host CPU aislado
 
 Linux, Rust 1.85.1: 93 pruebas enfocadas (56 de núcleo, 36 del daemon
