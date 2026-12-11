@@ -7,6 +7,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod policy;
 pub mod retrieval;
+pub mod text_attachments;
+pub mod document_attachments;
+pub mod attachment_context;
+pub mod attachment_draft;
+pub mod attachment_lifecycle;
+#[cfg(feature = "journal-lab")]
+pub mod attachment_journal;
+#[cfg(feature = "workspace-attachments-lab")]
+pub mod workspace_attachments;
+#[cfg(feature = "execution-attachments-lab")]
+pub mod execution_attachments;
+#[cfg(feature = "export-lab")]
+pub mod attachment_export;
+pub mod diff_context;
+#[cfg(feature = "image-lab")]
+pub mod multimodal_context;
+#[cfg(feature = "ocr-lab")]
+pub mod ocr_extractor;
+pub mod index_reconcile;
+#[cfg(feature = "embedding-lab")]
+pub mod embedding_vectors;
+#[cfg(feature = "watcher-lab")]
+pub mod native_watcher;
+#[cfg(feature = "syntax-lab")]
+pub mod structural_retrieval;
+#[cfg(feature = "fts-lab")]
+pub mod persistent_retrieval;
+#[cfg(feature = "document-lab")]
+pub mod pdf_extractor;
+#[cfg(feature = "image-lab")]
+pub mod image_attachments;
 pub type Hash = [u8; 32];
 pub const MAX_ITEMS: usize = 4096;
 
