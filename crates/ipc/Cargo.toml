@@ -9,7 +9,12 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+credential-result-tls = ["dep:rustls", "dep:tokio-rustls", "tokio/net"]
+
 [dependencies]
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 ai-domain = { path = "../domain" }
 prost.workspace = true
 sha2.workspace = true

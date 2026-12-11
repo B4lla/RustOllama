@@ -487,3 +487,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 ### F01 / Linux Secret Service
 - Integrados backend y testigo de #18; owner obtenido del kernel y binding durable, socket D-Bus por UID verificado, colecciones distintas, mismo lease de Instance. Comandos opt-in provision/serve en suspensión con cierre drenado; no migran ni activan dispatch automáticamente. Se requiere operador y colecciones persistentes no sincronizadas, instalación externa al backup. No se acredita identidad de servicio frente a otro proceso del mismo UID, ni rollback del SO.
 - Pendientes: Windows SID/ACL, supervisor real/activación y transporte, lockfile, compilación y prueba con Secret Service real.
+
+### Integración F01 de control/identidad F19
+- Importados módulos exactos del canal de resultados, prueba mTLS, registro persistente y diario de worker de #29 (`69c751f`), adaptado control F01 conservando Workspace y bloqueo de su canal incierto. Features opt-in, mismas dependencias TLS del transporte. No se toca migración 0044 ni se duplica esquema. Pendiente composición Runtime y supervisores, lockfile y validación.
