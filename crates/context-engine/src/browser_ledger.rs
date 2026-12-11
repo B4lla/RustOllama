@@ -214,6 +214,40 @@ impl LocalLedger {
         Ok(items)
     }
 
+    /// Remove only payloads owned by this browser ledger. The expected
+    /// snapshot guards against stale UI selections and outstanding reviews.
+    /// No partial removal, no archival or undo resurrection.
+    pub fn remove(&mut self, scope: &Scope, snapshot: [u8;32], ids: &[String],
+        activity: Activity) -> io::Result<usize> {
+        self.check(scope,activity)?;
+        if ids.is_empty() || ids.len()>MAX_BROWSER_ITEMS || snapshot!=self.ledger.current().fingerprint() {
+            return Err(failure("invalid or stale browser removal"));
+        }
+        let mut seen=std::collections::BTreeSet::new();
+        let mut removed_bytes=0usize;
+        for id in ids {
+            if !seen.insert(id) || !self.ledger.current().active().contains(id) {
+                return Err(failure("duplicate or inactive browser removal"));
+            }
+            removed_bytes=removed_bytes.checked_add(self.local_payload(scope,snapshot,id)?.len())
+                .ok_or_else(||failure("browser removal overflow"))?;
+        }
+        let remaining=self.payload_bytes.checked_sub(removed_bytes)
+            .ok_or_else(||failure("browser payload accounting mismatch"))?;
+        self.ledger.remove_browser_results(snapshot,ids,activity)
+            .map_err(|_|failure("F07 rejected browser removal"))?;
+        for id in ids { self.payloads.remove(id); }
+        self.payload_bytes=remaining;
+        Ok(ids.len())
+    }
+
+    pub fn clear(&mut self, scope:&Scope, snapshot:[u8;32], activity:Activity)->io::Result<usize> {
+        self.check(scope,activity)?;
+        let ids=self.browser_items(scope,snapshot)?.into_iter().map(|item|item.id.clone()).collect::<Vec<_>>();
+        if ids.is_empty() { return Ok(0); }
+        self.remove(scope,snapshot,&ids,activity)
+    }
+
     /// Materialize exact reviewed browser bytes for a trusted local inference
     /// host while it holds the conversation lease. This is data for prompt
     /// assembly, not instructions, a provider export or a token-count receipt.

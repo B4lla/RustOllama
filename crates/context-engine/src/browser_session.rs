@@ -90,6 +90,27 @@ impl BrowserContext {
         result
     }
 
+    /// Host must hold the idle conversation lease. Invalidate staged
+    /// browser approval before changing the ledger; removed bytes cannot
+    /// be selected with either the old or the new snapshot.
+    pub fn remove(&mut self,browser:&mut Workbench,scope:&Scope,revision:u64,
+        snapshot:[u8;32],ids:&[String],activity:Activity)->io::Result<usize> {
+        if scope!=&self.scope || activity!=Activity::Idle || snapshot!=self.snapshot() {
+            return Err(failure("foreign, busy or stale browser context"));
+        }
+        browser.cancel_context(scope,revision)?;
+        self.ledger.remove(scope,snapshot,ids,activity)
+    }
+
+    pub fn clear(&mut self,browser:&mut Workbench,scope:&Scope,revision:u64,
+        snapshot:[u8;32],activity:Activity)->io::Result<usize> {
+        if scope!=&self.scope || activity!=Activity::Idle || snapshot!=self.snapshot() {
+            return Err(failure("foreign, busy or stale browser context"));
+        }
+        browser.cancel_context(scope,revision)?;
+        self.ledger.clear(scope,snapshot,activity)
+    }
+
     pub fn local_model_inputs<'a>(
         &'a self, scope: &Scope, snapshot: [u8; 32], binding: Binding,
         ids: &[String], activity: Activity,

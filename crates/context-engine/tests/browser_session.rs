@@ -43,6 +43,24 @@ fn human_review_expiry_and_local_model_binding() -> Result<(), Box<dyn std::erro
     assert_eq!(input[0].sha256, digest(input[0].bytes));
     assert!(context.local_model_inputs(&scope, initial, binding, &[id.clone()], Activity::Idle).is_err());
     assert!(context.local_model_inputs(&scope, snapshot, Binding { model:[4;32], ..binding }, &[id.clone()], Activity::Idle).is_err());
-    assert!(context.local_model_inputs(&scope, snapshot, binding, &[id.clone(),id], Activity::Idle).is_err());
+    assert!(context.local_model_inputs(&scope, snapshot, binding, &[id.clone(),id.clone()], Activity::Idle).is_err());
+    let second=context.review_and_append(&mut browser,&scope,rev,sel,[9;32],&policy,
+        Activity::Idle,||clock.get(),|_|Ok(true))?;
+    let both=context.snapshot();
+    assert!(context.remove(&mut browser,&scope,rev,snapshot,&[id.clone()],Activity::Idle).is_err());
+    assert!(context.remove(&mut browser,&scope,rev,both,&[id.clone(),id.clone()],Activity::Idle).is_err());
+    assert!(context.remove(&mut browser,&scope,rev,both,&[id.clone(),"missing".into()],Activity::Idle).is_err());
+    assert!(context.clear(&mut browser,&scope,rev,both,Activity::Model).is_err());
+    assert_eq!(context.snapshot(),both);
+    assert_eq!(context.remove(&mut browser,&scope,rev,both,&[id.clone()],Activity::Idle)?,1);
+    let remaining=context.snapshot();
+    assert_ne!(both,remaining);
+    assert!(context.local_model_inputs(&scope,remaining,binding,&[id],Activity::Idle).is_err());
+    assert_eq!(context.items(&scope,remaining)?[0].id,second);
+    assert_eq!(context.clear(&mut browser,&scope,rev,remaining,Activity::Idle)?,1);
+    let empty=context.snapshot();
+    assert!(context.items(&scope,empty)?.is_empty());
+    assert_eq!(context.clear(&mut browser,&scope,rev,empty,Activity::Idle)?,0);
+    assert_eq!(context.snapshot(),empty);
     Ok(())
 }
