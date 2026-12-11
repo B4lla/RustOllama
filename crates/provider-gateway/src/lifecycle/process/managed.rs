@@ -5,11 +5,11 @@ use super::{admission::ReadyProcess, DirectExit, Error as ProcessError, Process,
 use crate::{codex::{self, profile_journal::{AnchorStore, Journal, Error as JournalError},
     wire_v2::{self, journal_host::{Authority, JournalHost}}},
     AccountSnapshot, Negotiated};
-use crate::lifecycle::{Lease, Pool, State, WorkerId,
+use crate::lifecycle::{AccessReview, Lease, Observation, Pool, State, WorkerId,
     dispatch::{CodexDispatch, NativeLink, Error as DispatchError,
         transport::{Transport, Error as WireError, approval::{Challenge, Decision}}},
-    sessions::{Book, Segment}};
-use ai_domain::EvidenceId;
+    sessions::{Book, Checkpoint, ResumeReview, Segment}};
+use ai_domain::{EvidenceId, RunId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Process(ProcessError), Journal(JournalError), Dispatch(DispatchError), Wire(WireError), State }
@@ -28,7 +28,7 @@ impl Rejected {
 
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
     process: Option<Process>,
-    transport: Transport,
+    transport: Option<Transport>,
     pool: &'a mut Pool,
     book: &'a mut Book,
     host: JournalHost<'a, A, S>,
@@ -67,11 +67,16 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
             }
         })();
         match result {
-            Ok((host, transport)) => Ok(Self { process: Some(process), transport, pool, book,
+            Ok((host, transport)) => Ok(Self { process: Some(process), transport: Some(transport), pool, book,
                 host, account, negotiated, segment, lease }),
             Err(error) => {
-                let _ = pool.disconnect(now, lease.worker);
-                let _ = process.emergency_stop(lease.worker);
+                // Use the physical owner's identity, never an arbitrary
+                // rejected lease to quarantine a different worker.
+                let owned = process.worker();
+                if pool.worker(owned).is_ok_and(|w| w.last_run == process.start.run) {
+                    let _ = pool.disconnect(now, owned);
+                }
+                let _ = process.emergency_stop(owned);
                 Err(Rejected { error, process })
             }
         }
@@ -80,20 +85,24 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn worker(&self) -> WorkerId { self.lease.worker }
     pub fn lease(&self) -> &Lease { &self.lease }
     pub fn segment(&self) -> &Segment { &self.segment }
-    pub fn phase(&self) -> codex::Phase { self.transport.phase() }
-    pub fn terminal(&self) -> Option<codex::Outcome> { self.transport.terminal() }
-    pub fn approval(&self) -> Option<&Challenge> { self.transport.approval() }
-    pub fn telemetry(&self) -> &crate::telemetry::Ledger { self.transport.telemetry() }
-    pub fn quota(&self, now: u64) -> Option<&wire_v2::quota::Snapshot> { self.transport.codex_quota(now) }
-    pub fn history(&self) -> Option<&wire_v2::history::Snapshot> { self.transport.history() }
-    pub fn authentication_fault(&self) -> Option<wire_v2::auth_events::Fault> { self.transport.authentication_fault() }
-    pub fn authentication_fence_reported(&self) -> Option<bool> { self.transport.authentication_fence_reported() }
+    pub fn phase(&self) -> Option<codex::Phase> { self.transport.as_ref().map(Transport::phase) }
+    pub fn terminal(&self) -> Option<codex::Outcome> { self.transport.as_ref()?.terminal() }
+    pub fn approval(&self) -> Option<&Challenge> { self.transport.as_ref()?.approval() }
+    pub fn telemetry(&self) -> Option<&crate::telemetry::Ledger> { self.transport.as_ref().map(Transport::telemetry) }
+    pub fn quota(&self, now: u64) -> Option<&wire_v2::quota::Snapshot> { self.transport.as_ref()?.codex_quota(now) }
+    pub fn history(&self) -> Option<&wire_v2::history::Snapshot> { self.transport.as_ref()?.history() }
+    pub fn authentication_fault(&self) -> Option<wire_v2::auth_events::Fault> { self.transport.as_ref()?.authentication_fault() }
+    pub fn authentication_fence_reported(&self) -> Option<bool> { self.transport.as_ref()?.authentication_fence_reported() }
+    pub fn retained(&self) -> bool {
+        self.transport.is_none() && self.process.as_ref().is_some_and(Process::is_parked)
+            && self.host.phase() == wire_v2::journal_host::Phase::Retained
+    }
 
     pub async fn open_thread(&mut self, review: wire_v2::threads::Review,
         decoder: &wire_v2::Decoder, timeout_ms: u64, clock: impl FnMut() -> u64,
     ) -> Result<codex::Ticket, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.open_thread_pinned(self.pool,
-            &mut self.transport, review, &self.account, &self.negotiated, self.segment.policy_revision,
+            self.transport.as_mut().ok_or(Error::State)?, review, &self.account, &self.negotiated, self.segment.policy_revision,
             decoder, &mut self.host, timeout_ms, clock).await?)
     }
 
@@ -102,11 +111,11 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub fn bind_native(&mut self, now: u64, link: NativeLink,
         decoder: &wire_v2::Decoder) -> Result<(), Error> {
         self.process.as_mut().ok_or(Error::State)?.revalidate_pinned_auth(self.pool,
-            &mut self.transport, now, decoder, &mut self.host)?;
-        let proof = self.transport.verified_native(self.pool, now, &self.account,
+            self.transport.as_mut().ok_or(Error::State)?, now, decoder, &mut self.host)?;
+        let proof = self.transport.as_ref().ok_or(Error::State)?.verified_native(self.pool, now, &self.account,
             &self.negotiated, self.segment.policy_revision)?;
         if proof.native() != &link.protocol { return Err(Error::State); }
-        self.transport.bind_native(self.pool, self.book, now, link, &self.account,
+        self.transport.as_mut().ok_or(Error::State)?.bind_native(self.pool, self.book, now, link, &self.account,
             &self.negotiated, self.segment.policy_revision)?;
         Ok(())
     }
@@ -114,7 +123,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     pub async fn send_text(&mut self, text: &str, decoder: &wire_v2::Decoder,
         timeout_ms: u64, clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.send_text_pinned(self.pool,
-            &mut self.transport, text, &self.account, &self.negotiated, self.segment.policy_revision,
+            self.transport.as_mut().ok_or(Error::State)?, text, &self.account, &self.negotiated, self.segment.policy_revision,
             decoder, &mut self.host, timeout_ms, clock).await?)
     }
 
@@ -122,27 +131,27 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         clock: impl FnMut() -> u64, evidence: impl FnMut(EvidenceId) -> Result<(), WireError>,
     ) -> Result<ReadProgress, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.poll_pinned(self.pool,
-            &mut self.transport, timeout_ms, clock, decoder, &mut self.host, evidence).await?)
+            self.transport.as_mut().ok_or(Error::State)?, timeout_ms, clock, decoder, &mut self.host, evidence).await?)
     }
 
     pub async fn read_quota(&mut self, decoder: &wire_v2::Decoder, timeout_ms: u64,
         clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.read_quota_pinned(self.pool,
-            &mut self.transport, &self.account, &self.negotiated, self.segment.policy_revision,
+            self.transport.as_mut().ok_or(Error::State)?, &self.account, &self.negotiated, self.segment.policy_revision,
             decoder, &mut self.host, timeout_ms, clock).await?)
     }
 
     pub async fn read_history_page(&mut self, decoder: &wire_v2::Decoder, timeout_ms: u64,
         clock: impl FnMut() -> u64) -> Result<Option<codex::Ticket>, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.read_history_page_pinned(self.pool,
-            &mut self.transport, &self.account, &self.negotiated, self.segment.policy_revision,
+            self.transport.as_mut().ok_or(Error::State)?, &self.account, &self.negotiated, self.segment.policy_revision,
             decoder, &mut self.host, timeout_ms, clock).await?)
     }
 
     pub async fn interrupt(&mut self, decoder: &wire_v2::Decoder, timeout_ms: u64,
         clock: impl FnMut() -> u64) -> Result<codex::Ticket, Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.interrupt_pinned(self.pool,
-            &mut self.transport, decoder, &mut self.host, &self.account, &self.negotiated,
+            self.transport.as_mut().ok_or(Error::State)?, decoder, &mut self.host, &self.account, &self.negotiated,
             self.segment.policy_revision, timeout_ms, clock).await?)
     }
 
@@ -151,8 +160,87 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         decoder: &wire_v2::Decoder, timeout_ms: u64, clock: impl FnMut() -> u64,
     ) -> Result<(), Error> {
         Ok(self.process.as_mut().ok_or(Error::State)?.answer_approval_pinned(self.pool,
-            &mut self.transport, challenge, decision, &self.account, &self.negotiated,
+            self.transport.as_mut().ok_or(Error::State)?, challenge, decision, &self.account, &self.negotiated,
             self.segment.policy_revision, policy, grant, decoder, &mut self.host, timeout_ms, clock).await?)
+    }
+
+    /// Typed configuration of native-owned automatic compaction at open.
+    pub async fn open_thread_auto(&mut self, review: wire_v2::threads::Review,
+        write: Option<wire_v2::threads::WriteReview>, auto: wire_v2::auto_compact::Review,
+        decoder: &wire_v2::Decoder, timeout_ms: u64, clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        Ok(self.process.as_mut().ok_or(Error::State)?.open_thread_auto_pinned(self.pool,
+            self.transport.as_mut().ok_or(Error::State)?, review, write, auto,
+            &self.account, &self.negotiated, self.segment.policy_revision,
+            decoder, &mut self.host, timeout_ms, clock).await?)
+    }
+
+    pub async fn open_write_thread(&mut self, review: wire_v2::threads::Review,
+        write: wire_v2::threads::WriteReview, decoder: &wire_v2::Decoder,
+        timeout_ms: u64, clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        Ok(self.process.as_mut().ok_or(Error::State)?.open_write_thread_pinned(self.pool,
+            self.transport.as_mut().ok_or(Error::State)?, review, write,
+            &self.account, &self.negotiated, self.segment.policy_revision,
+            decoder, &mut self.host, timeout_ms, clock).await?)
+    }
+
+    pub async fn send_text_auto(&mut self, text: &str, decoder: &wire_v2::Decoder,
+        timeout_ms: u64, clock: impl FnMut() -> u64,
+    ) -> Result<codex::Ticket, Error> {
+        Ok(self.process.as_mut().ok_or(Error::State)?.send_text_auto_pinned(self.pool,
+            self.transport.as_mut().ok_or(Error::State)?, text,
+            &self.account, &self.negotiated, self.segment.policy_revision,
+            decoder, &mut self.host, timeout_ms, clock).await?)
+    }
+
+    pub fn enable_history_text(&mut self, now: u64, review: wire_v2::history_text::Review,
+        decoder: &wire_v2::Decoder) -> Result<(), Error> {
+        Ok(self.process.as_mut().ok_or(Error::State)?.enable_history_text_pinned(self.pool,
+            self.transport.as_mut().ok_or(Error::State)?, now, review,
+            &self.account, &self.negotiated, self.segment.policy_revision, decoder, &mut self.host)?)
+    }
+
+    pub fn history_text(&self, now: u64) -> Option<(&wire_v2::history_text::Review, &wire_v2::history_text::Batch)> {
+        self.transport.as_ref()?.history_text(now)
+    }
+
+    /// Consume the dispatch exactly once and publish its durable retained
+    /// checkpoint before exposing the retained state. Failure keeps the
+    /// physical owner for retirement; no transport is reconstructed.
+    pub fn park(&mut self, now: u64, observation: Observation, checkpoint: Checkpoint,
+        decoder: &wire_v2::Decoder) -> Result<&Segment, Error> {
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        let transport = self.transport.take().ok_or(Error::State)?;
+        match process.park_pinned(self.pool, self.book, now, transport, observation,
+            checkpoint, decoder, &mut self.host) {
+            Ok(segment) => { self.segment = segment; Ok(&self.segment) }
+            Err(error) => {
+                let _ = self.pool.disconnect(now, self.lease.worker);
+                let _ = process.emergency_stop(self.lease.worker);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Explicit successor on the same retained process and same binding.
+    /// No old transport, approval or usage state is copied to the new run.
+    pub fn resume(&mut self, now: u64, run: RunId, access: AccessReview, resume: ResumeReview,
+        account: AccountSnapshot, negotiated: Negotiated, frame_limit: usize,
+        decoder: &wire_v2::Decoder,
+        review: impl FnOnce(&super::reuse::Retention, &Lease) -> Result<super::reuse::Review, ProcessError>,
+    ) -> Result<(), Error> {
+        if !self.retained() || resume.segment != self.segment || account.key != self.account.key {
+            return Err(Error::State);
+        }
+        let transport = self.process.as_mut().ok_or(Error::State)?.resume_retained(
+            self.pool, self.book, now, run, access, resume, &account, &negotiated,
+            frame_limit, decoder, &mut self.host, review)?;
+        self.lease = transport.lease().clone();
+        self.account = account;
+        self.negotiated = negotiated;
+        self.transport = Some(transport);
+        Ok(())
     }
 
     /// Signal and reap with independent physical exit evidence. On error
@@ -171,6 +259,7 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         let direct = self.process.as_mut().ok_or(Error::State)?
             .stop_reviewed(self.pool, stop, clock, review).await?;
         self.process.take();
+        self.transport.take();
         Ok(direct)
     }
 }
