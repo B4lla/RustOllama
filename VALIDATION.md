@@ -372,3 +372,8 @@ Tras resolver Cargo.lock, el CI general 48833737333 (job 150154758001) señaló 
 ### F09: compatibilidad Clippy en la integración F20
 
 El job 150158959433 superó rustfmt y detectó cinco diagnósticos Clippy en F09. Se compila git_fragment únicamente con execution-attachments-lab, su consumidor existente. Se mantienen los argumentos explícitos de cuatro contratos de procedencia, autorización y presupuesto con excepciones locales de too_many_arguments; no se cambian firmas, lógica ni gates globales. CI nuevo pendiente.
+
+
+### F09: lifetime redundante de test
+
+CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó needless_lifetimes en el helper changed del test index_reconcile. Se aplica la elisión indicada por Clippy, sin modificar lógica ni añadir excepciones. CI posterior pendiente.
