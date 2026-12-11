@@ -148,6 +148,10 @@ impl Helper {
         &self.executable
     }
 
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }

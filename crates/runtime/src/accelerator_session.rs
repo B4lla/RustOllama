@@ -93,6 +93,7 @@ pub struct Session {
     state: State,
     last_time: u64,
     receipt_not_before: u64,
+    dispatch_claimed: bool,
     pool: Digest,
     reason: Option<StopReason>,
     failed: Option<Receipt>,
@@ -128,6 +129,7 @@ impl Session {
             state: State::Idle,
             last_time: now,
             receipt_not_before: now,
+            dispatch_claimed: false,
             pool: [0; 32],
             reason: None,
             failed: None,
@@ -379,6 +381,7 @@ impl Session {
         let l = self.prepare(target, mem, now, 2)?;
         self.receipt_not_before = now;
         self.state = State::Starting(l);
+        self.dispatch_claimed = false;
         self.failed = None;
         Ok(l)
     }
@@ -451,6 +454,36 @@ impl PoolCoordinator {
         if incarnation == 0 || incarnation != self.last_incarnation {
             return Err(Error::Stale);
         }
+        Ok(())
+    }
+
+    pub fn terminal(&self) -> Option<Terminal> {
+        self.session.as_ref().and_then(Session::terminal)
+    }
+
+    /// Consume the one dispatch grant of this exact attempt. Dropping the
+    /// grant never releases the pool; the host must reconcile uncertain work.
+    pub(crate) fn claim_dispatch(
+        &mut self,
+        launch: Launch,
+        workload: Digest,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.check_incarnation(launch.fence.incarnation)?;
+        let session = self.active()?;
+        if session.state != State::Starting(launch)
+            || session.request.workload != workload
+        {
+            return Err(Error::Evidence);
+        }
+        session.time(now)?;
+        if now >= launch.deadline {
+            return Err(Error::Deadline);
+        }
+        if session.dispatch_claimed {
+            return Err(Error::Busy);
+        }
+        session.dispatch_claimed = true;
         Ok(())
     }
 

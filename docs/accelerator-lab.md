@@ -210,3 +210,20 @@ una nueva revisión que discrepe del artefacto existente se rechaza. Los blobs
 no se autentican por sí mismos. El operador debe controlar las dos reservas
 y la limpieza física. No se activa F21 ni se mide memoria/compatibilidad.
 Tres regresiones de framing/identidad/recibo escritas, no ejecutadas.
+
+## F22 — puente de ejecución auxiliar y entrega revisada
+
+`auxiliary_dispatch::Ticket` liga el launch, workload, fence y coordinador en
+un permiso no clonable de un solo uso. `Invocation::dispatch` consume el permiso
+para inferencia fresca o caché revisada, respeta el límite temporal de la sesión
+y conserva las métricas de lectura/compilación/importación/inferencia. No se
+publican resultados tardíos y los errores dejan el intento incierto. Abandonar
+la future no autoriza liberar el pool. El timer no interrumpe hashing síncrono
+y el acceso exclusivo impide cancelación concurrente por el mismo coordinador.
+`Captured::publish` exige evidencias externas autenticadas de colocación, inicio,
+workload, captura, memoria pico, calidad y limpieza; vincula los digests al
+recibo del intento. Sólo Completed entrega el resultado; cancelación, timeout,
+revisión incorrecta o calidad rechazada no lo entregan. Un rechazo consume la
+captura y obliga a reconciliar si el estado no es terminal. Seis regresiones
+escritas, no ejecutadas. No se afirma integración de scheduler real, leases
+físicos ni capacidad de autenticar evidencias por sí solo.

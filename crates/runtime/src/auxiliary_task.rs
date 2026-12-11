@@ -329,6 +329,10 @@ impl Output {
         self.effective
     }
 
+    pub fn workload(&self) -> Digest {
+        self.workload
+    }
+
     pub fn values(&self) -> &[f32] {
         &self.values
     }

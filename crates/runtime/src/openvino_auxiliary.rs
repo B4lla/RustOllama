@@ -1,6 +1,8 @@
 //! Opt-in native OpenVINO auxiliary IR adapter, not production admission.
 //! A direct-child capture does not prove physical device identity or cleanup.
-use crate::accelerator::{Backend, CompileCacheKey, Device, Digest, Format, Key};
+use crate::accelerator::{Backend, CacheState, CompileCacheKey, Device, Digest, Format, Key};
+use crate::accelerator_session::{Launch, PoolCoordinator};
+use crate::auxiliary_dispatch::{self, Captured, Ticket};
 use crate::artifact_cache::{self, Cache, Expected, Insert, Key as ArtifactKey, Space};
 use crate::auxiliary_task::{Output, Prepared};
 use crate::native_probe::{Helper, err, reviewed_file};
@@ -9,6 +11,7 @@ use sha2::{Digest as Hash, Sha256};
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const MAX_ELEMENTS: usize = 4096;
 const MAX_CAPTURE: usize = 64 * 1024;
@@ -212,7 +215,101 @@ pub struct Invocation<'a> {
     pub build: &'a str,
 }
 
+/// Explicit cache choice: a warm attempt never recompiles automatically.
+pub enum DispatchMode<'a> {
+    Fresh,
+    ReviewedCache {
+        cache: &'a mut Cache,
+        compiler: Digest,
+        review: CacheReview,
+        max_age: u64,
+    },
+}
+
+#[derive(Debug)]
+pub enum DispatchError {
+    Deadline,
+    Gate(auxiliary_dispatch::Error),
+    Io(io::Error),
+}
+
+#[derive(Debug)]
+pub struct DispatchCapture {
+    pub captured: Captured,
+    pub read_ns: u64,
+    pub compile_ns: u64,
+    pub import_ns: Option<u64>,
+    pub infer_ns: u64,
+}
+
 impl Invocation<'_> {
+    /// Cooperating pool admission for one fresh or reviewed-cache attempt.
+    /// The clock is in seconds. An outer deadline bounds asynchronous work;
+    /// synchronous file hashing is checked again after returning. An error,
+    /// timeout or dropped future never establishes physical cleanup.
+    /// The caller still needs independent host evidence before publication.
+    pub async fn dispatch(
+        &self,
+        pool: &mut PoolCoordinator,
+        launch: Launch,
+        now: u64,
+        mode: DispatchMode<'_>,
+    ) -> Result<DispatchCapture, DispatchError> {
+        self.check().map_err(DispatchError::Io)?;
+        if self.key != launch.key {
+            return Err(DispatchError::Gate(auxiliary_dispatch::Error::Binding));
+        }
+        let seconds = launch.deadline.checked_sub(now).ok_or(DispatchError::Deadline)?;
+        let limit = Duration::from_secs(seconds.min(600));
+        if limit.is_zero() || self.helper.deadline() > limit {
+            return Err(DispatchError::Deadline);
+        }
+        let ticket = Ticket::claim(pool, launch, self.prepared, now)
+            .map_err(DispatchError::Gate)?;
+        let cache_state = match &mode {
+            DispatchMode::Fresh => CacheState::Cold,
+            DispatchMode::ReviewedCache { .. } => CacheState::Warm,
+        };
+        let started = Instant::now();
+        let result = tokio::time::timeout(limit, async {
+            match mode {
+                DispatchMode::Fresh => self.infer().await,
+                DispatchMode::ReviewedCache {
+                    cache,
+                    compiler,
+                    review,
+                    max_age,
+                } => self.load(cache, compiler, review, now, max_age).await,
+            }
+        })
+        .await;
+        let run = match result {
+            Ok(Ok(run)) if started.elapsed() < limit => run,
+            Ok(Err(error)) => {
+                ticket.fail().map_err(DispatchError::Gate)?;
+                return Err(DispatchError::Io(error));
+            }
+            _ => {
+                ticket.fail().map_err(DispatchError::Gate)?;
+                return Err(DispatchError::Deadline);
+            }
+        };
+        if (cache_state == CacheState::Warm) != run.import_ns.is_some() {
+            ticket.fail().map_err(DispatchError::Gate)?;
+            return Err(DispatchError::Gate(auxiliary_dispatch::Error::Binding));
+        }
+        let captured = ticket
+            .record(run.output, run.capture_sha256, cache_state)
+            .map_err(DispatchError::Gate)?;
+        Ok(DispatchCapture {
+            captured,
+            read_ns: run.read_ns,
+            compile_ns: run.compile_ns,
+            import_ns: run.import_ns,
+            infer_ns: run.infer_ns,
+        })
+    }
+
     fn check(&self) -> io::Result<()> {
         self.prepared
             .check_key(self.key)

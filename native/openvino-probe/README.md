@@ -232,3 +232,26 @@ otras entradas requieren una nueva política de validación. Un recibo local
 no autentica al productor. El host debe adquirir reservas para ambas
 invocaciones y comprobar limpieza física entre ellas. Sin compilación ni
 pruebas ejecutadas en esta entrega.
+
+### Admisión y entrega de resultados auxiliares
+
+La ruta coordinada de laboratorio es `Catalog::begin_auxiliary` seguida de
+`Invocation::dispatch` con `DispatchMode::Fresh` o `ReviewedCache`. El permiso
+es de un solo uso y retiene acceso exclusivo al coordinador local mientras
+se ejecuta el helper. El límite exterior usa el tiempo restante (segundos,
+máximo 600 s); una lectura síncrona no puede interrumpirse mediante el timer,
+por lo que también se rechaza una devolución tardía. Error/timeout no prueba
+limpieza: se marca el intento incierto. Una future abandonada retiene la
+admisión, y el host debe reconciliarla. No hay cancelación concurrente a
+través de este coordinador mientras esté prestado; el helper conserva Ctrl-C.
+
+La captura es sólo candidata a resultado. `Captured::publish` consume el
+resultado y requiere revisión independiente del fence, workload, captura,
+clave, inicio efectivo, duración, memoria pico, calidad y limpieza física.
+No se deduce el inicio ni la limpieza del código de salida del hijo directo.
+Sólo el terminal Completed permite devolver el resultado; el retiro es una
+operación separada. El host debe autenticar los digests y adquirir reservas OS;
+los métodos directos `infer/store/load` siguen siendo diagnósticos manuales,
+no rutas de producto. Fresh/ReviewedCache distinguen compilación/importación
+explícitas, no garantizan caché física fría/caliente. El scheduler y las pruebas
+físicas siguen pendientes.
