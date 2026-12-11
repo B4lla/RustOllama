@@ -609,9 +609,10 @@ impl RunStore {
         match rpc_journal::inspect(&path) {
             Ok((_, view)) if view.id == id => {
                 if view.phase == Phase::Terminal
-                    && view.nodes.iter().all(|node| {
-                        node.state == NodeState::Absent && node.absence.is_some()
-                    })
+                    && view
+                        .nodes
+                        .iter()
+                        .all(|node| node.state == NodeState::Absent && node.absence.is_some())
                 {
                     Ok(RecoveryTarget::Released)
                 } else {
