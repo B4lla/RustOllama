@@ -108,6 +108,8 @@ pub(crate) fn text_provenance(l: &t::Lineage) -> Hash {
     h.update((l.output_bytes as u64).to_le_bytes());
     h.finalize().into()
 }
+// Preserve explicit provenance, scope, range and budget at the trust boundary.
+#[allow(clippy::too_many_arguments)]
 fn prepare<'a>(
     scope: &Scope,
     revision: u64,
@@ -341,6 +343,7 @@ pub enum LedgerError {
 /// Atomically append a batch from one exact original. The host must hold the
 /// per-conversation/authority fence and supply the live workspace revision.
 /// No prompt serialization, persistence, token count or provider effect.
+#[allow(clippy::too_many_arguments)]
 pub fn attach(
     ledger: &mut crate::Ledger,
     expected: Hash,
@@ -562,6 +565,8 @@ pub fn attach_many(
 
 /// Convert selected verified diff hunks to local attachment metadata.
 /// Caller must first verify parser boundaries, repository identity and ACL.
+#[cfg(feature = "execution-attachments-lab")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn git_fragment<'a>(
     scope: &Scope,
     revision: u64,

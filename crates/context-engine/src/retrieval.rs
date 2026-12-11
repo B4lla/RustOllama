@@ -543,6 +543,8 @@ impl Index {
 
     /// Local BM25 candidate over authorized chunks only, with deterministic
     /// ties and cooperative cancellation. Not FTS5, embeddings, or token counts.
+    // Keep scope, revision, grants, budget and cancellation explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn search_ranked(
         &self,
         scope: &Scope,
