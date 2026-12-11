@@ -185,6 +185,19 @@ impl Snapshot{
         if now<self.observed{return Err(Error::Stale);}
         if now>=self.expires{return Err(Error::Expired);}Ok(())
     }
+    /// Extract only reviews from this exact live search for an inert
+    /// catalog cache, without changing installed accounts or grants.
+    pub fn cache_entries(&self,scope:&Scope,reviewed:Vec<ReviewedRemote>,now:u64)->Result<Vec<catalog::Entry>,Error>{
+        self.check(scope,now)?;
+        if reviewed.len()>MAX_RECORDS{return Err(Error::Capacity);}
+        let mut keys=BTreeSet::new();let mut entries=Vec::new();
+        for r in reviewed{
+            if r.snapshot!=self.digest||r.evidence==[0;32]||catalog::entry_digest(&r.entry).map_err(Error::Catalog)?!=r.digest
+                ||!keys.insert(r.entry.key.clone()){return Err(Error::Stale);}
+            entries.push(r.entry);
+        }
+        Ok(entries)
+    }
     /// A listing does not prove endpoint ownership, license or safe tools.
     /// Host must separately verify publisher/endpoint and supply license,
     /// reviewed exact manifest and evidence. No automatic trust promotion.

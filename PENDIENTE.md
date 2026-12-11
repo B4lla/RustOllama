@@ -393,3 +393,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 integración offline daemon de caché dedicada, init explícito, import/search de catálogos modelos/conectores y restore tipado con TTL y generación. Pendiente fuente remota/sync, marcas editables, cruce inventario CAS, UI/IPC y validación diferida.
 
 - [x] F17 cruce cache/CAS desde daemon, filtros completos y edición de favoritos/tags por generación/hash. Pendiente sync remota, UI/IPC y validación diferida.
+
+- [x] F17 fusión persistente de candidatos upstream/Registry revisados, TTL conservador y CAS de generación. Pendiente consulta desde host autorizado, sincronización UI/IPC y validación diferida.

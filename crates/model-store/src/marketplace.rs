@@ -107,6 +107,7 @@ impl Catalog{
         Ok(Self{owner,epoch,revision:0,observed:0,expires:0,entries:BTreeMap::new(),local:None,marks:BTreeMap::new()})
     }
     pub fn revision(&self)->u64{self.revision}
+    pub fn expires_ms(&self)->u64{self.expires}
     fn check(&self,owner:Hash,expected:u64,now:u64)->Result<(),Error>{
         if owner!=self.owner{return Err(Error::Denied);}
         if expected!=self.revision{return Err(Error::Stale);}

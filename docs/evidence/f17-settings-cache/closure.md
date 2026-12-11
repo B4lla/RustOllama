@@ -22,3 +22,7 @@ Instance::marketplace_sidecar exige UID de kernel y owner exacto, directorio pri
 ## Catálogo local cruzado y marcas
 
 lab-search-library-catalog enlaza caché owner con biblioteca registrada y resolver OS, refresca inventario local bajo lock y cuota, revalida binding. Filtros de texto, arquitectura, quant, licencia, bytes/contexto, capacidades declaradas, favoritos, tags y local-only. lab-mark-model-catalog escribe favoritos/tags inertes por generación exacta de catálogo/marcas y digest de entrada, vencimiento explícito; no renueva TTL de catálogo. Scope owner de conectores comprobado contra caché. Pruebas negativas de extensión TTL/reemplazo con igual timestamp escritas, no ejecutadas. Sin UI/IPC, sincronización remota ni runtime.
+
+## Fusión de resultados upstream revisados
+
+catalog_cache::models::merge_reviewed y connectors::merge_registry conectan candidatos vivos revisados con caché persistente, verifican generación y conservan caducidad mínima. Tiempo de ensamblado diferenciado de observación remota. Caché previa expirada requiere reemplazo completo explícito. Registry retira versiones observadas sin revisión vigente, conserva registros no observados y curated, nunca restaura trust ni cambia cuentas. No red ni host productivo en este incremento; sin compilación/validación manual.

@@ -2,7 +2,7 @@
 //! authority for installation, credentials, permissions or runtime admission.
 use ai_persistence::{LocalMarketplaceCache,MarketplaceSidecarError,marketplace_cache::{Kind,Snapshot,Hash}};
 #[derive(Debug)]
-pub enum Error{Cache(MarketplaceSidecarError),Missing,Invalid,
+pub enum Error{Cache(MarketplaceSidecarError),Missing,Invalid,Stale,
     #[cfg(feature="model-marketplace")] Model(ai_model_store::marketplace::Error),
     #[cfg(feature="credential-marketplace")] Connector(ai_tool_broker::marketplace_catalog::Error)}
 impl From<MarketplaceSidecarError> for Error{fn from(e:MarketplaceSidecarError)->Self{Self::Cache(e)}}
@@ -38,6 +38,26 @@ pub mod models{
         }
         Ok(restored(c,s))
     }
+    /// Merge live reviewed candidates without extending the previous
+    /// entries' expiry. The saved fetched time is assembly time.
+    pub async fn merge_reviewed(cache:&mut LocalMarketplaceCache<'_>,expected:u64,
+        candidates:&[ai_model_store::upstream::Candidate],now:u64,confirmed:bool)->Result<u64>{
+        if !confirmed||now==0{return Err(Error::Invalid);}
+        let owner=cache.owner();
+        let prior=cache.load(Kind::Models).await?;
+        if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
+        let mut c=Catalog::new(owner,prior.as_ref().map_or(owner,|p|p.hash)).map_err(err)?;
+        let mut expiry=u64::MAX;
+        if let Some(p)=prior{
+            if p.expired(now)||p.fetched_ms>=now{return Err(Error::Stale);}
+            expiry=p.expires_ms;
+            c.restore_offline(owner,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,now).map_err(err)?;
+        }
+        let rev=c.merge_upstream(owner,c.revision(),candidates,now,true).map_err(err)?;
+        let bytes=c.cache_bytes(owner,rev).map_err(err)?;
+        let digest=ai_persistence::marketplace_cache::payload_digest(&bytes);
+        Ok(cache.put(Kind::Models,expected,&bytes,digest,now,expiry.min(c.expires_ms())).await?)
+    }
     /// Marks are inert owner-local UI metadata. Match both saved
     /// generations and the exact entry digest before replacing the blob.
     /// No renewal of catalog freshness or proof of installation.
@@ -71,6 +91,43 @@ pub mod connectors{
         let mut c=Catalog::new(scope.clone(),a.hash).map_err(err)?;
         c.restore_offline(scope,0,a.bytes,a.hash,a.fetched,a.expires,a.now).map_err(err)?;
         Ok(cache.put(Kind::Connectors,expected,a.bytes,a.hash,a.fetched,a.expires).await?)
+    }
+    /// Reconcile inert metadata only. Preserve unobserved and curated
+    /// records, not global withdrawal from absence in a bounded search.
+    pub async fn merge_registry(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,expected:u64,
+        snapshot:&ai_tool_broker::registry_sync::Snapshot,reviewed:Vec<ai_tool_broker::registry_sync::ReviewedRemote>,
+        now:u64,confirmed:bool)->Result<u64>{
+        use ai_tool_broker::marketplace_catalog::{self as m,Filter,Key,Origin};
+        if !confirmed||!cache.matches_owner(scope.owner.as_str())||now==0{return Err(Error::Invalid);}
+        let entries=snapshot.cache_entries(scope,reviewed,now).map_err(|_|Error::Stale)?;
+        let observed:std::collections::BTreeSet<_>=snapshot.records(scope).map_err(|_|Error::Invalid)?
+            .map(|r|Key{id:r.connector_id(),version:r.key.version.clone()}).collect();
+        let prior=cache.load(Kind::Connectors).await?;
+        if prior.as_ref().map_or(0,|p|p.generation)!=expected{return Err(Error::Stale);}
+        let mut merged=std::collections::BTreeMap::new();
+        let mut expires=snapshot.expires();
+        if let Some(p)=prior{
+            if p.expired(now)||p.fetched_ms>=now{return Err(Error::Stale);}
+            expires=expires.min(p.expires_ms);
+            let mut c=Catalog::new(scope.clone(),p.hash).map_err(err)?;
+            let rev=c.restore_offline(scope,0,&p.bytes,p.hash,p.fetched_ms,p.expires_ms,now).map_err(err)?;
+            let mut cursor=None;
+            loop{
+                let page=c.page(scope,rev,&Filter::default(),cursor.as_ref(),100,now).map_err(err)?;
+                for card in page.cards{
+                    let e=card.entry;
+                    if e.source!=Origin::Registry||!observed.contains(&e.key){merged.insert(e.key.clone(),e);}
+                }
+                cursor=page.next;if cursor.is_none(){break;}
+            }
+        }
+        for e in entries{
+            if merged.contains_key(&e.key){return Err(Error::Stale);}
+            merged.insert(e.key.clone(),e);
+        }
+        let bytes=m::encode(merged.into_values().collect()).map_err(err)?;
+        let hash=ai_persistence::marketplace_cache::payload_digest(&bytes);
+        Ok(cache.put(Kind::Connectors,expected,&bytes,hash,now,expires).await?)
     }
     pub async fn load(cache:&mut LocalMarketplaceCache<'_>,scope:&Scope,now:u64)->Result<Restored<Catalog>>{
         if !cache.matches_owner(scope.owner.as_str()){return Err(Error::Invalid);}
