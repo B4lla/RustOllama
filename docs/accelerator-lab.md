@@ -1,6 +1,6 @@
 # F22 — Intel Arc y OpenVINO: contratos offline
 
-**Estado:** laboratorio independiente, F22 abierta. F18, F21/F21a y sus dependencias bloquean producto. No se ha consultado ni fijado una versión upstream, instalado software, detectado hardware Intel, compilado modelos o iniciado runtimes.
+**Estado:** laboratorio independiente, F22 abierta. F18, F21/F21a y sus dependencias bloquean producto. Los dos probes nativos se han ejecutado en CPU. No hay evidencia de hardware Intel, tareas de lenguaje aceleradas ni integración de producto.
 
 ## Contrato de laboratorio
 
@@ -35,3 +35,63 @@ cargo test --locked -p ai-runtime --test accelerator
 cargo clippy --locked -p ai-runtime --all-targets -- -D warnings
 python scripts/validation/f22_accelerator_contract.py
 ```
+
+## F22 — intentos, deadlines y fallback
+
+`accelerator_session` coordina un job puro con incarnation/job/attempt, clave exacta de dispositivo/backend y observación vigente de memoria compartida. Un intento primario y como máximo un fallback explícito CPU/Arc, en el mismo nodo/pool y con mismo formato/modelo/config/tarea; usa el contrato de elegibilidad anterior. Deadline acumulado y de intento, confirmación de dispositivo efectivo, política de calidad exacta y limpieza positiva; una terminación tardía no es éxito. Si el dispositivo efectivo difiere, exige stop. Cancelación no inicia fallback, pérdida o limpieza incierta bloquea hasta reconciliación positiva terminal sin replay. Nueva observación de memoria y pico/evidencia para fallback. No es una reserva global ni autorización; el host debe asegurar exclusión entre sesiones, fencing durable, reloj confiable y reconciliación física.
+
+```sh
+cargo test --locked -p ai-runtime --test accelerator_session
+cargo test --locked -p ai-runtime --test accelerator
+```
+11 pruebas nuevas escritas, no ejecutadas. No inicia runtimes, no detecta Intel, no convierte modelos ni afirma que una tarea esté soportada. Pendiente integración física, adapter y caché, exclusión F21 y autoridad de sesión.
+
+## F22 — probe nativo OpenVINO
+
+`native/openvino-probe` contiene helper C++17 opt-in y protocolo OVP1. Usa APIs oficiales documentadas de enumeración, compilación e inferencia; grafo ReLU sintético o IR local f32 estático y acotado, sin AUTO, sin fallback silencioso, sin descarga. `ai-runtime::openvino_probe` y `ov-capture` validan capturas completas, tiempos, salidas y comparación numérica explícita. No es OpenVINO GenAI, no ejecuta tareas reales de lenguaje ni se integra con supervisor; no hay detección física ejecutada ni SDK/driver certificado. Ver `native/openvino-probe/README.md`. Doce pruebas Rust escritas, no ejecutadas.
+
+## F22 — artefactos compilados
+
+`ai-runtime::artifact_cache` permite importar y leer blobs opacos con clave compilador/opciones/dispositivo/runtime/driver/config/fuente/conversión/precisión, hash, scope/nodo, cuota y staging. No usa APIs export/import de OpenVINO, no certifica que un blob sea ejecutable ni lo carga en el SDK. Ver `docs/runtime-artifact-cache-lab.md`. Sin ejecución o integración con CAS/supervisor.
+
+## F22 — GGML Arc Vulkan/SYCL
+
+`native/ggml-arc-probe` compila una variante CPU/Vulkan/SYCL desde checkout local revisado; inventario estático, selección exacta por backend/name/runtime ID, matmul F32 de un único backend sin scheduler, y 6 ejecuciones con input distinto. `ai-runtime-llamacpp::arc_probe` lee AGP1 y comprueba referencia analítica y CPU; `arc-probe` opt-in verifica hash del helper, controla proceso directo, timeout/cancelación y output. No prueba dispositivo Intel por nombre; requiere correlación OS/PCI revisada. Sin generación GGUF, SDK/driver/upstream elegido, integración F21 o prueba física. Ver `native/ggml-arc-probe/README.md`.
+
+
+## F22 — lanzamiento acotado y comparación
+
+`ov-probe` (feature `native-probe-lab`) y `arc-probe` (feature
+`arc-lab`) usan el mismo límite de proceso: helper revisado con SHA-256,
+directorio privado, entorno limitado al cargador, stdout/stderr acotados,
+timeout y cancelación, y espera positiva del hijo directo. Sólo publican una
+captura validada. No es un sandbox ni prueba liberación del árbol, del driver,
+de ACL Windows o de memoria física. Continúa siendo tarea del operador revisar
+las dependencias y los directorios padre, y excluir otras sesiones.
+
+OpenVINO requiere coincidencia exacta del build revisado y del ID reportado,
+rechaza AUTO/MULTI/HETERO y comprueba el ReLU de cada repetición de forma
+analítica. `graph-compare` corre CPU y GPU/NPU en serie y publica dos medianas
+sin warmup únicamente si ambos resultados son válidos. CPU es una referencia
+independiente, no un fallback. Este comando no compara modelos de lenguaje,
+no ajusta tolerancias de producto. Para IR estático revisado, usar `ir` o
+`ir-compare`: verifica ambos hashes, contrasta CPU con el candidato exacto en
+serie y exige una tolerancia explícita. El camino Arc conserva ID/backend/revisión exactos y control
+matemático de matmul; correlacionar el ID con el dispositivo Intel por separado.
+
+- [OpenVINO: inventario y comparación desde PowerShell](../native/openvino-probe/README.md#lanzador-rust-windows-powershell).
+- [Arc: inventario y prueba Vulkan/SYCL](../native/ggml-arc-probe/README.md).
+
+
+### Evidencia de una carga auxiliar
+
+La fixture reproducible de IR usa un modelo estático XML/BIN con pesos
+sintéticos y un escalar de salida. Sirve para comprobar que se leen los
+pesos y se ejecuta una tarea de puntuación mínima; no es un LLM, tokenizer ni
+prueba de calidad para embeddings. El resumen OVI1 liga los hashes del par de
+modelo, helper y capturas calculados durante la prueba. No prueba procedencia,
+identidad física del acelerador ni liberación de memoria del driver.
+
+Para Arc, `arc-probe compare` compara dos capturas AGP1 sin arrancar un helper,
+exigiendo revisión y backend/alias/ID esperados y verificando numéricamente
+matmul. Informa el tiempo de cómputo, no throughput de un modelo.

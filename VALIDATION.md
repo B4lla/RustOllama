@@ -162,3 +162,8 @@ Parser AGP1, launcher y comparación offline, fixture Rust y CI dedicado extraí
 ### F22: extracción de generación GGUF revisada
 
 Runner Arc, trazas de placement, metadata GGUF, SSE y timings trasladados desde `0c0386c`. Fixture sintético aislado de F20 y job dedicado a CPU real y Vulkan simulado. Las pruebas están configuradas, no ejecutadas durante esta edición; hardware físico e integración de producto pendientes.
+
+
+### F22: formato compartido y documentación original
+
+Se aplica al lector GGUF la misma corrección de formato que F20 (`0806381`), derivada de la salida de rustfmt del CI apilado. Se trasladan ADR de caché y guía de aceleradores, conservando su evidencia histórica. No hay nueva ejecución F22 confirmada.
