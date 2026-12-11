@@ -20,3 +20,5 @@ cargo test --workspace --locked
 - Verificar inventory de v1–v17 y bloqueo de backup/audit cuando exista cualquier nueva fila; no inferir inventario CAS real. En Windows y Linux, registrar versiones y salidas reales.
 
 F00/F01 y dependencias de producto abiertas. Consultar docs/persistence/MIGRATION_COVERAGE.md.
+
+Integración #18 → #1: migración 0044_credential_journal.sql incorpora los checkpoints locales credential_registry y credential_authority de aec53b6 a la única secuencia F01, sin modificar 0040 (fence/recibos de política remota). Impide REPLACE, reinicio de revisión, cambio de owner, borrado y segundo principal; autoridad requiere registry previo. Inventario de backups incluye ambas tablas y bloquea snapshot de laboratorio ante cualquier fila; test de upgrade v43 y test de backup escritos. No almacena bytes de secretos; no autentica Windows ni autoriza restauración de producto. Los dos niveles no son permisos alternativos: todo efecto remoto requiere política F01 y broker #18. CI y reconciliación de llamadas/lease/identidad aún pendientes.

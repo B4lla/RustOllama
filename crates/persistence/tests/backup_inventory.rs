@@ -57,7 +57,7 @@ async fn fixture_inventory_stays_unknown_for_cas_even_if_sqlite_empty() -> TestR
     let dir = private_dir()?;
     Instance::initialize(dir.path()).await?.close().await;
     let report = Instance::backup_preflight(dir.path()).await?;
-    assert_eq!(report.tables.len(), 131);
+    assert_eq!(report.tables.len(), 133);
     assert_eq!(report.tables.iter().find(|t| t.table == "conversation_title").map(|t| t.rows), Some(0));
     assert_eq!(report.tables.iter().find(|t| t.table == "owner_project_name").map(|t| t.rows), Some(0));
     assert!(!report.fixture_blocked);
@@ -124,6 +124,30 @@ async fn node_identity_alone_blocks_fixture_backup() -> TestResult {
     let report = Instance::backup_preflight(dir.path()).await?;
     assert!(report.fixture_blocked);
     assert_eq!(report.tables.iter().find(|t| t.table == "node_identity_epoch").map(|t| t.rows), Some(1));
+    let db = Instance::open(dir.path()).await?;
+    let target = dest.path().join("snapshot.sqlite3");
+    assert!(matches!(db.backup(&target).await, Err(StoreError::HistorySnapshotBlocked)));
+    assert!(!target.exists());
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_checkpoint_blocks_fixture_backup_even_after_revocation() -> TestResult {
+    let dir = private_dir()?;
+    let dest = private_dir()?;
+    Instance::initialize(dir.path()).await?.close().await;
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(dir.path().join("state.sqlite3")).foreign_keys(true)
+    ).await?;
+    sqlx::query("INSERT INTO credential_registry VALUES('alice',0,'{}')").execute(&pool).await?;
+    sqlx::query("INSERT INTO credential_authority VALUES(1,'alice',0,'{}')").execute(&pool).await?;
+    pool.close().await;
+    let report = Instance::backup_preflight(dir.path()).await?;
+    assert!(report.fixture_blocked);
+    for name in ["credential_registry", "credential_authority"] {
+        assert_eq!(report.tables.iter().find(|t| t.table == name).map(|t| t.rows), Some(1));
+    }
     let db = Instance::open(dir.path()).await?;
     let target = dest.path().join("snapshot.sqlite3");
     assert!(matches!(db.backup(&target).await, Err(StoreError::HistorySnapshotBlocked)));

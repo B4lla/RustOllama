@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0041_cas_quota_retention.sql"),
     include_str!("../migrations/0042_project_display_name.sql"),
     include_str!("../migrations/0043_conversation_title.sql"),
+    include_str!("../migrations/0044_credential_journal.sql"),
 ];
 type TestResult = Result<(), Box<dyn Error>>;
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
@@ -556,6 +557,41 @@ async fn v42_conversation_upgrade_preserves_messages_and_replay_receipts() -> Te
     assert_eq!(messages.len(), 1);
     assert_eq!((messages[0].body.as_str(), messages[0].created_ms), ("legacy", 101));
     db.close().await;
+    Instance::check(dir.path()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_checkpoint_migration_is_single_owner_and_rejects_replace() -> TestResult {
+    let dir = private_dir()?;
+    legacy(dir.path(), 43).await?;
+    Instance::upgrade(dir.path()).await?;
+    let pool = connect(dir.path(), false).await?;
+    sqlx::query("PRAGMA recursive_triggers=OFF").execute(&pool).await?;
+    sqlx::query("INSERT INTO local_owner VALUES(1,42,'alice')").execute(&pool).await?;
+    for statement in [
+        "INSERT INTO credential_authority VALUES(1,'alice',0,'{}')",
+        "INSERT INTO credential_registry VALUES('alice',1,'{}')",
+        "INSERT INTO credential_registry VALUES('bob',0,'{}')",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err(), "{statement}");
+    }
+    sqlx::query("INSERT INTO credential_registry VALUES('alice',0,'{}')").execute(&pool).await?;
+    sqlx::query("INSERT INTO credential_authority VALUES(1,'alice',0,'{}')").execute(&pool).await?;
+    for statement in [
+        "INSERT OR REPLACE INTO credential_registry VALUES('alice',0,'{}')",
+        "INSERT OR REPLACE INTO credential_authority VALUES(1,'alice',0,'{}')",
+        "INSERT INTO credential_registry VALUES('bob',0,'{}')",
+        "UPDATE credential_registry SET revision=2",
+        "UPDATE credential_authority SET owner_id='bob',revision=1",
+        "DELETE FROM credential_registry",
+        "DELETE FROM credential_authority",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err(), "{statement}");
+    }
+    sqlx::query("UPDATE credential_registry SET revision=1,snapshot=?").bind(r#"{"ok":true}"#).execute(&pool).await?;
+    sqlx::query("UPDATE credential_authority SET revision=1,snapshot=?").bind(r#"{"ok":true}"#).execute(&pool).await?;
+    pool.close().await;
     Instance::check(dir.path()).await?;
     Ok(())
 }

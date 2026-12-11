@@ -3,7 +3,7 @@
 use crate::{CasInventory, Result, StoreError};
 use sqlx::SqliteConnection;
 
-// Schema versions 1–41 are additive. Treat unrecognized objects/columns as
+// Schema versions 1–44 are additive. Treat unrecognized objects/columns as
 // unknown inventory, not as empty or safe data. Names are compile-time values;
 // no user- or database-supplied identifier is interpolated into a query.
 struct TableSpec { since: i64, name: &'static str, columns: &'static [&'static str] }
@@ -131,6 +131,8 @@ const TABLES: &[TableSpec] = &[
     TableSpec { since: 41, name: "cas_orphan_end", columns: &["owner_id","mark_id","outcome","evidence_hash","recorded_ms"] },
     TableSpec { since: 42, name: "owner_project_name", columns: &["owner_id", "project_id", "display_name"] },
     TableSpec { since: 43, name: "conversation_title", columns: &["owner_id", "conversation_id", "title"] },
+    TableSpec { since: 44, name: "credential_registry", columns: &["owner_id", "revision", "snapshot"] },
+    TableSpec { since: 44, name: "credential_authority", columns: &["singleton", "owner_id", "revision", "snapshot"] },
     TableSpec { since: 32, name: "connector_call_binding", columns: &["owner_id", "call_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "activation_version", "exposure_version", "environment", "profile"] },
     TableSpec { since: 31, name: "connector_schema_binding", columns: &["owner_id", "installation_id", "account_id", "epoch", "catalog_no", "tool_id", "scope_kind", "scope_id", "namespace", "object_ref", "schema_hash", "bytes", "created_ms"] },
     TableSpec { since: 30, name: "context_compaction_policy", columns: &["owner_id", "session_id", "revision_no", "model_hash", "tokenizer_hash", "template_tools_hash", "account_id", "account_epoch", "capability_revision", "mode", "threshold_value", "cooldown_ms", "min_reduction_percent", "max_attempts", "created_ms"] },
@@ -783,6 +785,14 @@ const OBJECTS: &[(i64, &str, &str)] = &[
     (43, "trigger", "conversation_title_live_insert"),
     (43, "trigger", "conversation_title_live_update"),
     (43, "trigger", "conversation_title_tombstone"),
+    (44, "table", "credential_registry"),
+    (44, "table", "credential_authority"),
+    (44, "trigger", "credential_registry_birth"),
+    (44, "trigger", "credential_registry_revision"),
+    (44, "trigger", "credential_registry_no_delete"),
+    (44, "trigger", "credential_authority_birth"),
+    (44, "trigger", "credential_authority_revision"),
+    (44, "trigger", "credential_authority_no_delete"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
