@@ -108,3 +108,5 @@ F14 worker recovery/time follow-up: two mock tests written, not executed. See do
 F14 profile catalogue: four persistence/identity tests written, not executed. No real login/daemon/UI. See docs/evidence/f14-claude-profile-catalog/closure.md.
 
 F14 profile selection: four additional test functions written, not executed. See docs/evidence/f14-claude-profile-catalog/selection.md.
+
+F14 profile staging recovery: four test functions written, not executed. See docs/evidence/f14-claude-profile-catalog/staging.md.

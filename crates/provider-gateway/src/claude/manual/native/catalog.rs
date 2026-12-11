@@ -73,19 +73,9 @@ fn available(journal:&Journal)->Result<(),Error>{
         Ok(false)=>Ok(()),Ok(true)=>Err(Error::Busy),Err(_)=>Err(Error::Uncertain),
     }
 }
-/// Owns the cooperative reservation lease. A live dispatcher cannot open the
-/// same journal concurrently. Never open separate roots for the same daemon.
-/// OS ACLs and hostile same-user replacement are external security gates.
-pub struct Catalog{
-    journal:Journal,owner:OwnerId,profiles:Profiles,committed:Option<[u8;32]>,fault:bool,
-}
-impl Catalog{
-    pub fn open(journal:Journal,owner:OwnerId)->Result<Self,Error>{
-        available(&journal)?;
-        let root=journal.root();root_check(root)?;
-        if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
-        let mut profiles=Profiles::new();let raw=read_catalog(root)?;
-        if let Some(raw)=raw.as_ref(){
+fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Profiles,Error>{
+    let mut profiles=Profiles::new();
+        if let Some(raw)=raw{
             let data:Document=serde_json::from_slice(raw).map_err(|_|Error::Corrupt)?;
             if data.version!=1||data.profiles.len()>MAX_PROFILES{return Err(Error::Corrupt);}
             if data.owner!=owner.as_str(){return Err(Error::Identity);}
@@ -97,6 +87,81 @@ impl Catalog{
                 profiles.register(profile)?;
             }
         }
+
+    Ok(profiles)
+}
+/// Read only bounded interrupted metadata, never credential/config files.
+/// Empty/invalid JSON staging is allowed for discard, never promotion.
+fn read_staging(root:&Path)->Result<Vec<u8>,Error>{
+    let path=root.join(STAGING);
+    if !checked_file(root,&path)?{return Err(Error::Missing);}
+    let mut raw=Vec::new();
+    File::open(path).map_err(|_|Error::Io)?.take((MAX_BYTES+1) as u64)
+        .read_to_end(&mut raw).map_err(|_|Error::Io)?;
+    if raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
+    Ok(raw)
+}
+/// Private metadata digests only. Confirmation binds both the committed
+/// snapshot (including absence) and exact staged bytes, not a path or action
+/// string accepted from a model. A trusted offline operator must approve.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DiscardReview{
+    pub token:String,pub staged_bytes:usize,pub committed_exists:bool,
+    pub committed_profiles:usize,
+}
+fn review_discard(journal:&Journal,owner:&OwnerId)->Result<DiscardReview,Error>{
+    available(journal)?;
+    let root=journal.root();root_check(root)?;
+    let committed=read_catalog(root)?;
+    let profiles=decode_catalog(root,owner,committed.as_deref())?;
+    let staging=read_staging(root)?;
+    let mut hash=Sha256::new();
+    hash.update(b"rustollama-claude-discard-staging-v1");
+    hash.update((owner.as_str().len() as u64).to_le_bytes());hash.update(owner.as_str().as_bytes());
+    if let Some(raw)=&committed{hash.update([1u8]);hash.update(fingerprint(raw));}
+    else{hash.update([0u8]);}
+    hash.update((staging.len() as u64).to_le_bytes());hash.update(fingerprint(&staging));
+    let token=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    Ok(DiscardReview{token,staged_bytes:staging.len(),committed_exists:committed.is_some(),
+        committed_profiles:profiles.values.len()})
+}
+/// Explicit offline maintenance. Holds the same journal lease as Catalog;
+/// refuses unresolved process reservations and invalid committed metadata.
+/// Never adopts staged bytes as a profile catalog.
+pub struct StagingRecovery{journal:Journal,owner:OwnerId,review:DiscardReview}
+impl StagingRecovery{
+    pub fn inspect(journal:Journal,owner:OwnerId)->Result<Self,Error>{
+        let review=review_discard(&journal,&owner)?;
+        Ok(Self{journal,owner,review})
+    }
+    pub fn review(&self)->&DiscardReview{&self.review}
+    /// Discard just the reviewed interrupted staging file. Caller must
+    /// independently authenticate operator and explicit discard confirmation.
+    /// No automatic retry on unlink or directory sync failure.
+    pub fn discard(self,confirmation:&str)->Result<Catalog,Error>{
+        if confirmation!=self.review.token{return Err(Error::Identity);}
+        if review_discard(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
+        let root=self.journal.root();
+        fs::remove_file(root.join(STAGING)).map_err(|_|Error::Uncertain)?;
+        #[cfg(unix)]
+        File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Uncertain)?;
+        Catalog::open(self.journal,self.owner)
+    }
+}
+
+/// Owns the cooperative reservation lease. A live dispatcher cannot open the
+/// same journal concurrently. Never open separate roots for the same daemon.
+/// OS ACLs and hostile same-user replacement are external security gates.
+pub struct Catalog{
+    journal:Journal,owner:OwnerId,profiles:Profiles,committed:Option<[u8;32]>,fault:bool,
+}
+impl Catalog{
+    pub fn open(journal:Journal,owner:OwnerId)->Result<Self,Error>{
+        available(&journal)?;
+        let root=journal.root();root_check(root)?;
+        if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
+        let raw=read_catalog(root)?;
+        let profiles=decode_catalog(root,&owner,raw.as_deref())?;
         let committed=raw.as_deref().map(fingerprint);
         Ok(Self{journal,owner,profiles,committed,fault:false})
     }
@@ -347,5 +412,58 @@ mod tests{
             serial:1,verified:observed(&root).verified,expires_at_ms:20};
         journal.reserve(&review).unwrap();drop(journal);
         assert!(matches!(Catalog::open(Journal::open(&root).unwrap(),owner()),Err(Error::Busy)));
+    }
+
+    fn interrupted(root:&Path,bytes:&[u8]){
+        let mut opts=OpenOptions::new();opts.create_new(true).write(true);
+        #[cfg(unix)]{
+            use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);
+        }
+        opts.open(root.join(STAGING)).unwrap().write_all(bytes).unwrap();
+    }
+    #[test]
+    fn discard_exact_interrupted_stage_preserves_committed_profiles(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();drop(c);
+        let committed=fs::read(root.join(NAME)).unwrap();interrupted(&root,b"{");
+        let recovery=StagingRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        let review=recovery.review().clone();
+        assert_eq!(review.staged_bytes,1);assert_eq!(review.committed_profiles,1);
+        assert!(Journal::open(&root).is_err());
+        let c=recovery.discard(&review.token).unwrap();
+        assert_eq!(c.accounts().unwrap(),vec![key("first")]);
+        assert_eq!(fs::read(root.join(NAME)).unwrap(),committed);
+        assert!(!root.join(STAGING).exists());
+    }
+    #[test]
+    fn discard_never_promotes_stage_on_first_write(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        interrupted(&root,b"");
+        let recovery=StagingRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        assert!(!recovery.review().committed_exists);
+        let token=recovery.review().token.clone();let c=recovery.discard(&token).unwrap();
+        assert!(c.accounts().unwrap().is_empty());assert!(!root.join(NAME).exists());
+    }
+    #[test]
+    fn stale_confirmation_and_stage_replacement_are_rejected(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        interrupted(&root,b"first");
+        let recovery=StagingRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        let token=recovery.review().token.clone();
+        assert!(matches!(recovery.discard("wrong"),Err(Error::Identity)));
+        let recovery=StagingRecovery::inspect(Journal::open(&root).unwrap(),owner()).unwrap();
+        fs::write(root.join(STAGING),b"second").unwrap();
+        assert!(matches!(recovery.discard(&token),Err(Error::Uncertain)));
+        assert_eq!(fs::read(root.join(STAGING)).unwrap(),b"second");
+    }
+    #[test]
+    fn corrupt_committed_catalog_cannot_be_repaired_by_discard(){
+        let d=root();let root=fs::canonicalize(d.path()).unwrap();
+        let mut c=Catalog::open(Journal::open(&root).unwrap(),owner()).unwrap();
+        c.register(profile(&root,"first")).unwrap();drop(c);
+        fs::write(root.join(NAME),b"{").unwrap();interrupted(&root,b"stage");
+        assert!(matches!(StagingRecovery::inspect(Journal::open(&root).unwrap(),owner()),Err(Error::Corrupt)));
+        assert_eq!(fs::read(root.join(STAGING)).unwrap(),b"stage");
     }
 }
