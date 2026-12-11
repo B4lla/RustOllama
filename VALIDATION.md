@@ -44,3 +44,5 @@ F24 lifecycle: 3 pruebas nuevas escritas, no ejecutadas; Unknown durable y clean
 F24 historial offline: 2 pruebas Rust escritas, no ejecutadas; ciclo completo capacity, auditoría de blobs por hash y rechazo de replay completo/parcial antes de reserva. `cargo test -p ai-performance --features sqlite-experiments --test experiment_campaign_registry trial_supervisor_tests`.
 
 F24 límites operativos: 6 tests Rust adicionales escritos, no ejecutados; crédito de entrada/commit, exclusión por nodo, KV no-effect/reserva histórica y speculative reloj/entrega/replay. `cargo test -p ai-performance --test experiment_strategy_state`.
+
+F24 D201 caché: 5 tests unitarios escritos, no ejecutados; créditos, pesos completos, pérdida, no-effect, replay y stop. `cargo test -p ai-performance --lib moe_cache`. No se demuestra prefetch físico ni memoria real.

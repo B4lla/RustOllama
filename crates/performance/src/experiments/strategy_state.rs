@@ -399,6 +399,8 @@ pub mod moe {
             }
             Ok(Self { config, layers: layer_map, experts: assignments, weight_bytes: used })
         }
+        pub(super) fn cache_expert(&self, id: ExpertId) -> Option<Expert> { self.experts.get(&id).copied() }
+        pub(super) fn cache_session(&self) -> Session { self.config.session }
         pub(super) fn routing_layers(&self) -> Vec<Layer> { self.layers.values().copied().collect() }
         pub fn weight_bytes(&self, pool: Digest) -> Option<u64> {
             self.weight_bytes.get(&pool).copied()
@@ -453,3 +455,5 @@ pub mod kv_execution;
 pub mod spec_execution;
 /// D201 token-level routing comparison.
 pub mod moe_routing;
+/// D201 bounded expert prefetch and release receipts.
+pub mod moe_cache;
