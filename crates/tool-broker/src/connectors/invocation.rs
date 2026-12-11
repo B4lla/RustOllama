@@ -2,7 +2,7 @@
 //! sandbox or actual invocation. Trusted host must serialize checks + effect,
 //! authenticate observations and durably persist intent before dispatch.
 use super::{Binding, ConnectorManager, Exposure};
-use crate::{Action, Approval, Decision, Policy, Request, Scope, schema, toolset::{Handle, ToolRegistry}};
+use crate::{Action, Approval, Decision, Policy, Request, Scope, schema, toolset::{Handle, PromptSnapshot, ToolKey, ToolRegistry}};
 use ai_domain::{EvidenceId, RunId};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::atomic::{AtomicU64, Ordering}};
@@ -21,6 +21,7 @@ pub enum Outcome { Completed, FailedClean, CancelledClean, Ambiguous }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
     pub id: u64,
+    pub turn: u64,
     pub request: Request,
     pub deadline_ms: u64,
     pub schema_sha256: [u8;32],
@@ -69,6 +70,8 @@ pub struct Gate {
     run: RunId,
     now: u64,
     next: u64,
+    last_turn: u64,
+    snapshot: Option<PromptSnapshot>,
     state: State,
     records: Vec<Output>,
     evidence: BTreeSet<String>,
@@ -87,8 +90,22 @@ impl Gate {
     pub fn new(manager: &ConnectorManager, run: RunId) -> Result<Self,Error> {
         let instance = NEXT_GATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Limit)?;
         Ok(Self { scope: manager.scope.clone(), epoch: manager.epoch, instance, run, now: manager.observed_ms,
-            next: 0, state: State::Idle, records: Vec::new(), evidence: BTreeSet::new() })
+            next: 0, last_turn: 0, snapshot: None, state: State::Idle, records: Vec::new(), evidence: BTreeSet::new() })
     }
+    /// Bind one immutable registry snapshot to a strictly increasing model turn.
+    /// A failed replacement leaves no callable snapshot; no stale-turn fallback.
+    pub fn begin_turn(&mut self, registry: &mut ToolRegistry, snapshot: PromptSnapshot, now: u64) -> Result<(),Error> {
+        self.advance(now)?;
+        if self.phase() != Phase::Idle { return Err(Error::State); }
+        if snapshot.turn() <= self.last_turn { return Err(Error::Stale); }
+        self.last_turn = snapshot.turn();
+        self.snapshot = None;
+        registry.check_snapshot(&snapshot,now).map_err(|_| Error::Stale)?;
+        if registry.scope() != &self.scope { return Err(Error::Scope); }
+        self.snapshot = Some(snapshot);
+        Ok(())
+    }
+    pub fn current_turn(&self) -> u64 { self.last_turn }
     pub fn review_details(&self, review: &Review) -> Result<ReviewDetails<'_>,Error> {
         let State::Pending(p) = &self.state else { return Err(Error::State); };
         if &p.review != review { return Err(Error::Stale); }
@@ -108,7 +125,7 @@ impl Gate {
         self.now = now;
         match &self.state {
             State::Pending(p) if now >= p.review.deadline_ms => self.state = State::Idle,
-            State::Active(a) if now >= a.review.deadline_ms => self.state = State::Unknown(a.review.clone()),
+            State::Active(a) if now >= a.review.deadline_ms || now >= a.approval_expires_ms => self.state = State::Unknown(a.review.clone()),
             _ => {}
         }
         Ok(())
@@ -120,25 +137,30 @@ impl Gate {
         registry.exact_descriptor(handle,&self.scope,&exposure.descriptor,now).map_err(|_| Error::Stale)?;
         Ok(())
     }
-    /// Exact schema bytes are fetched only after exposure preflight.
-    /// No implicit approval on discovery or schema materialization.
+    /// Resolve only a tool that was actually included in the bound turn.
+    /// Neither an independently discovered handle nor caller-supplied schema
+    /// can widen that turn's authority.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(&mut self, manager: &mut ConnectorManager, registry: &mut ToolRegistry,
-        exposure: Exposure, handle: Handle, live: &Binding, raw_schema: &str, raw_args: &str,
-        now: u64, ttl_ms: u64) -> Result<Review,Error> {
+        live: &Binding, key: &ToolKey, raw_args: &str, now: u64, ttl_ms: u64) -> Result<Review,Error> {
         self.advance(now)?;
         if self.phase() != Phase::Idle { return Err(Error::State); }
         if self.next >= MAX_CALLS || !(1..=MAX_TTL).contains(&ttl_ms) { return Err(Error::Limit); }
+        let snapshot = self.snapshot.as_ref().ok_or(Error::State)?;
+        registry.check_snapshot(snapshot,now).map_err(|_| Error::Stale)?;
+        let turn = snapshot.turn();
+        let tool = snapshot.tools().iter().find(|t| &t.descriptor.key == key).ok_or(Error::Denied)?.clone();
+        let exposure = manager.exposure(live,key,now).map_err(|_| Error::Stale)?;
+        let handle = tool.handle;
         self.check(manager,registry,&exposure,&handle,live,now)?;
-        registry.describe(&handle,raw_schema,now).map_err(|_| Error::Schema)?;
-        let schema = schema::Schema::parse(raw_schema).map_err(|_| Error::Schema)?;
+        let schema = schema::Schema::parse(&tool.schema).map_err(|_| Error::Schema)?;
         let arguments = schema.arguments(raw_args).map_err(|_| Error::Schema)?;
         let deadline_ms = now.checked_add(ttl_ms).ok_or(Error::Limit)?
             .min(manager.account(live,now).map_err(|_| Error::Stale)?.expires_ms)
             .min(registry.expires_ms());
         let id = self.next.checked_add(1).ok_or(Error::Limit)?;
         let mut h = Sha256::new();
-        field(&mut h,b"rustollama-connector-call-v1");
+        field(&mut h,b"rustollama-connector-call-v2");
         field(&mut h,&self.epoch);
         field(&mut h,&self.instance.to_be_bytes());
         field(&mut h,&registry.instance().to_be_bytes());
@@ -147,6 +169,7 @@ impl Gate {
         field(&mut h,self.scope.project.as_ref().map_or("",|x| x.as_str()).as_bytes());
         field(&mut h,self.scope.conversation.as_ref().map_or("",|x| x.as_str()).as_bytes());
         field(&mut h,self.run.as_str().as_bytes());
+        field(&mut h,&turn.to_be_bytes());
         field(&mut h,&id.to_be_bytes());
         field(&mut h,&exposure.revision.to_be_bytes());
         field(&mut h,&registry.revision().to_be_bytes());
@@ -164,7 +187,7 @@ impl Gate {
         field(&mut h,&schema.sha256());
         field(&mut h,&arguments.sha256());
         field(&mut h,&deadline_ms.to_be_bytes());
-        let review = Review { id, request: Request { scope: self.scope.clone(), action: exposure.descriptor.action,
+        let review = Review { id, turn, request: Request { scope: self.scope.clone(), action: exposure.descriptor.action,
             fingerprint: h.finalize().into() }, deadline_ms, schema_sha256: schema.sha256(), arguments_sha256: arguments.sha256() };
         self.next = id;
         self.state = State::Pending(Box::new(Pending { review: review.clone(), exposure, handle, arguments }));

@@ -78,6 +78,7 @@ impl ToolRegistry {
     }
 
     pub fn revision(&self) -> u64 { self.revision }
+    pub(crate) fn scope(&self) -> &Scope { &self.scope }
     pub(crate) fn instance(&self) -> u64 { self.instance }
     pub(crate) fn expires_ms(&self) -> u64 { self.expires_ms }
 

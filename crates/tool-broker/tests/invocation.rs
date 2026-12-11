@@ -24,9 +24,11 @@ fn fixture() -> (c::ConnectorManager,ToolRegistry,c::Binding,ToolDescriptor) {
 }
 fn gate(m: &c::ConnectorManager, run: &str) -> i::Gate { i::Gate::new(m,RunId::parse(run).unwrap()).unwrap() }
 fn prepare(g:&mut i::Gate,m:&mut c::ConnectorManager,r:&mut ToolRegistry,b:&c::Binding,d:&ToolDescriptor,now:u64,args:&str) -> Result<i::Review,i::Error> {
-    let e=m.exposure(b,&d.key,now).unwrap();
+    if g.phase() != i::Phase::Idle { return Err(i::Error::State); }
     let h=r.search("fixture",1,now).unwrap().remove(0).handle;
-    g.prepare(m,r,e,h,b,SCHEMA,args,now,20)
+    let snapshot=r.snapshot(g.current_turn()+1,vec![(h,SCHEMA.into())],1024,now).unwrap();
+    g.begin_turn(r,snapshot,now)?;
+    g.prepare(m,r,b,&d.key,args,now,20)
 }
 fn policy(review:&i::Review,decision:Decision)->Policy {
     Policy::new(vec![Rule {scope:review.request.scope.clone(),action:review.request.action,decision,
@@ -199,4 +201,61 @@ fn approval_preview_exposes_exact_target_and_args_and_respects_catalog_ttl() {
     assert!(matches!(g.review_details(&forged),Err(i::Error::Stale)));
     g.advance(8).unwrap();
     assert!(matches!(g.review_details(&p),Err(i::Error::State)));
+}
+
+#[test]
+fn discovery_without_turn_membership_cannot_prepare() {
+    let (mut m,mut r,b,d)=fixture();
+    let mut g=gate(&m,"run");
+    assert_eq!(g.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20),Err(i::Error::State));
+    let empty=r.snapshot(1,vec![],1024,3).unwrap();
+    g.begin_turn(&mut r,empty,3).unwrap();
+    assert_eq!(g.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20),Err(i::Error::Denied));
+    let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+    let same=r.snapshot(1,vec![(h.clone(),SCHEMA.into())],1024,3).unwrap();
+    assert_eq!(g.begin_turn(&mut r,same,3),Err(i::Error::Stale));
+    let next=r.snapshot(2,vec![(h,SCHEMA.into())],1024,3).unwrap();
+    g.begin_turn(&mut r,next,3).unwrap();
+    let review=g.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20).unwrap();
+    assert_eq!(review.turn,2);
+}
+#[test]
+fn stale_new_turn_invalidates_previous_snapshot_and_cannot_replay() {
+    let (mut m,mut r,b,d)=fixture();
+    let mut g=gate(&m,"run");
+    let h=r.search("fixture",1,3).unwrap().remove(0).handle;
+    let first=r.snapshot(1,vec![(h.clone(),SCHEMA.into())],1024,3).unwrap();
+    let next=r.snapshot(2,vec![(h,SCHEMA.into())],1024,3).unwrap();
+    g.begin_turn(&mut r,first.clone(),3).unwrap();
+    r.select(&d.key,ToolExposureMode::Off,4).unwrap();
+    assert_eq!(g.begin_turn(&mut r,next,4),Err(i::Error::Stale));
+    assert_eq!(g.current_turn(),2);
+    assert_eq!(g.begin_turn(&mut r,first,4),Err(i::Error::Stale));
+    assert_eq!(g.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,4,20),Err(i::Error::State));
+}
+#[test]
+fn pending_turn_cannot_be_replaced_and_expired_approval_blocks_finish() {
+    let (mut m,mut r,b,d)=fixture();
+    let mut g=gate(&m,"run");
+    let p=prepare(&mut g,&mut m,&mut r,&b,&d,3,r#"{"name":"x"}"#).unwrap();
+    let next=r.snapshot(2,vec![],1024,3).unwrap();
+    assert_eq!(g.begin_turn(&mut r,next,3),Err(i::Error::State));
+    let pol=policy(&p,Decision::Ask);
+    let approval=pol.approve(&p.request,3,5).unwrap();
+    let ticket=g.dispatch(&mut m,&mut r,&b,&p,&pol,approval,4).unwrap();
+    assert_eq!(g.finish(ticket,i::Outcome::Completed,b"late",ev("late"),true,5),Err(i::Error::State));
+    assert_eq!(g.uncertain(),Some(&p));
+    assert!(g.records().is_empty());
+}
+#[test]
+fn snapshot_from_other_scope_is_not_callable() {
+    let (mut m,mut r,b,d)=fixture();
+    let mut g=gate(&m,"run");
+    let mut foreign=ToolRegistry::new(scope("foreign")).unwrap();
+    foreign.replace(vec![d.clone()],1,100).unwrap();
+    foreign.select(&d.key,ToolExposureMode::OnDemand,2).unwrap();
+    let h=foreign.search("fixture",1,3).unwrap().remove(0).handle;
+    let snapshot=foreign.snapshot(1,vec![(h,SCHEMA.into())],1024,3).unwrap();
+    assert_eq!(g.begin_turn(&mut foreign,snapshot,3),Err(i::Error::Scope));
+    assert_eq!(g.prepare(&mut m,&mut r,&b,&d.key,r#"{"name":"x"}"#,3,20),Err(i::Error::State));
 }
