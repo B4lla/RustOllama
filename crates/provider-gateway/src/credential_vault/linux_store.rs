@@ -51,7 +51,7 @@ impl Session {
         if !local_collection_verified || !valid_collection(path) {
             return Err(BackendError::Unavailable);
         }
-        let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 2)
+        let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 0)
             .map_err(|_| BackendError::Unavailable)?;
         let this = Self { service, path: path.into(), label };
         this.collection()?;
