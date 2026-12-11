@@ -307,3 +307,5 @@ impl Candidate{
             issued:now,expires,fingerprint:h.finalize().into()})
     }
 }
+
+// Public upstream metadata does not grant acquisition; the operator CLI uses fresh Snapshot::review and separate DownloadReview before creating Spec.

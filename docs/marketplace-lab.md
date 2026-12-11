@@ -108,3 +108,7 @@ Registrar `marketplace_catalog::custom::Draft` mediante preview/apply Ask; entra
 ## Consultas públicas de modelos
 
 `cargo run --locked -p ai-model-store --features download-http-lab --bin model-store-probe -- hf-search OWNER WORKSPACE - CONVERSATION QUERY` consulta Hugging Face; `hf-revision OWNER WORKSPACE - CONVERSATION REPO COMMIT_SHA` consulta artefactos de revisión fija; `ollama-manifest OWNER WORKSPACE - CONVERSATION NAMESPACE MODEL TAG` consulta el Registry Ollama. Terminal interactiva obligatoria y revisión por efecto DNS/GET; salida JSON de metadatos acotados, sin credenciales ni descarga. Consulta pública únicamente, sin soporte para repos privados o autenticación registry.
+
+## Adquisición de un artefacto público por pasos
+
+`model-store-probe acquire ROOT CONFIG_JSON` (feature download-http-lab; terminal interactiva) usa la configuración documentada en `--help`. Ejemplo de query: `{\"HfRevision\":{\"repo\":\"publisher/model\",\"revision\":\"<commit SHA-1 completo>\"}}` o `{\"OllamaManifest\":{\"namespace\":\"library\",\"model\":\"model\",\"tag\":\"tag\"}}`. Requiere evidencia independiente, licencia, artefacto exacto, límites de cuota y allowlist de dominios explícitos. Repite con misma configuración para avanzar hasta max_ranges por sesión; `publish:true` requiere aprobación separada al completar. No soporta auth privada, Xet nativo ni resume automático de estado incierto. No se ejecutó ni validó en este incremento.

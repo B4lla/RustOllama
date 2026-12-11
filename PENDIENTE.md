@@ -364,3 +364,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - Desarrollo incorporado: módulos originales credential_broker y credential_vault, pruebas y evidencia; exports de provider-gateway y dependencias de esta rama reconciliados sin activar los backends opt-in.
 - Pendiente de desarrollo: conectar autoridad concreta al marketplace y al daemon, bajo lease e identidad F01; no duplicar la migración 0044 de #1 ni habilitar rutas legacy como bypass.
 - Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
+
+- [x] F17 integración CLI de adquisición pública por pasos con selección revisada, quota, claim/reanudación, DNS/GET y publicación inerte. Pendiente integración autoridad daemon/scheduler/UI, credenciales proveedor, compatibilidad real y validación diferida.

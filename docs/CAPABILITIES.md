@@ -126,3 +126,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: CLI de inventario/readiness, cuota lógica y pausa/recuperación revisadas de descargas offline; no reanudación automática, cancelación activa, red ni UI.
 
 - F17: CLI opt-in para consultas públicas Hugging Face (search/revision) y Ollama (manifest), adaptador HTTPS con aprobación por efecto; no conexión ejecutada, promoción/descarga ni UI/IPC.
+
+- F17: CLI acquire enlaza consulta, selección/consentimiento, cuota, job estable, reanudación explícita, rangos con redirects revisados y publicación CAS inerte; no scheduler/daemon/UI/validación real.

@@ -29,3 +29,7 @@ La herramienta existente model-store-probe proyecta inventario local, rehash pun
 ## Gestión local de trabajos
 
 La CLI model-store-probe presenta inventario de checkpoints, readiness, progreso, reserva y cuota lógica; permite pausa offline y recuperación revisada mediante fingerprint. Identidad de operador declarada, sin autoridad IPC, ningún URL/ETag expuesto. Reanudación/instalación exigen Spec fresco y autorización propia; no se interrumpe writer activo. Sin scheduler/daemon y UI.
+
+## Adquisición integrada en CLI
+
+El comando acquire consume la misma Session y checkpoint, recupera trabajo estable con metadata fresca, claim revisado, reanudación explícita de pausa/cancelación, rangos HTTPS y publicación inerte revisada. No fuerza restart, no descarta parcial, no modifica alias ni runtime. Solo operador de CAS privado y proveedores públicos; daemon/IPC/UI/scheduler y validación real pendientes.
