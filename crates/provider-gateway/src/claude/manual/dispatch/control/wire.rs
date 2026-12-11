@@ -15,6 +15,7 @@ pub const VERSION:u16=1;
 pub const MAX_FRAME:usize=4096;
 const MAX_RECEIPTS:usize=256;
 const MAX_REVIEW_MS:u64=120_000;
+const APPROVAL_WAIT_MS:u64=15_000;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Frame,Version,Sequence,Session,Denied,Expired,Clock,Closed,Limit,Busy,Uncertain }
@@ -100,6 +101,13 @@ pub trait Authority{
     fn now_ms(&self)->Result<u64,Error>;
     fn authenticate_local_human(&mut self,principal:&Principal)->Result<(),Error>;
     fn authorize(&mut self,intent:&Intent)->Result<Grant,Error>;
+    /// Poll the same exact approval without blocking the ownership loop.
+    /// Implementations returning None must retain only that pending intent,
+    /// never perform a provider effect, and cancel it on connection_closed.
+    /// Legacy immediate authorities must also keep authorize bounded.
+    fn poll_authorize(&mut self,intent:&Intent)->Result<Option<Grant>,Error>{
+        self.authorize(intent).map(Some)
+    }
     /// Notification after the physical connection closes. Must revoke only
     /// this connection and never prevent independent native cleanup.
     fn connection_closed(&mut self,_principal:&Principal)->Result<(),Error>{Ok(())}
@@ -113,13 +121,14 @@ pub trait Authority{
 /// Per-connection decoder. Not serializable, never reused for reconnect.
 /// Caller must invoke disconnect on EOF, failed response delivery or lost
 /// ownership, then continue independently polling the Control.
+struct PendingApproval{intent:Intent,deadline:u64}
 pub struct Connection{
     principal:Principal,last_sequence:u64,last_now:u64,closed:bool,close_failed:bool,
-    receipts:Vec<EvidenceId>,bound_epoch:Option<EpochId>,
+    receipts:Vec<EvidenceId>,bound_epoch:Option<EpochId>,pending:Option<PendingApproval>,
 }
 impl Connection{
     pub fn new(principal:Principal,now:u64)->Self{
-        Self{principal,last_sequence:0,last_now:now,closed:false,close_failed:false,receipts:Vec::new(),bound_epoch:None}
+        Self{principal,last_sequence:0,last_now:now,closed:false,close_failed:false,receipts:Vec::new(),bound_epoch:None,pending:None}
     }
     fn map(e:ControlError)->Error{
         match e{
@@ -165,21 +174,55 @@ impl Connection{
             }
         }
     }
-    fn grant<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,
-        sequence:u64,action:Action)->Result<(Grant,u64),Error>{
+    fn begin_approval<H:Host>(&mut self,control:&Control<H>,sequence:u64,action:Action)
+        ->Result<(),Error>{
+        if self.pending.is_some(){return Err(Error::Busy);}
+        if self.receipts.len()>=MAX_RECEIPTS{return Err(Error::Limit);}
         let reviewed=self.reviewed(control,&action,self.last_now)?;
+        let verified=reviewed.verified();
+        let mut deadline=self.last_now.checked_add(APPROVAL_WAIT_MS).ok_or(Error::Clock)?
+            .min(verified.valid_until_ms).min(verified.account.valid_until_ms);
+        if let ReviewedTarget::Session(p)=&reviewed{deadline=deadline.min(p.review.expires_at_ms);}
+        if self.last_now>=deadline{return Err(Error::Expired);}
         let intent=Intent{principal:self.principal.clone(),account:control.dispatcher.selected().clone(),
             scope:control.dispatcher.selected_scope().clone(),worker_epoch:control.epoch.clone(),sequence,action,reviewed};
-        if self.receipts.len()>=MAX_RECEIPTS{return Err(Error::Limit);}
-        let grant=authority.authorize(&intent)?;
+        self.pending=Some(PendingApproval{intent,deadline});Ok(())
+    }
+    fn reply<H:Host>(&self,control:&Control<H>,sequence:u64,status_poll_failed:bool)->Result<Vec<u8>,Error>{
+        let mut snapshot=control.snapshot(&self.principal).map_err(Self::map)?;
+        if status_poll_failed{
+            snapshot.human_input_observed=false;snapshot.can_confirm=false;snapshot.can_resume=false;
+        }
+        let bytes=serde_json::to_vec(&Response{version:VERSION,sequence,snapshot:snapshot.into()})
+            .map_err(|_|Error::Uncertain)?;
+        if bytes.len()>MAX_FRAME{return Err(Error::Limit);}
+        Ok(bytes)
+    }
+    fn awaiting_approval(&self)->bool{self.pending.is_some()}
+    /// Poll once. Consume the pending intent before any provider effect.
+    /// No response or effect while a genuine native approval is pending.
+    fn poll_pending<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A)
+        ->Result<Option<Vec<u8>>,Error>{
+        if self.closed{return Err(Error::Closed);}
         let now=self.authenticate(control,authority)?;
-        if grant.intent!=intent||grant.evidence==self.principal.connection||
-            self.receipts.contains(&grant.evidence)||
-            !control.dispatcher.pin.separate(&grant.evidence){return Err(Error::Denied);}
-        if now>=grant.valid_until_ms{return Err(Error::Expired);}
-        // Authorization may have waited for a gesture. Reject expiry or
-        // change to the actual review, not merely to the session key.
+        let pending=self.pending.as_ref().ok_or(Error::Sequence)?;
+        if now>=pending.deadline{return Err(Error::Expired);}
+        let intent=pending.intent.clone();
+        let deadline=pending.deadline;
+        if self.bound_epoch.as_ref()!=Some(&control.epoch)||intent.worker_epoch!=control.epoch||
+            self.reviewed(control,&intent.action,now)?!=intent.reviewed{return Err(Error::Denied);}
+        let grant=authority.poll_authorize(&intent)?;
+        let now=self.authenticate(control,authority)?;
+        if now>=deadline{return Err(Error::Expired);}
         if self.reviewed(control,&intent.action,now)?!=intent.reviewed{return Err(Error::Denied);}
+        let Some(grant)=grant else{return Ok(None);};
+        // No second grant or native effect is possible even on lost ACK.
+        self.pending.take();
+        if grant.intent!=intent||grant.evidence==self.principal.connection||
+            self.receipts.contains(&grant.evidence)||!control.dispatcher.pin.separate(&grant.evidence){
+            return Err(Error::Denied);
+        }
+        if now>=grant.valid_until_ms{return Err(Error::Expired);}
         match (&intent.action,&grant.open){
             (Action::Open,Some(open)) if open.review_expires_at_ms>now &&
                 open.review_expires_at_ms<=grant.valid_until_ms &&
@@ -189,17 +232,29 @@ impl Connection{
             _=>return Err(Error::Denied),
         }
         self.receipts.push(grant.evidence.clone());
-        Ok((grant,now))
+        match intent.action{
+            Action::Open=>{
+                let open=grant.open.ok_or(Error::Denied)?;
+                control.open(self.principal.clone(),grant.intent.scope,open.attempt,grant.evidence,
+                    open.review_expires_at_ms,now).map_err(Self::map)?;
+            }
+            Action::Confirm(key)=>{
+                control.confirm(&self.principal,&key,intent.sequence,grant.evidence,now).map_err(Self::map)?;
+            }
+            Action::Resume(key)=>{
+                control.resume_prepared(&self.principal,&key,intent.sequence,now).map_err(Self::map)?;
+            }
+        }
+        self.sample(control,authority)?;
+        Ok(Some(self.reply(control,intent.sequence,false)?))
     }
-    /// Decode exactly one already-bounded message; do not log its contents.
-    /// Strict per-connection sequence, consumed before side effects. An error
-    /// does not authorize replay. Reply contains sampled metadata only.
-    pub fn handle<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,raw:&[u8])
-        ->Result<Vec<u8>,Error>{
+    /// Accept one already bounded frame, consume its sequence once, and
+    /// either return metadata or retain exactly one pending approval.
+    fn begin<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,raw:&[u8])
+        ->Result<Option<Vec<u8>>,Error>{
         if self.closed{return Err(Error::Closed);}
+        if self.pending.is_some(){return Err(Error::Busy);}
         if self.bound_epoch.as_ref().is_some_and(|epoch|epoch!=&control.epoch){
-            // Never route an old connection to a different worker, even if
-            // the new worker selected the same account and principal.
             self.closed=true;self.close_failed=true;return Err(Error::Session);
         }
         if raw.is_empty()||raw.len()>MAX_FRAME{return Err(Error::Frame);}
@@ -211,51 +266,42 @@ impl Connection{
         let now=self.authenticate(control,authority)?;
         control.principal(&self.principal).map_err(Self::map)?;
         self.bound_epoch=Some(control.epoch.clone());
-        let mut status_poll_failed=false;
         match msg.action{
-            Command::Status {}=>{
-                // Report fresh sampled state even if the independent worker
-                // has not yet polled. Failure is visible without inventing
-                // release or granting input on stale observations.
-                status_poll_failed=control.poll(now).is_err();
-            },
-            Command::Open {}=>{
-                let (grant,now)=self.grant(control,authority,msg.sequence,Action::Open)?;
-                let open=grant.open.ok_or(Error::Denied)?;
-                control.open(self.principal.clone(),grant.intent.scope,open.attempt,grant.evidence,open.review_expires_at_ms,now)
-                    .map_err(Self::map)?;
-            }
-            Command::Confirm{session}=>{
-                let key=session.parse()?;
-                let (grant,now)=self.grant(control,authority,msg.sequence,Action::Confirm(key.clone()))?;
-                control.confirm(&self.principal,&key,msg.sequence,grant.evidence,now).map_err(Self::map)?;
-            }
-            Command::Resume{session}=>{
-                let key=session.parse()?;
-                let (_,now)=self.grant(control,authority,msg.sequence,Action::Resume(key.clone()))?;
-                control.resume_prepared(&self.principal,&key,msg.sequence,now).map_err(Self::map)?;
+            Command::Status{}=>{
+                let failed=control.poll(now).is_err();
+                self.sample(control,authority)?;
+                return self.reply(control,msg.sequence,failed).map(Some);
             }
             Command::Stop{session}=>{
-                // Cleanup needs the exact authenticated connection/session,
-                // but no fresh account entitlement or additional approval.
                 let key=session.parse()?;
                 control.stop_or_withdraw(&self.principal,&key,msg.sequence,now).map_err(Self::map)?;
+                self.sample(control,authority)?;
+                return self.reply(control,msg.sequence,false).map(Some);
+            }
+            Command::Open{}=>self.begin_approval(control,msg.sequence,Action::Open)?,
+            Command::Confirm{session}=>self.begin_approval(control,msg.sequence,Action::Confirm(session.parse()?))?,
+            Command::Resume{session}=>self.begin_approval(control,msg.sequence,Action::Resume(session.parse()?))?,
+        }
+        self.poll_pending(control,authority)
+    }
+    /// Immediate-only compatibility API. Deferred authorities require the
+    /// framed Worker; never block or retry a pending request here.
+    pub fn handle<H:Host,A:Authority>(&mut self,control:&mut Control<H>,authority:&mut A,raw:&[u8])
+        ->Result<Vec<u8>,Error>{
+        match self.begin(control,authority,raw)?{
+            Some(reply)=>Ok(reply),
+            None=>{
+                let _=authority.connection_closed(&self.principal);
+                let _=self.disconnect(control);
+                Err(Error::Busy)
             }
         }
-        let mut snapshot=control.snapshot(&self.principal).map_err(Self::map)?;
-        if status_poll_failed {
-            snapshot.human_input_observed=false;snapshot.can_confirm=false;snapshot.can_resume=false;
-        }
-        let bytes=serde_json::to_vec(&Response{version:VERSION,sequence:msg.sequence,snapshot:snapshot.into()})
-            .map_err(|_|Error::Uncertain)?;
-        if bytes.len()>MAX_FRAME{return Err(Error::Limit);}
-        Ok(bytes)
     }
     /// Called by the owner on EOF/write failure. Use the last trusted sample
     /// for cleanup only if the clock is broken. No automatic effect retry.
     pub fn disconnect<H:Host>(&mut self,control:&mut Control<H>)->Result<(),Error>{
         if self.closed{return if self.close_failed{Err(Error::Uncertain)}else{Ok(())};}
-        self.closed=true;
+        self.closed=true;self.pending.take();
         match &self.bound_epoch{
             None=>return Ok(()),
             Some(epoch) if epoch!=&control.epoch=>{self.close_failed=true;return Err(Error::Session);},

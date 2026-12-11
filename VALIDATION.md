@@ -162,3 +162,5 @@ F14 local daemon terminal event routing and Linux composition helper implemented
 F14 process-pinned broker implemented; no builds/tests executed by request. See docs/evidence/f14-claude-ipc-wire/process-pinned-broker.md.
 
 F14 pinned broker/service composition and revocation lifecycle implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/broker-service-lifecycle.md.
+
+F14 deferred nonblocking approval routing implemented; no builds/tests executed by request. See docs/evidence/f14-claude-ipc-wire/deferred-approval.md.

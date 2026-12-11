@@ -48,6 +48,23 @@ impl<S:Read+Write> Peer<S>{
             }
             return Ok(Progress::Pending);
         }
+        if self.connection.awaiting_approval(){
+            // The peer must stay connected and must not pipeline. Probe
+            // one byte before polling a consent decision; EOF cancels it.
+            let mut probe=[0u8;1];
+            match self.stream.read(&mut probe){
+                Ok(0)=>return Ok(Progress::Disconnected),
+                Ok(_)=>return Err(Error::Frame),
+                Err(e) if Self::pending(&e)=>{},
+                Err(_)=>return Err(Error::Transport),
+            }
+            if let Some(reply)=self.connection.poll_pending(control,authority).map_err(Error::Wire)?{
+                self.output.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+                self.output.extend_from_slice(&reply);
+                self.deadline=Some(self.connection.last_now.checked_add(FRAME_TIMEOUT_MS).ok_or(Error::Clock)?);
+            }
+            return Ok(Progress::Pending);
+        }
         if self.header_len<4{
             match self.stream.read(&mut self.header[self.header_len..]){
                 Ok(0) if self.header_len==0=>return Ok(Progress::Disconnected),
@@ -72,15 +89,18 @@ impl<S:Read+Write> Peer<S>{
             Err(_)=>return Err(Error::Transport),
         }
         if self.body_len==self.expected{
-            let reply=self.connection.handle(control,authority,&self.body[..self.expected])
+            let reply=self.connection.begin(control,authority,&self.body[..self.expected])
                 .map_err(Error::Wire)?;
-            // No pipelining or request retry. Retain at most one bounded
-            // metadata reply until the unbuffered stream accepts all bytes.
-            self.output.extend_from_slice(&(reply.len() as u32).to_be_bytes());
-            self.output.extend_from_slice(&reply);
             self.body[..self.body_len].fill(0);
             self.header_len=0;self.body_len=0;self.expected=0;
-            // Keep the original frame deadline, including approval time.
+            // Receive, approval and reply have separate bounded deadlines.
+            // One pending intent, never a repeated frame or provider effect.
+            self.deadline=None;
+            if let Some(reply)=reply{
+                self.output.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+                self.output.extend_from_slice(&reply);
+                self.deadline=Some(self.connection.last_now.checked_add(FRAME_TIMEOUT_MS).ok_or(Error::Clock)?);
+            }
         }
         Ok(Progress::Pending)
     }
@@ -162,7 +182,7 @@ impl<H:Host,A:Authority,S:Read+Write> Worker<H,A,S>{
         if sequence==0||!action.valid(){return Err(Error::Denied);}
         let principal={
             let peer=self.peer.as_ref().ok_or(Error::Denied)?;
-            if peer.header_len!=0||peer.body_len!=0||!peer.output.is_empty(){
+            if peer.header_len!=0||peer.body_len!=0||!peer.output.is_empty()||peer.connection.awaiting_approval(){
                 return Err(Error::Busy);
             }
             peer.connection.principal.clone()

@@ -55,7 +55,10 @@ impl Session{
     pub async fn exchange(mut self,operation:Operation)->Result<Self,Error>{
         same_process(&self.daemon)?;
         let request=self.client.request(operation).map_err(Error::Protocol)?;
-        let response=timeout(DEADLINE,async{
+        let deadline=if matches!(operation,Operation::Open|Operation::Confirm|Operation::Resume){
+            Duration::from_secs(30)
+        }else{Duration::from_secs(12)};
+        let response=timeout(deadline,async{
             self.stream.write_all(&request).await.map_err(|_|Error::Io)?;
             let mut header=[0u8;4];
             self.stream.read_exact(&mut header).await.map_err(|_|Error::Io)?;

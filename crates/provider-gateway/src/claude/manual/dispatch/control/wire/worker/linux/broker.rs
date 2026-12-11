@@ -18,7 +18,10 @@ const MAX_APPROVALS:usize=256;
 /// A real native UI and event-origin implementation are still required.
 pub trait NativeUi {
     fn present(&mut self,intent:&Intent)->Result<(),Error>;
-    fn present_and_approve(&mut self,intent:&Intent)->Result<(),Error>;
+    /// Return None while the displayed exact intent awaits a genuine human
+    /// decision. Must be nonblocking; no nested modal loop or sleep.
+    fn poll_approval(&mut self,intent:&Intent)->Result<Option<()>,Error>;
+    fn cancel_approval(&mut self,intent:&Intent)->Result<(),Error>;
     fn verify_event(&mut self,session:&SessionKey,sequence:u64,action:&LocalAction)->Result<(),Error>;
     fn present_is_live(&mut self)->Result<(),Error>;
 }
@@ -26,6 +29,7 @@ struct State<C:Clock,U:NativeUi>{
     clock:C,ui:U,owner:OwnerId,uid:u32,process:ProcessRef,executable:PathBuf,
     principal:Option<Principal>,last_now:u64,revoked:bool,admitted:bool,
     last_approval:u64,approval_count:usize,last_event:Option<(SessionKey,u64)>,
+    pending:Option<(Intent,u64)>,
 }
 /// The two halves share one state in the owning local event loop. No
 /// threads, cross-process secret or serializable bearer ticket.
@@ -50,6 +54,10 @@ impl<C:Clock,U:NativeUi> State<C,U>{
         if live.process!=self.process||live.state==ProcessState::ZombieOrDead{return Err(Error::Denied);}
         Ok(())
     }
+    fn cancel(&mut self)->Result<(),Error>{
+        if let Some((intent,_))=self.pending.take(){self.ui.cancel_approval(&intent)?;}
+        Ok(())
+    }
     fn authenticate(&mut self,p:&Principal)->Result<u64,Error>{
         let result=(||{
             if self.principal.as_ref()!=Some(p)||p.owner!=self.owner{return Err(Error::Denied);}
@@ -71,7 +79,7 @@ pub fn bind<C:Clock,U:NativeUi>(clock:C,ui:U,owner:OwnerId,process:ProcessRef,ex
     let uid=ai_ipc::linux::local_uid().map_err(|_|Error::Denied)?;
     let now=clock.now_ms().map_err(|_|Error::Clock)?;
     let mut state=State{clock,ui,owner,uid,process,executable,principal:None,last_now:now,
-        revoked:false,admitted:false,last_approval:0,approval_count:0,last_event:None};
+        revoked:false,admitted:false,last_approval:0,approval_count:0,last_event:None,pending:None};
     state.process_live()?;
     state.ui.present_is_live()?;
     state.process_live()?;
@@ -110,15 +118,17 @@ impl<C:Clock,U:NativeUi> Authority for Broker<C,U>{
         if s.revoked&&s.principal.is_none(){return Ok(());}
         if s.principal.as_ref()!=Some(p){return Err(Error::Denied);}
         s.revoked=true;s.principal=None;s.last_event=None;
-        Ok(())
+        s.cancel()
     }
     fn authorize(&mut self,intent:&Intent)->Result<Grant,Error>{
+        self.poll_authorize(intent)?.ok_or(Error::Busy)
+    }
+    fn poll_authorize(&mut self,intent:&Intent)->Result<Option<Grant>,Error>{
         let mut s=self.0.try_borrow_mut().map_err(|_|Error::Busy)?;
         let before=s.authenticate(&intent.principal)?;
         if intent.account.owner!=s.owner||intent.scope.owner!=s.owner||
             intent.account!=intent.reviewed.verified().account.key||
-            intent.scope!=intent.reviewed.verified().account.scope||
-            intent.sequence==0||intent.sequence<=s.last_approval||s.approval_count>=MAX_APPROVALS{
+            intent.scope!=intent.reviewed.verified().account.scope||intent.sequence==0{
             return Err(Error::Denied);
         }
         match &intent.action{
@@ -126,25 +136,39 @@ impl<C:Clock,U:NativeUi> Authority for Broker<C,U>{
             Action::Confirm(key)|Action::Resume(key) if key.epoch()==&intent.worker_epoch=>{},
             _=>return Err(Error::Denied),
         }
-        // Consume before UI effect. A denial, timeout or lost receipt is
-        // never retried with the same sequence.
-        s.last_approval=intent.sequence;s.approval_count+=1;
-        s.ui.present(intent)?;
-        s.ui.present_and_approve(intent)?;
+        let deadline=if let Some((old,deadline))=&s.pending{
+            if old!=intent{return Err(Error::Denied);}
+            *deadline
+        }else{
+            if intent.sequence<=s.last_approval||s.approval_count>=MAX_APPROVALS{return Err(Error::Denied);}
+            let deadline=before.checked_add(APPROVAL_MS).ok_or(Error::Clock)?;
+            s.last_approval=intent.sequence;s.approval_count+=1;
+            // Record the intent before showing it; close cancels even if
+            // presentation fails after making a visible dialog.
+            s.pending=Some((intent.clone(),deadline));
+            s.ui.present(intent)?;
+            deadline
+        };
+        if before>=deadline{s.cancel()?;return Err(Error::Expired);}
+        let decision=s.ui.poll_approval(intent)?;
         let after=s.authenticate(&intent.principal)?;
-        if after>=before.checked_add(APPROVAL_MS).ok_or(Error::Clock)?{return Err(Error::Expired);}
+        if after>=deadline{s.cancel()?;return Err(Error::Expired);}
+        if decision.is_none(){return Ok(None);}
+        s.pending.take();
         let verified=intent.reviewed.verified();
         let limit=verified.valid_until_ms.min(verified.account.valid_until_ms);
-        let valid_until_ms=after.checked_add(APPROVAL_MS).ok_or(Error::Clock)?.min(limit);
+        // Initial consent and the resulting review are distinct from the
+        // short wait for a click. A one-use Open grant may cover the bounded
+        // review window; Confirm and Resume require separate fresh consent.
+        let lease=if matches!(&intent.action,Action::Open){REVIEW_MS}else{APPROVAL_MS};
+        let valid_until_ms=after.checked_add(lease).ok_or(Error::Clock)?.min(limit);
         if after>=valid_until_ms{return Err(Error::Expired);}
         let evidence=EvidenceId::parse(&nonce("claude-human-")?).map_err(|_|Error::Denied)?;
         let open=if matches!(&intent.action,Action::Open){
-            // Wire requires review <= grant expiry. Keep this explicit and
-            // bounded by the short approval lifetime, not a renewed login.
             Some(OpenGrant{attempt:AttemptId::parse(&nonce("claude-attempt-")?).map_err(|_|Error::Denied)?,
-                review_expires_at_ms:after.checked_add(REVIEW_MS).ok_or(Error::Clock)?.min(valid_until_ms)})
+                review_expires_at_ms:valid_until_ms})
         }else{None};
-        Ok(Grant{intent:intent.clone(),evidence,valid_until_ms,open})
+        Ok(Some(Grant{intent:intent.clone(),evidence,valid_until_ms,open}))
     }
     fn authenticate_terminal_event(&mut self,p:&Principal,key:&SessionKey,sequence:u64,action:&LocalAction)
         ->Result<(),Error>{
@@ -165,6 +189,6 @@ impl<C:Clock,U:NativeUi> Revocation<C,U>{
     /// the service must continue polling and stopping retained resources.
     pub fn revoke(&self)->Result<(),Error>{
         let mut s=self.0.try_borrow_mut().map_err(|_|Error::Busy)?;
-        s.revoked=true;s.principal=None;s.last_event=None;Ok(())
+        s.revoked=true;s.principal=None;s.last_event=None;s.cancel()
     }
 }

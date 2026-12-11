@@ -6,7 +6,6 @@ use crate::claude::manual::{ProcessRef,os_identity::{self,Comparison}};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{NamedPipeClient,PipeEnd,PipeMode},time::timeout};
 
-const DEADLINE:Duration=Duration::from_secs(5);
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Security,Shape,Peer,Io,Timeout,Protocol(super::Error)}
 /// Must query actual server PID/token SID, local endpoint and protected DACL
@@ -38,7 +37,10 @@ impl<B:Security> Session<B>{
     pub async fn exchange(mut self,operation:Operation)->Result<Self,Error>{
         self.verify()?;
         let request=self.client.request(operation).map_err(Error::Protocol)?;
-        let response=timeout(DEADLINE,async{
+        let deadline=if matches!(operation,Operation::Open|Operation::Confirm|Operation::Resume){
+            Duration::from_secs(30)
+        }else{Duration::from_secs(12)};
+        let response=timeout(deadline,async{
             self.pipe.write_all(&request).await.map_err(|_|Error::Io)?;
             let mut header=[0u8;4];
             self.pipe.read_exact(&mut header).await.map_err(|_|Error::Io)?;
