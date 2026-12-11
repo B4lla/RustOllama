@@ -248,6 +248,79 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         Ok(())
     }
 
+    /// Admit a separate, explicitly approved manual maintenance run on
+    /// the exact retained child. Stage metadata until the independent
+    /// review is obtained, then install the successor before physical I/O
+    /// so cancellation cannot lose its identity or restore the old run.
+    pub async fn compact_manual(&mut self, gate: &mut crate::compaction::Gate,
+        run: RunId, access: AccessReview, resume: ResumeReview,
+        account: AccountSnapshot, negotiated: Negotiated, decoder: &wire_v2::Decoder,
+        timeout_ms: u64, mut clock: impl FnMut() -> u64,
+        review: impl FnOnce(&super::reuse::Retention, &Lease)
+            -> Result<(super::reuse::Review, crate::compaction::Live, crate::compaction::Review), ProcessError>,
+    ) -> Result<crate::compaction::Event, Error>
+        where A: super::compact::Host
+    {
+        let now = clock();
+        if !self.retained() || resume.segment != self.segment || account.key != self.account.key {
+            return Err(Error::State);
+        }
+        self.pool.advance(now).map_err(ProcessError::from)?;
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        process.check_group()?;
+        let parked = process.parked.as_ref().ok_or(Error::State)?;
+        let retention = parked.retention();
+        if process.closed || process.interrupted_io
+            || process.connection.as_ref() != Some(parked.session.connection())
+            || access.surface != crate::lifecycle::Surface::CodexAppServer
+            || access.binding != *retention.segment.thread.binding()
+            || access.release != parked.terminal.release || access.profile_root != parked.terminal.profile_root
+            || access.native_identity != parked.terminal.native_identity
+            || access.policy_revision != retention.segment.policy_revision
+            || resume.native != parked.mapping
+            || resume.evidence == access.evidence || resume.evidence == retention.terminal
+            || resume.evidence == retention.checkpoint_evidence {
+            return Err(Error::State);
+        }
+        self.host.verify_retained(&retention)?;
+        let mut pool = self.pool.stage();
+        let mut book = self.book.stage();
+        let admission = book.admit(&mut pool, now, &retention.segment, run,
+            access.clone(), &account, &negotiated, Some(resume), true).map_err(ProcessError::from)?;
+        let crate::lifecycle::Admission::Reuse(lease) = admission else { return Err(Error::State); };
+        if !retention.matches_successor(&lease) { return Err(Error::State); }
+        let (reuse, live, approval) = review(&retention, &lease)?;
+        let now = clock();
+        parked.check(now, &lease, &reuse)?;
+        if reuse.observation.evidence == access.evidence || live.lease != lease
+            || !approval.confirmed || approval.plan.action != Some(crate::compaction::Action::Compact)
+            || approval.plan.trigger != crate::compaction::Trigger::Manual
+            || now >= approval.expires_ms {
+            return Err(Error::State);
+        }
+        // Never restore these snapshots after a potentially ambiguous
+        // journal transition or partial maintenance write.
+        *self.pool = pool;
+        *self.book = book;
+        self.lease = lease.clone();
+        self.account = account;
+        self.negotiated = negotiated;
+        let observed = reuse.observation.clone();
+        match process.compact_pinned(self.pool, self.book, gate, lease.clone(), reuse, live,
+            approval, &self.account, &self.negotiated, decoder, &mut self.host, timeout_ms, &mut clock).await {
+            Ok((segment, event)) => {
+                self.segment = segment;
+                Ok(event)
+            }
+            Err(error) => {
+                let now = clock();
+                let _ = self.host.reject_successor(&retention, &lease, &observed, now);
+                process.discard_parked(self.pool, &lease);
+                Err(error.into())
+            }
+        }
+    }
+
     /// Route an independently confirmed account revocation through the
     /// exact central authority and owned process, even on storage failure.
     pub async fn revoke(&mut self, review: &super::retirement::RevocationReview,
