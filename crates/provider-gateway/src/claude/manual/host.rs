@@ -2,7 +2,7 @@
 use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
 use super::native::{Prepared, Profiles};
 use super::config_review;
-use super::journal::Lifecycle;
+use super::journal::{Lifecycle,CustodyJournal};
 use super::terminal_access::{self as terminal, Binding};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
 
@@ -18,6 +18,12 @@ pub trait Platform {
         isolation: &Isolation) -> Result<Launch, BackendError>;
     fn prepare_suspended(&mut self, _prepared: &Prepared, _handoff: &Handoff,
         _isolation: &Isolation) -> Result<Launch, BackendError> { Err(BackendError::Unavailable) }
+    fn prepare_durable(&mut self, prepared: &Prepared, handoff: &Handoff,
+        isolation: &Isolation, _custody: &mut CustodyJournal<'_>) -> Result<Launch, BackendError> {
+        self.prepare_suspended(prepared, handoff, isolation)
+    }
+    fn observe_durable(&mut self, review: &Review, _custody: &mut CustodyJournal<'_>)
+        -> Result<Observation, BackendError> { self.observe(review) }
     fn resume_suspended(&mut self, _prepared: &Prepared, _proof: &SpawnProof,
         _isolation: &Isolation) -> Result<SpawnProof, BackendError> { Err(BackendError::Unavailable) }
     fn terminal_status(&mut self, _review: &Review) -> Result<terminal::Observation, BackendError> {
@@ -103,6 +109,28 @@ impl<P: Platform> Host for PreparedHost<P> {
         }
         Ok(result)
     }
+    fn prepare_durable(&mut self, handoff: &Handoff, isolation: &Isolation,
+        custody: &mut CustodyJournal<'_>)
+        -> Result<Launch, BackendError> {
+        if custody.review() != handoff.review() { return Err(BackendError::Unavailable); }
+        if self.suspended.is_some() { return Err(BackendError::UnknownEffect); }
+        let (reviewed, previous, attested) = self.inspected.take().ok_or(BackendError::Unavailable)?;
+        if reviewed != handoff.review().verified || &attested != isolation || !isolation.valid() ||
+            !handoff.args().is_empty() { return Err(BackendError::Unavailable); }
+        let (fresh, attestation) = self.preflight(&reviewed)?;
+        if fresh != previous || &attestation != isolation || fresh.target() != handoff.target() ||
+            self.platform.now_ms() >= handoff.review().expires_at_ms {
+            return Err(BackendError::Unavailable);
+        }
+        let result = self.platform.prepare_durable(&fresh, handoff, &attestation, custody)?;
+        if let Launch::Spawned(proof) = &result {
+            if proof.review != *handoff.review() || proof.observed_target != *handoff.target() {
+                return Err(BackendError::UnknownEffect);
+            }
+            self.suspended = Some((proof.clone(), fresh, attestation));
+        }
+        Ok(result)
+    }
     fn resume_suspended(&mut self, proof: &SpawnProof, isolation: &Isolation)
         -> Result<SpawnProof, BackendError> {
         let (original, previous, attested) = self.suspended.take().ok_or(BackendError::Unavailable)?;
@@ -127,6 +155,15 @@ impl<P: Platform> Host for PreparedHost<P> {
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         let result = self.platform.observe(review)?;
+        if matches!(&result, Observation::Released(p) if &p.review == review) {
+            self.suspended = None;
+        }
+        Ok(result)
+    }
+    fn observe_durable(&mut self, review: &Review, custody: &mut CustodyJournal<'_>)
+        -> Result<Observation, BackendError> {
+        if custody.review() != review { return Err(BackendError::UnknownEffect); }
+        let result = self.platform.observe_durable(review, custody)?;
         if matches!(&result, Observation::Released(p) if &p.review == review) {
             self.suspended = None;
         }

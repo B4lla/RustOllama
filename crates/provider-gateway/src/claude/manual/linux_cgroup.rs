@@ -2,7 +2,7 @@
 //! sandbox, permission broker, or atomic spawn capability. The caller must
 //! own a trusted exclusively delegated parent (no external migration or
 //! provider write access). No adoption of an existing group or bare-PID kill.
-use super::{ProcessRef,Review,os_identity::{self,ProcessState},journal::{self,Journal,GroupPlan,GroupIdentity,Lifecycle}};
+use super::{ProcessRef,Review,os_identity::{self,ProcessState},journal::{self,CustodyJournal,GroupPlan,GroupIdentity,Lifecycle}};
 use rustix::fs::{self,AtFlags,Mode,OFlags};
 use std::{fs::File,io::{Read,Write},os::{fd::{AsFd,BorrowedFd},unix::fs::MetadataExt},path::{Component,Path}};
 
@@ -107,7 +107,8 @@ impl Custody{
     /// Called only after the supervisor has reserved the exact review and
     /// trusted host has established exclusive delegation. Generate a fresh
     /// child; mkdirat must succeed, never reuse or adopt an old name.
-    pub fn create(delegated_parent:&Path,review:&Review,journal:&mut Journal)->Result<Self,Error>{
+    pub fn create(delegated_parent:&Path,review:&Review,journal:&mut CustodyJournal<'_>)->Result<Self,Error>{
+        if journal.review()!=review{return Err(Error::Correlation);}
         let parent=parent_dir(delegated_parent)?;
         let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|Error::Io)?;
         let suffix=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
@@ -115,7 +116,7 @@ impl Custody{
         let plan=GroupPlan{boot_id:boot_id()?,parent:identity(&parent)?,name:name.clone()};
         // The journal verifies exact review and in-process reservation ownership.
         // No physical group creation until durable intent succeeds.
-        journal.record_group_plan(review,&plan)?;
+        journal.plan(&plan)?;
         fs::mkdirat(&parent,name.as_str(),Mode::RUSR|Mode::WUSR|Mode::XUSR).map_err(|_|Error::Io)?;
         // A failure after mkdir leaves the new group for trusted offline
         // inspection; no automatic deletion based on a stale name.
@@ -127,7 +128,7 @@ impl Custody{
         // Require domain group and working control-file access before spawn.
         if read_control(&group,"cgroup.type",MAX_EVENTS)?.trim()!="domain"{return Err(Error::Path);}
         let _kill=open_control(&group,"cgroup.kill",OFlags::WRONLY)?;
-        journal.record_group_created(review,id)?;
+        journal.created(id)?;
         Ok(Self{parent,group,name,id,review:review.clone(),plan,process:None,stop:Stop::NotRequested,removed:false})
     }
     fn check(&self,review:&Review)->Result<(),Error>{
@@ -187,9 +188,10 @@ impl Custody{
     /// Remove only the exact empty directory, no recursive cleanup. Empty
     /// population is not proof of terminal absence or escaped descendants.
     /// Keep ownership if a child group exists or removal fails.
-    pub fn remove_empty(&mut self,review:&Review,journal:&mut Journal)->Result<(),Error>{
+    pub fn remove_empty(&mut self,review:&Review,journal:&mut CustodyJournal<'_>)->Result<(),Error>{
         self.check(review)?;
-        let history=journal.lifecycle(review)?;
+        if journal.review()!=review{return Err(Error::Correlation);}
+        let history=journal.history()?;
         if history.group_plan.as_ref()!=Some(&self.plan)||history.group_created!=Some(self.id)||history.group_removed{
             return Err(Error::Correlation);
         }
@@ -204,7 +206,7 @@ impl Custody{
         self.removed=true;
         // If this receipt fails, the group is physically removed but the
         // reservation must remain uncertain. Never repeat the unlink.
-        journal.record_group_removed(review)?;
+        journal.removed()?;
         Ok(())
     }
 }

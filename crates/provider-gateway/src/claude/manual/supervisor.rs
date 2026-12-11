@@ -4,7 +4,7 @@
 use super::{AttemptId, Confirmation, End, EpochId, Error as GateError, Gate, Handoff,
     Phase, ProcessRef, ReleaseProof, Review, SpawnProof, Verified};
 use ai_domain::EvidenceId;
-use super::journal::{self, Journal};
+use super::journal::{self, Journal, CustodyJournal};
 use super::terminal_access::{self as terminal, Binding, Access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +75,13 @@ pub trait Host {
     /// terminal input MUST remain physically disabled.
     fn prepare_suspended(&mut self, _handoff: &Handoff, _isolation: &Isolation)
         -> Result<Launch, BackendError> { Err(BackendError::Unavailable) }
+    /// Scoped custody receipts; legacy hosts retain their staged hooks.
+    fn prepare_durable(&mut self, handoff: &Handoff, isolation: &Isolation,
+        _custody: &mut CustodyJournal<'_>) -> Result<Launch, BackendError> {
+        self.prepare_suspended(handoff, isolation)
+    }
+    fn observe_durable(&mut self, review: &Review, _custody: &mut CustodyJournal<'_>)
+        -> Result<Observation, BackendError> { self.observe(review) }
     /// Resume the exact retained process once, without accepting a bare PID
     /// as ownership. Must keep human input disabled until supervisor status
     /// is Interactive and enforce fresh authorization at the actual effect.
@@ -365,7 +372,21 @@ impl<H: Host> Supervisor<H> {
         if let Err(e) = self.gate.revalidate(&live.verified, now) {
             return Err(self.fail_stage(e.into()));
         }
-        let proof = match self.host.prepare_suspended(handoff, live) {
+        let prepared = {
+            let journal = self.journal.as_mut().ok_or(Error::RecoveryRequired)?;
+            match CustodyJournal::new(journal, handoff.review()) {
+                Ok(mut custody) => Ok(self.host.prepare_durable(handoff, live, &mut custody)),
+                Err(error) => Err(error),
+            }
+        };
+        let prepared = match prepared {
+            Ok(result) => result,
+            Err(error) => {
+                self.storage_fault = true;
+                return Err(self.fail_stage(error.into()));
+            }
+        };
+        let proof = match prepared {
             Ok(Launch::Spawned(proof)) => proof,
             Ok(Launch::Absent(proof)) if proof.end == End::NoSpawn && proof.process.is_none() => {
                 let now = self.staged_clock(now).map_err(|e| self.fail_stage(e))?;
@@ -430,7 +451,8 @@ impl<H: Host> Supervisor<H> {
             Ok(h) => h,
             Err(e) => { self.storage_fault = true; return Err(self.fail_stage(e.into())); }
         };
-        if history.process.as_ref() != Some(&proof.process) ||
+        if history.group_removed || (history.group_plan.is_some() && history.group_created.is_none()) ||
+            history.process.as_ref() != Some(&proof.process) ||
             history.spawn_evidence.as_ref() != Some(&proof.evidence) ||
             history.resume_requested || history.stop_requested || history.direct_child_exited {
             return Err(self.fail_stage(Error::Correlation));
@@ -508,6 +530,18 @@ impl<H: Host> Supervisor<H> {
         if a.preview.review != proof.review || proof.evidence == a.preview.isolation.evidence ||
             (a.process.is_some() && proof.process != a.process) {
             self.quarantine(); return Err(Error::Correlation);
+        }
+        // Live release requires durable removal of any planned group.
+        if let Some(j) = &self.journal {
+            match j.lifecycle(&proof.review) {
+                Ok(h) if h.group_plan.is_some() && !h.group_removed =>
+                    return Err(self.fail_stage(Error::Uncertain)),
+                Ok(_) => {},
+                Err(e) => {
+                    self.storage_fault = true;
+                    return Err(self.fail_stage(e.into()));
+                }
+            }
         }
         if self.terminal_required && !self.terminal_absent(proof) {
             return Err(self.fail_stage(Error::Uncertain));
@@ -605,7 +639,17 @@ impl<H: Host> Supervisor<H> {
             };
             if !exact { return Err(self.fail_stage(Error::Isolation)); }
         }
-        let observation = self.host.observe(&p.review);
+        let observation = if let Some(journal) = &mut self.journal {
+            match CustodyJournal::new(journal, &p.review) {
+                Ok(mut custody) if !self.storage_fault =>
+                    self.host.observe_durable(&p.review, &mut custody),
+                Ok(_) => self.host.observe(&p.review),
+                Err(_) => {
+                    self.storage_fault = true;
+                    self.host.observe(&p.review)
+                }
+            }
+        } else { self.host.observe(&p.review) };
         if self.staged { now = self.staged_clock(now).map_err(|e| self.fail_stage(e))?; }
         if self.terminal_required && self.active.as_ref().is_some_and(|a|
             matches!(a.terminal_access, Some(Access::HumanOnly { until_ms }) if now >= until_ms)) {

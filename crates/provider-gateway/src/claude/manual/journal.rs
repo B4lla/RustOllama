@@ -271,3 +271,28 @@ impl Journal {
         Ok(())
     }
 }
+
+/// Borrowed access to custody receipts only, for the currently owned review.
+pub struct CustodyJournal<'a> {
+    journal: &'a mut Journal,
+    review: &'a Review,
+}
+impl<'a> CustodyJournal<'a> {
+    pub(super) fn new(journal: &'a mut Journal, review: &'a Review) -> Result<Self, Error> {
+        if journal.owned != Some(review_digest(review)) || !journal.matches_review(review)? {
+            return Err(Error::Correlation);
+        }
+        Ok(Self { journal, review })
+    }
+    pub fn review(&self) -> &Review { self.review }
+    pub fn history(&self) -> Result<Lifecycle, Error> { self.journal.lifecycle(self.review) }
+    pub(super) fn plan(&mut self, plan: &GroupPlan) -> Result<(), Error> {
+        self.journal.record_group_plan(self.review, plan)
+    }
+    pub(super) fn created(&mut self, id: GroupIdentity) -> Result<(), Error> {
+        self.journal.record_group_created(self.review, id)
+    }
+    pub(super) fn removed(&mut self) -> Result<(), Error> {
+        self.journal.record_group_removed(self.review)
+    }
+}

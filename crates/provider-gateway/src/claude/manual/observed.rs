@@ -1,7 +1,7 @@
 //! Opt-in OS observation around a trusted host. Not a process creator,
 //! sandbox or proof of terminal/tree release. The inner host retains handles.
 use super::{Handoff, ProcessRef, Review, SpawnProof, Verified};
-use super::journal::Lifecycle;
+use super::journal::{Lifecycle,CustodyJournal};
 use super::terminal_access::{self as terminal, Binding};
 use super::os_identity::{self, Comparison, ProcessState, Sample};
 use super::supervisor::{BackendError, Host, Isolation, Launch, Observation};
@@ -58,6 +58,15 @@ impl<H: Host> Host for ObservedHost<H> {
             other => Ok(other),
         }
     }
+    fn prepare_durable(&mut self, handoff: &Handoff, isolation: &Isolation, custody: &mut CustodyJournal<'_>)
+        -> Result<Launch, BackendError> {
+        match self.inner.prepare_durable(handoff, isolation, custody)? {
+            Launch::Spawned(p) if p.review != *handoff.review() ||
+                p.observed_target != *handoff.target() ||
+                !checked_live(handoff.review(), &p.process) => Ok(Launch::Unknown),
+            other => Ok(other),
+        }
+    }
     fn resume_suspended(&mut self, proof: &SpawnProof, isolation: &Isolation)
         -> Result<SpawnProof, BackendError> {
         if !checked_live(&proof.review, &proof.process) { return Err(BackendError::UnknownEffect); }
@@ -81,6 +90,15 @@ impl<H: Host> Host for ObservedHost<H> {
     }
     fn observe(&mut self, review: &Review) -> Result<Observation, BackendError> {
         match self.inner.observe(review)? {
+            Observation::Alive(process) if !checked_live(review, &process) => Ok(Observation::Unknown),
+            Observation::DirectChildExited(process) if !may_consider_release(&process) => Ok(Observation::Unknown),
+            Observation::Released(proof) if proof.review != *review ||
+                proof.process.as_ref().is_some_and(|p| !may_consider_release(p)) => Ok(Observation::Unknown),
+            other => Ok(other),
+        }
+    }
+    fn observe_durable(&mut self, review: &Review, custody: &mut CustodyJournal<'_>) -> Result<Observation, BackendError> {
+        match self.inner.observe_durable(review, custody)? {
             Observation::Alive(process) if !checked_live(review, &process) => Ok(Observation::Unknown),
             Observation::DirectChildExited(process) if !may_consider_release(&process) => Ok(Observation::Unknown),
             Observation::Released(proof) if proof.review != *review ||

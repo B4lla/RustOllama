@@ -2,7 +2,7 @@
 //! No token, account login, secret, quota estimation or fallback API.
 //! Only a trusted, authenticated local host may supply these observations.
 use super::{Handoff,ProcessRef,Review,SpawnProof,Verified};
-use super::journal::Lifecycle;
+use super::journal::{Lifecycle,CustodyJournal};
 use super::supervisor::{BackendError,Host,Isolation,Launch,Observation};
 use super::terminal_access::{self as terminal,Binding};
 use ai_domain::EvidenceId;
@@ -152,6 +152,24 @@ impl<H:Host,A:Authority> Host for AuthorizedHost<H,A>{
         }
         Ok(result)
     }
+    fn prepare_durable(&mut self,h:&Handoff,i:&Isolation,custody:&mut CustodyJournal<'_>)->Result<Launch,BackendError>{
+        self.check(&h.review().verified)?;
+        if i.verified!=h.review().verified||!self.pin.separate(&i.evidence){
+            return Err(BackendError::Unavailable);
+        }
+        let result=self.inner.prepare_durable(h,i,custody)?;
+        // Do not discard an owned process proof on authorization drift.
+        // Supervisor's next inspect/resume will stop it; return the identity
+        // so its receipt is retained. The process must remain suspended.
+        if self.check(&h.review().verified).is_err(){
+            return match result {
+                Launch::Spawned(proof)=>Ok(Launch::Spawned(proof)),
+                Launch::Absent(proof)=>Ok(Launch::Absent(proof)),
+                Launch::Unknown=>Err(BackendError::UnknownEffect),
+            };
+        }
+        Ok(result)
+    }
     fn resume_suspended(&mut self,p:&SpawnProof,i:&Isolation)->Result<SpawnProof,BackendError>{
         self.check(&p.review.verified)?;
         if i.verified!=p.review.verified{return Err(BackendError::Unavailable);}
@@ -175,6 +193,9 @@ impl<H:Host,A:Authority> Host for AuthorizedHost<H,A>{
     }
     fn terminal_revoke(&mut self,r:&Review)->Result<(),BackendError>{self.inner.terminal_revoke(r)}
     fn observe(&mut self,r:&Review)->Result<Observation,BackendError>{self.inner.observe(r)}
+    fn observe_durable(&mut self,r:&Review,custody:&mut CustodyJournal<'_>)->Result<Observation,BackendError>{
+        self.inner.observe_durable(r,custody)
+    }
     fn reconcile(&mut self,r:&Review,h:&Lifecycle)->Result<Observation,BackendError>{self.inner.reconcile(r,h)}
     fn stop(&mut self,r:&Review,p:Option<&ProcessRef>)->Result<(),BackendError>{self.inner.stop(r,p)}
 }
