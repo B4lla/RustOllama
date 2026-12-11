@@ -308,3 +308,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 
 - F09 PR #22: journal-lab de revocaciones históricas, recuperación de pasos y retirada FTS exacta implementados; pendiente conectar autoridad CAS/ACL, fence daemon, gate de todos los efectos, receipts de contexto/CAS durables, checkpoint confiable y validación. No cerrar aún objetivo de eliminación de producto.
+
+
+- F09 PR #22: listado explícito no recursivo y captura real UTF-8 de ai-workspace, materialización con journal y lote FTS transaccional revisado implementados. Pendientes autoridad real, fence daemon, CAS de PR #1, lectura binaria, UI, cobertura watcher y validación. No cerrar aún objetivos de producto.
