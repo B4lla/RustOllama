@@ -144,3 +144,32 @@ impl Session{
         self.dashboard_page(scope,&mut access,Filter::IncludedInstructions,Sort::LedgerOrder,limit,cursor)
     }
 }
+
+
+/// Toolkit-neutral source for a reviewed F10 turn. The host can construct a
+/// short-lived adapter per request under its authenticated session lease.
+/// The regular file page uses the same base access, while the instruction
+/// page revalidates the library, candidates and requests every time.
+pub struct ReviewedSource<'a,A:SkillPanelAuthorization>{
+    pub session:&'a Session,
+    pub scope:&'a Scope,
+    pub access:&'a mut A,
+    pub turn:&'a ReviewedTurn<'a>,
+    pub capacity:Option<&'a CapacityReport>,
+}
+impl<A:SkillPanelAuthorization> super::panel_view::PanelSource for ReviewedSource<'_,A>{
+    fn capture(&mut self,limit:usize)->Result<IncludedCapture,Error>{
+        self.session.capture_with_skills(self.scope,self.access,self.turn,self.capacity,limit)
+    }
+    fn page(&mut self,snapshot:Hash,revision:u64,list:super::panel_view::List,
+        cursor:Option<Cursor>,limit:usize)->Result<PageResult,Error>{
+        let current=self.session.current();
+        if current.fingerprint()!=snapshot||current.revision()!=revision{return Err(Error::Stale);}
+        validate_turn(self.session,self.scope,self.turn)?;
+        match list{
+            super::panel_view::List::Instructions=>self.session.skill_panel_page(self.scope,self.access,self.turn,limit,cursor),
+            super::panel_view::List::Files=>self.session.dashboard_page(self.scope,self.access,Filter::IncludedFiles,
+                Sort::LedgerOrder,limit,cursor),
+        }
+    }
+}

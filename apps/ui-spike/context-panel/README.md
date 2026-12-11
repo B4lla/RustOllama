@@ -29,10 +29,12 @@ and paint itself is I/O-free. No production transport is provided.
 ## Verification
 
 ```sh
-cargo check --manifest-path apps/ui-spike/context-panel/Cargo.toml
+cargo test --locked -p ai-context-engine --test panel_view
+cargo check --manifest-path apps/ui-spike/context-panel/Cargo.toml --all-targets
+cargo run --manifest-path apps/ui-spike/context-panel/Cargo.toml --example preview
 ```
 
-This separate native candidate has its own dependency resolution; review and
+The standalone preview is explicitly labeled synthetic; its engine generates the dashboard and no tokenizer receipt is fabricated. This separate native candidate has its own dependency resolution; review and
 version its lockfile when the UI toolkit is selected. No GUI build or
 visual acceptance claimed yet. Integrate with the workbench after reconciling
 PR #3, and connect F01/F06 authority/notifications before enabling product
