@@ -220,8 +220,8 @@ mod tests {
     #[test]
     fn stat_parses_unusual_comms_without_shifting_fields() {
         let fake = "23 (a b)\n) (name) Z 17 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9281 20";
-        let s = fields(fake, 23).unwrap();
-        assert_eq!((s.parent, s.start, s.exited), (17, 9281, true));
+        let parsed = fields(fake, 23).map(|s| (s.parent, s.start, s.exited));
+        assert_eq!(parsed, Some((17, 9281, true)));
         assert!(fields(fake, 24).is_none());
         assert!(fields("23 (bad) S 1", 23).is_none());
     }
