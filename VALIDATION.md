@@ -362,3 +362,8 @@ Se incorporan los 20 commits concurrentes de contexto/adjuntos/retrieval, sin mo
 ### F20: lockfile tras integración F09
 
 CI 48832079344 falló con Cargo --locked porque develop 599c748 incorporó las dependencias opcionales F09 sin resolver su lockfile. Se recupera literalmente Cargo.lock generado con Rust 1.85.1 por el job 150153649257 de Actions 48833429039, que también ejecutó metadata --locked --all-features con éxito. Se añaden 38 paquetes requeridos por notify/image/tree-sitter y sus transitivas; ninguna versión previamente fijada desaparece. Se mantienen los gates --locked. CI de compilación pendiente.
+
+
+### Formato mecánico heredado de F09
+
+Tras resolver Cargo.lock, el CI general 48833737333 (job 150154758001) señaló 281 hunks de rustfmt en 41 archivos de ai-context-engine incorporados de develop. Se aplican exactamente esas sugerencias, comprobando los blobs originales y regenerando SHA256SUMS. No se modifica la lógica de F09 ni se relajan controles. CI nuevo pendiente.
