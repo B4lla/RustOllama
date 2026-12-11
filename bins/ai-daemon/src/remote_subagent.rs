@@ -28,7 +28,11 @@ use tokio::{
     time::timeout,
 };
 
+mod selection;
+pub(super) use selection::ProfileAuto;
+
 const VERSION: u8 = 1;
+const SEALED_VERSION: u8 = 2;
 const REMOTE_COMMAND: &str = "f15-remote-v1";
 const FRAME_LIMIT: usize = 64 * 1024;
 const PROMPT_LIMIT: usize = 4096;
@@ -62,6 +66,8 @@ struct Prepare {
 struct Launch {
     challenge: String,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,11 +245,7 @@ async fn run_job(
     if !(2..=512).contains(&tokens) {
         return Err(bad("expected 2–512 tokens").into());
     }
-    let mut operator = input_lines(1, PROMPT_LIMIT)?;
-    let prompt = read_input(&mut operator).await?;
-    if !valid_prompt(&prompt) {
-        return Err(bad("prompt must be nonempty UTF-8 without NUL").into());
-    }
+    let prompt = operator_prompt().await?;
     let offer = Offer {
         version: VERSION,
         endpoint: endpoint.into(),
@@ -257,6 +259,25 @@ async fn run_job(
     timeout(TOTAL, exchange(peer.command(), offer, prompt))
         .await
         .map_err(|_| bad("remote outcome unknown: timed out; no retry or fallback"))?
+}
+
+async fn operator_prompt() -> Result<String, Failure> {
+    let mut operator = input_lines(1, PROMPT_LIMIT)?;
+    let prompt = read_input(&mut operator).await?;
+    if !valid_prompt(&prompt) {
+        return Err(bad("prompt must be nonempty UTF-8 without NUL").into());
+    }
+    Ok(prompt)
+}
+
+fn sealed_prompt(attempt: &str, opening: &str, prompt: &str) -> String {
+    let mut sha = Sha256::new();
+    sha.update(b"rustollama/f15/remote-sealed-prompt/v2\0");
+    // Attempt and opening are validated fixed-width lowercase hex strings.
+    sha.update(attempt.as_bytes());
+    sha.update(opening.as_bytes());
+    sha.update(prompt.as_bytes());
+    format!("{:x}", sha.finalize())
 }
 
 struct Endpoint<'a> {
@@ -305,7 +326,7 @@ impl Endpoint<'_> {
         };
         if request.challenge != challenge
             || !valid_prompt(&request.prompt)
-            || digest(request.prompt.as_bytes()) != offer.prompt_sha256
+            || !offer.matches_prompt(&request)
         {
             return Err(bad("remote request does not match the prepared prompt").into());
         }
@@ -489,55 +510,89 @@ impl Peer {
     }
 }
 
-async fn exchange(
-    mut command: Command,
-    offer: Offer,
-    prompt: String,
-) -> Result<ResultFrame, Failure> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = child.stdin.take().ok_or_else(|| bad("missing SSH input"))?;
-    let mut output = BufReader::new(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| bad("missing SSH output"))?,
-    );
-    send_line(&mut input, &offer).await?;
-    let prepared: Prepare = timeout(HANDSHAKE, read_line(&mut output)).await??;
-    if prepared.offer != offer || !valid_hash(&prepared.challenge) {
-        return Err(bad("remote preparation does not match; no prompt sent").into());
-    }
-    send_line(
-        &mut input,
-        &Launch {
-            challenge: prepared.challenge.clone(),
-            prompt,
-        },
-    )
-    .await
-    .map_err(|_| bad("remote outcome unknown: launch frame not confirmed"))?;
-    drop(input);
-    let reply: ResultFrame = read_line(&mut output)
+async fn exchange(command: Command, offer: Offer, prompt: String) -> Result<ResultFrame, Failure> {
+    PreparedPeer::connect(command, offer)
+        .await?
+        .launch(prompt, None)
         .await
-        .map_err(|_| bad("remote outcome unknown: no verified completion"))?;
-    let mut tail = [0_u8; 1];
-    if output.read(&mut tail).await? != 0
-        || !child.wait().await?.success()
-        || !reply.matches(&offer, &prepared.challenge)
-    {
-        return Err(bad("remote outcome unknown: invalid completion or SSH exit").into());
+}
+
+/// Kept on the original authenticated SSH session so preparation is a
+/// held lease, not a discovery hint that goes stale on reconnect.
+struct PreparedPeer {
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: BufReader<tokio::process::ChildStdout>,
+    offer: Offer,
+    challenge: String,
+}
+
+impl PreparedPeer {
+    async fn connect(mut command: Command, offer: Offer) -> Result<Self, Failure> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or_else(|| bad("missing SSH input"))?;
+        let mut output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| bad("missing SSH output"))?,
+        );
+        send_line(&mut input, &offer).await?;
+        let prepared: Prepare = timeout(HANDSHAKE, read_line(&mut output)).await??;
+        if prepared.offer != offer || !valid_hash(&prepared.challenge) {
+            return Err(bad("remote preparation does not match; no prompt sent").into());
+        }
+        Ok(Self {
+            child,
+            input,
+            output,
+            offer,
+            challenge: prepared.challenge,
+        })
     }
-    Ok(reply)
+
+    async fn launch(self, prompt: String, opening: Option<String>) -> Result<ResultFrame, Failure> {
+        let Self {
+            mut child,
+            mut input,
+            mut output,
+            offer,
+            challenge,
+        } = self;
+        let launch = Launch {
+            challenge: challenge.clone(),
+            prompt,
+            opening,
+        };
+        if !offer.matches_prompt(&launch) {
+            return Err(bad("local prompt did not match the prepared commitment").into());
+        }
+        send_line(&mut input, &launch)
+            .await
+            .map_err(|_| bad("remote outcome unknown: launch frame not confirmed"))?;
+        drop(input);
+        let reply: ResultFrame = read_line(&mut output)
+            .await
+            .map_err(|_| bad("remote outcome unknown: no verified completion"))?;
+        let mut tail = [0_u8; 1];
+        if output.read(&mut tail).await? != 0
+            || !child.wait().await?.success()
+            || !reply.matches(&offer, &challenge)
+        {
+            return Err(bad("remote outcome unknown: invalid completion or SSH exit").into());
+        }
+        Ok(reply)
+    }
 }
 
 impl Offer {
     fn valid(&self) -> bool {
-        self.version == VERSION
+        matches!(self.version, VERSION | SEALED_VERSION)
             && (2..=512).contains(&self.tokens)
             && [
                 &self.endpoint,
@@ -548,6 +603,15 @@ impl Offer {
             ]
             .iter()
             .all(|value| valid_hash(value))
+    }
+    fn matches_prompt(&self, request: &Launch) -> bool {
+        match (self.version, request.opening.as_deref()) {
+            (VERSION, None) => self.prompt_sha256 == digest(request.prompt.as_bytes()),
+            (SEALED_VERSION, Some(opening)) if valid_hash(opening) => {
+                self.prompt_sha256 == sealed_prompt(&self.attempt, opening, &request.prompt)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -888,6 +952,41 @@ mod tests {
         terminal.result_sha256 = Some(digest(&serde_json::to_vec(&over)?));
         terminal.result = Some(over);
         assert!(!terminal.matches(&offer, &nonce));
+        Ok(())
+    }
+    #[test]
+    fn sealed_offer_requires_exact_opening_and_does_not_send_plain_prompt_hash()
+    -> Result<(), Failure> {
+        let prompt = "hello";
+        let attempt = random_key()?;
+        let opening = random_key()?;
+        let offer = Offer {
+            version: SEALED_VERSION,
+            endpoint: random_key()?,
+            prompt_sha256: sealed_prompt(&attempt, &opening, prompt),
+            attempt,
+            executable_sha256: random_key()?,
+            model_sha256: random_key()?,
+            tokens: 8,
+        };
+        assert_ne!(offer.prompt_sha256, digest(prompt.as_bytes()));
+        let mut launch = Launch {
+            challenge: random_key()?,
+            prompt: prompt.into(),
+            opening: Some(opening.clone()),
+        };
+        assert!(offer.matches_prompt(&launch));
+        launch.prompt = "other".into();
+        assert!(!offer.matches_prompt(&launch));
+        launch.prompt = prompt.into();
+        launch.opening = None;
+        assert!(!offer.matches_prompt(&launch));
+        launch.opening = Some(random_key()?);
+        assert!(!offer.matches_prompt(&launch));
+        launch.opening = Some(opening);
+        let mut other = offer;
+        other.attempt = random_key()?;
+        assert!(!other.matches_prompt(&launch));
         Ok(())
     }
 }

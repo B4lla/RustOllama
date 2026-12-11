@@ -1,5 +1,20 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: selección automática por disponibilidad SSH
+
+Linux, Rust 1.85.1: 95 pruebas enfocadas (56 de núcleo, 36 del daemon
+y 3 de contrato SSH), 20 opt-in y dos pruebas con OpenSSH real en loopback.
+Se comprobó que la selección respeta prioridad, descarta una plaza ocupada,
+no lanza nada si no hay plaza y no reenvía el prompt cuando una sesión
+pierde su resultado después del despacho. La oferta v2 no contiene la
+huella sin secreto del prompt. El intento elegido generó 3 tokens después
+de 5 de entrada con llama.cpp. Build offline con lockfile, formato y Clippy
+estricto de targets modificados correctos. Los endpoints son procesos
+SSH distintos en la misma máquina: no se acredita comunicación entre
+dos equipos físicos ni admisión global F21.
+[Comandos](docs/adr/f15-automatic-ssh-selection.md).
+
+
 ## PR-12 F15: perfil remoto GGUF con SSH fijado
 
 Linux, Rust 1.85.1: 94 pruebas enfocadas (56 de núcleo, 36 del daemon

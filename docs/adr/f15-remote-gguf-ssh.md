@@ -5,7 +5,9 @@ activo del propietario por una conexión OpenSSH explícita. Toma la huella
 de los pesos del GGUF seleccionado para ese perfil; no acepta un modelo
 distinto propuesto por el servidor ni sustituye un equipo ya fijado.
 La oferta se dirige al host y endpoint que el propietario aprobó en este
-comando. **No hay selección automática, segundo intento ni fallback local.**
+comando. **En este modo no hay selección automática, segundo intento ni
+fallback local.** La [selección automática optativa](f15-automatic-ssh-selection.md)
+tiene su propia orden e inventario.
 
 El cliente usa el host, clave de usuario y archivo `known_hosts` indicados.
 No usa configuración SSH del usuario, agente, contraseñas, reenvíos,

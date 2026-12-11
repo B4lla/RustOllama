@@ -27,6 +27,38 @@ def key(name):
     return Path(f"{name}.pub").read_text().split()[:2]
 
 
+def daemon(*args, data=b""):
+    return subprocess.run([DAEMON, *map(str, args)], input=data, capture_output=True,
+                          check=True, timeout=15).stdout
+
+def configured_profile(root):
+    db, catalog, store = (root / f for f in ("instance", "catalog", "store"))
+    for d in (db, catalog, store):
+        d.mkdir(mode=0o700)
+
+
+    for verb, extra in [
+        ("init", []), ("bind-local-owner", ["owner"]),
+        ("lab-create-workspace", ["workspace"]), ("lab-create-project", ["project", "workspace"]),
+        ("lab-create-chat", ["chat"]), ("lab-bind-project", ["chat", "project"]),
+    ]:
+        daemon(verb, db, *extra)
+    prefix = ["subagents", db, "chat", catalog]
+    daemon(*prefix, "init")
+    daemon(*prefix, "create", "0", data=json.dumps({
+        "id": "reader", "role": "reviewer", "local_model": "local-only-placeholder",
+        "tools": [], "node": "automatic",
+    }).encode())
+    probe = str(Path(DAEMON).with_name("model-store-probe"))
+    imported = subprocess.run(
+        [probe, "import", str(store), GGUF, "262144", "524288", "65536"],
+        capture_output=True, check=True, timeout=10,
+    )
+    manifest = json.loads(imported.stdout)["manifest_sha256"]
+    daemon(*prefix, "select-model", "1", "reader", store, manifest)
+    return prefix
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="f15-ssh-") as directory:
         root = Path(directory)
@@ -92,33 +124,8 @@ def main():
                 assert not (state / "active-f15-worker").exists()
                 # Exercise the actual owner-facing profile command, not just
                 # the lower-level transport. Every record is synthetic.
-                db, catalog, store = (root / f for f in ("instance", "catalog", "store"))
-                for d in (db, catalog, store):
-                    d.mkdir(mode=0o700)
+                prefix = configured_profile(root)
 
-                def daemon(*args, data=b""):
-                    return subprocess.run([DAEMON, *map(str, args)], input=data, capture_output=True,
-                                          check=True, timeout=15).stdout
-
-                for verb, extra in [
-                    ("init", []), ("bind-local-owner", ["owner"]),
-                    ("lab-create-workspace", ["workspace"]), ("lab-create-project", ["project", "workspace"]),
-                    ("lab-create-chat", ["chat"]), ("lab-bind-project", ["chat", "project"]),
-                ]:
-                    daemon(verb, db, *extra)
-                prefix = ["subagents", db, "chat", catalog]
-                daemon(*prefix, "init")
-                daemon(*prefix, "create", "0", data=json.dumps({
-                    "id": "reader", "role": "reviewer", "local_model": "local-only-placeholder",
-                    "tools": [], "node": "automatic",
-                }).encode())
-                probe = str(Path(DAEMON).with_name("model-store-probe"))
-                imported = subprocess.run(
-                    [probe, "import", str(store), GGUF, "262144", "524288", "65536"],
-                    capture_output=True, check=True, timeout=10,
-                )
-                manifest = json.loads(imported.stdout)["manifest_sha256"]
-                daemon(*prefix, "select-model", "1", "reader", store, manifest)
                 connection = ["127.0.0.1", str(port), USER, str(root / "known"), str(root / "client"),
                               ENDPOINT, bridge_sha, "8", "--confirm-remote"]
                 reply = json.loads(daemon(*prefix, "run-remote", "2", "reader", *connection, data=b"hello\n"))
