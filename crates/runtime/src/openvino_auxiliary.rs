@@ -2,7 +2,7 @@
 //! A direct-child capture does not prove physical device identity or cleanup.
 use crate::accelerator::{Backend, CacheState, CompileCacheKey, Device, Digest, Format, Key};
 use crate::accelerator_session::{Fence, Launch, PoolCoordinator};
-use crate::auxiliary_dispatch::{self, Captured, Ticket};
+use crate::auxiliary_dispatch::{self, Captured, CompletionReview, Ticket};
 use crate::artifact_cache::{self, Cache, Expected, Insert, Key as ArtifactKey, Space};
 use crate::auxiliary_task::{Output, Prepared};
 use crate::native_probe::{Control, Helper, err, reviewed_file};
@@ -11,6 +11,7 @@ use sha2::{Digest as Hash, Sha256};
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -237,11 +238,65 @@ pub enum DispatchError {
 
 #[derive(Debug)]
 pub struct DispatchCapture {
-    pub captured: Captured,
+    captured: Captured,
+    permit: DeliveryPermit,
     pub read_ns: u64,
     pub compile_ns: u64,
     pub import_ns: Option<u64>,
     pub infer_ns: u64,
+}
+
+// The gate is independent of the watch receiver, which is dropped when the
+// native child returns. A stop and publication race has one linearization
+// point: OPEN -> STOPPED or OPEN -> SEALED. Dropping the owner seals the gate.
+const OPEN: u8 = 0;
+const STOPPED: u8 = 1;
+const SEALED: u8 = 2;
+
+#[derive(Debug)]
+struct DeliveryPermit(Arc<AtomicU8>);
+
+impl DeliveryPermit {
+    fn seal(&self) -> bool {
+        self.0.compare_exchange(OPEN, SEALED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+impl Drop for DeliveryPermit {
+    fn drop(&mut self) {
+        self.0.store(SEALED, Ordering::Release);
+    }
+}
+
+impl DispatchCapture {
+    pub fn fence(&self) -> Fence {
+        self.captured.fence()
+    }
+
+    pub fn capture_sha256(&self) -> Digest {
+        self.captured.capture_sha256()
+    }
+
+    /// Candidate output for the authorized reviewer, not a finished task.
+    pub fn review_output(&self) -> &Output {
+        self.captured.review_output()
+    }
+
+    /// This is the only delivery path for a coordinated native capture.
+    /// The stop handle remains effective after native exit until publication.
+    /// A stop that wins the race is recorded before processing the review.
+    pub fn publish(
+        self,
+        pool: &mut PoolCoordinator,
+        review: CompletionReview,
+        now: u64,
+    ) -> Result<Output, auxiliary_dispatch::Error> {
+        if !self.permit.seal() {
+            // Validate the full active attempt before mutating cancellation.
+            pool.cancel_attempt(self.captured.fence(), now)?;
+        }
+        self.captured.publish(pool, review, now)
+    }
 }
 
 /// A stop handle cannot affect a different attempt. All clones can request
@@ -250,6 +305,7 @@ pub struct DispatchCapture {
 pub struct StopHandle {
     fence: Fence,
     sender: watch::Sender<bool>,
+    gate: Arc<AtomicU8>,
 }
 
 impl StopHandle {
@@ -258,24 +314,40 @@ impl StopHandle {
     }
 
     pub fn request_stop(&self, fence: Fence) -> bool {
-        if fence != self.fence || self.sender.is_closed() {
+        if fence != self.fence {
             return false;
         }
-        self.sender.send_replace(true);
-        true
+        match self.gate.compare_exchange(OPEN, STOPPED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                self.sender.send_replace(true);
+                true
+            }
+            Err(STOPPED) => true,
+            Err(_) => false,
+        }
     }
 }
 
 pub struct AttemptControl {
     launch: Launch,
     receiver: watch::Receiver<bool>,
+    permit: DeliveryPermit,
 }
 
 pub fn stop_channel(launch: Launch) -> (StopHandle, AttemptControl) {
     let (sender, receiver) = watch::channel(false);
+    let gate = Arc::new(AtomicU8::new(OPEN));
     (
-        StopHandle { fence: launch.fence, sender },
-        AttemptControl { launch, receiver },
+        StopHandle {
+            fence: launch.fence,
+            sender,
+            gate: Arc::clone(&gate),
+        },
+        AttemptControl {
+            launch,
+            receiver,
+            permit: DeliveryPermit(gate),
+        },
     )
 }
 
@@ -321,6 +393,7 @@ impl Invocation<'_> {
         let seconds = launch.deadline.checked_sub(now).ok_or(DispatchError::Deadline)?;
         let limit = Duration::from_secs(seconds.min(600));
         let mut control = Control::new(attempt.receiver, limit).map_err(dispatch_error)?;
+        let permit = attempt.permit;
         control.check().map_err(dispatch_error)?;
         let ticket = Ticket::claim(pool, launch, self.prepared, now)
             .map_err(DispatchError::Gate)?;
@@ -352,6 +425,7 @@ impl Invocation<'_> {
             .map_err(DispatchError::Gate)?;
         Ok(DispatchCapture {
             captured,
+            permit,
             read_ns: run.read_ns,
             compile_ns: run.compile_ns,
             import_ns: run.import_ns,
@@ -719,6 +793,29 @@ mod tests {
         assert!(!handle.request_stop(wrong));
         assert!(*attempt.receiver.borrow());
         drop(attempt);
+        assert!(!handle.request_stop(launch.fence));
+    }
+
+    #[test]
+    fn stop_remains_live_after_receiver_drop_until_delivery_is_sealed() {
+        let (_, key) = fixture();
+        let launch = Launch {
+            fence: Fence { incarnation: 2, job: 1, attempt: 1 },
+            key,
+            deadline: 100,
+            pool: [11; 32],
+            peak: 100,
+        };
+        let (handle, attempt) = stop_channel(launch);
+        let permit = attempt.permit;
+        drop(attempt.receiver);
+        assert!(handle.request_stop(launch.fence));
+        assert!(!permit.seal());
+        drop(permit);
+        assert!(!handle.request_stop(launch.fence));
+
+        let (handle, attempt) = stop_channel(launch);
+        assert!(attempt.permit.seal());
         assert!(!handle.request_stop(launch.fence));
     }
 

@@ -245,3 +245,19 @@ Tres regresiones escritas sobre flag persistente, cierre, plazo y fence, sin
 ejecutar. Las señales después de devolver la captura deben entrar en el
 coordinador antes de su publicación. No abandonar la future como mecanismo
 de cancelación.
+
+## F22 — carrera parada/entrega y reconciliación revisada
+
+Un permiso atómico no clonable vive desde `AttemptControl` hasta
+`DispatchCapture::publish`. La parada y el sellado compiten por una transición
+única; la salida del proceso hijo ya no cierra por sí sola el canal lógico de
+cancelación. Si gana la parada, `cancel_attempt` comprueba el fence activo
+completo y la publicación procesa limpieza sin devolver resultado. El descarte
+sella el permiso pero no libera la sesión. La revisión de ausencia requiere
+launch exacto, workload, observación vigente no anterior al último estado
+y tres referencias de evidencia (árbol, driver y pool). El digest canónico
+vincula esas referencias con el intento, y el estado terminal desconocido no
+permite reintento implícito. El retiro es separado. La autenticación y
+persistencia de evidencias, leases físicos y supervisor siguen siendo
+responsabilidad del host. El reconciliador de bajo nivel se conserva por
+compatibilidad. Cuatro regresiones escritas, no ejecutadas.

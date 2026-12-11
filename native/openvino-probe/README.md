@@ -273,3 +273,21 @@ el intento queda incierto y requiere reconciliación externa. Antes de consumir
 el permiso, el host debe cancelar o reconciliar el launch reservado. Una
 parada posterior a la entrega de una captura debe tramitarse con el coordinador
 antes de publicar. No se afirma terminación del árbol ni limpieza del driver.
+
+### Cancelación hasta la entrega y reconciliación revisada
+
+`DispatchCapture::publish` es ahora la única entrega coordinada del adaptador;
+la captura interna no puede extraerse. El permiso de entrega atómico permanece
+abierto tras salir el hijo. `StopHandle` todavía puede cancelar el fence exacto
+hasta que la entrega selle el permiso. Si la parada gana, se registra en el
+coordinador antes de tramitar el recibo; no se entrega el resultado. Una vez
+sellado o descartado el permiso, se rechazan nuevas señales. La desaparición
+de los emisores durante la ejecución sigue siendo una parada; tras recibir la
+captura, el host puede cerrar el handle sin solicitar cancelación.
+`PoolCoordinator::reconcile_review` exige revisión externa autenticada del
+launch, workload y tiempo, además de evidencias del árbol de procesos,
+liberación del driver y pool. Produce una referencia de auditoría canónica,
+no un certificado físico. El terminal reconciliado desconocido no habilita
+fallback, y el retiro sigue siendo separado. El host debe persistir la prueba.
+No se cambia el API diagnóstico de bajo nivel `reconcile_absent`; la nueva
+ruta revisada debe usarse en la integración de producto.

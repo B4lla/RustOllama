@@ -363,6 +363,66 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_of_another_attempt_does_not_mutate_active_session() {
+        let (mut pool, launch, prepared) = fixture();
+        let captured = capture(&mut pool, launch, &prepared);
+        let wrong = Fence { attempt: 2, ..launch.fence };
+        assert_eq!(
+            pool.cancel_attempt(wrong, 13),
+            Err(accelerator_session::Error::Stale)
+        );
+        assert_eq!(pool.state(), Some(State::Starting(launch)));
+        assert!(captured.publish(&mut pool, review(launch, &prepared), 14).is_ok());
+    }
+
+    #[test]
+    fn exact_attempt_cancel_never_delivers_capture() {
+        let (mut pool, launch, prepared) = fixture();
+        let captured = capture(&mut pool, launch, &prepared);
+        assert_eq!(
+            pool.cancel_attempt(launch.fence, 13),
+            Ok(accelerator_session::Action::Stop(launch.fence))
+        );
+        assert_eq!(
+            captured.publish(&mut pool, review(launch, &prepared), 14),
+            Err(Error::NotCompleted)
+        );
+        assert_eq!(pool.terminal(), Some(Terminal::Cancelled));
+    }
+
+    #[test]
+    fn reviewed_reconciliation_requires_exact_recent_independent_evidence() {
+        use crate::accelerator_session::AbsenceReview;
+        let (mut pool, launch, prepared) = fixture();
+        Ticket::claim(&mut pool, launch, &prepared, 12).unwrap().fail().unwrap();
+        let proof = AbsenceReview {
+            launch,
+            workload: prepared.workload(),
+            observed_at: 13,
+            process_tree: [21; 32],
+            driver_release: [22; 32],
+            pool_release: [23; 32],
+        };
+        for bad in [
+            AbsenceReview { workload: [99; 32], ..proof },
+            AbsenceReview { process_tree: [0; 32], ..proof },
+            AbsenceReview { driver_release: [0; 32], ..proof },
+            AbsenceReview { pool_release: [0; 32], ..proof },
+            AbsenceReview { observed_at: 11, ..proof },
+            AbsenceReview { observed_at: 15, ..proof },
+        ] {
+            assert!(pool.reconcile_review(bad, 14).is_err());
+            assert_eq!(pool.state(), Some(State::Uncertain(launch)));
+        }
+        assert_eq!(pool.retire(1, 14), Err(accelerator_session::Error::Busy));
+        let evidence = pool.reconcile_review(proof, 14).unwrap();
+        assert_ne!(evidence, [0; 32]);
+        assert_eq!(pool.terminal(), Some(Terminal::ReconciledUnknown));
+        assert!(pool.reconcile_review(proof, 14).is_err());
+        assert_eq!(pool.retire(1, 15), Ok(Terminal::ReconciledUnknown));
+    }
+
+    #[test]
     fn one_claim_per_attempt_and_dropping_does_not_release() {
         let (mut pool, launch, prepared) = fixture();
         {

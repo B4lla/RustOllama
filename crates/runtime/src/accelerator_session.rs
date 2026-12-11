@@ -1,6 +1,7 @@
 //! F22 bounded accelerator attempts and shared-memory fencing. Pure host-side
 //! coordinator: no process, SDK, model download, physical reservation or authority.
 use crate::accelerator::{self, Digest, Key, Observation, Outcome, Receipt, SharedBudget};
+use sha2::{Digest as Hash, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -59,6 +60,19 @@ pub struct Launch {
     pub pool: Digest,
     pub peak: u64,
 }
+/// Host-authenticated positive absence review. Separate sources must establish
+/// that the whole attempt's process tree, driver allocations and pool usage
+/// are clear. A digest is a reference to evidence, not proof by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsenceReview {
+    pub launch: Launch,
+    pub workload: Digest,
+    pub observed_at: u64,
+    pub process_tree: Digest,
+    pub driver_release: Digest,
+    pub pool_release: Digest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -545,6 +559,21 @@ impl PoolCoordinator {
         self.active()?.cancel(now)
     }
 
+    /// An attempt-specific stop cannot affect an approved fallback or a
+    /// subsequent job. Job-wide cancellation remains a separate operation.
+    pub fn cancel_attempt(&mut self, fence: Fence, now: u64) -> Result<Action, Error> {
+        self.check_incarnation(fence.incarnation)?;
+        let session = self.active()?;
+        let active = match session.state {
+            State::Starting(l) | State::Running(l) | State::Stopping(l) | State::Uncertain(l) => l,
+            _ => return Err(Error::State),
+        };
+        if active.fence != fence {
+            return Err(Error::Stale);
+        }
+        session.cancel(now)
+    }
+
     pub fn lost(&mut self, fence: Fence, now: u64) -> Result<(), Error> {
         self.check_incarnation(fence.incarnation)?;
         self.active()?.lost(fence, now)
@@ -570,6 +599,51 @@ impl PoolCoordinator {
     ) -> Result<(), Error> {
         self.check_incarnation(fence.incarnation)?;
         self.active()?.reconcile_absent(fence, evidence, now)
+    }
+
+    /// Reconcile an uncertain exact launch using independently authenticated,
+    /// recent host evidence. This does not retry, prove success, or release
+    /// the coordinator automatically. Return a canonical evidence reference
+    /// for the external audit log; the caller must persist it.
+    pub fn reconcile_review(
+        &mut self,
+        review: AbsenceReview,
+        now: u64,
+    ) -> Result<Digest, Error> {
+        self.check_incarnation(review.launch.fence.incarnation)?;
+        let session = self.active()?;
+        if session.state != State::Uncertain(review.launch)
+            || session.request.workload != review.workload
+        {
+            return Err(Error::Evidence);
+        }
+        if !fresh(review.observed_at, now, session.request.max_age)
+            || review.observed_at < session.last_time
+        {
+            return Err(Error::Stale);
+        }
+        if [review.process_tree, review.driver_release, review.pool_release]
+            .contains(&[0; 32])
+        {
+            return Err(Error::Evidence);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"rustollama:accelerator-absence-review:v1\0");
+        hash.update(review.launch.key.digest()?);
+        hash.update(review.launch.fence.incarnation.to_be_bytes());
+        hash.update(review.launch.fence.job.to_be_bytes());
+        hash.update([review.launch.fence.attempt]);
+        hash.update(review.launch.deadline.to_be_bytes());
+        hash.update(review.launch.peak.to_be_bytes());
+        hash.update(review.launch.pool);
+        hash.update(review.workload);
+        hash.update(review.observed_at.to_be_bytes());
+        for digest in [review.process_tree, review.driver_release, review.pool_release] {
+            hash.update(digest);
+        }
+        let evidence = hash.finalize().into();
+        session.reconcile_absent(review.launch.fence, evidence, now)?;
+        Ok(evidence)
     }
 
     /// A timeout, loss or outstanding fallback never frees the pool. Retire
