@@ -14,16 +14,16 @@ pub mod manual_tools;
 pub mod memory;
 pub mod profiles;
 pub mod prompt;
+pub mod questions;
 #[cfg(feature = "agent-resident-lab")]
 pub mod resident;
 pub mod resilience;
+pub mod response_blocks;
 pub mod scheduler;
 pub mod session;
 pub mod skills;
-pub mod tools;
-pub mod questions;
-pub mod response_blocks;
 mod tool_lifecycle;
+pub mod tools;
 
 use ai_domain::{EvidenceId, RunId, RunState};
 use ai_tool_broker::{Approval, Decision, Policy, Request, Scope};
@@ -339,7 +339,11 @@ impl Harness {
         max_output: u64,
     ) -> Result<Turn, Error> {
         self.clock(elapsed_ms)?;
-        if self.state != RunState::Model || self.turn.is_some() || self.questions.blocked() || self.delivery_in_progress {
+        if self.state != RunState::Model
+            || self.turn.is_some()
+            || self.questions.blocked()
+            || self.delivery_in_progress
+        {
             return Err(Error::State);
         }
         if self.steps >= self.limits.model_steps {
@@ -568,7 +572,11 @@ impl Harness {
         if kind == ToolKind::Test {
             self.tested_revision = Some(self.revision);
         }
-        self.finish_tool(tool_lifecycle::ToolStatus::ObservedSuccess, None, Some(evidence.clone()));
+        self.finish_tool(
+            tool_lifecycle::ToolStatus::ObservedSuccess,
+            None,
+            Some(evidence.clone()),
+        );
         self.records.push(Record {
             call_id: ticket.id,
             kind,

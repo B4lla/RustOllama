@@ -354,7 +354,11 @@ impl Harness {
             }
             // No automatic re-dispatch; next model turn uses its remaining
             // budget and each fresh tool call must pass broker authorization.
-            self.finish_tool(crate::tool_lifecycle::ToolStatus::Failed, Some(Failure::ToolFailed), None);
+            self.finish_tool(
+                crate::tool_lifecycle::ToolStatus::Failed,
+                Some(Failure::ToolFailed),
+                None,
+            );
             self.pending = None;
             self.transition(RunState::Model, None);
             return Ok(Next::ReplanRead);
