@@ -448,3 +448,7 @@ Seis pruebas escritas para cuotas direccionales, duplicados, revocación de ruta
 ### F23 — inventario local y observación de ruta
 
 Cinco pruebas escritas para importación Linux/Windows, direcciones no utilizables, duplicados, rutas erróneas, caducidad y cambio de MTU, con límites de captura. No ejecutadas localmente; no se modifica lockfile ni se afirma detección continua o física. El CI de 924a742 pasó route-contracts y falló contratos/migración; pendientes diagnósticos completos.
+
+### F23 — ledger durable de rutas
+
+Cinco pruebas Unix escritas para lease exclusivo, recuperación y revocaciones, recibo de ausencia exacto, rechazo de duplicados/corrupción y cuarentena ante escritura fallida. No ejecutadas localmente. Reutiliza lock privado del journal F20; no se modifica lockfile. No acredita protección rollback, ACL Windows ni recibos autenticados por daemon.

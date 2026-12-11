@@ -107,7 +107,7 @@ pub struct DriveReport {
     pub view: View,
 }
 
-struct Lease(File);
+pub(crate) struct Lease(File);
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -286,7 +286,7 @@ fn open_lock(path: &Path) -> Result<File, Error> {
     }
 }
 
-fn lock(root: &Path, create: bool) -> Result<(PathBuf, Lease), Error> {
+pub(crate) fn lock(root: &Path, create: bool) -> Result<(PathBuf, Lease), Error> {
     validate_private_root(root)?;
     let root = root.canonicalize()?;
     let path = root.join(LOCK);

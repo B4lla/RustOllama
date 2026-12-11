@@ -24,6 +24,8 @@ pub enum Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "rpc-journal", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rpc-journal", serde(deny_unknown_fields))]
 pub struct InterfaceBudget {
     pub interface: u64,
     pub max_sessions: usize,
@@ -130,6 +132,11 @@ impl Registry {
             budget,
             state: Arc::new(Mutex::new(State::default())),
         })
+    }
+
+    #[cfg(feature = "rpc-journal")]
+    pub(crate) fn is_active(&self, grant: Digest) -> Result<bool, Error> {
+        Ok(self.state.lock().map_err(|_| Error::Closed)?.active.contains_key(&grant))
     }
 
     pub fn usage(&self) -> Result<Usage, Error> {

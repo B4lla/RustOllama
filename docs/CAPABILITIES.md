@@ -175,3 +175,7 @@ Registro local por interfaz revisada, reserva de tasas de payload agregadas y re
 ### F23 — inventario de interfaces
 
 Colectores de diagnóstico mediante ip Linux y PowerShell Windows, CLI Rust de importación acotada y revalidación de dos observaciones Linux vinculadas a la admisión mTLS. Cinco pruebas escritas, CI pendiente. Windows no acredita ruta TCP específica, sin colector autenticado integrado ni aceptación física.
+
+### F23 — ledger durable Unix
+
+Persistencia opt-in de revisiones de ruta, presupuesto, revocaciones y consumo de intentos, recuperación stop-only y reconciliación explícita. Cinco pruebas escritas, CI pendiente. No prueba autoridad autenticada, rotación, protección rollback, Windows o integración de producto.
