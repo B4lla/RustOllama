@@ -432,3 +432,7 @@ CI 48835429227, Linux/Windows, superó los diagnósticos anteriores y detectó n
 ### F23 — política de rutas revisadas
 
 Ocho pruebas de contrato escritas para selección manual/automática, exclusión de candidatos revocados/obsoletos, ranking determinista, revalidación exacta y alternativa LAN sólo para sesión nueva. Sin dependencias ni migraciones; no ejecutadas localmente. CI F23 cubre el módulo bajo rpc-transport; no prueba un cambio de interfaz física ni acredita el gate D190.
+
+### F23 — admisión revisada y presupuesto
+
+Cinco pruebas nuevas escritas para binding de grant/ruta, caducidad, rechazo de sustitución, overcommit y liberación de presupuesto. Sin ejecución local. Se aplicó el diff de rustfmt de F23 observado en 48837716106; los archivos placement de la base se mantienen fuera del cambio. F23 y F20 sobre 8d53ea5 pasaron; CI global falló por formato. No se declaran capacidades físicas.

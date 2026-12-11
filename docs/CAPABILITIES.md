@@ -159,3 +159,7 @@ Fuentes de CI de 04a5797: [F20](https://github.com/B4lla/RustOllama/actions/runs
 ### F23 — política de selección de rutas
 
 Contrato offline `rpc_route_policy`: selección manual exacta y recomendación automática sobre candidatos revisados con medición vigente, revalidación y alternativa LAN de sesión nueva tras limpieza confirmada. Ocho pruebas escritas; CI pendiente. No realiza inventario del SO, autorización, conexión ni conmutación activa.
+
+### F23 — admisión y presupuesto de relay
+
+API opt-in de admisión mTLS ligada al candidato revisado/grant, caducidad y peer; presupuesto RAII local compartido entre streams y buffers de relay. Cinco pruebas escritas, CI pendiente. No constituye autorización durable, reserva de NIC, bitrate o integración de producto.

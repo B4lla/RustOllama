@@ -54,10 +54,7 @@ pub enum Choice {
     Manual(u64),
     Automatic,
     // The host must authenticate the cleanup receipt separately.
-    NewSessionLan {
-        previous: u64,
-        cleanup: Cleanup,
-    },
+    NewSessionLan { previous: u64, cleanup: Cleanup },
 }
 
 fn valid_ip(ip: IpAddr) -> bool {
@@ -110,9 +107,7 @@ fn validate(routes: &[Candidate], policy: Policy) -> Result<(), Error> {
         return Err(Error::InvalidInventory);
     }
     for (index, route) in routes.iter().enumerate() {
-        if !route.valid()
-            || routes[..index].iter().any(|other| other.id == route.id)
-        {
+        if !route.valid() || routes[..index].iter().any(|other| other.id == route.id) {
             return Err(Error::InvalidInventory);
         }
     }
@@ -121,11 +116,7 @@ fn validate(routes: &[Candidate], policy: Policy) -> Result<(), Error> {
 
 /// Rank only eligible, reviewed candidates. Automatic ranking is not an
 /// optimization acceptance gate (D190), and does not start a connection.
-pub fn select(
-    routes: &[Candidate],
-    policy: Policy,
-    choice: Choice,
-) -> Result<Candidate, Error> {
+pub fn select(routes: &[Candidate], policy: Policy, choice: Choice) -> Result<Candidate, Error> {
     validate(routes, policy)?;
     if let Choice::Manual(id) = choice {
         return routes
@@ -162,11 +153,7 @@ pub fn select(
 
 /// Before admission, compare the full selection against the new reviewed
 /// snapshot. Never substitute a different interface, endpoint or review.
-pub fn revalidate(
-    routes: &[Candidate],
-    policy: Policy,
-    selected: Candidate,
-) -> Result<(), Error> {
+pub fn revalidate(routes: &[Candidate], policy: Policy, selected: Candidate) -> Result<(), Error> {
     let current = select(routes, policy, Choice::Manual(selected.id))?;
     if current != selected {
         return Err(Error::ReviewChanged);
@@ -214,10 +201,7 @@ mod tests {
         let lan = route(1, Profile::Lan, 900);
         let mut direct = route(2, Profile::Direct, 9_000);
         direct.inbound_bps = 800;
-        assert_eq!(
-            select(&[direct, lan], policy(), Choice::Automatic),
-            Ok(lan)
-        );
+        assert_eq!(select(&[direct, lan], policy(), Choice::Automatic), Ok(lan));
         direct.inbound_bps = 8_000;
         assert_eq!(
             select(&[lan, direct], policy(), Choice::Automatic),
@@ -229,10 +213,7 @@ mod tests {
     fn manual_is_exact_and_never_falls_back() {
         let lan = route(1, Profile::Lan, 900);
         let mut direct = route(2, Profile::Direct, 9_000);
-        assert_eq!(
-            select(&[lan, direct], policy(), Choice::Manual(1)),
-            Ok(lan)
-        );
+        assert_eq!(select(&[lan, direct], policy(), Choice::Manual(1)), Ok(lan));
         direct.revoked = true;
         assert_eq!(
             select(&[lan, direct], policy(), Choice::Manual(2)),

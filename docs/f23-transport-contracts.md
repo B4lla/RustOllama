@@ -200,3 +200,8 @@ Para llevar las pruebas a un enlace autorizado entre dos equipos, ver la
 cargo test --locked -p ai-runtime-llamacpp --features rpc-transport rpc_route_policy
 cargo clippy --locked -p ai-runtime-llamacpp --all-features --all-targets -- -D warnings
 ```
+
+
+## Admisión mTLS con ruta revisada y presupuesto compartido
+
+`Issuer::issue_reviewed` conecta el selector offline con el grant F20: exige ID de enlace, huella de revisión, peer y IPs exactos, revalida el snapshot vigente y acota el plazo original a la caducidad de ruta. No abre un socket ni prueba el binding a la NIC física. `Budget` comparte un límite explícito de streams admitidos y bytes solicitados por los dos buffers de relay; la reserva RAII se mantiene durante handshake y relay y se libera al destruirlos, incluso en error/cancelación. `Permit::review_budgeted` ofrece el mismo límite a un canal revisado no TLS. Los APIs históricos no presupuestados siguen disponibles sólo para el laboratorio; integrar el consumidor de producto con una única autoridad/budget por host. No es un limitador de bitrate ni una reserva física, no incluye memoria TLS/kernel y no acredita liberación remota. Cinco pruebas nuevas escritas, CI pendiente. Sin dependencias nuevas.

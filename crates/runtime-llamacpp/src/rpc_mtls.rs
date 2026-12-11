@@ -4,7 +4,8 @@
 //! firewall changes, durable authorization or claim of upstream RPC safety.
 use crate::{
     distributed::Digest,
-    rpc_relay::{self, Binding, Limits, Permit, Report, ReviewedChannel, Side},
+    rpc_relay::{self, Binding, Budget, BudgetLease, Limits, Permit, Report, ReviewedChannel, Side},
+    rpc_route_policy::{self, Candidate, Policy},
     rpc_supervisor::{Fence, Participant},
 };
 use rustls::{
@@ -296,6 +297,7 @@ pub struct Admission {
     deadline: Instant,
     handshake_deadline: Instant,
     revoke: oneshot::Receiver<()>,
+    budget: Option<BudgetLease>,
 }
 impl Issuer {
     pub fn new(max: usize) -> Result<Self, Error> {
@@ -349,7 +351,47 @@ impl Issuer {
             deadline,
             handshake_deadline,
             revoke,
+            budget: None,
         })
+    }
+
+    /// Opt-in admission from a fresh host-reviewed route snapshot. The route
+    /// evidence must bind the grant and the expected peer and exact socket IPs.
+    /// Interface ownership and provenance remain the host's responsibility.
+    /// Policy timestamps must share the participant clock (monotonic ms).
+    pub fn issue_reviewed(
+        &mut self,
+        request: Request,
+        revoke: oneshot::Receiver<()>,
+        routes: &[Candidate],
+        policy: Policy,
+        selected: Candidate,
+        budget: &Budget,
+    ) -> Result<Admission, Error> {
+        if policy.now != request.now_ms
+            || selected.id != request.binding.data.link
+            || selected.review != request.binding.data.route_evidence
+            || selected.peer != request.binding.peer
+            || selected.source != request.route.local.ip()
+            || selected.destination != request.route.peer.ip()
+        {
+            return Err(Error::Scope);
+        }
+        rpc_route_policy::revalidate(routes, policy, selected).map_err(|_| Error::Scope)?;
+        let remaining = selected
+            .expires_at
+            .checked_sub(request.now_ms)
+            .filter(|n| *n > 0)
+            .ok_or(Error::Expired)?;
+        // Calculate the absolute route deadline before consuming the grant.
+        let route_deadline = Instant::now()
+            + Duration::from_millis(remaining.min(request.limits.duration_ms));
+        let lease = budget.reserve(request.limits)?;
+        let mut admission = self.issue(request, revoke)?;
+        admission.deadline = admission.deadline.min(route_deadline);
+        admission.handshake_deadline = admission.handshake_deadline.min(admission.deadline);
+        admission.budget = Some(lease);
+        Ok(admission)
     }
 }
 enum Credential<'a> {
@@ -532,7 +574,8 @@ impl Admission {
             now,
             self.revoke,
         )?
-        .restrict_deadline(self.deadline);
+        .restrict_deadline(self.deadline)
+        .with_budget(self.budget);
         Ok(Tunnel {
             stream,
             permit,
@@ -936,5 +979,103 @@ mod tests {
             tokio::join!(a.coordinator(local), b.worker(), app_task, worker_task);
         assert_eq!(left.unwrap().end, rpc_relay::End::Complete);
         assert_eq!(right.unwrap().end, rpc_relay::End::Complete);
+    }
+
+    fn reviewed_request() -> (Request, Candidate, Policy) {
+        let (mut request, _) = requests([8; 32], [9; 32]);
+        request.route.local = "192.168.10.1:23456".parse().unwrap();
+        request.route.peer = "192.168.10.2:23457".parse().unwrap();
+        let candidate = Candidate {
+            id: request.binding.data.link,
+            interface: 1,
+            peer: request.binding.peer,
+            source: request.route.local.ip(),
+            destination: request.route.peer.ip(),
+            profile: rpc_route_policy::Profile::Lan,
+            review: request.binding.data.route_evidence,
+            measurement: [5; 32],
+            observed_at: 0,
+            expires_at: 500,
+            outbound_bps: 1000,
+            inbound_bps: 900,
+            rtt_micros: 10,
+            link_up: true,
+            revoked: false,
+        };
+        let policy = Policy {
+            peer: candidate.peer,
+            now: request.now_ms,
+            max_age: 100,
+            min_bps: 100,
+            max_rtt_micros: 100,
+        };
+        (request, candidate, policy)
+    }
+
+    #[tokio::test]
+    async fn reviewed_admission_binds_route_and_holds_budget() {
+        let (request, candidate, policy) = reviewed_request();
+        let budget = Budget::new(1, 128).unwrap();
+        let mut issuer = Issuer::new(4).unwrap();
+        let (_, rx) = oneshot::channel();
+        let admission = issuer
+            .issue_reviewed(request, rx, &[candidate], policy, candidate, &budget)
+            .unwrap();
+        assert_eq!(budget.usage().unwrap().bytes, 128);
+        assert!(admission.deadline <= admission.issued + Duration::from_millis(499));
+        assert!(admission.handshake_deadline <= admission.deadline);
+        drop(admission);
+        assert_eq!(budget.usage().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn reviewed_admission_rejects_substitution_without_consuming_grant() {
+        let (mut request, candidate, policy) = reviewed_request();
+        let budget = Budget::new(1, 128).unwrap();
+        let mut issuer = Issuer::new(4).unwrap();
+        request.route.peer = "192.168.10.3:23457".parse().unwrap();
+        let (_, rx) = oneshot::channel();
+        assert!(matches!(
+            issuer.issue_reviewed(request, rx, &[candidate], policy, candidate, &budget),
+            Err(Error::Scope)
+        ));
+        assert_eq!(budget.usage().unwrap().streams, 0);
+        let (request, _, _) = reviewed_request();
+        let (_, rx) = oneshot::channel();
+        let revoked = Candidate {
+            revoked: true,
+            ..candidate
+        };
+        assert!(matches!(
+            issuer.issue_reviewed(request, rx, &[revoked], policy, candidate, &budget),
+            Err(Error::Scope)
+        ));
+        let (request, _, _) = reviewed_request();
+        let (_, rx) = oneshot::channel();
+        assert!(
+            issuer
+                .issue_reviewed(request, rx, &[candidate], policy, candidate, &budget)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn budget_failure_does_not_consume_reviewed_grant() {
+        let (request, candidate, policy) = reviewed_request();
+        let budget = Budget::new(1, 127).unwrap();
+        let mut issuer = Issuer::new(4).unwrap();
+        let (_, rx) = oneshot::channel();
+        assert!(matches!(
+            issuer.issue_reviewed(request, rx, &[candidate], policy, candidate, &budget),
+            Err(Error::Relay(rpc_relay::Error::Budget))
+        ));
+        let (request, _, _) = reviewed_request();
+        let budget = Budget::new(1, 128).unwrap();
+        let (_, rx) = oneshot::channel();
+        assert!(
+            issuer
+                .issue_reviewed(request, rx, &[candidate], policy, candidate, &budget)
+                .is_ok()
+        );
     }
 }

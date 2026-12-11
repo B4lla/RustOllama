@@ -23,6 +23,7 @@ pub enum Error {
     Invalid,
     Expired,
     Endpoint,
+    Budget,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -56,6 +57,79 @@ impl Limits {
         Ok(())
     }
 }
+/// Explicit shared local relay allocation budget. Counts requested buffer
+/// bytes in both directions and concurrent admitted streams, not TLS/kernel
+/// memory, network bandwidth, or remote physical reservations.
+#[derive(Clone)]
+pub struct Budget {
+    state: std::sync::Arc<Mutex<BudgetState>>,
+    max_streams: usize,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    streams: usize,
+    bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetUsage {
+    pub streams: usize,
+    pub bytes: usize,
+}
+
+pub(crate) struct BudgetLease {
+    state: std::sync::Arc<Mutex<BudgetState>>,
+    bytes: usize,
+}
+
+impl Budget {
+    pub fn new(max_streams: usize, max_bytes: usize) -> Result<Self, Error> {
+        if max_streams == 0 || max_bytes == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            state: std::sync::Arc::new(Mutex::new(BudgetState::default())),
+            max_streams,
+            max_bytes,
+        })
+    }
+
+    pub fn usage(&self) -> Result<BudgetUsage, Error> {
+        let state = self.state.lock().map_err(|_| Error::Budget)?;
+        Ok(BudgetUsage {
+            streams: state.streams,
+            bytes: state.bytes,
+        })
+    }
+
+    pub(crate) fn reserve(&self, limits: Limits) -> Result<BudgetLease, Error> {
+        limits.validate()?;
+        let bytes = limits.buffer_bytes.checked_mul(2).ok_or(Error::Budget)?;
+        let mut state = self.state.lock().map_err(|_| Error::Budget)?;
+        let total = state.bytes.checked_add(bytes).ok_or(Error::Budget)?;
+        if state.streams >= self.max_streams || total > self.max_bytes {
+            return Err(Error::Budget);
+        }
+        state.streams += 1;
+        state.bytes = total;
+        Ok(BudgetLease {
+            state: self.state.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.streams -= 1;
+            state.bytes -= self.bytes;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
     pub fence: Fence,
@@ -136,6 +210,7 @@ pub struct Permit {
     deadline: Instant,
     issued: Instant,
     revocation: oneshot::Receiver<()>,
+    _budget: Option<BudgetLease>,
 }
 impl Permit {
     pub fn review(
@@ -193,8 +268,31 @@ impl Permit {
             deadline,
             issued,
             revocation,
+            _budget: None,
         })
     }
+    /// Budgeted admission for a host-reviewed non-TLS stream.
+    pub fn review_budgeted(
+        participant: Participant,
+        binding: Binding,
+        channel: ReviewedChannel,
+        limits: Limits,
+        now_ms: u64,
+        revocation: oneshot::Receiver<()>,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        let lease = budget.reserve(limits)?;
+        let mut permit = Self::review(participant, binding, channel, limits, now_ms, revocation)?;
+        permit._budget = Some(lease);
+        Ok(permit)
+    }
+
+    #[cfg(feature = "rpc-mtls")]
+    pub(crate) fn with_budget(mut self, lease: Option<BudgetLease>) -> Self {
+        self._budget = lease;
+        self
+    }
+
     #[cfg(feature = "rpc-mtls")]
     pub(crate) fn restrict_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = self.deadline.min(deadline);
@@ -710,5 +808,53 @@ mod tests {
         assert_eq!(r.tunnel_to_local.written, 3);
         assert_eq!(r.local_to_tunnel.written, 6);
         assert_eq!(r.coordinator_payload(), None);
+    }
+
+    #[test]
+    fn shared_budget_releases_on_drop_and_rejects_overcommit() {
+        let limits = Limits {
+            local_to_tunnel: 100,
+            tunnel_to_local: 100,
+            buffer_bytes: 64,
+            idle_ms: 100,
+            duration_ms: 200,
+        };
+        let budget = Budget::new(2, 192).unwrap();
+        let lease = budget.reserve(limits).unwrap();
+        let clone = budget.clone();
+        assert_eq!(
+            clone.usage().unwrap(),
+            BudgetUsage {
+                streams: 1,
+                bytes: 128,
+            }
+        );
+        assert!(matches!(clone.reserve(limits), Err(Error::Budget)));
+        drop(lease);
+        assert_eq!(
+            budget.usage().unwrap(),
+            BudgetUsage {
+                streams: 0,
+                bytes: 0,
+            }
+        );
+        assert!(clone.reserve(limits).is_ok());
+    }
+
+    #[test]
+    fn shared_budget_enforces_stream_cap_independently() {
+        let limits = Limits {
+            local_to_tunnel: 100,
+            tunnel_to_local: 100,
+            buffer_bytes: 1,
+            idle_ms: 100,
+            duration_ms: 200,
+        };
+        let budget = Budget::new(1, 1024).unwrap();
+        let lease = budget.reserve(limits).unwrap();
+        assert!(matches!(budget.reserve(limits), Err(Error::Budget)));
+        drop(lease);
+        assert!(budget.reserve(limits).is_ok());
+        assert!(Budget::new(0, 10).is_err());
     }
 }
