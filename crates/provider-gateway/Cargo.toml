@@ -11,6 +11,7 @@ ai-domain = { path = "../domain" }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

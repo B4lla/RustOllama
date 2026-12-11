@@ -4,6 +4,7 @@
 //! helper, an open proxy, or a provider adapter. Host must authenticate peer
 //! and user, verify live receipts, persist intent and serialize effect/revoke.
 pub mod journal;
+pub mod remote_result;
 use super::{AccountKey,AccountSnapshot,Billing,Binding,Mode,Negotiated,Scope,ThreadBinding};
 use ai_domain::{EvidenceId,JobId,RunId};
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};

@@ -523,3 +523,117 @@ mod durable_broker_tests {
         other.revoke_account(4,&a.credential.account).await.unwrap();
     }
 }
+
+mod remote_result_tests {
+    use super::*;
+    use ai_provider_gateway::credential_broker::{journal as j, remote_result::Completion};
+    use sqlx::sqlite::SqlitePoolOptions;
+    async fn pool() -> sqlx::SqlitePool {
+        let p=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f12a-f19e-credential-broker/credential-journal-candidate.sql"))
+            .execute(&p).await.unwrap();
+        p
+    }
+    fn journal(p: &sqlx::SqlitePool) -> j::SqliteAuthorityJournal {
+        j::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner)
+    }
+    async fn dispatch(b: &mut j::DurableBroker, a: &c::Access, l: &c::Live) -> c::Dispatch {
+        let r=b.review(1,a.clone(),l,ev("review"),20).unwrap();
+        let g=b.issue(2,r,l,[11;32],true,true).await.unwrap();
+        b.redeem(3,g,a.node,l).await.unwrap()
+    }
+    fn completed() -> Completion {
+        Completion { outcome:c::Outcome::Completed,tokens:None,zero_additional_cost:true,effects_resolved:true }
+    }
+    #[tokio::test]
+    async fn exact_finite_payload_after_release() {
+        let p=pool().await;let a=access();let l=live(&a);
+        let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+        let receipt=b.complete_remote(4,d,ev("completed"),completed(),&l).await.unwrap();
+        assert!(b.dispatch_held());b.release(&g).await.unwrap();
+        let bytes=b.publish_remote(5,receipt,a.node,&l).unwrap();
+        assert_eq!(bytes,br#"{"version":1,"action":"git_fetch","status":"completed"}"#);
+    }
+
+    #[tokio::test]
+    async fn denies_publication_before_durable_release() {
+        let p=pool().await;let a=access();let l=live(&a);
+        let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+        let receipt=b.complete_remote(4,d,ev("completed"),completed(),&l).await.unwrap();
+        assert_eq!(b.publish_remote(5,receipt,a.node,&l),Err(j::JournalError::Busy));
+        b.release(&g).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audience_scope_and_revocation_rechecked_at_publication() {
+        for case in 0..4 {
+            let p=pool().await;let a=access();let mut l=live(&a);
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+            let receipt=b.complete_remote(4,d,ev("completed"),completed(),&l).await.unwrap();
+            b.release(&g).await.unwrap();
+            let mut peer=a.node;
+            match case {
+                0=>peer.certificate_spki=[98;32],
+                1=>l.access.job.fence+=1,
+                2=>{b.revoke_account(5,&a.credential.account).await.unwrap();},
+                _=>l.node_online=false,
+            }
+            assert!(b.publish_remote(5,receipt,peer,&l).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_or_previous_epoch_receipt_is_not_publishable() {
+        let p=pool().await;let a=access();let l=live(&a);
+        let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+        let receipt=b.complete_remote(4,d,ev("completed"),completed(),&l).await.unwrap();
+        b.release(&g).await.unwrap();let revision=b.revision();drop(b);
+        let mut b=j::DurableBroker::open(journal(&p),revision,[12;32],5).await.unwrap();
+        assert!(b.publish_remote(5,receipt,a.node,&l).is_err());
+
+        let p=pool().await;let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let d=dispatch(&mut b,&a,&l).await;let g=d.grant();let deadline=d.deadline_ms();
+        let receipt=b.complete_remote(4,d,ev("completed"),completed(),&l).await.unwrap();
+        b.release(&g).await.unwrap();
+        assert!(b.publish_remote(deadline,receipt,a.node,&l).is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_completion_holds_uncertainty_and_no_payload() {
+        for case in 0..3 {
+            let p=pool().await;let mut a=access();
+            if case==0 {a.limits.max_result_bytes=1;}
+            let l=live(&a);
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+            let mut completion=completed();
+            if case==1 {completion.effects_resolved=false;}
+            if case==2 {completion.tokens=Some(1);}
+            assert!(b.complete_remote(4,d,ev("completed"),completion,&l).await.is_err());
+            assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+            assert!(b.dispatch_held());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_cost_and_usage_are_checked_but_not_exported() {
+        for approved in [false,true] {
+            let p=pool().await;let (a,l)=native(p::Billing::Subscription);
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            let d=dispatch(&mut b,&a,&l).await;let g=d.grant();
+            let completion=Completion { tokens:Some(12),zero_additional_cost:approved,..completed() };
+            let receipt=b.complete_remote(4,d,ev("completed"),completion,&l).await;
+            if approved {
+                b.release(&g).await.unwrap();
+                assert_eq!(b.publish_remote(5,receipt.unwrap(),a.node,&l).unwrap(),
+                    br#"{"version":1,"action":"native_provider","status":"completed"}"#);
+            } else {
+                assert!(receipt.is_err());assert!(b.dispatch_held());
+            }
+        }
+    }
+}

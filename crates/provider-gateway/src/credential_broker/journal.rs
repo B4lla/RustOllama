@@ -289,6 +289,52 @@ impl DurableBroker {
         self.persist().await
     }
 
+    /// Build a finite, non-secret wire projection and commit its exact
+    /// length/digest through the normal durable completion gate. No raw
+    /// adapter output is accepted. An invalid completion retains uncertainty.
+    pub async fn complete_remote(&mut self, now: u64, d: Dispatch, evidence: EvidenceId,
+        completion: super::remote_result::Completion, live: &Live)
+        -> Result<super::remote_result::PendingReceipt, JournalError> {
+        self.same_live(&d.grant())?;
+        let (receipt, metadata) = match super::remote_result::PendingReceipt::build(&d, evidence, completion) {
+            Ok(value) => value,
+            Err(error) => {
+                self.broker.interrupt(now, &d.grant())?;
+                return Err(error.into());
+            }
+        };
+        self.finish(now, d, metadata, live).await?;
+        Ok(receipt)
+    }
+
+    /// Consume the local receipt only after both journals (if applicable)
+    /// have been closed. Recheck exact authenticated audience, live scope,
+    /// freshness, deadline and revocations. This synchronous boundary must
+    /// be serialized with the actual authenticated transport send by F19.
+    /// No automatic replay, including when a send fails or is ambiguous.
+    pub fn publish_remote(&mut self, now: u64, receipt: super::remote_result::PendingReceipt,
+        authenticated: Node, live: &Live) -> Result<Vec<u8>, JournalError> {
+        self.ready()?;
+        self.broker.advance(now)?;
+        let grant = receipt.grant;
+        if grant.audience != authenticated || now >= receipt.deadline_ms {
+            return Err(JournalError::Broker(Error::Scope));
+        }
+        let entry = self.broker.entries.get(&grant.id).filter(|e| e.grant == grant)
+            .ok_or(JournalError::Broker(Error::Stale))?;
+        if !matches!(entry.phase, Phase::Completed | Phase::Failed | Phase::Cancelled) {
+            return Err(JournalError::Recovery);
+        }
+        self.broker.preflight(&entry.review.access, live)?;
+        Broker::check_observation(entry, live)?;
+        let audit = self.broker.audit.iter().rev().find(|a| a.grant_id == grant.id && a.phase == entry.phase)
+            .ok_or(JournalError::Recovery)?;
+        if audit.result_sha256 != Some(receipt.digest) || audit.result_bytes != Some(receipt.payload.len() as u64) {
+            return Err(JournalError::Invalid);
+        }
+        Ok(receipt.payload)
+    }
+
     pub fn interrupt(&mut self, now: u64, grant: &Grant) -> Result<(), JournalError> {
         self.healthy()?;
         Ok(self.broker.interrupt(now, grant)?)
