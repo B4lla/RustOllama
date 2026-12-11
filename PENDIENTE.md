@@ -421,3 +421,5 @@ F14 worker recovery: privileged offline recovery path and fail-closed admission 
 F14 perfiles: fencing de snapshot persistido y exclusión de home que englobe Journal; pruebas de selección, drift/gasto y reserva pendiente escritas, no ejecutadas.
 
 F14 perfiles: recuperación offline explícita de staging implementada (review exacto, sólo discard, no promoción); falta integración/validación del operador real y ACL/durabilidad Windows.
+
+F14 perfiles: comandos offline Linux registrados en ai-daemon feature claude-profile-lab (alta/listado/baja y revisión/descarte staging) con owner persistido y doble lease. Pendientes UI, login, selección online/IPC, Windows y validación física/backup.

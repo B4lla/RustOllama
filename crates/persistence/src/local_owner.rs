@@ -32,6 +32,15 @@ impl Instance {
         Ok(())
     }
 
+    /// Trusted local owner lookup for offline maintenance. UID must be
+    /// obtained from the OS, not supplied by an IPC request.
+    pub async fn local_owner_id(&self, uid: u32) -> Result<Option<OwnerId>> {
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT owner_id FROM local_owner WHERE singleton=1 AND linux_uid=?",
+        ).bind(i64::from(uid)).fetch_optional(&self.pool).await?;
+        owner.map(|id| OwnerId::parse(&id).map_err(|_| StoreError::Integrity)).transpose()
+    }
+
     /// None means unbound or wrong principal. No owner claim or ID is accepted.
     /// The binding and count are read in one SQLite statement.
     pub async fn local_owner_summary(&self, uid: u32) -> Result<Option<OwnerSummary>> {
