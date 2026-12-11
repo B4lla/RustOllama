@@ -197,3 +197,37 @@ Rustls y tokio-rustls mantienen las versiones y features fijadas, declaradas aho
 ### Transición: reconciliación de documentación global
 
 Se integran las entradas residuales de #21 en PENDIENTE.md, DECISIONES_PENDIENTES.md y docs/CAPABILITIES.md sin sobrescribir las aportaciones de F02/F05 ni las decisiones vigentes. Se separan código, pruebas históricas, validación observada y gates de producto; se recuperan literalmente las decisiones históricas F20/F22/F23 bajo una cabecera que delimita su alcance. No se declara cerrado el producto.
+
+## F22: probes Intel separados del supervisor RPC
+
+Linux, Rust 1.85.1: 85 pruebas de ai-runtime con native-probe-lab,
+formato, Clippy estricto y build. El helper GGML compiló en variante CPU
+sobre llama.cpp `1579b025`, identificó CPU y completó seis repeticiones.
+El helper OpenVINO compiló con SDK 2025.4.0, ejecutó el grafo CPU y
+`ov-capture` validó el protocolo en Rust. No se midió Intel Arc ni NPU
+físicas. Tampoco se incorporó el launcher Arc de #21, que depende de
+componentes del runtime de inferencia.
+
+
+### F22: traslado del launcher Arc desde #21
+
+Parser AGP1, launcher y comparación offline, fixture Rust y CI dedicado extraídos de `0c0386c`. No se ha compilado ni ejecutado esta extracción; las pruebas se solicitan al CI. Generación GGUF y hardware físico pendientes.
+
+
+### F22: extracción de generación GGUF revisada
+
+Runner Arc, trazas de placement, metadata GGUF, SSE y timings trasladados desde `0c0386c`. Fixture sintético aislado de F20 y job dedicado a CPU real y Vulkan simulado. Las pruebas están configuradas, no ejecutadas durante esta edición; hardware físico e integración de producto pendientes.
+
+
+### F22: formato compartido y documentación original
+
+Se aplica al lector GGUF la misma corrección de formato que F20 (`0806381`), derivada de la salida de rustfmt del CI apilado. Se trasladan ADR de caché y guía de aceleradores, conservando su evidencia histórica. No hay nueva ejecución F22 confirmada.
+
+
+### F22: gates de CI recuperados
+
+El workflow general push 48825274276 falló en formato (job 150124700857); se aplican los hunks exactos de rustfmt a arc_probe y main. El workflow de área ejecuta ahora test, Clippy y build de todos los crates runtime/gguf y todas sus features disponibles, con contrato PCI en Windows, disparo push sobre la rama de área y rutas de fixture completas. CI nuevo pendiente; no evidencia de hardware Intel.
+
+## PR21: integración de verificación de sucesoras
+
+Rama aislada `integration/pr21-successors` con los padres F23 `4983c97a5b3faea7309316f8eef607e5157b06d5` y F22 `1e046264300667fd8b8f79566ceaad5b86962d25`. Se preservan las PR originales y no se cambia develop. Se reúnen las features opt-in Arc y RPC, se mantiene un único dispatcher/lector/decoder compartido, se combinan las dependencias de ai-runtime con el lockfile TLS existente y se recupera el workflow F20/F22/F23 all-features con build, PCI Windows, CPU/RPC, SSH/iperf y Arc simulado. No se activa producto ni se afirma compilación de esta combinación hasta CI. La resolución de conflictos se puede revisar en este merge commit; no autoriza fusionarlo en develop.

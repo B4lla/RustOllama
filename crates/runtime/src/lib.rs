@@ -1,5 +1,10 @@
 //! Independent laboratory contracts. No hardware claims, network or process I/O.
 pub mod accelerator;
+pub mod accelerator_session;
+pub mod artifact_cache;
+#[cfg(feature = "native-probe-lab")]
+pub mod native_probe;
+pub mod openvino_probe;
 pub mod resident;
 use serde::Serialize;
 use std::{fmt, time::Duration};

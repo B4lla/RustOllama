@@ -21,9 +21,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-#[cfg(feature = "rpc-lab-runner")]
+#[cfg(feature = "arc-lab")]
+mod arc_generation;
+#[cfg(any(feature = "arc-lab", feature = "rpc-lab-runner"))]
 mod reviewed_probe;
-
 #[cfg(feature = "rpc-lab-runner")]
 mod distributed_probe;
 
@@ -432,6 +433,16 @@ async fn run(config: Config, prompt: String) -> io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    #[cfg(feature = "arc-lab")]
+    if let Some(result) = arc_generation::entry(&args).await {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("llama-probe Arc: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(feature = "rpc-lab-runner")]
     if let Some(result) = distributed_probe::entry(&args).await {
         return match result {
@@ -446,6 +457,8 @@ async fn main() -> ExitCode {
         print!("{HELP}");
         #[cfg(feature = "rpc-lab-runner")]
         println!("{}", distributed_probe::HELP);
+        #[cfg(feature = "arc-lab")]
+        println!("{}", arc_generation::HELP);
         return ExitCode::SUCCESS;
     }
     let result = async {

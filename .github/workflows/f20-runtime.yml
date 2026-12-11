@@ -1,0 +1,110 @@
+name: PR21 combined transition checks
+on:
+  push:
+    branches: [integration/pr21-successors]
+  pull_request:
+    paths:
+      - '.github/workflows/f20-runtime.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/runtime/**'
+      - 'crates/runtime-llamacpp/**'
+      - 'crates/gguf-format/**'
+      - 'scripts/validation/f20_*_fixture.py'
+      - 'scripts/validation/f23_openssh*_fixture.py'
+      - 'scripts/validation/f23_route_campaign*.py'
+      - 'scripts/validation/f22_arc_*_fixture.py'
+      - 'scripts/validation/f22_synthetic_gguf.py'
+      - 'scripts/validation/f22_openvino_ir_fixture.py'
+      - 'scripts/validation/f22_*pci*.ps1'
+permissions:
+  contents: read
+jobs:
+  runtime:
+    name: Runtime features on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal --component clippy
+      - name: Run runtime and adapter tests, including optional RPC paths
+        run: cargo +1.85.1 test --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features
+      - name: Check runtime lints
+        run: cargo +1.85.1 clippy --locked -p ai-runtime -p ai-runtime-llamacpp -p ai-gguf-format --all-features --all-targets -- -D warnings
+      - name: Build all runtime binaries
+        run: cargo +1.85.1 build --locked -p ai-runtime -p ai-runtime-llamacpp --all-features --bins
+      - name: Validate route campaign contracts without networking
+        if: runner.os == 'Linux'
+        run: python3 -B scripts/validation/f23_route_campaign_test.py
+      - name: Verify the Windows Intel PCI collector contract
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/validation/f22_intel_pci_fixture.ps1
+  cpu-rpc:
+    name: Native CPU RPC two-process fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1579b02545274244eb159d204218d8dfab37baf0
+          path: f20-upstream
+          persist-credentials: false
+      - name: Build pinned llama.cpp CPU binaries without UI or RDMA
+        run: |
+          cmake -S f20-upstream -B "$RUNNER_TEMP/f20-native" \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF \
+            -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_MTMD=OFF
+          cmake --build "$RUNNER_TEMP/f20-native" --parallel 2 --target llama-server ggml-rpc-server
+      - name: Build Rust coordinator with the locked dependency graph
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 build --locked --release -p ai-runtime-llamacpp --features rpc-lab-runner,arc-lab --bin llama-probe --target-dir "$RUNNER_TEMP/f20-rust"
+      - name: Generate the tiny GGUF and verify the real RPC path
+        run: |
+          python3 -m venv "$RUNNER_TEMP/f20-python"
+          "$RUNNER_TEMP/f20-python/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 PyYAML==6.0.3
+          install -d -m 0700 "$RUNNER_TEMP/f20-private"
+          PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \
+            "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f20_real_two_process_fixture.py \
+            --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
+            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private" --transport-matrix
+      - name: Build the reviewed iperf3 for the isolated transport campaign
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --fail --silent --show-error --max-time 60 \
+            https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o iperf-3.22.1.tar.gz
+          echo 'de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9  iperf-3.22.1.tar.gz' | sha256sum -c
+          tar --no-same-owner -xzf iperf-3.22.1.tar.gz
+          cd iperf-3.22.1
+          ./configure --disable-shared --enable-static
+          make -j 2
+      - name: Exercise isolated OpenSSH, link measurement and native RPC campaign
+        run: |
+          command -v sshd
+          command -v ip
+          if [ ! -d /run/sshd ]; then sudo install -d -o root -g root -m 0755 /run/sshd; fi
+          "$RUNNER_TEMP/f20-python/bin/python" -B scripts/validation/f23_route_campaign_test.py
+          PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \
+            "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f23_openssh_fixture.py \
+            --upstream "$GITHUB_WORKSPACE/f20-upstream" --native-bin "$RUNNER_TEMP/f20-native/bin" \
+            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" --work-dir "$RUNNER_TEMP/f20-private" \
+            --route-campaign-iperf "$RUNNER_TEMP/iperf-3.22.1/src/iperf3"
+      - name: Check Arc gates with a mock backend and a real CPU reference
+        run: |
+          PYTHONPATH="$GITHUB_WORKSPACE/f20-upstream/gguf-py" \
+            "$RUNNER_TEMP/f20-python/bin/python" scripts/validation/f22_arc_generation_fixture.py \
+            --runner "$RUNNER_TEMP/f20-rust/release/llama-probe" \
+            --cpu-server "$RUNNER_TEMP/f20-native/bin/llama-server" --work-dir "$RUNNER_TEMP/f20-private"
