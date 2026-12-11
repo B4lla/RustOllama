@@ -175,3 +175,10 @@ cualquier Start. Stop sigue permitido ante desconexión; aceptación del
 comando no significa liberación. No permite renovación unilateral del
 journal sin renovación F19. El adaptador de procesos y transporte sigue
 siendo responsabilidad del host autenticado; no hay ejecución automática.
+
+ManagedRun reserva un camino específico remote_absent para un worker: valida
+fence, evidencia de proceso, grant y reserva, devuelve ambas leases F19 y
+sólo entonces confirma ausencia en journal. No permite Event::Absent remoto
+directo. Una confirmación parcial o fallo de persistencia bloquea nuevas
+admisiones y exige reconciliación externa; no se interpreta como éxito.
+Regresión de pérdida antes del primer Start, Stop no confirmado y limpieza.

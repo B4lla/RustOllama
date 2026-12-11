@@ -1143,4 +1143,88 @@ mod admission {
         assert!(store.recover(ID, 101).is_err());
         assert_eq!(control.uncertain_memory(binding.session.peer), Some(memory));
     }
+
+    #[cfg(all(unix, feature = "rpc-node-control"))]
+    #[test]
+    fn managed_dispatch_never_starts_after_loss_and_requires_exact_cleanup() {
+        use ai_node_agent::control::Objective;
+        use ai_runtime_llamacpp::{
+            rpc_journal::{DispatchUnconfirmed, Event},
+            rpc_node_control::{self, ManagedRun, RemoteReceipt},
+            rpc_store::RunStore,
+        };
+        let (f, mut control, binding) = control_fixture();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        let memory =
+            rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).unwrap();
+        let data = control
+            .grant_data(binding.session, f.links[0].id, Objective::Activations, 245)
+            .unwrap();
+        let remote = RemoteReceipt {
+            binding,
+            memory,
+            data,
+            physical_reservation: [41; 32],
+            transport_grant: [42; 32],
+            isolation_review: [43; 32],
+        };
+        let local = f.receipts(&plan)[0].clone();
+        let mut run = ManagedRun::begin(
+            pending,
+            &control,
+            f.peers[0],
+            local.clone(),
+            &[remote],
+            &f.links,
+            lifecycle_policy(),
+        )
+        .unwrap();
+        let participant = run.view().unwrap().nodes[1].participant;
+        control.tick(101).unwrap();
+        control.disconnected(binding.session).unwrap();
+        let report = run
+            .drive(&control, |intent| {
+                assert!(matches!(intent, Intent::Stop { .. }));
+                Err(DispatchUnconfirmed)
+            })
+            .unwrap();
+        assert_eq!(report.view.phase, Phase::Stopping);
+        assert_eq!(report.observations.len(), 2);
+        let remote_absence = Absence {
+            fence: participant.fence,
+            reservation: participant.reservation,
+            data: participant.data,
+            process_absence: [45; 32],
+            data_closed: Some([46; 32]),
+            reservation_release: [44; 32],
+        };
+        assert!(run.event(&control, Event::Absent(remote_absence)).is_err());
+        let mut wrong = remote_absence;
+        wrong.reservation_release = [0; 32];
+        assert!(run.remote_absent(&mut control, wrong).is_err());
+        assert_eq!(control.uncertain_memory(binding.session.peer), Some(memory));
+        assert_eq!(control.uncertain_transfer(binding.session.peer), Some(data));
+        run.remote_absent(&mut control, remote_absence).unwrap();
+        assert_eq!(control.uncertain_memory(binding.session.peer), None);
+        assert_eq!(control.uncertain_transfer(binding.session.peer), None);
+        let local = local.participant;
+        run.event(
+            &control,
+            Event::Absent(Absence {
+                fence: local.fence,
+                reservation: local.reservation,
+                data: None,
+                process_absence: [45; 32],
+                data_closed: None,
+                reservation_release: [44; 32],
+            }),
+        )
+        .unwrap();
+        assert_eq!(run.view().unwrap().phase, Phase::Terminal);
+        drop(run);
+        assert!(store.check_admission().is_ok());
+    }
 }

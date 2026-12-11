@@ -6,7 +6,7 @@ use crate::{
     rpc_admission::{ActiveSnapshot, NodeAllocation, Peer, ReservationReceipt, ReviewedPlan},
     rpc_journal::{DispatchUnconfirmed, DriveReport, Event, Journal},
     rpc_store::{self, PendingRun},
-    rpc_supervisor::{DataGrant, Fence, Intent, NodeState, Participant, Phase, Policy, View},
+    rpc_supervisor::{Absence, DataGrant, Fence, Intent, NodeState, Participant, Phase, Policy, View},
 };
 use ai_node_agent::control::{
     self, Coordinator, DataLease, MemoryLease, MemoryRequest, Objective, Session,
@@ -325,12 +325,62 @@ impl ManagedRun {
     /// Trusted physical/transport events only. Renew is intentionally
     /// unsupported until the F19 lease renewal is connected.
     pub fn event(&mut self, control: &Coordinator, event: Event<'_>) -> Result<(), Error> {
-        if matches!(&event, Event::Renew(_)) {
+        if matches!(&event, Event::Renew(_))
+            || matches!(&event, Event::Absent(a) if self.remotes.iter().any(|r| r.binding.node == a.fence.node))
+        {
             return Err(Error::Binding);
         }
         self.guard(control)?;
         self.journal
             .event(event, control.now())
+            .map_err(Error::Journal)
+    }
+
+    /// The host proves physical process absence, grant closure and returned
+    /// allocation first. Clear the exact cooperative leases, then durably
+    /// acknowledge the same participant. A failed write leaves admission
+    /// blocked by the journal; retry only with the same trusted evidence.
+    pub fn remote_absent(
+        &mut self,
+        control: &mut Coordinator,
+        absence: Absence,
+    ) -> Result<(), Error> {
+        let view = self.view()?;
+        if view.phase != Phase::Stopping {
+            return Err(Error::Binding);
+        }
+        let remote = self
+            .remotes
+            .iter()
+            .find(|remote| remote.binding.node == absence.fence.node)
+            .ok_or(Error::Binding)?;
+        let node = view
+            .nodes
+            .iter()
+            .find(|node| node.participant.fence == absence.fence)
+            .ok_or(Error::Binding)?;
+        if node.state == NodeState::Absent {
+            return if node.absence == Some(absence) {
+                Ok(())
+            } else {
+                Err(Error::Binding)
+            };
+        }
+        if node.participant.reservation != absence.reservation
+            || node.participant.data != absence.data
+            || absence.process_absence == [0; 32]
+            || absence.data_closed.is_none_or(|value| value == [0; 32])
+            || absence.reservation_release == [0; 32]
+            || remote.memory.generation != absence.fence.generation
+        {
+            return Err(Error::Binding);
+        }
+        // Exact active/uncertain leases must be returned, not a new session's
+        // resources. If either call fails, do not acknowledge journal absence.
+        control.confirmed_stopped(remote.data)?;
+        control.confirmed_memory_released(remote.memory, absence.reservation_release)?;
+        self.journal
+            .event(Event::Absent(absence), control.now())
             .map_err(Error::Journal)
     }
 }
