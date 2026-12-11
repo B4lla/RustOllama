@@ -71,7 +71,7 @@ fn checked_file(path: &Path) -> Result<(), Error> {
         Err(_) => Err(Error::Io),
     }
 }
-fn private_options()->OpenOptions{
+pub(super) fn private_options()->OpenOptions{
     let mut options=OpenOptions::new();
     #[cfg(unix)]{
         use std::os::unix::fs::OpenOptionsExt;
@@ -86,7 +86,7 @@ fn private_options()->OpenOptions{
     }
     options
 }
-fn checked_open(file:&File,path:&Path)->Result<(),Error>{
+pub(super) fn checked_open(file:&File,path:&Path)->Result<(),Error>{
     let opened=file.metadata().map_err(|_|Error::Io)?;
     let named=fs::symlink_metadata(path).map_err(|_|Error::Path)?;
     regular(&opened)?;regular(&named)?;
@@ -157,13 +157,13 @@ impl Journal {
         journal.check_root()?;
         Ok(journal)
     }
-    fn check_root(&self) -> Result<(), Error> {
+    pub(super) fn check_root(&self) -> Result<(), Error> {
         checked_root(&self.root_handle,&self.root)?;
         checked_open(&self._lock,&self.lock_path)?;
         checked_file(&self.marker)?;
         checked_file(&self.lifecycle)
     }
-    fn sync_parent(&self) -> Result<(), Error> {
+    pub(super) fn sync_parent(&self) -> Result<(), Error> {
         #[cfg(unix)]
         { self.root_handle.sync_all().map_err(|_| Error::Io) }
         #[cfg(not(unix))]

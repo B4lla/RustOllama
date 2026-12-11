@@ -4,12 +4,12 @@
 //! No login, deletion of native files, or authorization from saved metadata.
 use super::{Profile,Profiles,Prepared,Error as NativeError,MAX_PROFILES,overlap,within,path_shape,canonical};
 use super::super::{EpochId,authorization::{self,Authority,Pin},config_review,
-    dispatch::{self,NativeDispatcher},host::Platform,journal::Journal};
+    dispatch::{self,NativeDispatcher},host::Platform,journal::{self,Journal}};
 use ai_domain::OwnerId;
 use crate::{AccountId,AccountKey,ProviderId,Scope};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
-use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}};
+use std::{fs::{self,File},io::{self,Read,Write},path::{Path,PathBuf}};
 
 const NAME:&str="claude-profiles-v1.json";
 const STAGING:&str="claude-profiles-v1.pending";
@@ -80,14 +80,41 @@ fn checked_file(root:&Path,path:&Path)->Result<bool,Error>{
     }
     Ok(true)
 }
-fn read_catalog(root:&Path)->Result<Option<Vec<u8>>,Error>{
-    let path=root.join(NAME);
-    if !checked_file(root,&path)?{return Ok(None);}
+fn verify_open(root:&Path,path:&Path,file:&File)->Result<(),Error>{
+    if !checked_file(root,path)?{return Err(Error::Uncertain);}
+    journal::checked_open(file,path).map_err(|_|Error::Uncertain)?;
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        let m=file.metadata().map_err(|_|Error::Io)?;
+        let parent=fs::metadata(root).map_err(|_|Error::Io)?;
+        if m.mode()&0o077!=0||m.nlink()!=1||m.uid()!=parent.uid(){return Err(Error::Path);}
+    }
+    Ok(())
+}
+/// Bounded read through the actual opened handle. Recheck permissions and
+/// identity before and after reading, using the journal's platform options.
+fn read_bounded(root:&Path,path:&Path)->Result<Option<Vec<u8>>,Error>{
+    root_check(root)?;
+    if !checked_file(root,path)?{return Ok(None);}
+    let mut file=journal::private_options().read(true).open(path).map_err(|_|Error::Io)?;
+    verify_open(root,path,&file)?;
+    let before=file.metadata().map_err(|_|Error::Io)?;
     let mut raw=Vec::new();
-    File::open(&path).map_err(|_|Error::Io)?.take((MAX_BYTES+1) as u64)
-        .read_to_end(&mut raw).map_err(|_|Error::Io)?;
-    if raw.is_empty()||raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
+    (&mut file).take((MAX_BYTES+1) as u64).read_to_end(&mut raw).map_err(|_|Error::Io)?;
+    let after=file.metadata().map_err(|_|Error::Io)?;
+    verify_open(root,path,&file)?;
+    root_check(root)?;
+    if raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
+    if before.len()!=after.len()||after.len()!=raw.len() as u64||
+        before.modified().map_err(|_|Error::Io)?!=after.modified().map_err(|_|Error::Io)?{
+        return Err(Error::Uncertain);
+    }
     Ok(Some(raw))
+}
+fn read_catalog(root:&Path)->Result<Option<Vec<u8>>,Error>{
+    let raw=read_bounded(root,&root.join(NAME))?;
+    if raw.as_ref().is_some_and(|b|b.is_empty()){return Err(Error::Corrupt);}
+    Ok(raw)
 }
 fn fingerprint(raw:&[u8])->[u8;32]{Sha256::digest(raw).into()}
 fn available(journal:&Journal)->Result<(),Error>{
@@ -118,13 +145,7 @@ fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Decoded,E
 /// Read only bounded interrupted metadata, never credential/config files.
 /// Empty/invalid JSON staging is allowed for discard, never promotion.
 fn read_staging(root:&Path)->Result<Vec<u8>,Error>{
-    let path=root.join(STAGING);
-    if !checked_file(root,&path)?{return Err(Error::Missing);}
-    let mut raw=Vec::new();
-    File::open(path).map_err(|_|Error::Io)?.take((MAX_BYTES+1) as u64)
-        .read_to_end(&mut raw).map_err(|_|Error::Io)?;
-    if raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
-    Ok(raw)
+    read_bounded(root,&root.join(STAGING))?.ok_or(Error::Missing)
 }
 /// Private metadata digests only. Confirmation binds both the committed
 /// snapshot (including absence) and exact staged bytes, not a path or action
@@ -140,6 +161,7 @@ fn review_discard(journal:&Journal,owner:&OwnerId)->Result<DiscardReview,Error>{
     let committed=read_catalog(root)?;
     let profiles=decode_catalog(root,owner,committed.as_deref())?;
     let staging=read_staging(root)?;
+    journal.check_root().map_err(|_|Error::Uncertain)?;
     let mut hash=Sha256::new();
     hash.update(b"rustollama-claude-discard-staging-v1");
     hash.update((owner.as_str().len() as u64).to_le_bytes());hash.update(owner.as_str().as_bytes());
@@ -167,9 +189,16 @@ impl StagingRecovery{
         if confirmation!=self.review.token{return Err(Error::Identity);}
         if review_discard(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
         let root=self.journal.root();
+        let committed=read_catalog(root)?.as_deref().map(fingerprint);
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        if review_discard(&self.journal,&self.owner)?!=self.review{return Err(Error::Uncertain);}
         fs::remove_file(root.join(STAGING)).map_err(|_|Error::Uncertain)?;
-        #[cfg(unix)]
-        File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Uncertain)?;
+        self.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
+        if checked_file(root,&root.join(STAGING))?||
+            read_catalog(root)?.as_deref().map(fingerprint)!=committed{
+            return Err(Error::Uncertain);
+        }
         Catalog::open(self.journal,self.owner)
     }
 }
@@ -190,6 +219,7 @@ impl Catalog{
         let raw=read_catalog(root)?;
         let Decoded{profiles,retired_homes}=decode_catalog(root,&owner,raw.as_deref())?;
         let committed=raw.as_deref().map(fingerprint);
+        journal.check_root().map_err(|_|Error::Uncertain)?;
         Ok(Self{journal,owner,profiles,retired_homes,committed,fault:false})
     }
     fn ready(&self)->Result<(),Error>{
@@ -198,6 +228,7 @@ impl Catalog{
         root_check(self.journal.root())?;
         if checked_file(self.journal.root(),&self.journal.root().join(STAGING))?{return Err(Error::Uncertain);}
         if read_catalog(self.journal.root())?.as_deref().map(fingerprint)!=self.committed{return Err(Error::Uncertain);}
+        self.journal.check_root().map_err(|_|Error::Uncertain)?;
         Ok(())
     }
     fn identity(&self,key:&AccountKey)->Result<(),Error>{
@@ -244,20 +275,27 @@ impl Catalog{
         let result=(||{
             let root=self.journal.root();let path=root.join(NAME);let staged=root.join(STAGING);
             checked_file(root,&path)?;
-            let mut opts=OpenOptions::new();opts.write(true).create_new(true);
-            #[cfg(unix)]{
-                use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);
-            }
-            let mut file=opts.open(&staged).map_err(|_|Error::Io)?;
+            let mut file=journal::private_options().write(true).create_new(true)
+                .open(&staged).map_err(|_|Error::Io)?;
+            verify_open(root,&staged,&file)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
             file.write_all(&raw).and_then(|()|file.sync_all()).map_err(|_|Error::Io)?;
+            verify_open(root,&staged,&file)?;
             drop(file);
-            root_check(root)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
             if read_catalog(root)?.as_deref().map(fingerprint)!=self.committed{return Err(Error::Uncertain);}
-            if !checked_file(root,&staged)?{return Err(Error::Uncertain);}
+            // Verify exact candidate before rename; do not promote a
+            // replaced staging file or silently adopt foreign content.
+            if read_staging(root)?!=raw{return Err(Error::Uncertain);}
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
             fs::rename(&staged,&path).map_err(|_|Error::Io)?;
-            #[cfg(unix)]
-            File::open(root).and_then(|f|f.sync_all()).map_err(|_|Error::Io)?;
-            // Windows directory durability and ACL validation are external.
+            self.journal.sync_parent().map_err(|_|Error::Uncertain)?;
+            self.journal.check_root().map_err(|_|Error::Uncertain)?;
+            if checked_file(root,&staged)?||read_catalog(root)?.as_deref()!=Some(raw.as_slice()){
+                return Err(Error::Uncertain);
+            }
+            // Windows rename still requires releasing no-delete handles;
+            // this is cooperative fencing, not an atomic hostile-user CAS.
             Ok(())
         })();
         if let Err(e)=result{self.fault=true;return Err(e);}

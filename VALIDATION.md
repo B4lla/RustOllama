@@ -174,3 +174,5 @@ F14 bounded VT editing and cursor modes implemented; no tests/build executed by 
 F14 retained Windows IPC peer process and local terminal route implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/windows-retained-peer.md.
 
 F14 journal handle fencing and native path checks implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/journal-handle-fence.md.
+
+F14 profile metadata publication fencing implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/catalog-publication-fence.md.
