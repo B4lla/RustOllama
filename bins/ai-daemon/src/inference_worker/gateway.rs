@@ -185,6 +185,9 @@ pub fn start(
     prompt: String,
 ) -> Result<GatewayRun, Error> {
     let catalog = std::path::absolute(catalog).map_err(|error| journal(error.into()))?;
+    if dispatch.candidate.configuration != super::configuration() {
+        return Err(WorkerError::Identity.into());
+    }
     let r = &dispatch.reservation;
     if handle.instance != gateway.instance()
         || handle.task != r.task

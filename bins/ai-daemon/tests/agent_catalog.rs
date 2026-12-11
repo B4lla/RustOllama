@@ -4701,3 +4701,163 @@ async fn owner_cli_parent_receives_only_the_approved_child_artifact() -> TestRes
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires Linux bridge with proposal-v1 and synthetic GGUF; see F15 ADR"]
+async fn owner_cli_principal_proposes_and_only_exact_approval_dispatches() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&executable)?));
+    for action in ["delegate", "accept", "stale", "model-stops"] {
+        let lab = ModelProfileFixture::new()?;
+        let imported = lab.import(&gguf)?;
+        good(lab.select("chat", "1", &imported.manifest_sha256)?)?;
+        let mut add = lab
+            .command("chat")
+            .args(["create", "2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        add.stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?
+            .write_all(EDIT.replace("reader", "main").as_bytes())?;
+        good(add.wait_with_output()?)?;
+        let main_model = if action == "model-stops" {
+            // Derive a second synthetic fixture by moving the only positive
+            // output row from token a to b. Strictly pin the source format.
+            let mut bytes = fs::read(&gguf)?;
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&bytes)),
+                "f554b2076a04eb9c008d484d6302cc0595ba2cadb59d81eea83fd3e8f65a1571"
+            );
+            let (a, b) = bytes[0xc980..0xca80].split_at_mut(128);
+            a.swap_with_slice(b);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&bytes)),
+                "a371d15ede37b5ceed66f8402566682fd27ba0239256fd885cae277794ec4b49"
+            );
+            let fixture = lab.instance.path().join("f15-synthetic-stop.gguf");
+            fs::write(&fixture, bytes)?;
+            lab.import(&fixture)?.manifest_sha256
+        } else {
+            imported.manifest_sha256.clone()
+        };
+        good(
+            lab.command("chat")
+                .args(["select-model", "3", "main"])
+                .arg(lab.store.path())
+                .arg(main_model)
+                .output()?,
+        )?;
+        let mut c = lab.command("chat");
+        c.args(["run-local-delegate", "4", "main", "reader"])
+            .arg(lab.store.path())
+            .arg(&executable)
+            .args([&hash, "256", "8", "--confirm-isolated-cpu"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = tokio::process::Command::from(c)
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = process
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        let mut output = BufReader::new(
+            process
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing stdout"))?,
+        );
+        input.write_all(b"summarize\nhello\n").await?;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(8), output.read_line(&mut line)).await??;
+        let proposal: Value = serde_json::from_str(&line)?;
+        if action == "model-stops" {
+            assert_eq!(proposal["status"], "incomplete");
+            assert_eq!(proposal["tasks"][0]["status"], "no_delegation");
+            assert_eq!(proposal["tasks"][1]["reason"], "not_authorized");
+            drop(input);
+            good(process.wait_with_output().await?)?;
+            let journal: Value = serde_json::from_slice(&fs::read(
+                lab.catalog.path().join("dispatch-intents.v1.json"),
+            )?)?;
+            assert_eq!(journal["entries"].as_array().map(Vec::len), Some(1));
+            continue;
+        }
+        assert_eq!(proposal["status"], "awaiting_delegation");
+        assert_eq!(proposal["task"], "local-proposal");
+        assert_eq!(proposal["proposal"]["agent"], "reader");
+        assert_eq!(proposal["proposal"]["task"], "hello");
+        let exact = br#"{"allowed_subagent":"reader","allowed_task":"hello","decision":"a = delegate this exact task, b = do not delegate","goal":"summarize","version":1}"#;
+        assert_eq!(
+            proposal["proposal"]["proposal_sha256"],
+            format!("{:x}", Sha256::digest(exact))
+        );
+        let file = lab.catalog.path().join("dispatch-intents.v1.json");
+        let before: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(before["entries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(before["entries"][0]["task"], "local-proposal");
+        let nonce = proposal["review"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing nonce"))?;
+        let command = if action == "stale" {
+            format!("delegate {}\n", "0".repeat(64))
+        } else {
+            format!("{action} {nonce}\n")
+        };
+        input.write_all(command.as_bytes()).await?;
+        if action == "delegate" {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(8), output.read_line(&mut line)).await??;
+            let child: Value = serde_json::from_str(&line)?;
+            assert_eq!(child["task"], "local-delegated");
+            assert_eq!(child["generation"]["text"], "aaa");
+            let during: Value = serde_json::from_slice(&fs::read(&file)?)?;
+            assert_eq!(during["entries"].as_array().map(Vec::len), Some(2));
+            assert_eq!(during["closed"][0]["tasks"][0]["outcome"], "accepted");
+            assert_eq!(during["closed"][0]["tasks"][0]["agent"], "main");
+            let review = child["review"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing child nonce"))?;
+            assert_ne!(review, nonce);
+            input
+                .write_all(format!("export {review}\n").as_bytes())
+                .await?;
+        }
+        drop(input);
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(8), output.read_to_string(&mut line)).await??;
+        good(process.wait_with_output().await?)?;
+        let terminal: Value = serde_json::from_str(&line)?;
+        if action == "delegate" {
+            assert_eq!(terminal["status"], "accepted");
+            assert_eq!(
+                terminal["tasks"][1]["approved_result"]["snapshot_sha256"],
+                format!("{:x}", Sha256::digest(b"hello"))
+            );
+        } else {
+            assert_eq!(terminal["status"], "incomplete");
+            assert_eq!(terminal["tasks"][0]["status"], "rejected");
+            assert_eq!(terminal["tasks"][1]["reason"], "not_authorized");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&file)?)?["entries"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(1)
+            );
+        }
+    }
+    Ok(())
+}

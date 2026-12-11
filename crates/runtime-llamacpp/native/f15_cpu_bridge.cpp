@@ -79,7 +79,8 @@ bool eval(llama_context * ctx, llama_batch_ext * batch,
 } // namespace
 
 int main(int argc, char ** argv) {
-    if (argc != 4 || argv[1][0] != '/') return 2;
+    const bool proposal = argc == 5 && std::string_view(argv[4]) == "--proposal-v1";
+    if ((!proposal && argc != 4) || argv[1][0] != '/') return 2;
     int parent = 0;
     const std::string_view owner(argv[3]);
     const auto pid = std::from_chars(owner.data(), owner.data() + owner.size(), parent);
@@ -139,10 +140,21 @@ int main(int argc, char ** argv) {
     const std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
         llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
     const std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
-        llama_sampler_init_greedy(), llama_sampler_free);
-    if (!batch || !sampler || !eval(ctx.get(), batch.get(), tokens.data(), n, 0)) return 4;
+        proposal ? llama_sampler_chain_init(llama_sampler_chain_default_params())
+                 : llama_sampler_init_greedy(),
+        llama_sampler_free);
+    if (!batch || !sampler) return 4;
+    if (proposal) {
+        auto * grammar = llama_sampler_init_grammar(vocab, "root ::= [ab]", "root");
+        if (!grammar) return 4;
+        llama_sampler_chain_add(sampler.get(), grammar);
+        auto * greedy = llama_sampler_init_greedy();
+        if (!greedy) return 4;
+        llama_sampler_chain_add(sampler.get(), greedy);
+    }
+    if (!eval(ctx.get(), batch.get(), tokens.data(), n, 0)) return 4;
 
-    const int limit = std::min(budget - n, 64);
+    const int limit = proposal ? 1 : std::min(budget - n, 64);
     int generated = 0;
     std::string output;
     for (; generated < limit;) {
@@ -157,7 +169,7 @@ int main(int argc, char ** argv) {
         output.append(piece.data(), static_cast<size_t>(count));
         if (generated < limit && !eval(ctx.get(), batch.get(), &token, 1, n + generated - 1)) return 4;
     }
-    if (output.empty()) return 4;
+    if (output.empty() || (proposal && output != "a" && output != "b")) return 4;
     if (std::fwrite("F15G", 1, 4, stdout) != 4 || !write_word(n) || !write_word(generated)
         || !write_word(static_cast<uint32_t>(output.size()))
         || std::fwrite(output.data(), 1, output.size(), stdout) != output.size()

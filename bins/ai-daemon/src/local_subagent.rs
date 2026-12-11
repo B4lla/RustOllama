@@ -39,6 +39,7 @@ use tokio::{
 const SINGLE: &[&str] = &["local-task"];
 const CHAIN: &[&str] = &["local-task", "local-followup"];
 const PARENT: &[&str] = &["local-task", "local-parent"];
+const DELEGATION: &[&str] = &["local-proposal", "local-delegated"];
 // Budget for one worker + output + review + bounded bookkeeping.
 const STAGE_WINDOW: u64 = 70_000;
 const PROMPT_LIMIT: usize = 4096;
@@ -60,13 +61,14 @@ pub(crate) struct LocalRun {
     tokens: u64,
     context: Option<Approved>,
     chain: bool,
-    parent: Option<(String, u64)>,
+    second: Option<(String, u64)>,
+    delegate: bool,
     control: bool,
 }
 
 impl LocalRun {
     pub(crate) fn parse(args: &[OsString], mode: &OsStr) -> Result<Self, Failure> {
-        let (rev, agent, store, bridge, hash, tokens, confirm, context, parent) = match args {
+        let (rev, agent, store, bridge, hash, tokens, confirm, context, second) = match args {
             [
                 rev,
                 agent,
@@ -78,13 +80,14 @@ impl LocalRun {
                 parent_tokens,
                 confirm,
                 context @ ..,
-            ] if mode == "run-local-parent" => {
+            ] if mode == "run-local-parent" || mode == "run-local-delegate" => {
                 let parent = parse_agent(parent)?.to_owned();
                 let parent_tokens = crate::parse_number(parent_tokens)?;
                 if !(2..=512).contains(&parent_tokens) || parent == parse_agent(agent)? {
-                    return Err(
-                        invalid("expected distinct profiles and 2–512 parent tokens").into(),
-                    );
+                    return Err(invalid(
+                        "expected distinct profiles and 2–512 tokens for the second task",
+                    )
+                    .into());
                 }
                 (
                     rev,
@@ -140,6 +143,13 @@ impl LocalRun {
             [flag, rest @ ..] if flag == "--control-stdin" => (true, rest),
             _ => (false, context),
         };
+        let delegate = mode == "run-local-delegate";
+        if delegate && !context.is_empty() {
+            return Err(invalid(
+                "delegation proposals accept only two explicit prompt lines; no chat context",
+            )
+            .into());
+        }
         Ok(Self {
             revision,
             agent: agent.into(),
@@ -149,7 +159,8 @@ impl LocalRun {
             tokens,
             context: Approved::parse(context)?,
             chain: mode == "run-local-chain",
-            parent,
+            second,
+            delegate,
             control,
         })
     }
@@ -171,7 +182,7 @@ impl LocalRun {
         }
         // Resolve both saved profiles and their own verified assets before
         // either worker starts. No model output can select the recipient.
-        let main_profile = if let Some((id, _)) = &self.parent {
+        let main_profile = if let Some((id, _)) = &self.second {
             let main = saved_profile(catalog, scope, self.revision, id)?;
             let main_host = cpu_route(&main, scope)?;
             Some((main, main_host))
@@ -201,7 +212,9 @@ impl LocalRun {
             None => None,
         };
         let mut stop = StopSignals::register()?;
-        let ids = if self.parent.is_some() {
+        let ids = if self.delegate {
+            DELEGATION
+        } else if self.second.is_some() {
             PARENT
         } else if self.chain {
             CHAIN
@@ -214,16 +227,32 @@ impl LocalRun {
             _ = stop.wait() => return Err(invalid("cancelled before launch").into()),
             line = timeout(INPUT_WAIT, input) => line???,
         };
+        let proposal = if self.delegate {
+            let [goal, task] = prompts.as_slice() else {
+                return Err(invalid("expected explicit goal and allowed subagent task").into());
+            };
+            let (target, _) = self
+                .second
+                .as_ref()
+                .ok_or_else(|| invalid("missing subagent profile"))?;
+            Some(Proposal::new(goal, target, task)?)
+        } else {
+            None
+        };
         let mut steps = Vec::with_capacity(ids.len());
         let mut tasks = Vec::with_capacity(ids.len());
         for ((index, id), prompt) in ids.iter().enumerate().zip(prompts) {
             if prompt.trim().is_empty() || prompt.contains('\0') {
                 return Err(invalid("prompt cannot be empty or contain NUL").into());
             }
-            let is_parent = index == 1 && self.parent.is_some();
-            let prompt = match &selected {
-                Some(selection) if !is_parent => selection.prompt(&prompt)?,
-                _ => prompt,
+            let is_parent = index == 1 && self.second.is_some();
+            let prompt = if let Some(proposal) = proposal.as_ref().filter(|_| index == 0) {
+                proposal.input.clone()
+            } else {
+                match &selected {
+                    Some(selection) if !is_parent => selection.prompt(&prompt)?,
+                    _ => prompt,
+                }
             };
             let mut step = Step {
                 id,
@@ -249,7 +278,7 @@ impl LocalRun {
         // A host check gates this opt-in route. It is not a shared F21
         // reservation, cgroup measurement, or an OOM guarantee.
         check_memory(child_cpu.bytes)?;
-        let (parent_budget, agent_ids) = if let Some((id, tokens)) = &self.parent {
+        let (parent_budget, agent_ids) = if let Some((id, tokens)) = &self.second {
             (*tokens, vec![self.agent.clone(), id.clone()])
         } else {
             (
@@ -288,21 +317,39 @@ impl LocalRun {
         };
         let mut results = Vec::with_capacity(ids.len());
         let mut output_available = true;
-        let mut handoff: Option<Handoff> = None;
+        let mut handoff: Option<ApprovedNext> = None;
         for (index, mut step) in steps.into_iter().enumerate() {
             let cpu = if index == 1 {
-                if let Some((main, budget)) = &self.parent {
+                if let Some((main, budget)) = &self.second {
                     let Some(approved) = handoff.take() else {
-                        results.push(
-                            json!({"task":step.id,"status":"not_started","reason":"not_forwarded"}),
-                        );
+                        let reason = if self.delegate {
+                            "not_authorized"
+                        } else {
+                            "not_forwarded"
+                        };
+                        results
+                            .push(json!({"task":step.id,"status":"not_started","reason":reason}));
                         break;
                     };
-                    let Some(prompt) = approved.prompt(&step.prompt)? else {
-                        results.push(json!({"task":step.id,"status":"not_started","reason":"parent_input_too_large"}));
-                        break;
-                    };
-                    step.prompt = prompt;
+                    match approved {
+                        ApprovedNext::Delegate(digest)
+                            if self.delegate
+                                && proposal.as_ref().is_some_and(|p| {
+                                    p.digest == digest && p.target == *main && p.task == step.prompt
+                                }) => {}
+                        ApprovedNext::Return(approved) if !self.delegate => {
+                            let Some(prompt) = approved.prompt(&step.prompt)? else {
+                                results.push(json!({"task":step.id,"status":"not_started","reason":"parent_input_too_large"}));
+                                break;
+                            };
+                            step.prompt = prompt;
+                        }
+                        _ => {
+                            return Err(
+                                invalid("approval did not match the fixed local task").into()
+                            );
+                        }
+                    }
                     let main_task = step.freeze(main, *budget, index, vec![ids[0].into()]);
                     run.coord
                         .submit_batch(scope, &parent, vec![main_task])
@@ -347,6 +394,7 @@ impl LocalRun {
                 snapshot: step.snapshot,
                 weights: cpu.weights,
                 runtime: self.bridge_digest,
+                proposal: index == 0 && self.delegate,
             };
             let dispatch = launch.admit(
                 &mut run.coord,
@@ -404,13 +452,21 @@ impl LocalRun {
                 .settle(
                     &step,
                     outcome,
-                    index == 0 && self.parent.is_some(),
+                    if index != 0 {
+                        ReviewTarget::Ordinary
+                    } else if let Some(proposal) = &proposal {
+                        ReviewTarget::Proposal(proposal)
+                    } else if self.second.is_some() {
+                        ReviewTarget::Return
+                    } else {
+                        ReviewTarget::Ordinary
+                    },
                     &mut reviews,
                     &mut stop,
                 )
                 .await?;
             output_available &= visible;
-            if self.chain || self.control || self.parent.is_some() {
+            if self.chain || self.control || self.second.is_some() {
                 // Capture physical release + terminal state before a later
                 // dispatch is even considered. A journal error fails closed.
                 let receipt = run
@@ -434,7 +490,7 @@ impl LocalRun {
                 io::Error::other("local output unavailable; terminal history persisted").into(),
             );
         }
-        let terminal = if self.chain || self.parent.is_some() {
+        let terminal = if self.chain || self.second.is_some() {
             let accepted = results.iter().all(|result| result["status"] == "accepted");
             json!({"status":if accepted {"accepted"} else {"incomplete"},"run":key,"tasks":results})
         } else {
@@ -546,6 +602,46 @@ fn parse_agent(value: &OsStr) -> Result<&str, Failure> {
         .ok_or_else(|| invalid("invalid local profile identifier"))?)
 }
 
+#[derive(Clone, Copy)]
+enum ReviewTarget<'a> {
+    Ordinary,
+    Return,
+    Proposal(&'a Proposal),
+}
+
+enum ApprovedNext {
+    Return(Handoff),
+    Delegate(o::Digest),
+}
+
+/// Fixed operator-provided candidate and bounded principal input. The
+/// principal chooses a route, not a command, address, tool or new payload.
+struct Proposal {
+    target: String,
+    task: String,
+    input: String,
+    digest: o::Digest,
+}
+
+impl Proposal {
+    fn new(goal: &str, target: &str, task: &str) -> Result<Self, Failure> {
+        let input = serde_json::to_string(&json!({
+            "version":1,"goal":goal,"allowed_subagent":target,"allowed_task":task,
+            "decision":"a = delegate this exact task, b = do not delegate",
+        }))?;
+        if input.len() > PROMPT_LIMIT {
+            return Err(invalid("principal proposal exceeds 4096 encoded bytes").into());
+        }
+        let digest = Sha256::digest(input.as_bytes()).into();
+        Ok(Self {
+            target: target.into(),
+            task: task.into(),
+            input,
+            digest,
+        })
+    }
+}
+
 struct ActiveRun<'a> {
     scope: &'a Scope,
     parent: &'a RunId,
@@ -564,10 +660,10 @@ impl ActiveRun<'_> {
         &mut self,
         step: &Step,
         outcome: Outcome,
-        allow_return: bool,
+        target: ReviewTarget<'_>,
         reviews: &mut Reviews,
         stop: &mut StopSignals,
-    ) -> Result<(serde_json::Value, bool, Option<Handoff>), Failure> {
+    ) -> Result<(serde_json::Value, bool, Option<ApprovedNext>), Failure> {
         let task = step.id;
         let snapshot = step.snapshot;
         let challenge = &step.challenge;
@@ -584,13 +680,20 @@ impl ActiveRun<'_> {
             .result
             .evidence
             .clone();
+        let no_delegation = matches!(target, ReviewTarget::Proposal(_)) && generation.text != "a";
         let mut visible = json!({"status":"awaiting_review", "task":task, "generation":generation, "review":challenge});
-        if allow_return {
-            visible["return_to_parent_allowed"] = json!(true);
+        match target {
+            ReviewTarget::Return => visible["return_to_parent_allowed"] = json!(true),
+            ReviewTarget::Proposal(proposal) => {
+                visible = json!({"status":"awaiting_delegation","task":task,"review":challenge,
+                    "proposal":{"version":1,"agent":proposal.target,"task":proposal.task,
+                        "proposal_sha256":hex(&proposal.digest)}});
+            }
+            ReviewTarget::Ordinary => {}
         }
-        let output = output_line(visible).await.is_ok();
-        let review = if output {
-            reviews.get(challenge, stop, allow_return).await
+        let output = no_delegation || output_line(visible).await.is_ok();
+        let review = if output && !no_delegation {
+            reviews.get(challenge, stop, target).await
         } else {
             ReviewChoice::Reject
         };
@@ -618,7 +721,7 @@ impl ActiveRun<'_> {
                 true,
             )
             .map_err(debug)?;
-        let mut terminal = json!({"status":if accepted { "accepted" } else { "rejected" }});
+        let mut terminal = json!({"status":if no_delegation { "no_delegation" } else if accepted { "accepted" } else { "rejected" }});
         let mut approved = None;
         if matches!(review, ReviewChoice::Export | ReviewChoice::Return) {
             let result = self
@@ -629,11 +732,19 @@ impl ActiveRun<'_> {
             if review == ReviewChoice::Export {
                 terminal["approved_result"] = receipt;
             } else {
-                approved = Some(Handoff {
+                approved = Some(ApprovedNext::Return(Handoff {
                     digest,
                     text: generation.text,
-                });
+                }));
             }
+        }
+        if let (ReviewChoice::Delegate, ReviewTarget::Proposal(proposal)) = (review, target) {
+            if snapshot != proposal.digest {
+                return Err(
+                    invalid("proposal was not bound to the exact principal snapshot").into(),
+                );
+            }
+            approved = Some(ApprovedNext::Delegate(proposal.digest));
         }
         Ok((terminal, output, approved))
     }
@@ -645,6 +756,7 @@ enum ReviewChoice {
     Accept,
     Export,
     Return,
+    Delegate,
 }
 
 /// Export the exact accepted review artifact, to this local caller only.
@@ -684,6 +796,7 @@ struct Launch {
     snapshot: o::Digest,
     weights: o::Digest,
     runtime: o::Digest,
+    proposal: bool,
 }
 
 impl Launch {
@@ -699,7 +812,11 @@ impl Launch {
         let policy = Sha256::digest(b"f15/manual-isolated-linux-cpu/v1").into();
         let quality =
             Sha256::digest(b"f15/operator-selected-single-model/no-quality-claim/v1").into();
-        let config = worker::configuration();
+        let config = if self.proposal {
+            worker::proposal_configuration()
+        } else {
+            worker::configuration()
+        };
         let candidate = o::Candidate {
             id: NODE,
             node: NODE,
@@ -865,7 +982,7 @@ impl Reviews {
         &mut self,
         challenge: &str,
         stop: &mut StopSignals,
-        allow_return: bool,
+        target: ReviewTarget<'_>,
     ) -> ReviewChoice {
         let interactive = self.request.is_some();
         if self
@@ -878,7 +995,7 @@ impl Reviews {
         tokio::select! {
             biased;
             _ = stop.wait() => ReviewChoice::Reject,
-            choice = timeout(REVIEW_WAIT, self.read_review(challenge, interactive, allow_return)) =>
+            choice = timeout(REVIEW_WAIT, self.read_review(challenge, interactive, target)) =>
                 choice.unwrap_or(ReviewChoice::Reject),
         }
     }
@@ -887,20 +1004,30 @@ impl Reviews {
         &mut self,
         challenge: &str,
         interactive: bool,
-        allow_return: bool,
+        target: ReviewTarget<'_>,
     ) -> ReviewChoice {
         let accept = format!("accept {challenge}");
         let export = format!("export {challenge}");
         let reject = format!("reject {challenge}");
         let handoff = format!("return {challenge}");
+        let delegate = format!("delegate {challenge}");
         while let Some(Ok(line)) = self.reply.recv().await {
+            if matches!(target, ReviewTarget::Proposal(_)) {
+                if line == delegate {
+                    return ReviewChoice::Delegate;
+                }
+                if interactive || line == reject {
+                    return ReviewChoice::Reject;
+                }
+                continue;
+            }
             if line == accept {
                 return ReviewChoice::Accept;
             }
             if line == export {
                 return ReviewChoice::Export;
             }
-            if allow_return && line == handoff {
+            if matches!(target, ReviewTarget::Return) && line == handoff {
                 return ReviewChoice::Return;
             }
             if interactive || line == reject {

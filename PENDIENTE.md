@@ -48,6 +48,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: seleccionar la instalación Linux CPU por perfil desde la CLI, comprobar el pin al despachar y conservar el número de plaza del diario. [Uso y límites](docs/adr/f15-local-node-selection.md).
 - [x] PR-12, F15: cancelar la tarea activa exacta desde el canal privado de la CLI, impedir una clave antigua o ajena y confirmar solo tras salida y recibo. [Uso y límites](docs/adr/f15-local-targeted-cancellation.md).
 - [x] PR-12, F15: entregar al perfil principal de CLI el resultado exacto del subagente tras revisión y autorización separada, sin compartir el historial. [Uso y límites](docs/adr/f15-local-parent-result.md).
+- [x] PR-12, F15: el perfil principal local propone una tarea candidata explícita o decide no delegar. La CLI requiere aprobación exacta y recibo antes del despacho. [Uso y límites](docs/adr/f15-local-principal-proposal.md).
 - [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 

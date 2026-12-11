@@ -117,6 +117,12 @@ pub fn configuration() -> Digest {
     Sha256::digest(b"rustollama/f15/llama-pipe/v3/cpu/ctx512/threads1/greedy/no-tools").into()
 }
 
+/// Distinct pinned policy for one bounded model decision; no tools.
+pub fn proposal_configuration() -> Digest {
+    Sha256::digest(b"rustollama/f15/llama-pipe/v3/cpu/ctx512/threads1/proposal-ab-v1/no-tools")
+        .into()
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Generation {
     pub text: String,
@@ -159,7 +165,7 @@ fn prepare(
         || c.backend != Backend::Cpu
         || c.runtime_digest != files.executable_digest
         || c.model_digest != files.model_digest
-        || c.configuration != configuration()
+        || (c.configuration != configuration() && c.configuration != proposal_configuration())
         || c.isolated_write
         || !c.tools.is_empty()
     {
@@ -215,12 +221,17 @@ fn spawn(
     if Instant::now() >= deadline {
         return Err(HostError::Clock.into());
     }
-    let child = Command::new(&files.executable)
+    let mut command = Command::new(&files.executable);
+    command
         .env_clear()
         .current_dir("/")
         .arg(&files.model)
         .arg(budget.min(CONTEXT).to_string())
-        .arg(std::process::id().to_string())
+        .arg(std::process::id().to_string());
+    if dispatch.candidate.configuration == proposal_configuration() {
+        command.arg("--proposal-v1");
+    }
+    let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -272,7 +283,12 @@ impl Running {
                 _ = &mut cancel => Outcome::Cancelled,
                 _ = sleep_until(self.deadline.into()) => Outcome::TimedOut,
                 value = generate(&mut self.child, self.prompt.as_bytes(), self.budget, &self.progress) =>
-                    value.map_or(Outcome::Failed, Outcome::AwaitingReview),
+                    match value {
+                        Ok(generation) if self.dispatch.candidate.configuration != proposal_configuration()
+                            || (generation.completion_tokens == 1 && matches!(generation.text.as_str(), "a" | "b")) =>
+                            Outcome::AwaitingReview(generation),
+                        _ => Outcome::Failed,
+                    },
             }
         };
         // Never settle based on the response alone. Only reap the exact child.

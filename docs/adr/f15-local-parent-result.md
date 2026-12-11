@@ -12,8 +12,9 @@ Cuando el subagente sale, la CLI muestra la vista de revisión. Solo
 `return <review>` para ese resultado lo autoriza hacia el perfil principal.
 `accept` acepta sin transferir. `export` entrega al llamador local sin
 transferir al perfil principal. Rechazar, cerrar la entrada o usar una clave
-incorrecta tampoco inicia el segundo perfil. El agente principal no elige al
-subagente ni puede autorizar la transferencia por sí mismo.
+incorrecta tampoco inicia el segundo perfil. En este modo el agente principal no elige al subagente ni puede autorizar la
+transferencia por sí mismo. Para [una propuesta iniciada por el principal](f15-local-principal-proposal.md),
+se usa una orden separada.
 
 El supervisor verifica que el artefacto corresponde exactamente al resultado
 aceptado, guarda el recibo durable de la primera tarea y crea una segunda

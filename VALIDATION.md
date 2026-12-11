@@ -1,5 +1,19 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: propuesta de delegación iniciada por el principal
+
+Linux, Rust 1.85.1: 92 pruebas enfocadas (55 de núcleo, 36 de daemon y
+una del encuadre del principal) y 18 de integración optativas. Con llama.cpp
+y el bridge recompilado se verificó la propuesta de un solo token, el
+recibo durable antes del segundo worker y el prompt exacto de la tarea
+aprobada. Una confirmación ordinaria o antigua no despachó. Una variante
+sintética con salida `b` decidió no delegar y no creó una segunda intención.
+C++17 con avisos como error, build offline con lockfile, formato y Clippy
+estricto de los targets modificados correctos. No valida propuestas libres,
+calidad del modelo, UI, Windows, concurrencia ni nodos remotos.
+[Comandos](docs/adr/f15-local-principal-proposal.md).
+
+
 ## PR-12 F15: recepción revisada en el perfil principal local
 
 Linux, Rust 1.85.1: 92 pruebas enfocadas (55 de núcleo, 36 del daemon
