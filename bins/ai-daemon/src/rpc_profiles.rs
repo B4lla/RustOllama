@@ -209,6 +209,12 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
         let id = run_id(&entry.file_name())?;
         let component = format!("{}-{}", id.incarnation, id.job);
         let path = private_subdir(&folder, &component, false)?;
+        if rpc_store::inspect_release(&path, id)
+            .map_err(|_| invalid())?
+            .is_some()
+        {
+            continue;
+        }
         let (revision, view) = match rpc_journal::inspect(&path) {
             Ok(value) => value,
             Err(rpc_journal::Error::Missing) => {
@@ -224,7 +230,9 @@ fn recovery_queue(root: &Path) -> io::Result<RecoveryQueue> {
                 continue;
             }
             Err(_) => {
-                return Err(io::Error::other("RPC recovery inventory unavailable or busy"));
+                return Err(io::Error::other(
+                    "RPC recovery inventory unavailable or busy",
+                ));
             }
         };
         if view.id != id {

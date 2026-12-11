@@ -381,7 +381,10 @@ fn incomplete_reservation_is_visible_and_never_reported_as_released() -> io::Res
             .collect(),
     };
     let marker = path.join("reservation-intent.json");
-    fs::write(&marker, serde_json::to_vec(&intent).map_err(io::Error::other)?)?;
+    fs::write(
+        &marker,
+        serde_json::to_vec(&intent).map_err(io::Error::other)?,
+    )?;
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
     let queue = || command(root, &["lab-rpc-recovery-queue"]).output();
     let result = queue()?;

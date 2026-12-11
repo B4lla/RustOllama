@@ -121,3 +121,13 @@ es el conjunto solicitado, no una medición de reservas adquiridas.
 `lab-rpc-reservation-intent <dir> <incarnation> <job>` expone el manifiesto
 para reconciliación externa, siempre read_only y reservation_confirmed=false.
 Si está corrupto o no existe, la inspección falla. No se elimina el marcador.
+
+## Reconciliación de adquisición interrumpida
+
+El host puede cerrar un manifiesto sin journal mediante RunStore::reconcile_pending,
+con evidencia externa positiva de ausencia de reserva, grant y adquisición en vuelo
+para cada asignación exacta. La evidencia se conserva de forma durable, no se
+elimina el manifiesto y no se reutiliza el ID. Una liberación parcial o discordante
+no desbloquea admisión. No se permite sustituir un journal existente por este
+recibo. El daemon sólo inspecciona el resultado; no acepta recibos por CLI.
+La autenticación de la evidencia y fencing de adquisiciones son del host real.

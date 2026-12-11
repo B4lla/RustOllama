@@ -19,6 +19,7 @@ use std::{
 const MAX_RUNS: usize = 256;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
 const MARKER: &str = "reservation-intent.json";
+const RELEASE: &str = "reservation-release.json";
 
 #[derive(Debug)]
 pub enum Error {
@@ -90,9 +91,9 @@ impl ReservationIntent {
                     && nodes.insert(a.node)
                     && !a.pools.is_empty()
                     && a.pools.len() <= crate::rpc_supervisor::MAX_DEVICES
-                    && a.pools.iter().all(|(pool, bytes)| {
-                        *pool != 0 && *bytes != 0 && pools.insert(*pool)
-                    })
+                    && a.pools
+                        .iter()
+                        .all(|(pool, bytes)| *pool != 0 && *bytes != 0 && pools.insert(*pool))
             })
             && pools.len() <= crate::rpc_supervisor::MAX_DEVICES
     }
@@ -140,6 +141,85 @@ pub fn inspect_intent(path: &Path, id: RunId) -> Result<ReservationIntent, Error
     Ok(intent)
 }
 
+/// Positive proof from the external authority that the exact reservation
+/// intent has no remaining resources, grant or in-flight acquisition.
+/// These values are not authenticated by this store. Never accept them from
+/// CLI, IPC or an unverified remote node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleasedAllocation {
+    pub allocation: NodeAllocation,
+    pub reservation_absence: crate::distributed::Digest,
+    pub grant_absence: crate::distributed::Digest,
+    pub acquisition_fenced: crate::distributed::Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReservationRelease {
+    pub version: u16,
+    pub id: RunId,
+    pub review: crate::distributed::Digest,
+    pub released: Vec<ReleasedAllocation>,
+}
+
+impl ReservationRelease {
+    fn valid(&self, intent: &ReservationIntent) -> bool {
+        if self.version != 1
+            || self.id != intent.id
+            || self.review != intent.review
+            || self.released.len() != intent.allocations.len()
+        {
+            return false;
+        }
+        let mut nodes = std::collections::BTreeSet::new();
+        self.released.iter().all(|receipt| {
+            nodes.insert(receipt.allocation.node)
+                && intent.allocations.contains(&receipt.allocation)
+                && receipt.reservation_absence != [0; 32]
+                && receipt.grant_absence != [0; 32]
+                && receipt.acquisition_fenced != [0; 32]
+        })
+    }
+}
+
+/// A journal must never be replaced by a release record. If one exists,
+/// including a corrupted or inaccessible one, only journal recovery applies.
+fn no_journal(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path.join("rpc-journal.json")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(Error::Unresolved),
+    }
+}
+
+pub fn inspect_release(path: &Path, id: RunId) -> Result<Option<ReservationRelease>, Error> {
+    private_dir(path)?;
+    let release = path.join(RELEASE);
+    let meta = match fs::symlink_metadata(&release) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(meta) => meta,
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Invalid);
+    }
+    no_journal(path)?;
+    let intent = inspect_intent(path, id)?;
+    let mut bytes = Vec::new();
+    File::open(release)?
+        .take(MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(Error::Limit);
+    }
+    let record: ReservationRelease = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if !record.valid(&intent) {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(record))
+}
+
 fn scan(runs: &Path) -> Result<usize, Error> {
     let mut count = 0;
     for (index, entry) in fs::read_dir(runs)?.enumerate() {
@@ -152,12 +232,18 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         let id = parse(name.to_str().ok_or(Error::Invalid)?)?;
         let path = entry.path();
         private_dir(&path)?;
+        if inspect_release(&path, id)?.is_some() {
+            continue;
+        }
         let (_, view) = rpc_journal::inspect(&path).map_err(Error::Journal)?;
         if view.id != id {
             return Err(Error::Invalid);
         }
         if view.phase != Phase::Terminal
-            || view.nodes.iter().any(|node| node.state != NodeState::Absent)
+            || view
+                .nodes
+                .iter()
+                .any(|node| node.state != NodeState::Absent)
         {
             return Err(Error::Unresolved);
         }
@@ -246,6 +332,36 @@ impl RunStore {
             path,
             plan: plan.clone(),
         })
+    }
+
+    /// Persist complete external absence evidence for an interrupted
+    /// acquisition. The run ID remains consumed; no marker is deleted.
+    /// Caller must fence all acquisition paths before attesting absence.
+    pub fn reconcile_pending(&mut self, release: &ReservationRelease) -> Result<(), Error> {
+        let path = self.runs.join(component(release.id)?);
+        no_journal(&path)?;
+        let intent = inspect_intent(&path, release.id)?;
+        if !release.valid(&intent) {
+            return Err(Error::Invalid);
+        }
+        if let Some(existing) = inspect_release(&path, release.id)? {
+            return if existing == *release {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            };
+        }
+        let bytes = serde_json::to_vec(release).map_err(|_| Error::Invalid)?;
+        if bytes.len() > MAX_MARKER_BYTES {
+            return Err(Error::Limit);
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&path)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(path.join(RELEASE))
+            .map_err(|error| error.error)?;
+        File::open(&path)?.sync_all()?;
+        Ok(())
     }
 
     /// Existing journals may only be recovered for stop/reconciliation.
