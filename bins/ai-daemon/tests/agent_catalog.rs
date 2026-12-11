@@ -214,6 +214,16 @@ fn queued(
     epoch: u8,
     token_budget: u64,
 ) -> Result<ai_agent_core::delegation::orchestration::Coordinator, Box<dyn Error>> {
+    queued_snapshot(epoch, token_budget, [1; 32], 100, "fixture")
+}
+
+fn queued_snapshot(
+    epoch: u8,
+    token_budget: u64,
+    snapshot: [u8; 32],
+    ttl: u64,
+    model: &str,
+) -> Result<ai_agent_core::delegation::orchestration::Coordinator, Box<dyn Error>> {
     use ai_agent_core::delegation::{
         Access, Agent, Delegation, Limits, Model, Role, Task, orchestration::Coordinator,
     };
@@ -229,7 +239,7 @@ fn queued(
             tasks: 4,
             parallel: 2,
             tokens: 100,
-            deadline_ms: 100,
+            deadline_ms: ttl,
             result_bytes: 256,
         },
         BTreeSet::new(),
@@ -238,7 +248,7 @@ fn queued(
             id: "reader".into(),
             role: Role::Reviewer,
             model: Model::Local {
-                model: "fixture".into(),
+                model: model.into(),
             },
             tools: BTreeSet::new(),
             access: Access::ReadOnly,
@@ -256,12 +266,12 @@ fn queued(
                 agent: "reader".into(),
                 goal: "private task text".into(),
                 acceptance: "private criteria".into(),
-                snapshot: [1; 32],
+                snapshot,
                 dependencies: Vec::new(),
                 tools: BTreeSet::new(),
                 access: Access::ReadOnly,
                 tokens: token_budget,
-                deadline_ms: 90,
+                deadline_ms: ttl - 10,
             }],
         )
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -363,25 +373,59 @@ fn launched_intent(
     ),
     Box<dyn Error>,
 > {
+    launched_for(epoch, fence, [1; 32], 100, false)
+}
+
+fn launched_for(
+    epoch: u8,
+    fence: u8,
+    snapshot: [u8; 32],
+    ttl: u64,
+    local: bool,
+) -> Result<
+    (
+        ai_agent_core::delegation::orchestration::Coordinator,
+        ai_agent_core::delegation::orchestration::Dispatch,
+    ),
+    Box<dyn Error>,
+> {
     use ai_agent_core::delegation::{Model, orchestration as o};
     use ai_domain::{EvidenceId, RunId};
     use std::collections::BTreeSet;
 
     let scope = host_scope()?;
     let parent = RunId::parse("review-run")?;
-    let mut coordinator = queued(epoch, 10)?;
+    let model = if local {
+        ai_daemon::delegation_worker::PROFILE_MODEL
+    } else {
+        "fixture"
+    };
+    let mut coordinator = queued_snapshot(epoch, 10, snapshot, ttl, model)?;
     let candidate = o::Candidate {
         id: 1,
         node: 7,
         node_epoch: [5; 32],
-        worker: "case-worker".into(),
-        location: o::Location::Remote,
+        worker: if local {
+            ai_daemon::delegation_worker::WORKER
+        } else {
+            "case-worker"
+        }
+        .into(),
+        location: if local {
+            o::Location::LocalSecondary
+        } else {
+            o::Location::Remote
+        },
         backend: o::Backend::Cpu,
         model: Model::Local {
-            model: "fixture".into(),
+            model: model.into(),
         },
         model_digest: [6; 32],
-        runtime_digest: [7; 32],
+        runtime_digest: if local {
+            ai_daemon::delegation_worker::profile_digest()
+        } else {
+            [7; 32]
+        },
         configuration: [8; 32],
         policy_revision: [3; 32],
         quality_policy: [4; 32],
@@ -389,7 +433,7 @@ fn launched_intent(
         observed_ms: 0,
         context_tokens: 32,
         quality_accepted: true,
-        snapshot: [1; 32],
+        snapshot,
         snapshot_available: true,
         tools: BTreeSet::new(),
         isolated_write: false,
@@ -412,7 +456,7 @@ fn launched_intent(
         scope: scope.clone(),
         parent: parent.clone(),
         task: "task".into(),
-        snapshot: [1; 32],
+        snapshot,
         candidate: candidate.id,
         candidate_evidence: candidate.evidence.clone(),
         node: candidate.node,
@@ -425,12 +469,12 @@ fn launched_intent(
         configuration: candidate.configuration,
         policy_revision: candidate.policy_revision,
         fence: [fence; 32],
-        deadline_ms: 80,
+        deadline_ms: ttl - 20,
         evidence: EvidenceId::parse("reservation-evidence")?,
     };
     let rules = o::Constraints {
         choice: o::Choice::RemoteFirst,
-        allow_local_secondary: false,
+        allow_local_secondary: local,
         allow_principal: false,
         policy_revision: candidate.policy_revision,
         quality_policy: candidate.quality_policy,
@@ -586,6 +630,365 @@ fn only_history_with_the_exact_dispatch_accounts_for_an_intent() -> TestResult {
     record_dispatch_intent(dir, &scope, &next_capture)?;
     assert_eq!(
         recovery(dir)?["unresolved"].as_array().map(Vec::len),
+        Some(1)
+    );
+    Ok(())
+}
+
+fn daemon_exec() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_ai-daemon"))
+}
+
+fn core_error(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::other(format!("{error:?}"))
+}
+
+const SNAPSHOT: &[u8] = "private fixture\r\n\nárbol\n".as_bytes();
+
+#[tokio::test]
+async fn local_worker_is_reaped_then_reviewed_and_archived_across_processes() -> TestResult {
+    use ai_agent_core::delegation::{State, orchestration::Review};
+    use ai_daemon::delegation_worker::{self as worker, Outcome};
+    use ai_domain::EvidenceId;
+    use sha2::{Digest, Sha256};
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let snapshot = Sha256::digest(SNAPSHOT).into();
+    let (mut coordinator, dispatch) = launched_for(10, 10, snapshot, 10_000, true)?;
+    let parent_start = std::time::Instant::now();
+    let running = worker::start(
+        &mut coordinator,
+        dir.path(),
+        daemon_exec(),
+        &dispatch,
+        parent_start,
+        SNAPSHOT.into(),
+    )
+    .map_err(core_error)?;
+    let scope = &dispatch.reservation.scope;
+    let parent = &dispatch.reservation.parent;
+    assert_eq!(
+        recovery(dir.path())?["unresolved"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // Same exact dispatch from another supervisor must not launch again.
+    let (mut other, same) = launched_for(10, 10, snapshot, 10_000, true)?;
+    assert!(matches!(
+        worker::start(
+            &mut other,
+            dir.path(),
+            daemon_exec(),
+            &same,
+            parent_start,
+            SNAPSHOT.into()
+        ),
+        Err(worker::Error::Journal(
+            ai_daemon::agent_catalog::Error::IntentConflict
+        ))
+    ));
+
+    let Outcome::AwaitingReview(inspection) = running
+        .finish(&mut coordinator, std::future::pending())
+        .await
+        .map_err(core_error)?
+    else {
+        return Err(io::Error::other("expected real inspection").into());
+    };
+    assert_eq!(
+        (
+            inspection.bytes,
+            inspection.lines,
+            inspection.nonblank_lines
+        ),
+        (SNAPSHOT.len(), 3, 2)
+    );
+    assert!(
+        coordinator
+            .active(scope, parent)
+            .map_err(core_error)?
+            .is_empty()
+    );
+    assert_eq!(
+        coordinator
+            .state(scope, parent, "task")
+            .map_err(core_error)?,
+        State::AwaitingReview
+    );
+    assert!(coordinator.seal_history(scope, parent).is_err());
+    let report = coordinator
+        .pending(scope, parent, "task")
+        .map_err(core_error)?;
+    assert_eq!(report.result.tokens, Some(0));
+    let report_bytes = serde_json::to_vec(&inspection)?;
+    assert_eq!(
+        report.artifacts[0].digest,
+        <[u8; 32]>::from(Sha256::digest(report_bytes))
+    );
+    assert!(
+        coordinator
+            .aggregate(scope, parent, &["task".into()], snapshot)
+            .is_err()
+    );
+    let review = Review {
+        task: "task".into(),
+        result_evidence: report.result.evidence.clone(),
+        snapshot,
+        evidence: EvidenceId::parse("explicit-inspection-review")?,
+        accepted: true,
+    };
+    assert!(
+        coordinator
+            .review(scope, parent, review.clone(), false)
+            .is_err()
+    );
+    coordinator
+        .review(scope, parent, review, true)
+        .map_err(core_error)?;
+    assert_eq!(
+        coordinator
+            .aggregate(scope, parent, &["task".into()], snapshot)
+            .map_err(core_error)?
+            .results
+            .len(),
+        1
+    );
+    let sealed = coordinator
+        .seal_history(scope, parent)
+        .map_err(core_error)?;
+    ai_daemon::agent_catalog::record_history(dir.path(), scope, &sealed)?;
+    let view = recovery(dir.path())?;
+    assert_eq!(view["terminal_intents"], 1);
+    assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(0));
+    let history = good(result(dir.path(), "history", "owner", &[], None)?)?;
+    assert!(!history.contains("private fixture") && !history.contains("árbol"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_worker_cancellation_reaps_the_started_child_without_a_result() -> TestResult {
+    use ai_agent_core::delegation::State;
+    use ai_daemon::delegation_worker::{self as worker, Outcome};
+    use sha2::{Digest, Sha256};
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (mut coordinator, dispatch) =
+        launched_for(11, 11, Sha256::digest(SNAPSHOT).into(), 10_000, true)?;
+    let scope = &dispatch.reservation.scope;
+    let parent = &dispatch.reservation.parent;
+    let running = worker::start(
+        &mut coordinator,
+        dir.path(),
+        daemon_exec(),
+        &dispatch,
+        std::time::Instant::now(),
+        SNAPSHOT.into(),
+    )
+    .map_err(core_error)?;
+    assert_eq!(
+        running
+            .finish(&mut coordinator, std::future::ready(()))
+            .await
+            .map_err(core_error)?,
+        Outcome::Cancelled
+    );
+    assert_eq!(
+        coordinator
+            .state(scope, parent, "task")
+            .map_err(core_error)?,
+        State::Cancelled
+    );
+    assert!(
+        coordinator
+            .active(scope, parent)
+            .map_err(core_error)?
+            .is_empty()
+    );
+    assert!(coordinator.pending(scope, parent, "task").is_err());
+    let sealed = coordinator
+        .seal_history(scope, parent)
+        .map_err(core_error)?;
+    ai_daemon::agent_catalog::record_history(dir.path(), scope, &sealed)?;
+    assert_eq!(recovery(dir.path())?["terminal_intents"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_worker_never_launches_for_stale_revision_remote_route_or_expired_admission()
+-> TestResult {
+    use ai_daemon::delegation_worker::{self as worker, Error};
+    use sha2::{Digest, Sha256};
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let snapshot = Sha256::digest(SNAPSHOT).into();
+    let (mut coordinator, dispatch) = launched_for(12, 12, snapshot, 10_000, true)?;
+    let (mut remote, remote_dispatch) = launched_for(13, 13, snapshot, 10_000, false)?;
+    let clock = std::time::Instant::now();
+    assert!(matches!(
+        worker::start(
+            &mut coordinator,
+            dir.path(),
+            daemon_exec(),
+            &dispatch,
+            clock,
+            b"wrong bytes".to_vec()
+        ),
+        Err(Error::InvalidInput)
+    ));
+    assert!(matches!(
+        worker::start(
+            &mut remote,
+            dir.path(),
+            daemon_exec(),
+            &remote_dispatch,
+            clock,
+            SNAPSHOT.into()
+        ),
+        Err(Error::WrongRoute)
+    ));
+    let old = clock
+        .checked_sub(std::time::Duration::from_secs(20))
+        .ok_or_else(|| io::Error::other("clock"))?;
+    assert!(matches!(
+        worker::start(
+            &mut coordinator,
+            dir.path(),
+            daemon_exec(),
+            &dispatch,
+            old,
+            SNAPSHOT.into()
+        ),
+        Err(Error::Coordinator(_))
+    ));
+    assert!(!dir.path().join("dispatch-intents.v1.json").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_worker_handle_cannot_be_archived_or_replayed() -> TestResult {
+    use ai_daemon::delegation_worker as worker;
+    use sha2::{Digest, Sha256};
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let snapshot = Sha256::digest(SNAPSHOT).into();
+    let (mut coordinator, dispatch) = launched_for(14, 14, snapshot, 10_000, true)?;
+    let clock = std::time::Instant::now();
+    let running = worker::start(
+        &mut coordinator,
+        dir.path(),
+        daemon_exec(),
+        &dispatch,
+        clock,
+        SNAPSHOT.into(),
+    )
+    .map_err(core_error)?;
+    drop(running);
+    assert!(
+        coordinator
+            .seal_history(&dispatch.reservation.scope, &dispatch.reservation.parent)
+            .is_err()
+    );
+    let (mut new_run, new_dispatch) = launched_for(15, 15, snapshot, 10_000, true)?;
+    assert!(matches!(
+        worker::start(
+            &mut new_run,
+            dir.path(),
+            daemon_exec(),
+            &new_dispatch,
+            clock,
+            SNAPSHOT.into()
+        ),
+        Err(worker::Error::Journal(
+            ai_daemon::agent_catalog::Error::IntentConflict
+        ))
+    ));
+    let view = recovery(dir.path())?;
+    assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(1));
+    assert_eq!(view["replay_allowed"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_live_lease_reaps_child_but_cannot_publish_output() -> TestResult {
+    use ai_agent_core::delegation::State;
+    use ai_daemon::delegation_worker::{self as worker, Outcome};
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (mut coordinator, dispatch) =
+        launched_for(16, 16, Sha256::digest(SNAPSHOT).into(), 800, true)?;
+    let scope = &dispatch.reservation.scope;
+    let parent = &dispatch.reservation.parent;
+    let clock = Instant::now();
+    let running = worker::start(
+        &mut coordinator,
+        dir.path(),
+        daemon_exec(),
+        &dispatch,
+        clock,
+        SNAPSHOT.into(),
+    )
+    .map_err(core_error)?;
+    let expired = clock + Duration::from_millis(dispatch.reservation.deadline_ms + 1);
+    tokio::time::sleep_until(expired.into()).await;
+    assert_eq!(
+        running
+            .finish(&mut coordinator, std::future::pending())
+            .await
+            .map_err(core_error)?,
+        Outcome::TimedOut
+    );
+    assert_eq!(
+        coordinator
+            .state(scope, parent, "task")
+            .map_err(core_error)?,
+        State::Cancelled
+    );
+    assert!(coordinator.pending(scope, parent, "task").is_err());
+    let sealed = coordinator
+        .seal_history(scope, parent)
+        .map_err(core_error)?;
+    ai_daemon::agent_catalog::record_history(dir.path(), scope, &sealed)?;
+    assert_eq!(recovery(dir.path())?["terminal_intents"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_failure_keeps_the_attempt_pending_without_retry() -> TestResult {
+    use ai_daemon::delegation_worker::{self as worker, Error};
+    use sha2::{Digest, Sha256};
+    let dir = directory()?;
+    good(result(dir.path(), "init", "owner", &[], None)?)?;
+    let (mut coordinator, dispatch) =
+        launched_for(17, 17, Sha256::digest(SNAPSHOT).into(), 10_000, true)?;
+    let clock = std::time::Instant::now();
+    assert!(matches!(
+        worker::start(
+            &mut coordinator,
+            dir.path(),
+            &dir.path().join("missing-executable"),
+            &dispatch,
+            clock,
+            SNAPSHOT.into()
+        ),
+        Err(Error::Spawn(_))
+    ));
+    assert!(matches!(
+        worker::start(
+            &mut coordinator,
+            dir.path(),
+            daemon_exec(),
+            &dispatch,
+            clock,
+            SNAPSHOT.into()
+        ),
+        Err(Error::Journal(
+            ai_daemon::agent_catalog::Error::IntentConflict
+        ))
+    ));
+    assert_eq!(
+        recovery(dir.path())?["unresolved"].as_array().map(Vec::len),
         Some(1)
     );
     Ok(())

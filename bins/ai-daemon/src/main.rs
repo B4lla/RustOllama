@@ -38,6 +38,11 @@ fn parse_number<T: std::str::FromStr>(raw: &OsString) -> Result<T, StoreError> {
 async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     if agent_catalog::run(args)? { return Ok(true); }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == ai_daemon::delegation_worker::WORKER {
+        ai_daemon::delegation_worker::worker(std::io::stdin().lock(), std::io::stdout().lock())?;
+        return Ok(true);
+    }
 
     #[cfg(target_os = "linux")]
     if history::run(args).await? { return Ok(true); }

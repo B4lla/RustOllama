@@ -1,5 +1,12 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12: ciclo físico del worker local de solo lectura
+
+Linux: 88 pruebas del núcleo y 23 del daemon en las suites enfocadas,
+una omitida por la suite; build correcto. Worker real de inspección de
+texto, sin modelo. La suite general del binario conserva los mismos
+nueve fallos observados en la base. [Comandos y alcance](docs/adr/f15-local-inspection-worker.md).
+
 ## PR-12: intentos durables y diagnóstico de interrupción
 
 Linux: 88 pruebas de ai-agent-core y 16 del daemon (1 omitida por la suite;
