@@ -167,7 +167,7 @@ try {
     }
     function Send-Command([hashtable]$command) {
         # No navigation while an old view could remain visible.
-        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','discover_localhost','access_state','disable_remote','disable_context')) {
+        if ($command.op -notin @('tabs','page','find_source','excerpt','preview_frame','static_frame','fragments','fragment','select_result','context_add_lines','context_add_fragment','context_items','context_remove','context_clear','discover_localhost','access_state','disable_remote','disable_context')) {
             Close-Preview
             if ($state.PreviewFault) { throw 'Reinicia la sesión: limpieza del renderer no confirmada.' }
         }
@@ -525,9 +525,72 @@ try {
     } })
     $contextItems.Add_Click({ Run-Ui {
         $inventory = Send-Command @{op='context_items'}
-        $detail = (@('Contexto local de esta sesión; sin exportación ni inferencia.',"Snapshot: $($inventory['snapshot'])","") +
-            @($inventory['items'] | ForEach-Object { "$($_['id']) | $($_['bytes']) B | SHA-256 $($_['sha256'])" })) -join [Environment]::NewLine
-        [void][Windows.Forms.MessageBox]::Show($form,$detail,'Contexto adjunto','OK','Information')
+        $dialog = [Windows.Forms.Form]::new()
+        $dialog.Text = 'Contexto local adjunto'
+        $dialog.Size = [Drawing.Size]::new(900,480)
+        $dialog.StartPosition = 'CenterParent'
+        $dialog.MinimumSize = [Drawing.Size]::new(640,350)
+        try {
+            $note = [Windows.Forms.Label]::new()
+            $note.Dock = 'Top'; $note.Height = 54
+            $note.Text = "Elementos locales, sin exportación. Selecciona hasta 32 para quitar.`r`nVaciar elimina todos los elementos del navegador, no el historial de conversación."
+            $list = [Windows.Forms.ListBox]::new()
+            $list.Dock = 'Fill'; $list.SelectionMode = 'MultiExtended'
+            $list.HorizontalScrollbar = $true
+            $list.AccessibleName = 'Elementos del contexto del navegador'
+            $bar = [Windows.Forms.FlowLayoutPanel]::new()
+            $bar.Dock = 'Bottom'; $bar.Height = 46
+            $remove = New-Button $bar 'Quitar seleccionados'
+            $clear = New-Button $bar 'Vaciar contexto'
+            $done = New-Button $bar 'Cerrar'; $done.DialogResult = 'Cancel'
+            $dialog.CancelButton = $done
+            $dialog.Controls.Add($list); $dialog.Controls.Add($note); $dialog.Controls.Add($bar)
+            $view = @{ Inventory=$inventory; Rows=@() }
+            $refresh = {
+                $view.Rows = @($view.Inventory['items'])
+                $list.Items.Clear()
+                $total = 0L
+                foreach ($item in $view.Rows) {
+                    [void]$list.Items.Add(("{0} | {1} B | SHA-256 {2}" -f $item.id,$item.bytes,$item.sha256))
+                    $total += [long]$item.bytes
+                }
+                $clear.Enabled = $view.Rows.Count -gt 0
+                $remove.Enabled = $false
+                $dialog.Text = "Contexto local adjunto · $($view.Rows.Count) elementos · $total B"
+            }
+            $list.Add_SelectedIndexChanged({
+                $remove.Enabled = $list.SelectedIndices.Count -gt 0 -and $list.SelectedIndices.Count -le 32
+            })
+            $remove.Add_Click({
+                try {
+                    $ids = [string[]]@($list.SelectedIndices | ForEach-Object { $view.Rows[[int]$_]['id'] })
+                    if ($ids.Count -lt 1 -or $ids.Count -gt 32) { return }
+                    if ([Windows.Forms.MessageBox]::Show($dialog,"Quitar $($ids.Count) elementos del contexto local? No se podrán recuperar mediante deshacer.",'Quitar contexto','YesNo','Question','Button2') -ne 'Yes') { return }
+                    $view.Inventory = Send-Command @{op='context_remove';snapshot=[string]$view.Inventory['snapshot'];ids=$ids}
+                    & $refresh
+                } catch {
+                    [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'Operación rechazada','OK','Warning')
+                    if ($session.Closed) { $dialog.Close(); return }
+                    try { $view.Inventory=Send-Command @{op='context_items'}; & $refresh }
+                    catch { $dialog.Close() }
+                }
+            })
+            $clear.Add_Click({
+                try {
+                    if ($view.Rows.Count -eq 0) { return }
+                    if ([Windows.Forms.MessageBox]::Show($dialog,"Quitar los $($view.Rows.Count) elementos adjuntados por el navegador? No se modifica el historial de conversación.",'Vaciar contexto','YesNo','Warning','Button2') -ne 'Yes') { return }
+                    $view.Inventory = Send-Command @{op='context_clear';snapshot=[string]$view.Inventory['snapshot']}
+                    & $refresh
+                } catch {
+                    [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'Operación rechazada','OK','Warning')
+                    if ($session.Closed) { $dialog.Close(); return }
+                    try { $view.Inventory=Send-Command @{op='context_items'}; & $refresh }
+                    catch { $dialog.Close() }
+                }
+            })
+            & $refresh
+            [void]$dialog.ShowDialog($form)
+        } finally { $dialog.Dispose() }
     } })
     $copy.Add_Click({ Run-Ui {
         $count = [Math]::Min(32,$state.Total-$state.Start+1)

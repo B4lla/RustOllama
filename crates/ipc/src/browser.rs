@@ -269,6 +269,26 @@ mod owned_tests {
     }
 
     #[test]
+    fn context_removal_requires_exact_snapshot_and_unique_ids() -> Result<(), ControlError> {
+        let id=format!("browser-{}","b".repeat(64));
+        let mut r=Request{version:VERSION,sequence:2,handle:1,operation:Operation::RemoveContext as i32,
+            context_snapshot:"a".repeat(64),context_ids:vec![id.clone()],..Default::default()};
+        assert_eq!(validate_request(&r)?,Operation::RemoveContext);
+        r.context_ids.push(id);
+        assert!(validate_request(&r).is_err());
+        r.context_ids.clear();
+        assert!(validate_request(&r).is_err());
+        r.operation=Operation::ClearContext as i32;
+        assert_eq!(validate_request(&r)?,Operation::ClearContext);
+        r.context_snapshot.clear();
+        assert!(validate_request(&r).is_err());
+        r.context_snapshot="a".repeat(64);
+        r.operation=Operation::Tabs as i32;
+        assert!(validate_request(&r).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn local_import_requires_inert_kind_and_no_unrelated_fields() -> Result<(), ControlError> {
         let mut request=Request{version:VERSION,sequence:2,operation:Operation::ImportLocal as i32,
             handle:1,receipt:b"hello".to_vec(),sha256:"a".repeat(64),relative_path:"source.txt".into(),
