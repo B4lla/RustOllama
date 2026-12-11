@@ -342,3 +342,5 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 inventario local independiente del catálogo, incluye imports sin alias, historial/legacy y bytes únicos con manifest; rehash puntual con fingerprint, no estado runtime. Dos pruebas escritas no ejecutadas. UI/IPC y binding owner/library pendientes.
 
 - [x] F17 integración daemon offline Linux de export/import/reset selectivo con UID OS y revisión exacta, tests de procesos escritos. Pendiente CI, UI/IPC, Windows y migración avanzada; no perfiles nombrados en CLI aún.
+
+- [x] Cargo.lock de rama F17 generado en runner Rust 1.85.1, SHA256 verificado, metadata --locked exitosa; pendiente validación de CI y auditoría de dependencias.
