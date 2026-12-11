@@ -164,3 +164,8 @@ Runner worker/coordinador y comparación local/distribuida desde `0c0386c`, con 
 ### F20: fixtures del runner extraído
 
 Se trasladan ambos fixtures de ejecución CPU/RPC nativa sobre un único host, la guía y el job reproducible de CI con revisión upstream fijada. No se han ejecutado durante la edición. No prueba dos máquinas físicas ni integración con el daemon.
+
+
+### F20: corrección de CI y ADR de origen
+
+En la rama apilada #29, Actions 48824368732 confirmó las suites Rust F20 en Linux y Windows; Clippy falló por el cfg `arc-lab` residual en `reviewed_probe.rs`. Se elimina únicamente el método exclusivo de Arc en F20. Se aplican las sugerencias exactas de rustfmt del job 150121461167 al lector GGUF compartido. Se recuperan los ADR y documentación de coordinación originales; sus declaraciones de evidencia son históricas. Nueva ejecución de CI pendiente.
