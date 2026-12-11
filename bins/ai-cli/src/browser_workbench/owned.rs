@@ -47,11 +47,15 @@ impl Owned {
         owned.handle=reply.handle;
         Ok(owned)
     }
-    fn call(&mut self,mut wire:Wire)->io::Result<Reply>{
+    fn prepare(&self,mut wire:Wire)->Wire {
         wire.version=browser::VERSION;
         wire.sequence=self.sequence;
         wire.handle=self.handle;
         wire.revision=self.revision;
+        wire
+    }
+    fn call(&mut self,wire:Wire)->io::Result<Reply>{
+        let wire=self.prepare(wire);
         browser::write_owned_request(self.input.as_mut().ok_or_else(||failure("daemon input closed"))?,&wire)
             .map_err(io::Error::other)?;
         let reply=browser::read_owned_reply(&mut self.output,self.sequence).map_err(io::Error::other)?;
@@ -128,7 +132,7 @@ pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,mut input:imp
                 match request.command {
                     Command::AccessState|Command::DisableRemote=>Some(json!({"schema":1,"type":"browser_session_access","remote":"denied","loopback":"denied","context":"denied","site_permissions":"denied","provider_export":false})),
                     cmd=>match self::request(&root,cmd) {
-                        Ok(wire)=>{
+                        Ok(wire) if browser::validate_request(&owned.prepare(wire.clone())).is_ok()=>{
                             // Transport failures terminate this bridge; never
                             // retry a mutation after an uncertain reply.
                             let reply=owned.call(wire)?;
@@ -136,7 +140,7 @@ pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,mut input:imp
                                 Some(serde_json::from_slice::<Value>(&reply.data)?)
                             } else {None}
                         },
-                        Err(_)=>None,
+                        _=>None,
                     }
                 }
             },
@@ -149,7 +153,11 @@ pub(crate) fn owned_session(root_arg:&OsStr,exe:&OsStr,hash:&OsStr,mut input:imp
         serde_json::to_writer(&mut output,&value)?;
         writeln!(output)?;output.flush()?;
     }
-    // EOF is authoritative for the private child. Drop also terminates this
-    // exact process if it did not exit yet.
+    // Request explicit detach on ordinary EOF. An uncertain reply never
+    // permits reuse of this child or its state.
+    let reply=owned.call(Wire{operation:Operation::Close as i32,..Default::default()})?;
+    if reply.code!=Code::Ok as i32 {return Err(failure("daemon detach rejected"));}
+    owned.input.take();
+    if !owned.child.wait()?.success() {return Err(failure("daemon exit not confirmed"));}
     Ok(())
 }

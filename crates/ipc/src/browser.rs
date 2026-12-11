@@ -227,3 +227,36 @@ pub fn write_owned_reply(writer: &mut impl std::io::Write, reply: &Reply) -> Res
     validate_reply(reply.sequence, reply)?;
     write_sync(writer, reply)
 }
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn owned_frames_round_trip_and_reject_truncation() -> Result<(), ControlError> {
+        let request=Request{version:VERSION,sequence:1,operation:Operation::Attach as i32,
+            session:"owned-session".into(),..Default::default()};
+        let mut bytes=Vec::new();
+        write_owned_request(&mut bytes,&request)?;
+        assert_eq!(read_owned_request(&mut Cursor::new(&bytes))?,Some(request));
+        assert!(read_owned_request(&mut Cursor::new(&bytes[..bytes.len()-1])).is_err());
+        assert!(read_owned_request(&mut Cursor::new(((MAX_FRAME+1) as u32).to_be_bytes())).is_err());
+        assert!(read_owned_request(&mut Cursor::new(Vec::<u8>::new()))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn local_import_requires_inert_kind_and_no_unrelated_fields() -> Result<(), ControlError> {
+        let mut request=Request{version:VERSION,sequence:2,operation:Operation::ImportLocal as i32,
+            handle:1,receipt:b"hello".to_vec(),sha256:"a".repeat(64),relative_path:"source.txt".into(),
+            render_kind:"text".into(),..Default::default()};
+        assert_eq!(validate_request(&request)?,Operation::ImportLocal);
+        request.render_kind="script".into();
+        assert!(validate_request(&request).is_err());
+        request.render_kind="text".into();
+        request.query="unexpected".into();
+        assert!(validate_request(&request).is_err());
+        Ok(())
+    }
+}
