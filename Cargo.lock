@@ -92,10 +92,12 @@ dependencies = [
 name = "ai-daemon"
 version = "0.0.51"
 dependencies = [
+ "ai-agent-core",
  "ai-context-engine",
  "ai-domain",
  "ai-ipc",
  "ai-persistence",
+ "ai-runtime",
  "ai-tool-broker",
  "fs2",
  "tempfile",

@@ -7,9 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+browser-inference-lab = ["browser-session-lab", "dep:ai-agent-core", "dep:ai-runtime"]
 browser-session-lab = ["dep:ai-context-engine", "dep:ai-tool-broker"]
 
 [dependencies]
+ai-agent-core = { path = "../../crates/agent-core", optional = true, features = ["agent-browser-local-lab"] }
+ai-runtime = { path = "../../crates/runtime", optional = true }
 ai-context-engine = { path = "../../crates/context-engine", optional = true, features = ["browser-context-lab"] }
 ai-tool-broker = { path = "../../crates/tool-broker", optional = true }
 ai-ipc = { path = "../../crates/ipc" }

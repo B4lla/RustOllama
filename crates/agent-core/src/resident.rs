@@ -162,6 +162,21 @@ impl ResidentTurn {
     pub fn state(&self) -> &State {
         &self.state
     }
+
+    /// The external supervisor has positively observed process exit and
+    /// released the exact stop ticket in the pool. Absence of the old
+    /// runner is only meaningful in the same pool epoch; no PID guessing.
+    pub fn confirm_stopped(&mut self, pool: &Pool) -> Result<()> {
+        self.verify_pool(pool)?;
+        let State::Stopping(stop) = self.state else {
+            return Err(Error::State);
+        };
+        if pool.views().iter().any(|r| r.runner == stop.runner) {
+            return Err(Error::State);
+        }
+        self.state = State::Finished;
+        Ok(())
+    }
     fn elapsed(&self, now: u64) -> Result<u64> {
         now.checked_sub(self.origin_ms).ok_or(Error::Invalid)
     }
