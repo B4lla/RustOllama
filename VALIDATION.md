@@ -217,3 +217,5 @@ F04 importación de worktrees existentes: siete pruebas nuevas (137 acumuladas, 
 F04 punteros relativos de worktree y protección de .git común: ocho pruebas nuevas (145 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only y una Windows-only. `cargo test --locked -p ai-workspace --test binding`. Fixtures, no prueba de compatibilidad física Git; quedan creación/clone supervisados, autoridad F01 y gates Windows/Linux.
 
 F04 creación revisada de worktrees: ocho pruebas nuevas (153 acumuladas, 5 de integración CAS), no ejecutadas; una Unix-only. `cargo test --locked -p ai-workspace --test binding`. Creator fixture simula metadata, no invoca Git; faltan host y pruebas físicas, árbol de procesos y reconciliación.
+
+F04 intención durable y recuperación de creación de worktrees: ocho pruebas nuevas (161 acumuladas, 5 de integración CAS), no ejecutadas. `cargo test --locked -p ai-workspace --test binding`. Fixtures simulan efectos inciertos/autoridad, no evidencian supervisor real ni checkout, fsync físico o recuperación ante fallo de energía.

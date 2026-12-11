@@ -17,6 +17,8 @@ const MAX_BINDINGS: usize = 64;
 const MAX_REGISTRY: usize = 512 * 1024;
 const MAX_HEAD: usize = 4096;
 const MAX_POINTER: usize = 4096;
+const MAX_INTENT: usize = 64 * 1024;
+const INTENT_FILE: &str = "worktree-create-intent.json";
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -260,7 +262,8 @@ pub struct BindingReview {
 }
 
 /// Detached creation only; never switches the source's active branch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorktreeCreateRequest {
     pub workspace_id: String,
     pub source_project_id: String,
@@ -270,7 +273,8 @@ pub struct WorktreeCreateRequest {
     pub commit_oid: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorktreeCreateReview {
     pub request: WorktreeCreateRequest,
     pub source_root: PathBuf,
@@ -278,6 +282,63 @@ pub struct WorktreeCreateReview {
     pub expected_admin: PathBuf,
     pub registry_sha256: String,
     pub approval: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeRecoveryState {
+    NoArtifacts,
+    Partial,
+    ReadyToAdopt,
+    AlreadyRegistered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreeRecoveryReview {
+    pub creation: WorktreeCreateReview,
+    pub state: WorktreeRecoveryState,
+    pub registry_sha256: String,
+    pub approval: String,
+}
+
+/// Recovery requires an independent host check under the repository lease.
+/// A matching HEAD is not proof of a complete checkout or a dead child.
+/// The host must verify termination/containment, authorization and, when
+/// adopting, the commit object and checkout integrity. No restart here.
+pub trait WorktreeRecoveryAuthority {
+    fn verify_quiescent(&mut self, review: &WorktreeRecoveryReview) -> Result<()>;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorktreeIntent {
+    version: u32,
+    review: WorktreeCreateReview,
+}
+
+fn creation_approval(review: &WorktreeCreateReview) -> Result<String> {
+    Ok(digest(&serde_json::to_vec(&(
+        "rust-ai-worktree-create-v1",
+        &review.request,
+        &review.source_root,
+        &review.source_head,
+        &review.expected_admin,
+        &review.registry_sha256,
+    ))?))
+}
+
+fn directory_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            plain(&meta)?;
+            if !meta.is_dir() || private_dir(path)? != path {
+                return Err(Error::UnsafePath);
+            }
+            Ok(true)
+        }
+    }
 }
 
 /// Trusted host boundary, not a permission grant or executable runner.
@@ -556,6 +617,9 @@ impl FolderBindings {
         &self,
         request: &WorktreeCreateRequest,
     ) -> Result<WorktreeCreateReview> {
+        // A single outstanding intent serializes creation in this local
+        // registry. An interrupted attempt is not automatically replayed.
+        absent(&self.directory.join(INTENT_FILE))?;
         if !valid_id(&request.workspace_id)
             || !valid_id(&request.project_id)
             || !commit_oid_valid(&request.commit_oid)
@@ -658,6 +722,7 @@ impl FolderBindings {
         if !confirmed || self.review_worktree_creation(&review.request)? != *review {
             return Err(Error::Conflict);
         }
+        self.publish_worktree_intent(review)?;
         creator.create_detached(review)?;
         let request = &review.request;
         if private_dir(&request.destination)? != request.destination
@@ -679,7 +744,152 @@ impl FolderBindings {
         {
             return Err(Error::Conflict);
         }
-        self.register(&binding_review, true)
+        let binding = self.register(&binding_review, true)?;
+        self.clear_worktree_intent(review)?;
+        Ok(binding)
+    }
+
+    fn publish_worktree_intent(&self, review: &WorktreeCreateReview) -> Result<()> {
+        let bytes = serde_json::to_vec(&WorktreeIntent {
+            version: 1,
+            review: review.clone(),
+        })?;
+        if bytes.len() > MAX_INTENT {
+            return Err(Error::Limit);
+        }
+        let mut stage = tempfile::NamedTempFile::new_in(&self.directory)?;
+        stage.write_all(&bytes)?;
+        stage.as_file().sync_all()?;
+        stage.persist_noclobber(self.directory.join(INTENT_FILE)).map_err(|e| e.error)?;
+        sync_directory(&self.directory)
+    }
+
+    fn read_worktree_intent(&self) -> Result<WorktreeCreateReview> {
+        let bytes = read_bounded(&self.directory.join(INTENT_FILE), MAX_INTENT)?;
+        let intent: WorktreeIntent = serde_json::from_slice(&bytes)?;
+        if intent.version != 1
+            || !valid_hash(&intent.review.registry_sha256)
+            || !commit_oid_valid(&intent.review.request.commit_oid)
+            || creation_approval(&intent.review)? != intent.review.approval
+        {
+            return Err(Error::InvalidCheckpoint);
+        }
+        Ok(intent.review)
+    }
+
+    fn clear_worktree_intent(&self, expected: &WorktreeCreateReview) -> Result<()> {
+        if self.read_worktree_intent()? != *expected {
+            return Err(Error::Conflict);
+        }
+        fs::remove_file(self.directory.join(INTENT_FILE))?;
+        sync_directory(&self.directory)
+    }
+
+    /// Review the durable intention, never discover arbitrary Git paths.
+    /// No state here establishes host quiescence or a successful checkout.
+    pub fn review_worktree_recovery(&self) -> Result<WorktreeRecoveryReview> {
+        let creation = self.read_worktree_intent()?;
+        let r = &creation.request;
+        let source = self.get(&r.source_project_id)?;
+        if source.origin != FolderOrigin::ExistingGit
+            || source.workspace_id != r.workspace_id
+            || source.root != creation.source_root
+            || private_dir(&source.root)? != source.root
+            || inspect_git_root(&source.root)?.head != creation.source_head
+        {
+            return Err(Error::Conflict);
+        }
+        let parent = private_dir(r.destination.parent().ok_or(Error::UnsafePath)?)?;
+        let name = r.destination.file_name().and_then(|n| n.to_str()).ok_or(Error::UnsafePath)?;
+        if !valid_id(name) || name.starts_with('-') {
+            return Err(Error::UnsafePath);
+        }
+        super::segments(name)?;
+        let common = private_dir(&source.root.join(".git"))?;
+        if parent.join(name) != r.destination
+            || common.join("worktrees").join(name) != creation.expected_admin
+            || private_dir(&r.control)? != r.control
+        {
+            return Err(Error::Conflict);
+        }
+        let worktrees = common.join("worktrees");
+        // Even a missing final admin must not hide a symlink ancestor.
+        directory_present(&worktrees)?;
+        let has_root = directory_present(&r.destination)?;
+        let has_admin = directory_present(&creation.expected_admin)?;
+        let state = match (has_root, has_admin) {
+            (false, false) if self.get(&r.project_id).is_err() => WorktreeRecoveryState::NoArtifacts,
+            (true, false) | (false, true) if self.get(&r.project_id).is_err() => WorktreeRecoveryState::Partial,
+            (true, true) => {
+                let git = inspect_git_worktree(&r.destination, &creation.expected_admin)?;
+                let expected = GitHead::Detached { oid: r.commit_oid.clone() };
+                if git.head != expected {
+                    return Err(Error::Conflict);
+                }
+                if let Ok(existing) = self.get(&r.project_id) {
+                    if existing.workspace_id != r.workspace_id
+                        || existing.root != r.destination
+                        || existing.control != r.control
+                        || existing.origin != FolderOrigin::ExistingGitWorktree
+                        || existing.worktree_admin.as_ref() != Some(&creation.expected_admin)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    WorktreeRecoveryState::AlreadyRegistered
+                } else {
+                    self.review_worktree(&r.workspace_id, &r.project_id, &r.destination,
+                        &r.control, &creation.expected_admin)?;
+                    WorktreeRecoveryState::ReadyToAdopt
+                }
+            }
+            _ => return Err(Error::Conflict),
+        };
+        let registry_sha256 = self.registry_sha256()?;
+        let approval = digest(&serde_json::to_vec(&(
+            "rust-ai-worktree-recovery-v1",
+            &creation,
+            state,
+            &registry_sha256,
+        ))?);
+        Ok(WorktreeRecoveryReview { creation, state, registry_sha256, approval })
+    }
+
+    /// Explicitly adopt a verified result, acknowledge an already-published
+    /// binding, or abandon an intent with no artifacts. Partial results
+    /// require manual repair. Never delete or modify Git/worktree contents.
+    pub fn recover_worktree(
+        &mut self,
+        review: &WorktreeRecoveryReview,
+        confirmed: bool,
+        authority: &mut impl WorktreeRecoveryAuthority,
+    ) -> Result<Option<FolderBinding>> {
+        if !confirmed || self.review_worktree_recovery()? != *review
+            || review.state == WorktreeRecoveryState::Partial
+        {
+            return Err(Error::Conflict);
+        }
+        authority.verify_quiescent(review)?;
+        if self.review_worktree_recovery()? != *review {
+            return Err(Error::Conflict);
+        }
+        let r = &review.creation.request;
+        let binding = match review.state {
+            WorktreeRecoveryState::NoArtifacts => None,
+            WorktreeRecoveryState::AlreadyRegistered => Some(self.get(&r.project_id)?.clone()),
+            WorktreeRecoveryState::ReadyToAdopt => {
+                let fresh = self.review_worktree(&r.workspace_id, &r.project_id, &r.destination,
+                    &r.control, &review.creation.expected_admin)?;
+                if fresh.git.as_ref().map(|g| &g.head)
+                    != Some(&GitHead::Detached { oid: r.commit_oid.clone() })
+                {
+                    return Err(Error::Conflict);
+                }
+                Some(self.register(&fresh, true)?)
+            }
+            WorktreeRecoveryState::Partial => return Err(Error::Conflict),
+        };
+        self.clear_worktree_intent(&review.creation)?;
+        Ok(binding)
     }
 
     fn persist(&mut self, next: Registry) -> Result<()> {

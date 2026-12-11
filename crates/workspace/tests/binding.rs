@@ -637,3 +637,167 @@ fn creation_refuses_symlinked_worktrees_container() {
     std::os::unix::fs::symlink(&f.control, f.source.join(".git/worktrees")).unwrap();
     assert!(store.review_worktree_creation(&f.request()).is_err());
 }
+
+// These fixtures simulate an independent host decision; they do not
+// demonstrate real process fencing or checkout verification.
+#[derive(Default)]
+struct RecoveryAuthority {
+    calls: usize,
+    deny: bool,
+}
+impl ai_workspace::WorktreeRecoveryAuthority for RecoveryAuthority {
+    fn verify_quiescent(&mut self, _: &ai_workspace::WorktreeRecoveryReview) -> ai_workspace::Result<()> {
+        self.calls += 1;
+        if self.deny { Err(ai_workspace::Error::Conflict) } else { Ok(()) }
+    }
+}
+
+struct UncertainCreator { artifacts: bool }
+impl ai_workspace::WorktreeCreator for UncertainCreator {
+    fn create_detached(&mut self, r: &ai_workspace::WorktreeCreateReview) -> ai_workspace::Result<()> {
+        if self.artifacts {
+            let mut creator = Creator::default();
+            ai_workspace::WorktreeCreator::create_detached(&mut creator, r)?;
+        }
+        Err(ai_workspace::Error::Conflict)
+    }
+}
+
+#[test]
+fn durable_worktree_intent_survives_reopen_and_adopts_complete_artifacts() {
+    use ai_workspace::WorktreeRecoveryState;
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    let mut creator = UncertainCreator { artifacts: true };
+    assert!(store.create_worktree(&creation, true, &mut creator).is_err());
+    assert!(store.get("task").is_err());
+    drop(store);
+    let mut store = FolderBindings::open(&f.registry).unwrap();
+    let review = store.review_worktree_recovery().unwrap();
+    assert_eq!(review.state, WorktreeRecoveryState::ReadyToAdopt);
+    assert_eq!(review.creation, creation);
+    let mut authority = RecoveryAuthority::default();
+    assert!(store.recover_worktree(&review, false, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    authority.deny = true;
+    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert!(store.get("task").is_err());
+    authority.deny = false;
+    let binding = store.recover_worktree(&review, true, &mut authority).unwrap().unwrap();
+    assert_eq!(binding.root, f.destination);
+    assert_eq!(fs::read(f.destination.join("a")).unwrap(), b"checkout fixture");
+    assert!(store.review_worktree_recovery().is_err());
+    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+}
+
+#[test]
+fn missing_artifacts_require_explicit_abandonment_before_retry() {
+    use ai_workspace::WorktreeRecoveryState;
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: false }).is_err());
+    assert!(store.review_worktree_creation(&f.request()).is_err());
+    let review = store.review_worktree_recovery().unwrap();
+    assert_eq!(review.state, WorktreeRecoveryState::NoArtifacts);
+    let mut authority = RecoveryAuthority::default();
+    assert!(store.recover_worktree(&review, true, &mut authority).unwrap().is_none());
+    assert!(store.review_worktree_creation(&f.request()).is_ok());
+    assert!(!f.destination.exists());
+}
+
+#[test]
+fn partial_artifacts_are_preserved_and_cannot_be_adopted() {
+    use ai_workspace::WorktreeRecoveryState;
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    let mut creator = Creator { fail: true, ..Creator::default() };
+    assert!(store.create_worktree(&creation, true, &mut creator).is_err());
+    let review = store.review_worktree_recovery().unwrap();
+    assert_eq!(review.state, WorktreeRecoveryState::Partial);
+    let mut authority = RecoveryAuthority::default();
+    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    assert!(f.destination.exists());
+    assert!(store.review_worktree_creation(&f.request()).is_err());
+}
+
+#[test]
+fn recovery_refuses_stale_review_and_wrong_head() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: true }).is_err());
+    let review = store.review_worktree_recovery().unwrap();
+    fs::write(creation.expected_admin.join("HEAD"), "b".repeat(40)).unwrap();
+    let mut authority = RecoveryAuthority::default();
+    assert!(store.recover_worktree(&review, true, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    assert!(store.get("task").is_err());
+    assert!(f.destination.is_dir());
+}
+
+#[test]
+fn already_registered_result_can_acknowledge_without_duplicate_binding() {
+    use ai_workspace::WorktreeRecoveryState;
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: true }).is_err());
+    // Simulate the durable binding having been published before intent cleanup.
+    let r = store.review_worktree("w", "task", &f.destination, &f.control, &creation.expected_admin).unwrap();
+    store.register(&r, true).unwrap();
+    let recovery = store.review_worktree_recovery().unwrap();
+    assert_eq!(recovery.state, WorktreeRecoveryState::AlreadyRegistered);
+    let before = store.revision().unwrap();
+    store.recover_worktree(&recovery, true, &mut RecoveryAuthority::default()).unwrap();
+    assert_eq!(store.revision().unwrap(), before);
+    assert_eq!(store.list().len(), 2);
+    assert!(store.review_worktree_recovery().is_err());
+}
+
+#[test]
+fn corrupt_intent_is_not_overwritten_or_removed() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: false }).is_err());
+    let path = f.registry.join("worktree-create-intent.json");
+    fs::write(&path, "corrupt").unwrap();
+    assert!(store.review_worktree_recovery().is_err());
+    assert!(store.review_worktree_creation(&f.request()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"corrupt");
+}
+
+#[test]
+fn successful_creation_clears_durable_intent() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    store.create_worktree(&creation, true, &mut Creator::default()).unwrap();
+    assert!(!f.registry.join("worktree-create-intent.json").exists());
+    assert!(store.get("task").is_ok());
+}
+
+#[test]
+fn recovery_approval_invalidated_by_registry_change() {
+    let f = CreateFixture::new();
+    let mut store = f.store();
+    let creation = store.review_worktree_creation(&f.request()).unwrap();
+    assert!(store.create_worktree(&creation, true, &mut UncertainCreator { artifacts: true }).is_err());
+    let old = store.review_worktree_recovery().unwrap();
+    let other = f.source.parent().unwrap().join("other");
+    let control = other.with_file_name("other-control");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&control).unwrap();
+    let r = store.review("w", "other", &other, &control, FolderOrigin::Folder).unwrap();
+    store.register(&r, true).unwrap();
+    let mut authority = RecoveryAuthority::default();
+    assert!(store.recover_worktree(&old, true, &mut authority).is_err());
+    assert_eq!(authority.calls, 0);
+    let fresh = store.review_worktree_recovery().unwrap();
+    store.recover_worktree(&fresh, true, &mut authority).unwrap();
+    assert_eq!(store.list().len(), 3);
+}
