@@ -70,7 +70,7 @@ fn within(path:&Path,ancestor:&Path)->bool{
     #[cfg(not(windows))]
     {path.starts_with(ancestor)}
 }
-fn overlap(a:&Path,b:&Path)->bool{
+pub(super) fn overlap(a:&Path,b:&Path)->bool{
     !path_shape(a)||!path_shape(b)||within(a,b)||within(b,a)
 }
 pub(super) fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {

@@ -178,3 +178,5 @@ F14 journal handle fencing and native path checks implemented; no tests/build ex
 F14 profile metadata publication fencing implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/catalog-publication-fence.md.
 
 F14 release receipt retention and native resume/stop fencing implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/release-receipt-retention.md.
+
+F14 declared config options and conservative billing/permission checks implemented; not compiled/tested by request. See docs/evidence/f14-claude-ipc-wire/declared-config-options.md.

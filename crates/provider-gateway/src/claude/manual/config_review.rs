@@ -1,7 +1,7 @@
 //! Conservative local settings inventory, not an effective Claude parser.
 //! No login files, commands, endpoint requests, writes or automatic approval.
 //! Settings may contain secrets; return only categories, counts and hashes.
-use super::{Verified,native::Prepared};
+use super::{Verified,native::{self,Prepared}};
 use ai_domain::EvidenceId;
 use crate::{AccountKey,Scope};
 use serde::de::{self,Deserialize,Deserializer,MapAccess,SeqAccess,Visitor};
@@ -29,12 +29,9 @@ fn is_link(m:&fs::Metadata)->bool {
     #[cfg(not(windows))] { m.file_type().is_symlink() }
 }
 fn canonical_dir(p:&Path)->Result<PathBuf,Error>{
-    if !p.is_absolute()||p.as_os_str().len()>4096{return Err(Error::Path);}
-    let m=fs::symlink_metadata(p).map_err(|_|Error::Io)?;
-    if !m.is_dir()||is_link(&m)||fs::canonicalize(p).map_err(|_|Error::Io)?!=p{return Err(Error::Path);}
-    Ok(p.to_path_buf())
+    native::canonical(p,false).map_err(|_|Error::Path)
 }
-fn overlap(a:&Path,b:&Path)->bool{a.starts_with(b)||b.starts_with(a)}
+fn overlap(a:&Path,b:&Path)->bool{native::overlap(a,b)}
 impl Roots {
     /// Explicit trusted host paths. None is uninspected managed configuration.
     pub fn new(config:&Path,workspace:&Path,managed:Option<&Path>)->Result<Self,Error>{
@@ -97,7 +94,14 @@ fn same(a:&fs::Metadata,b:&fs::Metadata)->Result<bool,Error>{
 fn read(root:&Path,rel:&str)->Result<Option<Vec<u8>>,Error>{
     let Some(before)=file_meta(root,rel)? else{return Ok(None);};
     if before.len()>MAX_FILE as u64{return Err(Error::Limit);}
-    let f=fs::File::open(root.join(rel)).map_err(|_|Error::Io)?;
+    let path=root.join(rel);
+    let mut opts=fs::OpenOptions::new();opts.read(true);
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000).share_mode(0x00000001|0x00000002);
+    }
+    let f=opts.open(&path).map_err(|_|Error::Io)?;
+    if is_link(&f.metadata().map_err(|_|Error::Io)?){return Err(Error::Path);}
     if !same(&before,&f.metadata().map_err(|_|Error::Io)?)?{return Err(Error::Changed);}
     let mut raw=Vec::new();(&f).take((MAX_FILE+1) as u64).read_to_end(&mut raw).map_err(|_|Error::Io)?;
     if raw.len()>MAX_FILE{return Err(Error::Limit);}
@@ -126,27 +130,74 @@ fn classify(i:&mut Item,root:&serde_json::Map<String,Value>)->Result<(),Error>{
             "agent"|"agents"|"skills"|"disableSkills"|"claudeMdExcludes"=>add(i,AgentsSkills),
             "permissions"=>{add(i,Permissions);let p=v.as_object().ok_or(Error::Syntax)?;
                 if let Some(mode)=p.get("defaultMode"){
-                    if matches!(mode.as_str().ok_or(Error::Syntax)?,"bypassPermissions"|"auto"|"dontAsk"){i.prohibited=true;}
+                    if !matches!(mode.as_str().ok_or(Error::Syntax)?,"default"|"acceptEdits"|"plan"){i.prohibited=true;}
                 }},
             "disableBypassPermissionsMode"|"allowManagedPermissionRulesOnly"=>add(i,Permissions),
             "sandbox"=>add(i,Sandbox),
             "env"=>{add(i,Environment);let env=v.as_object().ok_or(Error::Syntax)?;
                 for key in env.keys(){let key=key.to_ascii_uppercase();
-                    if key.contains("API_KEY")||key.contains("AUTH_TOKEN")||key.contains("BASE_URL")||key.starts_with("CLAUDE_CODE_USE_"){
+                    if key.contains("API_KEY")||key.contains("AUTH_TOKEN")||key.contains("BASE_URL")||key.starts_with("CLAUDE_CODE_USE_")||
+                        key.starts_with("ANTHROPIC_")||key.starts_with("AWS_")||key.starts_with("GOOGLE_APPLICATION_CREDENTIALS")||
+                        key=="CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"||key=="CLAUDE_CONFIG_DIR"{
                         add(i,BillingRouting);i.prohibited=true;
                     }
                 }},
             "apiKeyHelper"|"awsAuthRefresh"|"awsCredentialExport"|"gcpAuthRefresh"=>{add(i,BillingRouting);i.prohibited=true;},
-            "forceLoginMethod"|"extraUsage"|"extraUsageEnabled"=>add(i,BillingRouting),
-            "model"|"availableModels"|"effortLevel"|"modelSettings"|"fallbackModel"|"autoCompactWindow"=>add(i,ModelContext),
+            "forceLoginMethod"=>{add(i,BillingRouting);if v.as_str()!=Some("claudeai"){i.prohibited=true;}},
+            "extraUsage"|"extraUsageEnabled"=>{add(i,BillingRouting);if v.as_bool()!=Some(false){i.prohibited=true;}},
+            "model"|"availableModels"|"effortLevel"|"modelSettings"|"fallbackModel"|"autoCompactWindow"|
+            "modelPicker"|"modelOverrides"|"maxEffortLevel"=>add(i,ModelContext),
             "otelHeadersHelper"|"telemetry"|"statusLine"=>add(i,Telemetry),
             "$schema"|"language"|"theme"|"editorMode"|"verbose"=>{},
             _=>add(i,Unknown),
         }
     }i.findings.sort_unstable();Ok(())
 }
+/// Declared setting only, never provider entitlement or the effective
+/// selection. Arbitrary strings are not returned (they may contain secrets).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ModelAlias { Default,Sonnet,Opus,Haiku,OpusPlan,SonnetLong,OpusLong,Other }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Effort { Low,Medium,High,ExtraHigh,Max,Auto,Other }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum PermissionMode { Default,AcceptEdits,Plan,Blocked }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DeclaredOptions {
+    pub source:Source,pub model:Option<ModelAlias>,pub effort:Option<Effort>,
+    pub max_effort:Option<Effort>,pub permissions:Option<PermissionMode>,
+    pub declared_model_count:Option<usize>,pub has_model_overrides:bool,
+    pub has_fallback:bool,pub has_model_picker:bool,
+}
+fn effort(v:&Value)->Result<Effort,Error>{
+    Ok(match v.as_str().ok_or(Error::Syntax)?{
+        "low"=>Effort::Low,"medium"=>Effort::Medium,"high"=>Effort::High,
+        "xhigh"=>Effort::ExtraHigh,"max"=>Effort::Max,"auto"=>Effort::Auto,_=>Effort::Other,
+    })
+}
+fn declared(source:Source,root:&serde_json::Map<String,Value>)->Result<DeclaredOptions,Error>{
+    let model=root.get("model").map(|v|Ok::<_,Error>(match v.as_str().ok_or(Error::Syntax)?{
+        "default"=>ModelAlias::Default,"sonnet"=>ModelAlias::Sonnet,"opus"=>ModelAlias::Opus,
+        "haiku"=>ModelAlias::Haiku,"opusplan"=>ModelAlias::OpusPlan,
+        "sonnet[1m]"=>ModelAlias::SonnetLong,"opus[1m]"=>ModelAlias::OpusLong,_=>ModelAlias::Other,
+    })).transpose()?;
+    let permissions=root.get("permissions").and_then(|p|p.get("defaultMode"))
+        .map(|v|Ok(match v.as_str().ok_or(Error::Syntax)?{
+            "default"=>PermissionMode::Default,"acceptEdits"=>PermissionMode::AcceptEdits,
+            "plan"=>PermissionMode::Plan,_=>PermissionMode::Blocked,
+        })).transpose()?;
+    let declared_model_count=if let Some(value)=root.get("availableModels"){
+        let entries=value.as_array().ok_or(Error::Syntax)?;
+        if entries.len()>128{return Err(Error::Limit);}
+        if entries.iter().any(|entry|entry.as_str().is_none()){return Err(Error::Syntax);}
+        Some(entries.len())
+    }else{None};
+    Ok(DeclaredOptions{source,model,effort:root.get("effortLevel").map(effort).transpose()?,
+        max_effort:root.get("maxEffortLevel").map(effort).transpose()?,permissions,declared_model_count,
+        has_model_overrides:root.contains_key("modelSettings")||root.contains_key("modelOverrides"),
+        has_fallback:root.contains_key("fallbackModel"),has_model_picker:root.contains_key("modelPicker")})
+}
 #[derive(Clone,PartialEq,Eq)]
-pub struct Inventory { roots:Roots,items:Vec<Item>,digest:[u8;32] }
+pub struct Inventory { roots:Roots,items:Vec<Item>,options:Vec<DeclaredOptions>,digest:[u8;32] }
 impl Inventory {
     pub fn scan(roots:&Roots)->Result<Self,Error>{
         let roots=Roots::new(&roots.config,&roots.workspace,roots.managed.as_deref())?;
@@ -159,7 +210,7 @@ impl Inventory {
         let mut h=Sha256::new();field(&mut h,b"rust-ai-claude-config-v1");
         path_field(&mut h,&roots.config)?;path_field(&mut h,&roots.workspace)?;
         if let Some(p)=&roots.managed{path_field(&mut h,p)?;}else{field(&mut h,b"external");}
-        let mut items=Vec::new();
+        let mut items=Vec::new();let mut options=Vec::new();
         for (source,root,rel) in slots{
             let mut item=Item{source,presence:Presence::External,hash:None,findings:Vec::new(),server_count:0,prohibited:false};
             if let Some(root)=root{
@@ -168,7 +219,9 @@ impl Inventory {
                     item.presence=Presence::Present;item.hash=Some(Sha256::digest(&raw).into());
                     let parsed=serde_json::from_slice::<Unique>(&raw).map_err(|_|Error::Syntax);
                     raw.fill(0);let Unique(value)=parsed?;
-                    classify(&mut item,value.as_object().ok_or(Error::Syntax)?)?;
+                    let object=value.as_object().ok_or(Error::Syntax)?;
+                    classify(&mut item,object)?;
+                    if !matches!(source,Source::ProjectMcp|Source::ManagedMcp){options.push(declared(source,object)?);}
                 }
             }
             field(&mut h,&[source as u8,item.presence as u8]);
@@ -176,9 +229,11 @@ impl Inventory {
             for f in &item.findings{field(&mut h,&[*f as u8]);}
             items.push(item);
         }
-        Ok(Self{roots,items,digest:h.finalize().into()})
+        Ok(Self{roots,items,options,digest:h.finalize().into()})
     }
     pub fn items(&self)->&[Item]{&self.items}
+    /// Per-source declarations only; missing managed sources remain external.
+    pub fn declared_options(&self)->&[DeclaredOptions]{&self.options}
     pub fn digest(&self)->[u8;32]{self.digest}
     pub fn recheck(&self)->Result<(),Error>{if Self::scan(&self.roots)?!=*self{Err(Error::Changed)}else{Ok(())}}
 }
