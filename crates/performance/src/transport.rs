@@ -56,8 +56,12 @@ pub fn compare_links(
         return Err(Error::Invalid);
     }
     for t in [baseline, candidate] {
-        if ![t.peer_pair, t.route, t.method, t.evidence].into_iter().all(present)
-            || t.streams == 0 || t.outbound_bps == 0 || t.inbound_bps == 0
+        if ![t.peer_pair, t.route, t.method, t.evidence]
+            .into_iter()
+            .all(present)
+            || t.streams == 0
+            || t.outbound_bps == 0
+            || t.inbound_bps == 0
             || t.rtt_micros == 0
         {
             return Err(Error::Invalid);
@@ -65,12 +69,17 @@ pub fn compare_links(
         if !t.both_endpoints_bound {
             return Err(Error::MissingEvidence);
         }
-        if now.checked_sub(t.observed_at).is_none_or(|age| age > max_age) {
+        if now
+            .checked_sub(t.observed_at)
+            .is_none_or(|age| age > max_age)
+        {
             return Err(Error::Stale);
         }
     }
-    if baseline.peer_pair != candidate.peer_pair || baseline.method != candidate.method
-        || baseline.streams != candidate.streams || baseline.route == candidate.route
+    if baseline.peer_pair != candidate.peer_pair
+        || baseline.method != candidate.method
+        || baseline.streams != candidate.streams
+        || baseline.route == candidate.route
         || baseline.evidence == candidate.evidence
     {
         return Err(Error::NotComparable);
@@ -130,29 +139,40 @@ pub fn evaluate(
     if !experiment_opt_in {
         return Ok(Decision::KeepDisabled);
     }
-    if policy.min_runs == 0 || policy.max_age == 0 || policy.min_time_gain_bps == 0
-        || policy.min_time_gain_bps > 10_000 || policy.max_energy_increase_bps > 10_000
+    if policy.min_runs == 0
+        || policy.max_age == 0
+        || policy.min_time_gain_bps == 0
+        || policy.min_time_gain_bps > 10_000
+        || policy.max_energy_increase_bps > 10_000
     {
         return Err(Error::Invalid);
     }
     for t in [baseline, candidate] {
         if ![t.scenario, t.variant, t.evidence].into_iter().all(present)
-            || t.attempted < policy.min_runs || t.completed > t.attempted
-            || t.elapsed_micros == 0 || t.energy_millijoules == Some(0)
+            || t.attempted < policy.min_runs
+            || t.completed > t.attempted
+            || t.elapsed_micros == 0
+            || t.energy_millijoules == Some(0)
         {
             return Err(Error::Invalid);
         }
-        if now.checked_sub(t.observed_at).is_none_or(|age| age > policy.max_age) {
+        if now
+            .checked_sub(t.observed_at)
+            .is_none_or(|age| age > policy.max_age)
+        {
             return Err(Error::Stale);
         }
     }
-    if baseline.scenario != candidate.scenario || baseline.variant == candidate.variant
-        || baseline.evidence == candidate.evidence || baseline.attempted != candidate.attempted
+    if baseline.scenario != candidate.scenario
+        || baseline.variant == candidate.variant
+        || baseline.evidence == candidate.evidence
+        || baseline.attempted != candidate.attempted
     {
         return Err(Error::NotComparable);
     }
     for t in [baseline, candidate] {
-        if t.completed != t.attempted || t.quality_passed == Some(false)
+        if t.completed != t.attempted
+            || t.quality_passed == Some(false)
             || t.stability_passed == Some(false)
         {
             return Ok(Decision::RejectQualityOrStability);
@@ -197,12 +217,23 @@ impl CreditWindow {
         if max_bytes == 0 || max_in_flight == 0 || max_chunk == 0 || max_chunk > max_bytes {
             return Err(Error::Invalid);
         }
-        Ok(Self { max_bytes, max_in_flight, max_chunk, used: 0, next: 1,
-            stopped: false, pending: BTreeMap::new() })
+        Ok(Self {
+            max_bytes,
+            max_in_flight,
+            max_chunk,
+            used: 0,
+            next: 1,
+            stopped: false,
+            pending: BTreeMap::new(),
+        })
     }
     pub fn reserve(&mut self, bytes: u64) -> Result<u64, Error> {
-        if self.stopped { return Err(Error::Busy); }
-        if bytes == 0 || bytes > self.max_chunk { return Err(Error::Invalid); }
+        if self.stopped {
+            return Err(Error::Busy);
+        }
+        if bytes == 0 || bytes > self.max_chunk {
+            return Err(Error::Invalid);
+        }
         if self.pending.len() >= self.max_in_flight || bytes > self.max_bytes - self.used {
             return Err(Error::Backpressure);
         }
@@ -213,14 +244,24 @@ impl CreditWindow {
         Ok(ticket)
     }
     /// A timeout/cancellation/route loss does not release outstanding credits.
-    pub fn stop(&mut self) { self.stopped = true; }
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
     pub fn release(&mut self, ticket: u64, cleanup_confirmed: bool) -> Result<(), Error> {
-        if !self.pending.contains_key(&ticket) { return Err(Error::UnknownTicket); }
-        if !cleanup_confirmed { return Err(Error::CleanupUnconfirmed); }
+        if !self.pending.contains_key(&ticket) {
+            return Err(Error::UnknownTicket);
+        }
+        if !cleanup_confirmed {
+            return Err(Error::CleanupUnconfirmed);
+        }
         let bytes = self.pending.remove(&ticket).ok_or(Error::UnknownTicket)?;
         self.used -= bytes;
         Ok(())
     }
-    pub fn used_bytes(&self) -> u64 { self.used }
-    pub fn drained(&self) -> bool { self.pending.is_empty() }
+    pub fn used_bytes(&self) -> u64 {
+        self.used
+    }
+    pub fn drained(&self) -> bool {
+        self.pending.is_empty()
+    }
 }

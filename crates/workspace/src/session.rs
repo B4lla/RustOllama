@@ -1,10 +1,21 @@
 //! Local session adapter for F04/F04c. No independent persisted catalog:
 //! project identity/authorization must eventually come from F01.
-use super::{as_text, digest, merge_preview, private_dir, segments, EditResult, Error,
-    Listing, Manifest, MergeInput, MergeOutcome, Patch, Result, RevisionPatchReview, TreeSearch, Workspace, MAX_FILE};
-use super::{compare_structures, diff_text, BufferSide, DiffInput, Structure, StructureDelta, StructureOp, StructureReview, StructureResult, TextDiff, TextVersion};
+use super::{
+    BufferSide, DiffInput, Structure, StructureDelta, StructureOp, StructureResult,
+    StructureReview, TextDiff, TextVersion, compare_structures, diff_text,
+};
+use super::{
+    EditResult, Error, Listing, MAX_FILE, Manifest, MergeInput, MergeOutcome, Patch, Result,
+    RevisionPatchReview, TreeSearch, Workspace, as_text, digest, merge_preview, private_dir,
+    segments,
+};
 use serde::Serialize;
-use std::{collections::BTreeMap, fs, io, path::Path, time::{Duration, Instant}};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const MAX_PROJECTS: usize = 4;
 const MAX_BUFFERS: usize = 8;
@@ -77,22 +88,36 @@ struct Buffer {
 }
 
 fn check_text(text: &str) -> Result<()> {
-    if text.len() > MAX_FILE { return Err(Error::Limit); }
+    if text.len() > MAX_FILE {
+        return Err(Error::Limit);
+    }
     as_text(text.as_bytes())?;
     Ok(())
 }
 
 impl Buffer {
-    fn dirty(&self) -> bool { self.text != self.base }
+    fn dirty(&self) -> bool {
+        self.text != self.base
+    }
     fn bytes(&self) -> usize {
-        self.base.len() + self.text.len() +
-            self.undo.iter().chain(&self.redo).map(String::len).sum::<usize>()
+        self.base.len()
+            + self.text.len()
+            + self
+                .undo
+                .iter()
+                .chain(&self.redo)
+                .map(String::len)
+                .sum::<usize>()
     }
     fn view(&self, path: &str) -> BufferView {
         BufferView {
-            path: path.to_owned(), base_sha256: digest(self.base.as_bytes()),
-            text_sha256: digest(self.text.as_bytes()), text: self.text.clone(),
-            dirty: self.dirty(), can_undo: !self.undo.is_empty(), can_redo: !self.redo.is_empty(),
+            path: path.to_owned(),
+            base_sha256: digest(self.base.as_bytes()),
+            text_sha256: digest(self.text.as_bytes()),
+            text: self.text.clone(),
+            dirty: self.dirty(),
+            can_undo: !self.undo.is_empty(),
+            can_redo: !self.redo.is_empty(),
         }
     }
 }
@@ -122,25 +147,40 @@ fn marker(workspace: &Workspace) -> Result<ProjectKind> {
         Err(e) => return Err(e.into()),
     };
     super::plain(&metadata)?;
-    if metadata.is_dir() { Ok(ProjectKind::GitDirectoryMarker) }
-    else if metadata.is_file() { Ok(ProjectKind::GitFileMarker) }
-    else { Err(Error::Unsupported) }
+    if metadata.is_dir() {
+        Ok(ProjectKind::GitDirectoryMarker)
+    } else if metadata.is_file() {
+        Ok(ProjectKind::GitFileMarker)
+    } else {
+        Err(Error::Unsupported)
+    }
 }
 
 impl ProjectSession {
     fn new(workspace: Workspace) -> Result<Self> {
         let kind = marker(&workspace)?;
-        Ok(Self { workspace, kind, buffers: BTreeMap::new(), last_structure: None, poll_sequence: 0, schedule: None })
+        Ok(Self {
+            workspace,
+            kind,
+            buffers: BTreeMap::new(),
+            last_structure: None,
+            poll_sequence: 0,
+            schedule: None,
+        })
     }
 
     fn view(&self, id: &str) -> ProjectView {
         ProjectView {
-            id: id.to_owned(), root_sha256: digest(self.workspace.root.as_os_str().as_encoded_bytes()),
-            kind: self.kind, open_buffers: self.buffers.len(),
+            id: id.to_owned(),
+            root_sha256: digest(self.workspace.root.as_os_str().as_encoded_bytes()),
+            kind: self.kind,
+            open_buffers: self.buffers.len(),
             dirty_buffers: self.buffers.values().filter(|b| b.dirty()).count(),
         }
     }
-    fn bytes(&self) -> usize { self.buffers.values().map(Buffer::bytes).sum() }
+    fn bytes(&self) -> usize {
+        self.buffers.values().map(Buffer::bytes).sum()
+    }
     fn buffer(&self, path: &str) -> Result<&Buffer> {
         self.buffers.get(path).ok_or(Error::Unsupported)
     }
@@ -164,20 +204,37 @@ impl ProjectSession {
 
     pub fn open_buffer(&mut self, path: &str) -> Result<BufferView> {
         segments(path)?;
-        if let Some(b) = self.buffers.get(path) { return Ok(b.view(path)); }
-        if self.buffers.len() >= MAX_BUFFERS { return Err(Error::Limit); }
-        if self.buffers.keys().any(|p| p.to_lowercase() == path.to_lowercase()) {
+        if let Some(b) = self.buffers.get(path) {
+            return Ok(b.view(path));
+        }
+        if self.buffers.len() >= MAX_BUFFERS {
+            return Err(Error::Limit);
+        }
+        if self
+            .buffers
+            .keys()
+            .any(|p| p.to_lowercase() == path.to_lowercase())
+        {
             return Err(Error::Conflict);
         }
         let text = self.disk(path)?.ok_or(Error::Conflict)?;
-        if self.bytes() + text.len() * 2 > MAX_BUFFER_BYTES { return Err(Error::Limit); }
-        let b = Buffer { base: text.clone(), text, undo: Vec::new(), redo: Vec::new() };
+        if self.bytes() + text.len() * 2 > MAX_BUFFER_BYTES {
+            return Err(Error::Limit);
+        }
+        let b = Buffer {
+            base: text.clone(),
+            text,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
         let view = b.view(path);
         self.buffers.insert(path.to_owned(), b);
         Ok(view)
     }
 
-    pub fn buffer_view(&self, path: &str) -> Result<BufferView> { Ok(self.buffer(path)?.view(path)) }
+    pub fn buffer_view(&self, path: &str) -> Result<BufferView> {
+        Ok(self.buffer(path)?.view(path))
+    }
 
     pub fn highlight_buffer(&self, path: &str, expected: &str) -> Result<super::Highlight> {
         let buffer = self.buffer(path)?;
@@ -188,12 +245,18 @@ impl ProjectSession {
     pub fn edit(&mut self, path: &str, expected: &str, text: String) -> Result<BufferView> {
         check_text(&text)?;
         let b = self.buffer(path)?;
-        if digest(b.text.as_bytes()) != expected { return Err(Error::Conflict); }
-        if b.text == text { return Ok(b.view(path)); }
+        if digest(b.text.as_bytes()) != expected {
+            return Err(Error::Conflict);
+        }
+        if b.text == text {
+            return Ok(b.view(path));
+        }
         let history_bytes = b.undo.iter().map(String::len).sum::<usize>() + b.text.len();
         let other = self.bytes() - b.bytes();
         if other + b.base.len() + text.len() + history_bytes > MAX_BUFFER_BYTES
-            || history_bytes > MAX_HISTORY_BYTES || b.undo.len() >= MAX_HISTORY {
+            || history_bytes > MAX_HISTORY_BYTES
+            || b.undo.len() >= MAX_HISTORY
+        {
             return Err(Error::Limit);
         }
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
@@ -204,16 +267,23 @@ impl ProjectSession {
 
     fn step(&mut self, path: &str, expected: &str, undo: bool) -> Result<BufferView> {
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
-        if digest(b.text.as_bytes()) != expected { return Err(Error::Conflict); }
+        if digest(b.text.as_bytes()) != expected {
+            return Err(Error::Conflict);
+        }
         let previous_len = if undo { b.undo.last() } else { b.redo.last() }
-            .ok_or(Error::Unsupported)?.len();
+            .ok_or(Error::Unsupported)?
+            .len();
         let history_bytes = b.undo.iter().chain(&b.redo).map(String::len).sum::<usize>();
         if history_bytes - previous_len + b.text.len() > MAX_HISTORY_BYTES {
             return Err(Error::Limit);
         }
         let previous = if undo { b.undo.pop() } else { b.redo.pop() }.ok_or(Error::Unsupported)?;
         let old = std::mem::replace(&mut b.text, previous);
-        if undo { b.redo.push(old); } else { b.undo.push(old); }
+        if undo {
+            b.redo.push(old);
+        } else {
+            b.undo.push(old);
+        }
         Ok(b.view(path))
     }
 
@@ -239,9 +309,18 @@ impl ProjectSession {
         let observation_sha256 = digest(&serde_json::to_vec(&(
             "rust-ai-workspace-buffer-observation-v1",
             digest(self.workspace.root.as_os_str().as_encoded_bytes()),
-            path, &base_sha256, &text_sha256, &disk_sha256,
+            path,
+            &base_sha256,
+            &text_sha256,
+            &disk_sha256,
         ))?);
-        Ok(BufferObservation { status, base_sha256, text_sha256, disk_sha256, observation_sha256 })
+        Ok(BufferObservation {
+            status,
+            base_sha256,
+            text_sha256,
+            disk_sha256,
+            observation_sha256,
+        })
     }
 
     pub fn observe(&self, path: &str) -> Result<BufferObservation> {
@@ -251,23 +330,38 @@ impl ProjectSession {
     pub fn preview_merge(&self, path: &str, observation: &str) -> Result<MergeOutcome> {
         let disk = self.disk(path)?.ok_or(Error::Conflict)?;
         let fresh = self.observe_with(path, Some(&disk))?;
-        if fresh.observation_sha256 != observation { return Err(Error::Conflict); }
+        if fresh.observation_sha256 != observation {
+            return Err(Error::Conflict);
+        }
         let b = self.buffer(path)?;
         merge_preview(&MergeInput {
-            base_sha256: fresh.base_sha256, base: b.base.clone(),
-            local: b.text.clone(), incoming: disk,
+            base_sha256: fresh.base_sha256,
+            base: b.base.clone(),
+            local: b.text.clone(),
+            incoming: disk,
         })
     }
 
     /// Resolve against exact observed disk and local text, without writing.
     /// Missing files cannot be recreated silently; use reviewed create instead.
-    pub fn resolve(&mut self, path: &str, observation: &str, resolution: Resolution, confirmed: bool)
-        -> Result<BufferView> {
-        if !confirmed { return Err(Error::Conflict); }
+    pub fn resolve(
+        &mut self,
+        path: &str,
+        observation: &str,
+        resolution: Resolution,
+        confirmed: bool,
+    ) -> Result<BufferView> {
+        if !confirmed {
+            return Err(Error::Conflict);
+        }
         let disk = self.disk(path)?.ok_or(Error::Conflict)?;
         let fresh = self.observe_with(path, Some(&disk))?;
         if fresh.observation_sha256 != observation
-            || !matches!(fresh.status, BufferStatus::ExternalChanged | BufferStatus::Conflict) {
+            || !matches!(
+                fresh.status,
+                BufferStatus::ExternalChanged | BufferStatus::Conflict
+            )
+        {
             return Err(Error::Conflict);
         }
         let b = self.buffer(path)?;
@@ -276,8 +370,10 @@ impl ProjectSession {
             Resolution::KeepLocal => b.text.clone(),
             Resolution::Manual(text) => text,
             Resolution::Merge => match merge_preview(&MergeInput {
-                base_sha256: fresh.base_sha256, base: b.base.clone(),
-                local: b.text.clone(), incoming: disk.clone(),
+                base_sha256: fresh.base_sha256,
+                base: b.base.clone(),
+                local: b.text.clone(),
+                incoming: disk.clone(),
             })? {
                 MergeOutcome::Unchanged { .. } => b.text.clone(),
                 MergeOutcome::Merged { text, .. } => text,
@@ -290,21 +386,43 @@ impl ProjectSession {
         }
         // Rebase invalidates old undo history; never replay pre-merge state.
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
-        *b = Buffer { base: disk, text, undo: Vec::new(), redo: Vec::new() };
+        *b = Buffer {
+            base: disk,
+            text,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
         Ok(b.view(path))
     }
 
     /// Save only if buffer and disk still match the approved observation.
     /// Existing checkpoint protects the previous on-disk text.
-    pub fn save(&mut self, path: &str, observation: &str, confirmed: bool) -> Result<Option<EditResult>> {
-        if !confirmed { return Err(Error::Conflict); }
+    pub fn save(
+        &mut self,
+        path: &str,
+        observation: &str,
+        confirmed: bool,
+    ) -> Result<Option<EditResult>> {
+        if !confirmed {
+            return Err(Error::Conflict);
+        }
         let fresh = self.observe(path)?;
-        if fresh.observation_sha256 != observation { return Err(Error::Conflict); }
-        if fresh.status == BufferStatus::Clean { return Ok(None); }
-        if fresh.status != BufferStatus::Dirty { return Err(Error::Conflict); }
+        if fresh.observation_sha256 != observation {
+            return Err(Error::Conflict);
+        }
+        if fresh.status == BufferStatus::Clean {
+            return Ok(None);
+        }
+        if fresh.status != BufferStatus::Dirty {
+            return Err(Error::Conflict);
+        }
         let b = self.buffer(path)?;
-        if self.bytes() - b.base.len() + b.text.len() > MAX_BUFFER_BYTES { return Err(Error::Limit); }
-        let result = self.workspace.replace(path, &fresh.base_sha256, b.text.as_bytes())?;
+        if self.bytes() - b.base.len() + b.text.len() > MAX_BUFFER_BYTES {
+            return Err(Error::Limit);
+        }
+        let result = self
+            .workspace
+            .replace(path, &fresh.base_sha256, b.text.as_bytes())?;
         let b = self.buffers.get_mut(path).ok_or(Error::Unsupported)?;
         b.base.clone_from(&b.text);
         Ok(Some(result))
@@ -319,20 +437,38 @@ impl ProjectSession {
         for path in self.buffers.keys() {
             buffers.insert(path.clone(), self.observe(path)?);
         }
-        if self.workspace.structure()? != current { return Err(Error::Conflict); }
-        let changes = self.last_structure.as_ref().map(|old| compare_structures(old, &current)).transpose()?;
+        if self.workspace.structure()? != current {
+            return Err(Error::Conflict);
+        }
+        let changes = self
+            .last_structure
+            .as_ref()
+            .map(|old| compare_structures(old, &current))
+            .transpose()?;
         let structure_sha256 = current.structure_sha256.clone();
         self.last_structure = Some(current);
         self.poll_sequence = sequence;
-        Ok(ProjectPoll { sequence, structure_sha256, changes, buffers })
+        Ok(ProjectPoll {
+            sequence,
+            structure_sha256,
+            changes,
+            buffers,
+        })
     }
 
     /// Compare any two buffer versions, retaining their exact hashes.
-    pub fn diff_buffer(&self, path: &str, before: BufferSide, after: BufferSide) -> Result<TextDiff> {
+    pub fn diff_buffer(
+        &self,
+        path: &str,
+        before: BufferSide,
+        after: BufferSide,
+    ) -> Result<TextDiff> {
         let buffer = self.buffer(path)?;
         let disk = if matches!(before, BufferSide::Disk) || matches!(after, BufferSide::Disk) {
             Some(self.disk(path)?.ok_or(Error::Conflict)?)
-        } else { None };
+        } else {
+            None
+        };
         let version = |side| -> Result<TextVersion> {
             TextVersion::from_text(match side {
                 BufferSide::Base => buffer.base.clone(),
@@ -340,29 +476,52 @@ impl ProjectSession {
                 BufferSide::Disk => disk.clone().ok_or(Error::Conflict)?,
             })
         };
-        diff_text(&DiffInput { before: version(before)?, after: version(after)? })
+        diff_text(&DiffInput {
+            before: version(before)?,
+            after: version(after)?,
+        })
     }
 
     /// Checkpoint disk only; refuse unsaved buffers rather than silently omit edits.
-    pub fn create_checkpoint(&self, expected: &str, confirmed: bool, store: &mut impl super::CheckpointStore)
-        -> Result<super::CheckpointManifest> {
-        if self.buffers.values().any(Buffer::dirty) { return Err(Error::Conflict); }
+    pub fn create_checkpoint(
+        &self,
+        expected: &str,
+        confirmed: bool,
+        store: &mut impl super::CheckpointStore,
+    ) -> Result<super::CheckpointManifest> {
+        if self.buffers.values().any(Buffer::dirty) {
+            return Err(Error::Conflict);
+        }
         self.workspace.create_checkpoint(expected, confirmed, store)
     }
 
-    pub fn structure(&self) -> Result<Structure> { self.workspace.structure() }
+    pub fn structure(&self) -> Result<Structure> {
+        self.workspace.structure()
+    }
 
-    pub(crate) fn lsp_root(&self) -> &Path { &self.workspace.root }
+    pub(crate) fn lsp_root(&self) -> &Path {
+        &self.workspace.root
+    }
 
     pub(crate) fn lsp_file(&self, path: &str) -> Result<std::path::PathBuf> {
         self.buffer(path)?;
         self.workspace.resolve(path)
     }
 
-    pub fn revision(&self) -> Result<Manifest> { self.workspace.revision() }
+    pub fn revision(&self) -> Result<Manifest> {
+        self.workspace.revision()
+    }
 
-    pub fn review_closed_patch(&self, revision: &str, patch: &Patch) -> Result<RevisionPatchReview> {
-        if self.buffers.keys().any(|p| p.to_lowercase() == patch.path.to_lowercase()) {
+    pub fn review_closed_patch(
+        &self,
+        revision: &str,
+        patch: &Patch,
+    ) -> Result<RevisionPatchReview> {
+        if self
+            .buffers
+            .keys()
+            .any(|p| p.to_lowercase() == patch.path.to_lowercase())
+        {
             return Err(Error::Conflict);
         }
         self.workspace.review_patch_at(revision, patch)
@@ -370,12 +529,22 @@ impl ProjectSession {
 
     /// Agent changes cannot target any open buffer, clean or dirty.
     /// The caller must close the buffer first or use explicit buffer resolution.
-    pub fn apply_closed_patch(&self, revision: &str, patch: &Patch, approval: &str, confirmed: bool)
-        -> Result<EditResult> {
-        if self.buffers.keys().any(|p| p.to_lowercase() == patch.path.to_lowercase()) {
+    pub fn apply_closed_patch(
+        &self,
+        revision: &str,
+        patch: &Patch,
+        approval: &str,
+        confirmed: bool,
+    ) -> Result<EditResult> {
+        if self
+            .buffers
+            .keys()
+            .any(|p| p.to_lowercase() == patch.path.to_lowercase())
+        {
             return Err(Error::Conflict);
         }
-        self.workspace.apply_patch_at(revision, patch, approval, confirmed)
+        self.workspace
+            .apply_patch_at(revision, patch, approval, confirmed)
     }
 
     /// Structural mutations must not invalidate an open buffer, even if
@@ -386,7 +555,9 @@ impl ProjectSession {
             let buffer = buffer.to_lowercase();
             for affected in &review.affected_paths {
                 let affected = affected.to_lowercase();
-                if logical_overlap(&buffer, &affected) { return Err(Error::Conflict); }
+                if logical_overlap(&buffer, &affected) {
+                    return Err(Error::Conflict);
+                }
             }
         }
         Ok(())
@@ -404,11 +575,20 @@ impl ProjectSession {
     /// Re-evaluate the open-buffer guard at application time, not only
     /// when a review was rendered. Unrelated unsaved buffers are retained.
     /// The host must serialize session operations and publish a change hint.
-    pub fn apply_structure(&mut self, expected: &str, op: &StructureOp, approval: &str,
-        confirmed: bool) -> Result<StructureResult> {
-        if !confirmed { return Err(Error::Conflict); }
+    pub fn apply_structure(
+        &mut self,
+        expected: &str,
+        op: &StructureOp,
+        approval: &str,
+        confirmed: bool,
+    ) -> Result<StructureResult> {
+        if !confirmed {
+            return Err(Error::Conflict);
+        }
         let review = self.review_structure(expected, op)?;
-        if review.approval != approval { return Err(Error::Conflict); }
+        if review.approval != approval {
+            return Err(Error::Conflict);
+        }
         self.workspace.apply_structure(expected, op, approval, true)
     }
 
@@ -419,16 +599,27 @@ impl ProjectSession {
         Ok(review)
     }
 
-    pub fn apply_structure_undo(&mut self, checkpoint: &str, approval: &str, confirmed: bool)
-        -> Result<StructureResult> {
-        if !confirmed { return Err(Error::Conflict); }
+    pub fn apply_structure_undo(
+        &mut self,
+        checkpoint: &str,
+        approval: &str,
+        confirmed: bool,
+    ) -> Result<StructureResult> {
+        if !confirmed {
+            return Err(Error::Conflict);
+        }
         let review = self.review_structure_undo(checkpoint)?;
-        if review.approval != approval { return Err(Error::Conflict); }
-        self.workspace.apply_structure_undo(checkpoint, approval, true)
+        if review.approval != approval {
+            return Err(Error::Conflict);
+        }
+        self.workspace
+            .apply_structure_undo(checkpoint, approval, true)
     }
 
     pub fn close_buffer(&mut self, path: &str, discard_dirty: bool) -> Result<()> {
-        if self.buffer(path)?.dirty() && !discard_dirty { return Err(Error::Conflict); }
+        if self.buffer(path)?.dirty() && !discard_dirty {
+            return Err(Error::Conflict);
+        }
         self.buffers.remove(path);
         Ok(())
     }
@@ -443,26 +634,39 @@ pub struct ProjectSessions {
 }
 
 fn logical_overlap(a: &str, b: &str) -> bool {
-    a == b || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
+    a == b
+        || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
         || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool { a.starts_with(b) || b.starts_with(a) }
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
 
 impl ProjectSessions {
     pub fn open_folder(&mut self, id: &str, root: &Path, control: &Path) -> Result<ProjectView> {
-        if id.is_empty() || id.len() > 128 ||
-            !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
             return Err(Error::Unsupported);
         }
-        if self.sessions.contains_key(id) { return Err(Error::Conflict); }
-        if self.sessions.len() >= MAX_PROJECTS { return Err(Error::Limit); }
+        if self.sessions.contains_key(id) {
+            return Err(Error::Conflict);
+        }
+        if self.sessions.len() >= MAX_PROJECTS {
+            return Err(Error::Limit);
+        }
         let root = private_dir(root)?;
         let control = private_dir(control)?;
         for session in self.sessions.values() {
             for a in [&root, &control] {
                 for b in [&session.workspace.root, &session.workspace.control] {
-                    if overlaps(a, b) { return Err(Error::Conflict); }
+                    if overlaps(a, b) {
+                        return Err(Error::Conflict);
+                    }
                 }
             }
         }
@@ -473,7 +677,10 @@ impl ProjectSessions {
     }
 
     pub fn list(&self) -> Vec<ProjectView> {
-        self.sessions.iter().map(|(id, session)| session.view(id)).collect()
+        self.sessions
+            .iter()
+            .map(|(id, session)| session.view(id))
+            .collect()
     }
 
     pub fn project(&self, id: &str) -> Result<&ProjectSession> {
@@ -486,7 +693,9 @@ impl ProjectSessions {
 
     pub fn close(&mut self, id: &str, discard_dirty: bool) -> Result<()> {
         let session = self.project(id)?;
-        if !discard_dirty && session.buffers.values().any(Buffer::dirty) { return Err(Error::Conflict); }
+        if !discard_dirty && session.buffers.values().any(Buffer::dirty) {
+            return Err(Error::Conflict);
+        }
         self.sessions.remove(id);
         Ok(())
     }
@@ -526,8 +735,14 @@ impl ProjectSessions {
             return Err(Error::Limit);
         }
         let project = self.project_mut(id)?;
-        if project.schedule.is_some() { return Err(Error::Conflict); }
-        project.schedule = Some(PollSchedule { debounce, due: Some(now), failures: 0 });
+        if project.schedule.is_some() {
+            return Err(Error::Conflict);
+        }
+        project.schedule = Some(PollSchedule {
+            debounce,
+            due: Some(now),
+            failures: 0,
+        });
         self.last_schedule_time = Some(now);
         Ok(())
     }
@@ -543,9 +758,15 @@ impl ProjectSessions {
     /// during error backoff. Hints contain no untrusted filesystem paths.
     pub fn notify_change(&mut self, id: &str, now: Instant, overflow: bool) -> Result<()> {
         self.check_schedule_time(now)?;
-        let schedule = self.project_mut(id)?.schedule.as_mut().ok_or(Error::Unsupported)?;
+        let schedule = self
+            .project_mut(id)?
+            .schedule
+            .as_mut()
+            .ok_or(Error::Unsupported)?;
         if schedule.failures == 0 {
-            let due = if overflow { now } else {
+            let due = if overflow {
+                now
+            } else {
                 now.checked_add(schedule.debounce).ok_or(Error::Limit)?
             };
             schedule.due = Some(schedule.due.map_or(due, |old| old.min(due)));
@@ -557,7 +778,10 @@ impl ProjectSessions {
     /// Host may sleep until this deadline or wake early on a watcher hint.
     /// None means idle; a successful scan does not schedule another scan.
     pub fn next_poll_deadline(&self) -> Option<Instant> {
-        self.sessions.values().filter_map(|p| p.schedule.as_ref()?.due).min()
+        self.sessions
+            .values()
+            .filter_map(|p| p.schedule.as_ref()?.due)
+            .min()
     }
 
     /// Synchronous, bounded number of scans, ordered oldest deadline first.
@@ -566,13 +790,19 @@ impl ProjectSessions {
     /// existing poll_changes contract retains the last successful baseline.
     pub fn poll_due(&mut self, now: Instant, budget: usize) -> Result<Vec<ScheduledPoll>> {
         self.check_schedule_time(now)?;
-        if budget == 0 || budget > MAX_PROJECTS { return Err(Error::Limit); }
+        if budget == 0 || budget > MAX_PROJECTS {
+            return Err(Error::Limit);
+        }
         // Verify representability before any scan can advance a baseline.
         now.checked_add(MAX_RETRY).ok_or(Error::Limit)?;
-        let mut due: Vec<_> = self.sessions.iter().filter_map(|(id, p)| {
-            let deadline = p.schedule.as_ref()?.due?;
-            (deadline <= now).then(|| (deadline, id.clone()))
-        }).collect();
+        let mut due: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, p)| {
+                let deadline = p.schedule.as_ref()?.due?;
+                (deadline <= now).then(|| (deadline, id.clone()))
+            })
+            .collect();
         due.sort_unstable();
         self.last_schedule_time = Some(now);
         let mut reports = Vec::new();
@@ -589,7 +819,10 @@ impl ProjectSessions {
                 let retry = schedule.debounce.saturating_mul(factor).min(MAX_RETRY);
                 schedule.due = Some(now.checked_add(retry).ok_or(Error::Limit)?);
             }
-            reports.push(ScheduledPoll { project_id: id, result });
+            reports.push(ScheduledPoll {
+                project_id: id,
+                result,
+            });
         }
         Ok(reports)
     }

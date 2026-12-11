@@ -1,6 +1,13 @@
-use ai_workspace::{Error, MAX_FILE, Workspace, Patch, MergeInput, Manifest, StructureOp, DiffInput, diff_text, merge_preview, compare_manifests};
-use serde::{Serialize, Deserialize};
-use std::{io::{self, Read}, path::Path, process::ExitCode};
+use ai_workspace::{
+    DiffInput, Error, MAX_FILE, Manifest, MergeInput, Patch, StructureOp, Workspace,
+    compare_manifests, diff_text, merge_preview,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Read},
+    path::Path,
+    process::ExitCode,
+};
 
 const USAGE: &str = "Offline laboratory ONLY; use a private, quiescent copy without secrets.\n\
 workspace-probe <absolute-root> <absolute-control-dir> list [relative-dir]\n\
@@ -35,16 +42,27 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
 const MAX_JSON: usize = 24 * MAX_FILE;
 fn input_json<T: serde::de::DeserializeOwned>() -> Result<T, Box<dyn std::error::Error>> {
     let mut raw = Vec::new();
-    io::stdin().lock().take(MAX_JSON as u64 + 1).read_to_end(&mut raw)?;
-    if raw.len() > MAX_JSON { return Err(Error::Limit.into()); }
+    io::stdin()
+        .lock()
+        .take(MAX_JSON as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_JSON {
+        return Err(Error::Limit.into());
+    }
     Ok(serde_json::from_slice(&raw)?)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Comparison { base: Manifest, target: Manifest }
+struct Comparison {
+    base: Manifest,
+    target: Manifest,
+}
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args == ["--help"] { println!("{USAGE}"); return Ok(()); }
+    if args.is_empty() || args == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let (root, control, command) = match args.as_slice() {
         [root, control, command @ ..] if !command.is_empty() => (root, control, command),
         _ => return Err("invalid arguments; use --help".into()),
@@ -52,24 +70,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Parse command shape before opening the control directory or creating a lock.
     let shape: Vec<&str> = command.iter().map(String::as_str).collect();
     match shape.as_slice() {
-        ["list"] | ["list", _] | ["read", _, _, _] | ["search", _, _, _]
-        | ["replace", _, _] | ["rollback", _] | ["manifest"] | ["search-tree", _, _]
-        | ["compare-manifests"] | ["review-patch"] | ["apply-patch", _, "--confirm"] | ["merge-preview"]
-        | ["revision"] | ["changes-since"] | ["search-at", _, _, _] | ["review-at", _]
-        | ["apply-at", _, _, "--confirm"] | ["diff-text"] | ["structure"] | ["review-structure", _]
-        | ["apply-structure", _, _, "--confirm"] | ["undo-structure", _, "--confirm"] => {},
+        ["list"]
+        | ["list", _]
+        | ["read", _, _, _]
+        | ["search", _, _, _]
+        | ["replace", _, _]
+        | ["rollback", _]
+        | ["manifest"]
+        | ["search-tree", _, _]
+        | ["compare-manifests"]
+        | ["review-patch"]
+        | ["apply-patch", _, "--confirm"]
+        | ["merge-preview"]
+        | ["revision"]
+        | ["changes-since"]
+        | ["search-at", _, _, _]
+        | ["review-at", _]
+        | ["apply-at", _, _, "--confirm"]
+        | ["diff-text"]
+        | ["structure"]
+        | ["review-structure", _]
+        | ["apply-structure", _, _, "--confirm"]
+        | ["undo-structure", _, "--confirm"] => {}
         _ => return Err("invalid command; use --help".into()),
     }
     let workspace = Workspace::open(Path::new(root), Path::new(control))?;
     match shape.as_slice() {
         ["list"] => emit(&workspace.list(None)?),
         ["list", dir] => emit(&workspace.list(Some(dir))?),
-        ["read", file, offset, length] => emit(&workspace.read(file, offset.parse()?, length.parse()?)?),
+        ["read", file, offset, length] => {
+            emit(&workspace.read(file, offset.parse()?, length.parse()?)?)
+        }
         ["search", file, needle, limit] => emit(&workspace.search(file, needle, limit.parse()?)?),
         ["replace", file, expected] => {
             let mut input = Vec::new();
-            io::stdin().lock().take(MAX_FILE as u64 + 1).read_to_end(&mut input)?;
-            if input.len() > MAX_FILE { return Err(Error::Limit.into()); }
+            io::stdin()
+                .lock()
+                .take(MAX_FILE as u64 + 1)
+                .read_to_end(&mut input)?;
+            if input.len() > MAX_FILE {
+                return Err(Error::Limit.into());
+            }
             emit(&workspace.replace(file, expected, &input)?)
         }
         ["rollback", checkpoint] => emit(&workspace.rollback(checkpoint)?),
@@ -88,14 +129,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let op: StructureOp = input_json()?;
             emit(&workspace.apply_structure(expected, &op, approval, true)?)
         }
-        ["undo-structure", checkpoint, "--confirm"] =>
-            emit(&workspace.undo_structure(checkpoint, true)?),
+        ["undo-structure", checkpoint, "--confirm"] => {
+            emit(&workspace.undo_structure(checkpoint, true)?)
+        }
         ["changes-since"] => {
             let base: Manifest = input_json()?;
             emit(&workspace.changes_since(&base)?)
         }
-        ["search-at", expected, needle, limit] =>
-            emit(&workspace.search_tree_at(expected, needle, limit.parse()?)?),
+        ["search-at", expected, needle, limit] => {
+            emit(&workspace.search_tree_at(expected, needle, limit.parse()?)?)
+        }
         ["review-at", expected] => {
             let patch: Patch = input_json()?;
             emit(&workspace.review_patch_at(expected, &patch)?)
@@ -127,6 +170,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => { eprintln!("workspace-probe: {error}"); ExitCode::FAILURE }
+        Err(error) => {
+            eprintln!("workspace-probe: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

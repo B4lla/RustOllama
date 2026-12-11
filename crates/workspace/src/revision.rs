@@ -1,8 +1,10 @@
 //! Optimistic revision-bound operations for the existing offline fixture.
 //! The revision identifies observable eligible files, not a durable snapshot,
 //! authorization grant, OS lock, or revision of excluded/unobserved data.
-use super::{compare_manifests, digest, valid_hash, EditResult, Error, Manifest,
-    ManifestDiff, Patch, PatchReview, Result, TreeSearch, Workspace};
+use super::{
+    EditResult, Error, Manifest, ManifestDiff, Patch, PatchReview, Result, TreeSearch, Workspace,
+    compare_manifests, digest, valid_hash,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,9 +45,7 @@ impl Workspace {
 
     /// Reject stale observations both before and after search, including
     /// truncated results. An ABA change between observations is not detected.
-    pub fn search_tree_at(
-        &self, expected: &str, needle: &str, limit: usize,
-    ) -> Result<TreeSearch> {
+    pub fn search_tree_at(&self, expected: &str, needle: &str, limit: usize) -> Result<TreeSearch> {
         self.require_revision(expected)?;
         let result = self.search_tree(needle, limit)?;
         if result.manifest_sha256 != expected || result.unobserved != 0 {
@@ -57,12 +57,11 @@ impl Workspace {
 
     /// Bind the existing exact file-level review to a global observation.
     /// The file must have been present in that observation, with that hash.
-    pub fn review_patch_at(
-        &self, expected: &str, patch: &Patch,
-    ) -> Result<RevisionPatchReview> {
+    pub fn review_patch_at(&self, expected: &str, patch: &Patch) -> Result<RevisionPatchReview> {
         let manifest = self.require_revision(expected)?;
         if !manifest.files.iter().any(|f| {
-            f.path == patch.path && f.sha256 == patch.expected_sha256
+            f.path == patch.path
+                && f.sha256 == patch.expected_sha256
                 && f.kind == super::FileKind::Text
         }) {
             return Err(Error::Conflict);
@@ -70,7 +69,9 @@ impl Workspace {
         let review = self.review_patch(patch)?;
         self.require_revision(expected)?;
         let approval_sha256 = digest(&serde_json::to_vec(&(
-            "rust-ai-workspace-revision-review-v1", expected, &review.review_sha256,
+            "rust-ai-workspace-revision-review-v1",
+            expected,
+            &review.review_sha256,
         ))?);
         Ok(RevisionPatchReview {
             manifest_sha256: expected.to_owned(),
@@ -83,7 +84,11 @@ impl Workspace {
     /// No write on stale revision/approval. As in the original fixture,
     /// the final checks and OS rename are not atomic against external writers.
     pub fn apply_patch_at(
-        &self, expected: &str, patch: &Patch, approval: &str, confirmed: bool,
+        &self,
+        expected: &str,
+        patch: &Patch,
+        approval: &str,
+        confirmed: bool,
     ) -> Result<EditResult> {
         if !confirmed || !valid_hash(approval) {
             return Err(Error::Conflict);

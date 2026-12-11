@@ -1,18 +1,30 @@
 //! Reviewed structural operations on a trusted, quiescent fixture.
 //! No product permission, hostile-writer isolation or transaction guarantee.
-use super::{as_text, digest, plain, read_bounded, segments, sync_directory,
-    valid_hash, Error, FileKind, Result, Workspace, MAX_CHECKPOINT, MAX_ENTRIES,
-    MAX_FILE, MAX_TREE_BYTES};
+use super::{
+    Error, FileKind, MAX_CHECKPOINT, MAX_ENTRIES, MAX_FILE, MAX_TREE_BYTES, Result, Workspace,
+    as_text, digest, plain, read_bounded, segments, sync_directory, valid_hash,
+};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Write}, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 const MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StructureEntry {
-    Directory { excluded: usize },
-    File { sha256: String, bytes: u64, file_kind: FileKind },
+    Directory {
+        excluded: usize,
+    },
+    File {
+        sha256: String,
+        bytes: u64,
+        file_kind: FileKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,14 +39,34 @@ pub struct Structure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StructureOp {
-    CreateFile { path: String, text: String },
-    CreateBinary { path: String, bytes: Vec<u8> },
-    CreateDirectory { path: String },
-    Move { from: String, to: String },
-    DeleteFile { path: String },
-    DeleteDirectory { path: String },
-    DeleteTree { path: String },
-    RestoreTree { path: String, entries: BTreeMap<String, TreeItem> },
+    CreateFile {
+        path: String,
+        text: String,
+    },
+    CreateBinary {
+        path: String,
+        bytes: Vec<u8>,
+    },
+    CreateDirectory {
+        path: String,
+    },
+    Move {
+        from: String,
+        to: String,
+    },
+    DeleteFile {
+        path: String,
+    },
+    DeleteDirectory {
+        path: String,
+    },
+    DeleteTree {
+        path: String,
+    },
+    RestoreTree {
+        path: String,
+        entries: BTreeMap<String, TreeItem>,
+    },
 }
 
 /// Exact content of one eligible tree member; no filesystem metadata.
@@ -81,11 +113,16 @@ fn parent(path: &str) -> &str {
 }
 
 fn within(path: &str, ancestor: &str) -> bool {
-    path == ancestor || path.strip_prefix(ancestor).is_some_and(|s| s.starts_with('/'))
+    path == ancestor
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|s| s.starts_with('/'))
 }
 
 fn validate_path(path: &str) -> Result<()> {
-    if segments(path)?.len() > MAX_DEPTH { return Err(Error::Limit); }
+    if segments(path)?.len() > MAX_DEPTH {
+        return Err(Error::Limit);
+    }
     Ok(())
 }
 
@@ -96,32 +133,47 @@ impl Structure {
         let mut folded = BTreeSet::new();
         for (path, entry) in &self.entries {
             validate_path(path)?;
-            if !folded.insert(path.to_lowercase()) { return Err(Error::Conflict); }
+            if !folded.insert(path.to_lowercase()) {
+                return Err(Error::Conflict);
+            }
             count = count.checked_add(1).ok_or(Error::Limit)?;
             let p = parent(path);
-            if !p.is_empty() && !matches!(self.entries.get(p), Some(StructureEntry::Directory { .. })) {
+            if !p.is_empty()
+                && !matches!(self.entries.get(p), Some(StructureEntry::Directory { .. }))
+            {
                 return Err(Error::Conflict);
             }
             match entry {
-                StructureEntry::Directory { excluded } =>
-                    count = count.checked_add(*excluded).ok_or(Error::Limit)?,
+                StructureEntry::Directory { excluded } => {
+                    count = count.checked_add(*excluded).ok_or(Error::Limit)?
+                }
                 StructureEntry::File { bytes, sha256, .. } => {
-                    if *bytes > MAX_FILE as u64 || !valid_hash(sha256) { return Err(Error::Conflict); }
+                    if *bytes > MAX_FILE as u64 || !valid_hash(sha256) {
+                        return Err(Error::Conflict);
+                    }
                     total = total.checked_add(*bytes).ok_or(Error::Limit)?;
                 }
             }
         }
-        if count > MAX_ENTRIES || total > MAX_TREE_BYTES { return Err(Error::Limit); }
+        if count > MAX_ENTRIES || total > MAX_TREE_BYTES {
+            return Err(Error::Limit);
+        }
         self.structure_sha256 = digest(&serde_json::to_vec(&(
-            "rust-ai-workspace-structure-v1", &self.root_sha256,
-            self.root_excluded, &self.entries,
+            "rust-ai-workspace-structure-v1",
+            &self.root_sha256,
+            self.root_excluded,
+            &self.entries,
         ))?);
         Ok(())
     }
 
     fn destination(&self, path: &str) -> Result<()> {
         validate_path(path)?;
-        if self.entries.keys().any(|p| p.to_lowercase() == path.to_lowercase()) {
+        if self
+            .entries
+            .keys()
+            .any(|p| p.to_lowercase() == path.to_lowercase())
+        {
             return Err(Error::Conflict);
         }
         let p = parent(path);
@@ -141,25 +193,41 @@ fn validate_tree(path: &str, entries: &BTreeMap<String, TreeItem>) -> Result<()>
     let mut folded = BTreeSet::new();
     for (member, item) in entries {
         validate_path(member)?;
-        if !within(member, path) || !folded.insert(member.to_lowercase())
-            || (member != path && !matches!(entries.get(parent(member)), Some(TreeItem::Directory))) {
+        if !within(member, path)
+            || !folded.insert(member.to_lowercase())
+            || (member != path && !matches!(entries.get(parent(member)), Some(TreeItem::Directory)))
+        {
             return Err(Error::InvalidCheckpoint);
         }
         if let TreeItem::File { bytes } = item {
             total = total.checked_add(bytes.len()).ok_or(Error::Limit)?;
-            if bytes.len() > MAX_FILE || total > MAX_CHECKPOINT / 4 { return Err(Error::Limit); }
+            if bytes.len() > MAX_FILE || total > MAX_CHECKPOINT / 4 {
+                return Err(Error::Limit);
+            }
         }
     }
     // A restore must also be deletable under the inverse record budget.
     // Reserve room for the record's hashes, root and envelope.
-    if serde_json::to_vec(&StructureOp::RestoreTree { path: path.into(), entries: entries.clone() })?.len()
-        > MAX_CHECKPOINT - 1024 { return Err(Error::Limit); }
+    if serde_json::to_vec(&StructureOp::RestoreTree {
+        path: path.into(),
+        entries: entries.clone(),
+    })?
+    .len()
+        > MAX_CHECKPOINT - 1024
+    {
+        return Err(Error::Limit);
+    }
     Ok(())
 }
 
 fn tree_path(root: &Path, path: &str, member: &str) -> Result<PathBuf> {
-    if member == path { return Ok(root.to_owned()); }
-    let relative = member.strip_prefix(path).and_then(|s| s.strip_prefix('/')).ok_or(Error::UnsafePath)?;
+    if member == path {
+        return Ok(root.to_owned());
+    }
+    let relative = member
+        .strip_prefix(path)
+        .and_then(|s| s.strip_prefix('/'))
+        .ok_or(Error::UnsafePath)?;
     validate_path(relative)?;
     Ok(root.join(relative))
 }
@@ -181,12 +249,18 @@ fn verify_tree(root: &Path, path: &str, entries: &BTreeMap<String, TreeItem>) ->
                 for entry in fs::read_dir(&target)? {
                     entry?;
                     seen += 1;
-                    if seen > expected { return Err(Error::Conflict); }
+                    if seen > expected {
+                        return Err(Error::Conflict);
+                    }
                 }
-                if seen != expected { return Err(Error::Conflict); }
+                if seen != expected {
+                    return Err(Error::Conflict);
+                }
             }
             TreeItem::File { bytes } if metadata.is_file() => {
-                if read_bounded(&target, MAX_FILE)? != *bytes { return Err(Error::Conflict); }
+                if read_bounded(&target, MAX_FILE)? != *bytes {
+                    return Err(Error::Conflict);
+                }
             }
             _ => return Err(Error::Conflict),
         }
@@ -199,50 +273,78 @@ impl Workspace {
     /// eligible file hashes. Excluded contents and permissions are not hashed.
     pub fn structure(&self) -> Result<Structure> {
         let manifest = self.revision()?;
-        let mut files: BTreeMap<_, _> = manifest.files.iter()
-            .map(|f| (f.path.clone(), f)).collect();
+        let mut files: BTreeMap<_, _> =
+            manifest.files.iter().map(|f| (f.path.clone(), f)).collect();
         let mut state = Structure {
-            root_sha256: manifest.root_sha256.clone(), root_excluded: 0,
-            entries: BTreeMap::new(), structure_sha256: String::new(),
+            root_sha256: manifest.root_sha256.clone(),
+            root_excluded: 0,
+            entries: BTreeMap::new(),
+            structure_sha256: String::new(),
         };
         let mut pending = vec![String::new()];
         let mut seen = 0_usize;
         let mut excluded = 0_usize;
         while let Some(dir) = pending.pop() {
             let listing = self.list(if dir.is_empty() { None } else { Some(&dir) })?;
-            seen = seen.checked_add(listing.entries.len()).and_then(|n| n.checked_add(listing.skipped))
+            seen = seen
+                .checked_add(listing.entries.len())
+                .and_then(|n| n.checked_add(listing.skipped))
                 .ok_or(Error::Limit)?;
-            if seen > MAX_ENTRIES { return Err(Error::Limit); }
+            if seen > MAX_ENTRIES {
+                return Err(Error::Limit);
+            }
             excluded += listing.skipped;
             if dir.is_empty() {
                 state.root_excluded = listing.skipped;
             } else {
-                state.entries.insert(dir.clone(), StructureEntry::Directory { excluded: listing.skipped });
+                state.entries.insert(
+                    dir.clone(),
+                    StructureEntry::Directory {
+                        excluded: listing.skipped,
+                    },
+                );
             }
             for item in listing.entries {
-                let path = if dir.is_empty() { item.name } else { format!("{dir}/{}", item.name) };
+                let path = if dir.is_empty() {
+                    item.name
+                } else {
+                    format!("{dir}/{}", item.name)
+                };
                 validate_path(&path)?;
                 if item.directory {
                     pending.push(path);
                 } else {
                     let file = files.remove(&path).ok_or(Error::Conflict)?;
-                    if item.bytes != Some(file.bytes) { return Err(Error::Conflict); }
-                    state.entries.insert(path, StructureEntry::File {
-                        sha256: file.sha256.clone(), bytes: file.bytes, file_kind: file.kind,
-                    });
+                    if item.bytes != Some(file.bytes) {
+                        return Err(Error::Conflict);
+                    }
+                    state.entries.insert(
+                        path,
+                        StructureEntry::File {
+                            sha256: file.sha256.clone(),
+                            bytes: file.bytes,
+                            file_kind: file.kind,
+                        },
+                    );
                 }
             }
         }
-        if !files.is_empty() || excluded != manifest.excluded { return Err(Error::Conflict); }
+        if !files.is_empty() || excluded != manifest.excluded {
+            return Err(Error::Conflict);
+        }
         self.require_revision(&manifest.manifest_sha256)?;
         state.refresh()?;
         Ok(state)
     }
 
     fn require_structure(&self, expected: &str) -> Result<Structure> {
-        if !valid_hash(expected) { return Err(Error::Conflict); }
+        if !valid_hash(expected) {
+            return Err(Error::Conflict);
+        }
         let state = self.structure()?;
-        if state.structure_sha256 != expected { return Err(Error::Conflict); }
+        if state.structure_sha256 != expected {
+            return Err(Error::Conflict);
+        }
         Ok(state)
     }
 
@@ -252,7 +354,10 @@ impl Workspace {
         let inverse = match op {
             StructureOp::DeleteTree { path } => {
                 validate_path(path)?;
-                if !matches!(state.entries.get(path), Some(StructureEntry::Directory { .. })) {
+                if !matches!(
+                    state.entries.get(path),
+                    Some(StructureEntry::Directory { .. })
+                ) {
                     return Err(Error::Unsupported);
                 }
                 let mut entries = BTreeMap::new();
@@ -261,12 +366,20 @@ impl Workspace {
                     let item = match entry {
                         StructureEntry::Directory { excluded: 0 } => TreeItem::Directory,
                         StructureEntry::Directory { .. } => return Err(Error::Excluded),
-                        StructureEntry::File { sha256, bytes, file_kind } => {
+                        StructureEntry::File {
+                            sha256,
+                            bytes,
+                            file_kind,
+                        } => {
                             total = total.checked_add(*bytes as usize).ok_or(Error::Limit)?;
-                            if total > MAX_CHECKPOINT / 4 { return Err(Error::Limit); }
+                            if total > MAX_CHECKPOINT / 4 {
+                                return Err(Error::Limit);
+                            }
                             let content = self.bytes(member)?;
-                            if content.len() as u64 != *bytes || digest(&content) != *sha256
-                                || (as_text(&content).is_ok() != (*file_kind == FileKind::Text)) {
+                            if content.len() as u64 != *bytes
+                                || digest(&content) != *sha256
+                                || (as_text(&content).is_ok() != (*file_kind == FileKind::Text))
+                            {
                                 return Err(Error::Conflict);
                             }
                             TreeItem::File { bytes: content }
@@ -276,8 +389,13 @@ impl Workspace {
                     affected_paths.push(member.clone());
                 }
                 validate_tree(path, &entries)?;
-                for member in entries.keys() { state.entries.remove(member); }
-                StructureOp::RestoreTree { path: path.clone(), entries }
+                for member in entries.keys() {
+                    state.entries.remove(member);
+                }
+                StructureOp::RestoreTree {
+                    path: path.clone(),
+                    entries,
+                }
             }
             StructureOp::RestoreTree { path, entries } => {
                 state.destination(path)?;
@@ -287,8 +405,13 @@ impl Workspace {
                     let entry = match item {
                         TreeItem::Directory => StructureEntry::Directory { excluded: 0 },
                         TreeItem::File { bytes } => StructureEntry::File {
-                            sha256: digest(bytes), bytes: bytes.len() as u64,
-                            file_kind: if as_text(bytes).is_ok() { FileKind::Text } else { FileKind::Binary },
+                            sha256: digest(bytes),
+                            bytes: bytes.len() as u64,
+                            file_kind: if as_text(bytes).is_ok() {
+                                FileKind::Text
+                            } else {
+                                FileKind::Binary
+                            },
                         },
                     };
                     state.entries.insert(member.clone(), entry);
@@ -298,43 +421,73 @@ impl Workspace {
             }
             StructureOp::CreateFile { path, text } => {
                 state.destination(path)?;
-                if text.len() > MAX_FILE { return Err(Error::Limit); }
+                if text.len() > MAX_FILE {
+                    return Err(Error::Limit);
+                }
                 as_text(text.as_bytes())?;
-                state.entries.insert(path.clone(), StructureEntry::File {
-                    sha256: digest(text.as_bytes()), bytes: text.len() as u64, file_kind: FileKind::Text,
-                });
+                state.entries.insert(
+                    path.clone(),
+                    StructureEntry::File {
+                        sha256: digest(text.as_bytes()),
+                        bytes: text.len() as u64,
+                        file_kind: FileKind::Text,
+                    },
+                );
                 affected_paths.push(path.clone());
                 StructureOp::DeleteFile { path: path.clone() }
             }
             StructureOp::CreateBinary { path, bytes } => {
                 state.destination(path)?;
-                if bytes.len() > MAX_FILE { return Err(Error::Limit); }
-                if as_text(bytes).is_ok() { return Err(Error::Unsupported); }
-                state.entries.insert(path.clone(), StructureEntry::File {
-                    sha256: digest(bytes), bytes: bytes.len() as u64, file_kind: FileKind::Binary,
-                });
+                if bytes.len() > MAX_FILE {
+                    return Err(Error::Limit);
+                }
+                if as_text(bytes).is_ok() {
+                    return Err(Error::Unsupported);
+                }
+                state.entries.insert(
+                    path.clone(),
+                    StructureEntry::File {
+                        sha256: digest(bytes),
+                        bytes: bytes.len() as u64,
+                        file_kind: FileKind::Binary,
+                    },
+                );
                 affected_paths.push(path.clone());
                 StructureOp::DeleteFile { path: path.clone() }
             }
             StructureOp::CreateDirectory { path } => {
                 state.destination(path)?;
-                state.entries.insert(path.clone(), StructureEntry::Directory { excluded: 0 });
+                state
+                    .entries
+                    .insert(path.clone(), StructureEntry::Directory { excluded: 0 });
                 affected_paths.push(path.clone());
                 StructureOp::DeleteDirectory { path: path.clone() }
             }
             StructureOp::DeleteFile { path } => {
                 validate_path(path)?;
-                let Some(StructureEntry::File { sha256, file_kind, .. }) = state.entries.get(path)
-                    else { return Err(Error::Unsupported); };
+                let Some(StructureEntry::File {
+                    sha256, file_kind, ..
+                }) = state.entries.get(path)
+                else {
+                    return Err(Error::Unsupported);
+                };
                 let bytes = self.bytes(path)?;
-                if digest(&bytes) != *sha256 { return Err(Error::Conflict); }
+                if digest(&bytes) != *sha256 {
+                    return Err(Error::Conflict);
+                }
                 let inverse = match file_kind {
                     FileKind::Text => StructureOp::CreateFile {
-                        path: path.clone(), text: as_text(&bytes)?.to_owned(),
+                        path: path.clone(),
+                        text: as_text(&bytes)?.to_owned(),
                     },
                     FileKind::Binary => {
-                        if as_text(&bytes).is_ok() { return Err(Error::Conflict); }
-                        StructureOp::CreateBinary { path: path.clone(), bytes }
+                        if as_text(&bytes).is_ok() {
+                            return Err(Error::Conflict);
+                        }
+                        StructureOp::CreateBinary {
+                            path: path.clone(),
+                            bytes,
+                        }
                     }
                 };
                 state.entries.remove(path);
@@ -343,8 +496,11 @@ impl Workspace {
             }
             StructureOp::DeleteDirectory { path } => {
                 validate_path(path)?;
-                if !matches!(state.entries.get(path), Some(StructureEntry::Directory { excluded: 0 }))
-                    || state.entries.keys().any(|p| p != path && within(p, path)) {
+                if !matches!(
+                    state.entries.get(path),
+                    Some(StructureEntry::Directory { excluded: 0 })
+                ) || state.entries.keys().any(|p| p != path && within(p, path))
+                {
                     return Err(Error::Unsupported);
                 }
                 state.entries.remove(path);
@@ -357,8 +513,12 @@ impl Workspace {
                 if within(to, from) || !state.entries.contains_key(from) {
                     return Err(Error::Conflict);
                 }
-                let moved: Vec<_> = state.entries.iter().filter(|(p, _)| within(p, from))
-                    .map(|(p, entry)| (p.clone(), entry.clone())).collect();
+                let moved: Vec<_> = state
+                    .entries
+                    .iter()
+                    .filter(|(p, _)| within(p, from))
+                    .map(|(p, entry)| (p.clone(), entry.clone()))
+                    .collect();
                 for (p, entry) in &moved {
                     if matches!(entry, StructureEntry::Directory { excluded } if *excluded != 0) {
                         return Err(Error::Excluded);
@@ -368,32 +528,52 @@ impl Workspace {
                 for (p, entry) in moved {
                     let suffix = p.strip_prefix(from.as_str()).ok_or(Error::Conflict)?;
                     let target = format!("{to}{suffix}");
-                    if state.entries.contains_key(&target) { return Err(Error::Conflict); }
+                    if state.entries.contains_key(&target) {
+                        return Err(Error::Conflict);
+                    }
                     affected_paths.push(p);
                     affected_paths.push(target.clone());
                     state.entries.insert(target, entry);
                 }
-                StructureOp::Move { from: to.clone(), to: from.clone() }
+                StructureOp::Move {
+                    from: to.clone(),
+                    to: from.clone(),
+                }
             }
         };
         state.refresh()?;
         self.require_structure(expected)?;
         let record = Record {
-            version: 1, root_sha256: state.root_sha256, before: expected.to_owned(),
-            after: state.structure_sha256, inverse,
+            version: 1,
+            root_sha256: state.root_sha256,
+            before: expected.to_owned(),
+            after: state.structure_sha256,
+            inverse,
         };
         let bytes = serde_json::to_vec(&record)?;
-        if bytes.len() > MAX_CHECKPOINT { return Err(Error::Limit); }
+        if bytes.len() > MAX_CHECKPOINT {
+            return Err(Error::Limit);
+        }
         let checkpoint = digest(&bytes);
         let approval = digest(&serde_json::to_vec(&(
-            "rust-ai-workspace-structure-review-v1", op, &record.before,
-            &record.after, &checkpoint,
+            "rust-ai-workspace-structure-review-v1",
+            op,
+            &record.before,
+            &record.after,
+            &checkpoint,
         ))?);
         affected_paths.sort();
         affected_paths.dedup();
-        Ok(Plan { review: StructureReview {
-            before: record.before, after: record.after, approval, checkpoint, affected_paths,
-        }, record: bytes })
+        Ok(Plan {
+            review: StructureReview {
+                before: record.before,
+                after: record.after,
+                approval,
+                checkpoint,
+                affected_paths,
+            },
+            record: bytes,
+        })
     }
 
     pub fn review_structure(&self, expected: &str, op: &StructureOp) -> Result<StructureReview> {
@@ -403,7 +583,11 @@ impl Workspace {
     fn new_path(&self, logical: &str) -> Result<PathBuf> {
         validate_path(logical)?;
         let directory = parent(logical);
-        let parent_path = if directory.is_empty() { self.root.clone() } else { self.resolve(directory)? };
+        let parent_path = if directory.is_empty() {
+            self.root.clone()
+        } else {
+            self.resolve(directory)?
+        };
         let name = logical.rsplit('/').next().ok_or(Error::UnsafePath)?;
         let path = parent_path.join(name);
         match fs::symlink_metadata(&path) {
@@ -414,12 +598,14 @@ impl Workspace {
     }
 
     fn publish_record(&self, plan: &Plan) -> Result<()> {
-        let path = self.control.join(format!("structure-{}.json", plan.review.checkpoint));
+        let path = self
+            .control
+            .join(format!("structure-{}.json", plan.review.checkpoint));
         let mut stage = tempfile::NamedTempFile::new_in(&self.control)?;
         stage.write_all(&plan.record)?;
         stage.as_file().sync_all()?;
         match stage.persist_noclobber(&path) {
-            Ok(_) => {},
+            Ok(_) => {}
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
                 if read_bounded(&path, MAX_CHECKPOINT)? != plan.record {
                     return Err(Error::InvalidCheckpoint);
@@ -443,7 +629,12 @@ impl Workspace {
     /// Move the entire reviewed directory outside the live tree before
     /// deleting its known members. No cross-volume copy fallback. Keep a
     /// deterministic recovery directory if any post-rename operation fails.
-    fn delete_tree(&self, path: &str, entries: &BTreeMap<String, TreeItem>, checkpoint: &str) -> Result<()> {
+    fn delete_tree(
+        &self,
+        path: &str,
+        entries: &BTreeMap<String, TreeItem>,
+        checkpoint: &str,
+    ) -> Result<()> {
         let source = self.resolve(path)?;
         let quarantine = self.control.join(format!("structure-trash-{checkpoint}"));
         fs::create_dir(&quarantine)?;
@@ -463,7 +654,9 @@ impl Workspace {
             match item {
                 TreeItem::Directory => fs::remove_dir(&target)?,
                 TreeItem::File { bytes } => {
-                    if read_bounded(&target, MAX_FILE)? != *bytes { return Err(Error::Conflict); }
+                    if read_bounded(&target, MAX_FILE)? != *bytes {
+                        return Err(Error::Conflict);
+                    }
                     fs::remove_file(&target)?;
                 }
             }
@@ -477,14 +670,21 @@ impl Workspace {
         validate_tree(path, entries)?;
         let destination = self.new_path(path)?;
         let parent = destination.parent().ok_or(Error::UnsafePath)?;
-        let stage = tempfile::Builder::new().prefix(".workspace-tree-").tempdir_in(parent)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".workspace-tree-")
+            .tempdir_in(parent)?;
         for (member, item) in entries {
-            if member == path { continue; }
+            if member == path {
+                continue;
+            }
             let target = tree_path(stage.path(), path, member)?;
             match item {
                 TreeItem::Directory => fs::create_dir(&target)?,
                 TreeItem::File { bytes } => {
-                    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)?;
                     file.write_all(bytes)?;
                     file.sync_all()?;
                 }
@@ -496,7 +696,9 @@ impl Workspace {
                 sync_directory(&tree_path(stage.path(), path, member)?)?;
             }
         }
-        if self.new_path(path)? != destination { return Err(Error::Conflict); }
+        if self.new_path(path)? != destination {
+            return Err(Error::Conflict);
+        }
         fs::rename(stage.path(), &destination)?;
         sync_directory(parent)
     }
@@ -505,9 +707,16 @@ impl Workspace {
         match op {
             StructureOp::DeleteTree { path } => {
                 let record: Record = serde_json::from_slice(&plan.record)?;
-                let StructureOp::RestoreTree { path: original, entries } = record.inverse
-                    else { return Err(Error::InvalidCheckpoint); };
-                if original != *path { return Err(Error::InvalidCheckpoint); }
+                let StructureOp::RestoreTree {
+                    path: original,
+                    entries,
+                } = record.inverse
+                else {
+                    return Err(Error::InvalidCheckpoint);
+                };
+                if original != *path {
+                    return Err(Error::InvalidCheckpoint);
+                }
                 validate_tree(path, &entries)?;
                 self.delete_tree(path, &entries, &plan.review.checkpoint)?;
             }
@@ -523,7 +732,9 @@ impl Workspace {
                 let source = self.resolve(path)?;
                 let meta = fs::symlink_metadata(&source)?;
                 plain(&meta)?;
-                if !meta.is_file() { return Err(Error::Unsupported); }
+                if !meta.is_file() {
+                    return Err(Error::Unsupported);
+                }
                 fs::remove_file(&source)?;
                 sync_directory(source.parent().ok_or(Error::UnsafePath)?)?;
             }
@@ -554,29 +765,54 @@ impl Workspace {
         // An error here may mean the operation already took effect. Do not retry
         // automatically: compare the current digest against both review states.
         self.require_structure(&plan.review.after)?;
-        Ok(StructureResult { before: plan.review.before.clone(), after: plan.review.after.clone(),
-            checkpoint: plan.review.checkpoint.clone() })
+        Ok(StructureResult {
+            before: plan.review.before.clone(),
+            after: plan.review.after.clone(),
+            checkpoint: plan.review.checkpoint.clone(),
+        })
     }
 
-    pub fn apply_structure(&self, expected: &str, op: &StructureOp, approval: &str, confirmed: bool)
-        -> Result<StructureResult> {
-        if !confirmed || !valid_hash(approval) { return Err(Error::Conflict); }
+    pub fn apply_structure(
+        &self,
+        expected: &str,
+        op: &StructureOp,
+        approval: &str,
+        confirmed: bool,
+    ) -> Result<StructureResult> {
+        if !confirmed || !valid_hash(approval) {
+            return Err(Error::Conflict);
+        }
         let plan = self.plan_structure(expected, op)?;
-        if plan.review.approval != approval { return Err(Error::Conflict); }
+        if plan.review.approval != approval {
+            return Err(Error::Conflict);
+        }
         self.commit_structure(op, &plan)
     }
 
     fn plan_structure_undo(&self, checkpoint: &str) -> Result<(StructureOp, Plan)> {
-        if !valid_hash(checkpoint) { return Err(Error::InvalidCheckpoint); }
-        let bytes = read_bounded(&self.control.join(format!("structure-{checkpoint}.json")), MAX_CHECKPOINT)?;
-        if digest(&bytes) != checkpoint { return Err(Error::InvalidCheckpoint); }
+        if !valid_hash(checkpoint) {
+            return Err(Error::InvalidCheckpoint);
+        }
+        let bytes = read_bounded(
+            &self.control.join(format!("structure-{checkpoint}.json")),
+            MAX_CHECKPOINT,
+        )?;
+        if digest(&bytes) != checkpoint {
+            return Err(Error::InvalidCheckpoint);
+        }
         let record: Record = serde_json::from_slice(&bytes)?;
-        if record.version != 1 || !valid_hash(&record.before) || !valid_hash(&record.after)
-            || record.before == record.after || record.root_sha256 != self.structure()?.root_sha256 {
+        if record.version != 1
+            || !valid_hash(&record.before)
+            || !valid_hash(&record.after)
+            || record.before == record.after
+            || record.root_sha256 != self.structure()?.root_sha256
+        {
             return Err(Error::InvalidCheckpoint);
         }
         let plan = self.plan_structure(&record.after, &record.inverse)?;
-        if plan.review.after != record.before { return Err(Error::InvalidCheckpoint); }
+        if plan.review.after != record.before {
+            return Err(Error::InvalidCheckpoint);
+        }
         Ok((record.inverse, plan))
     }
 
@@ -587,18 +823,28 @@ impl Workspace {
     }
 
     /// Explicit approval of the inverse, bound to its fresh structural plan.
-    pub fn apply_structure_undo(&self, checkpoint: &str, approval: &str, confirmed: bool)
-        -> Result<StructureResult> {
-        if !confirmed || !valid_hash(approval) { return Err(Error::Conflict); }
+    pub fn apply_structure_undo(
+        &self,
+        checkpoint: &str,
+        approval: &str,
+        confirmed: bool,
+    ) -> Result<StructureResult> {
+        if !confirmed || !valid_hash(approval) {
+            return Err(Error::Conflict);
+        }
         let (op, plan) = self.plan_structure_undo(checkpoint)?;
-        if plan.review.approval != approval { return Err(Error::Conflict); }
+        if plan.review.approval != approval {
+            return Err(Error::Conflict);
+        }
         self.commit_structure(&op, &plan)
     }
 
     /// Legacy fixture undo: exact post-state and explicit confirmation.
     /// The inverse itself publishes a checkpoint, allowing explicit redo.
     pub fn undo_structure(&self, checkpoint: &str, confirmed: bool) -> Result<StructureResult> {
-        if !confirmed { return Err(Error::InvalidCheckpoint); }
+        if !confirmed {
+            return Err(Error::InvalidCheckpoint);
+        }
         let (op, plan) = self.plan_structure_undo(checkpoint)?;
         self.commit_structure(&op, &plan)
     }
@@ -629,17 +875,28 @@ pub fn compare_structures(before: &Structure, after: &Structure) -> Result<Struc
     for state in [before, after] {
         let mut checked = state.clone();
         checked.refresh()?;
-        if checked.structure_sha256 != state.structure_sha256 { return Err(Error::Conflict); }
+        if checked.structure_sha256 != state.structure_sha256 {
+            return Err(Error::Conflict);
+        }
     }
     let paths: BTreeSet<_> = before.entries.keys().chain(after.entries.keys()).collect();
-    let changes = paths.into_iter().filter_map(|path| {
-        let a = before.entries.get(path);
-        let b = after.entries.get(path);
-        (a != b).then(|| StructureChange { path: path.clone(), before: a.cloned(), after: b.cloned() })
-    }).collect();
+    let changes = paths
+        .into_iter()
+        .filter_map(|path| {
+            let a = before.entries.get(path);
+            let b = after.entries.get(path);
+            (a != b).then(|| StructureChange {
+                path: path.clone(),
+                before: a.cloned(),
+                after: b.cloned(),
+            })
+        })
+        .collect();
     Ok(StructureDelta {
-        before: before.structure_sha256.clone(), after: after.structure_sha256.clone(),
-        root_excluded_before: before.root_excluded, root_excluded_after: after.root_excluded,
+        before: before.structure_sha256.clone(),
+        after: after.structure_sha256.clone(),
+        root_excluded_before: before.root_excluded,
+        root_excluded_after: after.root_excluded,
         changes,
     })
 }
