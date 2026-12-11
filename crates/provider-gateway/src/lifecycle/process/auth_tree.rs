@@ -28,6 +28,7 @@ impl Tree {
         if let Some(group) = &mut self.group {
             if group.fingerprint() != _fingerprint { return Err(Error::Review); }
             group.require_empty()?;
+            group.verify_gate()?;
         }
         #[cfg(windows)]
         if let Some(job) = &mut self.job {
@@ -35,6 +36,18 @@ impl Tree {
             job.require_empty()?;
         }
         Ok(())
+    }
+    pub(super) fn command(&self, executable: &std::path::Path, _profile: &std::path::Path,
+        _cwd: &std::path::Path) -> Result<tokio::process::Command, Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &self.group { return group.command(executable, _profile, _cwd); }
+        let mut command = tokio::process::Command::new(executable);
+        command.arg("app-server");
+        Ok(command)
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_pre_exec_gate(&self) -> bool {
+        self.group.as_ref().is_some_and(|group| group.has_gate())
     }
     pub(super) fn attach(&mut self, _child: &mut Child) -> Result<(), Error> {
         #[cfg(target_os = "linux")]

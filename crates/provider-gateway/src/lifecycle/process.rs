@@ -21,7 +21,7 @@ use ai_domain::{EvidenceId, RunId};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::{fs::{self, File}, io::Read, path::{Path, PathBuf}, process::Stdio, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout, Command}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout}};
 
 const MAX_EXECUTABLE: u64 = 512 * 1024 * 1024;
 const MAX_IO_MS: u64 = 30_000;
@@ -267,9 +267,9 @@ impl Process {
         authorize: impl FnOnce() -> Result<u64, Error>) -> Result<Self, Error> {
         tree.prepare(prepared.fingerprint())?;
         prepared.verify_files()?;
+        let mut command = tree.command(&prepared.executable, &prepared.profile, &prepared.cwd)?;
         claim(pool, authorize()?, &prepared, &review, account, negotiated)?;
-        let mut command = Command::new(&prepared.executable);
-        command.arg("app-server").current_dir(&prepared.cwd).env_clear()
+        command.current_dir(&prepared.cwd).env_clear()
             .env("CODEX_HOME", &prepared.profile)
             .env("HOME", &prepared.profile)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -319,6 +319,8 @@ impl Process {
 
     #[cfg(target_os = "linux")]
     pub fn has_cgroup(&self) -> bool { self.tree.has_group() }
+    #[cfg(target_os = "linux")]
+    pub fn has_pre_exec_gate(&self) -> bool { self.tree.has_pre_exec_gate() }
     #[cfg(windows)]
     pub fn has_job(&self) -> bool { self.tree.has_job() }
 

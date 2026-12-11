@@ -184,8 +184,10 @@ async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut imp
     let mut guard = Guard { prepared: &prepared, journal, store, host, clock: &mut clock, last: now, wall, child: None, tree };
     prepared.verify_files()?;
     guard.live()?;
-    let mut command = Command::new(&prepared.executable);
-    command.arg("app-server").current_dir(&prepared.cwd).env_clear()
+    guard.tree.prepare(prepared.fingerprint()?)?;
+    let mut command = guard.tree.command(&prepared.executable, &prepared.profile, &prepared.cwd)?;
+    guard.live()?;
+    command.current_dir(&prepared.cwd).env_clear()
         .env("CODEX_HOME", &prepared.profile).env("HOME", &prepared.profile)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
@@ -193,7 +195,6 @@ async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut imp
         command.env("USERPROFILE", &prepared.profile);
         if let Some(root) = &prepared.system_root { command.env("SystemRoot", root); }
     }
-    guard.tree.prepare(prepared.fingerprint()?)?;
     let mut child = command.spawn().map_err(|_| ProcessError::Io)?;
     guard.tree.attach(&mut child)?;
     let mut input = child.stdin.take().ok_or(ProcessError::Io)?;

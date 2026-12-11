@@ -192,8 +192,12 @@ impl LoginProcess {
             let now = clock();
             if now >= prepared.review.expires_ms || !host.check_claim(&prepared, &claim, now)
                 || !host.revalidate(&prepared.review, now) { return Err(Error::Review); }
-            let mut command = Command::new(&prepared.executable);
-            command.arg("app-server").current_dir(&prepared.cwd).env_clear()
+            tree.prepare(prepared.fingerprint())?;
+            let mut command = tree.command(&prepared.executable, &prepared.profile, &prepared.cwd)?;
+            let now = clock();
+            if now >= prepared.review.expires_ms || !host.check_claim(&prepared, &claim, now)
+                || !host.revalidate(&prepared.review, now) { return Err(Error::Review); }
+            command.current_dir(&prepared.cwd).env_clear()
                 .env("CODEX_HOME", &prepared.profile).env("HOME", &prepared.profile)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
             #[cfg(windows)]
@@ -201,7 +205,6 @@ impl LoginProcess {
                 command.env("USERPROFILE", &prepared.profile);
                 if let Some(root) = &prepared.system_root { command.env("SystemRoot", root); }
             }
-            tree.prepare(prepared.fingerprint())?;
             let mut child = command.spawn().map_err(|_| Error::Io)?;
             tree.attach(&mut child)?;
             let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {

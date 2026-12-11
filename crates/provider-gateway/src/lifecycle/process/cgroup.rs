@@ -72,6 +72,18 @@ fn control(path: &Path, name: &str, read: bool, write: bool) -> Result<File, Err
 /// Own handles to the exact reviewed group. Once migration is attempted,
 /// Drop requests cgroup.kill as a best-effort fallback; neither Drop nor
 /// an empty group alone proves all external effects were resolved.
+/// Reviewed, immutable launcher artifact. The principal verifies its
+/// release, ACLs and inability to execute anything except the fixed
+/// provider after membership. This is not a generic shell wrapper.
+pub struct GateReview {
+    pub fingerprint: Digest,
+    pub executable: PathBuf,
+    pub digest: Digest,
+    pub release_verified: bool,
+    pub immutable_paths_verified: bool,
+}
+struct Gate { executable: PathBuf, digest: Digest }
+
 pub struct Group {
     path: PathBuf,
     directory: File,
@@ -80,6 +92,7 @@ pub struct Group {
     kill_file: File,
     fingerprint: Digest,
     armed: bool,
+    gate: Option<Gate>,
 }
 impl Group {
     pub fn open(path: &Path, review: Review) -> Result<Self, Error> {
@@ -96,11 +109,56 @@ impl Group {
         let procs = control(path, "cgroup.procs", true, true)?;
         let kill_file = control(path, "cgroup.kill", false, true)?;
         let mut group = Self { path: path.into(), directory, events, procs, kill_file,
-            fingerprint: review.fingerprint, armed: false };
+            fingerprint: review.fingerprint, armed: false, gate: None };
         group.require_empty()?;
         Ok(group)
     }
     pub fn fingerprint(&self) -> Digest { self.fingerprint }
+    /// Opt in to the reviewed Linux pre-provider-exec gate. Only this
+    /// launcher runs before attachment; it never forks or reads RPC input.
+    pub fn with_gate(mut self, review: GateReview) -> Result<Self, Error> {
+        if review.fingerprint != self.fingerprint || review.digest == [0;32]
+            || !review.release_verified || !review.immutable_paths_verified
+            || self.armed || self.gate.is_some() {
+            return Err(Error::Review);
+        }
+        let executable = super::canonical(&review.executable, true)?;
+        if executable != review.executable || super::hash_file(&executable)? != review.digest {
+            return Err(Error::ChangedExecutable);
+        }
+        self.gate = Some(Gate { executable, digest: review.digest });
+        Ok(self)
+    }
+    pub(super) fn has_gate(&self) -> bool { self.gate.is_some() }
+    pub(super) fn verify_gate(&self) -> Result<(), Error> {
+        if let Some(gate) = &self.gate {
+            if super::canonical(&gate.executable, true)? != gate.executable
+                || super::hash_file(&gate.executable)? != gate.digest {
+                return Err(Error::ChangedExecutable);
+            }
+        }
+        Ok(())
+    }
+    /// Fixed argv only; caller applies the original cleared environment,
+    /// cwd and stdio configuration. No RPC bytes are consumed by the gate.
+    pub(super) fn command(&self, executable: &Path, profile: &Path, cwd: &Path)
+        -> Result<tokio::process::Command, Error> {
+        let Some(gate) = &self.gate else {
+            let mut command = tokio::process::Command::new(executable);
+            command.arg("app-server");
+            return Ok(command);
+        };
+        if &gate.executable == executable || gate.executable.starts_with(profile)
+            || gate.executable.starts_with(cwd) {
+            return Err(Error::Path);
+        }
+        self.check_handles()?;
+        let meta = self.directory.metadata().map_err(|_| Error::Io)?;
+        let mut command = tokio::process::Command::new(&gate.executable);
+        command.arg(&self.path).arg(meta.dev().to_string()).arg(meta.ino().to_string())
+            .arg(executable);
+        Ok(command)
+    }
     fn check_handles(&self) -> Result<(), Error> {
         same_handle(&self.path, &self.directory, true)?;
         same_handle(&self.path.join("cgroup.events"), &self.events, false)?;
