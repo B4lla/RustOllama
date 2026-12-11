@@ -456,3 +456,9 @@ F14 terminal: pantalla efímera VT acotada implementada sobre View, sin scrollba
 F14 terminal: PTY física Linux opt-in, master no bloqueante, slave por handle, resize y I/O sin colas con plazo; falta lanzador contenido, controlling tty del hijo, conexión Surface/GUI, verificación de liberación y ConPTY. Nueva dependencia directa opcional rustix ya resuelta; Cargo.lock edge editado sin compilar ni resolver por petición explícita.
 
 F14 terminal: Panel local une Surface/Screen/PTY, teclas tipadas de gesto único, pintura prestada del grid y resize Linux; no pega texto, replay, historial o ruta IPC/modelo. Faltan widget y origen de eventos autenticado real, lanzador contenido, ConPTY y login. Desarrollo sólo, sin compilación/pruebas.
+
+### Incorporación de código del broker #18 (aec53b6)
+
+- Desarrollo incorporado: módulos originales credential_broker y credential_vault, pruebas y evidencia; exports de provider-gateway y dependencias de esta rama reconciliados sin activar los backends opt-in.
+- Pendiente de desarrollo: conectar autoridad concreta al supervisor de sesiones Claude y al daemon, bajo lease e identidad F01; no duplicar la migración 0044 de #1 ni habilitar rutas legacy como bypass.
+- Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
