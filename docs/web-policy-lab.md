@@ -256,3 +256,14 @@ La ventana ofrece **HTML/JS aislado** para una fuente .html local o loopback rev
 ```
 
 `pwsh -NoProfile -STA -File scripts/browser/isolated-artifact.ps1 -Root <absolute-root> -Manifest <absolute-manifest> -ManifestSha256 <sha256>`. Máximo 64 recursos, 2 MiB por recurso y 8 MiB en total. Se rechazan reparse points, rutas fuera de raíz, tipos no permitidos y hashes distintos. La ventana limita un lanzamiento pendiente por sesión y solicita confirmación humana antes de eliminar su copia. El CLI imprime la ruta temporal; no se elimina automáticamente porque la salida del proceso lanzador no demuestra que la VM haya terminado. No hay integración DOM, captura activa exportada ni cierre automático acreditado de la VM. No sustituye a la UI definitiva.
+
+## Perfiles nombrados de preferencias
+
+`BrowserProfile.psm1` permite crear JSON de perfil sin sobrescritura y leerlo por hash revisado. Sólo guarda nombre, HTTPS en modo Ask o denegado y vista activa en modo Ask o denegado; nunca guarda cookies, contraseñas, historial, permisos concedidos, tokens ni rutas de credenciales. Para crear uno desde PowerShell:
+
+```powershell
+Import-Module ./scripts/browser/BrowserProfile.psm1
+New-BrowserProfile -Path C:\Private\browser-offline.json -Name Offline
+```
+
+Añade `-RemoteAsk` o `-ActiveArtifactAsk` explícitamente para permitir sus diálogos. Inicia `reviewed-workbench.ps1` con los parámetros habituales y `-ProfileFile <ruta> -ProfileSha256 <hash>`. El nombre figura en el título. Un perfil restrictivo revoca HTTPS al inicio en el backend y deshabilita la vista activa en la ventana. Seleccionar otro perfil exige reiniciar sesión; cada sesión tiene su propio historial y ledger en memoria, las vistas WebView2 conservan perfiles efímeros. No equivale todavía a perfiles persistentes de navegación con almacenes de cookies aislados.

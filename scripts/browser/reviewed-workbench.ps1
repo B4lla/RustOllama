@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Cli,[Parameter(Mandatory)][string]$CliSha256,
     [Parameter(Mandatory)][string]$Root,[string]$Helper,[string]$HelperSha256,
-    [hashtable]$InitialLoopback)
+    [hashtable]$InitialLoopback,[string]$ProfileFile,[string]$ProfileSha256)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -11,11 +11,15 @@ if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -n
 Import-Module (Join-Path $PSScriptRoot 'ReviewedWorkbench.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'LocalPreviewHost.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'IsolatedArtifact.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'BrowserProfile.psm1') -Force
+$profile = @{name='Sesión temporal';remote_ask=$true;active_artifact_ask=$true}
+if ([bool]$ProfileFile -ne [bool]$ProfileSha256) { throw 'Perfil y SHA-256 deben indicarse juntos.' }
+if ($ProfileFile) { $profile = Read-BrowserProfile -Path $ProfileFile -Sha256 $ProfileSha256 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $session = Start-ReviewedWorkbench -Cli $Cli -CliSha256 $CliSha256 -Root $Root -Helper $Helper -HelperSha256 $HelperSha256
 $form = [Windows.Forms.Form]::new()
-$form.Text = 'RustOllama · Navegador revisado'
+$form.Text = 'RustOllama · Navegador revisado · ' + $profile.name
 $form.Size = [Drawing.Size]::new(1060,760)
 $form.MinimumSize = [Drawing.Size]::new(760,560)
 $form.StartPosition = 'CenterScreen'
@@ -142,7 +146,7 @@ try {
         $contextItems.Enabled = $session.Online
         $visual.Enabled = $canPreview -and $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
-        $activeArtifact.Enabled = $isPage -and $null -eq $state.ActiveStage -and
+        $activeArtifact.Enabled = $profile.active_artifact_ask -and $isPage -and $null -eq $state.ActiveStage -and
             $state.Origin['type'] -in @('imported_local_source','imported_loopback_source') -and
             ([string]$state.Origin['path']).EndsWith('.html',[StringComparison]::Ordinal)
         $activeCleanup.Enabled = $null -ne $state.ActiveStage
@@ -398,6 +402,7 @@ try {
         $state.Preview = Start-LocalPreviewHost -Path $Helper -Sha256 $HelperSha256 -Frame $frame -Visual
     } })
     $activeArtifact.Add_Click({ Run-Ui {
+        if (-not $profile.active_artifact_ask) { throw 'El perfil deniega la vista activa.' }
         if ($null -ne $state.ActiveStage) { throw 'Cierra primero el sandbox previo.' }
         $frame = Send-Command @{op='static_frame'}
         $entry = [string]$frame['path']
