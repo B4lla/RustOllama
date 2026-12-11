@@ -463,3 +463,5 @@ pub mod draft_selection;
 pub mod data_parallel;
 /// D198/D199 explicit bounded prefill/decode handoff.
 pub mod prefill_decode;
+/// D198 hybrid and tensor placement admission plans.
+pub mod placement;
