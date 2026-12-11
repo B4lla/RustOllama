@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 const MAX_PAGE: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter { All, Active, Archived, Category(Category), Files, Instructions }
+pub enum Filter { All, Active, Archived, Category(Category), Files, Instructions, IncludedFiles, IncludedInstructions }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort { LedgerOrder, LargestFirst, RecentFirst }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +96,9 @@ impl Session {
                 Filter::Category(c) => item.category == c,
                 Filter::Files => matches!(item.category,Category::File | Category::Attachment),
                 Filter::Instructions => matches!(item.category,Category::System | Category::Policy
+                    | Category::ProjectInstructions | Category::Skill),
+                Filter::IncludedFiles => is_active && matches!(item.category,Category::File | Category::Attachment),
+                Filter::IncludedInstructions => is_active && matches!(item.category,Category::System | Category::Policy
                     | Category::ProjectInstructions | Category::Skill),
             };
             if !include { continue; }

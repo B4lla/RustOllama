@@ -664,3 +664,84 @@ fn compaction_repeated_attempt_is_denied_before_reading_sources(){
     assert_eq!(source.reads,reads);
     assert_eq!(generator.calls,1);
 }
+
+
+use s::dashboard::{CatalogAuthorization,CatalogOperation,OriginCatalog};
+struct CatalogGuard{deny_read:bool}
+impl CatalogAuthorization for CatalogGuard{
+    fn snapshot(&mut self,actual:&c::Scope,_:c::Hash,_:u64)->Result<EvidenceId,c::Error>{
+        assert_eq!(actual,&scope());Ok(ev("catalog-snapshot"))
+    }
+    fn item(&mut self,actual:&c::Scope,_:&c::Item,operation:CatalogOperation)->Result<(),c::Error>{
+        assert_eq!(actual,&scope());
+        if self.deny_read&&operation==CatalogOperation::Read{Err(c::Error::Protected)}else{Ok(())}
+    }
+}
+fn file_session()->s::Session{
+    let (mut session,_,_)=fixture();
+    for (id,category,bytes,revision) in [
+        ("file",c::Category::File,b"hello context\n".as_slice(),Some([4;32])),
+        ("skill",c::Category::Skill,b"skill body".as_slice(),None),
+    ]{
+        let item=item(id,category,bytes);
+        let hint=s::Hint{id:id.into(),content:item.content,revision,priority:s::Priority::Normal,
+            last_used_turn:2,dependencies:vec![],terms:vec![],may_exclude:category==c::Category::File,evidence:ev("classify")};
+        session.append(item,hint,2,c::Activity::Idle).unwrap();
+    }
+    session
+}
+#[test]
+fn included_capture_uses_real_retrieval_origin_and_skill_metadata(){
+    use c::retrieval::{Admission,Index,Label,Limits as RetrievalLimits,QueryBudget};
+    let mut session=file_session();
+    let mut index=Index::new(scope(),RetrievalLimits{source_bytes:256,index_bytes:1024,
+        chunk_bytes:64,chunk_lines:1,sources:8,chunks:16}).unwrap();
+    let file=index.upsert(&scope(),0,Label::parse("src/lib.rs").unwrap(),Admission::ApprovedLocalText,
+        b"hello context\nsecond line\n").unwrap();
+    let budget=QueryBudget{bytes:64,chunks:2};
+    let selection=index.search(&scope(),index.revision(),std::slice::from_ref(&file),"context",budget).unwrap();
+    let mut catalog=OriginCatalog::new(scope(),CatalogGuard{deny_read:false});
+    catalog.bind_file(&session,"file",&index,std::slice::from_ref(&file),&selection,0,budget).unwrap();
+    let skill=session.item("skill").unwrap();
+    catalog.bind_metadata(&session,"skill",OriginRecord{content:skill.content,origin:skill.origin.clone(),
+        revision:None,detail:Origin::Skill{name:"rust-review".into(),version:Some("1".into())}}).unwrap();
+    let capture=session.capture_included(&scope(),&mut catalog,None,16).unwrap();
+    assert_eq!(capture.header.snapshot,capture.files.page.snapshot);
+    assert_eq!(capture.header.snapshot,capture.instructions.page.snapshot);
+    assert_eq!(capture.files.page.total,1);
+    assert!(matches!(&capture.files.page.entries[0].provenance,Provenance::File{relative_label,first_line:Some(1),last_line:Some(1),..} if relative_label=="src/lib.rs"));
+    assert!(capture.instructions.page.entries.iter().any(|e|matches!(&e.provenance,Provenance::Skill{name,..} if name=="rust-review")));
+    // An included-only filter must not claim an excluded file is present.
+    let mut source=Source{data:BTreeMap::from([("system".into(),b"rules".to_vec()),
+        ("history".into(),b"long history".to_vec()),("skill".into(),b"skill body".to_vec())]),reads:0,deny:false};
+    let mut codec=Codec{binding:binding(),calls:0,fail:false};
+    let p=session.preview(session.review(vec![s::Change::Exclude("file".into())],ev("file-exclusion")).unwrap(),c::Activity::Idle).unwrap();
+    let rendered=session.render_selection(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.commit_rendered_selection(p,&rendered,true,c::Activity::Idle).unwrap();
+    let capture=session.capture_included(&scope(),&mut catalog,None,16).unwrap();
+    assert_eq!(capture.files.page.total,0);
+    assert_eq!(session.dashboard_page(&scope(),&mut catalog,Filter::Files,Sort::LedgerOrder,16,None).unwrap().page.total,1);
+}
+#[test]
+fn file_catalog_rejects_stale_index_wrong_fragment_and_missing_grant(){
+    use c::retrieval::{Admission,Index,Label,Limits as RetrievalLimits,QueryBudget};
+    let session=file_session();
+    let mut index=Index::new(scope(),RetrievalLimits{source_bytes:256,index_bytes:1024,
+        chunk_bytes:64,chunk_lines:1,sources:8,chunks:16}).unwrap();
+    let label=Label::parse("src/lib.rs").unwrap();
+    let file=index.upsert(&scope(),0,label.clone(),Admission::ApprovedLocalText,b"wrong context\n").unwrap();
+    let budget=QueryBudget{bytes:64,chunks:2};
+    let selection=index.search(&scope(),index.revision(),std::slice::from_ref(&file),"context",budget).unwrap();
+    let mut catalog=OriginCatalog::new(scope(),CatalogGuard{deny_read:false});
+    assert_eq!(catalog.bind_file(&session,"file",&index,&[],&selection,0,budget),Err(c::Error::Protected));
+    assert_eq!(catalog.bind_file(&session,"file",&index,std::slice::from_ref(&file),&selection,0,budget),Err(c::Error::Stale));
+    index.remove(&scope(),index.revision(),&label).unwrap();
+    assert_eq!(catalog.bind_file(&session,"file",&index,std::slice::from_ref(&file),&selection,0,budget),Err(c::Error::Stale));
+}
+#[test]
+fn included_capture_returns_no_partial_result_after_metadata_denial(){
+    let session=file_session();
+    let mut catalog=OriginCatalog::new(scope(),CatalogGuard{deny_read:true});
+    assert!(matches!(session.capture_included(&scope(),&mut catalog,None,16),Err(c::Error::Protected)));
+    assert!(matches!(session.capture_included(&scope(),&mut catalog,None,0),Err(c::Error::Invalid)));
+}

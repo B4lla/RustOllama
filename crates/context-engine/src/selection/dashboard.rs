@@ -5,6 +5,7 @@ use super::{Availability,Session,panel::{Cursor,Filter,Sort}};
 use crate::{Binding,Budget,Category,Error,Hash,Headroom,Item,Scope};
 use ai_domain::{EvidenceId,Observation};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 pub const CONTRACT_VERSION:u16=1;
 
@@ -36,12 +37,14 @@ impl CapacityReport{
 }
 /// Source information obtained from the host's immutable metadata catalog,
 /// not parsed from arbitrary prompt text or guessed from an item ID.
+#[derive(Clone,PartialEq,Eq)]
 pub struct OriginRecord{
     pub content:Hash,
     pub origin:EvidenceId,
     pub revision:Option<Hash>,
     pub detail:Origin,
 }
+#[derive(Clone,PartialEq,Eq)]
 pub enum Origin{
     File{relative_label:String,lines:Option<(u64,u64)>},
     Attachment{label:String},
@@ -246,5 +249,122 @@ impl Session{
         Ok(PageResult{page:Page{version:CONTRACT_VERSION,revision:self.current().revision(),
             snapshot:self.current().fingerprint(),metadata_evidence:auth.as_str().into(),
             total:page.total,entries,has_more:page.next.is_some()},next:page.next})
+    }
+}
+
+
+/// Read-only, bounded initial capture for the native panel. Subsequent
+/// pages use the original opaque cursor and the same included-only filter.
+/// All three projections share the exact borrowed session snapshot.
+/// An authorization failure returns no partial capture.
+pub struct IncludedCapture{
+    pub header:Header,
+    pub files:PageResult,
+    pub instructions:PageResult,
+}
+impl Session{
+    pub fn capture_included(&self,scope:&Scope,access:&mut impl PanelAccess,
+        capacity:Option<&CapacityReport>,page_size:usize)->Result<IncludedCapture,Error>{
+        if !(1..=256).contains(&page_size){return Err(Error::Invalid);}
+        let header=self.dashboard_header(scope,access,capacity)?;
+        let files=self.dashboard_page(scope,access,Filter::IncludedFiles,Sort::LedgerOrder,page_size,None)?;
+        let instructions=self.dashboard_page(scope,access,Filter::IncludedInstructions,Sort::LedgerOrder,page_size,None)?;
+        // Recheck aggregate authorization after assembling both lists.
+        access.authorize_snapshot(scope,self.current().fingerprint(),self.instance)?;
+        Ok(IncludedCapture{header,files,instructions})
+    }
+}
+
+/// The trusted host authorizes metadata access and registration separately.
+/// Registering a provenance label must never confer content or tool access.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum CatalogOperation{Register,Read}
+pub trait CatalogAuthorization{
+    fn snapshot(&mut self,scope:&Scope,snapshot:Hash,instance:u64)->Result<EvidenceId,Error>;
+    fn item(&mut self,scope:&Scope,item:&Item,operation:CatalogOperation)->Result<(),Error>;
+}
+
+/// Concrete bounded metadata catalog. No source body or absolute file path
+/// is retained. It can be reused by native projections while the host
+/// maintains a live lease and checks authorization on every operation.
+pub struct OriginCatalog<A>{
+    scope:Scope,
+    records:BTreeMap<String,OriginRecord>,
+    authorization:A,
+}
+impl<A:CatalogAuthorization> OriginCatalog<A>{
+    pub fn new(scope:Scope,authorization:A)->Self{
+        Self{scope,records:BTreeMap::new(),authorization}
+    }
+    fn check(&self,scope:&Scope)->Result<(),Error>{
+        if scope!=&self.scope{return Err(Error::Protected);}
+        Ok(())
+    }
+    fn insert(&mut self,item:&Item,record:OriginRecord)->Result<(),Error>{
+        if let Some(existing)=self.records.get(&item.id){
+            return if existing==&record{Ok(())}else{Err(Error::Stale)};
+        }
+        if self.records.len()>=crate::MAX_ITEMS{return Err(Error::Capacity);}
+        self.records.insert(item.id.clone(),record);
+        Ok(())
+    }
+    /// Register the origin of a file fragment using F09's actual index and
+    /// exact grants. The fragment must match the immutable F07 item bytes
+    /// and current workspace revision; a caller-provided label is not used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_file(&mut self,session:&Session,id:&str,index:&crate::retrieval::Index,
+        allowed:&[crate::retrieval::SourceRef],selection:&crate::retrieval::Selection,
+        chunk:usize,budget:crate::retrieval::QueryBudget)->Result<(),Error>{
+        self.check(&session.ledger.scope)?;
+        let item=session.item(id).ok_or(Error::Missing)?;
+        let hint=session.hints.get(id).ok_or(Error::Missing)?;
+        if item.category!=Category::File{return Err(Error::Invalid);}
+        if hint.revision!=Some(session.workspace_revision){return Err(Error::Stale);}
+        self.authorization.item(&self.scope,item,CatalogOperation::Register)?;
+        let fragments=index.materialize(&self.scope,allowed,selection,budget).map_err(|e|match e{
+            crate::retrieval::Error::Denied=>Error::Protected,
+            crate::retrieval::Error::Stale=>Error::Stale,
+            crate::retrieval::Error::Missing=>Error::Missing,
+            crate::retrieval::Error::Capacity=>Error::Capacity,
+            _=>Error::Invalid,
+        })?;
+        let fragment=fragments.get(chunk).ok_or(Error::Missing)?;
+        if crate::retrieval::content_hash(fragment.text.as_bytes())!=item.content
+            || u64::try_from(fragment.text.len()).map_err(|_|Error::Overflow)?!=item.bytes{
+            return Err(Error::Stale);
+        }
+        let (first,last)=fragment.reference.lines();
+        let record=OriginRecord{
+            content:item.content,origin:item.origin.clone(),revision:hint.revision,
+            detail:Origin::File{relative_label:fragment.reference.source().label.as_str().to_owned(),
+                lines:Some((u64::try_from(first).map_err(|_|Error::Overflow)?,
+                    u64::try_from(last).map_err(|_|Error::Overflow)?))},
+        };
+        provenance(item,hint.revision,Some(record.clone()))?;
+        self.insert(item,record)
+    }
+    /// Non-file metadata must come from the trusted skill/instruction or
+    /// attachment catalog. Files can only be bound via the exact F09 path.
+    pub fn bind_metadata(&mut self,session:&Session,id:&str,record:OriginRecord)->Result<(),Error>{
+        self.check(&session.ledger.scope)?;
+        let item=session.item(id).ok_or(Error::Missing)?;
+        let hint=session.hints.get(id).ok_or(Error::Missing)?;
+        if item.category==Category::File{return Err(Error::Protected);}
+        self.authorization.item(&self.scope,item,CatalogOperation::Register)?;
+        provenance(item,hint.revision,Some(record.clone()))?;
+        self.insert(item,record)
+    }
+}
+impl<A:CatalogAuthorization> PanelAccess for OriginCatalog<A>{
+    fn authorize_snapshot(&mut self,scope:&Scope,snapshot:Hash,instance:u64)->Result<EvidenceId,Error>{
+        self.check(scope)?;
+        self.authorization.snapshot(scope,snapshot,instance)
+    }
+    fn origin(&mut self,scope:&Scope,item:&Item)->Result<Option<OriginRecord>,Error>{
+        self.check(scope)?;
+        self.authorization.item(scope,item,CatalogOperation::Read)?;
+        let record=self.records.get(&item.id);
+        if record.is_some_and(|r|r.content!=item.content||r.origin!=item.origin){return Err(Error::Stale);}
+        Ok(record.cloned())
     }
 }
