@@ -34,6 +34,12 @@ fn create_private(path:&Path)->Result<(),io::Error>{
 /// If a subsequent write fails, preserve the directories for manual review.
 fn provision(dir:&Path,catalog:&mut Catalog,account:AccountKey)->Result<(),io::Error>{
     if catalog.accounts().map_err(error)?.contains(&account){return Err(error("profile already registered"));}
+    // Reject non-normal account path components before any mkdir. The
+    // account ID is a logical identifier, never a path traversal capability.
+    let mut components=Path::new(account.account.as_str()).components();
+    if !matches!(components.next(),Some(std::path::Component::Normal(_)))||components.next().is_some(){
+        return Err(error("invalid account directory component"));
+    }
     let parent=dir.join("claude-profile-homes");
     match create_private(&parent){
         Ok(())=>{},

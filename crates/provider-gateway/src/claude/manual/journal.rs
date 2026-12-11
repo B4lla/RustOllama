@@ -52,13 +52,84 @@ fn encode(digest: [u8; 32]) -> Vec<u8> {
     for b in digest { out.push(HEX[(b >> 4) as usize]); out.push(HEX[(b & 15) as usize]); }
     out.push(b'\n'); out
 }
+fn regular(meta:&fs::Metadata)->Result<(),Error>{
+    if !meta.is_file()||meta.file_type().is_symlink(){return Err(Error::Path);}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink()!=1{return Err(Error::Path);}
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()&0x400!=0{return Err(Error::Path);}
+    }
+    Ok(())
+}
 fn checked_file(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() => Ok(()),
-        Ok(_) => Err(Error::Path),
+        Ok(m) => regular(&m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(Error::Io),
     }
+}
+fn private_options()->OpenOptions{
+    let mut options=OpenOptions::new();
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the file itself, not a redirected reparse target. Do not
+        // share delete while the handle is held. DACL is an external
+        // prerequisite, not established by this mode.
+        options.custom_flags(0x00200000).share_mode(0x00000001|0x00000002);
+    }
+    options
+}
+fn checked_open(file:&File,path:&Path)->Result<(),Error>{
+    let opened=file.metadata().map_err(|_|Error::Io)?;
+    let named=fs::symlink_metadata(path).map_err(|_|Error::Path)?;
+    regular(&opened)?;regular(&named)?;
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev()!=named.dev()||opened.ino()!=named.ino()||opened.uid()!=named.uid(){
+            return Err(Error::Path);
+        }
+    }
+    // Windows handles use no-delete sharing; reparse rejection is not an
+    // ACL or full filesystem-object identity proof.
+    Ok(())
+}
+fn open_root(root:&Path)->Result<File,Error>{
+    super::native::canonical(root,false).map_err(|_|Error::Path)?;
+    let mut options=OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt;
+        // BACKUP_SEMANTICS allows directory open; OPEN_REPARSE_POINT
+        // rejects redirected objects below. No DELETE sharing.
+        options.custom_flags(0x02000000|0x00200000).share_mode(0x00000001|0x00000002);
+    }
+    let file=options.open(root).map_err(|_|Error::Io)?;
+    checked_root(&file,root)?;
+    Ok(file)
+}
+fn checked_root(file:&File,root:&Path)->Result<(),Error>{
+    super::native::canonical(root,false).map_err(|_|Error::Path)?;
+    let opened=file.metadata().map_err(|_|Error::Io)?;
+    let named=fs::symlink_metadata(root).map_err(|_|Error::Path)?;
+    if !opened.is_dir()||!named.is_dir()||named.file_type().is_symlink(){return Err(Error::Path);}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev()!=named.dev()||opened.ino()!=named.ino()||opened.uid()!=named.uid(){
+            return Err(Error::Path);
+        }
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        if opened.file_attributes()&0x400!=0||named.file_attributes()&0x400!=0{return Err(Error::Path);}
+    }
+    Ok(())
 }
 pub struct Journal {
     root: PathBuf,
@@ -66,31 +137,35 @@ pub struct Journal {
     lifecycle: PathBuf,
     // Retained for entire owner lifetime; OS unlocks on drop. Marker stays.
     _lock: File,
+    root_handle: File,
+    lock_path: PathBuf,
     owned: Option<[u8; 32]>,
 }
 impl Journal {
     pub(super) fn root(&self) -> &Path { &self.root }
     pub fn open(root: &Path) -> Result<Self, Error> {
-        if !root.is_absolute() || fs::canonicalize(root).map_err(|_| Error::Path)? != root ||
-            !fs::symlink_metadata(root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }
+        let root_handle=open_root(root)?;
         let lock_path = root.join("claude-manual.lock");
         let marker = root.join("claude-manual.pending");
         let lifecycle = root.join("claude-manual.lifecycle");
         checked_file(&lock_path)?; checked_file(&marker)?; checked_file(&lifecycle)?;
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        let lock = private_options().create(true).truncate(false).read(true).write(true)
             .open(&lock_path).map_err(|_| Error::Io)?;
+        checked_open(&lock,&lock_path)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| Error::Busy)?;
-        Ok(Self { root: root.into(), marker, lifecycle, _lock: lock, owned: None })
+        let journal=Self { root: root.into(), marker, lifecycle, _lock: lock, root_handle, lock_path, owned: None };
+        journal.check_root()?;
+        Ok(journal)
     }
     fn check_root(&self) -> Result<(), Error> {
-        if fs::canonicalize(&self.root).map_err(|_| Error::Path)? != self.root ||
-            !fs::symlink_metadata(&self.root).map_err(|_| Error::Path)?.is_dir() { return Err(Error::Path); }
+        checked_root(&self.root_handle,&self.root)?;
+        checked_open(&self._lock,&self.lock_path)?;
         checked_file(&self.marker)?;
         checked_file(&self.lifecycle)
     }
     fn sync_parent(&self) -> Result<(), Error> {
         #[cfg(unix)]
-        { File::open(&self.root).and_then(|f| f.sync_all()).map_err(|_| Error::Io) }
+        { self.root_handle.sync_all().map_err(|_| Error::Io) }
         #[cfg(not(unix))]
         { Ok(()) } // directory flush not established on Windows
     }
@@ -98,10 +173,12 @@ impl Journal {
     /// reconciliation with an independently supplied exact review.
     fn read_marker(&self) -> Result<Option<Vec<u8>>, Error> {
         self.check_root()?;
-        match File::open(&self.marker) {
-            Ok(f) => {
+        match private_options().read(true).open(&self.marker) {
+            Ok(mut f) => {
+                checked_open(&f,&self.marker)?;
                 let mut bytes = Vec::new();
-                f.take((record::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                (&mut f).take((record::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                checked_open(&f,&self.marker)?;self.check_root()?;
                 if bytes.starts_with(record::MAGIC) {
                     record::decode(&bytes)?;
                 } else if bytes.len() != SIZE || !bytes.starts_with(MAGIC) ||
@@ -117,10 +194,12 @@ impl Journal {
     }
     fn read_lifecycle(&self) -> Result<Option<Vec<u8>>, Error> {
         self.check_root()?;
-        match File::open(&self.lifecycle) {
-            Ok(f) => {
+        match private_options().read(true).open(&self.lifecycle) {
+            Ok(mut f) => {
+                checked_open(&f,&self.lifecycle)?;
                 let mut bytes = Vec::new();
-                f.take((lifecycle::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                (&mut f).take((lifecycle::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+                checked_open(&f,&self.lifecycle)?;self.check_root()?;
                 if bytes.is_empty() || bytes.len() > lifecycle::MAX_BYTES { return Err(Error::Corrupt); }
                 Ok(Some(bytes))
             }
@@ -157,11 +236,13 @@ impl Journal {
         }
         let previous = self.read_lifecycle()?;
         let next = lifecycle::append(previous.as_deref().unwrap_or(&[]), &review_digest(review), event)?;
-        let mut options = OpenOptions::new();
+        let mut options = private_options();
         options.append(true);
         if previous.is_none() { options.create_new(true); }
         let mut f = options.open(&self.lifecycle).map_err(|_| Error::Io)?;
+        checked_open(&f,&self.lifecycle)?;self.check_root()?;
         f.write_all(&next).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
+        checked_open(&f,&self.lifecycle)?;self.check_root()?;
         self.sync_parent()
     }
     /// Persist the exact randomly named group intent before mkdir. A crash
@@ -219,9 +300,11 @@ impl Journal {
         if self.owned.is_some() || self.pending()? { return Err(Error::Pending); }
         let digest = review_digest(review);
         let bytes = record::encode(review)?;
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&self.marker)
+        let mut f = private_options().write(true).create_new(true).open(&self.marker)
             .map_err(|_| Error::Io)?;
+        checked_open(&f,&self.marker)?;self.check_root()?;
         f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(|_| Error::Io)?;
+        checked_open(&f,&self.marker)?;self.check_root()?;
         self.sync_parent()?;
         self.owned = Some(digest);
         Ok(())

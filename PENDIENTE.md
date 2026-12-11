@@ -490,3 +490,5 @@ F14: pidfd retenido para UI/daemon y proceso cgroup Linux, observación no bloqu
 F14: renderizador VT con regiones scroll, edición línea/celda, cursor, autowrap y paleta 256/RGB aproximada; sin historial alternativo, respuestas ni clipboard. Falta compatibilidad Unicode/VT completa, Painter real y launch físico. Desarrollo sin pruebas/build.
 
 F14 Windows: identidad WinSafe retenida por handle durante IPC, cliente/servidor revalidan proceso y seguridad, ruta de evento local en Endpoint; Security::client_process deniega por defecto. Pendiente provisionador real PID/SID/DACL, ConPTY y GUI. No compilar/pruebas.
+
+F14: journal retiene raíz/lock, compara inode/dev/UID Linux, rechaza hardlinks y reparse Windows, no-delete sharing, nuevo modo 0600 Unix y comprobaciones alrededor de I/O; rutas DOS reservadas y componentes de cuenta inválidos rechazados. Falta DACL, identidad física Windows y durabilidad de directorio. No compilar/pruebas.

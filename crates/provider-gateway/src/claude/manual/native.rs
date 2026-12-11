@@ -31,7 +31,20 @@ fn windows_path_key(path:&Path)->Option<Vec<String>>{
         let name=name.to_str()?;
         if name.is_empty()||name.ends_with('.')||name.ends_with(' ')||
             name.contains(':')||name.chars().any(char::is_control){return None;}
-        key.push(name.to_uppercase());
+        // DOS device basenames are reserved even when an extension is
+        // present. Reject them rather than let Win32 reinterpret a path.
+        let upper=name.to_uppercase();
+        let base=upper.split('.').next()?;
+        if matches!(base,"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")||
+            base.strip_prefix("COM").or_else(||base.strip_prefix("LPT"))
+                .is_some_and(|tail|matches!(tail,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")){
+            return None;
+        }
+        // Avoid obvious short-name aliases for retained paths that no
+        // longer exist. This is intentionally conservative, not proof of
+        // ordinal filesystem equivalence.
+        if name.contains('~'){return None;}
+        key.push(upper);
     }
     Some(key)
 }
@@ -60,7 +73,7 @@ fn within(path:&Path,ancestor:&Path)->bool{
 fn overlap(a:&Path,b:&Path)->bool{
     !path_shape(a)||!path_shape(b)||within(a,b)||within(b,a)
 }
-fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {
+pub(super) fn canonical(path: &Path, file: bool) -> Result<PathBuf, Error> {
     if !path_shape(path){return Err(Error::Path);}
     // Inspect the lexical ancestors before canonicalization, which can hide
     // junctions and intermediate symlinks. No raw handles or shell commands.

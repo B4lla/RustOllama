@@ -172,3 +172,5 @@ F14 retained pidfd process observation implemented; no tests/build executed by r
 F14 bounded VT editing and cursor modes implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/vt-screen-editing.md.
 
 F14 retained Windows IPC peer process and local terminal route implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/windows-retained-peer.md.
+
+F14 journal handle fencing and native path checks implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/journal-handle-fence.md.
