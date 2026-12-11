@@ -468,3 +468,5 @@ F14 Linux: custodia cgroup v2 física opt-in con grupo recién creado, fd reteni
 F14 custodia Linux: journal guarda intención previa a mkdir, identidad de grupo y retirada, correlacionados con reserva exacta y boot; recuperación observa grupo histórico sin adoptarlo ni señalizar. Falta integrar journal del supervisor con lanzador atómico y delegación exclusiva, evidencia independiente de liberación. Desarrollo sin compilación ni pruebas.
 
 F14: journal de custodia acotado prestado por Supervisor en prepare/observe durable, propagado por PreparedHost/AuthorizedHost/ObservedHost; cgroup utiliza mismo journal. Bloqueo de resume con grupo incompleto/retirado y liberación viva sin recibo de retirada. Falta lanzador atómico y delegación exclusiva concreta; no compilar/pruebas por petición explícita.
+
+F14: capacidad de lanzamiento cgroup de un solo uso, stop ante ACK de spawn perdido y comprobación de miembro vivo; slave PTY entrega stdio por ownership. Falta lanzador atómico y delegación exclusiva comprobada; no confundir con spawn real. Sin pruebas/build.

@@ -24,6 +24,15 @@ impl Size{
 pub struct Slave{fd:OwnedFd}
 impl Slave{
     pub fn into_owned_fd(self)->OwnedFd{self.fd}
+    /// Consume the slave into three independent owned stdio descriptors.
+    /// The caller must attach them only inside the trusted contained launcher.
+    /// This does not acquire a controlling tty, spawn or authorize a process.
+    pub fn into_stdio(self)->Result<(std::process::Stdio,std::process::Stdio,std::process::Stdio),Error>{
+        let input=File::from(self.fd);
+        let output=input.try_clone().map_err(|_|Error::Configure)?;
+        let error=input.try_clone().map_err(|_|Error::Configure)?;
+        Ok((input.into(),output.into(),error.into()))
+    }
 }
 pub struct Master<C:Clock>{file:Option<File>,clock:C,last_now:u64,eof:bool}
 pub struct Pair<C:Clock>{master:Master<C>,slave:Slave}

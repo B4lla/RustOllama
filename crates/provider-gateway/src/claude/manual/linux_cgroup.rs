@@ -101,7 +101,7 @@ fn direct_member(group:&File,pid:u32)->Result<bool,Error>{
 pub struct Custody{
     parent:File,group:File,name:String,id:Identity,review:Review,
     plan:GroupPlan,
-    process:Option<ProcessRef>,stop:Stop,removed:bool,
+    process:Option<ProcessRef>,launch_attempted:bool,stop:Stop,removed:bool,
 }
 impl Custody{
     /// Called only after the supervisor has reserved the exact review and
@@ -129,7 +129,7 @@ impl Custody{
         if read_control(&group,"cgroup.type",MAX_EVENTS)?.trim()!="domain"{return Err(Error::Path);}
         let _kill=open_control(&group,"cgroup.kill",OFlags::WRONLY)?;
         journal.created(id)?;
-        Ok(Self{parent,group,name,id,review:review.clone(),plan,process:None,stop:Stop::NotRequested,removed:false})
+        Ok(Self{parent,group,name,id,review:review.clone(),plan,process:None,launch_attempted:false,stop:Stop::NotRequested,removed:false})
     }
     fn check(&self,review:&Review)->Result<(),Error>{
         if self.removed||&self.review!=review{return Err(Error::Correlation);}
@@ -142,11 +142,14 @@ impl Custody{
     pub fn identity(&self)->Identity{self.id}
     /// Borrowed directory descriptor for the trusted atomic native launcher.
     /// No API for migrating a running arbitrary PID into this group.
-    pub fn launch_directory(&self,review:&Review)->Result<BorrowedFd<'_>,Error>{
+    pub fn launch_directory(&mut self,review:&Review)->Result<BorrowedFd<'_>,Error>{
         self.check(review)?;
-        if self.process.is_some()||self.stop!=Stop::NotRequested||population(&self.group)?!=Population::Empty{
+        if self.launch_attempted||self.process.is_some()||self.stop!=Stop::NotRequested||population(&self.group)?!=Population::Empty{
             return Err(Error::Busy);
         }
+        // Consume before giving the native launcher the descriptor. A lost
+        // launch acknowledgment must never create a second child.
+        self.launch_attempted=true;
         Ok(self.group.as_fd())
     }
     /// Correlate a process already created inside the owned group. Membership
@@ -154,7 +157,7 @@ impl Custody{
     /// sample. This does not itself prove atomic/suspended creation.
     pub fn bind_spawn(&mut self,review:&Review,process:&ProcessRef)->Result<(),Error>{
         self.check(review)?;
-        if self.process.is_some()||self.stop!=Stop::NotRequested||process.pid==0||process.pid==std::process::id(){
+        if !self.launch_attempted||self.process.is_some()||self.stop!=Stop::NotRequested||process.pid==0||process.pid==std::process::id(){
             return Err(Error::Busy);
         }
         if !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
@@ -164,16 +167,33 @@ impl Custody{
         self.check(review)?;
         self.process=Some(process.clone());Ok(())
     }
+    /// Recheck the exact retained group's live direct member before resume
+    /// or input admission. A PID alone is not an owned child handle.
+    pub fn verify_member(&self,review:&Review,process:&ProcessRef)->Result<(),Error>{
+        self.check(review)?;
+        if self.process.as_ref()!=Some(process)||self.stop!=Stop::NotRequested||
+            !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
+        let live=os_identity::sample_executable(process.pid,review.verified.target.executable())
+            .map_err(|_|Error::Identity)?;
+        if &live.process!=process||live.state==ProcessState::ZombieOrDead||
+            !direct_member(&self.group,process.pid)?{return Err(Error::Identity);}
+        self.check(review)
+    }
+    pub fn launch_attempted(&self)->bool{self.launch_attempted}
     pub fn population(&self,review:&Review)->Result<Population,Error>{
         self.check(review)?;population(&self.group)
     }
     pub fn stop_state(&self)->Stop{self.stop}
     /// Terminate descendants of the newly created and retained group only.
-    /// Requires a correlated spawn. A failed/partial write is uncertain,
+    /// Requires a consumed launch capability, even if its ACK was lost.
+    /// A failed/partial write is uncertain,
     /// never retried automatically. Kernel ACK is not release.
     pub fn request_stop(&mut self,review:&Review)->Result<(),Error>{
         self.check(review)?;
-        if self.process.is_none(){return Err(Error::Correlation);}
+        if !self.launch_attempted{return Err(Error::Correlation);}
+        // Exclusive delegation remains an external prerequisite. Never
+        // signal a group containing this daemon as a direct member.
+        if direct_member(&self.group,std::process::id())?{return Err(Error::Identity);}
         match self.stop{
             Stop::Acknowledged=>return Ok(()),
             Stop::Uncertain=>return Err(Error::Unknown),
