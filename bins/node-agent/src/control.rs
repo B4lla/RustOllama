@@ -285,6 +285,39 @@ impl Coordinator {
         Ok(Session { peer, epoch })
     }
 
+    /// Restore a peer only from the host's authenticated durable registry.
+    /// No heartbeat, route, or active session is restored.
+    pub(crate) fn restore_credential_peer(&mut self, peer: PeerId) -> Result<(), Error> {
+        if peer == [0; 32] { return Err(Error::Denied); }
+        if let Some(p) = self.peers.get(&peer) {
+            return if p.revoked { Err(Error::Denied) } else { Ok(()) };
+        }
+        if self.peers.len() >= self.limits.peers { return Err(Error::Limit); }
+        self.peers.insert(peer, Peer {
+            revoked: false, disconnected: false, epoch: None, opened_at: 0,
+            last: None, routes: BTreeMap::new(), data: None, uncertain: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn credential_epoch_floor(&self) -> u64 { self.generation }
+
+    /// The durable registry reserves the exact epoch before invoking this
+    /// transition. Do not lose outstanding data uncertainty on reconnect.
+    pub(crate) fn open_credential_epoch(&mut self, peer: PeerId, epoch: u64) -> Result<Session, Error> {
+        if epoch <= self.generation { return Err(Error::Stale); }
+        let p = self.peers.get_mut(&peer).ok_or(Error::Unknown)?;
+        if p.revoked { return Err(Error::Denied); }
+        if p.data.is_some() || p.uncertain.is_some() { return Err(Error::Busy); }
+        self.generation = epoch;
+        p.disconnected = false;
+        p.epoch = Some(epoch);
+        p.opened_at = self.now;
+        p.last = None;
+        p.routes.clear();
+        Ok(Session { peer, epoch })
+    }
+
     fn checked(&self, session: Session) -> Result<&Peer, Error> {
         let p = self.peers.get(&session.peer).ok_or(Error::Unknown)?;
         if p.revoked {

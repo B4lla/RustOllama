@@ -17,3 +17,5 @@ pub mod credential_receipts;
 
 #[cfg(feature = "rpc-tls-custody")]
 pub mod transport_credentials;
+#[cfg(all(target_os = "linux", feature = "credential-pairing"))]
+pub mod credential_pairing;

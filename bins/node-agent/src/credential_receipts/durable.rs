@@ -40,7 +40,7 @@ fn current_uid() -> Result<u32, Error> {
     let (a, _) = tokio::net::UnixStream::pair()?;
     Ok(a.peer_cred()?.uid())
 }
-fn directory(root: &Path) -> Result<(PathBuf, u32), Error> {
+pub(crate) fn directory(root: &Path) -> Result<(PathBuf, u32), Error> {
     let uid = current_uid()?;
     let root = std::path::absolute(root)?;
     if root.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -56,13 +56,13 @@ fn directory(root: &Path) -> Result<(PathBuf, u32), Error> {
     if m.uid() != uid || m.mode() & 0o077 != 0 { return Err(Error::Scope); }
     Ok((root, uid))
 }
-fn regular(meta: &fs::Metadata, uid: u32) -> Result<(), Error> {
+pub(crate) fn regular(meta: &fs::Metadata, uid: u32) -> Result<(), Error> {
     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
         return Err(Error::Scope);
     }
     Ok(())
 }
-fn open_checked(path: &Path, uid: u32, write: bool) -> Result<File, Error> {
+pub(crate) fn open_checked(path: &Path, uid: u32, write: bool) -> Result<File, Error> {
     let before = fs::symlink_metadata(path)?;
     regular(&before, uid)?;
     let f = OpenOptions::new().read(true).write(write).open(path)?;
@@ -72,7 +72,10 @@ fn open_checked(path: &Path, uid: u32, write: bool) -> Result<File, Error> {
     Ok(f)
 }
 fn lease(root: &Path, uid: u32, provision: bool) -> Result<File, Error> {
-    let path = root.join(LOCK);
+    lease_named(root, uid, provision, LOCK)
+}
+pub(crate) fn lease_named(root: &Path, uid: u32, provision: bool, name: &str) -> Result<File, Error> {
+    let path = root.join(name);
     let f = if provision {
         OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?
     } else { open_checked(&path, uid, true)? };

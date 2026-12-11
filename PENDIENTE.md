@@ -476,3 +476,6 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 
 ### Prueba mTLS de identidad F18/F19
 - Protocolo control ALPN separado, challenge revisado, node estable, pines, propósito, epoch y secuencia; prueba lineal con deadline, sin mensajes arbitrarios ni grants. No confiere autorización de trabajo. Prueba de separación de frames escrita; sin ejecución. Pendiente registro durable del host y orquestación de challenge.
+
+### Registro de identidad F18/F19
+- Registro Linux privado y exclusivo; asociación nodo/SPKI no reutilizable, challenge CSPRNG y Proof mTLS lineal por pairing/open/heartbeat; epoch global monotónico persistido antes de exponer sesión; recovery suspende epochs, revocación con intent durable. No métricas inferidas de prueba de identidad. Integración de consumidor principal y orquestación de socket/CA aún pendientes; frontera anti-crash, no anti-rollback de disco. Prueba de integridad escrita, sin ejecución.
