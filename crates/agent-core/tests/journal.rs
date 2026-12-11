@@ -765,3 +765,151 @@ fn checksum_valid_exact_history_and_reconciled_intent_still_recover() {
     assert!(!r.requires_reconciliation);
     assert_eq!(r.effective_state, State::Cancelled);
 }
+
+
+fn completed_report() -> (Sink, ai_agent_core::final_report::Report) {
+    use ai_agent_core::resilience::{Claim, ClaimKind, FinalReview};
+    let s = Sink::default();
+    let mut j = journal(s.clone(), 3);
+    let d = dispatch(&mut j, 1);
+    j.complete_tool(
+        2,
+        d.binding,
+        R,
+        ev("read"),
+        ToolOutput::Read(b"actual secret bytes".to_vec()),
+    )
+    .unwrap();
+    let turn = j.begin_model(3, 10, 10).unwrap().turn;
+    let text = "évidence";
+    j.delta(3, turn.id, 0, OutputKind::Final, text).unwrap();
+    let review = FinalReview {
+        text_sha256: ai_agent_core::tools::digest(text.as_bytes()),
+        revision: R,
+        claims: vec![Claim {
+            start: 0,
+            end: text.len(),
+            kind: ClaimKind::Fact,
+            evidence: vec![ev("read")],
+        }],
+    };
+    j.finish_model(
+        4,
+        turn.id,
+        Some(Usage {
+            prompt_tokens: 10,
+            output_tokens: 4,
+        }),
+        Some(&review),
+    )
+    .unwrap();
+    (s, j.final_report().unwrap())
+}
+
+#[test]
+fn final_report_commits_review_and_receipts_without_raw_payload() {
+    let (s, report) = completed_report();
+    let bytes = report.encode().unwrap();
+    let recovery = inspect(&s);
+    assert_eq!(
+        recovery.last.final_report_hash,
+        Some(report.fingerprint().unwrap())
+    );
+    let verified = ai_agent_core::final_report::verify(
+        s.0.borrow().0.as_slice(),
+        &identity(),
+        bytes.as_slice(),
+        "évidence",
+    )
+    .unwrap();
+    assert_eq!(verified, report);
+    assert_eq!(report.receipts.len(), 1);
+    assert_eq!(report.confirmed_tokens, 28);
+    assert!(!String::from_utf8_lossy(&bytes).contains("actual secret bytes"));
+}
+
+#[test]
+fn final_report_rejects_modified_claims_receipts_text_and_scope() {
+    use ai_agent_core::final_report::{Kind, verify};
+    let (s, report) = completed_report();
+    let raw = s.0.borrow();
+    for case in 0..3 {
+        let mut changed = report.clone();
+        match case {
+            0 => changed.claims[0].kind = Kind::Proposal,
+            1 => changed.receipts[0].hashes[0] = [9; 32],
+            _ => changed.claims[0].start = 1,
+        }
+        assert!(
+            verify(
+                raw.0.as_slice(),
+                &identity(),
+                changed.encode().unwrap().as_slice(),
+                "évidence"
+            )
+            .is_err()
+        );
+    }
+    let bytes = report.encode().unwrap();
+    assert!(verify(raw.0.as_slice(), &identity(), bytes.as_slice(), "different").is_err());
+    let mut wrong = identity();
+    wrong.workspace = "other".into();
+    assert!(verify(raw.0.as_slice(), &wrong, bytes.as_slice(), "évidence").is_err());
+}
+
+#[test]
+fn legacy_journal_remains_readable_but_has_no_report_commitment() {
+    let (s, report) = completed_report();
+    let mut records = inspect(&s).records;
+    records.last_mut().unwrap().final_report_hash = None;
+    let legacy = rechain(&records);
+    assert_eq!(
+        recover(legacy.as_slice(), &identity()).unwrap().effective_state,
+        State::Completed
+    );
+    assert!(
+        ai_agent_core::final_report::verify(
+            legacy.as_slice(),
+            &identity(),
+            report.encode().unwrap().as_slice(),
+            "évidence"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn incomplete_or_failed_final_append_never_publishes_report() {
+    use ai_agent_core::resilience::{Claim, ClaimKind, FinalReview};
+    let s = Sink::default();
+    let mut j = journal(s.clone(), 3);
+    assert!(j.final_report().is_err());
+    let turn = j.begin_model(1, 10, 10).unwrap().turn;
+    j.delta(1, turn.id, 0, OutputKind::Final, "proposal")
+        .unwrap();
+    let review = FinalReview {
+        text_sha256: ai_agent_core::tools::digest(b"proposal"),
+        revision: R,
+        claims: vec![Claim {
+            start: 0,
+            end: 8,
+            kind: ClaimKind::Proposal,
+            evidence: vec![],
+        }],
+    };
+    s.0.borrow_mut().1 = true;
+    assert!(
+        j.finish_model(
+            2,
+            turn.id,
+            Some(Usage {
+                prompt_tokens: 10,
+                output_tokens: 4,
+            }),
+            Some(&review),
+        )
+        .is_err()
+    );
+    assert!(j.poisoned());
+    assert!(j.final_report().is_err());
+}

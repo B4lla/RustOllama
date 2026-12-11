@@ -215,6 +215,11 @@ impl<S: JournalSink> Driver<S> {
         }
         self.harness().final_text()
     }
+    /// Metadata-only result, exposed after durable final review.
+    pub fn final_report(&self) -> Result<crate::final_report::Report> {
+        self.journal.final_report().map_err(DriverError::Journal)
+    }
+
     pub fn model_pin(&self) -> &ModelPin {
         &self.pin
     }

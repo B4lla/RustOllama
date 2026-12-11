@@ -168,7 +168,7 @@ pub struct ReceiptMetadata {
     pub hashes: Vec<[u8; 32]>,
     pub bytes: Vec<usize>,
 }
-fn receipt_metadata(r: &crate::resilience::ReceiptRecord) -> ReceiptMetadata {
+pub(crate) fn receipt_metadata(r: &crate::resilience::ReceiptRecord) -> ReceiptMetadata {
     let artifacts = match &r.effect {
         Effect::Read(a) | Effect::Search(a) => vec![*a],
         Effect::Replace { before, after } => vec![*before, *after],
@@ -227,6 +227,9 @@ pub struct Record {
     pub receipt: Option<ReceiptMetadata>,
     pub resolution: Option<ResolutionMetadata>,
     pub final_hash: Option<[u8; 32]>,
+    // Missing on legacy frames: omit during serialization to preserve their checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_report_hash: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,6 +315,13 @@ impl<S: JournalSink> JournaledSession<S> {
     pub fn retry_at_ms(&self) -> Option<u64> {
         self.retry_at
     }
+    /// Return the exact metadata committed with the completed journal frame.
+    /// A failed append must never publish a report.
+    pub fn final_report(&self) -> Result<crate::final_report::Report> {
+        self.ensure()?;
+        crate::final_report::build(self.harness(), &self.identity)
+    }
+
     pub fn poisoned(&self) -> bool {
         self.poisoned
     }
@@ -418,6 +428,11 @@ impl<S: JournalSink> JournaledSession<S> {
             receipt,
             resolution,
             final_hash: h.final_review().map(|r| r.text_sha256),
+            final_report_hash: if state == State::Completed {
+                Some(crate::final_report::build(h, &self.identity)?.fingerprint()?)
+            } else {
+                None
+            },
         };
         let checksum = checksum(self.previous, &record)?;
         let mut frame = serde_json::to_vec(&Frame {
@@ -633,6 +648,7 @@ fn verify_record(r: &Record, last: Option<&Record>, evidence: &mut BTreeSet<Stri
         || (r.paused && r.state != State::Model)
         || (r.retry_at_ms.is_some() && (r.state != State::Model || r.model_in_flight))
         || (r.final_hash.is_some() != (r.state == State::Completed))
+        || (r.final_report_hash.is_some() && r.state != State::Completed)
         || (r.uncertain.is_some() && r.state != State::RunningTool && !r.state.terminal())
         || (r.state == State::RunningTool
             && r.uncertain
@@ -688,6 +704,7 @@ fn verify_record(r: &Record, last: Option<&Record>, evidence: &mut BTreeSet<Stri
             && p.state == r.state
             && p.uncertain.is_some()
             && p.final_hash == r.final_hash
+            && p.final_report_hash == r.final_report_hash
             && r.elapsed_ms == p.elapsed_ms
     } else if r.state == State::Failed {
         !matches!(r.operation, Start | Reconcile | Cancel | Interrupt)
