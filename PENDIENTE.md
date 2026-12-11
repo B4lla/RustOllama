@@ -446,3 +446,5 @@ F14 daemon: servicio Linux opt-in claude-session-lab compone Instance + Journal,
 F14 recuperación: servicio histórico separado del pin de cuenta, sin login vigente ni IPC, requiere evidencia física de árbol/terminal; mantenimiento offline del socket Linux con doble lease, sin reserva pendiente y confirmación explícita. Pendiente implementación física del proveedor de recuperación y Windows. Sin validación por petición explícita.
 
 F14 Windows: adaptadores de named pipes reales cliente/servidor sobre Tokio con framing, modo byte, instancia única, deadline y ownership; faltan creación DACL protegida, verificación SID/token/PID en backend concreto, registro daemon/UI. No validar/compilar por petición explícita.
+
+F14 perfiles: catálogo JSON v2 compatible con lectura v1, retirada persistente del home al eliminar un perfil y rechazo de solapamientos posteriores; no borra archivos ni limpia credenciales. Falta política de reprovisión/retención, reconciliar copias A4 y verificar aliases/ACL Windows. No recupera bajas anteriores a v2. Validación aplazada por petición explícita.

@@ -2,7 +2,7 @@
 //! native sessions. Only trusted daemon/maintenance callers may use this.
 //! Paths and opaque account IDs are private metadata, not credentials.
 //! No login, deletion of native files, or authorization from saved metadata.
-use super::{Profile,Profiles,Prepared,Error as NativeError,MAX_PROFILES};
+use super::{Profile,Profiles,Prepared,Error as NativeError,MAX_PROFILES,overlap};
 use super::super::{EpochId,authorization::{self,Authority,Pin},config_review,
     dispatch::{self,NativeDispatcher},host::Platform,journal::Journal};
 use ai_domain::OwnerId;
@@ -14,6 +14,8 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}
 const NAME:&str="claude-profiles-v1.json";
 const STAGING:&str="claude-profiles-v1.pending";
 const MAX_BYTES:usize=1024*1024;
+// Defensive metadata bound, not a product quota. No implicit eviction.
+const MAX_RETIRED:usize=256;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { Busy,Identity,Missing,Corrupt,Path,Io,Uncertain,Clock,Native(NativeError),Authorization(authorization::Error) }
 impl From<NativeError> for Error{fn from(e:NativeError)->Self{Self::Native(e)}}
@@ -24,7 +26,29 @@ impl From<authorization::Error> for Error{fn from(e:authorization::Error)->Self{
 struct Record { account:String,home:PathBuf,config:PathBuf,temp:PathBuf }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document { version:u16,owner:String,profiles:Vec<Record> }
+struct Document {
+    version:u16,owner:String,profiles:Vec<Record>,
+    #[serde(default)]
+    retired_homes:Vec<PathBuf>,
+}
+struct Decoded {profiles:Profiles,retired_homes:Vec<PathBuf>}
+fn retired_path(root:&Path,path:&Path)->Result<(),Error>{
+    if !super::super::valid_absolute(path)||path.components().any(|part|
+        matches!(part,std::path::Component::CurDir|std::path::Component::ParentDir))||
+        root.starts_with(path){return Err(Error::Path);}
+    Ok(())
+}
+fn check_retired(root:&Path,profiles:&Profiles,retired:&[PathBuf])->Result<(),Error>{
+    if retired.len()>MAX_RETIRED{return Err(Error::Native(NativeError::Limit));}
+    for (index,path) in retired.iter().enumerate(){
+        retired_path(root,path)?;
+        if retired[..index].iter().any(|old|overlap(old,path))||
+            profiles.values.iter().any(|profile|overlap(&profile.home,path)){
+            return Err(Error::Native(NativeError::Overlap));
+        }
+    }
+    Ok(())
+}
 
 fn root_check(root:&Path)->Result<(),Error>{
     if fs::canonicalize(root).map_err(|_|Error::Path)?!=root{return Err(Error::Path);}
@@ -73,11 +97,13 @@ fn available(journal:&Journal)->Result<(),Error>{
         Ok(false)=>Ok(()),Ok(true)=>Err(Error::Busy),Err(_)=>Err(Error::Uncertain),
     }
 }
-fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Profiles,Error>{
-    let mut profiles=Profiles::new();
+fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Decoded,Error>{
+    let mut profiles=Profiles::new();let mut retired_homes=Vec::new();
         if let Some(raw)=raw{
             let data:Document=serde_json::from_slice(raw).map_err(|_|Error::Corrupt)?;
-            if data.version!=1||data.profiles.len()>MAX_PROFILES{return Err(Error::Corrupt);}
+            if !matches!(data.version,1|2)||data.profiles.len()>MAX_PROFILES||
+                (data.version==1&&!data.retired_homes.is_empty()){return Err(Error::Corrupt);}
+            retired_homes=data.retired_homes;
             if data.owner!=owner.as_str(){return Err(Error::Identity);}
             for item in data.profiles{
                 let key=AccountKey{owner:owner.clone(),provider:ProviderId::parse("claude").map_err(|_|Error::Identity)?,
@@ -88,7 +114,8 @@ fn decode_catalog(root:&Path,owner:&OwnerId,raw:Option<&[u8]>)->Result<Profiles,
             }
         }
 
-    Ok(profiles)
+    check_retired(root,&profiles,&retired_homes)?;
+    Ok(Decoded{profiles,retired_homes})
 }
 /// Read only bounded interrupted metadata, never credential/config files.
 /// Empty/invalid JSON staging is allowed for discard, never promotion.
@@ -123,7 +150,7 @@ fn review_discard(journal:&Journal,owner:&OwnerId)->Result<DiscardReview,Error>{
     hash.update((staging.len() as u64).to_le_bytes());hash.update(fingerprint(&staging));
     let token=hash.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
     Ok(DiscardReview{token,staged_bytes:staging.len(),committed_exists:committed.is_some(),
-        committed_profiles:profiles.values.len()})
+        committed_profiles:profiles.profiles.values.len()})
 }
 /// Explicit offline maintenance. Holds the same journal lease as Catalog;
 /// refuses unresolved process reservations and invalid committed metadata.
@@ -155,7 +182,7 @@ impl StagingRecovery{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ProfileStatus{pub account:AccountKey,pub paths_available:bool}
 pub struct Catalog{
-    journal:Journal,owner:OwnerId,profiles:Profiles,committed:Option<[u8;32]>,fault:bool,
+    journal:Journal,owner:OwnerId,profiles:Profiles,retired_homes:Vec<PathBuf>,committed:Option<[u8;32]>,fault:bool,
 }
 impl Catalog{
     pub fn open(journal:Journal,owner:OwnerId)->Result<Self,Error>{
@@ -163,9 +190,9 @@ impl Catalog{
         let root=journal.root();root_check(root)?;
         if checked_file(root,&root.join(STAGING))?{return Err(Error::Uncertain);}
         let raw=read_catalog(root)?;
-        let profiles=decode_catalog(root,&owner,raw.as_deref())?;
+        let Decoded{profiles,retired_homes}=decode_catalog(root,&owner,raw.as_deref())?;
         let committed=raw.as_deref().map(fingerprint);
-        Ok(Self{journal,owner,profiles,committed,fault:false})
+        Ok(Self{journal,owner,profiles,retired_homes,committed,fault:false})
     }
     fn ready(&self)->Result<(),Error>{
         if self.fault{return Err(Error::Uncertain);}
@@ -196,7 +223,7 @@ impl Catalog{
         self.ready()?;self.identity(profile.account())?;
         if self.journal.root().starts_with(&profile.home){return Err(Error::Path);}
         let mut next=self.profiles.clone();next.register(profile)?;
-        self.commit(next)
+        self.commit(next,self.retired_homes.clone())
     }
     /// Forget only the RustOllama registration; the user's native files,
     /// credentials and provider account remain untouched.
@@ -204,13 +231,16 @@ impl Catalog{
         self.ready()?;self.identity(key)?;
         let mut next=self.profiles.clone();
         let index=next.values.iter().position(|p|&p.account==key).ok_or(Error::Missing)?;
-        next.values.remove(index);self.commit(next)
+        let retired=next.values.remove(index).home;
+        let mut retired_homes=self.retired_homes.clone();retired_homes.push(retired);
+        self.commit(next,retired_homes)
     }
-    fn commit(&mut self,next:Profiles)->Result<(),Error>{
+    fn commit(&mut self,next:Profiles,retired_homes:Vec<PathBuf>)->Result<(),Error>{
         self.ready()?;
-        let document=Document{version:1,owner:self.owner.as_str().into(),
+        check_retired(self.journal.root(),&next,&retired_homes)?;
+        let document=Document{version:2,owner:self.owner.as_str().into(),
             profiles:next.values.iter().map(|p|Record{account:p.account.account.as_str().into(),
-                home:p.home.clone(),config:p.config.clone(),temp:p.temp.clone()}).collect()};
+                home:p.home.clone(),config:p.config.clone(),temp:p.temp.clone()}).collect(),retired_homes:retired_homes.clone()};
         let raw=serde_json::to_vec(&document).map_err(|_|Error::Corrupt)?;
         if raw.len()>MAX_BYTES{return Err(Error::Corrupt);}
         let result=(||{
@@ -233,7 +263,7 @@ impl Catalog{
             Ok(())
         })();
         if let Err(e)=result{self.fault=true;return Err(e);}
-        self.committed=Some(fingerprint(&raw));self.profiles=next;Ok(())
+        self.committed=Some(fingerprint(&raw));self.profiles=next;self.retired_homes=retired_homes;Ok(())
     }
     /// Explicit exact selection from a fresh trusted native observation.
     /// No account rotation, saved login state, API or extra-charge fallback.
@@ -242,7 +272,8 @@ impl Catalog{
         mut clock:impl FnMut()->Result<u64,Error>)->Result<Selection<A>,Error>{
         self.ready()?;self.identity(key)?;
         if scope.owner!=self.owner{return Err(Error::Identity);}
-        self.profiles.select(key)?;
+        let selected=self.profiles.select(key)?;
+        if self.retired_homes.iter().any(|home|overlap(home,&selected.home)){return Err(Error::Native(NativeError::Overlap));}
         let before=clock()?;
         let observed=authority.current(key,scope)?;
         let after=clock()?;

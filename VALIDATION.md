@@ -134,3 +134,5 @@ F14 Linux daemon service composition added; no tests/build executed by request. 
 F14 startup recovery service and explicit stale socket maintenance implemented; no tests/build executed by request. See docs/evidence/f14-claude-ipc-wire/startup-recovery.md.
 
 F14 Windows named-pipe I/O adapters implemented; no build/tests run by request. Concrete ACL/token verifier pending. See docs/evidence/f14-claude-ipc-wire/windows-pipe.md.
+
+F14 retired home fence code added (catalog v2); no builds/tests executed by request. See docs/evidence/f14-claude-profile-catalog/retired-homes.md.
