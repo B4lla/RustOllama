@@ -110,3 +110,28 @@ impl<B: OsStore> Runtime<B> {
         })
     }
 }
+
+#[cfg(feature = "credential-linux")]
+impl Runtime<ai_provider_gateway::credential_vault::linux_store::LinuxStore> {
+    /// Explicit local operator startup only. The same F01 instance owns
+    /// both journals throughout the lifetime of the concrete OS adapter.
+    pub async fn linux(
+        instance: Instance,
+        installation: Hash,
+        witness_collection: &str,
+        vault_collection: &str,
+        boundary_confirmed: bool,
+        provision: bool,
+        clock: &impl host::Clock,
+    ) -> Result<Startup<ai_provider_gateway::credential_vault::linux_store::LinuxStore>, Error> {
+        let (instance, config) = instance.attach_linux_credential_host(
+            installation, witness_collection, vault_collection, boundary_confirmed,
+        ).await.map_err(Error::Storage)?;
+        let started = if provision {
+            config.provision_linux(clock, boundary_confirmed, vault_collection, boundary_confirmed).await
+        } else {
+            config.reopen_linux(clock, vault_collection, boundary_confirmed).await
+        }.map_err(Error::Startup)?;
+        Ok(Self::classify(instance, started))
+    }
+}

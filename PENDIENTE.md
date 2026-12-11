@@ -483,3 +483,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.87: cuotas
 - Desarrollo: feature credential-host en ai-persistence (Linux), Instance consume su lease canónico y selecciona propietario por SO_PEERCRED y binding durable. Configuración de #18 usa su mismo pool, mantiene el guard hasta cierre/recovery; dos regresiones con migración 0044 real y fixtures de ancla/backend escritas. No se crea un segundo lock ni otra migración.
 - Pendiente de desarrollo: autoridad Windows/ACL y anchor de instalación productivo, backend Linux real, conexión del supervisor daemon y consumidores. No se habilita ninguna ruta pública ni se declara aceptación.
 - Validación: Cargo.lock y pruebas pendientes; no se ha compilado.
+
+### F01 / Linux Secret Service
+- Integrados backend y testigo de #18; owner obtenido del kernel y binding durable, socket D-Bus por UID verificado, colecciones distintas, mismo lease de Instance. Comandos opt-in provision/serve en suspensión con cierre drenado; no migran ni activan dispatch automáticamente. Se requiere operador y colecciones persistentes no sincronizadas, instalación externa al backup. No se acredita identidad de servicio frente a otro proceso del mismo UID, ni rollback del SO.
+- Pendientes: Windows SID/ACL, supervisor real/activación y transporte, lockfile, compilación y prueba con Secret Service real.

@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 credential-host = ["ai-persistence/credential-host", "dep:ai-provider-gateway"]
+credential-linux = ["credential-host", "ai-persistence/credential-linux", "ai-provider-gateway/linux-credential-store"]
 
 [dependencies]
 ai-provider-gateway = { path = "../../crates/provider-gateway", optional = true }
