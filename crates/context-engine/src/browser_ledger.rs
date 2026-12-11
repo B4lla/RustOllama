@@ -2,9 +2,12 @@
 //! a ledger belonging to another conversation. This is in-memory and trusted
 //! host only: no prompt assembly, external export, IPC or provider calls.
 use crate::{Activity, Binding, Budget, Category, Confidentiality, Item, Ledger};
-use ai_tool_broker::{Approval, Policy, Scope};
-use ai_tool_broker::web_policy::browser::{local_view::digest, reviewed::workbench::{ContextIntent, ContextSelection, Workbench}};
 use ai_domain::{EvidenceId, Observation};
+use ai_tool_broker::web_policy::browser::{
+    local_view::digest,
+    reviewed::workbench::{ContextIntent, ContextSelection, Workbench},
+};
+use ai_tool_broker::{Approval, Policy, Scope};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,15 +53,25 @@ impl LocalLedger {
         budget: Budget,
         initial: Vec<Item>,
     ) -> io::Result<Self> {
-        let conversation = scope.conversation.clone().ok_or_else(|| failure("conversation required"))?;
-        let instance = NEXT_LEDGER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let conversation = scope
+            .conversation
+            .clone()
+            .ok_or_else(|| failure("conversation required"))?;
+        let instance = NEXT_LEDGER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| failure("local ledger instance exhausted"))?;
-        let ledger = Ledger::new(crate::Scope {
-            owner: scope.owner.clone(),
-            workspace: scope.workspace.clone(),
-            project: scope.project.clone(),
-            conversation,
-        }, binding, budget, initial).map_err(|_| failure("invalid context ledger"))?;
+        let ledger = Ledger::new(
+            crate::Scope {
+                owner: scope.owner.clone(),
+                workspace: scope.workspace.clone(),
+                project: scope.project.clone(),
+                conversation,
+            },
+            binding,
+            budget,
+            initial,
+        )
+        .map_err(|_| failure("invalid context ledger"))?;
         Ok(Self {
             scope,
             instance,
@@ -93,9 +106,19 @@ impl LocalLedger {
         activity: Activity,
     ) -> io::Result<LedgerReview> {
         self.check(scope, activity)?;
-        let intent = browser.preview_context(scope, browser_revision, selection, policy_revision, now_ms, ttl_ms)?;
+        let intent = browser.preview_context(
+            scope,
+            browser_revision,
+            selection,
+            policy_revision,
+            now_ms,
+            ttl_ms,
+        )?;
         if self.payloads.len() >= MAX_BROWSER_ITEMS
-            || self.payload_bytes.checked_add(intent.bytes()).is_none_or(|n| n > MAX_BROWSER_BYTES)
+            || self
+                .payload_bytes
+                .checked_add(intent.bytes())
+                .is_none_or(|n| n > MAX_BROWSER_BYTES)
         {
             browser.cancel_context(scope, browser_revision)?;
             return Err(failure("local browser context capacity exceeded"));
@@ -123,22 +146,35 @@ impl LocalLedger {
         activity: Activity,
     ) -> io::Result<String> {
         self.check(scope, activity)?;
-        if review.instance != self.instance || review.ledger_snapshot != self.ledger.current().fingerprint() {
+        if review.instance != self.instance
+            || review.ledger_snapshot != self.ledger.current().fingerprint()
+        {
             return Err(failure("stale or foreign context ledger review"));
         }
-        let bytes = browser.consume_context(scope, browser_revision, &review.browser,
-            policy_revision, policy, approval, now_ms)?;
+        let bytes = browser.consume_context(
+            scope,
+            browser_revision,
+            &review.browser,
+            policy_revision,
+            policy,
+            approval,
+            now_ms,
+        )?;
         let content = digest(&bytes);
         if content != review.browser.payload_sha256() || bytes.len() != review.browser.bytes() {
             return Err(failure("approved context bytes mismatch"));
         }
-        let next_bytes = self.payload_bytes.checked_add(bytes.len()).ok_or_else(|| failure("context capacity overflow"))?;
+        let next_bytes = self
+            .payload_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| failure("context capacity overflow"))?;
         if self.payloads.len() >= MAX_BROWSER_ITEMS || next_bytes > MAX_BROWSER_BYTES {
             return Err(failure("local browser context capacity exceeded"));
         }
         // Unique review fingerprint, not attacker-supplied filename or URL.
         let id = format!("browser-{}", hex(review.browser.request().fingerprint));
-        let origin = EvidenceId::parse(&id).map_err(|_| failure("invalid local evidence identifier"))?;
+        let origin =
+            EvidenceId::parse(&id).map_err(|_| failure("invalid local evidence identifier"))?;
         let item = Item {
             id: id.clone(),
             category: Category::ToolResult,
@@ -151,7 +187,9 @@ impl LocalLedger {
             sources: Vec::new(),
             tokens: Observation::Unknown,
         };
-        self.ledger.append(item, activity).map_err(|_| failure("F07 rejected browser context append"))?;
+        self.ledger
+            .append(item, activity)
+            .map_err(|_| failure("F07 rejected browser context append"))?;
         self.payloads.insert(id.clone(), bytes);
         self.payload_bytes = next_bytes;
         Ok(id)
@@ -159,15 +197,27 @@ impl LocalLedger {
 
     /// Access exact approved bytes for the local host only. No raw payload
     /// lookup from a stale or foreign conversation snapshot.
-    pub fn local_payload(&self, scope: &Scope, ledger_snapshot: [u8; 32], id: &str) -> io::Result<&[u8]> {
+    pub fn local_payload(
+        &self,
+        scope: &Scope,
+        ledger_snapshot: [u8; 32],
+        id: &str,
+    ) -> io::Result<&[u8]> {
         self.check(scope, Activity::Idle)?;
         if self.ledger.current().fingerprint() != ledger_snapshot {
             return Err(failure("stale context ledger snapshot"));
         }
-        let item = self.ledger.item(id).ok_or_else(|| failure("missing context item"))?;
-        let bytes = self.payloads.get(id).ok_or_else(|| failure("missing browser payload"))?;
+        let item = self
+            .ledger
+            .item(id)
+            .ok_or_else(|| failure("missing context item"))?;
+        let bytes = self
+            .payloads
+            .get(id)
+            .ok_or_else(|| failure("missing browser payload"))?;
         if item.confidentiality != Confidentiality::LocalOnly
-            || item.category != Category::ToolResult || item.content != digest(bytes)
+            || item.category != Category::ToolResult
+            || item.content != digest(bytes)
             || item.bytes != bytes.len() as u64
         {
             return Err(failure("browser context metadata mismatch"));
