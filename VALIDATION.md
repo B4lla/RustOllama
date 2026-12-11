@@ -157,3 +157,8 @@ componentes del runtime de inferencia.
 ### F22: traslado del launcher Arc desde #21
 
 Parser AGP1, launcher y comparación offline, fixture Rust y CI dedicado extraídos de `0c0386c`. No se ha compilado ni ejecutado esta extracción; las pruebas se solicitan al CI. Generación GGUF y hardware físico pendientes.
+
+
+### F22: extracción de generación GGUF revisada
+
+Runner Arc, trazas de placement, metadata GGUF, SSE y timings trasladados desde `0c0386c`. Fixture sintético aislado de F20 y job dedicado a CPU real y Vulkan simulado. Las pruebas están configuradas, no ejecutadas durante esta edición; hardware físico e integración de producto pendientes.

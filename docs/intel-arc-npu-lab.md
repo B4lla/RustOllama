@@ -7,11 +7,10 @@ helper GGML autónomo. No incluye colocación distribuida, TLS/SSH, relay,
 supervisor RPC o bancos de red. La caché conserva el discriminante RPC
 del formato existente, no ejecuta RPC.
 
-El launcher `arc-probe` de Rust y la comparación AGP1 offline se trasladan
- desde #21. La generación GGUF sigue pendiente de separar las dependencias comunes. No se declara disponible ejecución de
-LLM en Arc/NPU, validación con GPU/NPU real, ni selección automática de
-backend. El hardware y el controlador efectivos deben comprobarse en
-el equipo Intel.
+El launcher `arc-probe` y la comparación GGUF CPU/Vulkan se trasladan
+desde #21 junto con sus fixtures. La referencia CPU y el backend Vulkan
+simulado se comprueban en CI; no se declara ejecución física ni integración
+de producto. Ver [comparación GGUF](arc-gguf-lab.md).
 
 ```sh
 cargo test --locked -p ai-runtime --features native-probe-lab

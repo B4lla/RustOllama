@@ -7,6 +7,9 @@ on:
       - 'Cargo.toml'
       - 'crates/runtime/**'
       - 'crates/runtime-llamacpp/**'
+      - 'crates/gguf-format/**'
+      - 'scripts/validation/f22_arc_*_fixture.py'
+      - 'scripts/validation/f22_synthetic_gguf.py'
       - 'native/openvino-probe/**'
       - 'native/ggml-arc-probe/**'
 permissions:
@@ -26,5 +29,35 @@ jobs:
       - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
       - run: cargo +1.85.1 test --locked -p ai-runtime --features native-probe-lab
       - run: cargo +1.85.1 clippy --locked -p ai-runtime --features native-probe-lab --all-targets -- -D warnings
-      - run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp --features arc-lab
+      - run: cargo +1.85.1 test --locked -p ai-runtime-llamacpp -p ai-gguf-format --features arc-lab
       - run: cargo +1.85.1 clippy --locked -p ai-runtime-llamacpp --features arc-lab --all-targets -- -D warnings
+  cpu-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1579b02545274244eb159d204218d8dfab37baf0
+          path: f22-upstream
+          persist-credentials: false
+      - run: |
+          cmake -S f22-upstream -B "$RUNNER_TEMP/f22-native" \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DGGML_RPC=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_MTMD=OFF
+          cmake --build "$RUNNER_TEMP/f22-native" --parallel 2 --target llama-server
+      - run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 build --locked --release -p ai-runtime-llamacpp --features arc-lab --bin llama-probe --target-dir "$RUNNER_TEMP/f22-rust"
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/f22-python"
+          "$RUNNER_TEMP/f22-python/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 PyYAML==6.0.3
+          install -d -m 0700 "$RUNNER_TEMP/f22-private"
+          PYTHONPATH="$GITHUB_WORKSPACE/f22-upstream/gguf-py" \
+            "$RUNNER_TEMP/f22-python/bin/python" scripts/validation/f22_arc_generation_fixture.py \
+            --runner "$RUNNER_TEMP/f22-rust/release/llama-probe" \
+            --cpu-server "$RUNNER_TEMP/f22-native/bin/llama-server" --work-dir "$RUNNER_TEMP/f22-private"
