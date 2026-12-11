@@ -99,7 +99,11 @@ fn run(args: &[OsString], mut out: impl Write) -> io::Result<bool> {
         ] if command == "browser" && sub == "localhost-owned-session" => {
             let review = browser_loopback::Review::new(port, path, sha)?;
             let owner = browser_owner::OwnerCheck::new(helper, helper_sha, pid, started)?;
-            browser_local::run_panel(|| review.capture_owned(&owner), io::stdin().lock(), &mut out)?;
+            browser_local::run_panel(
+                || review.capture_owned(&owner),
+                io::stdin().lock(),
+                &mut out,
+            )?;
         }
         _ => return Ok(false),
     }

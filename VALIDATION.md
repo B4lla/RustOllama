@@ -127,3 +127,11 @@ pruebas Rust y CLI escritas, fixtures Windows para hash, rechazo de script,
 atributos/URLs/DTD/namespace, píxel CSS visible, cierre y recorrido WinForms.
 Ejecución pendiente; no se afirma sandbox OS, ejecución de JS ni integración
 con el Gate F11c del producto.
+
+## F11 — formato Rust limitado al área
+
+El CI general del commit 14e64e0 falla en `cargo fmt --all -- --check`.
+Se aplican exactamente los hunks de rustfmt del runner Ubuntu 150089814727
+sobre 15 archivos de F11 (CLI, broker y pruebas). No se reformatean las demás
+áreas: el CI global todavía requiere reconciliación con develop y resolución
+de diferencias ajenas a esta PR. Validación posterior pendiente.

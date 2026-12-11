@@ -285,18 +285,32 @@ fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
         }
         StaticPreview { tab, path, sha256 } => {
             let hash = sha(&sha256).map_err(|_| "invalid_digest")?;
-            let source = panel.static_source(tab, &path, hash).map_err(|e| e.code())?;
+            let source = panel
+                .static_source(tab, &path, hash)
+                .map_err(|e| e.code())?;
             let frame = json!({"schema":1,"type":"reviewed_static_html","path":path,
                 "sha256":sha256,"source":source});
-            if serde_json::to_vec(&frame).map_err(|_| "preview_encoding_failed")?.len() > 262_000 {
+            if serde_json::to_vec(&frame)
+                .map_err(|_| "preview_encoding_failed")?
+                .len()
+                > 262_000
+            {
                 return Err("preview_frame_too_large");
             }
             frame
         }
         Reload { .. } => return Err("reload_requires_host"),
-        Excerpt { tab, path, sha256, start, lines } => {
+        Excerpt {
+            tab,
+            path,
+            sha256,
+            start,
+            lines,
+        } => {
             let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
-            let result = panel.excerpt(tab, &path, expected, start, lines).map_err(|e| e.code())?;
+            let result = panel
+                .excerpt(tab, &path, expected, start, lines)
+                .map_err(|e| e.code())?;
             json!({
                 "schema":1,"type":"reviewed_source_excerpt","trust":"untrusted_data",
                 "path":result.path,"kind":result.kind.label(),
@@ -345,7 +359,9 @@ pub(crate) fn run_panel(
             .and_then(|r| match r {
                 Request::Reload { tab, path, sha256 } => {
                     let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
-                    panel.verify_selection(tab, &path, expected).map_err(|e| e.code())?;
+                    panel
+                        .verify_selection(tab, &path, expected)
+                        .map_err(|e| e.code())?;
                     if reloads >= MAX_RELOADS {
                         return Err("reload_limit");
                     }

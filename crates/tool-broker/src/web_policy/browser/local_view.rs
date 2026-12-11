@@ -256,7 +256,10 @@ impl Panel {
     pub fn static_source(&self, tab: u64, path: &str, hash: [u8; 32]) -> Result<&str, Error> {
         self.verify_selection(tab, path, hash)?;
         let doc = self.current(tab)?;
-        if doc.kind != RenderKind::CodeSource || !doc.path.ends_with(".html") || doc.content.is_empty() {
+        if doc.kind != RenderKind::CodeSource
+            || !doc.path.ends_with(".html")
+            || doc.content.is_empty()
+        {
             return Err(Error::InvalidDocument);
         }
         if doc.content.len() > MAX_STATIC_BYTES {
@@ -280,7 +283,10 @@ impl Panel {
     pub fn reload_from(&mut self, fresh: Panel) -> Result<(), Error> {
         if self.documents.len() != fresh.documents.len()
             || self.documents.iter().zip(&fresh.documents).any(|(a, b)| {
-                a.path != b.path || a.kind != b.kind || a.digest != b.digest || a.content != b.content
+                a.path != b.path
+                    || a.kind != b.kind
+                    || a.digest != b.digest
+                    || a.content != b.content
             })
         {
             return Err(Error::Integrity);
@@ -421,16 +427,22 @@ impl Panel {
     pub fn find_all(&self, query: &str) -> Result<BundleMatches<'_>, Error> {
         validate_query(query)?;
         let mut matches = self.documents.iter().flat_map(|doc| {
-            doc.content.split('\n').enumerate().filter_map(move |(i, line)| {
-                line.contains(query).then_some(SearchHit {
-                    path: &doc.path,
-                    sha256: doc.digest,
-                    line: i + 1,
+            doc.content
+                .split('\n')
+                .enumerate()
+                .filter_map(move |(i, line)| {
+                    line.contains(query).then_some(SearchHit {
+                        path: &doc.path,
+                        sha256: doc.digest,
+                        line: i + 1,
+                    })
                 })
-            })
         });
         let hits = matches.by_ref().take(MAX_HITS).collect();
-        Ok(BundleMatches { hits, more: matches.next().is_some() })
+        Ok(BundleMatches {
+            hits,
+            more: matches.next().is_some(),
+        })
     }
 
     /// Caller explicitly binds the current tab to the reviewed path and hash.
@@ -457,19 +469,27 @@ impl Panel {
         let mut begin = None;
         let mut end = None;
         for (i, line) in doc.content.split_inclusive('\n').enumerate() {
-            if i + 1 == start { begin = Some(offset); }
+            if i + 1 == start {
+                begin = Some(offset);
+            }
             offset += line.len();
-            if i + 1 == last { end = Some(offset); break; }
+            if i + 1 == last {
+                end = Some(offset);
+                break;
+            }
         }
         // split_inclusive omits the final empty display line after LF.
         // Allow a selection ending there only when it also includes bytes.
-        if end.is_none() && doc.content.ends_with('\n')
-            && last == doc.content.split('\n').count() {
+        if end.is_none() && doc.content.ends_with('\n') && last == doc.content.split('\n').count() {
             end = Some(doc.content.len());
         }
         let (begin, end) = begin.zip(end).ok_or(Error::InvalidRange)?;
-        if begin >= end { return Err(Error::InvalidRange); }
-        if end - begin > MAX_EXCERPT_BYTES { return Err(Error::Limit); }
+        if begin >= end {
+            return Err(Error::InvalidRange);
+        }
+        if end - begin > MAX_EXCERPT_BYTES {
+            return Err(Error::Limit);
+        }
         let text = doc.content.get(begin..end).ok_or(Error::InvalidRange)?;
         Ok(Excerpt {
             path: &doc.path,

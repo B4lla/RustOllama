@@ -409,7 +409,8 @@ fn windows_hosted_loopback_owner_rejects_mismatch_before_request() -> io::Result
 }
 
 #[test]
-fn explicit_loopback_reload_reconnects_only_to_reviewed_route_and_invalidates_changed_body() -> io::Result<()> {
+fn explicit_loopback_reload_reconnects_only_to_reviewed_route_and_invalidates_changed_body()
+-> io::Result<()> {
     use serde_json::json;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
@@ -420,8 +421,12 @@ fn explicit_loopback_reload_reconnects_only_to_reviewed_route_and_invalidates_ch
             let mut socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(5) => thread::sleep(Duration::from_millis(5)),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(5) =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
                     Err(e) => return Err(e),
                 }
             };
@@ -441,9 +446,20 @@ fn explicit_loopback_reload_reconnects_only_to_reviewed_route_and_invalidates_ch
     });
     let expected = hash(SOURCE);
     let mut child = Command::new(env!("CARGO_BIN_EXE_ai-cli"))
-        .args(["browser", "localhost-session", &port.to_string(), "public/source.html", &expected])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut input = child.stdin.take().ok_or_else(|| io::Error::other("stdin missing"))?;
+        .args([
+            "browser",
+            "localhost-session",
+            &port.to_string(),
+            "public/source.html",
+            &expected,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("stdin missing"))?;
     let reload = json!({"op":"reload","tab":1,"path":"public/source.html","sha256":expected});
     for request in [
         json!({"op":"open","path":"public/source.html"}),
@@ -456,10 +472,16 @@ fn explicit_loopback_reload_reconnects_only_to_reviewed_route_and_invalidates_ch
     }
     drop(input);
     let out = child.wait_with_output()?;
-    server.join().map_err(|_| io::Error::other("fixture listener panicked"))??;
+    server
+        .join()
+        .map_err(|_| io::Error::other("fixture listener panicked"))??;
     assert!(!out.status.success());
-    let rows = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty())
-        .map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>, _>>()?;
+    let rows = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(serde_json::from_slice::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[1]["error"], "integrity");
     assert_eq!(rows[2]["data"]["reloaded"], true);

@@ -145,15 +145,36 @@ fn extracts_exact_reviewed_bytes_and_rejects_stale_or_clipped_selection() -> io:
     assert_eq!(excerpt.end_byte, body.len());
     assert_eq!(excerpt.excerpt_sha256, digest(excerpt.text.as_bytes()));
     assert_eq!(excerpt.document_sha256, hash);
-    assert_eq!(check(panel.excerpt(tab, "a.txt", hash, 3, 2))?.text, "fin\n");
-    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 4, 1), Err(Error::InvalidRange)));
-    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 3, 3), Err(Error::InvalidRange)));
-    assert!(matches!(panel.excerpt(tab, "a.txt", hash, usize::MAX, 2), Err(Error::InvalidRange)));
+    assert_eq!(
+        check(panel.excerpt(tab, "a.txt", hash, 3, 2))?.text,
+        "fin\n"
+    );
+    assert!(matches!(
+        panel.excerpt(tab, "a.txt", hash, 4, 1),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        panel.excerpt(tab, "a.txt", hash, 3, 3),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        panel.excerpt(tab, "a.txt", hash, usize::MAX, 2),
+        Err(Error::InvalidRange)
+    ));
     check(panel.navigate(tab, "b.txt"))?;
-    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 1, 1), Err(Error::Integrity)));
-    assert!(matches!(panel.excerpt(tab, "b.txt", digest(large.as_bytes()), 1, 1), Err(Error::Limit)));
+    assert!(matches!(
+        panel.excerpt(tab, "a.txt", hash, 1, 1),
+        Err(Error::Integrity)
+    ));
+    assert!(matches!(
+        panel.excerpt(tab, "b.txt", digest(large.as_bytes()), 1, 1),
+        Err(Error::Limit)
+    ));
     check(panel.close(tab))?;
-    assert!(matches!(panel.excerpt(tab, "a.txt", hash, 1, 1), Err(Error::UnknownTab)));
+    assert!(matches!(
+        panel.excerpt(tab, "a.txt", hash, 1, 1),
+        Err(Error::UnknownTab)
+    ));
     Ok(())
 }
 
@@ -166,14 +187,28 @@ fn refresh_preserves_history_and_rejects_changed_catalog() -> io::Result<()> {
     check(panel.navigate(a, "b.txt"))?;
     check(panel.back(a))?;
     check(panel.verify_selection(a, "a.txt", digest(b"a")))?;
-    assert_eq!(panel.verify_selection(a, "b.txt", digest(b"b")), Err(Error::Integrity));
-    assert_eq!(panel.verify_selection(99, "a.txt", digest(b"a")), Err(Error::UnknownTab));
+    assert_eq!(
+        panel.verify_selection(a, "b.txt", digest(b"b")),
+        Err(Error::Integrity)
+    );
+    assert_eq!(
+        panel.verify_selection(99, "a.txt", digest(b"a")),
+        Err(Error::UnknownTab)
+    );
     check(panel.reload_from(check(bundle())?))?;
     assert_eq!(panel.views().find(|t| t.active).map(|t| t.id), Some(b));
-    assert!(panel.views().find(|t| t.id == a).is_some_and(|t| t.can_forward));
+    assert!(
+        panel
+            .views()
+            .find(|t| t.id == a)
+            .is_some_and(|t| t.can_forward)
+    );
     check(panel.forward(a))?;
     assert_eq!(check(panel.page(a, 1, 1))?.path, "b.txt");
-    let changed = check(Panel::load(vec![check(doc("a.txt", "a"))?, check(doc("b.txt", "changed"))?]))?;
+    let changed = check(Panel::load(vec![
+        check(doc("a.txt", "a"))?,
+        check(doc("b.txt", "changed"))?,
+    ]))?;
     assert_eq!(panel.reload_from(changed), Err(Error::Integrity));
     assert_eq!(check(panel.page(a, 1, 1))?.lines[0].text, "b");
     Ok(())
@@ -189,11 +224,23 @@ fn static_source_requires_exact_reviewed_html_and_bounds() -> io::Result<()> {
         check(doc("large.html", &large))?,
     ]))?;
     let tab = check(panel.open("visual.html"))?;
-    assert_eq!(check(panel.static_source(tab, "visual.html", digest(html.as_bytes())))?, html);
-    assert_eq!(panel.static_source(tab, "visual.html", digest(b"other")), Err(Error::Integrity));
+    assert_eq!(
+        check(panel.static_source(tab, "visual.html", digest(html.as_bytes())))?,
+        html
+    );
+    assert_eq!(
+        panel.static_source(tab, "visual.html", digest(b"other")),
+        Err(Error::Integrity)
+    );
     check(panel.navigate(tab, "source.js"))?;
-    assert_eq!(panel.static_source(tab, "source.js", digest(b"alert(1)")), Err(Error::InvalidDocument));
+    assert_eq!(
+        panel.static_source(tab, "source.js", digest(b"alert(1)")),
+        Err(Error::InvalidDocument)
+    );
     check(panel.navigate(tab, "large.html"))?;
-    assert_eq!(panel.static_source(tab, "large.html", digest(large.as_bytes())), Err(Error::Limit));
+    assert_eq!(
+        panel.static_source(tab, "large.html", digest(large.as_bytes())),
+        Err(Error::Limit)
+    );
     Ok(())
 }
