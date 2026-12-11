@@ -187,3 +187,7 @@ Rotación append-only tras revocación y ausencia, monitor invocable que revoca 
 ### F23 — host de transporte opt-in
 
 Composición en node-agent de leases F19, admisión durable F23 y eventos/recibos F20. Tick y reconciliación explícitos, no servicio automático ni autoridad de red. Una prueba de control escrita, CI pendiente.
+
+### F23 — monitor Linux opt-in
+
+Colector ip con límites, ciclo de observación y scheduler explícito del host con cancelación y shutdown sellado. No arrancado por daemon, no autenticación de control ni Windows. Dos pruebas escritas, CI pendiente.

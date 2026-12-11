@@ -212,6 +212,40 @@ pub fn linux_route(
 }
 
 impl Observation {
+    /// Compare a fresh live observation to the immutable reviewed baseline.
+    /// Unlike admission, only the new observation's age is checked; the
+    /// caller still enforces the original route/measurement/lease expiry.
+    pub fn check_live(
+        &self,
+        latest: &Self,
+        candidate: Candidate,
+        query: Query,
+        now: u64,
+        max_age: u64,
+    ) -> Result<(), Error> {
+        if max_age == 0
+            || self.observed_at > latest.observed_at
+            || latest.observed_at > now
+            || now - latest.observed_at > max_age
+            || now >= candidate.expires_at
+        {
+            return Err(Error::Stale);
+        }
+        if self.query != query
+            || latest.query != query
+            || self.interface != latest.interface
+            || self.gateway != latest.gateway
+            || candidate.interface != latest.interface.id
+            || candidate.source != query.local.ip()
+            || candidate.destination != query.peer.ip()
+            || !candidate.link_up
+            || candidate.revoked
+        {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
     /// Require two matching observations surrounding host review. Changes in
     /// addresses, MTU, interface, gateway or tuple invalidate the admission.
     pub fn revalidate(

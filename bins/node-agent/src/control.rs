@@ -539,6 +539,20 @@ impl Coordinator {
         self.now
     }
 
+    /// Fence this exact data lease without asserting that its transfer stopped.
+    pub fn mark_uncertain(&mut self, lease: DataLease) -> Result<(), Error> {
+        let peer = self.peers.get_mut(&lease.session.peer).ok_or(Error::Unknown)?;
+        if peer.uncertain == Some(lease) {
+            return Ok(());
+        }
+        if peer.data != Some(lease) || peer.uncertain.is_some() {
+            return Err(Error::Stale);
+        }
+        peer.data = None;
+        peer.uncertain = Some(lease);
+        Ok(())
+    }
+
     /// Host must confirm physical transfer stopped; timeout is not confirmation.
     /// Exact epoch/lease fencing is required in the eventual transport adapter.
     pub fn confirmed_stopped(&mut self, lease: DataLease) -> Result<(), Error> {

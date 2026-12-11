@@ -2,7 +2,7 @@
 use crate::control::{self, Coordinator, DataLease, Objective};
 use ai_runtime_llamacpp::{
     distributed::Digest,
-    rpc_inventory::Observation,
+    rpc_inventory::{Observation, Query},
     rpc_journal::{Event, Journal},
     rpc_mtls::{Admission, Request},
     rpc_relay::{Budget, RateLimits, Report},
@@ -25,11 +25,14 @@ pub enum Error {
     Recovery,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Tracked {
     lease: DataLease,
     participant: Participant,
     stop_requested: bool,
+    candidate: Candidate,
+    query: Query,
+    baseline: Observation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct TransportHost {
     ledger: Ledger,
     buffers: Budget,
     tracked: BTreeMap<Digest, Tracked>,
+    sealed: bool,
 }
 
 fn check(
@@ -91,6 +95,7 @@ impl TransportHost {
             ledger,
             buffers,
             tracked: BTreeMap::new(),
+            sealed: false,
         })
     }
 
@@ -120,12 +125,13 @@ impl TransportHost {
         check(control, lease, &request, selected, policy)?;
         let participant = request.participant;
         let grant = participant.data.ok_or(Error::Binding)?.grant;
-        if self.tracked.len() >= MAX_TRACKED
+        if self.sealed || self.tracked.len() >= MAX_TRACKED
             || self.tracked.contains_key(&grant)
             || self.tracked.values().any(|s| s.lease == lease)
         {
             return Err(Error::Busy);
         }
+        let query = Query { local: request.route.local, peer: request.route.peer };
         let result = self.ledger.issue(
             request, routes, policy, selected, &self.buffers, rate, reviewed, latest, max_age,
         );
@@ -140,6 +146,9 @@ impl TransportHost {
                     lease,
                     participant,
                     stop_requested: result.is_err(),
+                    candidate: selected,
+                    query,
+                    baseline: latest.clone(),
                 },
             );
         }
@@ -167,6 +176,68 @@ impl TransportHost {
         }
         clock.map_err(Error::Control)?;
         Ok(count)
+    }
+
+    /// Capture targets are derived only from already admitted exact tuples.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_targets(&self) -> Vec<(Digest, Query)> {
+        self.tracked.iter().filter(|(_, s)| !s.stop_requested)
+            .map(|(grant, s)| (*grant, s.query)).collect()
+    }
+
+    /// No capture or a changed live observation fences the route and lease.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_route(
+        &mut self,
+        control: &mut Coordinator,
+        grant: Digest,
+        latest: Option<&Observation>,
+        now: u64,
+        max_age: u64,
+    ) -> Result<bool, Error> {
+        let tracked = self.tracked.get(&grant).ok_or(Error::Binding)?;
+        if tracked.stop_requested {
+            return Ok(false);
+        }
+        if latest.is_some_and(|latest| tracked.baseline.check_live(
+            latest, tracked.candidate, tracked.query, now, max_age,
+        ).is_ok()) {
+            return Ok(false);
+        }
+        let route = tracked.candidate.id;
+        // Mark every affected local lease before making the durable change.
+        let mut failure = None;
+        for session in self.tracked.values_mut().filter(|s| s.candidate.id == route) {
+            session.stop_requested = true;
+            if let Err(error) = control.mark_uncertain(session.lease) {
+                failure = Some(error);
+            }
+        }
+        self.ledger.revoke_route(route).map_err(Error::Ledger)?;
+        if let Some(error) = failure {
+            return Err(Error::Control(error));
+        }
+        Ok(true)
+    }
+
+    /// Irreversibly seal this host instance and signal every outstanding grant.
+    /// Retain the mappings and quotas until positive reconciliation.
+    pub fn request_shutdown(&mut self, control: &mut Coordinator) -> Result<(), Error> {
+        self.sealed = true;
+        let mut failure = None;
+        for tracked in self.tracked.values_mut() {
+            tracked.stop_requested = true;
+            if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
+                failure = Some(Error::Ledger(error));
+            }
+            if let Err(error) = control.mark_uncertain(tracked.lease) {
+                failure = Some(Error::Control(error));
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Caller routes each run to its own F20 journal and dispatches stop effects.
@@ -206,7 +277,7 @@ impl TransportHost {
         absence: Absence,
     ) -> Result<(), Error> {
         let grant = absence.data.ok_or(Error::Binding)?.grant;
-        let tracked = *self.tracked.get(&grant).ok_or(Error::Binding)?;
+        let tracked = self.tracked.get(&grant).ok_or(Error::Binding)?.clone();
         let view = journal.view().map_err(Error::Journal)?;
         if !view.nodes.iter().any(|n| n.participant.fence == tracked.participant.fence
             && n.participant.reservation == tracked.participant.reservation

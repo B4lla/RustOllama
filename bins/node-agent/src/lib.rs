@@ -7,3 +7,6 @@ pub mod resources;
 
 #[cfg(feature = "rpc-transport-host")]
 pub mod transport;
+
+#[cfg(all(feature = "rpc-transport-host", target_os = "linux"))]
+pub mod transport_monitor;

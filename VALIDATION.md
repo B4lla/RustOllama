@@ -460,3 +460,7 @@ Tres pruebas escritas para historial y cleanup de rotación, revocación de peer
 ### F23 — composición de host F19/F20/F23
 
 Una prueba de observación de lease activo y caducidad escrita; integración no ejecutada. Dependencia interna opcional al node-agent y su entrada local de lockfile sin resolver el resto del workspace. No se acredita daemon activo ni autenticación de control.
+
+### F23 — monitor periódico Linux
+
+Dos pruebas escritas para rechazo de ejecutable relativo y reloj monotónico/overflow. Sin ejecución local; no acredita capturas reales, scheduling de producto ni aceptación física. Dependencia opcional Tokio existente; resolución global de lockfile pendiente.

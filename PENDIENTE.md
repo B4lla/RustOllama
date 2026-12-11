@@ -452,3 +452,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - [x] F23 rotación append-only de rutas, monitor invocable, puente de reportes y reconciliación de recibos F20; tres pruebas escritas, CI pendiente. Falta consumidor daemon, capturas autenticadas y PKI.
 
 - [x] F23 composición opt-in de control F19, ledger y F20 en node-agent; comprobación exacta de lease/medición, tick y reconciliación positiva. Falta servicio daemon autenticado, scheduler y recuperación de leases.
+
+- [x] F23 monitor Linux opt-in: captura real acotada ip, comparación viva de baseline, revocación y shutdown sellado, scheduler foreground con callback de dispatch. Falta invocación por daemon autenticado, Windows y recuperación de leases entre epochs.
