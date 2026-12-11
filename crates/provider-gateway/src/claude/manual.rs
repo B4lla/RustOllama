@@ -358,3 +358,7 @@ pub mod recovery;
 /// Retained native cgroup v2 custody; not a sandbox or launcher.
 #[cfg(all(target_os = "linux", feature = "claude-linux-cgroup-lab"))]
 pub mod linux_cgroup;
+
+/// Linux platform composition; requires an independently trusted atomic launcher.
+#[cfg(all(target_os="linux",feature="claude-linux-platform-lab"))]
+pub mod linux_platform;

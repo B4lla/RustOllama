@@ -470,3 +470,5 @@ F14 custodia Linux: journal guarda intención previa a mkdir, identidad de grupo
 F14: journal de custodia acotado prestado por Supervisor en prepare/observe durable, propagado por PreparedHost/AuthorizedHost/ObservedHost; cgroup utiliza mismo journal. Bloqueo de resume con grupo incompleto/retirado y liberación viva sin recibo de retirada. Falta lanzador atómico y delegación exclusiva concreta; no compilar/pruebas por petición explícita.
 
 F14: capacidad de lanzamiento cgroup de un solo uso, stop ante ACK de spawn perdido y comprobación de miembro vivo; slave PTY entrega stdio por ownership. Falta lanzador atómico y delegación exclusiva comprobada; no confundir con spawn real. Sin pruebas/build.
+
+F14 Linux: Platform opt-in compone PTY+cgroup+journal+Panel, prepare/resume/grant/revoke/stop/observe con correlación y liberación independiente. Falta implementador AtomicLauncher real (spawn suspendido, controlling tty, delegación), autenticación, entrada UI real y ConPTY. Sólo desarrollo sin pruebas/build.

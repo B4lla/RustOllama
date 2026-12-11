@@ -36,6 +36,7 @@ windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-stor
 claude-linux-ipc-lab = ["dep:ai-ipc"]
 claude-linux-pty-lab = ["dep:rustix"]
 claude-linux-cgroup-lab = ["dep:rustix"]
+claude-linux-platform-lab = ["claude-linux-cgroup-lab", "claude-linux-pty-lab"]
 claude-windows-ipc-lab = ["claude-windows-observation"]
 claude-windows-observation = ["dep:winsafe"]
 claude-windows-job-lab = ["claude-windows-observation", "dep:win32job"]
