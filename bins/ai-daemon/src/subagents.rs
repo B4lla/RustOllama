@@ -17,8 +17,10 @@ ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> select-model <ex
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> model <expected-revision> <agent-id> <model-store>
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> context-plan <revision> <agent-id> <sequence>...
 ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens> --confirm-isolated-cpu [--with-context <context-sha256> <sequence>...]
+ai-daemon subagents <instance-dir> <chat> <private-catalog-dir> run-local-chain <revision> <agent-id> <model-store> <bridge-path> <bridge-sha256> <tokens-per-task> --confirm-isolated-cpu [--with-context <context-sha256> <sequence>...]
 Linux offline. Use a separate, existing private catalog directory per chat.
-run-local reads one explicit prompt line, without tools, and offers local review.
+run-local reads one explicit prompt line; run-local-chain reads exactly two prompt lines before dispatch.
+Both use no tools and offer a separate local review for each completed task.
 create and update read one AgentProfile JSON from stdin. No tasks are started.
 ";
 
@@ -48,8 +50,11 @@ pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::E
         Action::Status(StatusQuery::parse(input)?)
     } else if action == "select-model" || action == "model" {
         Action::Model(ModelSelection::parse(action, input)?)
-    } else if action == "run-local" {
-        Action::Run(crate::local_subagent::LocalRun::parse(input)?)
+    } else if action == "run-local" || action == "run-local-chain" {
+        Action::Run(crate::local_subagent::LocalRun::parse(
+            input,
+            action == "run-local-chain",
+        )?)
     } else if action == "context-plan" {
         Action::Context(crate::local_subagent_context::Plan::parse(input)?)
     } else {

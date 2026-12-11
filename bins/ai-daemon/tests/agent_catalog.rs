@@ -3931,3 +3931,192 @@ async fn owner_cli_passes_only_pinned_context_and_exports_only_after_explicit_re
     assert!(!archived.contains("approved_result"));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and a synthetic GGUF; see F15 ADR"]
+async fn owner_cli_chain_waits_for_durable_review_and_launches_only_one_worker_at_a_time()
+-> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let executable = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let gguf = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let hash = format!("{:x}", Sha256::digest(fs::read(&executable)?));
+
+    for branch in ["accept", "reject", "busy-journal"] {
+        let lab = ModelProfileFixture::new()?;
+        let model = lab.import(&gguf)?;
+        good(lab.select("chat", "1", &model.manifest_sha256)?)?;
+        let journal_path = lab.catalog.path().join("dispatch-intents.v1.json");
+        let index = || -> Result<Value, Box<dyn Error>> {
+            Ok(serde_json::from_slice(&fs::read(&journal_path)?)?)
+        };
+        let mut command = lab.command("chat");
+        command
+            .args(["run-local-chain", "2", "reader"])
+            .arg(lab.store.path())
+            .arg(&executable)
+            .args([&hash, "32", "--confirm-isolated-cpu"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Both task instructions must be available before the first launch.
+        let mut malformed = tokio::process::Command::from(lab.command("chat"));
+        malformed
+            .args(["run-local-chain", "2", "reader"])
+            .arg(lab.store.path())
+            .arg(&executable)
+            .args([&hash, "32", "--confirm-isolated-cpu"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut malformed = malformed.kill_on_drop(true).spawn()?;
+        let mut input = malformed
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        input.write_all(b"hello\n").await?;
+        drop(input);
+        let invalid =
+            tokio::time::timeout(Duration::from_secs(8), malformed.wait_with_output()).await??;
+        assert!(!invalid.status.success());
+        assert!(!journal_path.exists());
+
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin"))?;
+        let mut out = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing stdout"))?,
+        );
+        input.write_all(b"hello\nbye\n").await?;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), out.read_line(&mut line)).await??;
+        let first: Value = serde_json::from_str(&line)?;
+        assert_eq!(first["task"], "local-task");
+        assert_eq!(first["status"], "awaiting_review");
+        let before = index()?;
+        assert_eq!(before["entries"].as_array().map(Vec::len), Some(1));
+        assert!(before.get("closed").is_none());
+        let first_worker = before["launches"][0]["process"]["worker"]["pid"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("missing first worker PID"))?;
+        assert!(!Path::new("/proc").join(first_worker.to_string()).exists());
+        let challenge = first["review"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing challenge"))?;
+
+        let hold = if branch == "busy-journal" {
+            let f = File::options()
+                .read(true)
+                .write(true)
+                .open(lab.catalog.path().join("agent-catalog.lock"))?;
+            FileExt::try_lock_exclusive(&f)?;
+            Some(f)
+        } else {
+            None
+        };
+        let choice = if branch == "reject" {
+            "reject"
+        } else {
+            "accept"
+        };
+        input
+            .write_all(format!("{choice} {challenge}\n").as_bytes())
+            .await?;
+
+        if branch == "accept" {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(10), out.read_line(&mut line)).await??;
+            let second: Value = serde_json::from_str(&line)?;
+            assert_eq!(second["task"], "local-followup");
+            assert_eq!(second["status"], "awaiting_review");
+            let during = index()?;
+            assert_eq!(during["entries"].as_array().map(Vec::len), Some(2));
+            assert_eq!(during["closed"].as_array().map(Vec::len), Some(1));
+            assert_eq!(during["closed"][0]["tasks"][0]["outcome"], "accepted");
+            assert_eq!(during["closed"][0]["tasks"][0]["task"], "local-task");
+            let second_worker = during["launches"][1]["process"]["worker"]["pid"]
+                .as_u64()
+                .ok_or_else(|| io::Error::other("missing second worker PID"))?;
+            assert_ne!(second_worker, first_worker);
+            assert!(!Path::new("/proc").join(second_worker.to_string()).exists());
+            let second_review = second["review"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing challenge"))?;
+            assert_ne!(second_review, challenge);
+            input
+                .write_all(format!("export {second_review}\n").as_bytes())
+                .await?;
+        }
+        drop(input);
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(10), out.read_to_string(&mut line)).await??;
+        let output = child.wait_with_output().await?;
+        if branch == "busy-journal" {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("catalog is busy"));
+            assert!(line.is_empty());
+            assert_eq!(index()?["entries"].as_array().map(Vec::len), Some(1));
+            assert!(
+                !lab.catalog
+                    .path()
+                    .join("delegation-history.v1.json")
+                    .exists()
+            );
+            drop(hold);
+            continue;
+        }
+        good(output)?;
+        let terminal: Value = serde_json::from_str(&line)?;
+        let expected = if branch == "accept" {
+            "accepted"
+        } else {
+            "incomplete"
+        };
+        assert_eq!(terminal["status"], expected);
+        assert!(terminal["tasks"][0].get("approved_result").is_none());
+        if branch == "accept" {
+            assert_eq!(
+                terminal["tasks"][1]["approved_result"]["snapshot_sha256"],
+                format!("{:x}", Sha256::digest(b"bye"))
+            );
+        } else {
+            assert_eq!(index()?["entries"].as_array().map(Vec::len), Some(1));
+            assert_eq!(terminal["tasks"][0]["status"], "rejected");
+            assert_eq!(terminal["tasks"][1]["status"], "blocked");
+        }
+        let key = terminal["run"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing run key"))?;
+        let view = good(
+            lab.command("chat")
+                .args(["status", "--run", key, "--task", "local-followup"])
+                .output()?,
+        )?;
+        let row: Value = serde_json::from_str(&view)?;
+        assert_eq!(
+            row["task"]["outcome"],
+            if branch == "accept" {
+                "accepted"
+            } else {
+                "blocked"
+            }
+        );
+        assert!(!view.contains("approved_result") && !view.contains("bye"));
+    }
+    Ok(())
+}

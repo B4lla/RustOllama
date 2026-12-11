@@ -1,5 +1,21 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
+## PR-12 F15: dos tareas dependientes en la CLI local
+
+Linux, Rust 1.85.1: 86 pruebas enfocadas (53 de núcleo y 33 de daemon) y
+14 opt-in. La prueba de `run-local-chain` lanzó dos workers reales de
+llama.cpp con GGUF sintético. Antes de revisar había una intención y el
+primer proceso había salido. Al abrir la segunda revisión, constaba el
+recibo durable de la primera. Se rechazó el envío sin un segundo prompt,
+el rechazo de la primera dejó la segunda bloqueada, y un diario ocupado
+no permitió un segundo despacho. El archivo reflejó ambos resultados sin
+guardar los textos, y solo se exportó la tarea aprobada explícitamente
+para exportación. Build offline con lockfile, formato y Clippy estricto
+de los targets modificados correctos. No valida paralelo, F21 global,
+agente principal, Windows ni remoto.
+[Comandos](docs/adr/f15-owner-local-chain.md).
+
+
 ## PR-12 F15: contexto elegido y entrega local revisada
 
 Linux, Rust 1.85.1: 91 pruebas enfocadas (53 de núcleo, 33 de daemon, 5 de

@@ -43,6 +43,7 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] PR-12, F15: fijar y consultar el GGUF de un subagente desde el catálogo local; rechazar pesos distintos al planificar y comprobar el blob fijado con el bridge de laboratorio. [Uso y límites](docs/adr/f15-subagent-model-selection.md).
 - [x] PR-12, F15: ejecutar un perfil persistido en CPU Linux desde la CLI del propietario; revisar resultado, parar y consultar metadatos sin reenviar contexto ni publicar resultado parcial. [Uso y límites](docs/adr/f15-owner-local-run.md).
 - [x] PR-12, F15: compartir solo mensajes seleccionados de la conversación con el subagente local y ofrecer al llamador una exportación exacta solo tras revisión explícita y cierre durable. [Uso y límites](docs/adr/f15-selected-context-and-local-export.md).
+- [x] PR-12, F15: dos tareas dependientes en la CLI del propietario, con una sola plaza; la segunda no arranca antes del cierre físico, revisión y recibo durable de la primera. [Uso y límites](docs/adr/f15-owner-local-chain.md).
 - [ ] PR-12, F15: validar con un reinicio físico y conectar la conciliación a Windows y nodos remotos; mantener bloqueo automático sin prueba o confirmación suficiente.
 - [ ] PR-12, F15: conectar persistencia y backup del producto, conectar el registro de ejecuciones al supervisor de producto, exponer el catálogo al cliente nativo y conectar ejecución, cancelación y resultados a hosts locales y remotos reales. Mantener separada la propuesta de la autorización.
 
