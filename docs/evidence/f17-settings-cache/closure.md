@@ -26,3 +26,7 @@ lab-search-library-catalog enlaza caché owner con biblioteca registrada y resol
 ## Fusión de resultados upstream revisados
 
 catalog_cache::models::merge_reviewed y connectors::merge_registry conectan candidatos vivos revisados con caché persistente, verifican generación y conservan caducidad mínima. Tiempo de ensamblado diferenciado de observación remota. Caché previa expirada requiere reemplazo completo explícito. Registry retira versiones observadas sin revisión vigente, conserva registros no observados y curated, nunca restaura trust ni cambia cuentas. No red ni host productivo en este incremento; sin compilación/validación manual.
+
+## Coordinador remoto desde el daemon
+
+Feature marketplace-sync-lab reutiliza upstream_http y registry_http. QueryContext intersecta RemotePolicy con ajustes de seguridad efectivos, exige owner/cache y scope exactos, y no crea reglas. DNS y GET requieren Ask separado, plazo máximo cinco minutos, timeout de transporte, cancelación y reloj con bloqueo ante revocación/retroceso. model_query acepta prior exacto para ETag; registry_query devuelve sólo búsquedas completas. Los snapshots vivos se revisan por los contratos existentes antes de merge_reviewed/merge_registry. Host debe mantener fence autoritativo y verificar settings_revision en cada observación; no implementación IPC de Host ni sincronización automática. Prueba de reloj escrita, no ejecutada. Sin nuevas dependencias externas.

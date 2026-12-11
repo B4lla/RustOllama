@@ -152,3 +152,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: caché dedicada owner/UID con lease y consumidor daemon offline de importación/búsqueda de catálogos tipados de modelos/conectores; TTL y generación originales, sin confianza ni inventario instalado inferidos.
 
 - F17: búsqueda cacheada con filtros completos y cruce de biblioteca registrada, favoritos/tags persistidos con generaciones exactas; observación no equivale a verificación/runtime.
+
+- F17: coordinador de consultas públicas HF/Ollama/Registry desde host, intersección de seguridad efectiva, aprobaciones DNS/GET y plazo/cancelación; snapshots para revisión y fusión persistente separada.

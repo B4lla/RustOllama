@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+marketplace-sync-lab = ["model-marketplace", "credential-marketplace", "ai-model-store/download-http-lab", "ai-tool-broker/registry-http-lab"]
 model-marketplace = ["dep:ai-model-store"]
 credential-marketplace = ["dep:ai-tool-broker", "dep:ai-provider-gateway"]
 

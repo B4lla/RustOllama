@@ -11,3 +11,6 @@ pub mod model_marketplace;
 
 #[cfg(all(target_os = "linux",any(feature = "model-marketplace",feature = "credential-marketplace")))]
 pub mod catalog_cache;
+
+#[cfg(all(target_os = "linux",feature = "marketplace-sync-lab"))]
+pub mod catalog_sync;
