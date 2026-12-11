@@ -170,6 +170,7 @@ dependencies = [
 name = "ai-tool-broker"
 version = "0.0.51"
 dependencies = [
+ "ai-context-engine",
  "ai-domain",
  "serde",
  "serde_json",

@@ -1,13 +1,13 @@
 //! Single-use review of local-only context data. The trusted host supplies
 //! authenticated scope, current policy revision, monotonic clock and consent.
 //! No provider invocation, prompt construction, network or filesystem I/O.
+use super::super::{failure, sha};
 use super::{Snapshot, Workbench};
-use crate::{Action, Approval, Decision, Policy, Request, Scope};
 use crate::web_policy::browser::local_view::digest;
-use serde_json::{Value, json};
+use crate::{Action, Approval, Decision, Policy, Request, Scope};
+use serde_json::json;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use super::super::{failure, sha};
 
 const MAX_TTL_MS: u64 = 60_000;
 const MAX_PAYLOAD_BYTES: usize = 96 * 1024;
@@ -32,11 +32,21 @@ pub struct ContextIntent {
 }
 
 impl ContextIntent {
-    pub fn request(&self) -> &Request { &self.request }
-    pub fn payload_sha256(&self) -> [u8; 32] { self.payload_sha256 }
-    pub fn bytes(&self) -> usize { self.bytes }
-    pub fn expires_ms(&self) -> u64 { self.expires_ms }
-    pub fn selection(&self) -> ContextSelection { self.selection }
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+    pub fn payload_sha256(&self) -> [u8; 32] {
+        self.payload_sha256
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn expires_ms(&self) -> u64 {
+        self.expires_ms
+    }
+    pub fn selection(&self) -> ContextSelection {
+        self.selection
+    }
 }
 
 struct Pending {
@@ -55,14 +65,18 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn new() -> Self {
         Self {
-            instance: NEXT_INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok(),
+            instance: NEXT_INSTANCE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok(),
             nonce: 0,
             last_ms: None,
             pending: None,
         }
     }
 
-    pub(super) fn cancel(&mut self) { self.pending = None; }
+    pub(super) fn cancel(&mut self) {
+        self.pending = None;
+    }
 
     fn clock(&mut self, now: u64) -> io::Result<()> {
         if self.last_ms.is_some_and(|last| now < last) {
@@ -90,10 +104,16 @@ impl Workbench {
         self.check(scope, revision)?;
         self.context.cancel();
         self.context.clock(now_ms)?;
-        if scope.conversation.is_none() || policy_revision == [0; 32] || ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
+        if scope.conversation.is_none()
+            || policy_revision == [0; 32]
+            || ttl_ms == 0
+            || ttl_ms > MAX_TTL_MS
+        {
             return Err(failure("invalid local context review binding"));
         }
-        let expires_ms = now_ms.checked_add(ttl_ms).ok_or_else(|| failure("context deadline overflow"))?;
+        let expires_ms = now_ms
+            .checked_add(ttl_ms)
+            .ok_or_else(|| failure("context deadline overflow"))?;
         let source = match selection {
             ContextSelection::Fragment(index) => self.fragment(scope, revision, index)?,
             ContextSelection::Lines { start, count } => {
@@ -101,9 +121,15 @@ impl Workbench {
                     return Err(failure("no reviewed page"));
                 };
                 let metadata = origin.metadata();
-                let path = metadata["path"].as_str().ok_or_else(|| failure("missing reviewed path"))?;
-                let hash = sha(metadata["document_sha256"].as_str().ok_or_else(|| failure("missing source digest"))?)?;
-                let excerpt = panel.excerpt(*tab, path, hash, start, count).map_err(|e| failure(e.code()))?;
+                let path = metadata["path"]
+                    .as_str()
+                    .ok_or_else(|| failure("missing reviewed path"))?;
+                let hash = sha(metadata["document_sha256"]
+                    .as_str()
+                    .ok_or_else(|| failure("missing source digest"))?)?;
+                let excerpt = panel
+                    .excerpt(*tab, path, hash, start, count)
+                    .map_err(|e| failure(e.code()))?;
                 json!({
                     "schema":1,"type":"imported_remote_excerpt","trust":"untrusted_data",
                     "origin":metadata,"first_line":excerpt.first_line,"last_line":excerpt.last_line,
@@ -116,12 +142,20 @@ impl Workbench {
             "schema":1,"type":"local_browser_context","trust":"untrusted_data",
             "confidentiality":"local_only","network_authorized":false,
             "provider_export_authorized":false,"source":source
-        })).map_err(|_| failure("context serialization failed"))?;
+        }))
+        .map_err(|_| failure("context serialization failed"))?;
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(failure("context payload too large"));
         }
-        let instance = self.context.instance.ok_or_else(|| failure("browser review instances exhausted"))?;
-        let nonce = self.context.nonce.checked_add(1).ok_or_else(|| failure("browser review nonce exhausted"))?;
+        let instance = self
+            .context
+            .instance
+            .ok_or_else(|| failure("browser review instances exhausted"))?;
+        let nonce = self
+            .context
+            .nonce
+            .checked_add(1)
+            .ok_or_else(|| failure("browser review nonce exhausted"))?;
         self.context.nonce = nonce;
         let payload_sha256 = digest(&payload);
         let mut binding = b"rustollama-local-browser-context-v1".to_vec();
@@ -131,10 +165,22 @@ impl Workbench {
         binding.extend_from_slice(&policy_revision);
         binding.extend_from_slice(&payload_sha256);
         let intent = ContextIntent {
-            request: Request { scope: scope.clone(), action: Action::Read, fingerprint: digest(&binding) },
-            payload_sha256, bytes: payload.len(), issued_ms: now_ms, expires_ms, selection,
+            request: Request {
+                scope: scope.clone(),
+                action: Action::Read,
+                fingerprint: digest(&binding),
+            },
+            payload_sha256,
+            bytes: payload.len(),
+            issued_ms: now_ms,
+            expires_ms,
+            selection,
         };
-        self.context.pending = Some(Pending { intent: intent.clone(), policy_revision, payload });
+        self.context.pending = Some(Pending {
+            intent: intent.clone(),
+            policy_revision,
+            payload,
+        });
         Ok(intent)
     }
 
@@ -153,13 +199,21 @@ impl Workbench {
     ) -> io::Result<Vec<u8>> {
         self.check(scope, revision)?;
         self.context.clock(now_ms)?;
-        let pending = self.context.pending.take().ok_or_else(|| failure("no pending context review"))?;
-        if pending.intent != *intent || pending.policy_revision != policy_revision
-            || now_ms < intent.issued_ms || now_ms >= intent.expires_ms
-            || policy.decide(intent.request()) != Decision::Ask {
+        let pending = self
+            .context
+            .pending
+            .take()
+            .ok_or_else(|| failure("no pending context review"))?;
+        if pending.intent != *intent
+            || pending.policy_revision != policy_revision
+            || now_ms < intent.issued_ms
+            || now_ms >= intent.expires_ms
+            || policy.decide(intent.request()) != Decision::Ask
+        {
             return Err(failure("browser context review denied or stale"));
         }
-        let authorized = policy.authorize(intent.request(), Some(approval), now_ms)
+        let authorized = policy
+            .authorize(intent.request(), Some(approval), now_ms)
             .map_err(|_| failure("browser context approval rejected"))?;
         if !authorized.matches(intent.request(), now_ms) {
             return Err(failure("browser context authorization mismatch"));
@@ -178,6 +232,8 @@ impl Workbench {
 fn hex(hash: [u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(64);
-    for b in hash { let _ = write!(out, "{b:02x}"); }
+    for b in hash {
+        let _ = write!(out, "{b:02x}");
+    }
     out
 }

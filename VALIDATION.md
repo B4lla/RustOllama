@@ -171,3 +171,7 @@ CI 48826488036 anterior verde Windows/Ubuntu. Se centralizan parsers en ai-tool-
 ## F11 — contexto local revisado y cierre WebView2
 
 CI 48828056846: Ubuntu verde; Windows Rust y formularios aprobados, captura estática falló por limpieza de perfil no confirmada. Se mantiene cierre fail-closed y se amplían tiempos de salida/eliminación. Aplicados 24 hunks rustfmt anteriores. Nuevo contrato de contexto con Ask, payload exacto local-only, caducidad, consumo único y revocación; pruebas escritas, nuevo CI pendiente. No prueba de envío a IA ni egress.
+
+## F11 — ledger F07 local y evidencia de salida
+
+CI 48829087279: Ubuntu verde; Rust Windows incluye context_handoff_requires_exact_single_use_ask_and_current_revision aprobado, captura estática y formularios aprobados; cierre supervisado falla código 4 (evento de salida no confirmado). Se añade evidencia por handle retenido del proceso exacto, sin relajar liberación de controlador y limpieza. Aplicado formato anterior y eliminado import Value sin uso. Nuevo LocalLedger usa F07 Ledger::append con metadata local-only, límites, scope y snapshot. Tests escritos; nuevo CI pendiente, sin integración daemon/modelo ni TLS público.

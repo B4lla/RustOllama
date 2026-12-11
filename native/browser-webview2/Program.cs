@@ -88,6 +88,7 @@ internal static class Program
     {
         string profile = Directory.CreateTempSubdirectory("RustOllama.WebView2.").FullName;
         uint browserPid = 0;
+        Process? ownedBrowser = null;
         var startup = Stopwatch.StartNew();
         var shutdown = new Stopwatch();
         bool rendered = false, releaseProven = false, profileRemoved = false;
@@ -162,8 +163,27 @@ internal static class Program
                 // A failed or interrupted controller initialization may have
                 // started a browser even when no PID was returned. Preserve
                 // the profile unless the owning environment confirms exit.
+                // The environment event is preferred. A Process handle opened
+                // while this controller was live identifies the same kernel
+                // process even if its PID is recycled or the event is delayed.
+                bool handleExited = false;
+                if (ownedBrowser is not null)
+                {
+                    try
+                    {
+                        handleExited = ownedBrowser.HasExited;
+                        if (handleExited && exitPid != browserPid)
+                            normalExit = ownedBrowser.ExitCode == 0;
+                    }
+                    catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+                    {
+                        handleExited = false;
+                    }
+                }
                 releaseProven = viewReleased && !initializing && !capturing
-                    && (!controllerAttempted || (browserPid != 0 && exitPid == browserPid));
+                    && (!controllerAttempted || (browserPid != 0 && (exitPid == browserPid || handleExited)));
+                if (releaseProven && controllerAttempted && exitPid != browserPid)
+                    Console.Error.WriteLine("WebView2 owning browser exit confirmed by retained process handle.");
                 if (!releaseProven && result != 4 && shutdown.ElapsedMilliseconds < 10_000) return;
                 if (!releaseProven) result = 4;
                 else if (controllerAttempted && !normalExit && result == 0) result = 1;
@@ -215,6 +235,24 @@ internal static class Program
                     if (form.IsDisposed) return;
                     var core = view.CoreWebView2 ?? throw new InvalidOperationException("Missing WebView2.");
                     browserPid = checked((uint)core.BrowserProcessId);
+                    try
+                    {
+                        var process = Process.GetProcessById(checked((int)browserPid));
+                        try
+                        {
+                            // Force handle acquisition now, not during shutdown.
+                            _ = process.SafeHandle;
+                            if (!process.HasExited && checked((uint)core.BrowserProcessId) == browserPid)
+                                ownedBrowser = process;
+                            else process.Dispose();
+                        }
+                        catch { process.Dispose(); throw; }
+                    }
+                    catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                    {
+                        // No handle fallback: retain the original event-only proof.
+                        Console.Error.WriteLine("WebView2 process handle unavailable; awaiting environment exit event.");
+                    }
                     if (closing) return;
                     if (!core.Profile.IsInPrivateModeEnabled)
                         throw new InvalidOperationException("InPrivate profile not granted.");
@@ -311,6 +349,7 @@ internal static class Program
                 Console.Error.WriteLine("Temporary WebView2 profile cleanup was not confirmed.");
                 result = 4;
             }
+            ownedBrowser?.Dispose();
             shutdown.Stop();
         }
 

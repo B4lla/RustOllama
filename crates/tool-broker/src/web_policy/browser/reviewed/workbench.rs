@@ -2,9 +2,10 @@
 //! UI-owned workspace; scope is checked, not authenticated here.
 use super::{failure, receipt, search};
 mod context;
-pub use context::{ContextIntent, ContextSelection};
+pub mod ledger;
 use crate::Scope;
 use crate::web_policy::browser::local_view::Panel;
+pub use context::{ContextIntent, ContextSelection};
 use serde_json::{Value, json};
 use std::io;
 
