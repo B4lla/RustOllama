@@ -35,3 +35,15 @@ se comprueba su versión, cobertura, IDs y workload. No contiene credenciales,
 endpoints ni permisos de memoria; `plan` revalida el workload, coordinador y
 los presupuestos actuales. El daemon todavía debe gestionar el directorio,
 identidades estables y concurrencia de escritura; no hay migración SQL ni UI.
+
+## Admisión de un intento distribuido
+
+`rpc_admission::review` enlaza selección con IDs, epochs de sesión,
+evidencia de rutas y memoria por pool del inventario aportado por el host.
+`ReviewedPlan::admit` exige recibos de reserva externos para todos los
+participantes, con el mismo intento, revisión, epoch y cantidades exactas.
+Rechaza planes caducados y separa el caso local. El `Spec` resultante se
+puede entregar a `rpc_journal::Journal::begin` en la plataforma soportada.
+No se crean reservas ni identidades autenticadas aquí: el host debe aplicar
+la autoridad F19/F21, serializar la admisión frente a revocaciones y
+reconciliar cualquier reserva obtenida si la admisión o escritura falla.
