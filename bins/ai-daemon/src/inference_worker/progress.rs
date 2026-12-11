@@ -1,5 +1,5 @@
 //! Coalescing local observations, with no text, model output or authority.
-use ai_ipc::delegation::Update;
+use ai_ipc::delegation::{Correlation, Update};
 use serde::Serialize;
 use std::{io, time::Duration};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -71,6 +71,25 @@ impl Progress {
     }
 }
 
+/// Correlation is created by the trusted gateway after its durable intent.
+pub struct CorrelatedProgress {
+    correlation: Correlation,
+    progress: ProgressReceiver,
+}
+
+impl CorrelatedProgress {
+    pub(super) fn new(correlation: Correlation, progress: ProgressReceiver) -> Self {
+        Self {
+            correlation,
+            progress,
+        }
+    }
+
+    pub async fn relay_to_native(self, pipe: impl AsyncWrite + Unpin) -> io::Result<()> {
+        self.progress.relay(pipe, Some(&self.correlation)).await
+    }
+}
+
 /// Trusted local UI/host only. Not a provider capability, worker handle or
 /// durable receipt. Slow consumers see the latest state without backpressure.
 pub struct ProgressReceiver(watch::Receiver<Progress>);
@@ -83,8 +102,19 @@ impl ProgressReceiver {
     /// One-way relay for the stdin of a trusted local native client. The
     /// host supplies an inherited pipe, not an address or client request.
     /// Disconnecting or timing out never cancels the independent worker.
-    pub async fn relay_to_native(mut self, mut pipe: impl AsyncWrite + Unpin) -> io::Result<()> {
+    pub async fn relay_to_native(self, pipe: impl AsyncWrite + Unpin) -> io::Result<()> {
+        self.relay(pipe, None).await
+    }
+
+    async fn relay(
+        mut self,
+        mut pipe: impl AsyncWrite + Unpin,
+        correlation: Option<&Correlation>,
+    ) -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(35), async {
+            if let Some(key) = correlation {
+                pipe.write_all(&key.encode()).await?;
+            }
             let mut last = None;
             let mut state = self.current();
             loop {

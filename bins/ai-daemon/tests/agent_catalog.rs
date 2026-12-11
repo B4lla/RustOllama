@@ -2262,7 +2262,9 @@ async fn real_gateway_gguf_cancels_during_sampled_progress_without_leaking_usage
 #[tokio::test]
 #[ignore = "requires ai-cli, pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
 async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestResult {
-    use ai_daemon::inference_worker::gateway as host;
+    use ai_agent_core::delegation::orchestration::Review;
+    use ai_daemon::{agent_catalog, inference_worker::gateway as host};
+    use ai_domain::EvidenceId;
     use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
 
@@ -2284,12 +2286,12 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     )
     .map_err(core_error)?;
     let progress = active
-        .subscribe_progress(&mut gateway, &live, &handle)
+        .subscribe_correlated(&mut gateway, &live, &handle)
         .map_err(core_error)?;
     let native_cli = std::env::var_os("RUSTOLLAMA_F15_NATIVE_CLI")
         .ok_or_else(|| io::Error::other("missing native CLI"))?;
     let mut observer = tokio::process::Command::new(native_cli)
-        .arg("lab-watch-delegation")
+        .args(["lab-watch-delegation", "--correlate"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2309,10 +2311,70 @@ async fn native_client_renders_gguf_progress_without_prompt_or_result() -> TestR
     assert!(text.contains("Generating:"));
     assert!(text.ends_with("Awaiting review: 3 sampled, 5 prompt tokens\n"));
     assert!(!text.contains("hello") && !text.contains("aaa") && !text.contains("evidence"));
-    assert!(matches!(
-        outcome.map_err(core_error)?,
-        host::Outcome::AwaitingReview(_)
-    ));
+    let host::Outcome::AwaitingReview(output) = outcome.map_err(core_error)? else {
+        return Err(io::Error::other("no local result to review").into());
+    };
+    let run_key = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Run key: "))
+        .ok_or_else(|| io::Error::other("native client did not receive a run key"))?;
+    let task_id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Task: "))
+        .ok_or_else(|| io::Error::other("native client did not receive a task id"))?;
+    let selector = ["--run", run_key, "--task", task_id];
+    let detail = catalog_status(dir.path(), &selector)?;
+    assert_eq!(detail["view"], "task");
+    assert_eq!(detail["task"]["source"], "dispatch_intent");
+    assert!(detail["task"]["outcome"].is_null());
+    assert!(
+        !result(dir.path(), "status", "foreign", &selector, None)?
+            .status
+            .success()
+    );
+    assert!(
+        catalog_status(dir.path(), &["--run", run_key, "--task", "sibling"])?["task"].is_null()
+    );
+
+    let now = || clock.elapsed().as_millis() as u64;
+    gateway
+        .review_result(
+            now(),
+            &live,
+            Review {
+                task: handle.task.clone(),
+                result_evidence: output.result_evidence().clone(),
+                snapshot: live.session.snapshot,
+                evidence: EvidenceId::parse("native-client-review")?,
+                accepted: true,
+            },
+            true,
+        )
+        .map_err(core_error)?;
+    output
+        .checkpoint_reviewed(&mut gateway, now(), &live)
+        .map_err(core_error)?;
+    let reviewed = catalog_status(dir.path(), &selector)?;
+    assert_eq!(reviewed["task"]["source"], "task_receipt");
+    assert_eq!(reviewed["task"]["reported_tokens"], 8);
+    assert_eq!(reviewed["task"]["outcome"], "accepted");
+    let archive = gateway.seal_history(now(), &live).map_err(core_error)?;
+    agent_catalog::record_history(dir.path(), &live.session.scope, &archive)?;
+    let archived = catalog_status(dir.path(), &selector)?;
+    assert_eq!(archived["task"]["source"], "archive");
+    assert_eq!(archived["task"]["reported_tokens"], 8);
+    assert!(archived["task"].get("result_evidence").is_none());
+    // Another generation has the same visible run/task labels, but cannot
+    // shadow the selector received by the original native client.
+    let other_generation = capture(56, 10)?;
+    agent_catalog::record_history(dir.path(), &live.session.scope, &other_generation)?;
+    assert_eq!(catalog_status(dir.path(), &selector)?, archived);
+    let other_key = ai_ipc::delegation::display_run_key(other_generation.history().key());
+    assert_ne!(other_key, run_key);
+    assert_eq!(
+        catalog_status(dir.path(), &["--run", &other_key, "--task", task_id])?["task"]["outcome"],
+        "cancelled"
+    );
 
     // Broken progress pipe cannot drive the worker or publish a result.
     let (mut next, live, handle, dispatch) =

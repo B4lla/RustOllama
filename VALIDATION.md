@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Referencia exacta del progreso al historial
+
+Linux, Rust 1.85.1: 17 pruebas enfocadas de IPC, cuatro de CLI, 28 del daemon y seis opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. La CLI obtuvo la referencia del trabajador real y otro proceso consultó el estado sin cierre, el recibo de revisión y el archivo final; una generación con los mismos nombres no lo sustituyó, y se rechazaron otro ámbito y un encabezado malformado. [Comandos y límites](docs/adr/f15-progress-history-link.md). No se acredita reconexión en vivo, UI gráfica, Windows ni remoto.
+
 ## PR-12 — Progreso en el cliente nativo de terminal
 
 Linux, Rust 1.85.1: 17 pruebas de IPC (biblioteca y control), tres de la CLI, 28 del daemon y seis opt-in con llama.cpp y GGUF sintético. C++17 con avisos como error, formato de archivos Rust modificados, Clippy estricto y build correctos. La nueva integración ejecutó `ai-cli` y llama.cpp en procesos reales: la CLI vio contadores, no el prompt ni el resultado; desconectar el lector no detuvo la inferencia. [Reproducción](docs/adr/f15-native-progress-observer.md). La suite aparte `linux_diagnostic` obtuvo dos pases y cinco fallos `Operation not permitted` al operar sobre sockets Unix; los mismos cinco se reproducen sin el cambio, con el archivo de entrada del módulo IPC verificado contra el manifiesto base. Esta ruta no usa sockets. Interfaz gráfica, Windows y remoto no validados.

@@ -9,9 +9,10 @@ use ai_agent_core::delegation::orchestration::{
     history::{ClosedTask, Outcome, RunHistory},
     recovery::DispatchIntent,
 };
+use ai_ipc::delegation::{display_run_key, valid_task_id};
 use ai_tool_broker::Scope;
 use serde::Serialize;
-use std::{collections::BTreeMap, ffi::OsStr, fmt::Write as _, path::Path};
+use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 const PAGE: usize = 32;
 const MAX_TASKS: usize = 128;
@@ -19,6 +20,7 @@ const MAX_TASKS: usize = 128;
 pub(super) enum Query {
     Index(Option<Digest>),
     Run(Digest),
+    Task(Digest, String),
 }
 
 pub(super) fn key(raw: &OsStr) -> Result<Digest, Error> {
@@ -40,12 +42,12 @@ pub(super) fn key(raw: &OsStr) -> Result<Digest, Error> {
     Ok(key)
 }
 
-fn hex(key: Digest) -> String {
-    let mut result = String::with_capacity(64);
-    for byte in key {
-        let _ = write!(result, "{byte:02x}");
+pub(super) fn task_id(raw: &OsStr) -> Result<String, Error> {
+    let task = raw.to_str().ok_or(Error::Invalid)?;
+    if !valid_task_id(task) {
+        return Err(Error::Invalid);
     }
-    result
+    Ok(task.into())
 }
 
 #[derive(Default)]
@@ -66,7 +68,7 @@ impl Group<'_> {
             .archive
             .map_or(self.dispatches.len(), |record| record.tasks().len());
         Ok(RunSummary {
-            run_key: hex(run_key),
+            run_key: display_run_key(run_key),
             run,
             fully_archived: self.archive.is_some(),
             recorded_tasks: observed,
@@ -89,31 +91,30 @@ impl Group<'_> {
             );
         } else {
             for intent in self.dispatches.values() {
-                let store = store.ok_or(Error::IntentConflict)?;
-                if let Some(record) = task_record(store, intent) {
-                    let [task] = record.tasks() else {
-                        return Err(Error::IntentConflict);
-                    };
-                    tasks.push(Task::terminal(task, Source::TaskReceipt));
-                } else {
-                    tasks.push(Task {
-                        task: intent.task(),
-                        agent: intent.agent(),
-                        node: Some(intent.node()),
-                        token_budget: intent.token_budget(),
-                        reported_tokens: None,
-                        outcome: None,
-                        process: local_launch(store, intent)
-                            .map(|launch| local_observation(store, launch)),
-                        source: Source::DispatchIntent,
-                    });
-                }
+                tasks.push(task_view(store.ok_or(Error::IntentConflict)?, intent)?);
             }
         }
         Ok(RunDetail {
             summary: self.summary(key)?,
             tasks,
         })
+    }
+    fn one_task<'s>(
+        &'s self,
+        store: Option<&'s IntentFile>,
+        id: &str,
+    ) -> Result<Option<Task<'s>>, Error> {
+        if let Some(record) = self.archive {
+            return Ok(record
+                .tasks()
+                .iter()
+                .find(|row| row.task == id)
+                .map(|row| Task::terminal(row, Source::Archive)));
+        }
+        let Some(intent) = self.dispatches.get(id) else {
+            return Ok(None);
+        };
+        task_view(store.ok_or(Error::IntentConflict)?, intent).map(Some)
     }
 }
 
@@ -198,6 +199,25 @@ impl<'a> Task<'a> {
     }
 }
 
+fn task_view<'a>(store: &'a IntentFile, intent: &'a DispatchIntent) -> Result<Task<'a>, Error> {
+    if let Some(record) = task_record(store, intent) {
+        let [task] = record.tasks() else {
+            return Err(Error::IntentConflict);
+        };
+        return Ok(Task::terminal(task, Source::TaskReceipt));
+    }
+    Ok(Task {
+        task: intent.task(),
+        agent: intent.agent(),
+        node: Some(intent.node()),
+        token_budget: intent.token_budget(),
+        reported_tokens: None,
+        outcome: None,
+        process: local_launch(store, intent).map(|launch| local_observation(store, launch)),
+        source: Source::DispatchIntent,
+    })
+}
+
 #[derive(Serialize)]
 struct RunDetail<'a> {
     #[serde(flatten)]
@@ -216,6 +236,12 @@ enum View<'a> {
     Run {
         version: u16,
         run: Option<RunDetail<'a>>,
+    },
+    Task {
+        version: u16,
+        run_key: String,
+        fully_archived: Option<bool>,
+        task: Option<Task<'a>>,
     },
 }
 
@@ -252,6 +278,18 @@ pub(super) fn print(dir: &Path, uid: u32, scope: &Scope, query: Query) -> Result
                 .map(|group| group.detail(store.as_ref(), key))
                 .transpose()?,
         },
+        Query::Task(key, task) => {
+            let group = groups.get(&key);
+            View::Task {
+                version: 1,
+                run_key: display_run_key(key),
+                fully_archived: group.map(|group| group.archive.is_some()),
+                task: group
+                    .map(|group| group.one_task(store.as_ref(), &task))
+                    .transpose()?
+                    .flatten(),
+            }
+        }
     };
     println!(
         "{}",

@@ -15,6 +15,7 @@ use ai_agent_core::delegation::{
     },
 };
 use ai_domain::EvidenceId;
+use ai_ipc::delegation::Correlation;
 use sha2::{Digest as _, Sha256};
 use std::{
     future::Future,
@@ -48,6 +49,7 @@ pub struct GatewayRun {
     handle: Handle,
     session: Session,
     catalog: PathBuf,
+    correlation: Correlation,
 }
 
 pub enum Outcome {
@@ -98,6 +100,8 @@ pub fn start(
     gateway.status(now, live, handle)?;
     let intent = gateway.checkpoint_dispatch(now, live, dispatch)?;
     let budget = intent.intent().token_budget();
+    let correlation = Correlation::new(intent.intent().run_key(), intent.intent().task())
+        .map_err(|_| WorkerError::Identity)?;
     if budget < 2 || Instant::now() >= deadline {
         return Err(WorkerError::Invalid.into());
     }
@@ -110,6 +114,7 @@ pub fn start(
         handle: handle.clone(),
         session: live.session.clone(),
         catalog,
+        correlation,
     })
 }
 
@@ -137,6 +142,21 @@ impl GatewayRun {
             return Err(g::Error::Busy.into());
         }
         Ok(self.running.subscribe_progress())
+    }
+
+    /// Creates a local, read-only client relay with an exact history selector.
+    /// No API accepts the selector as an admission or result export grant.
+    pub fn subscribe_correlated(
+        &self,
+        gateway: &mut Gateway,
+        live: &Live,
+        handle: &Handle,
+    ) -> Result<super::CorrelatedProgress, Error> {
+        let progress = self.subscribe_progress(gateway, live, handle)?;
+        Ok(super::CorrelatedProgress::new(
+            self.correlation.clone(),
+            progress,
+        ))
     }
 
     /// The host must signal cancellation if the live grant is revoked before

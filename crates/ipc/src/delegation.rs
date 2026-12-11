@@ -97,6 +97,80 @@ impl Update {
     }
 }
 
+const CORRELATION_MAGIC: &[u8; 4] = b"F15K";
+const CORRELATION_HEADER: usize = 38;
+const MAX_TASK_ID: usize = 128;
+
+/// The same run generation and task identifier used by the private status
+/// catalog. Not an account, session, worker handle or proof of authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Correlation {
+    run_key: [u8; 32],
+    task: String,
+}
+
+pub fn valid_task_id(task: &str) -> bool {
+    !task.is_empty()
+        && task.len() <= MAX_TASK_ID
+        && task
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub fn display_run_key(key: [u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in key {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+impl Correlation {
+    pub fn new(run_key: [u8; 32], task: &str) -> io::Result<Self> {
+        if run_key == [0; 32] || !valid_task_id(task) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            run_key,
+            task: task.into(),
+        })
+    }
+
+    pub fn run_key(&self) -> [u8; 32] {
+        self.run_key
+    }
+
+    pub fn task(&self) -> &str {
+        &self.task
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(CORRELATION_HEADER + self.task.len());
+        bytes.extend_from_slice(CORRELATION_MAGIC);
+        bytes.push(1);
+        bytes.push(self.task.len() as u8);
+        bytes.extend_from_slice(&self.run_key);
+        bytes.extend_from_slice(self.task.as_bytes());
+        bytes
+    }
+
+    pub fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut header = [0; CORRELATION_HEADER];
+        input.read_exact(&mut header)?;
+        let len = usize::from(header[5]);
+        if &header[..4] != CORRELATION_MAGIC || header[4] != 1 || !(1..=MAX_TASK_ID).contains(&len)
+        {
+            return Err(invalid());
+        }
+        let mut task = [0; MAX_TASK_ID];
+        input.read_exact(&mut task[..len])?;
+        let key = header[6..].try_into().map_err(|_| invalid())?;
+        let task = std::str::from_utf8(&task[..len]).map_err(|_| invalid())?;
+        Self::new(key, task)
+    }
+}
+
 /// Validates phase/counter progression for one inherited pipe. Publishers
 /// coalesce intermediate observations, so the first frame and gaps are valid.
 /// EOF is successful only after one terminal observation and no trailing data.

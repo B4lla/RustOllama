@@ -31,7 +31,7 @@ use tokio::{
 
 mod progress;
 use progress::Publisher;
-pub use progress::{Progress, ProgressReceiver};
+pub use progress::{CorrelatedProgress, Progress, ProgressReceiver};
 
 pub const WORKER: &str = "lab-f15-llama-pipe-v2";
 const CONTEXT: u64 = 512;

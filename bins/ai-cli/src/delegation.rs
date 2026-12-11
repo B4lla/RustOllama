@@ -1,8 +1,27 @@
 //! Terminal consumer for the trusted host's inherited, read-only status pipe.
-use ai_ipc::delegation::{Reader, Update};
+use ai_ipc::delegation::{Correlation, Reader, Update, display_run_key};
 use std::io::{self, Read, Write};
 
-pub fn watch(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
+pub fn watch_stdin(out: impl Write, correlated: bool) -> io::Result<()> {
+    use std::io::IsTerminal as _;
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "requires a progress pipe from the trusted host",
+        ));
+    }
+    watch(stdin.lock(), out, correlated)
+}
+
+fn watch(mut input: impl Read, mut out: impl Write, correlated: bool) -> io::Result<()> {
+    if correlated {
+        let key = Correlation::read(&mut input)?;
+        writeln!(out, "Run key: {}", display_run_key(key.run_key()))?;
+        writeln!(out, "Task: {}", key.task())?;
+        out.flush()?;
+    }
+
     let mut reader = Reader::default();
     while let Some(update) = reader.next(&mut input)? {
         // Never render terminal success if there are extra bytes or another
