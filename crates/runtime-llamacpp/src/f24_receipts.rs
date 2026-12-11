@@ -105,6 +105,8 @@ fn validate_observation(manifest: Manifest, observation: &Observation, trace: Di
 
 /// Independent full-replica job batches, not distributed single-generation layers.
 pub mod independent;
+/// Reconcile reviewed hybrid placement with effective F20 layer ranges.
+pub mod hybrid;
 
 /// Converts only F20 layer receipts (and stable baselines for a layer
 /// campaign). F20's contiguous observed ranges are not evidence of pipeline,
@@ -116,6 +118,15 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
     if manifest.key.kind != Kind::Layer || manifest.custom_stage {
         return Err(Error::Unsupported);
     }
+    collect_single(manifest, receipt, observation, limits, Strategy::Layer, authority)
+}
+
+/// Shared converter for the specific supported single-generation strategies.
+/// Public entry points enforce the exact strategy and observed topology.
+fn collect_single(manifest: Manifest, receipt: &rpc::RunReceipt,
+    observation: Observation, limits: rpc::Limits, strategy: Strategy, authority: &mut impl Authority)
+    -> Result<Raw, Error>
+{
     let (baseline, measured_candidate) = validate_observation(manifest, &observation, receipt.evidence, receipt.placement.evidence)?;
     let step = observation.step;
     let expected_cache = match manifest.temperature { Temperature::Cold => Cache::Cold, Temperature::Warm => Cache::Warm };
@@ -130,7 +141,11 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
     }
     let summary = receipt.summarize(limits).map_err(Error::Runtime)?;
     if !summary.placement.contiguous_per_device || (baseline && summary.placement.nodes != 1)
-        || (!baseline && summary.placement.nodes < 2) {
+        || (!baseline && match strategy {
+            Strategy::Layer => summary.placement.nodes < 2,
+            Strategy::HybridPlacement => summary.placement.layer_devices < 2,
+            _ => true,
+        }) {
         return Err(Error::Drift);
     }
     let [load, prefill, decode] = summary.phases.as_slice() else { return Err(Error::Incomplete); };
@@ -156,7 +171,7 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
         ttft_samples_micros: observation.ttft_samples_micros,
         peak_ram_bytes: observation.peak_ram_bytes, peak_vram_bytes: observation.peak_vram_bytes,
         peaks: observation.peaks, energy_millijoules: observation.energy_millijoules,
-        strategy: measured_candidate.then_some(Strategy::Layer),
+        strategy: measured_candidate.then_some(strategy),
         strategy_evidence: observation.strategy_evidence,
     })
 }
@@ -165,8 +180,8 @@ pub fn collect_layer(manifest: Manifest, receipt: &rpc::RunReceipt,
 mod tests {
     use super::*;
     use ai_performance::experiments::campaign::{Goal, Key};
-    fn d(n: u8) -> Digest { [n;32] }
-    fn fixture(baseline: bool) -> (Manifest,rpc::RunReceipt,Observation) {
+    pub(super) fn d(n: u8) -> Digest { [n;32] }
+    pub(super) fn fixture(baseline: bool) -> (Manifest,rpc::RunReceipt,Observation) {
         let m=Manifest{key:Key{scope:d(1),kind:Kind::Layer,model:d(2),architecture:d(3),
             quantization:d(4),runtime:d(5),driver:d(6),placement:d(7),route:d(8),variant:d(9)},
             scenario:d(10),baseline_variant:d(11),stable_config:d(12),methodology:d(13),
@@ -203,7 +218,7 @@ mod tests {
             quality_passed:true,cleanup_evidence:d(30)};
         (m,r,o)
     }
-    fn limits()->rpc::Limits{rpc::Limits{devices:4,ranges:8,links:4}}
+    pub(super) fn limits()->rpc::Limits{rpc::Limits{devices:4,ranges:8,links:4}}
     struct Auth(bool);
     impl Authority for Auth {
         fn verify(&mut self,_:Manifest,_:&rpc::RunReceipt,_:&Observation)->bool{self.0}

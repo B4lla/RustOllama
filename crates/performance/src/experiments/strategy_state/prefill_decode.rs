@@ -148,6 +148,23 @@ impl Handoff {
 
     pub fn state(&self) -> State { self.state }
 
+    /// The host can stop both leases even if no transfer callback arrives.
+    /// A timeout is not physical cleanup and cannot authorize reconstruction.
+    pub fn expire(&mut self, now: u64) -> Option<Plan> {
+        if matches!(self.state, State::Reserved | State::Prefilling | State::Transferring
+            | State::ReleasingSource | State::Ready) && !self.timely(now) {
+            self.state = State::Unknown;
+            return Some(self.plan);
+        }
+        None
+    }
+
+    /// Exact outstanding cleanup scope, including a partial source release.
+    /// HandedOff transfers ownership to the durable target supervisor.
+    pub fn pending_cleanup(&self) -> Option<(Plan, bool)> {
+        (self.state == State::Unknown).then_some((self.plan, self.source_cleanup.is_some()))
+    }
+
     fn timely(&self, now: u64) -> bool {
         now >= self.last_clock && now < self.plan.deadline
     }
@@ -320,6 +337,34 @@ mod tests {
         assert_eq!(permit.reservation(), p.target_reservation);
         assert!(matches!(h.decode(106, &mut Auth(true)), Err(Error::WrongState)));
         Ok(())
+    }
+    #[test]
+    fn expiry_without_callback_fences_both_reservations()->Result<(),Error>{
+        let p=plan();let mut h=Handoff::new(p,100,40,&mut Auth(true))?;
+        h.begin(101,&mut Auth(true))?;
+        assert_eq!(h.expire(120),Some(p));
+        assert_eq!(h.expire(121),None);
+        assert_eq!(h.pending_cleanup(),Some((p,false)));
+        assert!(matches!(h.decode(121,&mut Auth(true)),Err(Error::WrongState)));
+        assert_eq!(h.cleanup(release(p,false),&mut Auth(true)),Err(Error::Unconfirmed));
+        h.cleanup(release(p,true),&mut Auth(true))?;
+        assert_eq!(h.pending_cleanup(),None);
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_after_source_cleanup_retains_target_obligation()->Result<(),Error>{
+        let p=plan();let mut h=Handoff::new(p,100,40,&mut Auth(true))?;
+        h.begin(101,&mut Auth(true))?;
+        let e=h.prefilled(export(p),102,&mut Auth(true))?;
+        h.imported(import(e),103,&mut Auth(true))?;
+        h.source_released(release(p,false),104,&mut Auth(true))?;
+        assert_eq!(h.expire(120),Some(p));
+        assert_eq!(h.pending_cleanup(),Some((p,true)));
+        assert!(matches!(h.decode(120,&mut Auth(true)),Err(Error::WrongState)));
+        let mut c=release(p,true);c.receipt=d(25);
+        h.cleanup(c,&mut Auth(true))?;
+        assert_eq!(h.state(),State::Released);Ok(())
     }
     #[test]
     fn rejects_cross_scope_alias_and_no_gain() {
