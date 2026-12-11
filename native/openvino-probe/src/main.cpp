@@ -252,7 +252,7 @@ struct AuxBatch {
     std::vector<std::int64_t> ids;
     std::vector<std::int64_t> mask;
 };
-AuxBatch read_aux(std::istream& in) {
+AuxBatch read_aux(std::istream& in,bool complete=true) {
     char magic[4]{};
     in.read(magic,4);
     require(in.gcount()==4&&std::string(magic,4)=="OVA1");
@@ -273,7 +273,7 @@ AuxBatch read_aux(std::istream& in) {
             batch.mask.push_back(mask);
         }
     }
-    require(in.peek()==std::char_traits<char>::eof()&&in.eof()&&!in.bad());
+    if(complete) require(in.peek()==std::char_traits<char>::eof()&&in.eof()&&!in.bad());
     return batch;
 }
 template<class Inputs,class Outputs>
@@ -293,19 +293,8 @@ void check_aux_ports(const Inputs& inputs,const Outputs& outputs,const AuxBatch&
         &&outputs.front().get_shape()==batch.output
         &&outputs.front().get_element_type()==ov::element::f32);
 }
-void auxiliary(std::ostream& out,const std::string& device,
-               const std::string& xml,const std::string& bin) {
-    const auto batch=read_aux(std::cin);
-    ov::Core core;
-    require(device_id(device)&&available(core).count(device)==1);
-    const auto reading=Clock::now();
-    const auto model=core.read_model(xml,bin);
-    const auto read_ns=elapsed(reading);
-    require(model->get_variables().empty());
-    check_aux_ports(model->inputs(),model->outputs(),batch);
-    const auto compiling=Clock::now();
-    auto compiled=core.compile_model(model,device);
-    const auto compile_ns=elapsed(compiling);
+void run_auxiliary(ov::CompiledModel& compiled,std::ostream& out,const std::string& device,
+                   const AuxBatch& batch,std::uint64_t read_ns,std::uint64_t compile_ns) {
     effective(compiled,device);
     check_aux_ports(compiled.inputs(),compiled.outputs(),batch);
     auto request=compiled.create_infer_request();
@@ -326,6 +315,43 @@ void auxiliary(std::ostream& out,const std::string& device,
        <<batch.output[0]<<'\t'<<batch.output[1]<<'\t'
        <<read_ns<<'\t'<<compile_ns<<'\t'<<infer_ns<<'\n'
        <<bits(request.get_output_tensor(),batch.output)<<"\nEND\n";
+}
+void auxiliary(std::ostream& out,const std::string& device,
+               const std::string& xml,const std::string& bin,CompiledBlob* blob=nullptr) {
+    const auto batch=read_aux(std::cin);
+    ov::Core core;
+    require(device_id(device)&&available(core).count(device)==1);
+    const auto reading=Clock::now();
+    const auto model=core.read_model(xml,bin);
+    const auto read_ns=elapsed(reading);
+    require(model->get_variables().empty());
+    check_aux_ports(model->inputs(),model->outputs(),batch);
+    const auto compiling=Clock::now();
+    auto compiled=core.compile_model(model,device);
+    const auto compile_ns=elapsed(compiling);
+    run_auxiliary(compiled,out,device,batch,read_ns,compile_ns);
+    if(blob) {
+        std::ostream stream(blob);
+        compiled.export_model(stream);
+        stream.flush();
+        require(stream.good()&&blob->size()>0);
+    }
+}
+void auxiliary_import(std::ostream& out,const std::string& device) {
+    const auto batch=read_aux(std::cin,false);
+    const auto reading=Clock::now();
+    CompiledBlob blob;
+    blob.read_blob(std::cin);
+    blob.prepare_import();
+    std::istream stream(&blob);
+    const auto read_ns=elapsed(reading);
+    ov::Core core;
+    require(device_id(device)&&available(core).count(device)==1);
+    const auto importing=Clock::now();
+    auto compiled=core.import_model(stream,device);
+    const auto import_ns=elapsed(importing);
+    require(!stream.bad()&&(!stream.fail()||stream.eof()));
+    run_auxiliary(compiled,out,device,batch,read_ns,import_ns);
 }
 void run(ov::Core& core,std::ostream& out,const std::string& device,
          const std::string& xml,const std::string& bin) {
@@ -399,13 +425,30 @@ int main(int argc,char** argv) {
         } else if(argc==3&&std::string(argv[1])=="graph") {
             ov::Core core;
             run(core,out,argv[2],"","");
-        } else if(argc==5&&std::string(argv[1])=="aux-ir") {
+        } else if(argc==5&&(std::string(argv[1])=="aux-ir"||std::string(argv[1])=="aux-ir-export")) {
 #ifdef _WIN32
             require(_setmode(_fileno(stdin),_O_BINARY)!=-1);
 #endif
             const auto xml=reviewed_path(argv[3],".xml",64ULL*1024*1024);
             const auto bin=reviewed_path(argv[4],".bin",4ULL*1024*1024*1024);
+            if(std::string(argv[1])=="aux-ir-export") {
+                CompiledBlob blob;
+                auxiliary(out,argv[2],xml,bin,&blob);
+                const auto capture=out.str();
+#ifdef _WIN32
+                require(_setmode(_fileno(stdout),_O_BINARY)!=-1);
+#endif
+                std::cout.imbue(std::locale::classic());
+                std::cout<<"OAX1\t"<<capture.size()<<'\t'<<blob.size()<<'\n'<<capture;
+                blob.write_blob(std::cout);
+                return std::cout.good()?0:1;
+            }
             auxiliary(out,argv[2],xml,bin);
+        } else if(argc==3&&std::string(argv[1])=="aux-ir-import") {
+#ifdef _WIN32
+            require(_setmode(_fileno(stdin),_O_BINARY)!=-1);
+#endif
+            auxiliary_import(out,argv[2]);
         } else if(argc==5&&(std::string(argv[1])=="ir"||std::string(argv[1])=="ir-roundtrip"
                               ||std::string(argv[1])=="ir-cache-export")) {
             const auto xml=reviewed_path(argv[3],".xml",64ULL*1024*1024);

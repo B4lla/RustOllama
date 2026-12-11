@@ -494,6 +494,10 @@ pub struct Cache {
     limits: Limits,
 }
 impl Cache {
+    pub fn space(&self) -> Space {
+        self.space
+    }
+
     /// New root only. Caller must verify trusted parent and Windows ACLs.
     /// Partial initialization on I/O failure is not automatically repaired.
     pub fn initialize(root: &Path, space: Space, limits: Limits) -> Result<Self> {

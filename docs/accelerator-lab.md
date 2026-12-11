@@ -193,3 +193,20 @@ y después; no elimina TOCTOU. Tres regresiones de protocolo escritas, no
 ejecutadas. No se asigna un recibo de limpieza física a la salida del hijo
 ni se habilita el scheduler. Requiere modelo/tokenizer real revisado y reservas
 externas; no hay conversión, reshape, pooling ni fallback automático.
+
+## F22 — caché auxiliar nativa OpenVINO
+
+`Invocation::store` y `load` conectan OVA1 al almacén de artefactos aislado.
+OAX1 transporta un blob compilado acotado y una captura. Antes de publicar se
+importa en otro proceso y se compara el hash de las salidas originales, no
+sólo los logits transformados o vectores normalizados. La identidad de caché
+incluye alias exacto, dimensiones, compilador y configuración/procedencia del
+modelo además del dispositivo y driver. La lectura exige recibo externo
+revisado, antigüedad e integridad y mantiene el lease cooperativo durante
+la importación. Ausencia, caducidad, corrupción o discrepancia no activan
+compilación alternativa. `Run` separa `compile_ns` de `import_ns`.
+La revisión liga un workload exacto, no garantiza resultados de otras entradas;
+una nueva revisión que discrepe del artefacto existente se rechaza. Los blobs
+no se autentican por sí mismos. El operador debe controlar las dos reservas
+y la limpieza física. No se activa F21 ni se mide memoria/compatibilidad.
+Tres regresiones de framing/identidad/recibo escritas, no ejecutadas.

@@ -1,16 +1,19 @@
 //! Opt-in native OpenVINO auxiliary IR adapter, not production admission.
 //! A direct-child capture does not prove physical device identity or cleanup.
-use crate::accelerator::{Backend, Device, Digest, Format, Key};
+use crate::accelerator::{Backend, CompileCacheKey, Device, Digest, Format, Key};
+use crate::artifact_cache::{self, Cache, Expected, Insert, Key as ArtifactKey, Space};
 use crate::auxiliary_task::{Output, Prepared};
 use crate::native_probe::{Helper, err, reviewed_file};
 use crate::openvino_probe::{Family, device_family};
 use sha2::{Digest as Hash, Sha256};
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 const MAX_ELEMENTS: usize = 4096;
 const MAX_CAPTURE: usize = 64 * 1024;
+const MAX_BLOB: usize = 64 * 1024 * 1024;
+const MAX_PACKET: usize = MAX_CAPTURE + MAX_BLOB + 128;
 const MAX_XML: u64 = 64 * 1024 * 1024;
 const MAX_BIN: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -113,8 +116,11 @@ fn encode(prepared: &Prepared) -> io::Result<Vec<u8>> {
 pub struct Run {
     pub output: Output,
     pub capture_sha256: Digest,
+    pub raw_output_sha256: Digest,
     pub read_ns: u64,
     pub compile_ns: u64,
+    /// Present only on the explicit import path; compile_ns is then zero.
+    pub import_ns: Option<u64>,
     pub infer_ns: u64,
 }
 
@@ -187,15 +193,206 @@ fn decode(
     Ok(Run {
         output,
         capture_sha256: Sha256::digest(raw).into(),
+        raw_output_sha256: Sha256::digest(values.as_bytes()).into(),
         read_ns: positive(read)?,
         compile_ns: positive(compile)?,
+        import_ns: None,
         infer_ns: positive(infer)?,
     })
 }
 
-/// Explicit lab invocation. Caller must authenticate physical device review,
-/// acquire external admission and keep model, helper and SDK immutable.
-/// No automatic fallback or physical cleanup claim.
+/// Explicit, already-reviewed lab invocation. The host authenticates the
+/// physical identity, acquires a reservation and keeps files immutable.
+pub struct Invocation<'a> {
+    pub helper: &'a Helper,
+    pub model: &'a ReviewedModel,
+    pub prepared: &'a Prepared,
+    pub key: Key,
+    pub device: &'a str,
+    pub build: &'a str,
+}
+
+impl Invocation<'_> {
+    fn check(&self) -> io::Result<()> {
+        self.prepared
+            .check_key(self.key)
+            .map_err(|_| err("auxiliary key mismatch"))?;
+        let spec = self.prepared.model_spec();
+        let family = device_family(self.device).map_err(|_| err("invalid exact device"))?;
+        if self.key.backend != Backend::OpenVinoGenAi
+            || self.key.format != Format::OpenVinoIr
+            || self.key.model != self.model.digest()
+            || spec.adapter_options != adapter_options()
+            || self.build.is_empty()
+            || self.build.len() > 512
+            || self.build.chars().any(char::is_control)
+            || self.key.runtime != runtime_identity(self.helper.digest(), self.build)
+            || !matches!(
+                (self.key.device, family),
+                (Device::Cpu, Family::Cpu)
+                    | (Device::IntelArc, Family::Gpu)
+                    | (Device::IntelNpu, Family::Npu)
+            )
+        {
+            return Err(err("auxiliary adapter review mismatch"));
+        }
+        Ok(())
+    }
+
+    fn recheck(&self) -> io::Result<()> {
+        self.model.recheck()?;
+        let helper_sha = hex(self.helper.digest());
+        reviewed_file(
+            self.helper.executable().as_os_str(),
+            OsStr::new(&helper_sha),
+            1..=1024 * 1024 * 1024,
+        )?;
+        Ok(())
+    }
+
+    async fn fresh_packet(&self, export: bool) -> io::Result<Vec<u8>> {
+        self.check()?;
+        let input = encode(self.prepared)?;
+        self.recheck()?;
+        let raw = self
+            .helper
+            .capture_with_input(
+                &[
+                    if export { "aux-ir-export" } else { "aux-ir" },
+                    self.device,
+                    path_arg(&self.model.xml, "xml")?,
+                    path_arg(&self.model.bin, "bin")?,
+                ],
+                if export { MAX_PACKET } else { MAX_CAPTURE },
+                Some(&input),
+            )
+            .await?;
+        self.recheck()?;
+        Ok(raw)
+    }
+
+    fn decode(&self, raw: &[u8]) -> io::Result<Run> {
+        decode(raw, self.prepared, self.key, self.device, self.build)
+    }
+
+    pub async fn infer(&self) -> io::Result<Run> {
+        self.decode(&self.fresh_packet(false).await?)
+    }
+
+    async fn import(&self, blob: &[u8]) -> io::Result<Run> {
+        self.check()?;
+        if blob.is_empty() || blob.len() > MAX_BLOB {
+            return Err(err("auxiliary compiled blob limit"));
+        }
+        let mut input = encode(self.prepared)?;
+        input.extend_from_slice(blob);
+        self.recheck()?;
+        let raw = self
+            .helper
+            .capture_with_input(&["aux-ir-import", self.device], MAX_CAPTURE, Some(&input))
+            .await?;
+        self.recheck()?;
+        let mut run = self.decode(&raw)?;
+        run.import_ns = Some(run.compile_ns);
+        run.compile_ns = 0;
+        Ok(run)
+    }
+
+    fn cache_identity(&self, space: Space, compiler: Digest) -> io::Result<(ArtifactKey, Digest)> {
+        self.check()?;
+        let options = cache_options(self.prepared, self.device);
+        let key = self
+            .prepared
+            .model_spec()
+            .cache_key(CompileCacheKey {
+                target: self.key,
+                compiler,
+                options,
+            })
+            .map_err(|_| err("invalid auxiliary compilation identity"))?;
+        let key = ArtifactKey::OpenVino(key);
+        let id = artifact_cache::identity(space, key).map_err(io::Error::other)?;
+        Ok((key, id))
+    }
+
+    /// Export and verify in a separate process before publishing bytes. The
+    /// receipt is a local review candidate, not an authenticated attestation.
+    /// The caller must enforce memory/cleanup gates for each native invocation.
+    pub async fn store(
+        &self,
+        cache: &mut Cache,
+        compiler: Digest,
+        now: u64,
+    ) -> io::Result<Stored> {
+        if now == 0 {
+            return Err(err("invalid auxiliary cache clock"));
+        }
+        let (key, id) = self.cache_identity(cache.space(), compiler)?;
+        let packet = self.fresh_packet(true).await?;
+        let (capture, blob) = export_packet(&packet)?;
+        let fresh = self.decode(capture)?;
+        let imported = self.import(blob).await?;
+        if fresh.raw_output_sha256 != imported.raw_output_sha256 {
+            return Err(err("auxiliary import differs from fresh output"));
+        }
+        let review = CacheReview {
+            id,
+            bytes: blob.len() as u64,
+            blob_sha256: Sha256::digest(blob).into(),
+            workload: self.prepared.workload(),
+            output_sha256: fresh.raw_output_sha256,
+        };
+        let state = cache
+            .insert(key, review.expected()?, now, blob, |_| true)
+            .map_err(io::Error::other)?;
+        Ok(Stored {
+            review,
+            state,
+            fresh,
+            imported,
+        })
+    }
+
+    /// Only the independently reviewed workload/output may reuse this receipt.
+    /// Missing, stale, corrupt or incompatible entries never trigger a compile.
+    /// The cooperating cache lock remains held through native import.
+    pub async fn load(
+        &self,
+        cache: &mut Cache,
+        compiler: Digest,
+        review: CacheReview,
+        now: u64,
+        max_age: u64,
+    ) -> io::Result<Run> {
+        let (key, id) = self.cache_identity(cache.space(), compiler)?;
+        if id != review.id || self.prepared.workload() != review.workload {
+            return Err(err("auxiliary cache review identity mismatch"));
+        }
+        let expected = review.expected()?;
+        let Some(mut item) = cache
+            .lookup(key, expected, now, max_age)
+            .map_err(io::Error::other)?
+        else {
+            return Err(err("reviewed auxiliary cache entry missing"));
+        };
+        let mut blob = Vec::with_capacity(review.bytes as usize);
+        item.read_to_end(&mut blob)?;
+        if blob.len() as u64 != review.bytes
+            || <Digest>::from(Sha256::digest(&blob)) != review.blob_sha256
+        {
+            return Err(err("auxiliary cache bytes changed"));
+        }
+        let imported = self.import(&blob).await;
+        drop(item);
+        let imported = imported?;
+        if imported.raw_output_sha256 != review.output_sha256 {
+            return Err(err("auxiliary cached output differs from review"));
+        }
+        Ok(imported)
+    }
+}
+
+/// Backwards-compatible fresh-only entry point.
 pub async fn infer(
     helper: &Helper,
     model: &ReviewedModel,
@@ -204,53 +401,93 @@ pub async fn infer(
     device: &str,
     build: &str,
 ) -> io::Result<Run> {
-    prepared.check_key(key).map_err(|_| err("auxiliary key mismatch"))?;
-    let spec = prepared.model_spec();
-    let family = device_family(device).map_err(|_| err("invalid exact device"))?;
-    if key.backend != Backend::OpenVinoGenAi
-        || key.format != Format::OpenVinoIr
-        || key.model != model.digest()
-        || spec.adapter_options != adapter_options()
-        || build.is_empty()
-        || build.len() > 512
-        || build.chars().any(char::is_control)
-        || key.runtime != runtime_identity(helper.digest(), build)
-        || !matches!(
-            (key.device, family),
-            (Device::Cpu, Family::Cpu)
-                | (Device::IntelArc, Family::Gpu)
-                | (Device::IntelNpu, Family::Npu)
-        )
-    {
-        return Err(err("auxiliary adapter review mismatch"));
+    Invocation {
+        helper,
+        model,
+        prepared,
+        key,
+        device,
+        build,
     }
-    let input = encode(prepared)?;
-    model.recheck()?;
-    let helper_sha = hex(helper.digest());
-    reviewed_file(
-        helper.executable().as_os_str(),
-        OsStr::new(&helper_sha),
-        1..=1024 * 1024 * 1024,
-    )?;
-    let raw = helper
-        .capture_with_input(
-            &[
-                "aux-ir",
-                device,
-                path_arg(&model.xml, "xml")?,
-                path_arg(&model.bin, "bin")?,
-            ],
-            MAX_CAPTURE,
-            Some(&input),
-        )
-        .await?;
-    model.recheck()?;
-    reviewed_file(
-        helper.executable().as_os_str(),
-        OsStr::new(&helper_sha),
-        1..=1024 * 1024 * 1024,
-    )?;
-    decode(&raw, prepared, key, device, build)
+    .infer()
+    .await
+}
+
+fn cache_options(prepared: &Prepared, device: &str) -> Digest {
+    let (rows, columns) = prepared.shape();
+    let mut hash = Sha256::new();
+    hash.update(b"rustollama:aux-compiled-options:v1\0");
+    hash.update(adapter_options());
+    for dimension in [rows, columns, prepared.output_width()] {
+        hash.update((dimension as u64).to_be_bytes());
+    }
+    hash.update(device.as_bytes());
+    hash.finalize().into()
+}
+
+/// Persist only after the operator has reviewed the exact artifact and result.
+/// The receipt is bound to the fixture workload; another workload needs a
+/// separate reviewed proof rather than blindly trusting the compiled blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheReview {
+    pub id: Digest,
+    pub bytes: u64,
+    pub blob_sha256: Digest,
+    pub workload: Digest,
+    pub output_sha256: Digest,
+}
+
+impl CacheReview {
+    fn expected(self) -> io::Result<Expected> {
+        if self.bytes == 0
+            || self.bytes > MAX_BLOB as u64
+            || [self.id, self.blob_sha256, self.workload, self.output_sha256].contains(&[0; 32])
+        {
+            return Err(err("invalid auxiliary cache review"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"rustollama:aux-cache-review:v1\0");
+        hash.update(self.id);
+        hash.update(self.workload);
+        hash.update(self.output_sha256);
+        Ok(Expected {
+            bytes: self.bytes,
+            sha256: self.blob_sha256,
+            provenance: hash.finalize().into(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Stored {
+    pub review: CacheReview,
+    pub state: Insert,
+    pub fresh: Run,
+    pub imported: Run,
+}
+
+fn export_packet(data: &[u8]) -> io::Result<(&[u8], &[u8])> {
+    let end = data
+        .iter()
+        .take(128)
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| err("invalid auxiliary export header"))?;
+    let header = std::str::from_utf8(&data[..end])
+        .map_err(|_| err("invalid auxiliary export header"))?;
+    let fields: Vec<_> = header.split('\t').collect();
+    let ["OAX1", capture, blob] = fields.as_slice() else {
+        return Err(err("invalid auxiliary export header"));
+    };
+    let capture = positive(capture)?;
+    let blob = positive(blob)?;
+    let body = &data[end + 1..];
+    if capture > MAX_CAPTURE as u64
+        || blob > MAX_BLOB as u64
+        || capture + blob != body.len() as u64
+    {
+        return Err(err("invalid auxiliary export length"));
+    }
+    Ok(body.split_at(capture as usize))
 }
 
 #[cfg(test)]
@@ -306,6 +543,47 @@ mod tests {
         let result = decode(raw, &prepared, key, "NPU", "v1").unwrap();
         assert_eq!(result.infer_ns, 3);
         assert_eq!(result.output.decision(), &Decision::Classes(vec![0, 1]));
+    }
+
+    #[test]
+    fn compiled_packet_requires_exact_lengths_and_nonempty_blob() {
+        let (capture, blob) = export_packet(b"OAX1\t3\t2\nabc\0\xff").unwrap();
+        assert_eq!(capture, b"abc");
+        assert_eq!(blob, b"\0\xff");
+        for bad in [
+            b"OAX1\t3\t0\nabc".as_slice(),
+            b"OAX1\t3\t2\nabc\0".as_slice(),
+            b"OAX1\t3\t2\nabc\0\xffz".as_slice(),
+            b"OVX1\t3\t2\nabc\0\xff".as_slice(),
+        ] {
+            assert!(export_packet(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn cache_options_bind_shape_and_exact_alias() {
+        let (prepared, key) = fixture();
+        let other = Prepared::new(prepared.model_spec(), key, &[&[1], &[2]]).unwrap();
+        assert_ne!(cache_options(&prepared, "NPU"), cache_options(&other, "NPU"));
+        assert_ne!(cache_options(&prepared, "NPU"), cache_options(&prepared, "NPU.0"));
+    }
+
+    #[test]
+    fn cache_receipt_binds_workload_and_output() {
+        let review = CacheReview {
+            id: [1; 32],
+            bytes: 42,
+            blob_sha256: [2; 32],
+            workload: [3; 32],
+            output_sha256: [4; 32],
+        };
+        let expected = review.expected().unwrap();
+        let other = CacheReview { workload: [5; 32], ..review };
+        assert_ne!(other.expected().unwrap().provenance, expected.provenance);
+        let other = CacheReview { output_sha256: [5; 32], ..review };
+        assert_ne!(other.expected().unwrap().provenance, expected.provenance);
+        let invalid = CacheReview { bytes: 0, ..review };
+        assert!(invalid.expected().is_err());
     }
 
     #[test]

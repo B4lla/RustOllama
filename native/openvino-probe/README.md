@@ -211,3 +211,24 @@ el helper revisado y el postprocesamiento. No es un comando público de
 externa y revisar identidad física, DLL, driver y ACL. La comprobación de
 hashes antes/después no elimina TOCTOU ni demuestra limpieza física.
 Compilación y pruebas físicas pendientes.
+
+### Caché de compilación auxiliar (OAX1)
+
+Los modos internos `aux-ir-export` y `aux-ir-import` añaden exportación e
+importación nativa del blob. OAX1 delimita la captura OVA1 y el blob binario
+(máximo 64 MiB); la importación recibe el paquete OVA1 de entradas seguido del
+blob. Ambos caminos verifican puertos, formas y dispositivo efectivo. No usar
+blobs arbitrarios: el runner Rust debe verificar la identidad y los hashes.
+
+`openvino_auxiliary::Invocation::store` compila e infiere, importa en un hijo
+independiente y exige igualdad exacta del hash de las salidas f32 originales
+antes de publicar en `artifact_cache::Cache`. La identidad incluye scope,
+nodo, modelo, runtime, driver, conversión, precisión, compilador revisado,
+alias y dimensiones. `CacheReview` liga el blob, workload y resultado exactos.
+`load` exige recibo revisado, TTL e integridad y conserva el lease cooperativo
+hasta terminar la importación. Distingue tiempo de compilación e importación;
+no recompila al faltar un artefacto. Sólo se admite el workload revisado:
+otras entradas requieren una nueva política de validación. Un recibo local
+no autentica al productor. El host debe adquirir reservas para ambas
+invocaciones y comprobar limpieza física entre ellas. Sin compilación ni
+pruebas ejecutadas en esta entrega.
