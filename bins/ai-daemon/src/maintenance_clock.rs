@@ -23,15 +23,20 @@ pub struct ClockGuard {
 
 impl ClockGuard {
     pub fn new() -> Self {
+        // Capture the inclusive epoch first. A suspension between the
+        // epoch reads must not disappear into the initial relative sample.
+        let epoch = Instant::now();
         #[cfg(windows)]
         let awake = suspend_time::SuspendUnawareInstant::now();
         Self {
-            epoch: Instant::now(),
+            epoch,
             anchor: None,
             last: None,
             blocked: false,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(target_os = "linux")]
             boot: BootGuard::default(),
+            #[cfg(windows)]
+            boot: BootGuard::relative(),
             #[cfg(windows)]
             awake_epoch: awake,
             #[cfg(windows)]
@@ -211,6 +216,16 @@ struct BootGuard {
 
 #[cfg(any(target_os = "linux", windows, test))]
 impl BootGuard {
+    // Windows samples are relative to two captured epochs, unlike the
+    // absolute Linux boot counter. Seed zero so the first sample is checked.
+    #[cfg(any(windows, test))]
+    fn relative() -> Self {
+        Self {
+            first: Some((Duration::ZERO, Duration::ZERO)),
+            last: Some((Duration::ZERO, Duration::ZERO)),
+        }
+    }
+
     fn observe(&mut self, boot: Duration, mono: Duration) -> Result<(), StoreError> {
         for (prior_boot, prior_mono) in [self.first, self.last].into_iter().flatten() {
             let boot_delta = boot
@@ -313,6 +328,27 @@ mod tests {
                 Err(StoreError::MaintenanceClock)
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn relative_clock_checks_first_sample_and_exact_tolerance() -> Result<(), StoreError> {
+        let mut pair = BootGuard::relative();
+        pair.observe(ms(3000), ms(1000))?;
+        assert!(matches!(
+            pair.observe(ms(3001), ms(1000)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        let mut suspended = BootGuard::relative();
+        assert!(matches!(
+            suspended.observe(ms(10000), ms(1000)),
+            Err(StoreError::MaintenanceClock)
+        ));
+        let mut reversed = BootGuard::relative();
+        assert!(matches!(
+            reversed.observe(ms(1000), ms(10000)),
+            Err(StoreError::MaintenanceClock)
+        ));
         Ok(())
     }
 

@@ -23,3 +23,6 @@ Validar /proc/uptime en Linux normal, contenedor y suspensión real; fuente ause
 Resolver dependencia Windows y lockfile antes de --locked; ejecutar test nativo de reloj y suspensión real, dos tests de fencing de eventos y concurrencia de supervisores. Revisar drenaje EOF/error/timeout; no certificar compatibilidad sin ejecución.
 
 Validar RunWriter y consumidores run-check-job/lab-expire-check-windows. La admisión durable sólo permite escritura local; ejecutar pruebas de integración de productores una vez reconciliadas las ramas #1/#2/#5.
+
+
+Incremento de primera muestra Windows y entrega incierta de RUN: ejecutar `cargo test --locked -p ai-daemon relative_clock_checks_first_sample_and_exact_tolerance`, `cargo test --locked -p ai-daemon handshake_tests` y `cargo test --locked -p ai-daemon --test supervised_maintenance`. Los tres tests nuevos son de regresión determinista; el fallo de pipe simulado no prueba una terminación física ni una carrera real de entrega. Verificar los casos sin RUN previamente existentes y la suspensión real en Windows.

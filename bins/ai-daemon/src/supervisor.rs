@@ -45,6 +45,16 @@ async fn expect_ack(reader: &mut tokio::process::ChildStdout, expected: &[u8]) -
     Ok(())
 }
 
+// Once an attempt to write RUN begins, cancellation or an I/O failure
+// cannot be used as evidence that the worker did not receive authorization.
+async fn send_run(
+    control: &mut (impl tokio::io::AsyncWrite + Unpin),
+    run_attempted: &mut bool,
+) -> io::Result<()> {
+    *run_attempted = true;
+    control.write_all(&[RUN]).await
+}
+
 async fn stop_and_reap(child: &mut Child) -> io::Result<()> {
     match timeout(DRAIN_LIMIT, child.wait()).await {
         Ok(Ok(_)) => return Ok(()),
@@ -144,6 +154,7 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     };
     // One deadline for both acknowledgements, storage acquisition and the run
     // byte. S only permits opening storage; R permits recovery and fixed work.
+    let mut run_attempted = false;
     let start = tokio::select! {
         biased;
         _ = signals.wait() => Err(io::Error::other("supervisor stopped before run")),
@@ -151,7 +162,7 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
             expect_ack(&mut output, WAITING).await?;
             control.write_all(&[START]).await?;
             expect_ack(&mut output, PREPARED).await?;
-            control.write_all(&[RUN]).await
+            send_run(&mut control, &mut run_attempted).await
         }) => {
             match result {
                 Ok(result) => result,
@@ -162,6 +173,12 @@ pub async fn supervise(dir: &Path, wait_window: bool) -> io::Result<()> {
     if let Err(error) = start {
         drop(control);
         stop_and_reap(&mut child).await?;
+        // Never recover on a pre-RUN failure: the worker was not authorized
+        // to mutate the queue. If RUN delivery is uncertain, reconcile only
+        // after confirmed reap and under the existing cooperative lease.
+        if run_attempted {
+            reconcile_reaped_worker(dir).await;
+        }
         return Err(error);
     }
     // This is the daemon's own fixed worker, not a generic subprocess logger.
@@ -418,4 +435,29 @@ pub async fn worker(dir: &Path, wait_window: bool) -> Result<(), Box<dyn std::er
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_attempt_is_recorded_even_when_pipe_write_fails() -> io::Result<()> {
+        let (mut writer, reader) = tokio::io::duplex(1);
+        drop(reader);
+        let mut attempted = false;
+        assert!(send_run(&mut writer, &mut attempted).await.is_err());
+        assert!(attempted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_attempt_delivers_only_the_fixed_authorization_byte() -> io::Result<()> {
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let mut attempted = false;
+        send_run(&mut writer, &mut attempted).await?;
+        assert!(attempted);
+        assert_eq!(reader.read_u8().await?, RUN);
+        Ok(())
+    }
 }
