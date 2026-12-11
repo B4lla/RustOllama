@@ -253,11 +253,13 @@ impl Process {
     /// Called within the host's Tokio runtime. Re-hash immediately before
     /// claiming; clock is sampled afterwards to avoid a stale launch permit.
     /// No PATH/API-key inheritance and no arbitrary argv or shell wrapper.
+    #[cfg(any(test, feature = "codex-legacy-lab"))]
     pub fn launch(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
         account: &AccountSnapshot, negotiated: &Negotiated,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {
         Self::launch_tree(pool, prepared, review, account, negotiated, auth_tree::Tree::default(), clock)
     }
+    #[cfg(any(test, feature = "codex-legacy-lab"))]
     fn launch_tree(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
         account: &AccountSnapshot, negotiated: &Negotiated, tree: auth_tree::Tree,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {
@@ -302,7 +304,7 @@ impl Process {
     /// before bootstrap/RPC. This is post-spawn attachment, not atomic
     /// creation in a cgroup; host must verify the trusted executable cannot
     /// fork/effect/escape before attachment. Never claim a sandbox here.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(test, feature = "codex-legacy-lab")))]
     pub fn launch_with_cgroup(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
         account: &AccountSnapshot, negotiated: &Negotiated, group: cgroup::Group,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {
@@ -310,7 +312,7 @@ impl Process {
     }
     /// Windows opt-in: anonymous kill-on-close Job Object, attached before
     /// any protocol I/O. Post-spawn assignment is not containment at exec.
-    #[cfg(windows)]
+    #[cfg(all(windows, any(test, feature = "codex-legacy-lab")))]
     pub fn launch_with_job(pool: &mut Pool, prepared: Prepared, review: LaunchReview,
         account: &AccountSnapshot, negotiated: &Negotiated, job: job::Group,
         clock: impl FnOnce() -> u64) -> Result<Self, Error> {

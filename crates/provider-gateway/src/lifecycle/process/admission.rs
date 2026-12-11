@@ -132,15 +132,30 @@ pub struct StartingProcess {
     reservation: Reservation,
 }
 pub struct ReadyProcess {
-    pub process: Process,
-    pub lease: Lease,
-    pub session: codex::Session,
-    pub generation: u64,
-    pub segment: Segment,
+    pub(super) process: Process,
+    pub(super) lease: Lease,
+    pub(super) session: codex::Session,
+    pub(super) generation: u64,
+    pub(super) segment: Segment,
+}
+impl ReadyProcess {
+    pub fn worker(&self) -> crate::lifecycle::WorkerId { self.process.worker() }
+    pub fn lease(&self) -> &Lease { &self.lease }
+    pub fn generation(&self) -> u64 { self.generation }
+    pub fn segment(&self) -> &Segment { &self.segment }
+    pub fn into_retirement(self) -> super::retirement::RetiringProcess {
+        super::retirement::RetiringProcess::new(self.process)
+    }
+    #[cfg(any(test, feature = "codex-legacy-lab"))]
+    pub fn into_lab_parts(self) -> (Process, Lease, codex::Session) {
+        (self.process, self.lease, self.session)
+    }
 }
 impl StartingProcess {
     pub fn worker(&self) -> crate::lifecycle::WorkerId { self.process.worker() }
-    pub fn into_retirement(self) -> Process { self.process }
+    pub fn into_retirement(self) -> super::retirement::RetiringProcess {
+        super::retirement::RetiringProcess::new(self.process)
+    }
 
     /// The journal and authority are checked on both sides of each startup
     /// read/write, before the lease becomes Ready. On failure retain this
@@ -161,6 +176,7 @@ impl StartingProcess {
     }
     /// Consume the starting owner only after the actual bootstrap lease
     /// and session match its exact physical connection and Pool worker.
+    #[cfg(any(test, feature = "codex-legacy-lab"))]
     pub fn ready(self, pool: &Pool, lease: Lease, session: codex::Session) -> Result<ReadyProcess, Failure> {
         match self.ready_owned(pool, lease, session) {
             Ok(ready) => Ok(ready),

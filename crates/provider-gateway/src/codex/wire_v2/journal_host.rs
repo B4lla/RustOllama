@@ -127,6 +127,51 @@ impl<'a, A: Authority, S: AnchorStore> JournalHost<'a, A, S> {
         }
     }
 
+    /// Supervise an exact active/retained worker without exposing the inner
+    /// journal or authority. A successful central revocation blocks this
+    /// host even when local publication or physical cleanup fails.
+    pub(crate) async fn revoke_owned(&mut self, pool: &mut crate::lifecycle::Pool,
+        process: &mut process::Process, review: &process::retirement::RevocationReview,
+        clock: impl FnMut() -> u64,
+    ) -> Result<process::retirement::RevocationReport, process::retirement::Failure>
+        where A: process::retirement::Host
+    {
+        let (segment, worker, generation) = match &self.state {
+            State::Active(run) => (&run.segment, run.lease.worker, run.generation),
+            State::Retained { retention, generation, .. } =>
+                (&retention.segment, retention.previous.worker, *generation),
+            State::Blocked => return Err(process::Error::State.into()),
+        };
+        if worker != process.worker() || &review.account != &segment.thread.binding().selection().account
+            || generation != review.generation {
+            return Err(process::Error::Review.into());
+        }
+        let report = process::retirement::revoke_and_stop(pool, std::slice::from_mut(process),
+            self.journal, self.store, review, self.authority, clock).await?;
+        self.state = State::Blocked;
+        Ok(report)
+    }
+
+    /// The principal calls this at its foreground supervisor tick, not in
+    /// an unsupervised detached task. Expiry never restarts a worker.
+    pub(crate) async fn sweep_owned(&mut self, pool: &mut crate::lifecycle::Pool,
+        process: &mut process::Process, clock: impl FnMut() -> u64,
+    ) -> Result<Vec<process::retirement::WorkerReport>, process::retirement::Failure>
+        where A: process::retirement::Host
+    {
+        let worker = process.worker();
+        // This owner is scoped to one physical handle. Do not silently
+        // drain a different Codex worker without its matching handle.
+        if pool.views().iter().any(|w| w.surface == crate::lifecycle::Surface::CodexAppServer
+            && w.worker != worker) {
+            return Err(process::Error::Review.into());
+        }
+        let reports = process::retirement::sweep(pool, std::slice::from_mut(process),
+            self.journal, self.store, self.authority, clock).await?;
+        if reports.iter().any(|report| report.worker == worker) { self.state = State::Blocked; }
+        Ok(reports)
+    }
+
     fn active(&self) -> Result<&Run, Error> {
         match &self.state { State::Active(run) => Ok(run), _ => Err(Error::Unsupported) }
     }

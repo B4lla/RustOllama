@@ -44,6 +44,38 @@ pub struct RevocationReport {
     pub workers: Vec<WorkerReport>,
 }
 
+/// Retirement-only capability. No access to Process, stdio or RPC.
+pub struct RetiringProcess { process: Option<Process>, worker: WorkerId }
+impl RetiringProcess {
+    pub(super) fn new(process: Process) -> Self {
+        let worker = process.worker();
+        Self { process: Some(process), worker }
+    }
+    pub fn worker(&self) -> WorkerId { self.worker }
+    pub fn finished(&self) -> bool { self.process.is_none() }
+    pub async fn stop(&mut self, pool: &mut Pool, mut clock: impl FnMut() -> u64,
+        review: impl FnOnce(&ExitScope, DirectExit, u64) -> Result<ExitReview, Error>,
+    ) -> Result<DirectExit, Failure> {
+        let process = self.process.as_mut().ok_or(Error::State)?;
+        let now = clock();
+        let stop = match stop_intent(pool, now, self.worker) {
+            Ok(stop) => stop,
+            Err(error) => {
+                let _ = process.emergency_stop(self.worker);
+                return Err(error);
+            }
+        };
+        let direct = process.stop_reviewed(pool, stop, clock, review).await?;
+        self.process.take();
+        Ok(direct)
+    }
+}
+impl Drop for RetiringProcess {
+    fn drop(&mut self) {
+        if let Some(process) = &mut self.process { let _ = process.emergency_stop(self.worker); }
+    }
+}
+
 /// No defaults: the caller must produce independent cleanup evidence and
 /// fresh fence evidence. An absent handle never becomes a synthetic exit.
 pub trait Host {

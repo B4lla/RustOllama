@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Explicit opt-in for direct physical laboratory routes, never production default.
+codex-legacy-lab = []
+
 [dependencies]
 ai-domain = { path = "../domain" }
 ai-tool-broker = { path = "../tool-broker" }

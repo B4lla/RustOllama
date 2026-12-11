@@ -151,6 +151,7 @@ impl<H: Host, C: FnMut() -> u64, S: AnchorStore> Guard<'_, H, C, S> {
 /// with kill_on_drop; a timeout, cancellation, crash or protocol mismatch
 /// leaves LoggingOut held. Only independently reviewed reconciliation may
 /// clear it. No raw handles escape or are reused by the inference Pool.
+#[cfg(any(test, feature = "codex-legacy-lab"))]
 pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
     decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
     clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {

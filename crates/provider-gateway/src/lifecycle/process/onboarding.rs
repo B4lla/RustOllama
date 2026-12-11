@@ -509,6 +509,7 @@ impl<H: Host, S: AnchorStore> Host for JournalAuthority<'_, H, S> {
     }
 }
 impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
+    #[cfg(any(test, feature = "codex-legacy-lab"))]
     pub fn launch(prepared: Prepared, journal: &'a mut Journal, store: &'a mut S,
         decoder: &wire_v2::Decoder, authority: &'a mut H, mut clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {

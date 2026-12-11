@@ -12,18 +12,21 @@ use crate::lifecycle::{AccessReview, Lease, Observation, Pool, State, WorkerId,
 use ai_domain::{EvidenceId, RunId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Process(ProcessError), Journal(JournalError), Dispatch(DispatchError), Wire(WireError), State }
+pub enum Error { Process(ProcessError), Journal(JournalError), Dispatch(DispatchError), Wire(WireError), Retirement(super::retirement::Failure), State }
 impl From<ProcessError> for Error { fn from(e: ProcessError) -> Self { Self::Process(e) } }
 impl From<JournalError> for Error { fn from(e: JournalError) -> Self { Self::Journal(e) } }
 impl From<DispatchError> for Error { fn from(e: DispatchError) -> Self { Self::Dispatch(e) } }
 impl From<WireError> for Error { fn from(e: WireError) -> Self { Self::Wire(e) } }
+impl From<super::retirement::Failure> for Error { fn from(e: super::retirement::Failure) -> Self { Self::Retirement(e) } }
 
 /// Failure keeps ownership of the exact child. It is not a new dispatch
 /// permit; the caller must retire/reconcile its existing durable hold.
 pub struct Rejected { pub error: Error, process: Process }
 impl Rejected {
     pub fn worker(&self) -> WorkerId { self.process.worker() }
-    pub fn into_retirement(self) -> Process { self.process }
+    pub fn into_retirement(self) -> super::retirement::RetiringProcess {
+        super::retirement::RetiringProcess::new(self.process)
+    }
 }
 
 pub struct ActiveRun<'a, A: Authority, S: AnchorStore> {
@@ -47,7 +50,9 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
     ) -> Result<Self, Rejected> {
         let ReadyProcess { mut process, lease, session, generation, segment } = ready;
         let result = (|| {
-            if process.worker() != lease.worker || process.connection.as_ref() != Some(session.connection())
+            if pool.views().iter().any(|w| w.surface == crate::lifecycle::Surface::CodexAppServer
+                && w.worker != process.worker())
+                || process.worker() != lease.worker || process.connection.as_ref() != Some(session.connection())
                 || process.closed || process.interrupted_io || session.phase() != codex::Phase::Ready
                 || session.thread() != &segment.thread {
                 return Err(Error::State);
@@ -241,6 +246,35 @@ impl<'a, A: Authority, S: AnchorStore> ActiveRun<'a, A, S> {
         self.negotiated = negotiated;
         self.transport = Some(transport);
         Ok(())
+    }
+
+    /// Route an independently confirmed account revocation through the
+    /// exact central authority and owned process, even on storage failure.
+    pub async fn revoke(&mut self, review: &super::retirement::RevocationReview,
+        clock: impl FnMut() -> u64,
+    ) -> Result<super::retirement::RevocationReport, Error>
+        where A: super::retirement::Host
+    {
+        let report = self.host.revoke_owned(self.pool, self.process.as_mut().ok_or(Error::State)?,
+            review, clock).await?;
+        self.transport.take();
+        if self.pool.worker(self.lease.worker).is_err() { self.process.take(); }
+        Ok(report)
+    }
+
+    /// Explicit foreground expiry/disconnection sweep. All other workers
+    /// require their own physical owners; this is not a background timer.
+    pub async fn sweep(&mut self, clock: impl FnMut() -> u64)
+        -> Result<Vec<super::retirement::WorkerReport>, Error>
+        where A: super::retirement::Host
+    {
+        let reports = self.host.sweep_owned(self.pool, self.process.as_mut().ok_or(Error::State)?,
+            clock).await?;
+        if reports.iter().any(|report| report.worker == self.lease.worker) {
+            self.transport.take();
+            if self.pool.worker(self.lease.worker).is_err() { self.process.take(); }
+        }
+        Ok(reports)
     }
 
     /// Signal and reap with independent physical exit evidence. On error
