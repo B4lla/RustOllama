@@ -381,3 +381,6 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 - [x] F17 consumo de límite de concurrencia en Scheduler (próximos claims, leases intactos); integración host/scheduler productivo y UI pendientes. Sin validación ejecutada.
 
 - [x] F17 integración de restricciones de permisos, terminal/Git y navegador sobre Policy/RemotePolicy y ejecución manual revisada. Pendiente persistencia no portable, autoridad #13 y consumo host/IPC/UI productivo, validación diferida.
+
+- [x] F17 persistencia no portable de restricciones con preview/apply owner y consumidor operacional daemon; schema staged, autoridad #13, host/UI pendientes.
+- [x] F17 CLI de reclamación informativa con selección explícita y bloqueo por refs incompletas; borrado físico sigue bloqueado por autoridad refs/leases/journal. Sin validación ejecutada.

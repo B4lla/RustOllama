@@ -25,3 +25,7 @@ Scheduler::set_parallel_limit recibe preferencia resuelta y techo autorizado, ca
 ## Configuración restrictiva de permisos, terminal, Git y navegador
 
 Policy::restrict intersecta reglas vigentes con restricciones de ámbito exacto: Deny se conserva incluso si Settings solicita Ask, no se crea grant ausente. Daemon operational_policy (feature credential-marketplace existente) adapta siete efectos; los habilitados exigen Ask, los deshabilitados Deny. GitMutation no autoriza push ni sustituye F08. RemotePolicy::narrow sólo reduce allowlist/budgets o desactiva; no habilita una política deshabilitada. execute_reviewed verifica scope, techo timeout/output y aprobación actual antes del spawn del binario confiable; no sandbox ni control de descendientes. No persistencia ni API IPC nuevas, falta integrar autoridad #13 y consumidores productivos; sin compilación/validación manual.
+
+## Persistencia no portable de restricciones
+
+owner_operational_settings staged: máscara de siete efectos (bit=Ask si autoridad base permite, unset=Deny), límites terminal y browser, revisión monotónica por UID/owner. Daemon lab-show/preview/apply-safety-settings con fingerprint exacto y transacción; no se activa schema ni crea grant. operational_policy::resolve comprueba owner de scope y lee límites actuales, intersecta Policy y presupuestos de RemotePolicy, unset restrictivo, schema ausente error. El host debe mantener fence y re-resolver antes de dispatch; sin autoridad #13 integrada, IPC/UI o ejecución real.

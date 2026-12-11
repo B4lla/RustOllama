@@ -8,3 +8,7 @@ Cinco pruebas escritas, no ejecutadas; simulan orphan tras crash, no operaciones
 ```sh
 cargo test --locked -p ai-model-store --test gc_marks --test storage
 ```
+
+## Consumidor offline de revisión de eliminación
+
+model-store-probe reclaim-preview proyecta inventario/uso y bloqueadores para manifest/orphan explícitos, incluido historial de tags, referencias incompletas y manifests retenidos. No acepta cobertura/epoch/pins declarados por operador: fuerza complete=false, ningún byte elegible, no escribe marcas ni borra. Permite distinguir bloqueo local de falta de autoridad. Sigue pendiente barrier refs/leases y journal autoritativo PR #1/#10; sin compilación/validación manual.

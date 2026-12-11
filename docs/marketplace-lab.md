@@ -134,3 +134,7 @@ connector_session::refresh y disconnect consumen custodia viva; rotación y revo
 ## Preferencias restrictivas de herramientas
 
 `ai_daemon::operational_policy::Settings` (feature credential-marketplace) aplica restricciones al Policy vigente y al RemotePolicy ya configurado; no concede permisos. Terminal `execute_reviewed` exige límites host, aprobación exacta y scope. `RemotePolicy::narrow` no amplía allowlist o presupuesto. Git local continúa sujeto al adapter real y política no-auto-push. Host debe re-resolver autoridad antes de cada efecto; sin UI, persistencia de settings ni transporte nuevo.
+
+## Restricciones persistentes y revisión de reclamación
+
+`lab-show-safety-settings DIR`, `lab-preview-safety-settings DIR REV MASK TERMINAL_MS TERMINAL_BYTES REDIRECTS WIRE_BYTES DECODED_BYTES` y `lab-apply-safety-settings` con fingerprint. Máscara write=1, execute=2, git=4, network=8, credential=16, delete=32, install=64; bit activo sólo permite Ask cuando autoridad vigente lo admite. Schema coordinado requerido. `model-store-probe reclaim-preview ROOT OWNER_HASH LIBRARY_HASH MAX_ITEMS manifest:SHA256 [orphan:SHA256...]` muestra bloqueos y bytes lógicos, siempre cobertura incompleta y sin autorización de eliminación. Ningún efecto destructivo.

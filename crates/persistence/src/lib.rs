@@ -15,6 +15,7 @@ pub mod portable_settings;
 pub mod maintenance_settings;
 pub mod library_settings;
 pub mod default_model;
+pub mod operational_settings;
 pub mod connector_vault_journal;
 pub mod marketplace_cache;
 mod replay_grants;

@@ -28,6 +28,7 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    if safety_settings_command(args).await? { return Ok(true); }
     if default_model_command(args).await? { return Ok(true); }
     if operational_command(args).await? { return Ok(true); }
     if profile_command(args).await? { return Ok(true); }
@@ -426,6 +427,41 @@ async fn default_model_command(args:&[OsString])->Result<bool,Box<dyn std::error
             println!("snapshot={:?}",db.default_model(uid,&scope).await.map_err(|_|rejected())?);
         }
         println!("installed_verified=false runtime_activated=false fallback_authorized=false");
+        Ok::<(),io::Error>(())
+    }.await;
+    db.close().await;result?;Ok(true)
+}
+
+async fn safety_settings_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    use ai_persistence::operational_settings as s;
+    let [cmd,dir,rest @ ..]=args else{return Ok(false);};
+    let Some(command)=cmd.to_str() else{return Ok(false);};
+    if !matches!(command,"lab-show-safety-settings"|"lab-preview-safety-settings"|"lab-apply-safety-settings"){return Ok(false);}
+    let request=match (command,rest){
+        ("lab-show-safety-settings",[])=>None,
+        ("lab-preview-safety-settings",[rev,mask,ms,bytes,redirects,wire,decoded])|
+        ("lab-apply-safety-settings",[rev,mask,ms,bytes,redirects,wire,decoded,_])=>
+            Some((revision(rev)?,s::Settings{ask_mask:number(mask)?,terminal_ms:number(ms)?,terminal_bytes:number(bytes)?,
+                browser_redirects:number(redirects)?,browser_wire:number(wire)?,browser_decoded:number(decoded)?},
+                rest.get(7).map(fingerprint).transpose()?)),
+        _=>return Err(rejected().into()),
+    };
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;let uid=ai_ipc::linux::local_uid()?;
+    let mut db=Instance::open(&dir).await?;
+    let result=async{
+        if let Some((rev,p,confirmed))=request{
+            let review=db.preview_operational_settings(uid,rev,p).await.map_err(|_|rejected())?;
+            if let Some(h)=confirmed{
+                let s=db.apply_operational_settings(uid,review,h,true).await.map_err(|_|rejected())?;
+                println!("saved=true snapshot={s:?}");
+            }else{
+                println!("fingerprint={} previous={:?} requested={:?}",hex(review.fingerprint()),review.previous(),review.requested());
+            }
+        }else{
+            println!("snapshot={:?}",db.operational_settings(uid).await.map_err(|_|rejected())?);
+        }
+        println!("mask_bits=write:1,execute:2,local_git:4,network:8,credential:16,delete:32,install:64; set=ask_if_authorized,unset=deny");
+        println!("grants_created=false runtime_activated=false");
         Ok::<(),io::Error>(())
     }.await;
     db.close().await;result?;Ok(true)

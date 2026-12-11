@@ -142,3 +142,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: preferencia no portable de modelo exacto por scope con revisión/clear-herencia, daemon offline y schema staged; no selección activa. Scheduler admite cambio por host del límite de claims sin cancelar jobs ocupados.
 
 - F17: adaptador daemon de restricciones deny/ask sobre autoridad existente, límites terminal antes de spawn y reducción de allowlist/budgets browser; no nuevos grants, push, sandbox ni IPC.
+
+- F17: persistencia staged de restricciones owner con revisión y límites terminal/browser, consumidor daemon de política; CLI reclamación informativa con bloqueadores, sin cobertura autoritativa ni unlink.
