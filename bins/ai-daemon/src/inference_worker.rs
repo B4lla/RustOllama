@@ -9,6 +9,7 @@ use ai_agent_core::delegation::{
     Completion, ResultRecord, State,
     orchestration::{
         Artifact, ArtifactKind, Backend, Coordinator, Digest, Dispatch, Location, Release, Report,
+        recovery::CapturedIntent,
     },
 };
 use ai_domain::EvidenceId;
@@ -190,7 +191,9 @@ pub fn start(
         .map_err(HostError::Journal)?;
     coordinator.advance(elapsed_ms(parent_start)?)?;
     coordinator.checkpoint_dispatch(&r.scope, &r.parent, dispatch)?;
-    spawn(files, dispatch, parent_start, prompt, deadline, budget)
+    let running = spawn(files, dispatch, parent_start, prompt, deadline, budget)?;
+    running.record_launch(catalog, &intent)?;
+    Ok(running)
 }
 
 fn spawn(
@@ -227,6 +230,13 @@ fn spawn(
 }
 
 impl Running {
+    fn record_launch(&self, catalog: &Path, intent: &CapturedIntent) -> Result<(), Error> {
+        let pid = self.child.id().ok_or(Error::Identity)?;
+        agent_catalog::record_local_launch(catalog, &self.dispatch.reservation.scope, intent, pid)
+            .map_err(HostError::Journal)?;
+        Ok(())
+    }
+
     pub async fn finish(
         mut self,
         coordinator: &mut Coordinator,

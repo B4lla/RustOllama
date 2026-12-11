@@ -101,6 +101,7 @@ pub fn start(
         .map_err(WorkerError::Host)?;
     gateway.checkpoint_dispatch(elapsed(parent_start)?, live, dispatch)?;
     let running = spawn(files, dispatch, parent_start, prompt, deadline, budget)?;
+    running.record_launch(catalog, &intent)?;
     Ok(GatewayRun {
         running,
         handle: handle.clone(),

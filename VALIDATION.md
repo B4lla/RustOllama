@@ -1,6 +1,10 @@
 # Validación — 0.0.51 / F01 ventanas persistentes
 
 
+## PR-12 — Recuperación de plaza GGUF tras caída del supervisor
+
+Linux, Rust 1.85.1: 51 pruebas de núcleo, 26 del daemon y cuatro pruebas opt-in con llama.cpp y GGUF sintético. Formato de los archivos Rust modificados, Clippy estricto y build del daemon correctos. La nueva prueba mata al supervisor con el bridge vivo, comprueba el rechazo mientras está activo, recupera la plaza para otro run tras verificar ambas salidas y vuelve a generar sin relanzar el intento anterior ni publicar historial para él. Se rechazaron una identidad de arranque ajena y una huella alterada. [Reproducción y límites](docs/adr/f15-local-worker-crash-recovery.md). No se valida reinicio del host, Windows, remoto ni integración de producto.
+
 ## PR-12 — Núcleo de delegación local reconciliado
 
 Candidato de 1ddef60 sobre develop b9d5e52, que incluye el pool de PR-10 y Skills de PR-07. Se resolvieron los conflictos de CLI y se conservaron los contratos de catálogo y arranque del worker local junto con los comandos de mantenimiento. Cargo resolvió el lockfile a partir de develop. El formato mecánico de la base acompaña al gate de CI.

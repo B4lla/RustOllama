@@ -23,6 +23,9 @@ use std::{
     path::{Component, Path},
 };
 
+mod process;
+use process::{Observation, ProcessPair};
+
 const DATA: &str = "agent-catalog.v1.json";
 const INTENTS: &str = "dispatch-intents.v1.json";
 const INTENT_VERSION: u16 = 1;
@@ -351,6 +354,15 @@ struct IntentFile {
     entries: Vec<DispatchIntent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed: Vec<RunHistory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    launches: Vec<LocalLaunch>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalLaunch {
+    intent: DispatchIntent,
+    process: ProcessPair,
 }
 
 fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile>, Error> {
@@ -361,6 +373,7 @@ fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile
     if store.version != INTENT_VERSION
         || store.entries.len() > MAX_INTENTS
         || store.closed.len() > store.entries.len()
+        || store.launches.len() > store.entries.len()
     {
         return Err(Error::Invalid);
     }
@@ -384,7 +397,52 @@ fn read_intents(dir: &Path, uid: u32, scope: &Scope) -> Result<Option<IntentFile
             return Err(Error::IntentConflict);
         }
     }
+    let mut launch_keys = BTreeSet::new();
+    for launch in &store.launches {
+        if !launch.process.valid()
+            || !launch_keys.insert((launch.intent.run_key(), launch.intent.task()))
+            || !store.entries.contains(&launch.intent)
+        {
+            return Err(Error::IntentConflict);
+        }
+    }
     Ok(Some(store))
+}
+
+fn local_launch<'a>(store: &'a IntentFile, intent: &DispatchIntent) -> Option<&'a ProcessPair> {
+    store
+        .launches
+        .iter()
+        .find(|row| row.intent == *intent)
+        .map(|row| &row.process)
+}
+
+/// Store the exact direct child before the inference adapter can send any
+/// prompt. A caller never receives a handle if process identity or fsync fails.
+pub(crate) fn record_local_launch(
+    dir: &Path,
+    scope: &Scope,
+    captured: &CapturedIntent,
+    child_id: u32,
+) -> Result<(), Error> {
+    let intent = captured.intent();
+    intent.validate_for(scope)?;
+    let uid = kernel_uid();
+    let _lease = lock(dir, uid)?;
+    load(dir, uid, scope)?;
+    let history = read_history(dir, uid, scope)?;
+    let mut store = read_intents(dir, uid, scope)?.ok_or(Error::IntentConflict)?;
+    if !store.entries.contains(intent)
+        || settled(&store, &history, intent)?
+        || local_launch(&store, intent).is_some()
+    {
+        return Err(Error::IntentConflict);
+    }
+    store.launches.push(LocalLaunch {
+        intent: intent.clone(),
+        process: ProcessPair::capture(child_id)?,
+    });
+    write_intents(dir, uid, &store, false)
 }
 
 /// Persist before contacting a worker. On any error, do not launch. No
@@ -409,6 +467,7 @@ pub fn record_dispatch_intent(
         version: INTENT_VERSION,
         entries: Vec::new(),
         closed: Vec::new(),
+        launches: Vec::new(),
     });
     if store
         .entries
@@ -423,7 +482,14 @@ pub fn record_dispatch_intent(
     for old in &store.entries {
         let closed = settled(&store, &history, old)?;
         if old.node() == intent.node() && !closed {
-            return Err(Error::IntentConflict);
+            // Recover only local physical capacity, for a different run.
+            // Lost tasks remain unresolved and their outputs are never reused.
+            if old.run_key() == intent.run_key()
+                || local_launch(&store, old).map(ProcessPair::observe)
+                    != Some(Observation::ExitedWithoutResult)
+            {
+                return Err(Error::IntentConflict);
+            }
         }
     }
     if store.entries.len() >= MAX_INTENTS {
@@ -526,7 +592,15 @@ fn settled(
 struct RecoveryView {
     unresolved: Vec<DispatchIntent>,
     terminal_intents: usize,
+    local_processes: Vec<LocalObservation>,
     replay_allowed: bool,
+}
+
+#[derive(Serialize)]
+struct LocalObservation {
+    run_key: [u8; 32],
+    task: String,
+    state: Observation,
 }
 
 fn terminal_record<'a>(
@@ -544,6 +618,7 @@ fn recovery_view(dir: &Path, uid: u32, scope: &Scope) -> Result<RecoveryView, Er
     let mut view = RecoveryView {
         unresolved: Vec::new(),
         terminal_intents: 0,
+        local_processes: Vec::new(),
         replay_allowed: false,
     };
     let history = read_history(dir, uid, scope)?;
@@ -552,6 +627,13 @@ fn recovery_view(dir: &Path, uid: u32, scope: &Scope) -> Result<RecoveryView, Er
             if settled(&store, &history, intent)? {
                 view.terminal_intents += 1;
             } else {
+                if let Some(process) = local_launch(&store, intent) {
+                    view.local_processes.push(LocalObservation {
+                        run_key: intent.run_key(),
+                        task: intent.task().into(),
+                        state: process.observe(),
+                    });
+                }
                 view.unresolved.push(intent.clone());
             }
         }

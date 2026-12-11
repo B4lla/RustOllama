@@ -1737,3 +1737,198 @@ async fn real_gateway_gguf_chains_two_reviewed_tasks_on_one_node() -> TestResult
     assert_eq!(recovery(dir.path())?["terminal_intents"], 2);
     Ok(())
 }
+
+type CrashGgufFixture = (ai_daemon::inference_worker::Files, [u8; 32], [u8; 32]);
+
+fn crash_gguf_files() -> Result<CrashGgufFixture, Box<dyn Error>> {
+    use ai_daemon::inference_worker::Files;
+    use sha2::{Digest, Sha256};
+    let fixture_path = |key| -> io::Result<std::path::PathBuf> {
+        std::env::var_os(key)
+            .map(Into::into)
+            .ok_or_else(|| io::Error::other("missing fixture path"))
+    };
+    let exe = fixture_path("RUSTOLLAMA_F15_LLAMA_BRIDGE")?;
+    let model = fixture_path("RUSTOLLAMA_F15_GGUF")?;
+    let exe_hash = Sha256::digest(fs::read(&exe)?).into();
+    let model_hash = Sha256::digest(fs::read(&model)?).into();
+    let files = Files::verify(&exe, exe_hash, &model, model_hash).map_err(core_error)?;
+    Ok((files, exe_hash, model_hash))
+}
+
+#[tokio::test]
+async fn crash_before_prompt_gguf_supervisor_fixture() -> TestResult {
+    use ai_daemon::inference_worker::gateway as worker;
+    use sha2::{Digest, Sha256};
+    let Some(dir) = std::env::var_os("RUSTOLLAMA_F15_TEST_GGUF_CRASH_DIR") else {
+        return Ok(());
+    };
+    let (files, runtime, model) = crash_gguf_files()?;
+    let (mut gateway, live, handle, dispatch) =
+        gateway_launch(51, runtime, model, Sha256::digest(b"hello").into())?;
+    let _worker = worker::start(
+        &mut gateway,
+        &live,
+        &handle,
+        &dispatch,
+        Path::new(&dir),
+        &files,
+        std::time::Instant::now() - std::time::Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    println!("F15::launch persisted");
+    io::stdout().flush()?;
+    // The pinned bridge waits for a prompt. Stop on EOF if the test parent
+    // fails before sending SIGKILL, so a failed assertion won't leak it.
+    let mut buffer = String::new();
+    io::stdin().read_line(&mut buffer)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Linux libllama bridge and synthetic GGUF; see F15 ADR"]
+async fn real_gguf_crash_recovers_capacity_without_replaying_or_publishing() -> TestResult {
+    use ai_daemon::{agent_catalog::Error as JournalError, inference_worker::gateway as worker};
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::unix::process::ExitStatusExt,
+        time::{Duration, Instant},
+    };
+
+    let tmp = directory()?;
+    let dir = tmp.path();
+    good(result(dir, "init", "owner", &[], None)?)?;
+    let mut supervisor = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "crash_before_prompt_gguf_supervisor_fixture",
+            "--nocapture",
+        ])
+        .env("RUSTOLLAMA_F15_TEST_GGUF_CRASH_DIR", dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = supervisor
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("stdout"))?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while reader.read_line(&mut line).await? > 0 {
+            if line.trim() == "F15::launch persisted" {
+                return Ok::<_, io::Error>(());
+            }
+            line.clear();
+        }
+        Err(io::Error::other("supervisor exited before checkpoint"))
+    })
+    .await??;
+    // Keep supervisor stdin open through kill (EOF also shuts it down).
+    let supervisor_input = supervisor.stdin.take();
+    assert_eq!(
+        recovery(dir)?["local_processes"][0]["state"],
+        "supervisor_present"
+    );
+    let journal = dir.join("dispatch-intents.v1.json");
+    let clean = fs::read(&journal)?;
+    let raw: Value = serde_json::from_slice(&clean)?;
+    let pid = raw["launches"][0]["process"]["worker"]["pid"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("worker identity missing"))?;
+    assert_eq!(
+        fs::read_link(format!("/proc/{pid}/exe"))?,
+        Path::new(
+            &std::env::var_os("RUSTOLLAMA_F15_LLAMA_BRIDGE")
+                .ok_or_else(|| io::Error::other("missing bridge"))?
+        )
+    );
+    let (files, runtime, model) = crash_gguf_files()?;
+    let snapshot = Sha256::digest(b"hello").into();
+    let (mut next, live, handle, dispatch) = gateway_launch(52, runtime, model, snapshot)?;
+    let next_capture = next
+        .checkpoint_dispatch(2, &live, &dispatch)
+        .map_err(core_error)?;
+    let scope = &dispatch.reservation.scope;
+    assert!(matches!(
+        ai_daemon::agent_catalog::record_dispatch_intent(dir, scope, &next_capture),
+        Err(JournalError::IntentConflict)
+    ));
+
+    supervisor.kill().await?;
+    assert_eq!(supervisor.wait().await?.signal(), Some(9));
+    drop(supervisor_input);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let view = recovery(dir)?;
+            if view["local_processes"][0]["state"] == "exited_without_result" {
+                assert_eq!(view["terminal_intents"], 0);
+                assert_eq!(view["replay_allowed"], false);
+                assert_eq!(view["unresolved"].as_array().map(Vec::len), Some(1));
+                return Ok::<_, Box<dyn Error>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+
+    let mut wrong_boot = raw.clone();
+    wrong_boot["launches"][0]["process"]["kernel"]["boot"] =
+        serde_json::json!("00000000-0000-0000-0000-000000000000");
+    fs::write(&journal, serde_json::to_vec(&wrong_boot)?)?;
+    assert_eq!(recovery(dir)?["local_processes"][0]["state"], "unverified");
+    assert!(matches!(
+        ai_daemon::agent_catalog::record_dispatch_intent(dir, scope, &next_capture),
+        Err(JournalError::IntentConflict)
+    ));
+    let mut wrong_intent = raw;
+    wrong_intent["launches"][0]["intent"]["fingerprint"][0] = serde_json::json!(
+        u8::try_from(
+            wrong_intent["launches"][0]["intent"]["fingerprint"][0]
+                .as_u64()
+                .ok_or_else(|| io::Error::other("missing fingerprint"))?
+        )? ^ 1
+    );
+    fs::write(&journal, serde_json::to_vec(&wrong_intent)?)?;
+    assert!(
+        !result(dir, "recovery", "owner", &[], None)?
+            .status
+            .success()
+    );
+    fs::write(&journal, clean)?;
+
+    let (mut old, old_live, _, old_dispatch) = gateway_launch(51, runtime, model, snapshot)?;
+    let replay = old
+        .checkpoint_dispatch(2, &old_live, &old_dispatch)
+        .map_err(core_error)?;
+    assert!(matches!(
+        ai_daemon::agent_catalog::record_dispatch_intent(dir, scope, &replay),
+        Err(JournalError::IntentConflict)
+    ));
+    let running = worker::start(
+        &mut next,
+        &live,
+        &handle,
+        &dispatch,
+        dir,
+        &files,
+        Instant::now() - Duration::from_millis(5),
+        "hello".into(),
+    )
+    .map_err(core_error)?;
+    assert!(matches!(
+        running
+            .finish(&mut next, &live, std::future::pending())
+            .await
+            .map_err(core_error)?,
+        worker::Outcome::AwaitingReview(_)
+    ));
+    assert_eq!(
+        serde_json::from_str::<Value>(&good(result(dir, "history", "owner", &[], None)?)?)?["runs"],
+        serde_json::json!([])
+    );
+    Ok(())
+}
