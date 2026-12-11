@@ -143,6 +143,30 @@ impl Configuration {
         })
     }
 
+    /// Explicit alternative for application-only backup rollback. It is
+    /// valid only when Credential Manager and installation identity are
+    /// excluded from all application backups and restores, and F01 has
+    /// authenticated the Windows principal and canonical writer lease.
+    /// Full OS/profile rollback is NOT covered. No automatic fallback.
+    #[cfg(all(windows, feature = "windows-credential-store"))]
+    pub fn windows_application_backup_anchor(
+        pool: SqlitePool,
+        owner: OwnerId,
+        installation: Hash,
+        lease: Lease,
+        independent_backup_boundary_confirmed: bool,
+    ) -> Result<Self, Error> {
+        if !independent_backup_boundary_confirmed {
+            return Err(Error::Invalid);
+        }
+        let witness = crate::credential_vault::windows_store::WindowsApplicationAnchor::new(
+            owner.clone(),
+            installation,
+        )
+        .map_err(|_| Error::Anchor)?;
+        Self::new(pool, owner, installation, Arc::new(witness), lease)
+    }
+
     fn keys(&self) -> Result<(anchor::Key, anchor::Key), Error> {
         let authority = anchor::Key::new(
             self.installation,

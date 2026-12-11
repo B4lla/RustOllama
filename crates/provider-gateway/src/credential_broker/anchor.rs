@@ -123,11 +123,8 @@ impl Binding {
         let next_revision = revision.checked_add(1).ok_or(Error::Invalid)?;
         self.verify(revision, previous)?;
         let stamp = self.stamp(next_revision, next);
-        self.store.compare_exchange(
-            &self.key,
-            Some(self.stamp(revision, previous)),
-            stamp,
-        )?;
+        self.store
+            .compare_exchange(&self.key, Some(self.stamp(revision, previous)), stamp)?;
         if self.store.read(&self.key)? != Some(stamp) {
             return Err(Error::Mismatch);
         }
