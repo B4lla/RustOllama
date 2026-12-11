@@ -28,6 +28,7 @@ fn value(k: SettingKey, raw: &OsString) -> Result<Setting, StoreError> {
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    if profile_command(args).await? { return Ok(true); }
     if portable_command(args).await? { return Ok(true); }
     let [cmd, dir, kind, id, raw_key, rest @ ..] = args else { return Ok(false); };
     let Some(command) = cmd.to_str() else { return Ok(false); };
@@ -107,7 +108,11 @@ fn field(raw:&OsString)->io::Result<Field>{
     })
 }
 fn show_preview(p:&portable::Preview){
-    println!("fingerprint={} blocked={:?}",hex(p.fingerprint()),p.blocked());
+    println!("fingerprint={}",hex(p.fingerprint()));
+    show_preview_details(p);
+}
+fn show_preview_details(p:&portable::Preview){
+    println!("blocked={:?}",p.blocked());
     for d in p.diffs(){println!("change={d:?}");}
     for d in p.advanced_diffs(){println!("change={d:?}");}
     println!("projected={:?}",p.projected());
@@ -118,10 +123,10 @@ fn show_preview(p:&portable::Preview){
 async fn portable_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
     let [cmd,dir,kind,id,rest @ ..]=args else{return Ok(false);};
     let Some(command)=cmd.to_str() else{return Ok(false);};
-    if !matches!(command,"lab-export-settings"|"lab-preview-settings"|"lab-apply-settings"|"lab-preview-reset-settings"|"lab-apply-reset-settings"){return Ok(false);}
+    if !matches!(command,"lab-show-effective-settings"|"lab-export-settings"|"lab-preview-settings"|"lab-apply-settings"|"lab-preview-reset-settings"|"lab-apply-reset-settings"){return Ok(false);}
     let scope=scope(kind,id)?;
     let (confirmation,fields,raw)=match (command,rest){
-        ("lab-export-settings",[]) => (None,Vec::new(),None),
+        ("lab-export-settings"|"lab-show-effective-settings",[]) => (None,Vec::new(),None),
         ("lab-preview-settings",[]) => (None,Vec::new(),Some(read_profile()?)),
         ("lab-apply-settings",[hash]) => (Some(fingerprint(hash)?),Vec::new(),Some(read_profile()?)),
         ("lab-preview-reset-settings",fields) if (1..=29).contains(&fields.len()) =>
@@ -135,6 +140,11 @@ async fn portable_command(args:&[OsString])->Result<bool,Box<dyn std::error::Err
     let mut db=Instance::open(&dir).await?;
     let result=async{
         match command{
+            "lab-show-effective-settings"=>{
+                let effective=db.effective_settings(uid,&scope).await.map_err(|_|rejected())?;
+                println!("advanced_schema={} profile={:?}",effective.advanced_schema,effective.profile);
+                for (field,source) in effective.sources {println!("field={field:?} source={source:?}");}
+            },
             "lab-export-settings"=>{
                 let bytes=db.export_portable_settings(uid,&scope).await.map_err(|_|rejected())?;
                 io::stdout().lock().write_all(&bytes)?;
@@ -158,6 +168,123 @@ async fn portable_command(args:&[OsString])->Result<bool,Box<dyn std::error::Err
                 }
             },
             _=>return Err(rejected()),
+        }
+        Ok::<(),io::Error>(())
+    }.await;
+    db.close().await;result?;Ok(true)
+}
+
+enum ProfileAction {
+    List,
+    Show { id: String },
+    Save { id: String, revision: u64, name: String, profile: portable::Profile, confirmation: Option<[u8;32]> },
+    Delete { id: String, revision: u64, confirmation: Option<[u8;32]> },
+    Apply { id: String, revision: u64, scope: PreferenceScope, confirmation: Option<[u8;32]> },
+}
+fn profile_id(raw:&OsString)->io::Result<String>{
+    let s=raw.to_str().ok_or_else(rejected)?;
+    if s.is_empty()||s.len()>64||!s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')){return Err(rejected());}
+    Ok(s.to_owned())
+}
+fn profile_name(raw:&OsString)->io::Result<String>{
+    let s=raw.to_str().ok_or_else(rejected)?;
+    if s.is_empty()||s.len()>128||s!=s.trim()||s.chars().any(char::is_control){return Err(rejected());}
+    Ok(s.to_owned())
+}
+fn revision(raw:&OsString)->io::Result<u64>{
+    let s=raw.to_str().ok_or_else(rejected)?;
+    let value=s.parse::<u64>().map_err(|_|rejected())?;
+    if value>i64::MAX as u64||s!=value.to_string(){return Err(rejected());}
+    Ok(value)
+}
+impl ProfileAction {
+    fn parse(command:&str,args:&[OsString])->io::Result<Self>{
+        match(command,args){
+            ("lab-list-settings-profiles",[])=>Ok(Self::List),
+            ("lab-show-settings-profile",[id])=>Ok(Self::Show{id:profile_id(id)?}),
+            ("lab-preview-save-settings-profile",[id,rev,name])|
+            ("lab-save-settings-profile",[id,rev,name,_])=>{
+                let id=profile_id(id)?;let revision=revision(rev)?;let name=profile_name(name)?;
+                let confirmation=args.get(3).map(fingerprint).transpose()?;
+                let profile=portable::Profile::parse(&read_profile()?).map_err(|_|rejected())?;
+                Ok(Self::Save{id,revision,name,profile,confirmation})
+            },
+            ("lab-preview-delete-settings-profile",[id,rev])|
+            ("lab-delete-settings-profile",[id,rev,_])=>{
+                let revision=revision(rev)?;if revision==0{return Err(rejected());}
+                Ok(Self::Delete{id:profile_id(id)?,revision,confirmation:args.get(2).map(fingerprint).transpose()?})
+            },
+            ("lab-preview-apply-settings-profile",[id,rev,kind,target])|
+            ("lab-apply-settings-profile",[id,rev,kind,target,_])=>{
+                let revision=revision(rev)?;if revision==0{return Err(rejected());}
+                Ok(Self::Apply{id:profile_id(id)?,revision,scope:scope(kind,target).map_err(|_|rejected())?,
+                    confirmation:args.get(4).map(fingerprint).transpose()?})
+            },
+            _=>Err(rejected()),
+        }
+    }
+}
+fn show_profile(r:&portable::named_profiles::Record){
+    // Debug formatting escapes control characters. No arbitrary imported
+    // JSON, filesystem path, credential or account data is echoed.
+    println!("id={} name={:?} revision={} digest={}",r.id,r.name,r.revision,hex(r.digest));
+    println!("profile={:?}",r.profile);
+}
+async fn profile_command(args:&[OsString])->Result<bool,Box<dyn std::error::Error>>{
+    let [cmd,dir,rest @ ..]=args else{return Ok(false);};
+    let Some(command)=cmd.to_str() else{return Ok(false);};
+    if !matches!(command,"lab-list-settings-profiles"|"lab-show-settings-profile"|
+        "lab-preview-save-settings-profile"|"lab-save-settings-profile"|
+        "lab-preview-delete-settings-profile"|"lab-delete-settings-profile"|
+        "lab-preview-apply-settings-profile"|"lab-apply-settings-profile"){return Ok(false);}
+    let action=ProfileAction::parse(command,rest)?;
+    let dir=ai_ipc::linux::checked_directory(Path::new(dir))?;
+    let uid=ai_ipc::linux::local_uid()?;
+    let mut db=Instance::open(&dir).await?;
+    let result=async{
+        match action{
+            ProfileAction::List=>{
+                for row in db.list_settings_profiles(uid).await.map_err(|_|rejected())?{
+                    println!("id={} name={:?} revision={} digest={}",row.id,row.name,row.revision,hex(row.digest));
+                }
+            },
+            ProfileAction::Show{id}=>{
+                let row=db.settings_profile(uid,&id).await.map_err(|_|rejected())?.ok_or_else(rejected)?;
+                show_profile(&row);
+            },
+            ProfileAction::Save{id,revision,name,profile,confirmation}=>{
+                let plan=db.preview_save_settings_profile(uid,&id,revision,&name,profile).await.map_err(|_|rejected())?;
+                if let Some(h)=confirmation{
+                    let row=db.apply_settings_profile_change(uid,plan,h,true).await.map_err(|_|rejected())?.ok_or_else(rejected)?;
+                    println!("saved=true applied_to_scope=false");show_profile(&row);
+                }else{
+                    println!("fingerprint={} operation={:?}",hex(plan.fingerprint()),plan.operation());
+                    if let Some(prior)=plan.previous(){println!("previous:");show_profile(prior);}
+                    if let Some(next)=plan.next(){println!("requested:");show_profile(next);}
+                }
+            },
+            ProfileAction::Delete{id,revision,confirmation}=>{
+                let plan=db.preview_delete_settings_profile(uid,&id,revision).await.map_err(|_|rejected())?;
+                if let Some(h)=confirmation{
+                    if db.apply_settings_profile_change(uid,plan,h,true).await.map_err(|_|rejected())?.is_some(){return Err(rejected());}
+                    println!("retired=true active_settings_unchanged=true");
+                }else{
+                    println!("fingerprint={} operation={:?}",hex(plan.fingerprint()),plan.operation());
+                    if let Some(prior)=plan.previous(){show_profile(prior);}
+                }
+            },
+            ProfileAction::Apply{id,revision,scope,confirmation}=>{
+                let plan=db.preview_named_settings_application(uid,&id,revision,&scope).await.map_err(|_|rejected())?;
+                if let Some(h)=confirmation{
+                    let a=db.apply_named_settings_profile(uid,&scope,plan,h,true).await.map_err(|_|rejected())?;
+                    println!("changed={} fingerprint={}",a.changed,hex(a.fingerprint));
+                }else{
+                    // Only the profile application fingerprint authorizes
+                    // the outer operation; never print the nested import hash.
+                    println!("fingerprint={}",hex(plan.fingerprint()));
+                    show_profile(plan.record());show_preview_details(plan.preview());
+                }
+            },
         }
         Ok::<(),io::Error>(())
     }.await;

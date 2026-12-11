@@ -80,3 +80,7 @@ Caché reconstruible SQLite, restore offline sin prolongar TTL y favoritos/tags 
 ## Flujo integrado de preferencias portables (daemon offline Linux)
 
 Los comandos `lab-export-settings`, `lab-preview-settings`, `lab-apply-settings`, `lab-preview-reset-settings` y `lab-apply-reset-settings` reutilizan Instance y UID real, sin nuevo servicio ni rutas de entrada arbitrarias. Importar JSON por stdin (16 KiB máximo), revisar diff y fingerprint; aplicar con mismo JSON y fingerprint mostrado. Reset selectivo hereda o deja unset, no borra datos ni credenciales. Schema avanzado pendiente, rechazo atómico si falta. Ver evidencia f17-profiles-reset y pruebas de proceso del daemon. No UI/IPC ni Windows activo.
+
+## Perfiles nombrados desde el daemon
+
+`lab-list-settings-profiles` y `lab-show-settings-profile` consultan perfiles por UID OS. `lab-preview-save-settings-profile` / `lab-save-settings-profile` reciben JSON portable por stdin, revisión 0 crea; revisión actual actualiza. `lab-preview-delete-settings-profile` / `lab-delete-settings-profile` retiran el ID sin cambiar preferencias activas. `lab-preview-apply-settings-profile` / `lab-apply-settings-profile` aplican un perfil a un scope concreto con fingerprint de la operación exterior. `lab-show-effective-settings` presenta valores efectivos y ámbito de origen, incluso si no hay preferencias guardadas. Los perfiles requieren la migración coordinada y fallan cerrados sin ella. Sin activación runtime/IPC/UI ni Windows.

@@ -19,3 +19,7 @@ Seis pruebas escritas, no ejecutadas; marketplace Registry sigue pendiente. F17 
 ## Integración offline Linux
 
 Cinco comandos del daemon enlazan export/import y reset selectivo con la autoridad local existente (checked_directory, UID OS, Instance lease). Entrada de import stdin acotada 16 KiB y parseada antes de abrir DB. Preview muestra diff tipado/fingerprint; apply recomputa review bajo lease y exige fingerprint exacto, sin exponer texto inválido ni secretos. Export JSON stdout. Reset campos allowlist; no reset de jobs/datos/permisos. Dos pruebas de procesos escritas, no ejecutadas; configuración básica no requiere schema staged. Avanzadas, perfiles nombrados, Windows, UI y runtime siguen abiertos. No se declaran objetivos de producto cerrados.
+
+## Integración de perfiles nombrados
+
+Ocho comandos offline Linux conectan listado, lectura, creación/actualización, retirada y aplicación selectiva de perfiles con las transacciones existentes. UID del SO, checked_directory, Instance lease, JSON portable acotado y fingerprint externo específico de operación. Los previews recomputan revisión actual y no imprimen el hash interno de import al aplicar perfil. Guardar o retirar un perfil no cambia settings activos. La lectura efectiva por ámbito muestra procedencia e indicador de schema avanzado; funciona también si no hay overrides. Los perfiles nombrados siguen indisponibles hasta migración coordinada PR #1; no se instala schema en runtime. Sin UI/Windows ni validación ejecutada en este incremento, por petición de sólo desarrollo.

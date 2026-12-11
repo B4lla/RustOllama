@@ -112,3 +112,5 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni inicia runtimes. El probe opt-in puede iniciar un runtime en loopback; no está validado.
 
 - F17: comandos offline Linux de exportación, preview/import y reset selectivo sobre preferencias reales; dos pruebas de proceso escritas, no ejecutadas. Sin UI/IPC/Windows ni schema avanzado activo.
+
+- F17: integración CLI daemon offline Linux de perfiles nombrados (list/show/save/update/delete/apply) y consulta efectiva con procedencia; schema coordinado pendiente, sin IPC/UI/Windows.

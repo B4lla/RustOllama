@@ -102,7 +102,7 @@ impl Instance{
     }
     pub async fn preview_delete_settings_profile(&self,uid:u32,id:&str,expected:u64)->Result<Change>{
         let mut tx=self.pool.begin().await?;let owner=owner(&mut tx,uid).await?;
-        let prior=match stored(&mut tx,&owner,id).await?{Stored::Live(r) if r.revision==expected=>Some(r),_=>return Err(Error::Stale)};
+        let prior=match stored(&mut tx,&owner,id).await?{Stored::Live(r) if r.revision==expected&&r.revision<i64::MAX as u64=>Some(r),_=>return Err(Error::Stale)};
         let next=None;let operation=Operation::Delete;let fingerprint=change_hash(uid,&owner,id,operation,&prior,&next);
         tx.commit().await?;Ok(Change{uid,owner,id:id.into(),operation,prior,next,fingerprint})
     }
