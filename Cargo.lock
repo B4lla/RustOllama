@@ -183,6 +183,7 @@ name = "ai-runtime-llamacpp"
 version = "0.0.51"
 dependencies = [
  "ai-gguf-format",
+ "ai-node-agent",
  "ai-runtime",
  "fs2",
  "getrandom",

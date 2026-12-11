@@ -147,3 +147,14 @@ en cuarentena hasta evidencia externa de liberación. Una medida previa a la
 liberación no autoriza otra reserva. No es un allocator físico, no conserva
 estado al reiniciar Coordinator y no reserva GPU/UMA. El host debe usar el
 journal/barrera F20 y un adaptador autenticado; aún falta conectarlos.
+
+## Puente F19/F20 de reservas remotas
+
+Feature opt-in rpc-node-control (Unix): reserve_remote_ram requiere PendingRun
+persistido, un mapping de pool RAM revisado y sesión F19 exacta. Sólo CPU y
+un pool remoto por nodo; no convierte VRAM ni UMA en RAM. La admisión vuelve
+a consultar el Coordinator y valida ambas leases (memoria y activaciones),
+run, review, epoch, ruta y cantidades. El host aporta evidencia física,
+autorización de transporte, ruta vigente y recibo local; no se fabrican desde
+IDs de lease. La expiración efectiva es el mínimo de ambas leases. Ante
+fallo queda el marcador para reconciliación; no hay dispatch automático.

@@ -93,6 +93,10 @@ impl ReviewedPlan {
         &self.candidate
     }
 
+    pub fn expected(&self) -> &Placement {
+        &self.expected
+    }
+
     pub fn allocations(&self) -> &[NodeAllocation] {
         &self.allocations
     }

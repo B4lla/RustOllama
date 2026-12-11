@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = []
 rpc-journal = ["dep:fs2", "dep:serde", "dep:sha2"]
+rpc-node-control = ["rpc-journal", "dep:ai-node-agent"]
 rpc-layer-trace = []
 rpc-transport = ["tokio/net", "dep:serde"]
 rpc-lab-runner = ["rpc-layer-trace", "rpc-transport", "dep:sha2"]
@@ -16,6 +17,7 @@ rpc-lab-runner = ["rpc-layer-trace", "rpc-transport", "dep:sha2"]
 [dependencies]
 ai-gguf-format = { path = "../gguf-format" }
 ai-runtime = { path = "../runtime" }
+ai-node-agent = { path = "../../bins/node-agent", optional = true }
 serde_json.workspace = true
 serde = { workspace = true, optional = true }
 fs2 = { workspace = true, optional = true }

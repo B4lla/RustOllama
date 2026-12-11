@@ -10,6 +10,8 @@ pub mod rpc_admission;
 pub mod rpc_journal;
 #[cfg(feature = "rpc-layer-trace")]
 pub mod rpc_layer_trace;
+#[cfg(all(unix, feature = "rpc-node-control"))]
+pub mod rpc_node_control;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_payload_proxy;
 #[cfg(all(unix, feature = "rpc-journal"))]

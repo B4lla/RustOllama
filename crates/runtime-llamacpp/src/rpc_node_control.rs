@@ -1,0 +1,195 @@
+//! Host bridge from F19 cooperative RAM leases to F20 durable admission.
+//! Only reviewed CPU/RAM workers are supported here. The host must authenticate
+//! peers, allocate physical memory and enforce the separately approved transport.
+use crate::{
+    distributed::{Backend, Digest, LinkReceipt, Node},
+    rpc_admission::{ActiveSnapshot, NodeAllocation, Peer, ReservationReceipt, ReviewedPlan},
+    rpc_journal::Journal,
+    rpc_store::{self, PendingRun},
+    rpc_supervisor::{DataGrant, Fence, Participant, Policy},
+};
+use ai_node_agent::control::{
+    self, Coordinator, DataLease, MemoryLease, MemoryRequest, Objective, Session,
+};
+
+#[derive(Debug)]
+pub enum Error {
+    Binding,
+    Control(control::Error),
+    Store(rpc_store::Error),
+}
+
+impl From<control::Error> for Error {
+    fn from(error: control::Error) -> Self {
+        Self::Control(error)
+    }
+}
+
+/// Host-reviewed mapping of a remote node to one physical RAM pool.
+#[derive(Debug, Clone, Copy)]
+pub struct RamBinding {
+    pub node: Node,
+    pub session: Session,
+    pub pool: u64,
+}
+
+fn allocation(plan: &ReviewedPlan, binding: RamBinding) -> Result<&NodeAllocation, Error> {
+    let placement = plan.expected();
+    let allocation = plan
+        .allocations()
+        .iter()
+        .find(|a| a.node == binding.node)
+        .ok_or(Error::Binding)?;
+    if binding.node == placement.coordinator
+        || binding.session.peer != allocation.peer_evidence
+        || binding.session.epoch != allocation.peer_epoch
+        || allocation.pools.len() != 1
+        || allocation.pools[0].0 != binding.pool
+        || !placement
+            .devices
+            .iter()
+            .filter(|device| device.node == binding.node)
+            .all(|device| device.backend == Backend::Cpu)
+    {
+        return Err(Error::Binding);
+    }
+    Ok(allocation)
+}
+
+/// Obtain a cooperative lease only after the durable attempt marker exists.
+/// A failed subsequent step does not release this lease automatically.
+pub fn reserve_remote_ram(
+    pending: &PendingRun<'_>,
+    control: &mut Coordinator,
+    binding: RamBinding,
+    expires_at: u64,
+) -> Result<MemoryLease, Error> {
+    let plan = pending.reviewed_plan();
+    let allocation = allocation(plan, binding)?;
+    let id = plan.id();
+    Ok(control.reserve_memory(
+        binding.session,
+        MemoryRequest {
+            incarnation: id.incarnation,
+            job: id.job,
+            review: plan.review(),
+            pool: binding.pool,
+            bytes: allocation.pools[0].1,
+            expires_at,
+        },
+    )?)
+}
+
+/// Host-supplied evidence from actual allocator and restricted transport.
+/// Digests are not derived from cooperative lease IDs: those alone cannot
+/// attest physical allocation or authenticated isolation.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteReceipt {
+    pub binding: RamBinding,
+    pub memory: MemoryLease,
+    pub data: DataLease,
+    pub physical_reservation: Digest,
+    pub transport_grant: Digest,
+    pub isolation_review: Digest,
+}
+
+fn receipt(
+    plan: &ReviewedPlan,
+    control: &Coordinator,
+    remote: RemoteReceipt,
+) -> Result<(Peer, ReservationReceipt), Error> {
+    let allocation = allocation(plan, remote.binding)?;
+    let id = plan.id();
+    let memory = remote.memory;
+    let data = remote.data;
+    let link = plan
+        .expected()
+        .links
+        .iter()
+        .find(|link| link.remote == remote.binding.node)
+        .ok_or(Error::Binding)?;
+    if memory.session != remote.binding.session
+        || data.session != memory.session
+        || data.objective != Objective::Activations
+        || data.route != link.id
+        || memory.request.incarnation != id.incarnation
+        || memory.request.job != id.job
+        || memory.request.review != plan.review()
+        || memory.request.pool != remote.binding.pool
+        || memory.request.bytes != allocation.pools[0].1
+        || remote.physical_reservation == [0; 32]
+        || remote.transport_grant == [0; 32]
+        || remote.isolation_review == [0; 32]
+    {
+        return Err(Error::Binding);
+    }
+    control.validate_memory(memory)?;
+    control.validate_data(data)?;
+    let peer = Peer {
+        node: allocation.node,
+        epoch: memory.session.epoch,
+        observed_at: control.session_observed_at(memory.session)?,
+        evidence: memory.session.peer,
+    };
+    let receipt = ReservationReceipt {
+        participant: Participant {
+            fence: Fence {
+                run: id,
+                node: allocation.node,
+                peer_epoch: memory.session.epoch,
+                generation: memory.generation,
+            },
+            reservation: remote.physical_reservation,
+            expires_at: memory.request.expires_at.min(data.expires_at),
+            data: Some(DataGrant {
+                link: data.route,
+                route_evidence: link.route_evidence,
+                grant: remote.transport_grant,
+                isolation_review: remote.isolation_review,
+            }),
+        },
+        review: plan.review(),
+        peer_evidence: peer.evidence,
+        pools: allocation.pools.clone(),
+    };
+    Ok((peer, receipt))
+}
+
+/// Local allocation still comes from the host's local resource authority.
+/// This consumes the pending marker and writes the journal before any Start.
+pub fn admit(
+    pending: PendingRun<'_>,
+    control: &Coordinator,
+    local_peer: Peer,
+    local: ReservationReceipt,
+    remotes: &[RemoteReceipt],
+    active_links: &[LinkReceipt],
+    policy: Policy,
+) -> Result<Journal, Error> {
+    let plan = pending.reviewed_plan();
+    if local_peer.node != plan.expected().coordinator
+        || local.participant.fence.node != local_peer.node
+        || remotes.len() + 1 != plan.allocations().len()
+        || remotes.len() >= crate::rpc_supervisor::MAX_NODES
+    {
+        return Err(Error::Binding);
+    }
+    let mut peers = vec![local_peer];
+    let mut receipts = vec![local];
+    for remote in remotes {
+        let (peer, receipt) = receipt(plan, control, *remote)?;
+        peers.push(peer);
+        receipts.push(receipt);
+    }
+    pending
+        .admit(
+            &receipts,
+            ActiveSnapshot {
+                peers: &peers,
+                links: active_links,
+            },
+            policy,
+            control.now(),
+        )
+        .map_err(Error::Store)
+}

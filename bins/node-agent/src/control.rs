@@ -393,6 +393,18 @@ impl Coordinator {
             .map(|p| Self::health_at(p, self.now, self.limits.heartbeat_ttl))
     }
 
+    /// Exact current heartbeat time, after session and freshness checks.
+    pub fn session_observed_at(&self, session: Session) -> Result<u64, Error> {
+        self.online(session)?
+            .last
+            .map(|(at, _)| at)
+            .ok_or(Error::Offline)
+    }
+
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
     /// Missing metrics are N/D; do not retain stale readings as current.
     pub fn metrics(&self, session: Session) -> Result<Option<Metrics>, Error> {
         Ok(self.online(session)?.last.and_then(|(_, h)| h.metrics))

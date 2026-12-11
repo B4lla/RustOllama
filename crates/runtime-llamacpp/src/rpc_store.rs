@@ -394,6 +394,10 @@ pub struct PendingRun<'a> {
 }
 
 impl PendingRun<'_> {
+    pub fn reviewed_plan(&self) -> &ReviewedPlan {
+        &self.plan
+    }
+
     /// Call only after the external reservation authority has obtained all
     /// receipts and re-read active sessions. On any failure the durable
     /// marker is intentionally retained; do not retry or remove it blindly.
