@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-125): revisión CAS de cuarentena y resolución manual fail/cancel de Unknown local controlado sin resultado, con attestation independiente, observación de fence, intención autenticada previa y cargos conservados. Test escrito no ejecutado.
+- [ ] F16 producto: recuperación de éxito/huérfanos y caída antes del intent, reconciliar intención sin CAS, evidencia física autenticada, gestión online, proveedores/daemon/IPC, retención/backup y pruebas físicas.
+
 - [x] F16 (ADR-124): consumidor foreground de serie finita con perfiles/tickets preaprobados, preflight y sesión común drain/cancel; reparación revisada de recibo ausente tras Succeeded sin mutar checkpoint. Test de worker ampliado no ejecutado.
 - [ ] F16 producto: gestión online general, recuperación de leases Unknown con evidencia independiente, proveedor/daemon/IPC, retención/backup y pruebas de ejecución física/compilación.
 

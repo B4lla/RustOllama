@@ -56,6 +56,8 @@ scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|-
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
 scheduler-probe worker-checkpoint-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json
+scheduler-probe controlled-recovery-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json quarantine|fail|cancel EVIDENCE_SHA|-
+scheduler-probe controlled-recovery-apply ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json quarantine|fail|cancel EVIDENCE_SHA|- REVIEW_SHA --confirm-controlled-recovery
 scheduler-probe worker-completion-repair ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json REVIEW_SHA --confirm-repair-receipt
 scheduler-probe worker-checkpoint-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json REVIEW_SHA
 scheduler-probe history-audit ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json
@@ -356,6 +358,20 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("controlled-recovery-preview",[journal,hkey,hsha,wkey,wsha,fence,action,evidence])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
+            let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
+            worker_review::recover(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),action,
+                if evidence=="-"{None}else{Some(evidence.as_str())},None).await?;
+        },
+        ("controlled-recovery-apply",[journal,hkey,hsha,wkey,wsha,fence,action,evidence,review,c]) if c=="--confirm-controlled-recovery"=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
+            let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
+            worker_review::recover(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),action,
+                if evidence=="-"{None}else{Some(evidence.as_str())},Some(review)).await?;
         },
         ("worker-completion-repair",[journal,hkey,hsha,wkey,wsha,fence,review,c]) if c=="--confirm-repair-receipt"=>{
             let root=Root::lock(Path::new(&a[1]))?;

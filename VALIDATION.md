@@ -152,3 +152,5 @@ F16 local controlado ADR-122: un test nuevo escrito no ejecutado; `cargo test -p
 F16 recurrencia controlada ADR-123: un test de integración escrito no ejecutado; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No compilación, ejecución física ni loop recurrente autónomo acreditados.
 
 F16 serie preaprobada y reparación ADR-124: test de ciclo worker ampliado no ejecutado; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No prueba física de serie/cancelación ni compilación/lockfile.
+
+F16 recuperación controlada ADR-125: un test escrito no ejecutado; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib recovery_tests`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. Evidencia sintética en test, no prueba física. Compilación y lockfile pendientes.

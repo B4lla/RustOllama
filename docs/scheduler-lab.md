@@ -156,3 +156,7 @@ Preparar one-shot con `controlled-local-preview/apply`, inicializar `worker-jour
 ## Serie preaprobada y reparación de recibo (ADR-124)
 
 `controlled-series-launch-review` valida manifiesto de perfiles individuales y tickets ya emitidos; `serve-controlled-series` ejecuta en orden con sesión común, detiene ante incertidumbre y no reemite permisos. `worker-completion-repair` sólo publica recibo independiente de éxito ya durable tras review exacto. No modifica checkpoint ni libera Unknown. Ver ADR-124.
+
+## Recuperación controlada (ADR-125)
+
+`controlled-recovery-preview/apply` permite quarantine y fail/cancel de Unknown local sin resultado, con evidencia independiente de liberación en resolución y rechazo de cgroup conocido vivo. No éxito, replay ni refund. Una intención de recuperación sin CAS exige revisión manual, no retry. Ver ADR-125.

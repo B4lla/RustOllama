@@ -1,9 +1,9 @@
 //! F16 trusted-host worker protocol. Pre-provisioned per-session secret
 //! authenticates frames; a distinct host key authenticates journal records.
 //! Not a transport, peer discovery, or proof of OS/process release.
-use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire,decode,
+use super::{CheckpointStore,CommitMetadata,Operation,DurableError,DurableScheduler,ScopeWire,decode,encode,
     broker_dispatch::{BrokerError,CompletionEvidence},messages::{self,MessageStore,ResolvedMessage,MessageError}};
-use crate::scheduler::{State,control::{Fence,ClockSample,LiveEvidence,TokenUsage}};
+use crate::scheduler::{State,Outcome,control::{Fence,ClockSample,LiveEvidence,TokenUsage}};
 use ai_tool_broker::{Scope,Policy,Approval,Request};
 use serde::{Serialize,Deserialize};
 use sha2::{Sha256,Digest};
@@ -109,6 +109,16 @@ struct Completed{attempt:[u8;32],release_sha256:[u8;32],generation:u64}
 #[serde(deny_unknown_fields)]
 struct CompletionRepair{attempt:[u8;32],release_sha256:[u8;32],observed_generation:u64,
     checkpoint_sha256:String,review_sha256:String}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum RecoveryAction{Quarantine,Fail,Cancel}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryIntent{
+    attempt:[u8;32],action:RecoveryAction,generation:u64,next_generation:u64,
+    checkpoint_sha256:String,next_checkpoint_sha256:String,review_sha256:String,
+    independent_evidence_sha256:Option<String>,fence_observation_sha256:String,
+}
 fn filename(id:&[u8;32],part:&str)->String{format!("attempt-{}-{part}",hex(id))}
 pub struct WorkerJournal{root:PathBuf,scope:ScopeWire,key:Zeroizing<[u8;32]>,_lease:File}
 impl WorkerJournal{
@@ -199,11 +209,14 @@ impl WorkerJournal{
     /// never sufficient to release a fence or replay an execution.
     pub async fn checkpoint_review<S:CheckpointStore>(&self,mut store:S,scope:&Scope,fence:&Fence,
         worker_key:&[u8;32])->Result<serde_json::Value>{
+        let raw=store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
+        self.checkpoint_review_bytes(scope,fence,worker_key,&raw)
+    }
+    fn checkpoint_review_bytes(&self,scope:&Scope,fence:&Fence,worker_key:&[u8;32],raw:&[u8])->Result<serde_json::Value>{
         let audit=self.audit(scope,fence,worker_key)?;
         let id=attempt_id(&self.scope,fence)?;
         let (intent,intent_sha):(Intent,_)=self.read(&id,"intent.json","rustollama-worker-intent-v1")?;
-        let raw=store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
-        let (q,generation)=decode(scope,&raw)?;
+        let (q,generation)=decode(scope,raw)?;
         if generation<intent.generation{return Err(WorkerError::Conflict);}
         let entry=q.jobs.get(&fence.lease.job).ok_or(WorkerError::Conflict)?;
         let record=entry.records.get(&fence.lease.due_ms).ok_or(WorkerError::Conflict)?;
@@ -232,6 +245,23 @@ impl WorkerJournal{
                 return Err(WorkerError::Conflict);
             }
         }
+        let recovery_present=audit["recovery_intent"].as_bool().ok_or(WorkerError::Invalid)?;
+        let recovery_status=if recovery_present{
+            let (r,_):(RecoveryIntent,_)=self.read(&id,"recovery-intent.json","rustollama-worker-recovery-intent-v1")?;
+            if generation<r.generation{return Err(WorkerError::Conflict);}
+            if generation==r.generation{
+                if r.checkpoint_sha256!=hex(&hash(raw))||record.state!=State::Unknown{return Err(WorkerError::Conflict);}
+                "intent_only_requires_review"
+            }else{
+                let target=match r.action{RecoveryAction::Fail=>State::Failed,RecoveryAction::Cancel=>State::Cancelled,
+                    RecoveryAction::Quarantine=>return Err(WorkerError::Conflict)};
+                if record.state!=target||occupied||
+                    (generation==r.next_generation&&r.next_checkpoint_sha256!=hex(&hash(raw))){
+                    return Err(WorkerError::Conflict);
+                }
+                "resolution_consistent"
+            }
+        }else{"none"};
         let disposition=match (record.state,complete||repaired,release,result){
             (State::Succeeded,true,true,true)=>"completed_consistent",
             (State::Succeeded,false,true,true)=>"completion_marker_missing_review",
@@ -255,8 +285,78 @@ impl WorkerJournal{
             checkpoint_sha,record.state,disposition,&files,&audit))?);
         Ok(serde_json::json!({"review_sha256":hex(&review),"checkpoint_sha256":hex(&checkpoint_sha),
             "generation":generation,"state":record.state,"disposition":disposition,"journal":audit,
-            "record_hashes":files,"retained_lease":occupied,"restore_performed":false,
+            "record_hashes":files,"recovery_status":recovery_status,"retained_lease":occupied,"restore_performed":false,
             "reconcile_authorized":false,"replay_authorized":false,"physical_release_proven":false}))
+    }
+    pub(crate) async fn local_fence_id<S:CheckpointStore>(&self,mut store:S,scope:&Scope,fence:&Fence,worker_key:&[u8;32])->Result<String>{
+        let raw=store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
+        self.checkpoint_review_bytes(scope,fence,worker_key,&raw)?;
+        let (q,_)=decode(scope,&raw)?;
+        let entry=q.jobs.get(&fence.lease.job).ok_or(WorkerError::Conflict)?;
+        let binding=super::dispatch::job_binding(scope,&entry.job).map_err(|_|WorkerError::Denied)?;
+        Ok(hex(&hash(&bytes(&("rustollama-local-result-v1",&binding.sha256,&fence.lease,entry.job.revision))?)))
+    }
+    /// A strictly offline recovery path. Caller must hold the scheduler
+    /// lock, obtain independent release evidence, and reject a live fence.
+    /// A digest is an operator attestation, not a physical certificate.
+    /// No success resolution, result deletion, retry, refund, or replay.
+    pub async fn recover<S:CheckpointStore>(&self,mut store:S,scope:&Scope,fence:&Fence,worker_key:&[u8;32],
+        action:RecoveryAction,observation_sha:&str,independent:Option<&str>,expected:Option<&str>)->Result<serde_json::Value>{
+        if !valid_hex(observation_sha)||expected.is_some_and(|x|!valid_hex(x)){return Err(WorkerError::Invalid);}
+        let raw=store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
+        let report=self.checkpoint_review_bytes(scope,fence,worker_key,&raw)?;
+        let (mut q,generation)=decode(scope,&raw)?;
+        if q.shared.is_some()||q.jobs.values().flat_map(|e|e.records.values()).filter(|r|r.state.occupies_slot()).count()!=1||
+            fence.lease.worker!="local-controlled"||report["retained_lease"]!=true{return Err(WorkerError::Denied);}
+        let id=attempt_id(&self.scope,fence)?;
+        let (intent,_):(Intent,_)=self.read(&id,"intent.json","rustollama-worker-intent-v1")?;
+        if intent.local_cap.is_none(){return Err(WorkerError::Denied);}
+        let before=q.state(scope,&fence.lease.job,fence.lease.due_ms).map_err(DurableError::Scheduler)?;
+        let info=q.control_info(scope,&fence.lease.job).map_err(DurableError::Scheduler)?;
+        let operation=match action{
+            RecoveryAction::Quarantine=>{
+                if independent.is_some()||!matches!(before,State::Claimed|State::Running|State::CancelRequested)||
+                    report["journal"]["recovery_intent"]==true{return Err(WorkerError::Denied);}
+                q.worker_lost(scope,fence).map_err(DurableError::Scheduler)?;
+                Operation::WorkerLost
+            },
+            RecoveryAction::Fail|RecoveryAction::Cancel=>{
+                if before!=State::Unknown||independent.is_none_or(|x|!valid_hex(x)||x=="0".repeat(64))||
+                    report["journal"]["result_present"]!=false||report["journal"]["host_release_record"]!=false||
+                    report["journal"]["completion_record"]!=false||report["journal"]["completion_repair"]!=false||
+                    report["journal"]["recovery_intent"]==true{return Err(WorkerError::Denied);}
+                let outcome=if action==RecoveryAction::Fail{Outcome::Failure}else{Outcome::Cancelled};
+                q.controlled_reconcile(scope,fence,outcome,true).map_err(DurableError::Scheduler)?;
+                Operation::ControlledReconcile
+            },
+        };
+        let after=q.control_info(scope,&fence.lease.job).map_err(DurableError::Scheduler)?;
+        if info.budget!=after.budget||info.charged_tokens!=after.charged_tokens||
+            info.charged_runtime_ms!=after.charged_runtime_ms||info.epoch!=after.epoch||info.grants!=after.grants{
+            return Err(WorkerError::Conflict);
+        }
+        let next_generation=generation.checked_add(1).ok_or(DurableError::GenerationExhausted)?;
+        let next=encode(&q,next_generation)?;
+        let old_sha=hex(&hash(&raw));let next_sha=hex(&hash(&next));
+        let digest=hex(&hash(&bytes(&("rustollama-controlled-recovery-v1",&report,action,observation_sha,independent,&next_sha))?));
+        if let Some(expected)=expected{
+            if expected!=digest{return Err(WorkerError::Conflict);}
+            // Record the exact human-reviewed terminal resolution before
+            // CAS. An interrupted write/CAS is not retried automatically.
+            if action!=RecoveryAction::Quarantine{
+                self.write(&id,"recovery-intent.json","rustollama-worker-recovery-intent-v1",
+                    RecoveryIntent{attempt:id,action,generation,next_generation,checkpoint_sha256:old_sha.clone(),
+                        next_checkpoint_sha256:next_sha.clone(),review_sha256:digest.clone(),
+                        independent_evidence_sha256:independent.map(str::to_owned),fence_observation_sha256:observation_sha.into()})?;
+            }
+            store.commit(Some(&raw),&next,CommitMetadata{operation,rejection:None}).await.map_err(DurableError::Store)?;
+        }
+        Ok(serde_json::json!({"review_sha256":digest,"generation":generation,"next_generation":next_generation,
+            "checkpoint_sha256":old_sha,"next_checkpoint_sha256":next_sha,"action":action,"before":before,
+            "after":q.state(scope,&fence.lease.job,fence.lease.due_ms).map_err(DurableError::Scheduler)?,
+            "charged_tokens":after.charged_tokens,"charged_runtime_ms":after.charged_runtime_ms,
+            "independent_evidence_sha256":independent,"fence_observation_sha256":observation_sha,
+            "applied":expected.is_some(),"replay_authorized":false,"physical_release_proven":false}))
     }
     /// Repair only the missing post-CAS completion marker. Caller holds
     /// exclusive scheduler lock throughout; no checkpoint writes or release
@@ -325,6 +425,15 @@ impl WorkerJournal{
         let completed_present=messages::present(&self.root.join(filename(&id,"completed.json")))?;
         let repair_present=messages::present(&self.root.join(filename(&id,"completion-repair.json")))?;
         if completed_present&&repair_present{return Err(WorkerError::Conflict);}
+        let recovery_present=messages::present(&self.root.join(filename(&id,"recovery-intent.json")))?;
+        if recovery_present{
+            let (r,_):(RecoveryIntent,_)=self.read(&id,"recovery-intent.json","rustollama-worker-recovery-intent-v1")?;
+            if r.attempt!=id||r.action==RecoveryAction::Quarantine||r.generation<intent.generation||
+                r.generation.checked_add(1)!=Some(r.next_generation)||!valid_hex(&r.checkpoint_sha256)||
+                !valid_hex(&r.next_checkpoint_sha256)||!valid_hex(&r.review_sha256)||
+                !valid_hex(&r.fence_observation_sha256)||r.independent_evidence_sha256.as_deref().is_none_or(|x|!valid_hex(x))||
+                result_present||release_present||completed_present||repair_present{return Err(WorkerError::Conflict);}
+        }
         let mut payload_authenticated=false;
         if let Some(expected)=result{
             let raw=messages::read_bytes(&self.root.join(filename(&id,"result.sealed")),(MAX_RESULT+40) as u64)?;
@@ -346,7 +455,7 @@ impl WorkerJournal{
         }else if completed_present||repair_present{return Err(WorkerError::Conflict);}
         Ok(serde_json::json!({"attempt":hex(&id),"accepted_events":count,"worker_tags_verified":true,
             "result_present":result_present,"result_authenticated":payload_authenticated,"host_release_record":release_present,
-            "completion_record":completed_present,"completion_repair":repair_present,"physical_release_proven":false,"scheduler_reconciled_by_audit":false,
+            "completion_record":completed_present,"completion_repair":repair_present,"recovery_intent":recovery_present,"physical_release_proven":false,"scheduler_reconciled_by_audit":false,
             "resume_authorized":false}))
     }
 }
@@ -522,5 +631,44 @@ mod tests{
         assert!(proof.verify(&ticket,1,&[4;32]).is_err());
         let mut other=ticket.clone();other.challenge=[4;32];assert!(proof.verify(&other,1,&[3;32]).is_err());
         proof.frame.event=WorkerEvent::Heartbeat{tokens:1};assert!(proof.verify(&ticket,1,&[3;32]).is_err());Ok(())
+    }
+}
+
+#[cfg(all(test,feature="scheduler-lab-sqlite"))]
+mod recovery_tests{
+    use super::*;
+    use crate::scheduler::{Job,Target,Context,Occurrence,Missed,control::{Budget,GrantRef,ClaimRequest,CostEvidence,Effect}};
+    use crate::scheduler::durable::sqlite::SqliteCheckpointStore;
+    use ai_domain::{OwnerId,WorkspaceId};
+    use sqlx::{Connection,SqliteConnection};
+    #[tokio::test]
+    async fn reviewed_local_recovery_preserves_charges_and_blocks_replay(){
+        let s=Scope{owner:OwnerId::parse("owner").unwrap(),workspace:WorkspaceId::parse("ws").unwrap(),project:None,conversation:None};
+        let j=Job{id:"j".into(),revision:[1;32],policy:[2;32],prompt:[3;32],target:Target::Local{model:"fixture".into()},
+            context:Context::Live,timezone:"UTC".into(),recurring:false,occurrences:vec![Occurrence{due_ms:10,latest_start_ms:20}],
+            missed:Missed::Skip,expires_ms:100,max_tokens:100,max_runtime_ms:10,cost:None,max_attempts:1,retry_delay_ms:1,notify_local:false};
+        let d=tempfile::tempdir().unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(d.path(),fs::Permissions::from_mode(0o700)).unwrap();}
+        let journal=WorkerJournal::open(d.path(),&s,Zeroizing::new([8;32]),true).unwrap();
+        let mut conn=SqliteConnection::connect(":memory:").await.unwrap();
+        let mut q=DurableScheduler::initialize(SqliteCheckpointStore::install(&mut conn).await.unwrap(),s.clone(),0,1).await.unwrap();
+        q.register(&s,j.clone()).await.unwrap();
+        q.enable_control(&s,&j.id,j.revision,Budget{total_tokens:100,total_runtime_ms:10}).await.unwrap();
+        q.add_grant_ref(&s,&j.id,GrantRef{id:"g".into(),due_ms:10,revision:j.revision,policy:j.policy,target:j.target.clone(),valid_from_ms:0,valid_until_ms:90}).await.unwrap();
+        let f=q.controlled_claim(&s,ClaimRequest{job:j.id.clone(),due_ms:10,worker:"local-controlled".into(),grant:"g".into(),
+            clock:ClockSample{session:"host".into(),monotonic_ms:10,wall_ms:10},
+            evidence:LiveEvidence{account_valid:true,broker_valid:true,cost:CostEvidence::LocalNoExtra,effect:Effect::ModelOnly,interactive_waiting:false}}).await.unwrap();
+        let run=q.worker_begin_local(&s,&f,&journal,Zeroizing::new([7;32]),10,90,100).unwrap();drop(run);drop(q);
+        let observation="a".repeat(64);let evidence="b".repeat(64);
+        let r=journal.recover(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],RecoveryAction::Quarantine,&observation,None,None).await.unwrap();
+        assert_eq!(r["after"],"Unknown");
+        journal.recover(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],RecoveryAction::Quarantine,&observation,None,r["review_sha256"].as_str()).await.unwrap();
+        assert!(journal.recover(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],RecoveryAction::Fail,&observation,None,None).await.is_err());
+        let r=journal.recover(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],RecoveryAction::Fail,&observation,Some(&evidence),None).await.unwrap();
+        assert!(journal.recover(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],RecoveryAction::Fail,&observation,Some(&evidence),Some(&"0".repeat(64))).await.is_err());
+        journal.recover(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32],RecoveryAction::Fail,&observation,Some(&evidence),r["review_sha256"].as_str()).await.unwrap();
+        let report=journal.checkpoint_review(SqliteCheckpointStore::open(&mut conn).await.unwrap(),&s,&f,&[7;32]).await.unwrap();
+        assert_eq!(report["state"],"Failed");assert_eq!(report["recovery_status"],"resolution_consistent");
+        assert_eq!(r["charged_tokens"],100);assert_eq!(r["charged_runtime_ms"],10);assert_eq!(report["replay_authorized"],false);
     }
 }
