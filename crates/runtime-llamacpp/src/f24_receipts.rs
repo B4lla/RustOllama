@@ -107,6 +107,8 @@ fn validate_observation(manifest: Manifest, observation: &Observation, trace: Di
 pub mod independent;
 /// Reconcile reviewed hybrid placement with effective F20 layer ranges.
 pub mod hybrid;
+/// Verified speculative and MoE receipts (no inferred strategy support).
+pub mod specialized;
 
 /// Converts only F20 layer receipts (and stable baselines for a layer
 /// campaign). F20's contiguous observed ranges are not evidence of pipeline,
@@ -144,6 +146,7 @@ fn collect_single(manifest: Manifest, receipt: &rpc::RunReceipt,
         || (!baseline && match strategy {
             Strategy::Layer => summary.placement.nodes < 2,
             Strategy::HybridPlacement => summary.placement.layer_devices < 2,
+            Strategy::Speculative { .. } | Strategy::Moe { .. } => false,
             _ => true,
         }) {
         return Err(Error::Drift);
