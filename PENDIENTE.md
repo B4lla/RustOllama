@@ -471,3 +471,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - Frontera: crash-recovery local, no anti-rollback del disco/OS; host debe proteger el directorio, autenticar pins y reconciliar incertidumbre. Windows ACL y orquestación productiva pendientes.
 
 - [x] F23 custodia TLS tipada Linux/Windows y consumidor de admisión por locator exacto. Pendiente emisión CA, principal/lease F01, daemon, prueba OS y lockfile global.
+
+- [x] F23 ciclo durable de custodia Pending/Ready/Deleting/Deleted, readback exacto, gating de admisión, borrado tras cleanup y reconciliación sin reintento. Falta autoridad F01, emisión CA, daemon, prueba OS y persistencia Windows de ledger.

@@ -6,7 +6,7 @@ use ai_runtime_llamacpp::{
     rpc_journal::{Event, Journal},
     rpc_mtls::{Admission, Request, TrustReview},
     rpc_relay::{Budget, RateLimits, Report},
-    rpc_route_ledger::{self, Ledger},
+    rpc_route_ledger::{self, Custody, Ledger},
     rpc_route_policy::{Candidate, Policy},
     rpc_sessions::Usage,
     rpc_supervisor::{Absence, NodeState, Participant},
@@ -113,6 +113,27 @@ impl TransportHost {
     pub fn register_trust(&mut self, review: TrustReview, now: u64) -> Result<(), Error> {
         if self.sealed { return Err(Error::Busy); }
         self.ledger.register_trust(review, now).map_err(Error::Ledger)
+    }
+
+    /// Trusted host metadata; no secret material.
+    pub fn custody_inventory(&self) -> Result<Vec<(TrustReview, Custody, bool)>, Error> {
+        self.ledger.custody_inventory().map_err(Error::Ledger)
+    }
+
+    #[cfg(feature = "rpc-tls-custody")]
+    pub(crate) fn confirm_key_ready(&mut self, review: TrustReview, now: u64) -> Result<(), Error> {
+        if self.sealed { return Err(Error::Busy); }
+        self.ledger.confirm_key_ready(review, now).map_err(Error::Ledger)
+    }
+
+    #[cfg(feature = "rpc-tls-custody")]
+    pub(crate) fn begin_key_delete(&mut self, review: TrustReview) -> Result<(), Error> {
+        self.ledger.begin_key_delete(review).map_err(Error::Ledger)
+    }
+
+    #[cfg(feature = "rpc-tls-custody")]
+    pub(crate) fn confirm_key_deleted(&mut self, review: TrustReview) -> Result<(), Error> {
+        self.ledger.confirm_key_deleted(review).map_err(Error::Ledger)
     }
 
     /// One F19 lease maps to one F20 attempt. Their generations are independent.

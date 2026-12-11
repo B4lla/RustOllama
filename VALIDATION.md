@@ -476,3 +476,7 @@ Tres pruebas escritas para generaciones/retiro/reinicio, ausencia previa a rotac
 ### F23 — custodia TLS
 
 Una prueba de namespace/límites escrita, no ejecución ni roundtrip OS. Dependencia interna opcional al provider-gateway y ajuste de entrada local Cargo.lock; no resolución global. Se conserva corrección de manifiesto concurrente #18.
+
+### F23 — ciclo durable de custodia
+
+Tres pruebas escritas: transiciones y reinicio, bloqueo de borrado por intento pendiente y readback exacto. No ejecutadas; falta prueba OS, compilación y lockfile. No se afirma atomicidad entre OS y journal.

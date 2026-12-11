@@ -255,3 +255,8 @@ Ledger F23 conserva metadatos de TrustReview y retiro explícito, sin claves pri
 ## Custodia TLS específica opt-in
 
 Namespace RustOllama.RpcTls.v1 separado de proveedores; backends Linux Secret Service (colección privada RustOllama RPC TLS) y Windows Credential Manager (local-rpc-tls, Local). Locator derivado de revisión exacta y generación/CA/pins/rol/epoch/caducidad, nunca de bytes privados. Node-agent rpc-tls-custody valida material PKCS#8 y CA/pin antes de aprovisionar; carga sólo la revisión de Admission para dial/accept. Features rpc-tls-custody-linux/windows. Host autenticado y lease exclusivo externos obligatorios. Sin emisión automática, exportación IPC, fallback ni transacción OS store/ledger; borrado explícito tras cleanup. Una prueba escrita, no ejecución OS/CI. Preservada corrección concurrente del manifiesto de #18; entrada local de Cargo.lock ajustada, resolución global pendiente.
+
+
+## Ciclo durable de custodia TLS
+
+El ledger registra revisión Pending antes de crear clave, exige lectura OS exacta y validación TLS antes de Ready, y admite únicamente Ready no retirada. Entradas previas sin campo custody se leen Legacy y no habilitan conexiones. Retiro conserva tombstone y cancela grants; borrado explícito exige ausencia positiva y drop local, persiste Deleting antes de OS delete y sólo pasa a Deleted con NotFound autoritativo independiente. Ante fallo, interrupción o discrepancia no reintenta ni borra automáticamente; reconciliar sólo observa. Recuperación mantiene estados y retira revisiones activas, no reusa plazos de otro proceso. Sin transacción distribuida OS/ledger, sin prueba OS o garantía de borrado de copias/memoria; requiere host autenticado y lease exclusivo. Tres pruebas escritas, CI pendiente.

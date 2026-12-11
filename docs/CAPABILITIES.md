@@ -203,3 +203,7 @@ Catálogo Unix de metadatos de confianza y generaciones, retiro durable, rechazo
 ### F23 — custodia TLS opt-in
 
 Namespace de claves específico, backends OS Linux/Windows y consumidor de revisión exacta de admisión. Sin emisión, autoridad principal integrada, transacción con ledger o pruebas OS.
+
+### F23 — ciclo durable de custodia
+
+Estados persistentes de clave, admisión Ready obligatoria, retiro y borrado con confirmación de ausencia, reconciliación de fallos sin reintento. Ledger Unix; tres pruebas escritas, no validación OS ni daemon.

@@ -80,11 +80,24 @@ struct Attempt {
     trust: Option<TrustReview>,
 }
 
+/// Persist only metadata. Legacy entries are never promoted to Ready.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Custody {
+    #[default]
+    Legacy,
+    Pending,
+    Ready,
+    Deleting,
+    Deleted,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustEntry {
     review: TrustReview,
     retired: bool,
+    #[serde(default)]
+    custody: Custody,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -183,6 +196,7 @@ fn validate(saved: &Saved) -> Result<(), Error> {
     for (i, entry) in saved.trust.iter().enumerate() {
         let t = entry.review;
         if t.generation <= previous || t.peer_epoch == 0 || t.expires_at == 0
+            || (matches!(entry.custody, Custody::Deleting | Custody::Deleted) && !entry.retired)
             || [t.evidence, t.ca_set, t.local_pin, t.peer_pin].contains(&[0; 32])
             || t.local_pin == t.peer_pin
             || !saved.routes.iter().any(|route| route.peer == t.peer_pin)
@@ -587,7 +601,7 @@ impl Ledger {
             return Err(Error::Capacity);
         }
         let mut next = self.saved.clone();
-        next.trust.push(TrustEntry { review, retired: false });
+        next.trust.push(TrustEntry { review, retired: false, custody: Custody::Pending });
         validate(&next).map_err(|_| Error::Invalid)?;
         self.commit(next)
     }
@@ -611,6 +625,80 @@ impl Ledger {
             count += usize::from(self.registry.revoke_grant(grant).map_err(Error::Session)?);
         }
         Ok(count)
+    }
+
+    /// Exact state for host reconciliation; never exposes key bytes.
+    pub fn custody_status(&self, review: TrustReview) -> Result<(Custody, bool), Error> {
+        self.live()?;
+        self.saved.trust.iter().find(|e| e.review == review)
+            .map(|e| (e.custody, e.retired)).ok_or(Error::Denied)
+    }
+
+    /// Trusted caller must have verified the authoritative OS readback and
+    /// TLS config. This is intentionally not an IPC or wire receipt.
+    pub fn confirm_key_ready(&mut self, review: TrustReview, now: u64) -> Result<(), Error> {
+        self.live()?;
+        if self.recovering || now >= review.expires_at {
+            return Err(Error::Recovery);
+        }
+        let mut next = self.saved.clone();
+        let entry = next.trust.iter_mut().find(|e| e.review == review).ok_or(Error::Denied)?;
+        if entry.retired || entry.custody != Custody::Pending
+            || self.saved.revoked_peers.contains(&review.peer_pin)
+            || !self.saved.routes.iter().any(|r| r.peer == review.peer_pin
+                && !self.saved.revoked_routes.contains(&r.id))
+        {
+            return Err(Error::Denied);
+        }
+        entry.custody = Custody::Ready;
+        self.commit(next)
+    }
+
+    /// Start an explicit one-shot deletion after retirement, positive
+    /// remote absence and local grant drop. Persist intent before OS effects.
+    /// Pending/Legacy may have an uncertain key; deletion is not automatic.
+    pub fn begin_key_delete(&mut self, review: TrustReview) -> Result<(), Error> {
+        self.live()?;
+        let mut next = self.saved.clone();
+        let entry = next.trust.iter_mut().find(|e| e.review == review).ok_or(Error::Denied)?;
+        if !entry.retired || matches!(entry.custody, Custody::Deleting | Custody::Deleted) {
+            return Err(Error::Denied);
+        }
+        for attempt in &self.saved.attempts {
+            let data = attempt.participant.data.ok_or(Error::Corrupt)?;
+            let uses_review = attempt.trust == Some(review)
+                || (attempt.trust.is_none() && self.saved.routes.iter().any(|r| {
+                    r.id == data.link && r.peer == review.peer_pin
+                }));
+            if uses_review && (attempt.absence.is_none()
+                || self.registry.is_active(data.grant).map_err(Error::Session)?)
+            {
+                return Err(Error::Recovery);
+            }
+        }
+        entry.custody = Custody::Deleting;
+        self.commit(next)
+    }
+
+    /// Positive authoritative NotFound only; a locked/unavailable store or
+    /// delete acknowledgement alone does not establish key absence.
+    pub fn confirm_key_deleted(&mut self, review: TrustReview) -> Result<(), Error> {
+        self.live()?;
+        let mut next = self.saved.clone();
+        let entry = next.trust.iter_mut().find(|e| e.review == review).ok_or(Error::Denied)?;
+        if entry.retired && entry.custody == Custody::Deleted {
+            return Ok(());
+        }
+        if !entry.retired || entry.custody != Custody::Deleting {
+            return Err(Error::Denied);
+        }
+        entry.custody = Custody::Deleted;
+        self.commit(next)
+    }
+
+    pub fn custody_inventory(&self) -> Result<Vec<(TrustReview, Custody, bool)>, Error> {
+        self.live()?;
+        Ok(self.saved.trust.iter().map(|e| (e.review, e.custody, e.retired)).collect())
     }
 
     pub fn trust_status(&self) -> Result<Vec<(TrustReview, bool)>, Error> {
@@ -676,7 +764,7 @@ impl Ledger {
         match trust {
             Some(review) => {
                 review.validate_request(&request).map_err(Error::Transport)?;
-                if !self.saved.trust.iter().any(|e| e.review == review && !e.retired) {
+                if !self.saved.trust.iter().any(|e| e.review == review && !e.retired && e.custody == Custody::Ready) {
                     return Err(Error::Denied);
                 }
             }
@@ -940,5 +1028,49 @@ mod tests {
         assert!(matches!(ledger.register_trust(trust(1), 100), Err(Error::Denied)));
         ledger.revoke_peer(route().peer).unwrap();
         assert!(matches!(ledger.register_trust(trust(1), 1), Err(Error::Denied)));
+    }
+
+    #[test]
+    fn custody_requires_pending_then_ready_and_never_reactivates_after_restart() {
+        let root = private_dir();
+        let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
+        let review = trust(1);
+        ledger.register_trust(review, 1).unwrap();
+        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Pending, false));
+        ledger.confirm_key_ready(review, 2).unwrap();
+        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Ready, false));
+        assert!(ledger.confirm_key_ready(review, 2).is_err());
+        assert!(ledger.begin_key_delete(review).is_err());
+        drop(ledger);
+        let mut ledger = Ledger::recover(root.path()).unwrap();
+        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Ready, true));
+        assert!(ledger.confirm_key_ready(review, 2).is_err());
+        ledger.begin_key_delete(review).unwrap();
+        drop(ledger);
+        let mut ledger = Ledger::recover(root.path()).unwrap();
+        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Deleting, true));
+        assert!(ledger.begin_key_delete(review).is_err());
+        ledger.confirm_key_deleted(review).unwrap();
+        ledger.confirm_key_deleted(review).unwrap();
+        assert_eq!(ledger.custody_status(review).unwrap(), (Custody::Deleted, true));
+    }
+
+    #[test]
+    fn key_delete_blocks_until_exact_attempt_cleanup() {
+        let root = private_dir();
+        let mut ledger = Ledger::begin(root.path(), budget(), vec![route()]).unwrap();
+        let review = trust(1);
+        ledger.register_trust(review, 1).unwrap();
+        ledger.confirm_key_ready(review, 2).unwrap();
+        let p = participant();
+        let mut next = ledger.saved.clone();
+        next.attempts.push(Attempt { participant: p, absence: None, trust: Some(review) });
+        ledger.commit(next).unwrap();
+        ledger.retire_trust(review.evidence, review.generation).unwrap();
+        assert!(matches!(ledger.begin_key_delete(review), Err(Error::Recovery)));
+        assert!(ledger.confirm_key_deleted(review).is_err());
+        ledger.confirm_absence(absence(p)).unwrap();
+        ledger.begin_key_delete(review).unwrap();
+        ledger.confirm_key_deleted(review).unwrap();
     }
 }
