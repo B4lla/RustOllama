@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use ai_runtime_llamacpp::{
-    distributed::{Backend, Workload},
+    distributed::{Backend, LayerRange, Workload},
     placement_search::*,
 };
 fn work() -> Workload {
@@ -278,5 +278,68 @@ fn memory_overflow_and_duplicate() {
             policy()
         ),
         Err(Error::Duplicate)
+    );
+}
+
+#[test]
+fn explicit_manual_split_uses_calibration_and_shared_capacity() {
+    let devices = [
+        device(1, 1, 1, Backend::Cuda, 20),
+        device(2, 2, 2, Backend::Cpu, 100),
+    ];
+    let budgets = [budget(1, 1, 190), budget(2, 2, 190)];
+    let routes = [route(2, 1_000_000)];
+    let remote = overhead(2, 2);
+    let ranges = [
+        LayerRange { start: 0, end: 2, device: 1 },
+        LayerRange { start: 2, end: 4, device: 2 },
+    ];
+    let selected = select(
+        work(), &devices, &budgets, &routes, &remote, policy(), &[1, 2],
+        SelectionMode::Manual(&ranges),
+    ).unwrap();
+    assert_eq!(selected.ranges, ranges);
+    assert_eq!(selected.pools, vec![(1, 190), (2, 190)]);
+    let too_small = [budget(1, 1, 189), budget(2, 2, 190)];
+    assert_eq!(
+        select(work(), &devices, &too_small, &routes, &remote, policy(), &[1, 2],
+            SelectionMode::Manual(&ranges)),
+        Err(SelectionError::NoFeasiblePlacement)
+    );
+    let gap = [ranges[0], LayerRange { start: 3, ..ranges[1] }];
+    assert_eq!(
+        select(work(), &devices, &budgets, &routes, &remote, policy(), &[1, 2],
+            SelectionMode::Manual(&gap)),
+        Err(SelectionError::InvalidSelection)
+    );
+    assert_eq!(
+        select(work(), &devices, &budgets, &routes, &remote, policy(), &[1],
+            SelectionMode::Manual(&ranges)),
+        Err(SelectionError::InvalidSelection)
+    );
+}
+
+#[test]
+fn local_only_excludes_unavailable_remote_and_auto_requires_complete_search() {
+    let devices = [
+        device(1, 1, 1, Backend::Cuda, 20),
+        device(2, 2, 2, Backend::Cpu, 1),
+    ];
+    let budgets = [budget(1, 1, 370), budget(2, 2, 370)];
+    let local = select(work(), &devices, &budgets, &[], &[], policy(), &[1, 2],
+        SelectionMode::LocalOnly).unwrap();
+    assert_eq!(local.nodes, 1);
+    assert_eq!(local.ranges[0].device, 1);
+    let mut limited = policy();
+    limited.evaluation_budget = 1;
+    assert_eq!(
+        select(work(), &devices, &budgets, &[route(2, 1000)], &overhead(2, 2),
+            limited, &[1, 2], SelectionMode::Automatic),
+        Err(SelectionError::IncompleteSearch)
+    );
+    assert_eq!(
+        select(work(), &devices, &budgets, &[], &[], policy(), &[1, 1],
+            SelectionMode::Automatic),
+        Err(SelectionError::InvalidSelection)
     );
 }

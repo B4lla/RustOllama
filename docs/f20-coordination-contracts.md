@@ -16,3 +16,12 @@ streaming local y sus tests. El launcher de dos hosts y sus fixtures de ejecuci�
 su propio alcance; no se habilita generación distribuida en el daemon.
 
 [Guía del runner de laboratorio](rpc-two-host-lab.md).
+
+## Selección explícita de placement
+
+`placement_search::select` restringe los dispositivos a una lista de IDs,
+valida reparto manual contiguo con el mismo evaluador de memoria y rutas que
+el automático, y permite planificación exclusivamente local. La selección
+automática rechaza búsquedas incompletas; ninguna propuesta concede una reserva
+ni autoriza el lanzamiento. La integración con inventario autenticado, perfiles
+persistentes, scheduler y UI queda pendiente.

@@ -293,6 +293,19 @@ pub fn search(
     remote: &[RemoteOverhead],
     p: Policy,
 ) -> Result<SearchResult, Error> {
+    let mut search = prepare(workload, devices, budgets, routes, remote, p)?;
+    search.walk(0, &mut Vec::new())?;
+    Ok(search.result)
+}
+
+fn prepare<'a>(
+    workload: Workload,
+    devices: &'a [DeviceCost],
+    budgets: &[Budget],
+    routes: &[RouteCost],
+    remote: &[RemoteOverhead],
+    p: Policy,
+) -> Result<Search<'a>, Error> {
     let n = workload.layer_count as usize;
     if n == 0
         || n > MAX_LAYERS
@@ -406,7 +419,7 @@ pub fn search(
             return Err(Error::Duplicate);
         }
     }
-    let mut search = Search {
+    Ok(Search {
         devices,
         prefix: prefixes,
         pools,
@@ -421,9 +434,7 @@ pub fn search(
             excluded_calibration: 0,
             complete: true,
         },
-    };
-    search.walk(0, &mut Vec::new())?;
-    Ok(search.result)
+    })
 }
 
 /// A proposed split is not effective placement. Verify exact ranges after the
@@ -438,4 +449,130 @@ pub fn observed_matches(
     Ok(summary.nodes == candidate.nodes
         && summary.contiguous_per_device
         && observed.ranges == candidate.ranges)
+}
+
+
+/// Selection is a proposal only. The caller must acquire real reservations
+/// and revalidate observed placement before authorizing an inference attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMode<'a> {
+    Automatic,
+    LocalOnly,
+    Manual(&'a [LayerRange]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionError {
+    Input(Error),
+    InvalidSelection,
+    IncompleteSearch,
+    NoFeasiblePlacement,
+}
+
+impl From<Error> for SelectionError {
+    fn from(error: Error) -> Self {
+        Self::Input(error)
+    }
+}
+
+/// Restrict planning to the explicitly selected devices. LocalOnly never
+/// uses a remote device. Automatic never silently accepts a partial search.
+/// Manual uses the same memory, revision and route evaluator as automatic.
+#[allow(clippy::too_many_arguments)]
+pub fn select(
+    workload: Workload,
+    devices: &[DeviceCost],
+    budgets: &[Budget],
+    routes: &[RouteCost],
+    remote: &[RemoteOverhead],
+    policy: Policy,
+    allowed: &[Device],
+    mode: SelectionMode<'_>,
+) -> Result<Candidate, SelectionError> {
+    if allowed.is_empty()
+        || allowed.len() > MAX_DEVICES
+        || devices.len() > MAX_DEVICES
+        || budgets.len() > MAX_DEVICES
+        || routes.len() > MAX_DEVICES
+        || remote.len() > MAX_EVALUATIONS as usize
+    {
+        return Err(SelectionError::InvalidSelection);
+    }
+    let ids: BTreeSet<_> = allowed.iter().copied().collect();
+    let inventory: BTreeSet<_> = devices.iter().map(|d| d.id).collect();
+    if ids.len() != allowed.len()
+        || inventory.len() != devices.len()
+        || ids.contains(&0)
+        || !ids.is_subset(&inventory)
+    {
+        return Err(SelectionError::InvalidSelection);
+    }
+    let selected: Vec<_> = devices
+        .iter()
+        .filter(|d| {
+            ids.contains(&d.id)
+                && (mode != SelectionMode::LocalOnly || d.node == policy.coordinator)
+        })
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        return Err(SelectionError::NoFeasiblePlacement);
+    }
+    let pools: BTreeSet<_> = selected.iter().map(|d| d.pool).collect();
+    let nodes: BTreeSet<_> = selected.iter().map(|d| d.node).collect();
+    let selected_ids: BTreeSet<_> = selected.iter().map(|d| d.id).collect();
+    let budgets: Vec<_> = budgets
+        .iter()
+        .filter(|b| pools.contains(&b.pool))
+        .copied()
+        .collect();
+    let routes: Vec<_> = routes
+        .iter()
+        .filter(|r| nodes.contains(&r.remote))
+        .copied()
+        .collect();
+    let remote: Vec<_> = remote
+        .iter()
+        .filter(|r| selected_ids.contains(&r.device))
+        .copied()
+        .collect();
+    let mut planner = prepare(workload, &selected, &budgets, &routes, &remote, policy)?;
+    if let SelectionMode::Manual(ranges) = mode {
+        if ranges.is_empty() || ranges.len() > policy.max_devices {
+            return Err(SelectionError::InvalidSelection);
+        }
+        let mut cursor = 0;
+        let mut used = BTreeSet::new();
+        let mut segments = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let index = selected
+                .iter()
+                .position(|d| d.id == r.device)
+                .ok_or(SelectionError::InvalidSelection)?;
+            if r.start != cursor
+                || r.end <= r.start
+                || r.end > workload.layer_count
+                || !used.insert(r.device)
+            {
+                return Err(SelectionError::InvalidSelection);
+            }
+            cursor = r.end;
+            segments.push((index, r.start, r.end));
+        }
+        if cursor != workload.layer_count {
+            return Err(SelectionError::InvalidSelection);
+        }
+        planner.evaluate(&segments)?;
+    } else {
+        planner.walk(0, &mut Vec::new())?;
+    }
+    if !planner.result.complete {
+        return Err(SelectionError::IncompleteSearch);
+    }
+    planner
+        .result
+        .candidates
+        .into_iter()
+        .next()
+        .ok_or(SelectionError::NoFeasiblePlacement)
 }
