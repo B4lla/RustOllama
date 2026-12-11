@@ -45,6 +45,10 @@ impl Hop{
     pub fn abandon(self,session:&mut Session<'_>,now:u64)->Result<(),Error>{
         session.fail_attempt(self.attempt,now,Failure::Other).map_err(|_|Error::Stale)
     }
+    /// Host calls this when DNS/approval is cancelled before fetch.
+    pub fn cancel(self,session:&mut Session<'_>,now:u64)->Result<(),Error>{
+        session.cancel_attempt(self.attempt,now).map_err(|_|Error::Store)
+    }
     fn fingerprint(&self)->Hash{
         let mut h=Sha256::new();h.update(b"f17-upstream-redirect-hop-v1");h.update(self.owner);
         h.update(self.range.fingerprint());h.update(self.attempt.id);h.update([self.count]);h.update(self.issued.to_le_bytes());h.update(self.expires.to_le_bytes());
@@ -119,6 +123,10 @@ pub async fn fetch<C:Future<Output=()>>(remote:&RemotePolicy,scope:&Scope,sessio
             session.commit_attempt(attempt,before,observed).map_err(|_|Error::Store)?;
             Ok(Outcome::Appended(progress))
         },
+        Err(Error::Cancelled)=>{
+            session.cancel_attempt(attempt,observed).map_err(|_|Error::Store)?;
+            Err(Error::Cancelled)
+        },
         Err(e)=>{
             let failure=match e{Error::Transient(f) if finish.is_some_and(|t|t>=now)=>f,_=>Failure::Other};
             session.fail_attempt(attempt,observed,failure).map_err(|_|Error::Store)?;
@@ -168,7 +176,10 @@ async fn fetch_inner<C:Future<Output=()>>(remote:&RemotePolicy,scope:&Scope,sess
             bytes.extend_from_slice(&chunk);
         }Ok(Received::Range(cr,etag,bytes))
     };
-    let received=tokio::select!{biased;_=cancel=>return Err(Error::Cancelled),r=receive=>r?};
+    tokio::pin!(cancel);
+    let received=tokio::select!{biased;_=&mut cancel=>return Err(Error::Cancelled),r=receive=>r?};
+    // Last cancellation check before the synchronous append boundary.
+    tokio::select!{biased;_=&mut cancel=>return Err(Error::Cancelled),_=std::future::ready(())=>{}}
     drop(p);
     let next=current().filter(|n|*n>=now).ok_or(Error::Denied)?;
     hop.check(session,owner,next)?;

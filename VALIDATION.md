@@ -135,3 +135,6 @@ Tres pruebas escritas, no ejecutadas. Sin ejecución de paquetes ni evidencia de
 
 ## F17 retry durable y pausa de descargas
 Cinco pruebas nuevas escritas, no ejecutadas. Snapshot antes de red, recuperación fail-closed y pausa/resume con generación; sin fixtures HTTP ni scheduler/daemon/UI. Ver `docs/evidence/f17-download-retry/closure.md`.
+
+## F17 coordinación y cancelación de descargas
+Seis pruebas nuevas escritas, no ejecutadas. Readiness, claim y fence, cancelación/reanudación durable sin replay. Pendiente Cargo.lock revisado, fixtures HTTP y daemon/IPC/UI. Ver `docs/evidence/f17-download-retry/closure.md`.

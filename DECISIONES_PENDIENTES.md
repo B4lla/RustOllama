@@ -711,3 +711,6 @@ D125–D130, D227–D228 y D247 avanzan sólo en la base de mantenimiento fijo. 
 
 ### F17 D30 persistencia de reintentos y pausa
 Checkpoint v1 aditivo, reloj host comparable para deadlines pendientes, InFlight interrumpido queda Stopped y no se repite. Confirmación exacta de pausa/resume y restart; faltan scheduler/daemon, política de reloj tras reinicio, recuperación Windows y pruebas reales. Sin migración SQL ni nuevas dependencias.
+
+### F17 D30 coordinación de descargas
+Review de claim candidato 60 s; selección explícita sin prioridad automática ni proceso residente. Cancel conserva staging y consume intento, resume manual usa siguiente intento con nuevo Ask; al agotar presupuesto requiere restart revisado. Host debe implementar señal de cancelación, reloj comparable, autorización viva y ciclo daemon; fixtures D30 y réplica D27 pendientes.

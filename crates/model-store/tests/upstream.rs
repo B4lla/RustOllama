@@ -137,3 +137,57 @@ fn upstream_requires_quota_and_live_window_and_renewal_invalidates_old_range(){
     assert!(session.validate_range(&old).is_err());
     assert_eq!(session.progress().received,0);
 }
+
+#[test]
+fn existing_download_dispatch_fences_replay_and_preserves_partial(){
+    use ai_model_store::{Store,download::{Session,Budget},volume_quota::Policy,marketplace::Catalog};
+    let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let mut store=Store::open(d.path()).unwrap();
+    let snapshot=Plan::new([1;32],hf(),1,1_000_000,None,true).unwrap().accept(200,None,&body(false),None,2,true).unwrap();
+    let c=snapshot.review([1;32],review(&snapshot,"model.gguf"),3,true).unwrap();
+    let a=c.preview_download([1;32],4,true).unwrap();let b=c.preview_download([1;32],4,true).unwrap();
+    let e=c.preview_download([1;32],4,true).unwrap();
+    let mut cat=Catalog::new([1;32],[2;32]).unwrap();let rev=cat.merge_upstream([1;32],0,&[c],4,true).unwrap();
+    let h=a.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,a,h,5,true).unwrap();
+    let id=spec.id().to_owned();let budget=Budget{reserved_bytes:8192,jobs:2,chunk_bytes:64};
+    let quota=Policy{max_store_bytes:2*1024*1024,min_free_bytes:1,inventory_limit:100};
+    let session=Session::open_upstream(&mut store,spec,budget,quota,5,true,|_|true).unwrap();
+    let old=session.next().unwrap();let p=session.progress();drop(session);
+    assert!(store.preview_dispatch([9;32],&id,2,6,[1;32],true,||false).is_err());
+    let a=store.preview_dispatch([1;32],&id,2,6,[1;32],true,||false).unwrap();
+    let stale=store.preview_dispatch([1;32],&id,2,6,[2;32],true,||false).unwrap();
+    let h=b.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,b,h,7,true).unwrap();
+    let h=a.fingerprint();let session=a.claim(&mut store,spec,budget,quota,h,7,true,||false).unwrap();
+    assert_eq!(session.progress(),p);assert_eq!(session.checkpoint_generation(),1);
+    assert!(session.validate_range(&old).is_err());drop(session);
+    let h=e.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,e,h,8,true).unwrap();
+    let h=stale.fingerprint();assert!(stale.claim(&mut store,spec,budget,quota,h,8,true,||false).is_err());
+}
+#[cfg(feature="download-http-lab")]
+#[test]
+fn cancelled_hop_is_durable_and_requires_reviewed_resume(){
+    use ai_model_store::{Store,download::{Session,Budget},volume_quota::Policy,marketplace::Catalog,
+        redirect_download::Hop,download_retry::State};
+    let d=tempfile::tempdir().unwrap();
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();}
+    let mut store=Store::open(d.path()).unwrap();
+    let snapshot=Plan::new([1;32],hf(),1,1_000_000,None,true).unwrap().accept(200,None,&body(false),None,2,true).unwrap();
+    let c=snapshot.review([1;32],review(&snapshot,"model.gguf"),3,true).unwrap();
+    let a=c.preview_download([1;32],4,true).unwrap();let b=c.preview_download([1;32],4,true).unwrap();
+    let mut cat=Catalog::new([1;32],[2;32]).unwrap();let rev=cat.merge_upstream([1;32],0,&[c],4,true).unwrap();
+    let h=a.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,a,h,5,true).unwrap();
+    let budget=Budget{reserved_bytes:8192,jobs:2,chunk_bytes:64};
+    let quota=Policy{max_store_bytes:2*1024*1024,min_free_bytes:1,inventory_limit:100};
+    let mut s=Session::open_upstream(&mut store,spec,budget,quota,5,true,|_|true).unwrap();
+    let range=s.next().unwrap();let hop=Hop::start(&mut s,range,[1;32],6,[3;32]).unwrap();
+    hop.cancel(&mut s,7).unwrap();assert!(s.is_paused());assert!(s.next().is_err());drop(s);
+    let h=b.fingerprint();let spec=cat.upstream_download_spec([1;32],rev,b,h,8,true).unwrap();
+    let mut s=Session::open_upstream(&mut store,spec,budget,quota,8,true,|_|true).unwrap();
+    assert_eq!(s.retry_state(),State::Cancelled{attempt:0});let p=s.progress();let g=s.checkpoint_generation();
+    assert!(s.set_paused(p,g,false,true).is_err());
+    s.resume_cancelled(p,g,9,true).unwrap();
+    let range=s.next().unwrap();assert!(Hop::start(&mut s,range,[1;32],9,[4;32]).is_err());
+    let range=s.next().unwrap();let hop=Hop::start(&mut s,range,[1;32],10,[4;32]).unwrap();
+    assert_eq!(hop.attempt_number(),1);hop.cancel(&mut s,11).unwrap();
+}

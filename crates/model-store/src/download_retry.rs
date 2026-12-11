@@ -11,7 +11,7 @@ pub enum Failure{Timeout,TransientStatus{status:u16,retry_after_ms:Option<u64>},
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Stop{Denied,Stale,Busy,TooEarly,Terminal,Invalid}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
-pub enum State{Ready,InFlight{attempt:u8},Waiting{retry:u8,not_before_ms:u64},Stopped,Complete}
+pub enum State{Ready,InFlight{attempt:u8},Waiting{retry:u8,not_before_ms:u64},Cancelled{attempt:u8},Stopped,Complete}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Attempt{pub(crate) id:Hash,pub(crate) number:u8}
 impl Attempt{pub fn number(self)->u8{self.number}}
@@ -51,6 +51,7 @@ impl Gate{
             State::Waiting{retry,not_before_ms} if retry>0&&retry<=MAX_RETRIES
                 &&usize::from(retry)==s.nonces.len()&&not_before_ms>s.observed
                 &&not_before_ms-s.observed<=MAX_WAIT_MS=>s.state,
+            State::Cancelled{attempt} if attempt<=MAX_RETRIES&&usize::from(attempt)+1==s.nonces.len()=>s.state,
             State::Stopped=>State::Stopped,
             _=>return Err(Stop::Invalid),
         };
@@ -68,7 +69,7 @@ impl Gate{
             State::Waiting{retry,not_before_ms} if now>=not_before_ms=>retry,
             State::Waiting{..}=>return Err(Stop::TooEarly),
             State::InFlight{..}=>return Err(Stop::Busy),
-            State::Stopped|State::Complete=>return Err(Stop::Terminal),
+            State::Cancelled{..}|State::Stopped|State::Complete=>return Err(Stop::Terminal),
         };
         if number>MAX_RETRIES||self.nonces.contains(&nonce){return Err(Stop::Invalid);}
         let mut h=Sha256::new();h.update(b"f17-download-retry-attempt-v1");h.update(nonce);
@@ -103,6 +104,19 @@ impl Gate{
             }
         }else{State::Stopped};
         Ok(self.state)
+    }
+    /// A known cancellation before append is not a transient failure.
+    pub(crate) fn cancel(&mut self,a:Attempt,p:Progress,now:u64)->Result<(),Stop>{
+        self.check(a,p,now)?;
+        self.observed=now;self.attempt=None;self.state=State::Cancelled{attempt:a.number};Ok(())
+    }
+    /// User-reviewed resume consumes the next attempt; never silently
+    /// replenishes the retry budget or reuses the cancelled approval.
+    pub(crate) fn resume_cancelled(&mut self,now:u64)->Result<(),Stop>{
+        let State::Cancelled{attempt}=self.state else{return Err(Stop::Terminal);};
+        if now<self.observed||attempt>=MAX_RETRIES{return Err(Stop::Terminal);}
+        let not_before_ms=now.checked_add(1).ok_or(Stop::Invalid)?;
+        self.observed=now;self.state=State::Waiting{retry:attempt+1,not_before_ms};Ok(())
     }
     pub(crate) fn committed(&mut self,a:Attempt,before:Progress,after:Progress,now:u64)->Result<(),Stop>{
         self.check(a,before,now)?;
@@ -184,6 +198,29 @@ mod tests{
         assert!(Gate::restore(p(),Some(&saved)).is_err());
         let next=Progress{received:128,..p()};
         assert!(Gate::restore(next,g.snapshot().as_ref()).is_err());
+    }
+    #[test]
+    fn cancelled_attempt_requires_explicit_resume_and_retains_budget(){
+        let mut g=Gate::default();let a=g.begin(p(),10,[1;32]).unwrap();
+        g.cancel(a,p(),11).unwrap();
+        let mut g=Gate::restore(p(),g.snapshot().as_ref()).unwrap();
+        assert_eq!(g.state(),State::Cancelled{attempt:0});
+        assert_eq!(g.begin(p(),12,[2;32]),Err(Stop::Terminal));
+        assert!(g.resume_cancelled(10).is_err());
+        g.resume_cancelled(12).unwrap();
+        assert_eq!(g.begin(p(),12,[2;32]),Err(Stop::TooEarly));
+        assert_eq!(g.begin(p(),13,[1;32]),Err(Stop::Invalid));
+        let b=g.begin(p(),13,[2;32]).unwrap();assert_eq!(b.number(),1);
+    }
+    #[test]
+    fn cancellation_at_last_attempt_does_not_refill_budget(){
+        let mut g=Gate::default();let mut a=g.begin(p(),10,[1;32]).unwrap();let mut now=10;
+        for n in 1..=MAX_RETRIES{
+            g.cancel(a,p(),now).unwrap();g.resume_cancelled(now).unwrap();now+=1;
+            a=g.begin(p(),now,[n+1;32]).unwrap();
+        }
+        g.cancel(a,p(),now).unwrap();assert!(g.resume_cancelled(now).is_err());
+        assert_eq!(g.state(),State::Cancelled{attempt:MAX_RETRIES});
     }
     #[test]
     fn cancellation_and_overflow_never_retry(){

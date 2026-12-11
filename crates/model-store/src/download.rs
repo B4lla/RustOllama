@@ -149,6 +149,7 @@ impl<'a> Session<'a>{
         }
         let prefix:Hash=hasher.clone().finalize().into();
         if prefix!=c.prefix{return Err(Error::Integrity);}
+        if !progress(c.received){return Err(Error::Cancelled);}
         if size>c.received{file.set_len(c.received)?;file.sync_all()?;}
         #[cfg(unix)]{File::open(&dir)?.sync_all()?;}
         let retry=super::download_retry::Gate::restore(Progress{received:c.received,total:c.total,checkpoint:c.prefix},c.retry.as_ref()).map_err(|_|Error::Integrity)?;
@@ -224,11 +225,32 @@ impl<'a> Session<'a>{
             ||self.c.generation!=generation||self.progress()!=expected
             ||matches!(self.retry.state(),super::download_retry::State::InFlight{..})
             ||read_checkpoint(&self.dir)?!=self.c{return Err(Error::Stale);}
-        if !paused{self.check_quota()?;}
+        if !paused{
+            if matches!(self.retry.state(),super::download_retry::State::Cancelled{..}){return Err(Error::Denied);}
+            self.check_quota()?;
+        }
         let next=Checkpoint{paused,generation:generation.checked_add(1).ok_or(Error::Capacity)?,..self.c.clone()};
         self.replace_checkpoint(next)?;Ok(self.progress())
     }
+    /// Explicit resume of a known pre-append cancellation, without losing
+    /// verified prefix or granting new network authority.
+    pub fn resume_cancelled(&mut self,expected:Progress,generation:u64,now:u64,confirmed:bool)->Result<Progress>{
+        if !confirmed||!self.c.paused||self.failed||self.progress()!=expected||self.c.generation!=generation
+            ||!self.spec.upstream_window.is_some_and(|(i,e)|i<=now&&now<e){return Err(Error::Denied);}
+        self.check_quota()?;
+        let generation=generation.checked_add(1).ok_or(Error::Capacity)?;
+        self.retry.resume_cancelled(now).map_err(|_|Error::Stale)?;
+        let next=Checkpoint{paused:false,generation,retry:self.retry.snapshot(),..self.c.clone()};
+        self.replace_checkpoint(next)?;Ok(self.progress())
+    }
+    /// Claim one existing job in a new generation under the Store lock.
+    pub(crate) fn fence_dispatch(&mut self)->Result<()>{
+        let generation=self.c.generation.checked_add(1).ok_or(Error::Capacity)?;
+        self.replace_checkpoint(Checkpoint{generation,..self.c.clone()})
+    }
     fn replace_checkpoint(&mut self,next:Checkpoint)->Result<()>{
+        if self.failed{return Err(Error::Stale);}
+        if read_checkpoint(&self.dir)?!=self.c{self.failed=true;return Err(Error::Stale);}
         if let Err(e)=save(&self.dir,&next,false){self.failed=true;return Err(e);}
         self.c=next;Ok(())
     }
@@ -252,6 +274,14 @@ impl<'a> Session<'a>{
         let p=self.progress();self.retry.fail(a,p,now,f).map_err(|_|Error::Stale)?;self.persist_retry()
     }
     #[cfg(feature="download-http-lab")]
+    pub(crate) fn cancel_attempt(&mut self,a:super::download_retry::Attempt,now:u64)->Result<()>{
+        if self.failed{return Err(Error::Stale);}
+        let generation=self.c.generation.checked_add(1).ok_or(Error::Capacity)?;
+        let p=self.progress();self.retry.cancel(a,p,now).map_err(|_|Error::Stale)?;
+        let next=Checkpoint{paused:true,generation,retry:self.retry.snapshot(),..self.c.clone()};
+        self.replace_checkpoint(next)
+    }
+    #[cfg(feature="download-http-lab")]
     pub(crate) fn commit_attempt(&mut self,a:super::download_retry::Attempt,before:Progress,now:u64)->Result<()>{
         let after=self.progress();self.retry.committed(a,before,after,now).map_err(|_|Error::Stale)
     }
@@ -265,7 +295,7 @@ impl<'a> Session<'a>{
     pub fn progress(&self)->Progress{Progress{received:self.c.received,total:self.c.total,checkpoint:self.c.prefix}}
     pub fn next(&self)->Result<Range>{
         if self.failed||self.c.received==self.c.total{return Err(Error::Incomplete);}
-        if self.c.paused{return Err(Error::Denied);}
+        if self.c.paused||matches!(self.retry.state(),super::download_retry::State::Stopped|super::download_retry::State::Cancelled{..}){return Err(Error::Denied);}
         let n=(self.c.total-self.c.received).min(self.budget.chunk_bytes);
         Ok(Range{job:self.spec.id.clone(),url:self.spec.url.clone(),owner:self.spec.owner,start:self.c.received,end:self.c.received+n-1,total:self.c.total,
             etag:self.c.etag.clone(),checkpoint:self.c.prefix,upstream_window:self.spec.upstream_window,generation:self.c.generation})
@@ -338,7 +368,7 @@ impl<'a> Session<'a>{
     /// merely because the remote returned 200, 416 or a new ETag.
     pub fn preview_restart(&self,now:u64,nonce:Hash,authorized:bool)->Result<RestartReview>{
         if !authorized||self.failed||nonce==[0;32]||now==0
-            ||(self.c.received==0&&self.retry.state()!=super::download_retry::State::Stopped){return Err(Error::Denied);}
+            ||(self.c.received==0&&!matches!(self.retry.state(),super::download_retry::State::Stopped|super::download_retry::State::Cancelled{..})){return Err(Error::Denied);}
         if matches!(self.retry.state(),super::download_retry::State::InFlight{..}){return Err(Error::Denied);}
         if self.spec.upstream_window.is_some_and(|(i,e)|now<i||now>=e){return Err(Error::Denied);}
         let current=read_checkpoint(&self.dir)?;
