@@ -61,6 +61,7 @@ Estado de código y evidencia se registran por separado. Ningún backend o plata
 | Redacción de diagnóstico privado | Captura acotada, supresión por defecto, patrones conocidos, bridge durable | 8 tests escritos; no garantiza detección universal ni autorización de salida remota, sin ejecución |
 | Recibo remoto de credenciales | Wire finito, hash/longitud, entrega lineal tras cierre y revalidación | 6 tests SQLx escritos; mTLS y envío real, artefactos y consumidores pendientes |
 | Consumidor Git de credenciales | Target HTTPS/refs tipados, digests, plan clone/fetch/PR, dispatch one-shot | 5 tests escritos; proceso/GCM/SSH/API/egress reales y push pendientes |
+| Consumidor de conectores | Catálogo read-only, scope cuenta/tenant/recurso, vault one-shot, journal V2 y recibo | 5 tests SQLx escritos; adapters oficiales/HTTP/MCP, backend y validación pendientes |
 | Otros proveedores / CLI Claude | No integrado; sin auth, procesos, transporte, costes ni cuota efectiva | N/D |
 | Harness local | Máquina de estados pura, tool contract, broker, presupuestos y evidencia de laboratorio | Tests escritos; no ejecutados, no modelo ni herramientas reales |
 | Contexto/compactación local | Ledger y gate puros, recibos suministrados por host, preview/undo | Tests escritos; tokenizer, persistencia, retención y UI no validados |

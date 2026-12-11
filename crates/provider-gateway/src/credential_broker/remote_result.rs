@@ -18,7 +18,7 @@ pub struct Completion {
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { GitClone, GitFetch, GitPullRequestRead, GitPush, NativeProvider }
+enum Action { GitClone, GitFetch, GitPullRequestRead, GitPush, NativeProvider, ConnectorRead }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +64,10 @@ impl PendingReceipt {
                     GitAction::PullRequestRead => Action::GitPullRequestRead,
                     GitAction::Push => Action::GitPush,
                 }
+            },
+            Operation::Connector(_) => {
+                if completion.tokens.is_some() || !completion.zero_additional_cost { return Err(Error::Budget); }
+                Action::ConnectorRead
             },
             Operation::Native(op) => {
                 if !completion.zero_additional_cost

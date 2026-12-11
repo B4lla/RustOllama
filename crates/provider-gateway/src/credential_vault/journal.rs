@@ -334,7 +334,7 @@ impl<B: OsStore> DurableVault<B> {
         self.vault.advance(now).map_err(Error::Vault)?;
         let intent = self.pending.as_ref().ok_or(Error::Recovery)?;
         let slot = intent.slot.checked(&self.journal.owner)?;
-        if slot.purpose == Purpose::NativeProvider && !zero_additional_cost { return Err(Error::Recovery); }
+        if matches!(slot.purpose, Purpose::NativeProvider | Purpose::Connector) && !zero_additional_cost { return Err(Error::Recovery); }
         self.vault.records.insert(slot.locator, Record { slot, state: State::Revoked });
         self.last_recovery = Some(evidence.as_str().to_owned());
         self.clear().await

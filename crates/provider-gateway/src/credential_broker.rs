@@ -6,6 +6,7 @@
 pub mod journal;
 pub mod remote_result;
 pub mod git_adapter;
+pub mod connector_adapter;
 use super::{AccountKey,AccountSnapshot,Billing,Binding,Mode,Negotiated,Scope,ThreadBinding};
 use ai_domain::{EvidenceId,JobId,RunId};
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
@@ -42,7 +43,7 @@ pub struct Job {
     pub fence:u64,pub deadline_ms:u64,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Service { Git,NativeProvider }
+pub enum Service { Git,NativeProvider,Connector }
 /// Random opaque locator created by the trusted registry, NOT a hash of
 /// a password/token and NOT a vault credential. Kept on the principal.
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -66,7 +67,7 @@ pub struct NativeOperation {
     pub max_tokens:u64,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum Operation { Git(GitOperation),Native(Box<NativeOperation>) }
+pub enum Operation { Git(GitOperation),Native(Box<NativeOperation>),Connector(connector_adapter::ConnectorOperation) }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Limits { pub max_result_bytes:u64,pub effect_ms:u64 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -110,6 +111,9 @@ fn check(access:&Access,live:&Live,now:u64)->Result<(),Error> {
             if ![g.repository,g.remote,g.parameters].into_iter().all(valid)
                 ||(g.action==GitAction::Push)!=g.push_precondition.is_some()
                 ||g.push_precondition.is_some_and(|p|!valid(p)) { return Err(Error::Invalid); }
+        },
+        (Operation::Connector(c),Service::Connector,None)=>{
+            if !c.valid_for(&access.credential.account) { return Err(Error::Scope); }
         },
         (Operation::Native(n),Service::NativeProvider,Some(p))=>{
             let b:&Binding=n.thread.binding();
@@ -340,6 +344,7 @@ impl Broker {
         let usage_ok=match &d.access.operation {
             Operation::Native(n)=>r.tokens.is_some_and(|t|t<=n.max_tokens)&&r.zero_additional_cost,
             Operation::Git(_)=>r.tokens.is_none(),
+            Operation::Connector(_)=>r.tokens.is_none()&&r.zero_additional_cost,
         };
         if !r.redaction_verified||!r.effects_resolved||r.outcome==Outcome::Ambiguous
             ||!valid(r.result_sha256)||r.result_bytes>d.access.limits.max_result_bytes
@@ -426,7 +431,7 @@ impl Broker {
         let e=self.entries.get(&g.id).filter(|e|&e.grant==g).ok_or(Error::Stale)?;
         if e.phase!=Phase::Unknown { return Err(Error::State); }
         if !confirmed||!effects_resolved||self.evidence.contains(evidence.as_str())
-            ||matches!(&e.review.access.operation,Operation::Native(_))&&!zero_additional_cost { return Err(Error::Evidence); }
+            ||matches!(&e.review.access.operation,Operation::Native(_)|Operation::Connector(_))&&!zero_additional_cost { return Err(Error::Evidence); }
         self.evidence.insert(evidence.as_str().to_owned());
         self.transition(g.id,Phase::Reconciled,Some(evidence),None)
     }

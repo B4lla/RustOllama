@@ -19,6 +19,29 @@ impl From<Error> for JournalError {
     fn from(error: Error) -> Self { Self::Broker(error) }
 }
 
+// V1 represented Git/native as booleans. V2 uses named service tags.
+// An old reader rejects V2 instead of interpreting connector as Git.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServiceName { Git, NativeProvider, Connector }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ServiceWire { Legacy(bool), Named(ServiceName) }
+impl ServiceWire {
+    fn from_service(s: Service) -> Self {
+        Self::Named(match s { Service::Git => ServiceName::Git, Service::NativeProvider => ServiceName::NativeProvider, Service::Connector => ServiceName::Connector })
+    }
+    fn service(self) -> Service {
+        match self {
+            Self::Legacy(false) | Self::Named(ServiceName::Git) => Service::Git,
+            Self::Legacy(true) | Self::Named(ServiceName::NativeProvider) => Service::NativeProvider,
+            Self::Named(ServiceName::Connector) => Service::Connector,
+        }
+    }
+    fn version_matches(self, version: u8) -> bool {
+        matches!((self, version), (Self::Legacy(_), 1) | (Self::Named(_), 2))
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hold {
@@ -28,7 +51,8 @@ struct Hold {
     job: String,
     account: AccountIndex,
     locator: Hash,
-    native: bool,
+    #[serde(rename = "native")]
+    service: ServiceWire,
     vault_use: bool,
 }
 
@@ -38,7 +62,7 @@ impl Hold {
         let a = d.access();
         Self { epoch: g.broker_epoch, grant_id: g.id, node: a.node.id,
             job: a.job.id.as_str().to_owned(), account: account_index(&a.credential.account),
-            locator: a.credential.id, native: a.credential.service == Service::NativeProvider, vault_use: false }
+            locator: a.credential.id, service: ServiceWire::from_service(a.credential.service), vault_use: false }
     }
 }
 
@@ -52,7 +76,7 @@ struct Checkpoint {
     credentials: Vec<Hash>,
     jobs: Vec<String>,
     accounts: Vec<AccountIndex>,
-    locators: Vec<(Hash, AccountIndex, bool, u64)>,
+    locators: Vec<(Hash, AccountIndex, ServiceWire, u64)>,
     evidence: Vec<String>,
     hold: Option<Hold>,
 }
@@ -67,18 +91,18 @@ fn unique<T: Ord>(values: &[T], max: usize) -> bool {
 
 impl Checkpoint {
     fn capture(b: &Broker, epochs: &[Hash], hold: Option<Hold>) -> Self {
-        Self { version: 1, clock_ms: b.now, epochs: epochs.to_vec(),
+        Self { version: 2, clock_ms: b.now, epochs: epochs.to_vec(),
             nodes: b.revoked_nodes.iter().copied().collect(),
             credentials: b.revoked_credentials.iter().copied().collect(),
             jobs: b.revoked_jobs.iter().cloned().collect(),
             accounts: b.revoked_accounts.iter().cloned().collect(),
             locators: b.locator_accounts.iter().map(|(id, (account, service, generation))|
-                (*id, account.clone(), *service == Service::NativeProvider, *generation)).collect(),
+                (*id, account.clone(), ServiceWire::from_service(*service), *generation)).collect(),
             evidence: b.evidence.iter().cloned().collect(), hold }
     }
 
     fn validate(&self) -> Result<(), JournalError> {
-        if self.version != 1 || self.epochs.is_empty() || !unique(&self.epochs, MAX_EPOCHS)
+        if !matches!(self.version, 1 | 2) || self.epochs.is_empty() || !unique(&self.epochs, MAX_EPOCHS)
             || !self.epochs.iter().copied().all(valid)
             || !unique(&self.nodes, MAX_REVOCATIONS) || !self.nodes.iter().copied().all(valid)
             || !unique(&self.credentials, MAX_REVOCATIONS) || !self.credentials.iter().copied().all(valid)
@@ -87,13 +111,14 @@ impl Checkpoint {
             || !unique(&self.evidence, MAX_EVIDENCE) || self.evidence.iter().any(|id| EvidenceId::parse(id).is_err())
             || self.locators.len() > MAX_GRANTS
             || self.locators.iter().map(|r| r.0).collect::<BTreeSet<_>>().len() != self.locators.len()
-            || self.locators.iter().any(|(id, account, _, generation)| !valid(*id) || !valid_account(account) || *generation == 0) {
+            || self.locators.iter().any(|(id, account, service, generation)| !valid(*id) || !valid_account(account) || *generation == 0 || !service.version_matches(self.version)) {
             return Err(JournalError::Invalid);
         }
         if let Some(h) = &self.hold {
             if !self.epochs.contains(&h.epoch) || h.grant_id == 0 || !valid(h.node)
                 || JobId::parse(&h.job).is_err() || !valid_account(&h.account)
-                || !self.locators.iter().any(|(id, a, native, _)| *id == h.locator && *a == h.account && *native == h.native) {
+                || !h.service.version_matches(self.version)
+                || !self.locators.iter().any(|(id, a, service, _)| *id == h.locator && *a == h.account && service.service() == h.service.service()) {
                 return Err(JournalError::Invalid);
             }
         }
@@ -159,6 +184,7 @@ pub struct DurableBroker {
     hold: Option<Hold>,
     live: Option<Grant>,
     poisoned: bool,
+    connector_outcome: Option<Outcome>,
 }
 
 impl DurableBroker {
@@ -166,7 +192,7 @@ impl DurableBroker {
         let broker = Broker::new(epoch, now)?;
         let epochs = vec![epoch];
         journal.insert(&Checkpoint::capture(&broker, &epochs, None)).await?;
-        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false })
+        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false, connector_outcome: None })
     }
 
     /// Requires a trusted expected revision and a fresh random epoch.
@@ -182,12 +208,12 @@ impl DurableBroker {
         broker.revoked_credentials = c.credentials.into_iter().collect();
         broker.revoked_jobs = c.jobs.into_iter().collect();
         broker.revoked_accounts = c.accounts.into_iter().collect();
-        broker.locator_accounts = c.locators.into_iter().map(|(id, a, native, g)|
-            (id, (a, if native { Service::NativeProvider } else { Service::Git }, g))).collect();
+        broker.locator_accounts = c.locators.into_iter().map(|(id, a, service, g)|
+            (id, (a, service.service(), g))).collect();
         broker.evidence = c.evidence.into_iter().collect();
         let mut epochs = c.epochs;
         epochs.push(epoch);
-        let mut this = Self { broker, journal, revision, epochs, hold: c.hold, live: None, poisoned: false };
+        let mut this = Self { broker, journal, revision, epochs, hold: c.hold.map(|mut h| { h.service = ServiceWire::from_service(h.service.service()); h }), live: None, poisoned: false, connector_outcome: None };
         this.persist().await?;
         Ok(this)
     }
@@ -243,6 +269,7 @@ impl DurableBroker {
         let dispatch = self.broker.redeem(now, grant, authenticated, live)?;
         self.hold = Some(Hold::from_dispatch(&dispatch));
         self.live = Some(grant);
+        self.connector_outcome = None;
         self.persist().await?;
         Ok(dispatch)
     }
@@ -255,6 +282,14 @@ impl DurableBroker {
     /// Bridge to the durable vault. Record the dependency before touching
     /// that journal so a cancellation cannot take the non-vault release path.
     pub async fn use_vault_secret<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
+        live: &Live, consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), JournalError> {
+        if matches!(&d.access().operation, Operation::Connector(_)) {
+            return Err(JournalError::Broker(Error::Denied));
+        }
+        self.use_vault_secret_inner(vault, now, d, live, consume).await
+    }
+
+    async fn use_vault_secret_inner<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
         live: &Live, consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
         if self.broker.entries.get(&d.grant().id).is_some_and(|e| e.local_secret_claimed) {
@@ -285,8 +320,38 @@ impl DurableBroker {
         projected.ok_or(JournalError::Vault)
     }
 
+    /// Typed connector path is the only durable broker entry point for
+    /// connector custody. No generic callback exposed to workers.
+    pub async fn execute_connector<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
+        live: &Live, request: &super::connector_adapter::Request, host: &super::connector_adapter::HostObservation,
+        adapter: &mut impl super::connector_adapter::LocalConnectorAdapter) -> Result<Outcome, JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.revalidate(now, d, live)?;
+        let prepared = match super::connector_adapter::prepare(now, d, request, host) {
+            Ok(p) => p,
+            Err(_) => {
+                self.broker.interrupt(now, &d.grant())?;
+                return Err(JournalError::Broker(Error::Denied));
+            }
+        };
+        let mut outcome = None;
+        self.use_vault_secret_inner(vault, now, d, live, |secret| {
+            let result = adapter.execute(&prepared, secret);
+            outcome = Some(result);
+            if result == Outcome::Ambiguous { Err(()) } else { Ok(()) }
+        }).await?;
+        let result = outcome.ok_or(JournalError::Vault)?;
+        self.connector_outcome = Some(result);
+        Ok(result)
+    }
+
     pub async fn finish(&mut self, now: u64, d: Dispatch, result: ResultMetadata, live: &Live) -> Result<(), JournalError> {
         self.same_live(&d.grant())?;
+        if matches!(&d.access().operation, Operation::Connector(_))
+            && (self.connector_outcome != Some(result.outcome) || !result.zero_additional_cost) {
+            self.broker.interrupt(now, &d.grant())?;
+            return Err(JournalError::Broker(Error::Evidence));
+        }
         self.broker.finish(now, d, result, live)?;
         // Retain hold until the consumer and (if used) vault are finalized.
         self.persist().await
@@ -412,6 +477,7 @@ impl DurableBroker {
     async fn clear(&mut self) -> Result<(), JournalError> {
         self.hold = None;
         self.live = None;
+        self.connector_outcome = None;
         self.persist().await
     }
 
@@ -423,7 +489,7 @@ impl DurableBroker {
         self.healthy()?;
         let h = self.hold.as_ref().ok_or(JournalError::Recovery)?;
         if self.live.is_some() || !confirmed || !effects_resolved || (h.vault_use && !vault_resolved)
-            || (h.native && !zero_additional_cost) || self.broker.evidence.contains(evidence.as_str())
+            || (matches!(h.service.service(), Service::NativeProvider | Service::Connector) && !zero_additional_cost) || self.broker.evidence.contains(evidence.as_str())
             || self.broker.evidence.len() >= MAX_EVIDENCE {
             return Err(JournalError::Recovery);
         }

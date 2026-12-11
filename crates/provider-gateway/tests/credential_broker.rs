@@ -436,6 +436,117 @@ mod durable_vault_tests {
         b.release_vault(&mut vault,&g).await.unwrap();
         assert!(!b.dispatch_held());
     }
+
+    fn connector_access() -> (c::Access, c::connector_adapter::Request) {
+        use c::connector_adapter::{ReadAction,Request};
+        let mut a=access();
+        a.credential.service=c::Service::Connector;
+        a.credential.account.provider=p::ProviderId::parse("vercel").unwrap();
+        let req=Request::new(ReadAction::VercelProject,[61;32],[62;32]).unwrap();
+        a.operation=c::Operation::Connector(req.operation());
+        (a,req)
+    }
+    fn connector_host(a:&c::Access,req:&c::connector_adapter::Request)->c::connector_adapter::HostObservation {
+        c::connector_adapter::HostObservation {account:a.credential.account.clone(),operation:req.operation(),
+            policy_revision:a.policy_revision,observed_ms:1,valid_until_ms:100,official_adapter_verified:true,
+            account_and_tenant_verified:true,resource_verified:true,read_scope_verified:true,exact_egress_verified:true,
+            redirects_disabled:true,zero_additional_cost_verified:true,no_raw_output_verified:true}
+    }
+    struct ConnectorFixture { calls: usize, outcome: c::Outcome }
+    impl c::connector_adapter::LocalConnectorAdapter for ConnectorFixture {
+        fn execute(&mut self, p:&c::connector_adapter::Prepared, secret:&[u8])->c::Outcome {
+            self.calls+=1;
+            assert_eq!(p.account().provider.as_str(),"vercel");
+            assert_eq!(p.request().resource(),[62;32]);
+            assert_eq!(secret,b"fixture-only-secret");
+            self.outcome
+        }
+    }
+    #[tokio::test]
+    async fn connector_custody_exact_read_and_receipt() {
+        use c::{journal as authority,remote_result::Completion};
+        let p=pool().await;let (a,req)=connector_access();let l=live(&a);
+        let mut s=slot(&a);s.purpose=v::Purpose::Connector;
+        let mut vault=j::DurableVault::initialize(Store::default(),journal(&p),0).await.unwrap();
+        vault.create(1,s,secret(),true).await.unwrap();
+        let mut b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap();
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let d=b.redeem(3,g,a.node,&l).await.unwrap();
+        assert!(b.use_vault_secret(&mut vault,4,&d,&l,|_|panic!("generic connector access")).await.is_err());
+        let host=connector_host(&a,&req);let mut adapter=ConnectorFixture{calls:0,outcome:c::Outcome::Completed};
+        assert_eq!(b.execute_connector(&mut vault,4,&d,&l,&req,&host,&mut adapter).await,Ok(c::Outcome::Completed));
+        assert!(b.execute_connector(&mut vault,4,&d,&l,&req,&host,&mut adapter).await.is_err());
+        assert_eq!(adapter.calls,1);
+        let receipt=b.complete_remote(5,d,ev("done"),Completion{outcome:c::Outcome::Completed,tokens:None,
+            zero_additional_cost:true,effects_resolved:true},&l).await.unwrap();
+        b.release_vault(&mut vault,&g).await.unwrap();
+        assert_eq!(b.publish_remote(6,receipt,a.node,&l).unwrap(),br#"{"version":1,"action":"connector_read","status":"completed"}"#);
+    }
+    #[tokio::test]
+    async fn connector_rejects_wrong_provider_target_cost_and_purpose() {
+        use c::journal as authority;
+        for case in 0..4 {
+            let p=pool().await;let (mut a,req)=connector_access();
+            if case==0 {a.credential.account.provider=p::ProviderId::parse("neon").unwrap();}
+            let l=live(&a);let mut s=slot(&a);
+            if case!=3 {s.purpose=v::Purpose::Connector;}
+            let mut vault=j::DurableVault::initialize(Store::default(),journal(&p),0).await.unwrap();
+            vault.create(1,s,secret(),true).await.unwrap();
+            let mut b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap();
+            let r=b.review(1,a.clone(),&l,ev("review"),20);
+            if case==0 {assert!(r.is_err());continue;}
+            let g=b.issue(2,r.unwrap(),&l,[11;32],true,false).await.unwrap();let d=b.redeem(3,g,a.node,&l).await.unwrap();
+            let mut host=connector_host(&a,&req);
+            if case==1 {host.zero_additional_cost_verified=false;}
+            if case==2 {host.operation=c::connector_adapter::Request::new(req.action(),[63;32],[62;32]).unwrap().operation();}
+            let mut adapter=ConnectorFixture{calls:0,outcome:c::Outcome::Completed};
+            assert!(b.execute_connector(&mut vault,4,&d,&l,&req,&host,&mut adapter).await.is_err());
+            assert_eq!(adapter.calls,0);assert!(b.dispatch_held());
+        }
+    }
+    #[tokio::test]
+    async fn connector_recovery_requires_cost_and_preserves_service() {
+        use c::journal as authority;
+        let p=pool().await;let (a,_)=connector_access();let l=live(&a);
+        let mut b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap();
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=b.redeem(3,g,a.node,&l).await.unwrap();let rev=b.revision();drop(b);
+        let mut b=authority::DurableBroker::open(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),rev,[12;32],4).await.unwrap();
+        assert!(b.recovery_required());
+        assert!(b.reconcile_recovered(4,ev("recovered"),true,true,true,false).await.is_err());
+        b.reconcile_recovered(4,ev("recovered"),true,true,true,true).await.unwrap();
+        assert!(b.review(5,a,&l,ev("again"),20).is_err());
+    }
+    #[tokio::test]
+    async fn connector_completion_without_adapter_is_denied() {
+        use c::{journal as authority,remote_result::Completion};
+        let p=pool().await;let (a,_)=connector_access();let l=live(&a);
+        let mut b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap();
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();let d=b.redeem(3,g,a.node,&l).await.unwrap();
+        assert!(b.complete_remote(4,d,ev("done"),Completion{outcome:c::Outcome::Completed,tokens:None,zero_additional_cost:true,effects_resolved:true},&l).await.is_err());
+        assert_eq!(b.phase(&g),Some(c::Phase::Unknown));
+    }
+    #[tokio::test]
+    async fn legacy_authority_checkpoint_upgrades_without_losing_revocations() {
+        use c::journal as authority;
+        let p=pool().await;let a=access();let l=live(&a);
+        let mut b=authority::DurableBroker::initialize(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),[10;32],0).await.unwrap();
+        let r=b.review(1,a.clone(),&l,ev("review"),20).unwrap();let g=b.issue(2,r,&l,[11;32],true,false).await.unwrap();
+        let _d=b.redeem(3,g,a.node,&l).await.unwrap();
+        let rev=b.revision();drop(b);
+        let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
+        let mut legacy:serde_json::Value=serde_json::from_str(&raw).unwrap();
+        legacy["version"]=serde_json::json!(1);
+        for row in legacy["locators"].as_array_mut().unwrap() {row[2]=serde_json::json!(false);}
+        legacy["hold"]["native"]=serde_json::json!(false);
+        sqlx::query("UPDATE credential_authority SET revision=revision+1,snapshot=?").bind(legacy.to_string()).execute(&p).await.unwrap();
+        let mut b=authority::DurableBroker::open(authority::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner),rev+1,[12;32],4).await.unwrap();
+        assert!(b.recovery_required());
+        b.reconcile_recovered(4,ev("recovered"),true,true,true,false).await.unwrap();
+        assert!(b.review(5,a,&l,ev("again"),20).is_err());
+        let raw:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["version"],2);
+    }
 }
 
 mod durable_broker_tests {

@@ -30,7 +30,7 @@ impl Slot {
         self.locator == credential.id && self.generation == credential.generation
             && self.account == credential.account
             && matches!((self.purpose, credential.service),
-                (Purpose::Git, Service::Git) | (Purpose::NativeProvider, Service::NativeProvider))
+                (Purpose::Git, Service::Git) | (Purpose::NativeProvider, Service::NativeProvider) | (Purpose::Connector, Service::Connector))
     }
     fn target(&self) -> String {
         use std::fmt::Write;
@@ -181,7 +181,7 @@ impl<B: OsStore> Vault<B> {
 
     /// Revocation precedes physical deletion, including on failure. Never
     /// delete while a dispatched or uncertain effect still owns the slot.
-    /// Connector use is not wired to the broker; only management is supported.
+    /// All services use the same locator revocation and deletion boundary.
     pub fn remove(&mut self, now: u64, authority: &mut Broker, slot: &Slot, confirmed: bool) -> Result<(), Error> {
         self.advance(now)?;
         if !confirmed { return Err(Error::Denied); }
