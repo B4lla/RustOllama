@@ -240,6 +240,8 @@ pub struct Permit {
     revocation: oneshot::Receiver<()>,
     _budget: Option<BudgetLease>,
     rate: Option<RateLimits>,
+    #[cfg(feature = "rpc-mtls")]
+    _session: Option<crate::rpc_sessions::SessionLease>,
 }
 impl Permit {
     pub fn review(
@@ -299,6 +301,8 @@ impl Permit {
             revocation,
             _budget: None,
             rate: None,
+            #[cfg(feature = "rpc-mtls")]
+            _session: None,
         })
     }
     /// Budgeted admission for a host-reviewed non-TLS stream.
@@ -328,6 +332,12 @@ impl Permit {
     #[cfg(feature = "rpc-mtls")]
     pub(crate) fn with_budget(mut self, lease: Option<BudgetLease>) -> Self {
         self._budget = lease;
+        self
+    }
+
+    #[cfg(feature = "rpc-mtls")]
+    pub(crate) fn with_session(mut self, lease: Option<crate::rpc_sessions::SessionLease>) -> Self {
+        self._session = lease;
         self
     }
 

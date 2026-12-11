@@ -440,3 +440,7 @@ Cinco pruebas nuevas escritas para binding de grant/ruta, caducidad, rechazo de 
 ### F23 — pacing de payload y dial revisado
 
 Cinco pruebas escritas de tasas/idle, contabilidad bidireccional, cancelación durante pacing, rechazo de dial no revisado y revocación anterior a socket. No ejecutadas localmente. El head previo feb3422 incorporó código de #18; Actions 48845936446 falló en Cargo --locked por lockfile pendiente; route-contracts pasó. El presente cambio no altera dependencias ni lockfile y no declara aceptación de red física.
+
+### F23 — sesiones gestionadas y tasas agregadas
+
+Seis pruebas escritas para cuotas direccionales, duplicados, revocación de ruta/peer/grant, cierre/caída del dueño y propagación al dial gestionado. No ejecutadas localmente. El head previo b200d75 mantiene el bloqueo Cargo.lock de #18 (F23 48848375758, route-contracts PASS, contratos Rust bloqueados por --locked). Sin dependencias nuevas, sin validación física.

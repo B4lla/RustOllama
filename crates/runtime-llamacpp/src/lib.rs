@@ -15,6 +15,8 @@ pub mod rpc_payload_proxy;
 pub mod rpc_relay;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_route_policy;
+#[cfg(feature = "rpc-mtls")]
+pub mod rpc_sessions;
 #[cfg(feature = "rpc-transport")]
 pub mod rpc_ssh_profile;
 pub mod rpc_supervisor;

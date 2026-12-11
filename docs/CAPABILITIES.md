@@ -167,3 +167,7 @@ API opt-in de admisión mTLS ligada al candidato revisado/grant, caducidad y pee
 ### F23 — pacing y dial revisado
 
 Límite opt-in de bytes/s por stream y dirección en relay, y dial coordinador mTLS desde tuple revisado bajo revocación/deadline. Cinco pruebas escritas, no ejecutadas. Sin shaping de wire, cuota agregada, binding de NIC física ni listener de producto.
+
+### F23 — sesiones gestionadas
+
+Registro local por interfaz revisada, reserva de tasas de payload agregadas y revocación de grant/ruta/peer integrada en admisión mTLS. Seis pruebas escritas, CI pendiente. No es autoridad durable, shaping físico, cleanup remoto ni supervisor de producto.

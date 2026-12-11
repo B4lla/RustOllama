@@ -4,8 +4,11 @@
 //! firewall changes, durable authorization or claim of upstream RPC safety.
 use crate::{
     distributed::Digest,
-    rpc_relay::{self, Binding, Budget, BudgetLease, Limits, Permit, RateLimits, Report, ReviewedChannel, Side},
+    rpc_relay::{
+        self, Binding, Budget, BudgetLease, Limits, Permit, RateLimits, Report, ReviewedChannel, Side,
+    },
     rpc_route_policy::{self, Candidate, Policy},
+    rpc_sessions::{self, Registry, SessionLease},
     rpc_supervisor::{Fence, Participant},
 };
 use rustls::{
@@ -50,6 +53,7 @@ pub enum Error {
     Binding,
     Io,
     Relay(rpc_relay::Error),
+    Session(rpc_sessions::Error),
 }
 impl From<rpc_relay::Error> for Error {
     fn from(e: rpc_relay::Error) -> Self {
@@ -299,6 +303,7 @@ pub struct Admission {
     revoke: oneshot::Receiver<()>,
     budget: Option<BudgetLease>,
     rate: Option<RateLimits>,
+    session: Option<SessionLease>,
 }
 impl Issuer {
     pub fn new(max: usize) -> Result<Self, Error> {
@@ -354,6 +359,7 @@ impl Issuer {
             revoke,
             budget: None,
             rate: None,
+            session: None,
         })
     }
 
@@ -393,6 +399,28 @@ impl Issuer {
         admission.deadline = admission.deadline.min(route_deadline);
         admission.handshake_deadline = admission.handshake_deadline.min(admission.deadline);
         admission.budget = Some(lease);
+        Ok(admission)
+    }
+
+    /// Host-managed path: reserve directional payload rate and retain a
+    /// revocable session until the local admission/tunnel is dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_managed(
+        &mut self,
+        request: Request,
+        routes: &[Candidate],
+        policy: Policy,
+        selected: Candidate,
+        budget: &Budget,
+        registry: &Registry,
+        rate: RateLimits,
+    ) -> Result<Admission, Error> {
+        let (lease, revoke) = registry
+            .reserve(selected, request.binding.data.grant, request.limits, rate)
+            .map_err(Error::Session)?;
+        let mut admission = self.issue_reviewed(request, revoke, routes, policy, selected, budget)?;
+        admission.rate = Some(rate);
+        admission.session = Some(lease);
         Ok(admission)
     }
 }
@@ -541,6 +569,9 @@ impl Admission {
     /// configuration does not restore the already consumed one-shot grant.
     pub fn with_rate_limits(mut self, rate: RateLimits) -> Result<Self, Error> {
         rate.validate(self.request.limits)?;
+        if self.session.is_some() && self.rate != Some(rate) {
+            return Err(Error::Scope);
+        }
         self.rate = Some(rate);
         Ok(self)
     }
@@ -611,7 +642,8 @@ impl Admission {
             self.revoke,
         )?
         .restrict_deadline(self.deadline)
-        .with_budget(self.budget);
+        .with_budget(self.budget)
+        .with_session(self.session);
         let permit = match self.rate {
             Some(rate) => permit.with_rate_limits(rate)?,
             None => permit,
@@ -1149,6 +1181,41 @@ mod tests {
             admission.connect_bound(&client).await,
             Err(Error::Revoked)
         ));
+        assert_eq!(budget.usage().unwrap().streams, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn managed_admission_revokes_and_holds_rate_until_local_drop() {
+        let (client, server) = credentials();
+        let (mut request, mut candidate, mut policy) = reviewed_request();
+        request.local_pin = client.pin;
+        request.binding.peer = server.pin;
+        candidate.peer = server.pin;
+        policy.peer = server.pin;
+        let registry = Registry::new(rpc_sessions::InterfaceBudget {
+            interface: candidate.interface,
+            max_sessions: 1,
+            outbound_bytes_per_sec: 1000,
+            inbound_bytes_per_sec: 1000,
+        })
+        .unwrap();
+        let budget = Budget::new(1, 128).unwrap();
+        let mut issuer = Issuer::new(4).unwrap();
+        let rate = RateLimits {
+            local_to_tunnel_bps: 1000,
+            tunnel_to_local_bps: 1000,
+        };
+        let admission = issuer
+            .issue_managed(request, &[candidate], policy, candidate, &budget, &registry, rate)
+            .unwrap();
+        assert_eq!(registry.usage().unwrap().sessions, 1);
+        assert_eq!(registry.revoke_peer(candidate.peer), Ok(1));
+        assert_eq!(registry.usage().unwrap().revoked_pending_drop, 1);
+        assert!(matches!(
+            admission.connect_bound(&client).await,
+            Err(Error::Revoked)
+        ));
+        assert_eq!(registry.usage().unwrap().sessions, 0);
         assert_eq!(budget.usage().unwrap().streams, 0);
     }
 }
