@@ -1,5 +1,5 @@
 //! Integration of F04 workspace checkpoints with F03 SharedCas.
-//! Requires PR #5's shared-cas-lab API; integration still uncompiled.
+//! Requires the SharedCas API from PR #5 (shared-cas-lab).
 //! Trusted local use; supplied scope is not authentication.
 use ai_model_store::{Error as CasError, shared::{SharedCas, Scope, RefKey,
     Namespace, Payload, Limits, Snapshot}};
@@ -135,13 +135,25 @@ fn snapshot_members(snapshot:&Snapshot,handle:&CheckpointHandle)
     Ok((manifest.ok_or(Error::InvalidCheckpoint)?,objects))
 }
 
-fn put(cas:&mut SharedCas,rt:&Runtime,scope:&Scope,key:&RefKey,
-    bytes:&[u8],payload:&Payload,at:u64,limits:Limits)->Result<()> {
+fn put(
+    cas: &mut SharedCas,
+    rt: &Runtime,
+    scope: &Scope,
+    key: &RefKey,
+    bytes: &[u8],
+    payload: &Payload,
+    capture: &Capture,
+) -> Result<()> {
     // CAS retries require the original created_ms, so a tag must be unique
     // to the attempt or retried with exactly the same timestamp and inputs.
-    let receipt=rt.block_on(cas.put(scope,key,payload,at,limits,bytes,|_|true)).map_err(map)?;
-    if receipt.reference.key!=*key || receipt.reference.payload!=*payload
-        || receipt.reference.created_ms!=at || receipt.reference.retired_ms.is_some() {
+    let receipt = rt
+        .block_on(cas.put(scope, key, payload, capture.at, capture.limits, bytes, |_| true))
+        .map_err(map)?;
+    if receipt.reference.key != *key
+        || receipt.reference.payload != *payload
+        || receipt.reference.created_ms != capture.at
+        || receipt.reference.retired_ms.is_some()
+    {
         return Err(Error::InvalidCheckpoint);
     }
     Ok(())
@@ -173,7 +185,8 @@ impl CheckpointStore for Adapter {
             return if old==&p{Ok(())}else{Err(Error::InvalidCheckpoint)};
         }
         if c.objects.len()>=MAX_OBJECTS{return Err(Error::Limit);}
-        put(&mut self.cas,&self.rt,&self.scope,&key(&c.tag,"o",sha),bytes,&p,c.at,c.limits)?;
+        let object_key = key(&c.tag, "o", sha);
+        put(&mut self.cas, &self.rt, &self.scope, &object_key, bytes, &p, c)?;
         c.objects.insert(sha.into(),p);
         Ok(())
     }
@@ -186,7 +199,7 @@ impl CheckpointStore for Adapter {
         if manifest.id()?!=sha||manifest.objects!=objects{return Err(Error::InvalidCheckpoint);}
         let mkey=key(&c.tag,"m",sha);
         let payload=Payload{sha256:sha.into(),bytes:bytes.len() as u64};
-        put(&mut self.cas,&self.rt,&self.scope,&mkey,bytes,&payload,c.at,c.limits)?;
+        put(&mut self.cas, &self.rt, &self.scope, &mkey, bytes, &payload, c)?;
         let mut keys:Vec<_>=objects.iter().map(|h|key(&c.tag,"o",h)).collect();
         keys.push(mkey);
         let plan=self.rt.block_on(self.cas.preview_snapshot(&self.scope,&label(&c.tag,sha),&keys,c.at,|_,_|true)).map_err(map)?;

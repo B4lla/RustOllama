@@ -1,13 +1,15 @@
 # F04 ↔ F03: workspace checkpoint bridge
 
-Status: integration source written against PR #5 head `5aa5e9da6e36aed02b340b34570e27b1ec8d051a`. Not buildable on PR #6 alone because the base model-store has no shared-cas-lab feature. No branch merge, remote Git dependency or second CAS. This is a separate Cargo workspace until reconciliation, with local path dependencies and pinned versions. After both branches are integrated:
+The bridge was validated in an isolated checkout of develop `f96463eb513d054b68f786a54bcaa58e8a74f76c` with the model-store crate, CAS lab schemas and workspace dependency pins from PR #5 `a2096cd862f530178ce827d4660efb93d4757c42`. The bridge remains a separate Cargo workspace while PR #5 is open.
+
+With Rust 1.85.1, the bridge passed 10 tests on Windows and 11 on Linux, including the Unix mode preservation case. Strict Clippy passed for the bridge on both platforms. This uses a locally resolved integration lockfile.
 
 ```sh
-cargo test --manifest-path integrations/workspace-cas/Cargo.toml
-cargo clippy --manifest-path integrations/workspace-cas/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path integrations/workspace-cas/Cargo.toml
+cargo clippy --locked --manifest-path integrations/workspace-cas/Cargo.toml --all-targets -- -D warnings
 ```
 
-Generate and review the integration lockfile before using --locked; reconcile dependencies and then make this a main-workspace member if approved. Eleven tests written, not run (one new Unix-only V4 case). The public SharedCas signatures used by this bridge were also checked against PR #5 head `d03f7effca025ca1c943d1455390e1d1c5459644`; this is static inspection, not compilation.
+Re-run these checks against the merged PR #5 and its final lockfile. Product authorization and persistent ownership of checkpoint handles remain open.
 
 - CaptureOptions requires an explicitly authorized exact owner/workspace/project scope (no conversation), unique attempt tag (max 40), timestamp and F03 limits. Run on a blocking worker, outside an async Tokio executor. The scope is not authentication.
 - Capture preflights the F03 maximum of 256 snapshot references (255 unique payloads + manifest); dedup uses F03 verified blobs, per-attempt live revision refs, atomic CAS snapshot membership publication. The returned CheckpointHandle contains tag, manifest hash and snapshot ID; persist the handle through the authoritative project catalog after reconciliation.
