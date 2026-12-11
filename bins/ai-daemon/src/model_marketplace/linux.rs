@@ -37,7 +37,11 @@ fn observe(uid:u32,owner:&str,library:Hash,root:&Path,uuid:&str)->Result<Locatio
     for name in ["blobs","manifests","tags","staging","model-store.lock"]{
         let m=fs::symlink_metadata(root.join(name)).map_err(denied)?;
         let correct=if name=="model-store.lock"{m.is_file()&&m.nlink()==1}else{m.is_dir()};
-        if !correct||m.uid()!=uid||m.dev()!=root_meta.dev()||m.mode()&0o077!=0{return Err(Error::Denied);}
+        // The original CAS lock may be created with mode 0644 inside a
+        // private 0700 root. Its contents are not secret; forbid external
+        // writes, and require private permissions on actual directories.
+        let forbidden=if name=="model-store.lock"{0o022}else{0o077};
+        if !correct||m.uid()!=uid||m.dev()!=root_meta.dev()||m.mode()&forbidden!=0{return Err(Error::Denied);}
     }
     for name in ["downloads","gc"]{
         match fs::symlink_metadata(root.join(name)){

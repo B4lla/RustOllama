@@ -23,6 +23,7 @@ pub fn derive(owner:&str,library:Hash,uuid:&str,root:&Path,inode:u64)->Result<De
     Ok(Derived{identity:Identity{owner,library},volume,locator})
 }
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests{
     use super::*;
     #[test]
