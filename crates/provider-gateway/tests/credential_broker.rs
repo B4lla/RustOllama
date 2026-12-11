@@ -414,3 +414,89 @@ mod durable_vault_tests {
         assert!(loaded.is_current(&a.credential,5));
     }
 }
+
+mod durable_broker_tests {
+    use super::*;
+    use ai_provider_gateway::credential_broker::journal as j;
+    use sqlx::sqlite::SqlitePoolOptions;
+    async fn pool() -> sqlx::SqlitePool {
+        let p=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../../docs/evidence/f12a-f19e-credential-broker/credential-journal-candidate.sql"))
+            .execute(&p).await.unwrap();
+        p
+    }
+    fn journal(p: &sqlx::SqlitePool) -> j::SqliteAuthorityJournal {
+        j::SqliteAuthorityJournal::new(p.clone(),scope("chat").owner)
+    }
+    async fn grant(b: &mut j::DurableBroker, a: &c::Access, l: &c::Live, name: &str, nonce: u8) -> c::Grant {
+        let r=b.review(1,a.clone(),l,ev(name),20).unwrap();
+        b.issue(2,r,l,[nonce;32],true,false).await.unwrap()
+    }
+    #[tokio::test]
+    async fn all_revocation_classes_survive_restart_and_epoch_cannot_repeat() {
+        let p=pool().await;let a=access();let l=live(&a);
+        for case in 0..4 {
+            // each case uses a new independent principal database
+            let p=if case==0 {p.clone()} else {pool().await};
+            let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+            match case {
+                0=>{b.revoke_node(1,a.node.id).await.unwrap();},
+                1=>{b.revoke_credential(1,a.credential.id).await.unwrap();},
+                2=>{b.revoke_job(1,&a.job.id).await.unwrap();},
+                _=>{b.revoke_account(1,&a.credential.account).await.unwrap();},
+            }
+            let rev=b.revision();drop(b);
+            assert!(matches!(j::DurableBroker::open(journal(&p),rev,[10;32],2).await,Err(j::JournalError::Stale)));
+            let mut b=j::DurableBroker::open(journal(&p),rev,[11;32],2).await.unwrap();
+            assert!(matches!(b.review(2,a.clone(),&l,ev("new"),20),Err(j::JournalError::Broker(c::Error::Denied))));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_dispatch_recovery_blocks_other_accounts_and_requires_zero_cost() {
+        let p=pool().await;let (a,l)=native(p::Billing::Subscription);
+        let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let g=grant(&mut b,&a,&l,"review",11).await;
+        let _d=b.redeem(3,g,a.node,&l).await.unwrap();
+        let rev=b.revision();drop(b);
+        let mut b=j::DurableBroker::open(journal(&p),rev,[12;32],4).await.unwrap();
+        assert!(b.recovery_required());
+        let other=access();
+        assert_eq!(b.review(4,other.clone(),&live(&other),ev("other"),20),Err(j::JournalError::Busy));
+        assert_eq!(b.reconcile_recovered(4,ev("recovered"),true,true,true,false).await,Err(j::JournalError::Recovery));
+        b.reconcile_recovered(4,ev("recovered"),true,true,true,true).await.unwrap();
+        assert!(!b.dispatch_held());
+        assert_eq!(b.review(4,a.clone(),&l,ev("again"),20),Err(j::JournalError::Broker(c::Error::Denied)));
+        assert!(b.review(4,other.clone(),&live(&other),ev("other"),20).is_ok());
+    }
+
+    #[tokio::test]
+    async fn terminal_release_and_old_grant_cannot_redeem_after_restart() {
+        let p=pool().await;let a=access();let l=live(&a);
+        let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let g=grant(&mut b,&a,&l,"review",11).await;
+        let d=b.redeem(3,g,a.node,&l).await.unwrap();
+        assert_eq!(b.release(&g).await,Err(j::JournalError::Recovery));
+        b.finish(4,d,result(g),&l).await.unwrap();
+        assert!(b.dispatch_held());b.release(&g).await.unwrap();
+        let rev=b.revision();drop(b);
+        let mut b=j::DurableBroker::open(journal(&p),rev,[12;32],5).await.unwrap();
+        assert!(matches!(b.redeem(5,g,a.node,&l).await,Err(j::JournalError::Broker(c::Error::Stale))));
+        let r=b.review(5,a.clone(),&l,ev("review"),20).unwrap();
+        assert_eq!(b.issue(5,r,&l,[13;32],true,false).await,Err(j::JournalError::Broker(c::Error::Evidence)));
+    }
+
+    #[tokio::test]
+    async fn stale_writer_cannot_return_dispatch_and_journal_has_no_nonce() {
+        let p=pool().await;let a=access();let l=live(&a);
+        let mut b=j::DurableBroker::initialize(journal(&p),[10;32],0).await.unwrap();
+        let g=grant(&mut b,&a,&l,"review",111).await;
+        let mut other=j::DurableBroker::open(journal(&p),b.revision(),[12;32],2).await.unwrap();
+        assert!(matches!(b.redeem(3,g,a.node,&l).await,Err(j::JournalError::Stale)));
+        assert!(matches!(b.review(3,a.clone(),&l,ev("new"),20),Err(j::JournalError::Poisoned)));
+        let snapshot:String=sqlx::query_scalar("SELECT snapshot FROM credential_authority").fetch_one(&p).await.unwrap();
+        assert!(!snapshot.contains("nonce"));
+        assert!(!other.recovery_required());
+        other.revoke_account(4,&a.credential.account).await.unwrap();
+    }
+}

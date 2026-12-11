@@ -1,0 +1,371 @@
+//! Durable principal-wide revocations and conservative dispatch hold.
+//! The caller owns an authenticated external revision anchor and exclusive
+//! F01 host lease. Never restore grants, bearer material or live processes.
+//! Candidate schema is not applied here; no direct remote endpoint.
+use super::*;
+use crate::{AccountId, ProviderId, credential_vault::{OsStore, Slot, journal::DurableVault}};
+use ai_domain::OwnerId;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EPOCHS: usize = 4096;
+const MAX_EVIDENCE: usize = 32768;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalError { Broker(Error), Storage, Invalid, Stale, Busy, Recovery, Poisoned, Vault }
+
+impl From<Error> for JournalError {
+    fn from(error: Error) -> Self { Self::Broker(error) }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hold {
+    epoch: Hash,
+    grant_id: u64,
+    node: Hash,
+    job: String,
+    account: AccountIndex,
+    locator: Hash,
+    native: bool,
+    vault_use: bool,
+}
+
+impl Hold {
+    fn from_dispatch(d: &Dispatch) -> Self {
+        let g = d.grant();
+        let a = d.access();
+        Self { epoch: g.broker_epoch, grant_id: g.id, node: a.node.id,
+            job: a.job.id.as_str().to_owned(), account: account_index(&a.credential.account),
+            locator: a.credential.id, native: a.credential.service == Service::NativeProvider, vault_use: false }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    version: u8,
+    clock_ms: u64,
+    epochs: Vec<Hash>,
+    nodes: Vec<Hash>,
+    credentials: Vec<Hash>,
+    jobs: Vec<String>,
+    accounts: Vec<AccountIndex>,
+    locators: Vec<(Hash, AccountIndex, bool, u64)>,
+    evidence: Vec<String>,
+    hold: Option<Hold>,
+}
+
+fn valid_account(a: &AccountIndex) -> bool {
+    OwnerId::parse(&a.0).is_ok() && ProviderId::parse(&a.1).is_ok() && AccountId::parse(&a.2).is_ok()
+}
+
+fn unique<T: Ord>(values: &[T], max: usize) -> bool {
+    values.len() <= max && values.iter().collect::<BTreeSet<_>>().len() == values.len()
+}
+
+impl Checkpoint {
+    fn capture(b: &Broker, epochs: &[Hash], hold: Option<Hold>) -> Self {
+        Self { version: 1, clock_ms: b.now, epochs: epochs.to_vec(),
+            nodes: b.revoked_nodes.iter().copied().collect(),
+            credentials: b.revoked_credentials.iter().copied().collect(),
+            jobs: b.revoked_jobs.iter().cloned().collect(),
+            accounts: b.revoked_accounts.iter().cloned().collect(),
+            locators: b.locator_accounts.iter().map(|(id, (account, service, generation))|
+                (*id, account.clone(), *service == Service::NativeProvider, *generation)).collect(),
+            evidence: b.evidence.iter().cloned().collect(), hold }
+    }
+
+    fn validate(&self) -> Result<(), JournalError> {
+        if self.version != 1 || self.epochs.is_empty() || !unique(&self.epochs, MAX_EPOCHS)
+            || !self.epochs.iter().copied().all(valid)
+            || !unique(&self.nodes, MAX_REVOCATIONS) || !self.nodes.iter().copied().all(valid)
+            || !unique(&self.credentials, MAX_REVOCATIONS) || !self.credentials.iter().copied().all(valid)
+            || !unique(&self.jobs, MAX_REVOCATIONS) || self.jobs.iter().any(|id| JobId::parse(id).is_err())
+            || !unique(&self.accounts, MAX_REVOCATIONS) || !self.accounts.iter().all(valid_account)
+            || !unique(&self.evidence, MAX_EVIDENCE) || self.evidence.iter().any(|id| EvidenceId::parse(id).is_err())
+            || self.locators.len() > MAX_GRANTS
+            || self.locators.iter().map(|r| r.0).collect::<BTreeSet<_>>().len() != self.locators.len()
+            || self.locators.iter().any(|(id, account, _, generation)| !valid(*id) || !valid_account(account) || *generation == 0) {
+            return Err(JournalError::Invalid);
+        }
+        if let Some(h) = &self.hold {
+            if !self.epochs.contains(&h.epoch) || h.grant_id == 0 || !valid(h.node)
+                || JobId::parse(&h.job).is_err() || !valid_account(&h.account)
+                || !self.locators.iter().any(|(id, a, native, _)| *id == h.locator && *a == h.account && *native == h.native) {
+                return Err(JournalError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<String, JournalError> {
+        self.validate()?;
+        let data = serde_json::to_string(self).map_err(|_| JournalError::Invalid)?;
+        if data.len() > MAX_BYTES { return Err(JournalError::Invalid); }
+        Ok(data)
+    }
+
+    fn decode(data: &str) -> Result<Self, JournalError> {
+        if data.len() > MAX_BYTES { return Err(JournalError::Invalid); }
+        let checkpoint: Self = serde_json::from_str(data).map_err(|_| JournalError::Invalid)?;
+        checkpoint.validate()?;
+        Ok(checkpoint)
+    }
+}
+
+/// Singleton per principal installation, not per provider account. This
+/// prevents selecting another account to bypass a recovered native hold.
+/// Owner ID is the authenticated installation owner, not a worker claim.
+pub struct SqliteAuthorityJournal { pool: SqlitePool, owner: OwnerId }
+
+impl SqliteAuthorityJournal {
+    pub fn new(pool: SqlitePool, owner: OwnerId) -> Self { Self { pool, owner } }
+
+    async fn load(&self) -> Result<(u64, Checkpoint), JournalError> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT revision,snapshot FROM credential_authority WHERE singleton=1 AND owner_id=? AND length(CAST(snapshot AS BLOB))<=?")
+            .bind(self.owner.as_str()).bind(MAX_BYTES as i64).fetch_optional(&self.pool).await.map_err(|_| JournalError::Storage)?;
+        let (revision, data) = row.ok_or(JournalError::Invalid)?;
+        Ok((u64::try_from(revision).map_err(|_| JournalError::Invalid)?, Checkpoint::decode(&data)?))
+    }
+
+    async fn insert(&self, c: &Checkpoint) -> Result<(), JournalError> {
+        let result = sqlx::query("INSERT INTO credential_authority(singleton,owner_id,revision,snapshot) VALUES (1,?,0,?) ON CONFLICT(singleton) DO NOTHING")
+            .bind(self.owner.as_str()).bind(c.encode()?).execute(&self.pool).await.map_err(|_| JournalError::Storage)?;
+        if result.rows_affected() != 1 { return Err(JournalError::Stale); }
+        Ok(())
+    }
+
+    async fn save(&self, revision: u64, c: &Checkpoint) -> Result<u64, JournalError> {
+        let old = i64::try_from(revision).map_err(|_| JournalError::Invalid)?;
+        let next = old.checked_add(1).ok_or(JournalError::Invalid)?;
+        let result = sqlx::query("UPDATE credential_authority SET revision=?,snapshot=? WHERE singleton=1 AND owner_id=? AND revision=?")
+            .bind(next).bind(c.encode()?).bind(self.owner.as_str()).bind(old).execute(&self.pool).await.map_err(|_| JournalError::Storage)?;
+        if result.rows_affected() != 1 { return Err(JournalError::Stale); }
+        Ok(next as u64)
+    }
+}
+
+/// Single writer, with a principal-wide single-dispatch limit. The limit
+/// is intentionally conservative pending durable per-account effect leases.
+/// No mutable reference to the underlying volatile Broker is exported.
+pub struct DurableBroker {
+    broker: Broker,
+    journal: SqliteAuthorityJournal,
+    revision: u64,
+    epochs: Vec<Hash>,
+    hold: Option<Hold>,
+    live: Option<Grant>,
+    poisoned: bool,
+}
+
+impl DurableBroker {
+    pub async fn initialize(journal: SqliteAuthorityJournal, epoch: Hash, now: u64) -> Result<Self, JournalError> {
+        let broker = Broker::new(epoch, now)?;
+        let epochs = vec![epoch];
+        journal.insert(&Checkpoint::capture(&broker, &epochs, None)).await?;
+        Ok(Self { broker, journal, revision: 0, epochs, hold: None, live: None, poisoned: false })
+    }
+
+    /// Requires a trusted expected revision and a fresh random epoch.
+    /// No grant, nonce, process or review is reconstructed across restarts.
+    pub async fn open(journal: SqliteAuthorityJournal, expected_revision: u64, epoch: Hash, now: u64) -> Result<Self, JournalError> {
+        let (revision, c) = journal.load().await?;
+        if expected_revision != revision || now < c.clock_ms || c.epochs.contains(&epoch) {
+            return Err(JournalError::Stale);
+        }
+        if c.epochs.len() >= MAX_EPOCHS { return Err(JournalError::Invalid); }
+        let mut broker = Broker::new(epoch, now)?;
+        broker.revoked_nodes = c.nodes.into_iter().collect();
+        broker.revoked_credentials = c.credentials.into_iter().collect();
+        broker.revoked_jobs = c.jobs.into_iter().collect();
+        broker.revoked_accounts = c.accounts.into_iter().collect();
+        broker.locator_accounts = c.locators.into_iter().map(|(id, a, native, g)|
+            (id, (a, if native { Service::NativeProvider } else { Service::Git }, g))).collect();
+        broker.evidence = c.evidence.into_iter().collect();
+        let mut epochs = c.epochs;
+        epochs.push(epoch);
+        let mut this = Self { broker, journal, revision, epochs, hold: c.hold, live: None, poisoned: false };
+        this.persist().await?;
+        Ok(this)
+    }
+
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn recovery_required(&self) -> bool { self.hold.is_some() && self.live.is_none() }
+    pub fn dispatch_held(&self) -> bool { self.hold.is_some() }
+    pub fn phase(&self, g: &Grant) -> Option<Phase> { self.broker.phase(g) }
+    pub fn stop_required(&self) -> Vec<Grant> { self.broker.stop_required() }
+
+    fn healthy(&self) -> Result<(), JournalError> {
+        if self.poisoned { Err(JournalError::Poisoned) } else { Ok(()) }
+    }
+    fn ready(&self) -> Result<(), JournalError> {
+        self.healthy()?;
+        if self.hold.is_some() { return Err(JournalError::Busy); }
+        Ok(())
+    }
+    fn same_live(&self, g: &Grant) -> Result<(), JournalError> {
+        self.healthy()?;
+        if self.hold.is_none() || self.live.as_ref() != Some(g) { return Err(JournalError::Recovery); }
+        Ok(())
+    }
+    async fn persist(&mut self) -> Result<(), JournalError> {
+        self.poisoned = true;
+        self.revision = self.journal.save(self.revision,
+            &Checkpoint::capture(&self.broker, &self.epochs, self.hold.clone())).await?;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub fn review(&mut self, now: u64, access: Access, live: &Live, evidence: EvidenceId, ttl: u64) -> Result<Review, JournalError> {
+        self.ready()?;
+        Ok(self.broker.review(now, access, live, evidence, ttl)?)
+    }
+
+    pub async fn issue(&mut self, now: u64, review: Review, live: &Live, nonce: Hash, confirmed: bool,
+        push_confirmed: bool) -> Result<Grant, JournalError> {
+        self.ready()?;
+        if self.broker.evidence.len() >= MAX_EVIDENCE - 2
+            || (self.broker.locator_accounts.len() >= MAX_GRANTS && !self.broker.locator_accounts.contains_key(&review.access().credential.id)) {
+            return Err(JournalError::Invalid);
+        }
+        let grant = self.broker.issue(now, review, live, nonce, confirmed, push_confirmed)?;
+        // Persist locator generation and consumed review evidence before
+        // returning a grant. A failed CAS cannot deliver that grant.
+        self.persist().await?;
+        Ok(grant)
+    }
+
+    pub async fn redeem(&mut self, now: u64, grant: Grant, authenticated: Node, live: &Live) -> Result<Dispatch, JournalError> {
+        self.ready()?;
+        let dispatch = self.broker.redeem(now, grant, authenticated, live)?;
+        self.hold = Some(Hold::from_dispatch(&dispatch));
+        self.live = Some(grant);
+        self.persist().await?;
+        Ok(dispatch)
+    }
+
+    pub fn revalidate(&mut self, now: u64, d: &Dispatch, live: &Live) -> Result<(), JournalError> {
+        self.same_live(&d.grant())?;
+        Ok(self.broker.revalidate(now, d, live)?)
+    }
+
+    /// Bridge to the durable vault. Record the dependency before touching
+    /// that journal so a cancellation cannot take the non-vault release path.
+    pub async fn use_vault_secret<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, d: &Dispatch,
+        live: &Live, consume: impl FnOnce(&[u8]) -> Result<(), ()>) -> Result<(), JournalError> {
+        self.same_live(&d.grant())?;
+        let hold = self.hold.as_mut().ok_or(JournalError::Recovery)?;
+        if hold.vault_use { return Err(JournalError::Busy); }
+        hold.vault_use = true;
+        self.persist().await?;
+        vault.use_secret(now, &mut self.broker, d, live, consume).await.map_err(|_| JournalError::Vault)
+    }
+
+    pub async fn finish(&mut self, now: u64, d: Dispatch, result: ResultMetadata, live: &Live) -> Result<(), JournalError> {
+        self.same_live(&d.grant())?;
+        self.broker.finish(now, d, result, live)?;
+        // Retain hold until the consumer and (if used) vault are finalized.
+        self.persist().await
+    }
+
+    pub fn interrupt(&mut self, now: u64, grant: &Grant) -> Result<(), JournalError> {
+        self.healthy()?;
+        Ok(self.broker.interrupt(now, grant)?)
+    }
+
+    pub fn advance(&mut self, now: u64) -> Result<(), JournalError> {
+        self.healthy()?;
+        Ok(self.broker.advance(now)?)
+    }
+
+    pub async fn reconcile_live(&mut self, now: u64, grant: &Grant, evidence: EvidenceId, confirmed: bool,
+        effects_resolved: bool, zero_additional_cost: bool) -> Result<(), JournalError> {
+        self.same_live(grant)?;
+        self.broker.reconcile(now, grant, evidence, confirmed, effects_resolved, zero_additional_cost)?;
+        self.persist().await
+    }
+
+    fn terminal(&self, grant: &Grant) -> Result<(), JournalError> {
+        self.same_live(grant)?;
+        if !matches!(self.broker.phase(grant), Some(Phase::Completed | Phase::Failed | Phase::Cancelled | Phase::Reconciled)) {
+            return Err(JournalError::Recovery);
+        }
+        Ok(())
+    }
+
+    pub async fn release(&mut self, grant: &Grant) -> Result<(), JournalError> {
+        self.terminal(grant)?;
+        if self.hold.as_ref().is_some_and(|h| h.vault_use) { return Err(JournalError::Vault); }
+        self.clear().await
+    }
+
+    pub async fn release_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, grant: &Grant) -> Result<(), JournalError> {
+        self.terminal(grant)?;
+        if !self.hold.as_ref().is_some_and(|h| h.vault_use) { return Err(JournalError::Vault); }
+        vault.finish_use(&self.broker, grant).await.map_err(|_| JournalError::Vault)?;
+        self.clear().await
+    }
+
+    async fn clear(&mut self) -> Result<(), JournalError> {
+        self.hold = None;
+        self.live = None;
+        self.persist().await
+    }
+
+    /// Recovery never restarts the previous operation. The host must prove
+    /// all old effects stopped, vault intent resolved (if any), and no
+    /// additional cost for native operations. Evidence ID is single use.
+    pub async fn reconcile_recovered(&mut self, now: u64, evidence: EvidenceId, confirmed: bool,
+        effects_resolved: bool, vault_resolved: bool, zero_additional_cost: bool) -> Result<(), JournalError> {
+        self.healthy()?;
+        let h = self.hold.as_ref().ok_or(JournalError::Recovery)?;
+        if self.live.is_some() || !confirmed || !effects_resolved || (h.vault_use && !vault_resolved)
+            || (h.native && !zero_additional_cost) || self.broker.evidence.contains(evidence.as_str())
+            || self.broker.evidence.len() >= MAX_EVIDENCE {
+            return Err(JournalError::Recovery);
+        }
+        self.broker.advance(now)?;
+        // The interrupted locator cannot silently be reused after recovery.
+        self.broker.revoke_credential(now, h.locator)?;
+        self.broker.evidence.insert(evidence.as_str().to_owned());
+        self.clear().await
+    }
+
+    pub async fn revoke_node(&mut self, now: u64, node: Hash) -> Result<Vec<Grant>, JournalError> {
+        self.healthy()?;
+        let stops = self.broker.revoke_node(now, node)?;
+        self.persist().await?;
+        Ok(stops)
+    }
+    pub async fn revoke_credential(&mut self, now: u64, id: Hash) -> Result<Vec<Grant>, JournalError> {
+        self.healthy()?;
+        let stops = self.broker.revoke_credential(now, id)?;
+        self.persist().await?;
+        Ok(stops)
+    }
+    pub async fn revoke_job(&mut self, now: u64, job: &JobId) -> Result<Vec<Grant>, JournalError> {
+        self.healthy()?;
+        let stops = self.broker.revoke_job(now, job)?;
+        self.persist().await?;
+        Ok(stops)
+    }
+    pub async fn revoke_account(&mut self, now: u64, account: &AccountKey) -> Result<Vec<Grant>, JournalError> {
+        self.healthy()?;
+        let stops = self.broker.revoke_account(now, account)?;
+        self.persist().await?;
+        Ok(stops)
+    }
+
+    /// Durable global revocation precedes the vault's own deletion intent.
+    pub async fn remove_vault<B: OsStore>(&mut self, vault: &mut DurableVault<B>, now: u64, slot: &Slot,
+        confirmed: bool) -> Result<(), JournalError> {
+        self.healthy()?;
+        if !confirmed || vault.state(slot).is_none() { return Err(JournalError::Invalid); }
+        self.revoke_credential(now, slot.locator).await?;
+        self.ready()?;
+        vault.remove(now, &mut self.broker, slot, true).await.map_err(|_| JournalError::Vault)
+    }
+}

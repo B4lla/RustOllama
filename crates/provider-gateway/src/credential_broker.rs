@@ -3,6 +3,7 @@
 //! This is an in-memory authority kernel, not mTLS, a vault, a credential
 //! helper, an open proxy, or a provider adapter. Host must authenticate peer
 //! and user, verify live receipts, persist intent and serialize effect/revoke.
+pub mod journal;
 use super::{AccountKey,AccountSnapshot,Billing,Binding,Mode,Negotiated,Scope,ThreadBinding};
 use ai_domain::{EvidenceId,JobId,RunId};
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
