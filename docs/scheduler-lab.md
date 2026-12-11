@@ -140,3 +140,7 @@ API `scheduler::durable::broker_dispatch`: construir request exacto de host, rev
 ## Protocolo worker (ADR-120)
 
 API `scheduler::durable::worker_protocol`: host provisiona clave de sesión y diario privado con clave distinta, Claim broker, worker_begin, Ready/Start, Heartbeat, Result cifrado, Complete con digest de evidencia independiente de liberación. Audit offline no autoriza resume ni prueba liberación física. No transporte ni proveedor real; diario aún fuera de integración retención/backup. Ver `docs/adr/120-scheduler-worker-protocol-journal.md`.
+
+## Stream y revisión de worker (ADR-121)
+
+`worker_transport::WorkerChannel` envuelve streams preestablecidos con cifrado, límites, dirección/seq y poison. No escucha conexiones ni aprovisiona identidades. `worker-checkpoint-review` y `worker-checkpoint-verify` comparan diario autenticado con checkpoint actual sin Restore, no autorizan reconciliación. El adaptador local devuelve digest de observación live de fence; integración controlada pendiente. Ver `docs/adr/121-scheduler-worker-stream-and-checkpoint-review.md`.

@@ -1,7 +1,7 @@
 //! F16 trusted-host worker protocol. Pre-provisioned per-session secret
 //! authenticates frames; a distinct host key authenticates journal records.
 //! Not a transport, peer discovery, or proof of OS/process release.
-use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire,
+use super::{CheckpointStore,DurableError,DurableScheduler,ScopeWire,decode,
     broker_dispatch::{BrokerError,CompletionEvidence},messages::{self,MessageStore,ResolvedMessage,MessageError}};
 use crate::scheduler::{State,control::{Fence,ClockSample,LiveEvidence,TokenUsage}};
 use ai_tool_broker::{Scope,Policy,Approval,Request};
@@ -75,7 +75,8 @@ impl WorkerProof{
         let nonce=randomness()?;let tag=tag("rustollama-worker-frame-v1",&frame,key,&nonce)?;
         Ok(Self{frame,nonce,tag})
     }
-    fn verify(&self,ticket:&WorkerTicket,sequence:u64,key:&[u8;32])->Result<()>{
+    pub(super) fn event(&self)->&WorkerEvent{&self.frame.event}
+    pub(super) fn verify(&self,ticket:&WorkerTicket,sequence:u64,key:&[u8;32])->Result<()>{
         if &self.frame.ticket!=ticket||self.frame.sequence!=sequence||sequence==0||sequence>MAX_EVENTS{
             return Err(WorkerError::Conflict);
         }
@@ -169,6 +170,62 @@ impl WorkerJournal{
     }
     /// Read-only audit of a known attempt. Never resumes an old session,
     /// never returns payloads, and never authorizes a scheduler transition.
+    /// Inspect the journal and the exact durable checkpoint without Restore
+    /// (which mutates live attempts). A missing or mismatched receipt is
+    /// never sufficient to release a fence or replay an execution.
+    pub async fn checkpoint_review<S:CheckpointStore>(&self,mut store:S,scope:&Scope,fence:&Fence,
+        worker_key:&[u8;32])->Result<serde_json::Value>{
+        let audit=self.audit(scope,fence,worker_key)?;
+        let id=attempt_id(&self.scope,fence)?;
+        let (intent,intent_sha):(Intent,_)=self.read(&id,"intent.json","rustollama-worker-intent-v1")?;
+        let raw=store.load().await.map_err(DurableError::Store)?.ok_or(DurableError::Missing)?;
+        let (q,generation)=decode(scope,&raw)?;
+        if generation<intent.generation{return Err(WorkerError::Conflict);}
+        let entry=q.jobs.get(&fence.lease.job).ok_or(WorkerError::Conflict)?;
+        let record=entry.records.get(&fence.lease.due_ms).ok_or(WorkerError::Conflict)?;
+        let control=entry.control.as_ref().ok_or(WorkerError::Conflict)?;
+        if hash(&bytes(&entry.job)?)!=intent.job_sha256||record.attempt!=fence.lease.attempt{
+            return Err(WorkerError::Conflict);
+        }
+        let active=control.active_fence();
+        let occupied=record.state.occupies_slot();
+        if occupied&&(record.lease.as_ref()!=Some(&fence.lease)||active!=Some(fence)){
+            return Err(WorkerError::Conflict);
+        }
+        if !occupied&&(record.lease.is_some()||active==Some(fence)){return Err(WorkerError::Conflict);}
+        let complete=audit["completion_record"].as_bool().ok_or(WorkerError::Invalid)?;
+        let release=audit["host_release_record"].as_bool().ok_or(WorkerError::Invalid)?;
+        let result=audit["result_authenticated"].as_bool().ok_or(WorkerError::Invalid)?;
+        if complete{
+            let (c,_):(Completed,_)=self.read(&id,"completed.json","rustollama-worker-completed-v1")?;
+            if c.generation>generation||record.state!=State::Succeeded{return Err(WorkerError::Conflict);}
+        }
+        let disposition=match (record.state,complete,release,result){
+            (State::Succeeded,true,true,true)=>"completed_consistent",
+            (State::Succeeded,false,true,true)=>"completion_marker_missing_review",
+            (State::Unknown,_,_,_)=>"quarantined_review",
+            (State::Claimed|State::Running|State::CancelRequested,_,_,_)=>"retained_lease_review",
+            (State::Succeeded,_,_,_)=>"success_without_complete_evidence_review",
+            _=>"other_terminal_or_retry_review",
+        };
+        let mut files=std::collections::BTreeMap::new();
+        let prefix=filename(&id,"");
+        for item in fs::read_dir(&self.root)?{
+            let item=item?;let name=item.file_name().into_string().map_err(|_|WorkerError::Invalid)?;
+            if name.starts_with(&prefix){
+                let cap=if name==filename(&id,"result.sealed"){(MAX_RESULT+40) as u64}else{MAX_RECORD};
+                let data=messages::read_bytes(&item.path(),cap)?;
+                files.insert(name,hex(&hash(&data)));
+            }
+        }
+        let checkpoint_sha=hash(&raw);
+        let review=hash(&bytes(&("rustollama-worker-checkpoint-review-v1",intent_sha,generation,
+            checkpoint_sha,record.state,disposition,&files,&audit))?);
+        Ok(serde_json::json!({"review_sha256":hex(&review),"checkpoint_sha256":hex(&checkpoint_sha),
+            "generation":generation,"state":record.state,"disposition":disposition,"journal":audit,
+            "record_hashes":files,"retained_lease":occupied,"restore_performed":false,
+            "reconcile_authorized":false,"replay_authorized":false,"physical_release_proven":false}))
+    }
     pub fn audit(&self,scope:&Scope,fence:&Fence,worker_key:&[u8;32])->Result<serde_json::Value>{
         if self.scope!=ScopeWire::from(scope){return Err(WorkerError::Denied);}
         let id=attempt_id(&self.scope,fence)?;
@@ -231,10 +288,18 @@ impl WorkerJournal{
 enum Stage{Claimed,Running,Result,Closed,Uncertain}
 pub struct WorkerRun<'a>{
     journal:&'a WorkerJournal,intent:Intent,key:Zeroizing<[u8;32]>,next:u64,stage:Stage,tokens:u64,last_ms:u64,
-    result:Option<([u8;32],[u8;32])>,
+    result:Option<([u8;32],[u8;32])>,channel_issued:bool,
 }
 impl WorkerRun<'_>{
     pub fn ticket(&self)->&WorkerTicket{&self.intent.ticket}
+    /// Creates a host stream exactly once, while still Claimed. The
+    /// endpoint cannot reopen or resume a stream with this run.
+    pub fn host_channel<T>(&mut self,stream:T)->Result<super::worker_transport::WorkerChannel<T>>{
+        if self.stage!=Stage::Claimed||self.channel_issued{return Err(WorkerError::Denied);}
+        self.channel_issued=true;
+        Ok(super::worker_transport::WorkerChannel::host(stream,self.intent.ticket.clone(),
+            self.intent.fence.lease.clone(),self.intent.job_sha256,Zeroizing::new(*self.key)))
+    }
     fn check(&self,scope:&Scope,clock:&ClockSample,proof:&WorkerProof,stage:Stage)->Result<()>{
         if self.stage!=stage||self.journal.scope!=ScopeWire::from(scope)||clock.session!=self.intent.fence.session||
             clock.wall_ms<self.last_ms||clock.wall_ms>=self.intent.ticket.expires_ms{return Err(WorkerError::Denied);}
@@ -268,7 +333,7 @@ impl<S:CheckpointStore> DurableScheduler<S>{
         let intent=Intent{version:1,scope:journal.scope.clone(),fence:f.clone(),ticket,
             job_sha256:hash(&bytes(&job)?),worker_key_sha256:hash(&key[..]),generation:self.generation()?,max_tokens:job.max_tokens};
         journal.write(&attempt,"intent.json","rustollama-worker-intent-v1",&intent)?;
-        Ok(WorkerRun{journal,intent,key,next:1,stage:Stage::Claimed,tokens:0,last_ms:now,result:None})
+        Ok(WorkerRun{journal,intent,key,next:1,stage:Stage::Claimed,tokens:0,last_ms:now,result:None,channel_issued:false})
     }
     async fn worker_uncertain(&mut self,scope:&Scope,run:&mut WorkerRun<'_>)->Result<()>{
         run.stage=Stage::Uncertain;

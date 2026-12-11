@@ -4,6 +4,9 @@ Fuente: PLAN.md §§4, 9, 18, 20.10, 21.6, 22.6. Entrega actual **0.0.51: F01 ve
 
 ## Desarrollo
 
+- [x] F16 (ADR-121): canal de byte-stream cifrado acotado y ordenado por ticket, prompt tras Start, eventos/resultado, revisión journal-checkpoint con digest y CLI; adaptador legacy retorna digest de liberación observado. Dos tests nuevos y uno ampliado, no ejecutados.
+- [ ] F16 producto: cablear stream a transporte real seguro, executor controlado con heartbeat y evidencia física, proveedor/daemon/IPC; no resume ni reconciliación automática a partir de revisión.
+
 - [x] F16 (ADR-120): protocolo autenticado por clave de sesión, diario host independiente, intento/seq/ticket exactos, resultado cifrado, recibo de liberación independiente y finalización, auditoría offline sin replay. Dos tests escritos no ejecutados.
 - [ ] F16 producto: transporte autenticado/provisión de identidades, adaptador de evidencia física de liberación, integración proveedor/daemon/IPC, incluir diario de worker en autoridad de retención/backup y pruebas físicas.
 

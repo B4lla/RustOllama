@@ -59,10 +59,15 @@ fn load(root:&Path,id:&str)->Result<Option<(Intent,Vec<u8>)>>{
 }
 /// Called only after the actual current in-memory fence was observed empty
 /// and its owned child was reaped. Does not reconcile a scheduler lease.
-pub(super) fn record_empty(root:&Path,id:&str)->Result<()>{
+pub(super) fn record_empty(root:&Path,id:&str)->Result<[u8;32]>{
     let (_,p)=paths(root,id)?;
     let (_,raw)=load(root,id)?.ok_or("missing fence intent")?;
-    write(root,&p,fingerprint(&raw).as_bytes())
+    let mark=fingerprint(&raw);
+    write(root,&p,mark.as_bytes())?;
+    if read(&p)?.as_deref()!=Some(mark.as_bytes()){return Err("fence receipt changed".into());}
+    // Correlate exact intent and receipt; only the live adapter may use
+    // this as an observation of its owned fence, never an old disk marker.
+    Ok(Sha256::digest(serde_json::to_vec(&("rustollama-live-fence-release-v1",id,mark))?).into())
 }
 pub(super) fn observe(root:&Path,id:&str)->Result<Observation>{
     let (_,receipt)=paths(root,id)?;

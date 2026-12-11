@@ -16,6 +16,8 @@ mod local_approval;
 mod vault_rotation;
 #[path="bin/scheduler_probe/history_audit.rs"]
 mod history_audit;
+#[path="bin/scheduler_probe/worker_review.rs"]
+mod worker_review;
 #[path="bin/scheduler_probe/service_control.rs"]
 mod service_control;
 #[path="bin/scheduler_probe/local_recovery.rs"]
@@ -51,6 +53,8 @@ scheduler-probe sealed-message-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATIO
 scheduler-probe keyring-key-create ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- --confirm-os-keyring
 scheduler-probe dispatch-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOB REVISION_SHA
 scheduler-probe config-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- CONFIG.json
+scheduler-probe worker-checkpoint-review ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json
+scheduler-probe worker-checkpoint-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- JOURNAL HOST_KEY HOST_SHA WORKER_KEY WORKER_SHA FENCE.json REVIEW_SHA
 scheduler-probe history-audit ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json
 scheduler-probe history-audit-verify ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- MESSAGE_DIR RESULT_DIR MESSAGE_KEY MESSAGE_SHA RESULT_KEY RESULT_SHA KEYS.json REVIEW_SHA
 scheduler-probe message-ledger-preview ROOT OWNER WORKSPACE PROJECT|- CONVERSATION|- SOURCE KEY_REF KEY_SHA
@@ -339,6 +343,18 @@ pub async fn run(a:&[String])->std::result::Result<(),Box<dyn std::error::Error>
         ("config-review",[config])=>{
             let root=Root::lock(Path::new(&a[1]))?;
             local_dispatch::review(&root,&scope,Path::new(config)).await?;
+        },
+        ("worker-checkpoint-review",[journal,hkey,hsha,wkey,wsha,fence])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
+            let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
+            worker_review::review(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),None).await?;
+        },
+        ("worker-checkpoint-verify",[journal,hkey,hsha,wkey,wsha,fence,review])=>{
+            let root=Root::lock(Path::new(&a[1]))?;
+            let host=sealed_result::KeySpec{path:PathBuf::from(hkey),sha256:hsha.clone()};
+            let worker=sealed_result::KeySpec{path:PathBuf::from(wkey),sha256:wsha.clone()};
+            worker_review::review(&root,&scope,Path::new(journal),&host,&worker,Path::new(fence),Some(review)).await?;
         },
         ("history-audit",[messages,results,mkey,msha,rkey,rsha,manifest])=>{
             let root=Root::lock(Path::new(&a[1]))?;

@@ -144,3 +144,5 @@ F16 auditoría histórica ADR-118: un test escrito no ejecutado; `cargo test -p 
 F16 broker dispatch ADR-119: tres tests de integración escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No ejecución física, autenticación de peer, proveedor, compilación ni lockfile acreditados.
 
 F16 worker protocol ADR-120: dos tests escritos no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib worker_protocol`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`. No worker físico, transporte, proveedor, compilación o lockfile acreditados.
+
+F16 stream y checkpoint review ADR-121: dos tests nuevos y uno ampliado, no ejecutados; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib worker_transport`; `cargo test -p ai-agent-core --features scheduler-lab-operator --test scheduler_dispatch --test scheduler_control`; `cargo test -p ai-agent-core --features scheduler-lab-operator --lib fence_evidence`. No compilación, transporte real ni validación física.

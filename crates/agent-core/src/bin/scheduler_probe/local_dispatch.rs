@@ -169,7 +169,7 @@ impl Local{
         #[cfg(unix)] File::open(&self.results)?.sync_all()?;
         Ok(())
     }
-    async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<()>{
+    async fn run(&self,m:&ResolvedMessage,budget:u64,runtime:u64)->Result<Option<[u8;32]>>{
         // Rehash the two executable inputs before each attempt. The model
         // hash remains the preflight pin; no claim of hostile writer safety.
         if verify_file(&self.c.probe,&self.c.probe_sha256)?!=self.probe||
@@ -281,6 +281,8 @@ impl Local{
                 return Err("runtime completion uncertain".into());
             },
         };
+        #[allow(unused_mut)]
+        let mut release_evidence=None;
         #[cfg(target_os="linux")]
         if let Some(f)=&fence{
             if !f.empty()?{
@@ -290,7 +292,7 @@ impl Local{
                 return Err("unexpected descendants after probe exit".into());
             }
             f.remove_empty()?;
-            fence_evidence::record_empty(&self.scheduler_root,&attempt_id)?;
+            release_evidence=Some(fence_evidence::record_empty(&self.scheduler_root,&attempt_id)?);
         }
         #[cfg(windows)]
         if let Some(f)=windows_fence.take(){
@@ -299,13 +301,14 @@ impl Local{
                 return Err("unexpected Windows job descendants; execution quarantined".into());
             }
             drop(f);
-            fence_evidence::record_empty(&self.scheduler_root,&attempt_id)?;
+            release_evidence=Some(fence_evidence::record_empty(&self.scheduler_root,&attempt_id)?);
         }
         // Existing llama-probe success means its own stop/reap and key cleanup
         // succeeded. Not proof against arbitrary descendants or hostile binary.
         if !status.success(){return Err("runtime completion uncertain".into());}
         if now()?>deadline{return Err("runtime completed outside approval".into());}
-        let r=decode(&raw,m,budget,u64::from(c.max_output))?;self.publish(&r)
+        let r=decode(&raw,m,budget,u64::from(c.max_output))?;self.publish(&r)?;
+        Ok(release_evidence)
     }
 }
 impl Executor for Local{
@@ -327,7 +330,7 @@ impl Executor for Local{
     }
     async fn execute(&mut self,message:ResolvedMessage,max_tokens:u64,runtime_ms:u64)->Execution{
         match self.run(&message,max_tokens,runtime_ms).await{
-            Ok(())=>Execution::Completed,
+            Ok(_release_evidence)=>Execution::Completed,
             Err(_) if !matches!(service_control::stop(self.control.as_deref(),&self.signal),Ok(Stop::None|Stop::Drain))=>Execution::CancelledUncertain,
             Err(_)=>Execution::Uncertain,
         }

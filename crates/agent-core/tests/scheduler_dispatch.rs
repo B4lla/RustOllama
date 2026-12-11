@@ -224,6 +224,11 @@ async fn authenticated_worker_journal_binds_result_and_independent_release(){
     let req=q.broker_claim_request(&s,&claim).unwrap();let p=exact_ask(&req);
     let a=p.approve(&req,9,20).unwrap();let f=q.broker_claim(&s,claim,None,&m,&p,Some(a)).await.unwrap();
     let mut run=q.worker_begin(&s,&f,&journal,zeroize::Zeroizing::new([7;32]),10,90).unwrap();
+    let (a,b)=tokio::io::duplex(8192);
+    let mut host_channel=run.host_channel(a).unwrap();
+    let mut worker_channel=ai_agent_core::scheduler::durable::worker_transport::WorkerChannel::worker(
+        b,run.ticket().clone(),zeroize::Zeroizing::new([7;32])).unwrap();
+    let (extra,_)=tokio::io::duplex(8192);assert!(run.host_channel(extra).is_err());
     assert!(q.worker_begin(&s,&f,&journal,zeroize::Zeroizing::new([7;32]),10,90).is_err());
     let clock=controlled_clock(11);let live=controlled_live();
     let req=q.broker_start_request(&s,&f,&clock,live).unwrap();let p=exact_ask(&req);
@@ -231,12 +236,19 @@ async fn authenticated_worker_journal_binds_result_and_independent_release(){
     let a=p.approve(&req,10,20).unwrap();
     assert!(q.worker_start(&s,&mut run,proof,&clock,live,&m,&p,Some(a)).await.is_err());
     let proof=WorkerProof::sign(run.ticket(),1,WorkerEvent::Ready,&[7;32]).unwrap();
+    worker_channel.send_event(proof,zeroize::Zeroizing::new(Vec::new()),11).await.unwrap();
+    let event=host_channel.receive_event(11).await.unwrap();
     let a=p.approve(&req,10,20).unwrap();
-    let msg=q.worker_start(&s,&mut run,proof,&clock,live,&m,&p,Some(a)).await.unwrap();
-    assert_eq!(msg.text(),"message");drop(msg);
+    let msg=q.worker_start(&s,&mut run,event.proof,&clock,live,&m,&p,Some(a)).await.unwrap();
+    host_channel.send_prompt(msg,11).await.unwrap();
+    let prompt=worker_channel.receive_prompt(11).await.unwrap();
+    assert_eq!(prompt.text(),"message");drop(prompt);
     let payload=b"fixture result".to_vec();let digest=Sha256::digest(&payload).into();
     let proof=WorkerProof::sign(run.ticket(),2,WorkerEvent::Result{tokens:4,payload_sha256:digest},&[7;32]).unwrap();
-    let clock=controlled_clock(12);q.worker_result(&s,&mut run,proof,&clock,zeroize::Zeroizing::new(payload)).await.unwrap();
+    let clock=controlled_clock(12);
+    worker_channel.send_event(proof,zeroize::Zeroizing::new(payload),12).await.unwrap();
+    let event=host_channel.receive_event(12).await.unwrap();
+    q.worker_result(&s,&mut run,event.proof,&clock,event.payload).await.unwrap();
     assert!(q.worker_completion_request(&s,&run,&clock,live,[0;32]).is_err());
     let req=q.worker_completion_request(&s,&run,&clock,live,[9;32]).unwrap();
     assert_ne!(req.fingerprint,q.worker_completion_request(&s,&run,&clock,live,[10;32]).unwrap().fingerprint);
@@ -248,4 +260,6 @@ async fn authenticated_worker_journal_binds_result_and_independent_release(){
     let r=journal.audit(&s,&f,&[7;32]).unwrap();
     assert_eq!(r["result_authenticated"],true);assert_eq!(r["completion_record"],true);
     assert_eq!(r["physical_release_proven"],false);assert!(journal.audit(&s,&f,&[6;32]).is_err());
+    let report=journal.checkpoint_review(q.into_store(),&s,&f,&[7;32]).await.unwrap();
+    assert_eq!(report["disposition"],"completed_consistent");assert_eq!(report["replay_authorized"],false);
 }

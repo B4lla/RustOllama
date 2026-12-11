@@ -23,6 +23,8 @@ pub mod dispatch;
 pub mod broker_dispatch;
 #[cfg(feature="scheduler-lab-operator")]
 pub mod worker_protocol;
+#[cfg(feature="scheduler-lab-operator")]
+pub mod worker_transport;
 #[cfg(feature = "scheduler-lab-operator")]
 pub mod recovery;
 
