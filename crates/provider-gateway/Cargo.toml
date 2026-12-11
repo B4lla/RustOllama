@@ -10,6 +10,7 @@ license.workspace = true
 default = []
 connector-https = ["dep:reqwest"]
 windows-credential-store = ["dep:keyring-core", "dep:windows-native-keyring-store"]
+linux-credential-store = ["dep:dbus-secret-service"]
 
 [dependencies]
 ai-domain = { path = "../domain" }
@@ -25,6 +26,9 @@ reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
 [target.'cfg(windows)'.dependencies]
 keyring-core = { version = "=0.7.0", optional = true, default-features = false }
 windows-native-keyring-store = { version = "=0.4.0", optional = true }
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "=4.1.0", optional = true, default-features = false, features = ["crypto-rust"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
