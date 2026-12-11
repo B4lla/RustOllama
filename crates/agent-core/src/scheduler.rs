@@ -502,6 +502,31 @@ impl Scheduler {
         r.state = State::Running;
         Ok(())
     }
+    /// Revalidate a live dispatch without extending deadlines or leases.
+    /// The host must stop effects on any error and reconcile before reuse.
+    pub fn authorize_running(
+        &mut self,
+        scope: &Scope,
+        lease: &Lease,
+        auth: &Authorization,
+    ) -> Result<(), Error> {
+        self.check(scope)?;
+        if self.clock_blocked {
+            return Err(Error::Clock);
+        }
+        self.refresh();
+        let e = self.jobs.get_mut(&lease.job).ok_or(Error::Missing)?;
+        if e.paused || !Self::authorized(scope, e, auth, self.now) {
+            return Err(Error::Denied);
+        }
+        let r = Self::record_mut(e, lease)?;
+        if r.state != State::Running {
+            return Err(Error::State);
+        }
+        r.run_until = r.run_until.min(auth.valid_until_ms);
+        Ok(())
+    }
+
     /// Renew an unexpired lease with fresh host authorization. A stale or
     /// quarantined lease cannot be resurrected. Runtime deadline never extends.
     pub fn renew(

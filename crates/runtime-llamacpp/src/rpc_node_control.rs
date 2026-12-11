@@ -6,7 +6,9 @@ use crate::{
     rpc_admission::{ActiveSnapshot, NodeAllocation, Peer, ReservationReceipt, ReviewedPlan},
     rpc_journal::{DispatchUnconfirmed, DriveReport, Event, Journal},
     rpc_store::{self, PendingRun},
-    rpc_supervisor::{Absence, DataGrant, Fence, Intent, NodeState, Participant, Phase, Policy, View},
+    rpc_supervisor::{
+        Absence, DataGrant, Fence, Intent, NodeState, Participant, Phase, Policy, View,
+    },
 };
 use ai_node_agent::control::{
     self, Coordinator, DataLease, MemoryLease, MemoryRequest, Objective, Session,

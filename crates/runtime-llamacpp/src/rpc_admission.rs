@@ -89,6 +89,10 @@ impl ReviewedPlan {
         self.id
     }
 
+    pub fn workload(&self) -> Workload {
+        self.workload
+    }
+
     pub fn candidate(&self) -> &Candidate {
         &self.candidate
     }

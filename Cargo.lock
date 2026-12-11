@@ -32,6 +32,7 @@ version = "0.0.51"
 dependencies = [
  "ai-domain",
  "ai-git-inspect",
+ "ai-node-agent",
  "ai-persistence",
  "ai-provider-gateway",
  "ai-runtime",

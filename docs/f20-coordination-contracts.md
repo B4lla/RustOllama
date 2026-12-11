@@ -182,3 +182,16 @@ sólo entonces confirma ausencia en journal. No permite Event::Absent remoto
 directo. Una confirmación parcial o fallo de persistencia bloquea nuevas
 admisiones y exige reconciliación externa; no se interpreta como éxito.
 Regresión de pérdida antes del primer Start, Stop no confirmado y limpieza.
+
+## Adaptador de scheduler F16/F20
+
+Feature agent-distributed-lab (Unix) enlaza el scheduler real de agent-core con
+RunStore y ManagedRun. Comprueba bloqueo durable antes de claim, persiste
+intento antes de adquisición y verifica autorización antes de iniciar la
+adquisición y al admitir el journal. ScheduledRun vuelve a verificar la
+lease de scheduler antes de dispatch/eventos; pérdida de autorización,
+caducidad o pausa provoca Cancel durable, no Start. Sólo reconcilia el slot
+cuando todos los nodos están ausentes y el journal es terminal; outcome
+derivado del journal. La resolución nombre-modelo, actualización de ambos
+relojes, almacenamiento del scheduler y efectos físicos son del host.
+Una adquisición parcial mantiene slot e intento bloqueados. No hay replay.
