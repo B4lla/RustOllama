@@ -67,10 +67,19 @@ pub struct ReviewedPlan {
     allocations: Vec<NodeAllocation>,
     planned_at: u64,
     valid_until: u64,
+    max_age: u64,
 }
 
 fn nonzero(digest: Digest) -> bool {
     digest != [0; 32]
+}
+
+/// Re-read the active sessions and reviewed routes while admitting the run.
+/// The caller serializes this check with the authority's reservation/revocation
+/// transaction; a disconnected or revoked peer must not appear in this snapshot.
+pub struct ActiveSnapshot<'a> {
+    pub peers: &'a [Peer],
+    pub links: &'a [LinkReceipt],
 }
 
 impl ReviewedPlan {
@@ -96,6 +105,7 @@ impl ReviewedPlan {
     pub fn admit(
         &self,
         receipts: &[ReservationReceipt],
+        active: ActiveSnapshot<'_>,
         policy: rpc_supervisor::Policy,
         now: u64,
     ) -> Result<Spec, Error> {
@@ -104,6 +114,39 @@ impl ReviewedPlan {
         }
         if now < self.planned_at || now > self.valid_until {
             return Err(Error::Identity);
+        }
+        if active.peers.len() > MAX_DEVICES || active.links.len() > MAX_DEVICES {
+            return Err(Error::Invalid);
+        }
+        let mut current = BTreeMap::new();
+        for peer in active.peers {
+            if current.insert(peer.node, peer).is_some() {
+                return Err(Error::Identity);
+            }
+        }
+        for allocation in &self.allocations {
+            let peer = current.get(&allocation.node).ok_or(Error::Identity)?;
+            if peer.epoch != allocation.peer_epoch
+                || peer.evidence != allocation.peer_evidence
+                || peer.observed_at < self.planned_at
+                || now
+                    .checked_sub(peer.observed_at)
+                    .is_none_or(|age| age > self.max_age)
+            {
+                return Err(Error::Identity);
+            }
+        }
+        let mut current_links = BTreeMap::new();
+        let mut link_ids = BTreeSet::new();
+        for link in active.links {
+            if !link_ids.insert(link.id) || current_links.insert(link.remote, link).is_some() {
+                return Err(Error::Route);
+            }
+        }
+        for link in &self.expected.links {
+            if current_links.get(&link.remote).copied() != Some(link) {
+                return Err(Error::Route);
+            }
         }
         if receipts.len() != self.allocations.len() {
             return Err(Error::Reservation);
@@ -184,10 +227,7 @@ pub fn review(
     let mut links = BTreeMap::new();
     let mut link_ids = BTreeSet::new();
     for link in inputs.links {
-        if link.id == 0
-            || !link_ids.insert(link.id)
-            || links.insert(link.remote, link).is_some()
-        {
+        if link.id == 0 || !link_ids.insert(link.id) || links.insert(link.remote, link).is_some() {
             return Err(Error::Route);
         }
     }
@@ -270,5 +310,6 @@ pub fn review(
         allocations: nodes.into_values().collect(),
         planned_at: p.now,
         valid_until,
+        max_age: p.max_age,
     })
 }

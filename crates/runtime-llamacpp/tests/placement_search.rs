@@ -457,3 +457,263 @@ fn saved_profile_revalidates_current_identity_and_capacity() {
     std::fs::write(&path, vec![b' '; 64 * 1024 + 1]).unwrap();
     assert!(matches!(Profile::load(&path), Err(ProfileError::Limit)));
 }
+
+mod admission {
+    use super::*;
+    use ai_runtime_llamacpp::{
+        distributed::{Limits, LinkReceipt},
+        rpc_admission::{ActiveSnapshot, Error, Inputs, Peer, ReservationReceipt, ReviewedPlan, review},
+        rpc_supervisor::{self, Absence, DataGrant, Fence, Intent, Participant, Phase, RunId, Supervisor},
+    };
+
+    const ID: RunId = RunId {
+        incarnation: 1,
+        job: 42,
+    };
+
+    struct Fixture {
+        devices: [DeviceCost; 2],
+        budgets: [Budget; 2],
+        routes: [RouteCost; 1],
+        remote: Vec<RemoteOverhead>,
+        peers: [Peer; 2],
+        links: [LinkReceipt; 1],
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                devices: [
+                    device(1, 1, 1, Backend::Cuda, 20),
+                    device(2, 2, 2, Backend::Cpu, 30),
+                ],
+                budgets: [budget(1, 1, 190), budget(2, 2, 190)],
+                routes: [route(2, 1_000_000)],
+                remote: overhead(2, 2),
+                peers: [
+                    Peer {
+                        node: 1,
+                        epoch: 11,
+                        observed_at: 100,
+                        evidence: [10; 32],
+                    },
+                    Peer {
+                        node: 2,
+                        epoch: 12,
+                        observed_at: 100,
+                        evidence: [11; 32],
+                    },
+                ],
+                links: [LinkReceipt {
+                    id: 21,
+                    remote: 2,
+                    route_evidence: [8; 32],
+                }],
+            }
+        }
+
+        fn plan(&self) -> Result<ReviewedPlan, Error> {
+            review(
+                Inputs {
+                    workload: work(),
+                    devices: &self.devices,
+                    budgets: &self.budgets,
+                    routes: &self.routes,
+                    overhead: &self.remote,
+                    peers: &self.peers,
+                    links: &self.links,
+                    policy: policy(),
+                },
+                ID,
+                &[1, 2],
+                SelectionMode::Automatic,
+                [20; 32],
+            )
+        }
+
+        fn active(&self) -> ActiveSnapshot<'_> {
+            ActiveSnapshot {
+                peers: &self.peers,
+                links: &self.links,
+            }
+        }
+
+        fn receipts(&self, plan: &ReviewedPlan) -> Vec<ReservationReceipt> {
+            plan.allocations()
+                .iter()
+                .map(|allocation| ReservationReceipt {
+                    participant: Participant {
+                        fence: Fence {
+                            run: ID,
+                            node: allocation.node,
+                            peer_epoch: allocation.peer_epoch,
+                            generation: 1,
+                        },
+                        reservation: [allocation.node as u8; 32],
+                        expires_at: 250,
+                        data: (allocation.node == 2).then_some(DataGrant {
+                            link: self.links[0].id,
+                            route_evidence: self.links[0].route_evidence,
+                            grant: [30; 32],
+                            isolation_review: [31; 32],
+                        }),
+                    },
+                    review: plan.review(),
+                    peer_evidence: allocation.peer_evidence,
+                    pools: allocation.pools.clone(),
+                })
+                .collect()
+        }
+    }
+
+    fn lifecycle_policy() -> rpc_supervisor::Policy {
+        rpc_supervisor::Policy {
+            start_deadline: 200,
+            run_deadline: 300,
+            heartbeat_ttl: 30,
+            placement_limits: Limits {
+                devices: 8,
+                ranges: 16,
+                links: 2,
+            },
+            quality_policy: [22; 32],
+        }
+    }
+
+    #[test]
+    fn exact_reservations_feed_supervisor_and_disconnect_requires_release() {
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        assert_eq!(plan.allocations().len(), 2);
+        let receipts = f.receipts(&plan);
+        let spec = plan
+            .admit(&receipts, f.active(), lifecycle_policy(), 100)
+            .unwrap();
+        let mut supervisor = Supervisor::new(spec, 100).unwrap();
+        assert_eq!(
+            supervisor.poll(101).unwrap(),
+            vec![Intent::Start {
+                participant: receipts[1].participant,
+                role: rpc_supervisor::Role::Worker,
+            }]
+        );
+        supervisor.lost(receipts[1].participant.fence, 102).unwrap();
+        assert_eq!(supervisor.view().phase, Phase::Stopping);
+        assert_eq!(supervisor.poll(103).unwrap().len(), 2);
+        for (i, receipt) in receipts.iter().enumerate() {
+            let participant = receipt.participant;
+            supervisor
+                .absent(
+                    Absence {
+                        fence: participant.fence,
+                        reservation: participant.reservation,
+                        data: participant.data,
+                        process_absence: [32; 32],
+                        data_closed: participant.data.map(|_| [33; 32]),
+                        reservation_release: [34; 32],
+                    },
+                    104 + i as u64,
+                )
+                .unwrap();
+        }
+        assert_eq!(supervisor.view().phase, Phase::Terminal);
+    }
+
+    #[test]
+    fn rejects_partial_duplicate_and_underfunded_reservations() {
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let receipts = f.receipts(&plan);
+        assert_eq!(
+            plan.admit(&receipts[..1], f.active(), lifecycle_policy(), 100),
+            Err(Error::Reservation)
+        );
+        let mut wrong = receipts.clone();
+        wrong[0].pools[0].1 -= 1;
+        assert_eq!(
+            plan.admit(&wrong, f.active(), lifecycle_policy(), 100),
+            Err(Error::Reservation)
+        );
+        let mut wrong = receipts.clone();
+        wrong[0].participant.fence.run.job += 1;
+        assert_eq!(
+            plan.admit(&wrong, f.active(), lifecycle_policy(), 100),
+            Err(Error::Reservation)
+        );
+        let mut wrong = receipts.clone();
+        wrong[1] = wrong[0].clone();
+        assert_eq!(
+            plan.admit(&wrong, f.active(), lifecycle_policy(), 100),
+            Err(Error::Reservation)
+        );
+        let mut wrong = receipts;
+        wrong[1].review = [99; 32];
+        assert_eq!(
+            plan.admit(&wrong, f.active(), lifecycle_policy(), 100),
+            Err(Error::Reservation)
+        );
+    }
+
+    #[test]
+    fn refuses_disconnected_repaired_expired_and_rerouted_peers() {
+        let mut f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let receipts = f.receipts(&plan);
+        assert_eq!(
+            plan.admit(
+                &receipts,
+                ActiveSnapshot {
+                    peers: &f.peers[..1],
+                    links: &f.links,
+                },
+                lifecycle_policy(),
+                100,
+            ),
+            Err(Error::Identity)
+        );
+        f.peers[1].epoch += 1;
+        assert_eq!(
+            plan.admit(&receipts, f.active(), lifecycle_policy(), 100),
+            Err(Error::Identity)
+        );
+        f.peers[1].epoch -= 1;
+        f.links[0].id += 1;
+        assert_eq!(
+            plan.admit(&receipts, f.active(), lifecycle_policy(), 100),
+            Err(Error::Route)
+        );
+        f.links[0].id -= 1;
+        assert_eq!(
+            plan.admit(&receipts, f.active(), lifecycle_policy(), 181),
+            Err(Error::Identity)
+        );
+    }
+
+    #[test]
+    fn local_plan_never_enters_distributed_supervisor() {
+        let mut f = Fixture::new();
+        f.budgets[0].available_bytes = 370;
+        let plan = review(
+            Inputs {
+                workload: work(),
+                devices: &f.devices,
+                budgets: &f.budgets,
+                routes: &[],
+                overhead: &[],
+                peers: &f.peers[..1],
+                links: &[],
+                policy: policy(),
+            },
+            ID,
+            &[1, 2],
+            SelectionMode::LocalOnly,
+            [20; 32],
+        )
+        .unwrap();
+        assert!(plan.is_local());
+        assert_eq!(
+            plan.admit(&[], f.active(), lifecycle_policy(), 100),
+            Err(Error::LocalOnly)
+        );
+    }
+}

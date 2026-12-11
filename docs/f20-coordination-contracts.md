@@ -47,3 +47,9 @@ puede entregar a `rpc_journal::Journal::begin` en la plataforma soportada.
 No se crean reservas ni identidades autenticadas aquí: el host debe aplicar
 la autoridad F19/F21, serializar la admisión frente a revocaciones y
 reconciliar cualquier reserva obtenida si la admisión o escritura falla.
+
+La admisión vuelve a contrastar sesiones activas y rutas con la revisión,
+por lo que una desaparición, cambio de epoch o ruta invalida la propuesta.
+Las pruebas cubren también desconexión después del primer Start, con cierre
+sólo tras recibos positivos de todos los participantes. La transacción real
+contra revocaciones concurrentes sigue siendo responsabilidad del host.
