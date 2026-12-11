@@ -357,3 +357,102 @@ fn generated_summary_must_reduce_measured_prompt_and_stale_plan_is_rejected() {
     assert!(matches!(session.prepare_compaction(plan,"other".into(),&mut source,&mut journal,&mut generator,&mut reviewer,true,c::Activity::Idle),Err(c::Error::Stale)));
     assert_eq!(generator.calls,1);
 }
+
+use s::recall::Limits as RecallLimits;
+use s::panel::{Filter,Sort};
+fn recall_limits() -> RecallLimits { RecallLimits { document_bytes: 64, corpus_bytes: 256, documents: 10, hits: 10 } }
+fn grants(session: &s::Session, ids: &[&str]) -> Vec<s::Grant> {
+    ids.iter().map(|id| s::Grant { id: (*id).into(), content: session.item(id).unwrap().content,
+        evidence: ev(&format!("grant-{id}")) }).collect()
+}
+#[test]
+fn bm25_ranks_frequency_and_excludes_ungranted_documents() {
+    let (mut session,mut source,_) = fixture();
+    let i = item("repeat",c::Category::History,b"history history");
+    let h = s::Hint { id: i.id.clone(),content:i.content,revision:None,priority:s::Priority::Normal,
+        last_used_turn:2,dependencies:vec![],terms:vec![],may_exclude:true,evidence:ev("classify") };
+    source.data.insert("repeat".into(),b"history history".to_vec());
+    session.append(i,h,2,c::Activity::Idle).unwrap();
+    let result = session.search_recall(&scope(),&grants(&session,&["history","repeat"]),"HISTORY",
+        &mut source,recall_limits(),c::Activity::Idle).unwrap();
+    assert_eq!(result.hits()[0].id,"repeat");
+    assert_eq!(result.hits().len(),2);
+    let result = session.search_recall(&scope(),&grants(&session,&["history"]),"history",
+        &mut source,recall_limits(),c::Activity::Idle).unwrap();
+    assert_eq!(result.hits().len(),1);
+    assert_eq!(result.hits()[0].id,"history");
+}
+#[test]
+fn recall_checks_corpus_limits_and_grants_before_reading() {
+    let (session,mut source,_) = fixture();
+    let mut invalid = grants(&session,&["history"]);
+    invalid[0].content = [9;32];
+    assert!(matches!(session.search_recall(&scope(),&invalid,"history",&mut source,recall_limits(),c::Activity::Idle),Err(c::Error::Stale)));
+    let limits = RecallLimits { document_bytes: 3,..recall_limits() };
+    assert!(matches!(session.search_recall(&scope(),&grants(&session,&["history"]),"history",&mut source,limits,c::Activity::Idle),Err(c::Error::Capacity)));
+    assert_eq!(source.reads,0);
+    source.data.insert("history".into(),b"bad contents".to_vec());
+    assert!(matches!(session.search_recall(&scope(),&grants(&session,&["history"]),"history",&mut source,recall_limits(),c::Activity::Idle),Err(c::Error::Stale)));
+}
+#[test]
+fn recall_of_summarized_original_expands_then_recounts() {
+    let (mut session,mut source,mut codec) = fixture();
+    let before = session.render_current(&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.record_rendered(&before,c::Activity::Idle).unwrap();
+    let mut summary = item("sum",c::Category::Summary,b"short"); summary.sources = vec!["history".into()];
+    source.data.insert("sum".into(),b"short".to_vec());
+    let p = session.preview_summary(summary,ev("summary-review"),c::Activity::Idle).unwrap();
+    let rendered = session.render_summary(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.commit_rendered_summary(p,&rendered,1,true,c::Activity::Idle).unwrap();
+    let allowed = grants(&session,&["history"]);
+    let result = session.search_recall(&scope(),&allowed,"history",&mut source,recall_limits(),c::Activity::Idle).unwrap();
+    assert_eq!(result.hits()[0].availability,s::Availability::Summarized);
+    assert!(matches!(session.preview_recall(&result,&["history".into()],&[],ev("denied"),c::Activity::Idle),Err(c::Error::Protected)));
+    let p = session.preview_recall(&result,&["history".into()],&allowed,ev("recall"),c::Activity::Idle).unwrap();
+    let rendered = session.render_selection(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.commit_rendered_selection(p,&rendered,true,c::Activity::Idle).unwrap();
+    assert_eq!(session.current().active(),&["system","history"]);
+    assert!(matches!(session.preview_recall(&result,&["history".into()],&allowed,ev("stale"),c::Activity::Idle),Err(c::Error::Stale)));
+}
+#[test]
+fn recall_restores_archived_dependencies_only_with_fresh_grants() {
+    let (mut session,mut source,mut codec) = fixture();
+    let dependent = item("dependent",c::Category::History,b"dependent");
+    let hint = s::Hint { id:dependent.id.clone(),content:dependent.content,revision:None,priority:s::Priority::Normal,
+        last_used_turn:2,dependencies:vec!["history".into()],terms:vec![],may_exclude:true,evidence:ev("classify") };
+    source.data.insert("dependent".into(),b"dependent".to_vec());
+    session.append(dependent,hint,2,c::Activity::Idle).unwrap();
+    let p = session.preview(session.review(vec![s::Change::Exclude("history".into()),s::Change::Exclude("dependent".into())],ev("exclude")).unwrap(),c::Activity::Idle).unwrap();
+    let rendered = session.render_selection(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.commit_rendered_selection(p,&rendered,true,c::Activity::Idle).unwrap();
+    let one = grants(&session,&["dependent"]);
+    let result = session.search_recall(&scope(),&one,"dependent",&mut source,recall_limits(),c::Activity::Idle).unwrap();
+    assert!(matches!(session.preview_recall(&result,&["dependent".into()],&one,ev("denied"),c::Activity::Idle),Err(c::Error::Protected)));
+    let all = grants(&session,&["dependent","history"]);
+    let p = session.preview_recall(&result,&["dependent".into()],&all,ev("restore"),c::Activity::Idle).unwrap();
+    assert_eq!(p.snapshot().active(),&["system","history","dependent"]);
+}
+#[test]
+fn panel_pages_scope_filters_and_unknown_counts() {
+    let (mut session,mut source,mut codec) = fixture();
+    let panel = session.panel(&scope()).unwrap();
+    assert_eq!(panel.occupancy.measured_input,None);
+    assert_eq!(panel.categories[&c::Category::History].active,1);
+    assert_eq!(session.panel_page(&scope(),Filter::Instructions,Sort::LedgerOrder,10,None).unwrap().rows[0].id,"system");
+    assert_eq!(session.panel_page(&scope(),Filter::Files,Sort::LedgerOrder,10,None).unwrap().total,0);
+    let first = session.panel_page(&scope(),Filter::All,Sort::LedgerOrder,1,None).unwrap();
+    let cursor = first.next.unwrap();
+    let next = session.panel_page(&scope(),Filter::All,Sort::LedgerOrder,1,Some(cursor)).unwrap();
+    assert_eq!(next.rows[0].id,"history");
+    assert!(next.next.is_none());
+    assert!(matches!(session.panel_page(&scope(),Filter::Archived,Sort::LedgerOrder,1,Some(cursor)),Err(c::Error::Stale)));
+    let mut other = scope(); other.conversation = ConversationId::parse("another").unwrap();
+    assert!(matches!(session.panel(&other),Err(c::Error::Protected)));
+    let p = session.preview(session.review(vec![s::Change::Exclude("history".into())],ev("exclude")).unwrap(),c::Activity::Idle).unwrap();
+    let rendered = session.render_selection(&p,&mut source,&mut codec,limits(),c::Activity::Idle).unwrap();
+    session.commit_rendered_selection(p,&rendered,true,c::Activity::Idle).unwrap();
+    assert!(matches!(session.panel_page(&scope(),Filter::All,Sort::LedgerOrder,1,Some(cursor)),Err(c::Error::Stale)));
+    let panel = session.panel(&scope()).unwrap();
+    assert_eq!(panel.categories[&c::Category::History].archived,1);
+    assert!(panel.can_undo);
+}
