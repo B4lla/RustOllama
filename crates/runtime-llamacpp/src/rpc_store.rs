@@ -20,6 +20,7 @@ const MAX_RUNS: usize = 256;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
 const MARKER: &str = "reservation-intent.json";
 const RELEASE: &str = "reservation-release.json";
+const SCHEDULE: &str = "schedule-binding.json";
 
 #[derive(Debug)]
 pub enum Error {
@@ -220,6 +221,74 @@ pub fn inspect_release(path: &Path, id: RunId) -> Result<Option<ReservationRelea
     Ok(Some(record))
 }
 
+/// Durable identity of a scheduled occurrence. The scope hash covers all
+/// owner/workspace/project/conversation fields. Revisions and attempts are
+/// evidence, not part of occurrence uniqueness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleBinding {
+    pub version: u16,
+    pub id: RunId,
+    pub review: crate::distributed::Digest,
+    pub scope: crate::distributed::Digest,
+    pub job: String,
+    pub due_ms: u64,
+    pub attempt: u32,
+    pub worker: String,
+    pub revision: crate::distributed::Digest,
+    pub policy: crate::distributed::Digest,
+    pub model: crate::distributed::Digest,
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+impl ScheduleBinding {
+    fn valid(&self, id: RunId) -> bool {
+        self.version == 1
+            && self.id == id
+            && self.scope != [0; 32]
+            && self.review != [0; 32]
+            && self.revision != [0; 32]
+            && self.policy != [0; 32]
+            && self.model != [0; 32]
+            && self.attempt > 0
+            && identifier(&self.job)
+            && identifier(&self.worker)
+    }
+}
+
+/// Read-only metadata; never an authorization or permission to replay.
+pub fn inspect_schedule(path: &Path, id: RunId) -> Result<Option<ScheduleBinding>, Error> {
+    private_dir(path)?;
+    let file = path.join(SCHEDULE);
+    let meta = match fs::symlink_metadata(&file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(meta) => meta,
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Invalid);
+    }
+    let mut bytes = Vec::new();
+    File::open(file)?
+        .take(MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(Error::Limit);
+    }
+    let binding: ScheduleBinding = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if !binding.valid(id) || inspect_intent(path, id)?.review != binding.review {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(binding))
+}
+
 fn scan(runs: &Path) -> Result<usize, Error> {
     let mut count = 0;
     for (index, entry) in fs::read_dir(runs)?.enumerate() {
@@ -232,6 +301,7 @@ fn scan(runs: &Path) -> Result<usize, Error> {
         let id = parse(name.to_str().ok_or(Error::Invalid)?)?;
         let path = entry.path();
         private_dir(&path)?;
+        inspect_schedule(&path, id)?;
         if inspect_release(&path, id)?.is_some() {
             continue;
         }
@@ -312,6 +382,64 @@ impl RunStore {
             return Err(Error::Limit);
         }
         Ok(())
+    }
+
+    /// Called under the store lock, even after a scheduler restart. A
+    /// terminal or released occurrence is still consumed; no automatic retry
+    /// with a different RPC run ID, attempt or job revision is permitted.
+    pub fn check_occurrence(
+        &self,
+        scope: crate::distributed::Digest,
+        job: &str,
+        due_ms: u64,
+    ) -> Result<(), Error> {
+        if scope == [0; 32] || !identifier(job) {
+            return Err(Error::Invalid);
+        }
+        self.check_admission()?;
+        for entry in fs::read_dir(&self.runs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let id = parse(name.to_str().ok_or(Error::Invalid)?)?;
+            if inspect_schedule(&entry.path(), id)?.is_some_and(|binding| {
+                binding.scope == scope && binding.job == job && binding.due_ms == due_ms
+            }) {
+                return Err(Error::Unresolved);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare_scheduled(
+        &mut self,
+        plan: &ReviewedPlan,
+        binding: &ScheduleBinding,
+    ) -> Result<PendingRun<'_>, Error> {
+        if !binding.valid(plan.id())
+            || binding.review != plan.review()
+            || binding.model != plan.workload().model
+        {
+            return Err(Error::Invalid);
+        }
+        self.check_occurrence(binding.scope, &binding.job, binding.due_ms)?;
+        let pending = self.prepare(plan)?;
+        let bytes = serde_json::to_vec(binding).map_err(|_| Error::Invalid)?;
+        if bytes.len() > MAX_MARKER_BYTES {
+            return Err(Error::Limit);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(pending.path.join(SCHEDULE))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        File::open(&pending.path)?.sync_all()?;
+        Ok(pending)
+    }
+
+    pub fn schedule(&self, id: RunId) -> Result<Option<ScheduleBinding>, Error> {
+        inspect_schedule(&self.runs.join(component(id)?), id)
     }
 
     /// Persist the attempt marker *before* any external reservation. An

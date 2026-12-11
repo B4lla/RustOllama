@@ -475,8 +475,7 @@ mod distributed {
         );
         assert_eq!(q.state(&s, "a", 10), Ok(State::Pending));
         let admission =
-            ScheduledAdmission::prepare(&mut store, &mut q, &s, claim([1; 32]), &a, &plan)
-                .unwrap();
+            ScheduledAdmission::prepare(&mut store, &mut q, &s, claim([1; 32]), &a, &plan).unwrap();
         assert_eq!(q.state(&s, "a", 10), Ok(State::Running));
         assert_eq!(admission.pending().reviewed_plan().id(), plan.id());
         let lease = admission.lease().clone();
@@ -486,8 +485,7 @@ mod distributed {
         q.recover(&s).unwrap();
         assert_eq!(q.state(&s, "a", 10), Ok(State::Unknown));
         assert!(
-            ScheduledAdmission::prepare(&mut store, &mut q, &s, claim([1; 32]), &a, &plan)
-                .is_err()
+            ScheduledAdmission::prepare(&mut store, &mut q, &s, claim([1; 32]), &a, &plan).is_err()
         );
         assert_eq!(q.state(&s, "a", 10), Ok(State::Unknown));
     }

@@ -8,10 +8,11 @@ use ai_runtime_llamacpp::{
     rpc_admission::{Peer, ReservationReceipt, ReviewedPlan},
     rpc_journal::{DispatchUnconfirmed, DriveReport, Event},
     rpc_node_control::{self, ManagedRun, RemoteReceipt},
-    rpc_store::{self, PendingRun, RunStore},
+    rpc_store::{self, PendingRun, RunStore, ScheduleBinding},
     rpc_supervisor::{Absence, End, Intent, NodeState, Phase, Policy, View},
 };
 use ai_tool_broker::Scope;
+use sha2::{Digest as _, Sha256};
 
 #[derive(Debug)]
 pub enum Error {
@@ -35,6 +36,28 @@ impl From<rpc_node_control::Error> for Error {
     fn from(error: rpc_node_control::Error) -> Self {
         Self::Run(error)
     }
+}
+
+/// Versioned, length-prefixed identity of the complete authenticated scope.
+pub fn scope_digest(scope: &Scope) -> Digest {
+    let mut hash = Sha256::new();
+    hash.update(b"f20-schedule-scope-v1\\0");
+    for value in [
+        Some(scope.owner.as_str()),
+        Some(scope.workspace.as_str()),
+        scope.project.as_ref().map(|id| id.as_str()),
+        scope.conversation.as_ref().map(|id| id.as_str()),
+    ] {
+        match value {
+            Some(value) => {
+                hash.update([1]);
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            }
+            None => hash.update([0]),
+        }
+    }
+    hash.finalize().into()
 }
 
 /// Trusted host resolves the authorized model name to an exact content pin.
@@ -82,7 +105,8 @@ impl<'a> ScheduledAdmission<'a> {
         {
             return Err(Error::Binding);
         }
-        store.check_admission()?;
+        let identity = scope_digest(scope);
+        store.check_occurrence(identity, claim.job, claim.due_ms)?;
         let lease = scheduler.claim(
             scope,
             claim.job,
@@ -91,7 +115,22 @@ impl<'a> ScheduledAdmission<'a> {
             claim.lease_ms,
             auth,
         )?;
-        let pending = store.prepare(plan)?;
+        let pending = store.prepare_scheduled(
+            plan,
+            &ScheduleBinding {
+                version: 1,
+                id: plan.id(),
+                review: plan.review(),
+                scope: identity,
+                job: lease.job.clone(),
+                due_ms: lease.due_ms,
+                attempt: lease.attempt,
+                worker: lease.worker.clone(),
+                revision: auth.revision,
+                policy: auth.policy,
+                model: claim.model,
+            },
+        )?;
         scheduler.start(scope, &lease, auth)?;
         Ok(Self {
             pending,

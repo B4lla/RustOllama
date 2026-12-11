@@ -204,3 +204,14 @@ La devolución conjunta F19 valida ambas leases antes de modificar ninguna;
 evita que un recibo discordante deje liberado sólo el transporte. ManagedRun
 usa esta operación y acepta repetición exacta de ausencia ya persistida.
 El fallo de persistencia sigue requiriendo reconciliación externa.
+
+## Identidad durable de ocurrencias programadas
+
+Antes de adquirir recursos, ScheduledAdmission persiste schedule-binding.json
+con identidad de scope, job, fecha UTC, intento, worker, revisión, política,
+modelo y run/review. El scope se deriva mediante SHA-256 de los cuatro IDs
+con prefijos de longitud. El store revisa ocurrencias existentes bajo lock,
+incluidos terminales y reconciliados: no admite otro run para la misma
+ocurrencia. La identidad no constituye permiso ni restaura todo el scheduler.
+Una interrupción durante escritura deja intento bloqueado; archivos inválidos
+se rechazan. El host conserva la obligación de restaurar estado F16 y autoridad.
