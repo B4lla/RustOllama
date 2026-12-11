@@ -114,3 +114,5 @@ No se confunde N/D con 0 ni con incompatible. El daemon F01 no expone red ni ini
 - F17: comandos offline Linux de exportación, preview/import y reset selectivo sobre preferencias reales; dos pruebas de proceso escritas, no ejecutadas. Sin UI/IPC/Windows ni schema avanzado activo.
 
 - F17: integración CLI daemon offline Linux de perfiles nombrados (list/show/save/update/delete/apply) y consulta efectiva con procedencia; schema coordinado pendiente, sin IPC/UI/Windows.
+
+- F17: CLI de biblioteca CAS local con catálogo offline filtrado, inventario, rehash individual, versiones y cambios de alias revisados; sin red, activación runtime, daemon autenticado ni UI.

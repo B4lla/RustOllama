@@ -1,3 +1,4 @@
+mod browse;
 use ai_model_store::{Limits, Store};
 use std::{error::Error, path::Path, process::ExitCode};
 
@@ -15,7 +16,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         .map(|arg| arg.into_string().map_err(|_| "non-UTF-8 argument"))
         .collect::<Result<_, _>>()?;
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
-        println!("{HELP}");
+        println!("{HELP}\n{}",browse::HELP);
+        return Ok(());
+    }
+    if let Some(result)=browse::run(&args)? {
+        println!("{}",serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     let command = args[0].as_str();

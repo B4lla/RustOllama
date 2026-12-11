@@ -7,3 +7,7 @@ Inventario protege todos los targets históricos incluidos de tags retirados, et
 ```sh
 cargo test --locked -p ai-model-store --test versioned_tags --test storage --test gc_marks
 ```
+
+## Integración CLI offline
+
+Comandos versions, preview-version y apply-version del model-store-probe usan historial, inventario acotado y revisión exacta. Create/update/rollback/adopt/retire requieren SHA previo y aprobación con instante emitido; apply reconstruye review, revalida reloj y rehash antes de cambiar alias. No activa runtime, no elimina blobs ni autoriza desde hashes. Operador de CAS privado solamente; sin daemon/IPC/Windows validado.

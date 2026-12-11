@@ -21,3 +21,7 @@ Preview de instalación con cuota obligatoria, owner/job/entry/checkpoint exacto
 ## Inventario local independiente del catálogo
 
 installed_models proyecta manifests CAS observados (incluye imports sin alias), separa alias actual, histórico y legacy; contabiliza una vez cada blob con manifest, excluye huérfanos y no presenta tamaño físico asignado. El host autentica owner/library privada, identidad extranjera falla cerrada; no expone etiquetas de procedencia arbitrarias. verify_installed revalida fingerprint y rehash de manifest/blob seleccionado con cancelación y comprobación posterior; el resultado es una observación puntual, no credencial, lease o estado runtime persistente. Dos pruebas escritas, no ejecutadas; pendiente integración UI/IPC y autoridad de bibliotecas.
+
+## Integración CLI de modelos locales
+
+La herramienta existente model-store-probe proyecta inventario local, rehash puntual y catálogo offline filtrado desde snapshot con SHA/TTL originales. Reutiliza Store, installed_models y Catalog, sin dependencia nueva. JSON diferencia manifest observado, hash verificado y runtime desconocido; catálogo sin firma de publisher ni red. Identidades declaradas por operador confiable, no auth OS o IPC. No sustituye el host de bibliotecas. Desarrollo sin compilación/validación en este incremento.
