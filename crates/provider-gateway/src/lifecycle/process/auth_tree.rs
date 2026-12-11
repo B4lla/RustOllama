@@ -37,10 +37,10 @@ impl Tree {
         }
         Ok(())
     }
-    pub(super) fn command(&self, executable: &std::path::Path, _profile: &std::path::Path,
+    pub(super) fn command(&self, executable: &std::path::Path, _expected: Digest, _profile: &std::path::Path,
         _cwd: &std::path::Path) -> Result<tokio::process::Command, Error> {
         #[cfg(target_os = "linux")]
-        if let Some(group) = &self.group { return group.command(executable, _profile, _cwd); }
+        if let Some(group) = &self.group { return group.command(executable, _expected, _profile, _cwd); }
         let mut command = tokio::process::Command::new(executable);
         command.arg("app-server");
         Ok(command)

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout, Command}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout}};
 
 /// No paths or account identifiers in Debug output. The host verifies
 /// ACLs, aliases, parent directories, registry reservation and release.
@@ -193,7 +193,7 @@ impl LoginProcess {
             if now >= prepared.review.expires_ms || !host.check_claim(&prepared, &claim, now)
                 || !host.revalidate(&prepared.review, now) { return Err(Error::Review); }
             tree.prepare(prepared.fingerprint())?;
-            let mut command = tree.command(&prepared.executable, &prepared.profile, &prepared.cwd)?;
+            let mut command = tree.command(&prepared.executable, prepared.binary, &prepared.profile, &prepared.cwd)?;
             let now = clock();
             if now >= prepared.review.expires_ms || !host.check_claim(&prepared, &claim, now)
                 || !host.revalidate(&prepared.review, now) { return Err(Error::Review); }
@@ -515,6 +515,7 @@ impl<'a, H: Host, S: AnchorStore> JournalLogin<'a, H, S> {
         decoder: &wire_v2::Decoder, authority: &'a mut H, group: super::cgroup::Group,
         clock: impl FnMut() -> u64,
     ) -> Result<Self, Error> {
+        if !group.has_gate() { return Err(Error::Review); }
         Self::launch_tree(prepared, journal, store, decoder, authority, Tree::with_group(group), clock)
     }
     /// Windows dedicated anonymous job, tied to the exact login fingerprint.

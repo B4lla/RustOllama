@@ -267,7 +267,7 @@ impl Process {
         authorize: impl FnOnce() -> Result<u64, Error>) -> Result<Self, Error> {
         tree.prepare(prepared.fingerprint())?;
         prepared.verify_files()?;
-        let mut command = tree.command(&prepared.executable, &prepared.profile, &prepared.cwd)?;
+        let mut command = tree.command(&prepared.executable, prepared.expected, &prepared.profile, &prepared.cwd)?;
         claim(pool, authorize()?, &prepared, &review, account, negotiated)?;
         command.current_dir(&prepared.cwd).env_clear()
             .env("CODEX_HOME", &prepared.profile)

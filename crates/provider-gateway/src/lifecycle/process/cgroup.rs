@@ -141,7 +141,7 @@ impl Group {
     }
     /// Fixed argv only; caller applies the original cleared environment,
     /// cwd and stdio configuration. No RPC bytes are consumed by the gate.
-    pub(super) fn command(&self, executable: &Path, profile: &Path, cwd: &Path)
+    pub(super) fn command(&self, executable: &Path, expected: Digest, profile: &Path, cwd: &Path)
         -> Result<tokio::process::Command, Error> {
         let Some(gate) = &self.gate else {
             let mut command = tokio::process::Command::new(executable);
@@ -155,8 +155,10 @@ impl Group {
         self.check_handles()?;
         let meta = self.directory.metadata().map_err(|_| Error::Io)?;
         let mut command = tokio::process::Command::new(&gate.executable);
+        if expected == [0;32] { return Err(Error::Review); }
+        let digest: String = expected.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
         command.arg(&self.path).arg(meta.dev().to_string()).arg(meta.ino().to_string())
-            .arg(executable);
+            .arg(executable).arg(digest);
         Ok(command)
     }
     fn check_handles(&self) -> Result<(), Error> {

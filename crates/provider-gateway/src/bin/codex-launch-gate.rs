@@ -8,7 +8,9 @@ mod linux {
     use std::{fs::{self, File}, io::{self, Read}, os::unix::{fs::MetadataExt, process::CommandExt},
         path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 
+    use sha2::{Digest as _, Sha256};
     const MAX_CONTROL_BYTES: u64 = 256 * 1024;
+    const MAX_EXECUTABLE: u64 = 512 * 1024 * 1024;
     fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid launch gate") }
     fn check_path(path: &Path, dev: u64, ino: u64) -> io::Result<()> {
         let root = Path::new("/sys/fs/cgroup");
@@ -44,12 +46,53 @@ mod linux {
     fn number(value: std::ffi::OsString) -> io::Result<u64> {
         value.to_str().ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())
     }
+    fn digest(value: std::ffi::OsString) -> io::Result<[u8;32]> {
+        let value = value.to_str().ok_or_else(invalid)?;
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let mut result = [0;32];
+        for (i, byte) in result.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[2*i..2*i+2], 16).map_err(|_| invalid())?;
+        }
+        if result == [0;32] { return Err(invalid()); }
+        Ok(result)
+    }
+    fn verify_binary(target: &Path, expected: [u8;32], deadline: Instant) -> io::Result<()> {
+        let mut file = File::open(target)?;
+        let meta = file.metadata()?;
+        let link = fs::symlink_metadata(target)?;
+        if !meta.is_file() || !link.is_file() || meta.dev() != link.dev()
+            || meta.ino() != link.ino() || meta.len() > MAX_EXECUTABLE {
+            return Err(invalid());
+        }
+        let mut total = 0u64;
+        let mut hash = Sha256::new();
+        let mut bytes = [0;65536];
+        loop {
+            if Instant::now() >= deadline { return Err(invalid()); }
+            let n = file.read(&mut bytes)?;
+            if n == 0 { break; }
+            total += n as u64;
+            if total > MAX_EXECUTABLE { return Err(invalid()); }
+            hash.update(&bytes[..n]);
+        }
+        let actual: [u8;32] = hash.finalize().into();
+        let current = fs::symlink_metadata(target)?;
+        if actual != expected || total != meta.len() || !current.is_file()
+            || current.dev() != meta.dev() || current.ino() != meta.ino()
+            || current.len() != total {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     pub fn run() -> io::Result<()> {
         let mut args = std::env::args_os().skip(1);
         let path = PathBuf::from(args.next().ok_or_else(invalid)?);
         let dev = number(args.next().ok_or_else(invalid)?)?;
         let ino = number(args.next().ok_or_else(invalid)?)?;
         let target = PathBuf::from(args.next().ok_or_else(invalid)?);
+        let expected = digest(args.next().ok_or_else(invalid)?)?;
         if args.next().is_some() || !target.is_absolute() || fs::canonicalize(&target)? != target
             || !fs::symlink_metadata(&target)?.is_file() || std::env::current_exe()? == target {
             return Err(invalid());
@@ -61,7 +104,11 @@ mod linux {
             }
             check_path(&path, dev, ino)?;
             if member(&path, std::process::id())? {
+                verify_binary(&target, expected, deadline)?;
                 check_path(&path, dev, ino)?;
+                if Instant::now() >= deadline || !member(&path, std::process::id())? {
+                    return Err(invalid());
+                }
                 // exec replaces this same PID; inherited stdin/stdout are
                 // untouched. The parent retains its original child handle.
                 return Err(Command::new(&target).arg("app-server").exec());
@@ -79,6 +126,21 @@ mod linux {
             assert!(matches!(contains_pid("123\n", 12), Ok(false)));
             assert!(contains_pid("0\n", 12).is_err());
             assert!(contains_pid("bad\n", 12).is_err());
+        }
+        #[test]
+        fn binary_digest_is_exact_and_checked_before_exec() {
+            assert!(digest("0".repeat(64).into()).is_err());
+            assert!(digest("g".repeat(64).into()).is_err());
+            assert!(digest("ab".repeat(32).into()).is_ok_and(|d| d == [0xab;32]));
+            let dir = match tempfile::tempdir() { Ok(d) => d, Err(e) => panic!("{e}") };
+            let path = dir.path().join("fixture");
+            assert!(fs::write(&path, b"fixture").is_ok());
+            let expected: [u8;32] = Sha256::digest(b"fixture").into();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            assert!(verify_binary(&path, expected, deadline).is_ok());
+            assert!(fs::write(&path, b"changed").is_ok());
+            assert!(verify_binary(&path, expected, deadline).is_err());
+            assert!(verify_binary(&path, expected, Instant::now()).is_err());
         }
         #[test]
         fn root_or_non_cgroup_is_never_a_gate() {

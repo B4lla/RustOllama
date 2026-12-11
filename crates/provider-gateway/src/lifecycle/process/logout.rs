@@ -7,7 +7,7 @@ use crate::{codex::{profile_journal::{self, Journal, AnchorStore}, wire_v2::{sel
 use crate::lifecycle::Digest;
 use ai_domain::EvidenceId;
 use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout, Command}, time::{Instant, timeout_at}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout}, time::{Instant, timeout_at}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -161,6 +161,7 @@ pub async fn execute(prepared: Prepared, journal: &mut Journal, store: &mut impl
 pub async fn execute_with_cgroup(prepared: Prepared, journal: &mut Journal, store: &mut impl AnchorStore,
     decoder: &wire_v2::Decoder, host: &mut impl Host, timeout_ms: u64,
     group: super::cgroup::Group, clock: impl FnMut() -> u64) -> Result<EvidenceId, Error> {
+    if !group.has_gate() { return Err(ProcessError::Review.into()); }
     execute_tree(prepared, journal, store, decoder, host, timeout_ms, Tree::with_group(group), clock).await
 }
 /// Windows dedicated anonymous job, tied to the exact logout fingerprint.
@@ -185,7 +186,7 @@ async fn execute_tree(prepared: Prepared, journal: &mut Journal, store: &mut imp
     prepared.verify_files()?;
     guard.live()?;
     guard.tree.prepare(prepared.fingerprint()?)?;
-    let mut command = guard.tree.command(&prepared.executable, &prepared.profile, &prepared.cwd)?;
+    let mut command = guard.tree.command(&prepared.executable, prepared.binary, &prepared.profile, &prepared.cwd)?;
     guard.live()?;
     command.current_dir(&prepared.cwd).env_clear()
         .env("CODEX_HOME", &prepared.profile).env("HOME", &prepared.profile)

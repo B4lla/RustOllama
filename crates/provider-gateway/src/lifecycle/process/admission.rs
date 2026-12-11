@@ -73,6 +73,7 @@ impl Reservation {
         journal: &Journal, store: &mut impl AnchorStore, authority: &mut impl Authority,
         group: super::cgroup::Group, clock: impl FnOnce() -> u64,
     ) -> Result<StartingProcess, Failure> {
+        if !group.has_gate() { return Err(Error::Review.into()); }
         self.launch_inner(pool, prepared, review, journal, store, authority, Tree::with_group(group), clock)
     }
 
