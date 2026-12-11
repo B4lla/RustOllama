@@ -4,9 +4,9 @@
 use crate::{
     distributed::{Backend, Digest, LinkReceipt, Node},
     rpc_admission::{ActiveSnapshot, NodeAllocation, Peer, ReservationReceipt, ReviewedPlan},
-    rpc_journal::Journal,
+    rpc_journal::{Event, Journal},
     rpc_store::{self, PendingRun},
-    rpc_supervisor::{DataGrant, Fence, Participant, Policy},
+    rpc_supervisor::{DataGrant, Fence, NodeState, Participant, Policy},
 };
 use ai_node_agent::control::{
     self, Coordinator, DataLease, MemoryLease, MemoryRequest, Objective, Session,
@@ -17,6 +17,7 @@ pub enum Error {
     Binding,
     Control(control::Error),
     Store(rpc_store::Error),
+    Journal(crate::rpc_journal::Error),
 }
 
 impl From<control::Error> for Error {
@@ -192,4 +193,57 @@ pub fn admit(
             control.now(),
         )
         .map_err(Error::Store)
+}
+
+/// Revalidate the exact admitted worker against live F19 state. On loss,
+/// persist a stop transition before returning an error. The caller must
+/// poll and dispatch Stop intents and obtain actual absence/release proof.
+/// This is not a heartbeat renewal or automatic recovery/physical cleanup.
+pub fn revalidate_remote(
+    journal: &mut Journal,
+    control: &Coordinator,
+    remote: RemoteReceipt,
+) -> Result<(), Error> {
+    let view = journal.view().map_err(Error::Journal)?;
+    let memory = remote.memory;
+    let data = remote.data;
+    let node = view
+        .nodes
+        .iter()
+        .find(|node| node.participant.fence.node == remote.binding.node)
+        .ok_or(Error::Binding)?;
+    let participant = node.participant;
+    let grant = participant.data.ok_or(Error::Binding)?;
+    if node.state == NodeState::Absent
+        || view.id.incarnation != memory.request.incarnation
+        || view.id.job != memory.request.job
+        || memory.session != remote.binding.session
+        || data.session != memory.session
+        || memory.request.pool != remote.binding.pool
+        || participant.fence.peer_epoch != memory.session.epoch
+        || participant.fence.generation != memory.generation
+        || participant.reservation != remote.physical_reservation
+        || grant.link != data.route
+        || grant.grant != remote.transport_grant
+        || grant.isolation_review != remote.isolation_review
+        || data.objective != Objective::Activations
+        || participant.expires_at != memory.request.expires_at.min(data.expires_at)
+    {
+        return Err(Error::Binding);
+    }
+    let live = control
+        .validate_memory(memory)
+        .and_then(|()| control.validate_data(data));
+    if let Err(error) = live {
+        let event = if control.health(memory.session.peer) == Some(control::Health::Revoked) {
+            Event::Revoked(participant.fence)
+        } else {
+            Event::Disconnected(participant.fence)
+        };
+        journal
+            .event(event, control.now())
+            .map_err(Error::Journal)?;
+        return Err(Error::Control(error));
+    }
+    Ok(())
 }

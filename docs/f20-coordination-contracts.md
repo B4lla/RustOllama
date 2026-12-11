@@ -158,3 +158,10 @@ run, review, epoch, ruta y cantidades. El host aporta evidencia física,
 autorización de transporte, ruta vigente y recibo local; no se fabrican desde
 IDs de lease. La expiración efectiva es el mínimo de ambas leases. Ante
 fallo queda el marcador para reconciliación; no hay dispatch automático.
+
+El puente expone revalidate_remote: comprueba la identidad del participante
+admitido y leases F19 actuales; ante revocación/desconexión persiste el evento
+en journal antes de devolver error. El host debe invocarlo y despachar Stop,
+conservar el bloqueo hasta evidencia real de ausencia y liberar las leases
+exactas. No renueva leases ni simula liberación. Dos regresiones recorren
+admisión, pérdida de sesión, parada y marcador parcial sin journal.

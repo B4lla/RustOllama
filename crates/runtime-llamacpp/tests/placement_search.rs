@@ -945,4 +945,198 @@ mod admission {
         let path = root.path().join("rpc-runs/1-42");
         assert!(inspect_release(&path, ID).unwrap().is_none());
     }
+
+    #[cfg(all(unix, feature = "rpc-node-control"))]
+    fn control_fixture() -> (
+        Fixture,
+        ai_node_agent::control::Coordinator,
+        ai_runtime_llamacpp::rpc_node_control::RamBinding,
+    ) {
+        use ai_node_agent::control::{self, Coordinator, Endpoint, Heartbeat, LinkMetrics, Metrics};
+        let mut f = Fixture::new();
+        let mut control = Coordinator::new(control::Limits {
+            peers: 3,
+            pending: 3,
+            routes_per_peer: 3,
+            pairing_ttl: 30,
+            heartbeat_ttl: 30,
+            measurement_ttl: 30,
+        })
+        .unwrap();
+        control.tick(100).unwrap();
+        let peer = f.peers[1].evidence;
+        let challenge = control.begin_pairing(peer).unwrap();
+        control.confirm_pairing(challenge, peer).unwrap();
+        let session = control.open_session(peer).unwrap();
+        control
+            .heartbeat(
+                session,
+                Heartbeat {
+                    sequence: 1,
+                    metrics: Some(Metrics {
+                        cpu_basis_points: None,
+                        ram_installed_bytes: Some(4096),
+                        ram_available_bytes: Some(2048),
+                        ram_reservable_bytes: Some(190),
+                        gpu_vram_bytes: None,
+                        uptime_seconds: None,
+                    }),
+                },
+            )
+            .unwrap();
+        let route = control
+            .add_route(
+                session,
+                Endpoint {
+                    interface: 1,
+                    source: "192.0.2.1".parse().unwrap(),
+                    destination: "192.0.2.2:1234".parse().unwrap(),
+                },
+            )
+            .unwrap();
+        control
+            .record_measurement(
+                session,
+                route,
+                100,
+                LinkMetrics {
+                    rtt_micros: 10,
+                    jitter_micros: None,
+                    loss_basis_points: None,
+                    outbound_bps: 1_000_000,
+                    inbound_bps: 1_000_000,
+                },
+                true,
+            )
+            .unwrap();
+        f.peers[1].epoch = session.epoch;
+        f.links[0].id = route;
+        let binding = ai_runtime_llamacpp::rpc_node_control::RamBinding {
+            node: 2,
+            session,
+            pool: 2,
+        };
+        (f, control, binding)
+    }
+
+    #[cfg(all(unix, feature = "rpc-node-control"))]
+    #[test]
+    fn node_control_admission_and_loss_are_durable() {
+        use ai_node_agent::control::Objective;
+        use ai_runtime_llamacpp::{
+            rpc_journal::Event,
+            rpc_node_control::{self, RemoteReceipt},
+            rpc_store::RunStore,
+        };
+        let (f, mut control, binding) = control_fixture();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        let memory =
+            rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).unwrap();
+        assert_eq!(memory.request.bytes, 190);
+        assert!(rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).is_err());
+        let data = control
+            .grant_data(binding.session, f.links[0].id, Objective::Activations, 245)
+            .unwrap();
+        let remote = RemoteReceipt {
+            binding,
+            memory,
+            data,
+            physical_reservation: [41; 32],
+            transport_grant: [42; 32],
+            isolation_review: [43; 32],
+        };
+        let local = f.receipts(&plan)[0].clone();
+        let mut journal = rpc_node_control::admit(
+            pending,
+            &control,
+            f.peers[0],
+            local.clone(),
+            &[remote],
+            &f.links,
+            lifecycle_policy(),
+        )
+        .unwrap();
+        let participant = journal.view().unwrap().nodes[1].participant;
+        assert_eq!(participant.expires_at, 245);
+        assert_eq!(participant.fence.generation, memory.generation);
+        assert_eq!(journal.poll(101).unwrap().intents.len(), 1);
+        control.tick(101).unwrap();
+        rpc_node_control::revalidate_remote(&mut journal, &control, remote).unwrap();
+        control.disconnected(binding.session).unwrap();
+        assert!(rpc_node_control::revalidate_remote(&mut journal, &control, remote).is_err());
+        assert_eq!(journal.view().unwrap().phase, Phase::Stopping);
+        assert_eq!(journal.poll(102).unwrap().intents.len(), 2);
+        assert_eq!(control.uncertain_memory(binding.session.peer), Some(memory));
+        assert_eq!(control.uncertain_transfer(binding.session.peer), Some(data));
+        control.confirmed_stopped(data).unwrap();
+        control.confirmed_memory_released(memory, [44; 32]).unwrap();
+        for p in [local.participant, participant] {
+            journal
+                .event(
+                    Event::Absent(Absence {
+                        fence: p.fence,
+                        reservation: p.reservation,
+                        data: p.data,
+                        process_absence: [45; 32],
+                        data_closed: p.data.map(|_| [46; 32]),
+                        reservation_release: [44; 32],
+                    }),
+                    103,
+                )
+                .unwrap();
+        }
+        assert_eq!(journal.view().unwrap().phase, Phase::Terminal);
+        drop(journal);
+        assert!(store.check_admission().is_ok());
+    }
+
+    #[cfg(all(unix, feature = "rpc-node-control"))]
+    #[test]
+    fn node_control_rejects_stale_session_and_preserves_partial_marker() {
+        use ai_node_agent::control::Objective;
+        use ai_runtime_llamacpp::{
+            rpc_node_control::{self, RemoteReceipt},
+            rpc_store::RunStore,
+        };
+        let (f, mut control, binding) = control_fixture();
+        let plan = f.plan().unwrap();
+        let root = private_root();
+        let mut store = RunStore::open(root.path()).unwrap();
+        let pending = store.prepare(&plan).unwrap();
+        let mut wrong = binding;
+        wrong.pool = 1;
+        assert!(rpc_node_control::reserve_remote_ram(&pending, &mut control, wrong, 250).is_err());
+        let memory =
+            rpc_node_control::reserve_remote_ram(&pending, &mut control, binding, 250).unwrap();
+        let data = control
+            .grant_data(binding.session, f.links[0].id, Objective::Activations, 250)
+            .unwrap();
+        control.disconnected(binding.session).unwrap();
+        let remote = RemoteReceipt {
+            binding,
+            memory,
+            data,
+            physical_reservation: [41; 32],
+            transport_grant: [42; 32],
+            isolation_review: [43; 32],
+        };
+        assert!(
+            rpc_node_control::admit(
+                pending,
+                &control,
+                f.peers[0],
+                f.receipts(&plan)[0].clone(),
+                &[remote],
+                &f.links,
+                lifecycle_policy(),
+            )
+            .is_err()
+        );
+        assert!(store.check_admission().is_err());
+        assert!(store.recover(ID, 101).is_err());
+        assert_eq!(control.uncertain_memory(binding.session.peer), Some(memory));
+    }
 }
