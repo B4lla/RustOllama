@@ -71,6 +71,25 @@ jobs:
             grep -q "Map State: IsViewable" ui-evidence/window.txt
             import -window "$window" ui-evidence/preview.png
             test -s ui-evidence/preview.png
+            # Fixed 720x860 synthetic preview geometry, not production
+            # automation. Verify both visible tabs and preserve evidence.
+            xdotool mousemove --window "$window" 125 84 click 1
+            sleep 1
+            kill -0 "$pid"
+            import -window "$window" ui-evidence/files.png
+            xdotool mousemove --window "$window" 235 84 click 1
+            sleep 1
+            kill -0 "$pid"
+            import -window "$window" ui-evidence/instructions.png
+            test -s ui-evidence/files.png
+            test -s ui-evidence/instructions.png
+            ! cmp -s ui-evidence/preview.png ui-evidence/files.png
+            ! cmp -s ui-evidence/files.png ui-evidence/instructions.png
+            # A change in the raster is only a smoke signal, not OCR or
+            # semantic validation. Controller tests cover rows and values.
+            xdotool mousemove --window "$window" 48 84 click 1
+            sleep 1
+            kill -0 "$pid"
           '
       - name: Preserve synthetic window evidence
         if: always() && runner.os == 'Linux'
