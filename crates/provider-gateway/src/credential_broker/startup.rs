@@ -180,6 +180,33 @@ impl Configuration {
         Self::new(pool, owner, installation, Arc::new(witness), lease)
     }
 
+    /// Application-backup witness only; caller authenticates the local
+    /// session and verifies the persistent independent collection boundary.
+    #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
+    pub fn linux_application_backup_anchor(
+        pool: SqlitePool, owner: OwnerId, installation: Hash, lease: Lease,
+        collection: &str, boundary_verified: bool,
+    ) -> Result<Self, Error> {
+        let witness = crate::credential_vault::linux_store::LinuxApplicationAnchor::open(
+            owner.clone(), installation, collection, boundary_verified,
+        ).map_err(|_| Error::Anchor)?;
+        Self::new(pool, owner, installation, Arc::new(witness), lease)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
+    pub async fn reopen_linux(self, clock: &impl host::Clock, collection: &str,
+        local_verified: bool,
+    ) -> Result<Started<crate::credential_vault::linux_store::LinuxStore>, Error> {
+        self.reopen(clock, || crate::credential_vault::linux_store::LinuxStore::open(collection, local_verified)).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-credential-store"))]
+    pub async fn provision_linux(self, clock: &impl host::Clock, confirmed: bool,
+        collection: &str, local_verified: bool,
+    ) -> Result<Started<crate::credential_vault::linux_store::LinuxStore>, Error> {
+        self.provision(clock, confirmed, || crate::credential_vault::linux_store::LinuxStore::open(collection, local_verified)).await
+    }
+
     fn keys(&self) -> Result<(anchor::Key, anchor::Key), Error> {
         let authority = anchor::Key::new(
             self.installation,
