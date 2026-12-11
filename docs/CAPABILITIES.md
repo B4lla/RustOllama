@@ -183,3 +183,7 @@ Persistencia opt-in de revisiones de ruta, presupuesto, revocaciones y consumo d
 ### F23 — ciclo de rutas revisadas
 
 Rotación append-only tras revocación y ausencia, monitor invocable que revoca rutas stale/cambiadas, puente al journal F20 y copia de recibos positivos. Tres pruebas escritas, CI pendiente; no equivale a daemon activo ni reconexión automática.
+
+### F23 — host de transporte opt-in
+
+Composición en node-agent de leases F19, admisión durable F23 y eventos/recibos F20. Tick y reconciliación explícitos, no servicio automático ni autoridad de red. Una prueba de control escrita, CI pendiente.

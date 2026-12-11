@@ -523,6 +523,22 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Exact current route and measurement for an already active lease.
+    pub fn leased_route(&self, lease: DataLease) -> Result<(Endpoint, u64, LinkMetrics), Error> {
+        self.validate_data(lease)?;
+        let peer = self.online(lease.session)?;
+        let route = peer.routes.get(&lease.route).ok_or(Error::Unknown)?;
+        let (at, metrics) = route.measurement.ok_or(Error::Stale)?;
+        if !Self::fresh(self.now, at, self.limits.measurement_ttl) {
+            return Err(Error::Stale);
+        }
+        Ok((route.endpoint, at, metrics))
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.now
+    }
+
     /// Host must confirm physical transfer stopped; timeout is not confirmation.
     /// Exact epoch/lease fencing is required in the eventual transport adapter.
     pub fn confirmed_stopped(&mut self, lease: DataLease) -> Result<(), Error> {

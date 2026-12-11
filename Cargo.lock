@@ -133,6 +133,7 @@ dependencies = [
 name = "ai-node-agent"
 version = "0.0.51"
 dependencies = [
+ "ai-runtime-llamacpp",
  "serde",
  "serde_json",
 ]

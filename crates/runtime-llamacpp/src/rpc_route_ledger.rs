@@ -392,6 +392,20 @@ impl Ledger {
         self.registry.revoke_peer(peer).map_err(Error::Session)
     }
 
+    /// Cancel an exact consumed attempt locally without asserting absence.
+    pub fn stop_attempt(&self, participant: Participant) -> Result<bool, Error> {
+        self.live()?;
+        let attempt = self.saved.attempts.iter()
+            .find(|a| a.participant == participant).ok_or(Error::Denied)?;
+        let grant = attempt.participant.data.ok_or(Error::Invalid)?.grant;
+        self.registry.revoke_grant(grant).map_err(Error::Session)
+    }
+
+    pub fn local_usage(&self) -> Result<rpc_sessions::Usage, Error> {
+        self.live()?;
+        self.registry.usage().map_err(Error::Session)
+    }
+
     /// Append a fresh route identity after revocation and positive cleanup
     /// of every old attempt. The host must authenticate the new review.
     /// No peer revocation is lifted, and old IDs/digests are never reused.

@@ -1,0 +1,224 @@
+//! Opt-in host composition; no listener, authenticated control or daemon startup.
+use crate::control::{self, Coordinator, DataLease, Objective};
+use ai_runtime_llamacpp::{
+    distributed::Digest,
+    rpc_inventory::Observation,
+    rpc_journal::{Event, Journal},
+    rpc_mtls::{Admission, Request},
+    rpc_relay::{Budget, RateLimits, Report},
+    rpc_route_ledger::{self, Ledger},
+    rpc_route_policy::{Candidate, Policy},
+    rpc_sessions::Usage,
+    rpc_supervisor::{Absence, NodeState, Participant},
+};
+use std::collections::BTreeMap;
+
+const MAX_TRACKED: usize = 1024;
+
+#[derive(Debug)]
+pub enum Error {
+    Control(control::Error),
+    Ledger(rpc_route_ledger::Error),
+    Journal(ai_runtime_llamacpp::rpc_journal::Error),
+    Binding,
+    Busy,
+    Recovery,
+}
+
+#[derive(Clone, Copy)]
+struct Tracked {
+    lease: DataLease,
+    participant: Participant,
+    stop_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub tracked: usize,
+    pub stopping: usize,
+    pub local: Usage,
+}
+
+/// Single host owner per ledger/interface. Inputs are authenticated externally.
+pub struct TransportHost {
+    ledger: Ledger,
+    buffers: Budget,
+    tracked: BTreeMap<Digest, Tracked>,
+}
+
+fn check(
+    control: &Coordinator,
+    lease: DataLease,
+    request: &Request,
+    selected: Candidate,
+    policy: Policy,
+) -> Result<(), Error> {
+    let (endpoint, measured_at, metrics) =
+        control.leased_route(lease).map_err(Error::Control)?;
+    let participant = request.participant;
+    let data = participant.data.ok_or(Error::Binding)?;
+    if lease.objective != Objective::Activations
+        || request.now_ms != control.clock()
+        || policy.now != control.clock()
+        || lease.session.peer != selected.peer
+        || request.binding.peer != lease.session.peer
+        || participant.fence.peer_epoch != lease.session.epoch
+        || participant.expires_at > lease.expires_at
+        || data.link != lease.route
+        || selected.id != lease.route
+        || selected.interface != endpoint.interface
+        || selected.source != endpoint.source
+        || selected.destination != endpoint.destination.ip()
+        || request.route.local.ip() != endpoint.source
+        || request.route.peer != endpoint.destination
+        || selected.observed_at != measured_at
+        || selected.outbound_bps != metrics.outbound_bps
+        || selected.inbound_bps != metrics.inbound_bps
+        || selected.rtt_micros != metrics.rtt_micros
+    {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
+impl TransportHost {
+    /// Host must reconcile prior epochs externally before construction.
+    pub fn new(ledger: Ledger, buffers: Budget) -> Result<Self, Error> {
+        if !ledger.pending_cleanup().map_err(Error::Ledger)?.is_empty() {
+            return Err(Error::Recovery);
+        }
+        Ok(Self {
+            ledger,
+            buffers,
+            tracked: BTreeMap::new(),
+        })
+    }
+
+    pub fn status(&self) -> Result<Status, Error> {
+        Ok(Status {
+            tracked: self.tracked.len(),
+            stopping: self.tracked.values().filter(|s| s.stop_requested).count(),
+            local: self.ledger.local_usage().map_err(Error::Ledger)?,
+        })
+    }
+
+    /// One F19 lease maps to one F20 attempt. Their generations are independent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit(
+        &mut self,
+        control: &Coordinator,
+        lease: DataLease,
+        request: Request,
+        routes: &[Candidate],
+        policy: Policy,
+        selected: Candidate,
+        rate: RateLimits,
+        reviewed: &Observation,
+        latest: &Observation,
+        max_age: u64,
+    ) -> Result<Admission, Error> {
+        check(control, lease, &request, selected, policy)?;
+        let participant = request.participant;
+        let grant = participant.data.ok_or(Error::Binding)?.grant;
+        if self.tracked.len() >= MAX_TRACKED
+            || self.tracked.contains_key(&grant)
+            || self.tracked.values().any(|s| s.lease == lease)
+        {
+            return Err(Error::Busy);
+        }
+        let result = self.ledger.issue(
+            request, routes, policy, selected, &self.buffers, rate, reviewed, latest, max_age,
+        );
+        let consumed = match self.ledger.pending_cleanup() {
+            Ok(pending) => pending.contains(&participant),
+            Err(_) => true,
+        };
+        if result.is_ok() || consumed {
+            self.tracked.insert(
+                grant,
+                Tracked {
+                    lease,
+                    participant,
+                    stop_requested: result.is_err(),
+                },
+            );
+        }
+        result.map_err(Error::Ledger)
+    }
+
+    /// Heartbeat/measurement/lease expiration cancels but does not release.
+    pub fn tick(&mut self, control: &mut Coordinator, now: u64) -> Result<usize, Error> {
+        let clock = control.tick(now);
+        let mut count = 0;
+        let mut failure = None;
+        for tracked in self.tracked.values_mut() {
+            if clock.is_err() || control.leased_route(tracked.lease).is_err() {
+                if let Err(error) = self.ledger.stop_attempt(tracked.participant) {
+                    failure = Some(error);
+                }
+                if !tracked.stop_requested {
+                    tracked.stop_requested = true;
+                    count += 1;
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(Error::Ledger(error));
+        }
+        clock.map_err(Error::Control)?;
+        Ok(count)
+    }
+
+    /// Caller routes each run to its own F20 journal and dispatches stop effects.
+    pub fn propagate_stops(&self, journal: &mut Journal, now: u64) -> Result<usize, Error> {
+        let view = journal.view().map_err(Error::Journal)?;
+        let mut count = 0;
+        for tracked in self.tracked.values().filter(|s| s.stop_requested) {
+            if tracked.participant.fence.run != view.id {
+                continue;
+            }
+            let node = view.nodes.iter().find(|n| n.participant.fence == tracked.participant.fence
+                && n.participant.reservation == tracked.participant.reservation
+                && n.participant.data == tracked.participant.data).ok_or(Error::Binding)?;
+            if node.state != NodeState::Absent {
+                journal.event(Event::Revoked(tracked.participant.fence), now).map_err(Error::Journal)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn observe_relay(&mut self, journal: &mut Journal, report: &Report, now: u64) -> Result<(), Error> {
+        let tracked = self.tracked.values_mut().find(|s| s.participant.fence == report.fence)
+            .ok_or(Error::Binding)?;
+        self.ledger.observe_relay(journal, report, now).map_err(Error::Ledger)?;
+        if report.end != ai_runtime_llamacpp::rpc_relay::End::Complete {
+            tracked.stop_requested = true;
+        }
+        Ok(())
+    }
+
+    /// Only a positive receipt already persisted by F20 can release F19.
+    pub fn reconcile(
+        &mut self,
+        control: &mut Coordinator,
+        journal: &Journal,
+        absence: Absence,
+    ) -> Result<(), Error> {
+        let grant = absence.data.ok_or(Error::Binding)?.grant;
+        let tracked = *self.tracked.get(&grant).ok_or(Error::Binding)?;
+        let view = journal.view().map_err(Error::Journal)?;
+        if !view.nodes.iter().any(|n| n.participant.fence == tracked.participant.fence
+            && n.participant.reservation == tracked.participant.reservation
+            && n.participant.data == tracked.participant.data
+            && n.absence == Some(absence)
+            && n.state == NodeState::Absent)
+        {
+            return Err(Error::Binding);
+        }
+        self.ledger.confirm_absence(absence).map_err(Error::Ledger)?;
+        control.confirmed_stopped(tracked.lease).map_err(Error::Control)?;
+        self.tracked.remove(&grant);
+        Ok(())
+    }
+}

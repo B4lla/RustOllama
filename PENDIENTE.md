@@ -450,3 +450,5 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 - Validación/bloqueos: resolver Cargo.lock con Cargo en esta rama, compilar y probar conjuntamente; no sustituir el lockfile por el de #18. No se acredita integración de producto ni aceptación. La historia de #18 todavía no se ha fusionado; esta incorporación es de código fuente fijado al SHA indicado.
 
 - [x] F23 rotación append-only de rutas, monitor invocable, puente de reportes y reconciliación de recibos F20; tres pruebas escritas, CI pendiente. Falta consumidor daemon, capturas autenticadas y PKI.
+
+- [x] F23 composición opt-in de control F19, ledger y F20 en node-agent; comprobación exacta de lease/medición, tick y reconciliación positiva. Falta servicio daemon autenticado, scheduler y recuperación de leases.

@@ -4,3 +4,6 @@ pub mod inventory;
 pub mod supervisor;
 
 pub mod resources;
+
+#[cfg(feature = "rpc-transport-host")]
+pub mod transport;

@@ -456,3 +456,7 @@ Cinco pruebas Unix escritas para lease exclusivo, recuperación y revocaciones, 
 ### F23 — rotación y puente F20
 
 Tres pruebas escritas para historial y cleanup de rotación, revocación de peer y clasificación/binding de reportes. No ejecutadas localmente; monitor invocable y reconciliación sin atomicidad entre journals. Sin cambios de dependencias/lockfile.
+
+### F23 — composición de host F19/F20/F23
+
+Una prueba de observación de lease activo y caducidad escrita; integración no ejecutada. Dependencia interna opcional al node-agent y su entrada local de lockfile sin resolver el resto del workspace. No se acredita daemon activo ni autenticación de control.
