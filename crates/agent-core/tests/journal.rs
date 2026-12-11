@@ -766,7 +766,6 @@ fn checksum_valid_exact_history_and_reconciled_intent_still_recover() {
     assert_eq!(r.effective_state, State::Cancelled);
 }
 
-
 fn completed_report() -> (Sink, ai_agent_core::final_report::Report) {
     use ai_agent_core::resilience::{Claim, ClaimKind, FinalReview};
     let s = Sink::default();
@@ -864,7 +863,9 @@ fn legacy_journal_remains_readable_but_has_no_report_commitment() {
     records.last_mut().unwrap().final_report_hash = None;
     let legacy = rechain(&records);
     assert_eq!(
-        recover(legacy.as_slice(), &identity()).unwrap().effective_state,
+        recover(legacy.as_slice(), &identity())
+            .unwrap()
+            .effective_state,
         State::Completed
     );
     assert!(

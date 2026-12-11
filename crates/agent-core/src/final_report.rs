@@ -190,7 +190,7 @@ pub fn verify(
         if receipt.evidence != id
             || receipt.result != "success"
             || receipt.revision != report.revision
-            || !all[first..].iter().any(|r| *r == receipt)
+            || !all[first..].contains(&receipt)
         {
             return Err(JournalError::Integrity);
         }
