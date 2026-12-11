@@ -122,3 +122,5 @@ F14 profile provisioning: three tests written, not executed. See docs/evidence/f
 F14 executable-level Linux acceptance: two integration test functions written, not executed. Run cargo test -p ai-daemon --features claude-profile-lab --test claude_profile_lifecycle. See docs/evidence/f14-claude-profile-catalog/acceptance.md.
 
 F14: branch-specific native diagnostic workflow defined, not executed or passed. Cargo.lock absent at parent, no local rustc/cargo (rustup download DNS failure). Candidate lockfile artifact not accepted until reviewed. See docs/evidence/f14-claude-profile-catalog/ci.md.
+
+F14 actual CI run 48831582392 on 6dea8a6: Linux core 59+93 passed, IPC 62 passed, daemon 14 passed/7 failed (all five profile tests passed); Windows core 55+88, custody 64 passed/2 ignored, build passed. Fix synchronous UID and add regression test; not yet rerun. See docs/evidence/f14-claude-profile-catalog/ci-first-run.md.

@@ -44,6 +44,11 @@ jobs:
             echo "UNREVIEWED candidate lockfile generated; not product acceptance or reviewed locked CI." >> "$GITHUB_STEP_SUMMARY"
           fi
           cargo +1.85.1 metadata --locked --format-version 1 >/dev/null
+          if [ "$RUNNER_OS" = Linux ] && ! git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+            # Public dependency metadata only; preserve exact candidate bytes for review/commit.
+            sha256sum Cargo.lock
+            base64 -w 120 Cargo.lock | sed 's/^/CARGO_LOCK64=/'
+          fi
       - name: Upload resolved lockfile for independent review
         if: always()
         uses: actions/upload-artifact@v4
@@ -62,6 +67,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo +1.85.1 test --locked -p ai-provider-gateway --features claude-linux-ipc-lab --lib claude::manual
+          cargo +1.85.1 test --locked -p ai-ipc --lib linux::synchronous_identity_tests
+          cargo +1.85.1 test --locked -p ai-daemon --features claude-profile-lab --test claude_profile_lifecycle
           cargo +1.85.1 test --locked -p ai-daemon --features claude-profile-lab
           cargo +1.85.1 build --locked -p ai-daemon --features claude-profile-lab
       - name: Windows native custody fixtures

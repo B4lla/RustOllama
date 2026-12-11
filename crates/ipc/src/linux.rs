@@ -7,10 +7,10 @@ use tokio::{net::{UnixListener, UnixStream}, time::timeout};
 pub const SOCKET_NAME: &str = "diagnostic-v1.sock";
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Ask the kernel for our UID via a socket pair; no environment claim, proc parser or unsafe.
+/// Read the effective kernel UID without a Tokio reactor, socket allocation,
+/// environment claim, proc parser or unsafe code in this crate.
 pub fn local_uid() -> Result<u32, ControlError> {
-    let (a, _b) = UnixStream::pair()?;
-    Ok(a.peer_cred()?.uid())
+    Ok(rustix::process::geteuid().as_raw())
 }
 
 /// A canonical private directory with only trusted/root-owned ancestors. A
@@ -175,4 +175,15 @@ pub async fn request_message(dir: &Path, request: Request) -> Result<Reply, Cont
         control::validate_reply(op, &reply)?;
         Ok(reply)
     }).await.map_err(|_| ControlError::Timeout)?
+}
+
+#[cfg(test)]
+mod synchronous_identity_tests {
+    #[test]
+    fn local_uid_without_tokio_runtime() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir()?;
+        assert_eq!(super::local_uid()?, std::fs::metadata(d.path())?.uid());
+        Ok(())
+    }
 }
