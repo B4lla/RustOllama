@@ -270,3 +270,56 @@ fn tool_history_is_scope_and_revision_bound(){
     let mut wrong=context();wrong.workspace_revision=[3;32];
     assert!(matches!(b::consumer::tool_history(&wrong,&owner(),&h),Err(b::Error::Scope)));
 }
+
+#[test]
+fn conversation_flow_keeps_turn_order_and_resumes_once(){
+    use b::conversation::Conversation;
+    let mut h=harness("chat");
+    let mut c=Conversation::new(&h).unwrap();
+    let t=h.begin_model(2,10,10).unwrap();
+    let a=c.ingest(&h,&owner(),2,1,"metric",1,"m",METRIC,&[]).unwrap();
+    assert_eq!(a,b::Receipt::Accepted(key("metric",1)));
+    h.ask_user(3,t.id,Some(Usage{prompt_tokens:10,output_tokens:5}),FORM,ctx(),&ReviewPolicy::default()).unwrap();
+    assert_eq!(c.ingest(&h,&owner(),3,1,"late",1,"late",METRIC,&[]),Err(b::Error::Stale));
+    let q=match c.attach_question(&h,&owner(),3,"form","q").unwrap(){b::Receipt::Accepted(k)=>k,_=>panic!("question rejected")};
+    let v=c.question(&q,&owner(),&h,3).unwrap();
+    let r=c.answer(&q,&owner(),&mut h,4,v.version,"submit".into(),vec![
+        edit("mode",Value::Single("b".into())),edit("count",Value::Number(3))],true).unwrap();
+    let e=EvidenceId::parse("resume").unwrap();
+    assert!(c.resume(&q,&owner(),&mut h,5,r.version,P,e.clone(),false).is_err());
+    let response=c.resume(&q,&owner(),&mut h,5,r.version,P,e.clone(),true).unwrap();
+    assert_eq!(response.values.get("count"),Some(&Value::Number(3)));
+    assert!(c.resume(&q,&owner(),&mut h,5,r.version,P,e,true).is_err());
+    assert!(c.question(&q,&owner(),&h,5).is_err());
+    h.begin_model(6,10,10).unwrap();
+    assert_eq!(c.ingest(&h,&owner(),6,1,"late",1,"late",METRIC,&[]),Err(b::Error::Stale));
+    c.ingest(&h,&owner(),6,2,"metric",1,"m",METRIC,&[]).unwrap();
+    let blocks=c.blocks(&owner(),0,2).unwrap();
+    assert_eq!(blocks.iter().map(|b|b.key.context.turn).collect::<Vec<_>>(),vec![1,1,2]);
+    assert_eq!(c.blocks(&owner(),1,1).unwrap().len(),1);
+}
+#[test]
+fn conversation_rejects_foreign_harness_and_owner(){
+    use b::conversation::Conversation;
+    let mut h=harness("chat");h.begin_model(2,10,10).unwrap();
+    let mut c=Conversation::new(&h).unwrap();
+    let other=OwnerId::parse("other").unwrap();
+    assert_eq!(c.ingest(&h,&other,2,1,"x",1,"x",METRIC,&[]),Err(b::Error::Scope));
+    let mut foreign=harness("other");foreign.begin_model(2,10,10).unwrap();
+    assert_eq!(c.ingest(&foreign,&owner(),2,1,"x",1,"x",METRIC,&[]),Err(b::Error::Scope));
+    assert!(matches!(c.blocks(&other,0,1),Err(b::Error::Scope)));
+    assert!(c.blocks(&owner(),0,1).unwrap().is_empty());
+}
+#[test]
+fn conversation_checklist_actions_are_revision_bound(){
+    use b::conversation::Conversation;
+    let mut h=harness("chat");h.begin_model(2,10,10).unwrap();
+    let mut c=Conversation::new(&h).unwrap();
+    c.ingest(&h,&owner(),2,1,"checks",1,"one",CHECK,&[]).unwrap();
+    let k=key("checks",1);
+    c.check(&k,&owner(),"a",true).unwrap();
+    assert_eq!(c.checked(&k,&owner()).unwrap(),vec!["a"]);
+    c.ingest(&h,&owner(),2,1,"checks",2,"two",CHECK,&[]).unwrap();
+    assert_eq!(c.check(&k,&owner(),"a",false),Err(b::Error::Stale));
+    assert!(c.checked(&key("checks",2),&owner()).unwrap().is_empty());
+}

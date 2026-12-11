@@ -4,6 +4,7 @@
 pub mod diagram;
 pub mod stream;
 pub mod consumer;
+pub mod conversation;
 pub mod code;
 use crate::{questions,Harness,Revision,tools::digest};
 use ai_domain::{EvidenceId,RunId};
