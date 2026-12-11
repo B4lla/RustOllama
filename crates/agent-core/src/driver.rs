@@ -84,6 +84,16 @@ pub struct ModelRequest {
     pub deadline_ms: u64,
 }
 
+/// Borrowed, unverified display text for the current model turn. Do not
+/// persist as a completed response, interpret it as a tool, or render as
+/// trusted HTML. Sequence counts accepted text chunks, starting at one.
+/// The host must authorize the recipient independently.
+pub struct StreamPreview<'a> {
+    pub binding: &'a ModelBinding,
+    pub next_sequence: u32,
+    pub text: &'a str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     PrepareModel,
@@ -207,6 +217,23 @@ impl<S: JournalSink> Driver<S> {
         }
         self.journal.feedback()
     }
+    /// Uncommitted text, only while generating. Structured tool arguments,
+    /// cancelled/failed turns and final-review state are never exposed here.
+    pub fn stream_preview(&self) -> Option<StreamPreview<'_>> {
+        if self.phase() != Phase::Generating {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        if active.kind != Some(OutputKind::Final) {
+            return None;
+        }
+        Some(StreamPreview {
+            binding: &active.binding,
+            next_sequence: active.next_sequence,
+            text: self.journal.final_candidate()?,
+        })
+    }
+
     /// Only expose an accepted final response through this product-facing
     /// accessor after the final journal append has been acknowledged.
     pub fn completed_text(&self) -> Option<&str> {

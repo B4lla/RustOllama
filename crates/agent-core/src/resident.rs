@@ -276,9 +276,28 @@ impl ResidentTurn {
         driver: &mut Driver<S>,
         pool: &mut Pool,
         endpoint: &Endpoint,
+        now: impl FnMut() -> u64,
+        live: impl Fn() -> bool,
+        cancel: C,
+    ) -> Result<()> {
+        self.send_observed(driver, pool, endpoint, now, live, cancel, |_| {})
+            .await
+    }
+
+    /// Same guarded transport, with synchronous backpressure for a trusted
+    /// host display observer. Each callback borrows the current bounded text
+    /// buffer after the driver accepted a text event. It is not a receipt or
+    /// completed answer. A slow observer delays generation and deadline checks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_observed<S: JournalSink, C: Future<Output = ()>>(
+        &mut self,
+        driver: &mut Driver<S>,
+        pool: &mut Pool,
+        endpoint: &Endpoint,
         mut now: impl FnMut() -> u64,
         live: impl Fn() -> bool,
         cancel: C,
+        mut observe: impl FnMut(crate::driver::StreamPreview<'_>),
     ) -> Result<()> {
         let State::Leased(lease) = self.state else {
             return Err(Error::State);
@@ -381,18 +400,32 @@ impl ResidentTurn {
                 turn.live(driver, pool, timestamp, lease)?;
                 let elapsed = turn.elapsed(timestamp)?;
                 let mut consumer_failed = false;
+                let mut revoked = false;
                 decoder
                     .push(&chunk, |event| {
+                        let text_event = matches!(&event, ai_runtime::StreamEvent::Text { .. });
                         let line = serde_json::to_vec(&event).map_err(io::Error::other)?;
                         driver
                             .chat_line(elapsed, &turn.binding, &line)
                             .map_err(|_| {
                                 consumer_failed = true;
                                 io::Error::other("agent rejected stream event")
-                            })
+                            })?;
+                        if text_event {
+                            if !live() {
+                                revoked = true;
+                                return Err(io::Error::other("agent display authorization revoked"));
+                            }
+                            if let Some(preview) = driver.stream_preview() {
+                                observe(preview);
+                            }
+                        }
+                        Ok(())
                     })
                     .map_err(|_| {
-                        if consumer_failed {
+                        if revoked {
+                            Error::Revoked
+                        } else if consumer_failed {
                             Error::Consumer
                         } else {
                             Error::Protocol

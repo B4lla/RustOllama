@@ -154,6 +154,34 @@ fn chat_complete(d: &mut Driver<Sink>, b: &ModelBinding, text: &str) {
 }
 
 #[test]
+fn preview_is_provisional_and_never_exposes_tool_arguments() {
+    let mut d = driver(Mode::Structured, true);
+    let b = begin(&mut d, 1);
+    assert!(d.stream_preview().is_none());
+    d.native_delta(2, &b, 0, OutputKind::Final, "é").unwrap();
+    let preview = d.stream_preview().unwrap();
+    assert_eq!(preview.binding, &b);
+    assert_eq!(preview.next_sequence, 1);
+    assert_eq!(preview.text, "é");
+    assert!(d.completed_text().is_none());
+    d.native_delta(3, &b, 1, OutputKind::Final, "vidence")
+        .unwrap();
+    assert_eq!(d.stream_preview().unwrap().text, "évidence");
+    d.native_end(4, &b, EndReason::Final, usage()).unwrap();
+    assert!(d.stream_preview().is_none());
+    assert_eq!(d.final_candidate().unwrap().1, "évidence");
+    d.cancel(5).unwrap();
+    assert!(d.stream_preview().is_none());
+    assert!(d.completed_text().is_none());
+
+    let mut d = driver(Mode::Structured, true);
+    let b = begin(&mut d, 1);
+    d.native_delta(2, &b, 0, OutputKind::Tool, READ).unwrap();
+    assert!(d.stream_preview().is_none());
+    assert!(d.pending_request().is_none());
+}
+
+#[test]
 fn chat_protocol_requires_process_exit_and_separate_final_review() {
     let mut d = driver(Mode::ChatOnly, false);
     let b = begin(&mut d, 1);
@@ -1174,6 +1202,189 @@ mod resident_tests {
         assert_eq!(d.harness().state(), RunState::Interrupted);
         assert_eq!(p.reserved().unwrap().ram, 100);
         assert!(t.complete(&mut d, &mut p, 105, health(s, 2)).is_err());
+    }
+
+    // Bounded, one-connection HTTP fixture. Real socket and SSE decoder,
+    // no actual model, GPU, tokenizer, or external network.
+    fn serve(
+        listener: std::net::TcpListener,
+        body: &'static str,
+    ) -> std::thread::JoinHandle<serde_json::Value> {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(3) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("fixture accept failed: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = Vec::new();
+            let mut scratch = [0; 4096];
+            let (header_end, length) = loop {
+                let n = socket.read(&mut scratch).unwrap();
+                assert!(n > 0);
+                buffer.extend_from_slice(&scratch[..n]);
+                assert!(buffer.len() <= 128 * 1024);
+                if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&buffer[..i])
+                        .unwrap()
+                        .to_ascii_lowercase();
+                    assert!(headers.starts_with("post /v1/chat/completions http/1.1"));
+                    assert!(headers.contains(&format!("authorization: bearer {}", "a".repeat(64))));
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    assert!(length <= 128 * 1024);
+                    break (i + 4, length);
+                }
+            };
+            while buffer.len() < header_end + length {
+                let n = socket.read(&mut scratch).unwrap();
+                assert!(n > 0);
+                buffer.extend_from_slice(&scratch[..n]);
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            for chunk in body.as_bytes().chunks(31) {
+                socket.write_all(chunk).unwrap();
+            }
+            socket.flush().unwrap();
+            serde_json::from_slice(&buffer[header_end..header_end + length]).unwrap()
+        })
+    }
+
+    const TEXT: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"é\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"vidence\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    const TRUNCATED: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+
+    fn transport_turn(d: &mut Driver<Sink>, p: &mut pool::Pool) -> (ResidentTurn, pool::Start) {
+        let mut a = admission(d);
+        a.lease_ms = 900;
+        let input = prompt(d);
+        let req = d.begin(1, input).unwrap();
+        let mut t = ResidentTurn::enqueue(d, p, 101, 100, req, [7; 32], a).unwrap();
+        let s = start(d, p, &mut t);
+        t.ready(d, p, 103, health(s, 1)).unwrap();
+        (t, s)
+    }
+
+    #[tokio::test]
+    async fn resident_http_stream_reaches_review_and_committed_report() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve(listener, TEXT);
+        let mut p = pool();
+        let mut d = driver(Mode::ChatOnly, false);
+        let (mut t, s) = transport_turn(&mut d, &mut p);
+        let endpoint =
+            bridge::Endpoint::new(s.runner, s.key, port, "local".into(), "a".repeat(64)).unwrap();
+        let mut previews = Vec::new();
+        let result = t
+            .send_observed(
+                &mut d,
+                &mut p,
+                &endpoint,
+                || 104,
+                || true,
+                std::future::pending(),
+                |preview| {
+                    previews.push((
+                        preview.binding.clone(),
+                        preview.next_sequence,
+                        preview.text.to_owned(),
+                    ));
+                },
+            )
+            .await;
+        let wire = server.join().unwrap();
+        result.unwrap();
+        assert_eq!(wire["model"], "local");
+        assert_eq!(wire["messages"][0]["content"], "exact host prompt");
+        assert_eq!(wire["stream"], true);
+        assert_eq!(wire["stream_options"]["include_usage"], true);
+        assert_eq!(wire["max_tokens"], 10);
+        assert_eq!(previews.len(), 2);
+        assert_eq!(previews[0].1, 1);
+        assert_eq!(previews[0].2, "é");
+        assert_eq!(previews[1].1, 2);
+        assert_eq!(previews[1].2, "évidence");
+        assert_eq!(previews[0].0, previews[1].0);
+        assert!(matches!(t.state(), State::Drained(_)));
+        assert!(d.final_candidate().is_none());
+        assert!(d.completed_text().is_none());
+        t.complete(&mut d, &mut p, 105, health(s, 2)).unwrap();
+        assert_eq!(p.views()[0].phase, pool::Phase::Idle);
+        assert_eq!(p.reserved().unwrap().ram, 100);
+        let (binding, text) = d.final_candidate().unwrap();
+        assert_eq!(text, "évidence");
+        let binding = binding.clone();
+        assert_eq!(binding, previews[1].0);
+        d.review_final(106, &binding, &review("évidence", vec![]))
+            .unwrap();
+        assert_eq!(d.completed_text(), Some("évidence"));
+        assert_eq!(d.final_report().unwrap().confirmed_tokens, 14);
+    }
+
+    #[tokio::test]
+    async fn resident_truncated_http_stream_never_commits_partial_text() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve(listener, TRUNCATED);
+        let mut p = pool();
+        let mut d = driver(Mode::ChatOnly, false);
+        let (mut t, s) = transport_turn(&mut d, &mut p);
+        let endpoint =
+            bridge::Endpoint::new(s.runner, s.key, port, "local".into(), "a".repeat(64)).unwrap();
+        let mut shown = Vec::new();
+        let result = t
+            .send_observed(
+                &mut d,
+                &mut p,
+                &endpoint,
+                || 104,
+                || true,
+                std::future::pending(),
+                |preview| shown.push(preview.text.to_owned()),
+            )
+            .await;
+        server.join().unwrap();
+        assert!(matches!(result, Err(bridge::Error::Protocol)));
+        assert_eq!(shown, vec!["partial"]);
+        assert!(matches!(t.state(), State::Stopping(_)));
+        assert!(d.stream_preview().is_none());
+        assert!(d.completed_text().is_none());
+        assert!(d.final_report().is_err());
+        assert_eq!(p.reserved().unwrap().ram, 100);
     }
 }
 
