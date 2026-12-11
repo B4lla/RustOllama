@@ -249,6 +249,30 @@ impl Panel {
         Ok(&self.documents[t.history[t.cursor]])
     }
 
+    /// Bind an explicit refresh to the existing tab before the host performs I/O.
+    pub fn verify_selection(&self, tab: u64, path: &str, hash: [u8; 32]) -> Result<(), Error> {
+        let doc = self.current(tab)?;
+        if doc.path != path || doc.digest != hash {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
+    /// Replace the reviewed snapshot only if its entire catalog is identical.
+    /// The host must independently reload from the original authorized source.
+    /// Tab IDs, selection and forward/back history remain unchanged.
+    pub fn reload_from(&mut self, fresh: Panel) -> Result<(), Error> {
+        if self.documents.len() != fresh.documents.len()
+            || self.documents.iter().zip(&fresh.documents).any(|(a, b)| {
+                a.path != b.path || a.kind != b.kind || a.digest != b.digest || a.content != b.content
+            })
+        {
+            return Err(Error::Integrity);
+        }
+        self.documents = fresh.documents;
+        Ok(())
+    }
+
     pub fn open(&mut self, path: &str) -> Result<u64, Error> {
         let doc = self.document_id(path)?;
         if self.tabs.len() >= MAX_TABS {

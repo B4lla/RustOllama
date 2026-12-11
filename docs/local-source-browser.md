@@ -82,9 +82,9 @@ comprueba que reciben código como texto y prueba búsqueda e historial con el
 CLI real. No abre la ventana interactiva en CI ni verifica diseño visual.
 
 La opción [Ver en WebView2](browser-webview2-lab.md#abrir-desde-el-visor-de-windows)
-muestra la página activa en un host separado. Es una copia estática: al
-cambiar de pestaña o página se mantiene la anterior, hasta cerrarla y
-abrir otra. Sin parámetro de host el visor funciona como antes.
+muestra la página activa en un host separado. Es una copia estática ligada
+a la selección: cambiar de pestaña o página, cerrar la pestaña o recargar
+cierra la vista anterior y verifica el cierre antes de admitir otra. Sin parámetro de host el visor funciona como antes.
 
 ## Límites y fronteras
 
@@ -141,3 +141,21 @@ La integración con F09/broker y el acceso a contenido web siguen pendientes.
 El workflow F11 también se ejecuta en push a la rama de esta PR para
 validar sus cambios aunque el merge ref de GitHub no esté disponible.
 No equivale a validar la integración con develop.
+
+## Recargar la fuente y liberar la vista asociada
+
+`reload` recibe exactamente `tab`, `path` y `sha256` del catálogo.
+El CLI vuelve a leer el lote original (o repite la captura de la misma
+ruta loopback), comprueba toda su identidad y conserva pestañas, historial
+y selección. No permite cambiar de raíz, manifiesto, puerto, ruta o hash
+desde el comando. Se permiten hasta ocho recargas por sesión; una petición
+inválida no consume ese presupuesto. Si el origen ya no coincide o falla,
+devuelve `reload_failed` y termina la sesión sin publicar contenido nuevo
+ni seguir sirviendo el snapshot antiguo. Una revisión nueva requiere abrir
+otra sesión con un manifiesto o hash nuevo, revisado por el usuario.
+
+En Windows, **Recargar fuente** mantiene la página si la revisión coincide.
+Cambiar o cerrar la pestaña/página también cierra la vista WebView2 hija;
+si no se acredita su cierre no se permite iniciar otra vista durante
+esa sesión. No es una recarga de páginas web activas. No se integra
+todavía con el workbench de producción.

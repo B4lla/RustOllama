@@ -148,3 +148,9 @@ elegida puede leer, escribir o abrir sus propias conexiones según los
 permisos normales. No hay garantía OS de egress; tampoco se abre HTML
 activo, no se exploran procesos ya arrancados y no se modifica el daemon
 del producto. Los binarios, DLLs y directorios deben ser de confianza.
+
+La orden explícita `reload` del CLI/visor vuelve a capturar la misma ruta
+y hash revisados, incluidos los controles de propietario en modo Windows
+verificado. No hay recarga automática, ni acceso a otras rutas. Si cambia
+el contenido o deja de estar disponible, la sesión termina y se requiere
+revisar otra captura. Ver [recarga del visor](local-source-browser.md#recargar-la-fuente-y-liberar-la-vista-asociada).

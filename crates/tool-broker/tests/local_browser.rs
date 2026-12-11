@@ -156,3 +156,25 @@ fn extracts_exact_reviewed_bytes_and_rejects_stale_or_clipped_selection() -> io:
     assert!(matches!(panel.excerpt(tab, "a.txt", hash, 1, 1), Err(Error::UnknownTab)));
     Ok(())
 }
+
+#[test]
+fn refresh_preserves_history_and_rejects_changed_catalog() -> io::Result<()> {
+    let bundle = || Panel::load(vec![doc("a.txt", "a")?, doc("b.txt", "b")?]);
+    let mut panel = check(bundle())?;
+    let a = check(panel.open("a.txt"))?;
+    let b = check(panel.open("b.txt"))?;
+    check(panel.navigate(a, "b.txt"))?;
+    check(panel.back(a))?;
+    check(panel.verify_selection(a, "a.txt", digest(b"a")))?;
+    assert_eq!(panel.verify_selection(a, "b.txt", digest(b"b")), Err(Error::Integrity));
+    assert_eq!(panel.verify_selection(99, "a.txt", digest(b"a")), Err(Error::UnknownTab));
+    check(panel.reload_from(check(bundle())?))?;
+    assert_eq!(panel.views().find(|t| t.active).map(|t| t.id), Some(b));
+    assert!(panel.views().find(|t| t.id == a).is_some_and(|t| t.can_forward));
+    check(panel.forward(a))?;
+    assert_eq!(check(panel.page(a, 1, 1))?.path, "b.txt");
+    let changed = check(Panel::load(vec![check(doc("a.txt", "a"))?, check(doc("b.txt", "changed"))?]))?;
+    assert_eq!(panel.reload_from(changed), Err(Error::Integrity));
+    assert_eq!(check(panel.page(a, 1, 1))?.lines[0].text, "b");
+    Ok(())
+}

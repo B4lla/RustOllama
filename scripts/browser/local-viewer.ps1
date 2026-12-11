@@ -58,13 +58,17 @@ $script:page = 1
 $script:pageSize = 32
 $script:total = 0
 $script:preview = $null
+$script:previewQuarantined = $false
 $script:previewTimer = $null
 $script:catalogHashes = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $script:currentPath = $null
 
 function Request([hashtable]$request) {
     $reply = Invoke-LocalBrowserRequest $script:session $request
-    if (-not $reply['ok']) { throw [InvalidOperationException]::new("El visor rechazó la operación: $($reply['error'])") }
+    if (-not $reply['ok']) {
+        if ($reply['error'] -ceq 'reload_failed') { Stop-LocalBrowserSession $script:session }
+        throw [InvalidOperationException]::new("El visor rechazó la operación: $($reply['error'])")
+    }
     return $reply['data']
 }
 
@@ -85,7 +89,7 @@ function Button($bar, [string]$label, [scriptblock]$action) {
 }
 
 function UpdatePreviewButton {
-    $script:previewButton.Enabled = [bool]$PreviewHost -and $null -ne $script:tab -and $null -eq $script:preview
+    $script:previewButton.Enabled = [bool]$PreviewHost -and -not $script:previewQuarantined -and $null -ne $script:tab -and $null -eq $script:preview
 }
 
 function OpenPreview {
@@ -97,8 +101,43 @@ function OpenPreview {
     if (-not $SmokeTest) { $script:previewTimer.Start() }
 }
 
-function RefreshPage {
+function ClosePreview {
+    if ($null -eq $script:preview) { return }
+    $script:previewTimer.Stop()
+    $ended = $script:preview
+    $script:preview = $null
+    try {
+        $exitCode = Stop-LocalPreviewHost $ended
+        if ($exitCode -ne 0) { throw "No se confirmó el cierre WebView2 (código $exitCode)." }
+    } catch {
+        # Never launch a replacement while old runtime cleanup is uncertain.
+        $script:previewQuarantined = $true
+        UpdatePreviewButton
+        throw
+    }
     UpdatePreviewButton
+}
+
+function ReloadSource {
+    if ($null -eq $script:tab -or -not $script:currentPath) { return }
+    ClosePreview
+    $result = Request @{op='reload';tab=$script:tab;path=$script:currentPath;
+        sha256=$script:catalogHashes[$script:currentPath]}
+    if ($result['reloaded'] -ne $true -or $result['tab'] -ne $script:tab -or
+        $result['path'] -cne $script:currentPath -or
+        $result['sha256'] -cne $script:catalogHashes[$script:currentPath]) {
+        Stop-LocalBrowserSession $script:session
+        throw 'Recibo de recarga inválido.'
+    }
+    $script:hits.Items.Clear()
+    RefreshPage
+    $script:status.Text = 'Fuente revisada recargada y verificada. ' + $script:status.Text
+}
+
+function RefreshPage {
+    ClosePreview
+    UpdatePreviewButton
+    $script:reload.Enabled = $null -ne $script:tab
     if ($null -eq $script:tab) {
         $script:doc.Text = 'Selecciona un archivo del lote para ver su fuente.'
         $script:status.Text = 'Sin pestañas abiertas. La navegación web no está habilitada.'
@@ -261,7 +300,7 @@ try {
     $right = Control TableLayoutPanel
     $right.ColumnCount = 1
     $right.RowCount = 6
-    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 38))
+    [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 72))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 36))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 100))
     [void]$right.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Absolute', 72))
@@ -270,11 +309,12 @@ try {
     $split.Panel2.Controls.Add($right)
 
     $nav = Control FlowLayoutPanel
-    $nav.WrapContents = $false
+    $nav.WrapContents = $true
     $right.Controls.Add($nav, 0, 0)
     $script:back = Button $nav 'Atrás' { UiAction { [void](Request @{op='back';tab=$script:tab}); RefreshTabs } }
     $script:forward = Button $nav 'Adelante' { UiAction { [void](Request @{op='forward';tab=$script:tab}); RefreshTabs } }
     $script:close = Button $nav 'Cerrar pestaña' { UiAction { [void](Request @{op='close';tab=$script:tab}); RefreshTabs } }
+    $script:reload = Button $nav 'Recargar fuente' { UiAction { ReloadSource } }
     $script:prev = Button $nav 'Página anterior' {
         UiAction { $script:page = [Math]::Max(1, $script:page - $script:pageSize); RefreshPage }
     }
@@ -363,13 +403,8 @@ try {
     $script:previewTimer.Add_Tick({
         UiAction {
             if ($null -eq $script:preview -or -not $script:preview.HasExited) { return }
-            $script:previewTimer.Stop()
-            $ended = $script:preview
-            $script:preview = $null
-            UpdatePreviewButton
-            $exitCode = Stop-LocalPreviewHost $ended
-            if ($exitCode -eq 0) { RefreshPage }
-            else { $script:status.Text = "No se completó la vista WebView2 (código $exitCode)." }
+            ClosePreview
+            RefreshPage
         }
     })
     RefreshTabs
@@ -386,9 +421,7 @@ try {
         if (-not $ready.Wait(27000) -or $ready.Result -cne 'READY: owned WebView2 source rendered') {
             throw 'El host no confirmó la carga de la página local.'
         }
-        $ended = $script:preview
-        $script:preview = $null
-        if ((Stop-LocalPreviewHost $ended) -ne 0) { throw 'No se confirmó el cierre del perfil propio.' }
+        ClosePreview
         Write-Output 'PASS: native viewer to owned WebView2 and profile cleanup'
     }
 
@@ -444,7 +477,13 @@ try {
             throw 'El extracto no contiene los bytes revisados.'
         }
         $script:allSources.Checked = $false
-        Write-Output 'PASS: reviewed catalog search, navigation and exact excerpt receipt'
+        $before = $script:tab
+        ReloadSource
+        if ($script:tab -ne $before -or $script:currentPath -cne 'notes.md' -or $script:page -ne 2 -or
+            -not $script:back.Enabled -or -not $script:status.Text.StartsWith('Fuente revisada recargada')) {
+            throw 'La recarga no mantuvo el documento, la página o el historial.'
+        }
+        Write-Output 'PASS: reviewed catalog search, navigation, exact excerpt and reload'
         if ($PreviewHost) {
             # Exercise the same selection and search offset as the GUI.
             $script:catalog.SelectedIndex = 1
@@ -452,6 +491,17 @@ try {
             FindSource
             $script:hits.SelectedIndex = 0
             TestOwnedPreview
+            OpenPreview
+            $ready = $script:preview.StandardOutput.ReadLineAsync()
+            if (-not $ready.Wait(27000) -or $ready.Result -cne 'READY: owned WebView2 source rendered') {
+                throw 'No se confirmó la segunda vista.'
+            }
+            [void](Request @{op='close';tab=$script:tab})
+            RefreshTabs
+            if ($null -ne $script:preview -or $script:previewQuarantined -or $null -ne $script:tab) {
+                throw 'Cerrar la pestaña no liberó la vista WebView2 asociada.'
+            }
+            Write-Output 'PASS: closing source tab closes owned WebView2 profile'
         }
     } else {
         [System.Windows.Forms.Application]::Run($script:form)

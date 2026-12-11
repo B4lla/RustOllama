@@ -93,7 +93,7 @@ function Invoke-LocalBrowserRequest {
         $write = $Session.Child.StandardInput.WriteLineAsync($line)
         if (-not $write.Wait(3000)) { throw 'Tiempo de espera al enviar la petición.' }
         $read = $Session.Child.StandardOutput.ReadLineAsync()
-        if (-not $read.Wait($(if ($Session.NextSeq -eq 1) { $Session.FirstReadMs } else { 5000 }))) { throw 'Tiempo de espera al abrir el lote o leer la respuesta.' }
+        if (-not $read.Wait($(if ($Session.NextSeq -eq 1 -or $Request['op'] -ceq 'reload') { $Session.FirstReadMs } else { 5000 }))) { throw 'Tiempo de espera al abrir el lote o leer la respuesta.' }
         $wire = $read.GetAwaiter().GetResult()
         if ([string]::IsNullOrEmpty($wire) -or $wire.Length -gt 262144) {
             throw 'Respuesta ausente o fuera del límite.'

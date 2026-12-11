@@ -115,3 +115,7 @@ rechazo de instrucciones adicionales. El smoke WinForms prueba salto a otro
 documento y recepción exacta, sin escribir al portapapeles en CI. Se añade
 trigger push específico de la rama para comprobar el código sin merge ref.
 Ejecución pendiente; no se acredita acceso de IA ni integración con develop.
+
+## F11 — recarga revisada y cierre ligado a la selección
+
+Pruebas escritas para recarga con identidad exacta, preservación de pestañas e historial, presupuesto, recaptura loopback y cierre terminal si cambia el origen. Smoke WinForms comprueba recarga y cierre del WebView2 hijo al cerrar la pestaña. Ejecución pendiente para este incremento. CI F11 anterior 48813375572 verde en Windows y Ubuntu, incluidos PNG, extracción, propietario y limpieza del job.

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 const MAX_MANIFEST: usize = 32 * 1024;
 const MAX_COMMAND: usize = 4096;
 const MAX_REQUESTS: u64 = 512;
+const MAX_RELOADS: u8 = 8;
 
 pub(crate) fn failure(message: &'static str) -> io::Error {
     io::Error::other(message)
@@ -215,6 +216,11 @@ enum Request {
     FindAll {
         query: String,
     },
+    Reload {
+        tab: u64,
+        path: String,
+        sha256: String,
+    },
     Excerpt {
         tab: u64,
         path: String,
@@ -272,6 +278,7 @@ fn command(panel: &mut Panel, request: Request) -> Result<Value, &'static str> {
                 "path":h.path,"sha256":hex(h.sha256),"line":h.line
             })).collect::<Vec<_>>(),"more":found.more})
         }
+        Reload { .. } => return Err("reload_requires_host"),
         Excerpt { tab, path, sha256, start, lines } => {
             let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
             let result = panel.excerpt(tab, &path, expected, start, lines).map_err(|e| e.code())?;
@@ -296,14 +303,16 @@ pub fn session(
     input: impl BufRead,
     output: impl Write,
 ) -> io::Result<()> {
-    run_panel(load(root, manifest, sha)?, input, output)
+    run_panel(|| load(root, manifest, sha), input, output)
 }
 
 pub(crate) fn run_panel(
-    mut panel: Panel,
+    mut load: impl FnMut() -> io::Result<Panel>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
+    let mut panel = load()?;
+    let mut reloads = 0;
     let mut line = Vec::new();
     for seq in 1..=MAX_REQUESTS {
         line.clear();
@@ -318,7 +327,23 @@ pub(crate) fn run_panel(
         }
         let result = serde_json::from_slice(&line)
             .map_err(|_| "invalid_request")
-            .and_then(|r| command(&mut panel, r));
+            .and_then(|r| match r {
+                Request::Reload { tab, path, sha256 } => {
+                    let expected = sha(&sha256).map_err(|_| "invalid_digest")?;
+                    panel.verify_selection(tab, &path, expected).map_err(|e| e.code())?;
+                    if reloads >= MAX_RELOADS {
+                        return Err("reload_limit");
+                    }
+                    reloads += 1;
+                    // Reuse only the original host-provided loader and review.
+                    // Failed I/O or changed content terminates this session.
+                    let fresh = load().map_err(|_| "reload_failed")?;
+                    panel.reload_from(fresh).map_err(|_| "reload_failed")?;
+                    Ok(json!({"tab":tab,"path":path,"sha256":sha256,"reloaded":true}))
+                }
+                other => command(&mut panel, other),
+            });
+        let invalidated = matches!(&result, Err("reload_failed"));
         let reply = match result {
             Ok(data) => json!({"schema":1,"seq":seq,"ok":true,"data":data}),
             Err(err) => json!({"schema":1,"seq":seq,"ok":false,"error":err}),
@@ -326,6 +351,9 @@ pub(crate) fn run_panel(
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;
+        if invalidated {
+            return Err(failure("reviewed browser snapshot no longer available"));
+        }
     }
     // A real UI renews the session with a fresh reviewed snapshot.
     Ok(())

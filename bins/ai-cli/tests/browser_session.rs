@@ -268,3 +268,61 @@ fn searches_reviewed_catalog_and_extracts_only_exact_selected_document() -> io::
     assert!(!String::from_utf8_lossy(&out.stdout).contains("MUST_NOT_APPEAR"));
     Ok(())
 }
+
+#[test]
+fn reload_rechecks_original_manifest_preserves_tabs_and_stops_on_changed_bytes() -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    let tmp = tempfile::tempdir()?;
+    let (_, sha) = fixture(tmp.path())?;
+    let expected = hash(&fs::read(tmp.path().join("page.html"))?);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-cli"))
+        .args(["browser", "session"]).arg(tmp.path())
+        .args(["bundle.json", &sha])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut input = child.stdin.take().ok_or_else(|| io::Error::other("stdin missing"))?;
+    let mut output = BufReader::new(child.stdout.take().ok_or_else(|| io::Error::other("stdout missing"))?);
+    let mut request = |wire: Value| -> io::Result<Value> {
+        writeln!(input, "{wire}")?;
+        input.flush()?;
+        let mut reply = String::new();
+        output.read_line(&mut reply)?;
+        Ok(serde_json::from_str(&reply)?)
+    };
+    assert_eq!(request(json!({"op":"open","path":"page.html"}))?["ok"], true);
+    assert_eq!(request(json!({"op":"navigate","tab":1,"path":"notes.md"}))?["ok"], true);
+    assert_eq!(request(json!({"op":"back","tab":1}))?["ok"], true);
+    let reload = json!({"op":"reload","tab":1,"path":"page.html","sha256":expected});
+    assert_eq!(request(reload.clone())?["data"]["reloaded"], true);
+    assert_eq!(request(json!({"op":"tabs"}))?["data"]["tabs"][0]["can_forward"], true);
+    fs::remove_file(tmp.path().join("page.html"))?;
+    assert_eq!(request(json!({"op":"reload","tab":99,"path":"page.html","sha256":expected}))?["error"], "unknown_tab");
+    assert_eq!(request(reload)?["error"], "reload_failed");
+    drop(request);
+    let mut trailing = String::new();
+    assert_eq!(output.read_line(&mut trailing)?, 0);
+    drop(input);
+    assert!(!child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn reload_budget_is_bounded_and_invalid_requests_do_not_consume_it() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_, sha) = fixture(tmp.path())?;
+    let expected = hash(&fs::read(tmp.path().join("page.html"))?);
+    let mut wire = Vec::new();
+    writeln!(wire, "{}", json!({"op":"open","path":"page.html"}))?;
+    writeln!(wire, "{}", json!({"op":"reload","tab":1,"path":"page.html","sha256":"0".repeat(64)}))?;
+    for _ in 0..9 {
+        writeln!(wire, "{}", json!({"op":"reload","tab":1,"path":"page.html","sha256":expected}))?;
+    }
+    let out = invoke(tmp.path(), &sha, &wire)?;
+    assert!(out.status.success());
+    let rows = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty())
+        .map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 11);
+    assert_eq!(rows[1]["error"], "integrity");
+    assert!(rows[2..10].iter().all(|r| r["data"]["reloaded"] == true));
+    assert_eq!(rows[10]["error"], "reload_limit");
+    Ok(())
+}

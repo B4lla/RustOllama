@@ -407,3 +407,62 @@ fn windows_hosted_loopback_owner_rejects_mismatch_before_request() -> io::Result
     println!("PASS: owner mismatch, wildcard listener and absent connected tuple rejected");
     Ok(())
 }
+
+#[test]
+fn explicit_loopback_reload_reconnects_only_to_reviewed_route_and_invalidates_changed_body() -> io::Result<()> {
+    use serde_json::json;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let server = thread::spawn(move || -> io::Result<()> {
+        for body in [SOURCE, SOURCE, b"changed"] {
+            let start = Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(5) => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => return Err(e),
+                }
+            };
+            socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+            let mut request = Vec::new();
+            while request.len() < 2048 && !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte)?;
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /public/source.html HTTP/1.1\r\n"));
+            socket.write_all(&reply(body))?;
+        }
+        Ok(())
+    });
+    let expected = hash(SOURCE);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ai-cli"))
+        .args(["browser", "localhost-session", &port.to_string(), "public/source.html", &expected])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut input = child.stdin.take().ok_or_else(|| io::Error::other("stdin missing"))?;
+    let reload = json!({"op":"reload","tab":1,"path":"public/source.html","sha256":expected});
+    for request in [
+        json!({"op":"open","path":"public/source.html"}),
+        json!({"op":"reload","tab":1,"path":"other.html","sha256":expected}),
+        reload.clone(),
+        reload,
+        json!({"op":"show","tab":1,"start":1,"lines":1}),
+    ] {
+        writeln!(input, "{request}")?;
+    }
+    drop(input);
+    let out = child.wait_with_output()?;
+    server.join().map_err(|_| io::Error::other("fixture listener panicked"))??;
+    assert!(!out.status.success());
+    let rows = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty())
+        .map(serde_json::from_slice::<Value>).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["error"], "integrity");
+    assert_eq!(rows[2]["data"]["reloaded"], true);
+    assert_eq!(rows[3]["error"], "reload_failed");
+    Ok(())
+}
