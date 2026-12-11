@@ -118,6 +118,25 @@ pub struct DataLease {
     pub expires_at: u64,
 }
 
+/// Exact request for one host-approved incremental RAM allocation.
+/// Pool identifies the host-reviewed physical RAM pool, not a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRequest {
+    pub incarnation: u64,
+    pub job: u64,
+    pub review: [u8; 32],
+    pub pool: u64,
+    pub bytes: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLease {
+    pub session: Session,
+    pub request: MemoryRequest,
+    pub generation: u64,
+}
+
 struct Pairing {
     peer: PeerId,
     expires_at: u64,
@@ -137,6 +156,8 @@ struct Peer {
     data: Option<DataLease>,
     // Expiration/revocation is not proof of transfer termination.
     uncertain: Option<DataLease>,
+    memory: Option<MemoryLease>,
+    uncertain_memory: Option<MemoryLease>,
 }
 
 pub struct Coordinator {
@@ -202,6 +223,12 @@ impl Coordinator {
         self.pending.retain(|_, p| now < p.expires_at);
         for p in self.peers.values_mut() {
             let online = Self::health_at(p, now, self.limits.heartbeat_ttl) == Health::Online;
+            if let Some(lease) = p.memory {
+                if !online || now >= lease.request.expires_at {
+                    p.memory = None;
+                    p.uncertain_memory = Some(lease);
+                }
+            }
             if let Some(lease) = p.data {
                 let measured = p
                     .routes
@@ -261,6 +288,8 @@ impl Coordinator {
                 routes: BTreeMap::new(),
                 data: None,
                 uncertain: None,
+                memory: None,
+                uncertain_memory: None,
             },
         );
         Ok(())
@@ -276,6 +305,9 @@ impl Coordinator {
         let p = self.peers.get_mut(&peer).ok_or(Error::Unknown)?;
         if let Some(lease) = p.data.take() {
             p.uncertain = Some(lease);
+        }
+        if let Some(lease) = p.memory.take() {
+            p.uncertain_memory = Some(lease);
         }
         p.disconnected = false;
         p.epoch = Some(epoch);
@@ -344,6 +376,9 @@ impl Coordinator {
         if let Some(lease) = p.data.take() {
             p.uncertain = Some(lease);
         }
+        if let Some(lease) = p.memory.take() {
+            p.uncertain_memory = Some(lease);
+        }
         Ok(())
     }
 
@@ -371,6 +406,93 @@ impl Coordinator {
         p.routes.clear();
         if let Some(lease) = p.data.take() {
             p.uncertain = Some(lease);
+        }
+        if let Some(lease) = p.memory.take() {
+            p.uncertain_memory = Some(lease);
+        }
+        Ok(())
+    }
+
+    /// One cooperative RAM reservation per peer, using only fresh,
+    /// host-approved reservable RAM. Raw installed/free memory is not a grant.
+    /// No GPU/UMA allocation, physical allocator or restart persistence here.
+    pub fn reserve_memory(
+        &mut self,
+        session: Session,
+        request: MemoryRequest,
+    ) -> Result<MemoryLease, Error> {
+        if request.incarnation == 0
+            || request.job == 0
+            || request.review == [0; 32]
+            || request.pool == 0
+            || request.bytes == 0
+            || request.expires_at <= self.now
+        {
+            return Err(Error::Invalid);
+        }
+        let p = self.online(session)?;
+        if p.memory.is_some() || p.uncertain_memory.is_some() {
+            return Err(Error::Busy);
+        }
+        let metrics = p.last.and_then(|(_, h)| h.metrics).ok_or(Error::Denied)?;
+        let budget = metrics.ram_reservable_bytes.ok_or(Error::Denied)?;
+        if request.bytes > budget
+            || metrics.ram_available_bytes.is_some_and(|v| budget > v)
+            || metrics.ram_installed_bytes.is_some_and(|v| budget > v)
+        {
+            return Err(Error::Denied);
+        }
+        let lease = MemoryLease {
+            session,
+            request,
+            generation: self.next()?,
+        };
+        self.peers
+            .get_mut(&session.peer)
+            .ok_or(Error::Unknown)?
+            .memory = Some(lease);
+        Ok(lease)
+    }
+
+    pub fn validate_memory(&self, lease: MemoryLease) -> Result<(), Error> {
+        let p = self.online(lease.session)?;
+        if p.memory != Some(lease) || self.now >= lease.request.expires_at {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    pub fn uncertain_memory(&self, peer: PeerId) -> Option<MemoryLease> {
+        self.peers.get(&peer).and_then(|p| p.uncertain_memory)
+    }
+
+    /// The trusted host must prove the exact allocation is absent and all
+    /// acquisition paths are fenced. A nonzero digest is a correlation
+    /// receipt, not proof by itself. Never call with unverified wire input.
+    pub fn confirmed_memory_released(
+        &mut self,
+        lease: MemoryLease,
+        release_evidence: [u8; 32],
+    ) -> Result<(), Error> {
+        if release_evidence == [0; 32] {
+            return Err(Error::Denied);
+        }
+        let p = self
+            .peers
+            .get_mut(&lease.session.peer)
+            .ok_or(Error::Unknown)?;
+        if p.memory == Some(lease) {
+            p.memory = None;
+        } else if p.uncertain_memory == Some(lease) {
+            p.uncertain_memory = None;
+        } else {
+            return Err(Error::Stale);
+        }
+        // A pre-release measurement cannot authorize another allocation.
+        if let Some((_, heartbeat)) = p.last.as_mut() {
+            if let Some(metrics) = heartbeat.metrics.as_mut() {
+                metrics.ram_reservable_bytes = None;
+            }
         }
         Ok(())
     }

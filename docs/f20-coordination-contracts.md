@@ -136,3 +136,14 @@ La barrera expone check_admission bajo el lock para que un host consulte
 capacidad de admitir sin efectos. Prepare repite la comprobación; cualquier
 error bloquea. Dos regresiones cubren evidencia parcial/discordante, replay,
 reinicio e imposibilidad de sustituir un journal existente.
+
+## Reserva cooperativa RAM en coordinador F19
+
+Coordinator mantiene una reserva exclusiva RAM por peer, identificada por
+sesión/epoch, generación, run, review, pool y bytes. Sólo admite capacidad
+reservable explícita de un heartbeat fresco y rechaza valores incoherentes.
+Desconexión, sustitución de sesión, revocación y caducidad ponen la reserva
+en cuarentena hasta evidencia externa de liberación. Una medida previa a la
+liberación no autoriza otra reserva. No es un allocator físico, no conserva
+estado al reiniciar Coordinator y no reserva GPU/UMA. El host debe usar el
+journal/barrera F20 y un adaptador autenticado; aún falta conectarlos.

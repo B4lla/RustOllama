@@ -353,3 +353,88 @@ fn lease_expiry_precedes_fresh_heartbeat_and_measurement() {
     assert_eq!(c.confirmed_stopped(lease), Ok(()));
     assert!(c.grant_data(s, r, Objective::Model, 7).is_ok());
 }
+
+fn ram_beat(sequence: u64, budget: Option<u64>) -> Heartbeat {
+    Heartbeat {
+        sequence,
+        metrics: Some(Metrics {
+            cpu_basis_points: None,
+            ram_installed_bytes: Some(4096),
+            ram_available_bytes: Some(2048),
+            ram_reservable_bytes: budget,
+            gpu_vram_bytes: None,
+            uptime_seconds: None,
+        }),
+    }
+}
+
+fn memory_request() -> MemoryRequest {
+    MemoryRequest {
+        incarnation: 1,
+        job: 42,
+        review: [7; 32],
+        pool: 1,
+        bytes: 1024,
+        expires_at: 15,
+    }
+}
+
+#[test]
+fn memory_requires_approved_budget_and_excludes_duplicate_reservations() {
+    let mut c = coordinator();
+    let s = online(&mut c);
+    let request = memory_request();
+    assert_eq!(c.reserve_memory(s, request), Err(Error::Denied));
+    assert_eq!(c.heartbeat(s, ram_beat(2, Some(1023))), Ok(()));
+    assert_eq!(c.reserve_memory(s, request), Err(Error::Denied));
+    assert_eq!(c.heartbeat(s, ram_beat(3, Some(4096))), Ok(()));
+    assert_eq!(c.reserve_memory(s, request), Err(Error::Denied));
+    assert_eq!(c.heartbeat(s, ram_beat(4, Some(1024))), Ok(()));
+    let lease = c
+        .reserve_memory(s, request)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.validate_memory(lease), Ok(()));
+    assert_eq!(c.reserve_memory(s, request), Err(Error::Busy));
+    assert_eq!(
+        c.confirmed_memory_released(lease, [0; 32]),
+        Err(Error::Denied)
+    );
+    assert_eq!(c.confirmed_memory_released(lease, [8; 32]), Ok(()));
+    assert_eq!(c.reserve_memory(s, request), Err(Error::Denied));
+    assert_eq!(c.heartbeat(s, ram_beat(5, Some(1024))), Ok(()));
+    let next = c
+        .reserve_memory(s, request)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_ne!(lease.generation, next.generation);
+    assert_eq!(
+        c.confirmed_memory_released(lease, [8; 32]),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn memory_disconnect_reconnect_and_expiry_require_positive_release() {
+    let mut c = coordinator();
+    let s = online(&mut c);
+    assert_eq!(c.heartbeat(s, ram_beat(2, Some(1024))), Ok(()));
+    let lease = c
+        .reserve_memory(s, memory_request())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.disconnected(s), Ok(()));
+    assert_eq!(c.uncertain_memory(peer()), Some(lease));
+    let next = c.open_session(peer()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.heartbeat(next, ram_beat(1, Some(1024))), Ok(()));
+    assert_eq!(c.reserve_memory(next, memory_request()), Err(Error::Busy));
+    assert_eq!(c.validate_memory(lease), Err(Error::Stale));
+    assert_eq!(c.confirmed_memory_released(lease, [8; 32]), Ok(()));
+    assert_eq!(c.heartbeat(next, ram_beat(2, Some(1024))), Ok(()));
+    let new_lease = c
+        .reserve_memory(next, memory_request())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.tick(15), Ok(()));
+    assert_eq!(c.uncertain_memory(peer()), Some(new_lease));
+    assert_eq!(c.validate_memory(new_lease), Err(Error::Denied));
+    assert_eq!(c.revoke(peer()), Ok(()));
+    assert_eq!(c.uncertain_memory(peer()), Some(new_lease));
+    assert_eq!(c.confirmed_memory_released(new_lease, [9; 32]), Ok(()));
+}
