@@ -141,8 +141,8 @@ pub fn begin(dir: &Path, scope: &Scope, dispatch: &Dispatch) -> Result<(), Error
     let catalog = load(dir, uid, scope)?;
     let profile = catalog.profile_at(scope, dispatch.revision, &dispatch.agent)?;
     if profile.node != NodePreference::Automatic
-        || !ModelPin::parse(&profile.local_model)
-            .is_some_and(|model| model.blob_sha256 == dispatch.model_sha256.as_str())
+        || ModelPin::parse(&profile.local_model)
+            .is_none_or(|model| model.blob_sha256 != dispatch.model_sha256.as_str())
     {
         return Err(Error::IntentConflict);
     }
