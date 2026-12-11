@@ -3,7 +3,7 @@
 //! The daemon must own the global lease and authenticate all physical receipts.
 use super::{adapter::{self,Adapter},codec,collector::Raw,integration::{Catalog,Settings,Mode,MAX_DEMANDS},
     provenance,runner,Manifest,Kind};
-use crate::{planning,transport::Digest};
+use crate::{experiments::strategy_state::placement,planning,transport::Digest};
 use serde::{Serialize,Deserialize};
 use sqlx::SqlitePool;
 use std::collections::BTreeSet;
@@ -14,7 +14,8 @@ const MAX_RECOVERY:usize=512;
 pub const MAX_TRIAL_RECORDS:i64=4096;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error {Invalid,Drift,Disabled,Expired,Busy,Unauthorized,RecoveryRequired,
-    Storage,Conflict,Corrupt,Uncertain,Ledger(planning::Error),Runner(runner::Error)}
+    Storage,Conflict,Corrupt,Uncertain,Ledger(planning::Error),Runner(runner::Error),
+    Placement(crate::experiments::strategy_state::Error)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Demand {pub pool:u64,pub weights:u64,pub kv:u64,pub scratch:u64,pub other:u64}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
@@ -22,6 +23,9 @@ pub struct Plan {
     pub scope:Digest,pub boot:Digest,pub pool_snapshot:Digest,pub step:runner::Step,
     pub manifest:Manifest,pub job:u64,pub deadline:u64,pub catalog_revision:u64,
     pub settings_revision:u64,pub approval:Digest,pub demands:Vec<Demand>,
+    /// Optional for legacy records; required for new hybrid/tensor candidate starts.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub placement:Option<Digest>,
 }
 impl Plan {
     pub fn digest(&self)->Result<Digest,Error>{
@@ -31,6 +35,11 @@ impl Plan {
             ||self.step.sequence==0||self.step.sequence as usize>2*super::MAX_REPEATS+3
             ||self.job==0||self.deadline==0||self.catalog_revision==0||self.settings_revision==0
             ||self.demands.is_empty()||self.demands.len()>MAX_DEMANDS{return Err(Error::Invalid);}
+        if let Some(topology)=self.placement {
+            if !super::present(topology)||!matches!(self.route()?,Route::Experimental(Kind::HybridPlacement|Kind::Tensor)){
+                return Err(Error::Invalid);
+            }
+        }
         let mut previous=0;
         for d in &self.demands{
             if d.pool<=previous{return Err(Error::Invalid);}
@@ -351,6 +360,46 @@ impl<A:Adapter> Supervisor<A>{
     /// accounting reserve leaves this supervisor fenced. No automatic retry.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(&mut self,ledger:&mut planning::Ledger,catalog:&Catalog,settings:&Settings,
+        current:Manifest,plan:Plan,authority:&mut impl Authority,now:u64,max_age:u64)
+        ->Result<adapter::Ticket,Error>{
+        // The baseline remains independent; a candidate must consume a
+        // reviewed topology. Historical records without placement are readable
+        // for recovery, never a means to start another candidate.
+        if plan.placement.is_some()||matches!(plan.route()?,Route::Experimental(Kind::HybridPlacement|Kind::Tensor)){
+            return Err(Error::Unauthorized);
+        }
+        self.start_inner(ledger,catalog,settings,current,plan,authority,now,max_age).await
+    }
+
+    /// The topology digest becomes part of the durable trial reservation and
+    /// the adapter ticket. One reserve, one journal intent, one start.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_placement(&mut self,ledger:&mut planning::Ledger,catalog:&Catalog,
+        settings:&Settings,current:Manifest,plan:Plan,placement:placement::Placement,
+        placement_authority:&mut impl placement::Authority,authority:&mut impl Authority,
+        now:u64,max_age:u64)->Result<adapter::Ticket,Error>{
+        if self.uncertain{return Err(Error::RecoveryRequired);}
+        if self.active.is_some()||self.campaign.state()!=runner::State::Ready{return Err(Error::Busy);}
+        self.live(catalog,settings,current,now,max_age)?;
+        let binding=placement.binding();
+        if !matches!(plan.route()?,Route::Experimental(Kind::HybridPlacement|Kind::Tensor))
+            ||binding.key!=current.key||plan.manifest!=current||plan.placement!=Some(binding.plan_digest)
+            ||binding.review!=plan.approval||binding.snapshot!=plan.pool_snapshot{
+            return Err(Error::Drift);
+        }
+        let reservation=placement.into_reservation(now,placement_authority).map_err(Error::Placement)?;
+        let review=reservation.review;
+        if review.attempt!=plan.step.campaign||review.key!=current.key||review.pool_snapshot!=plan.pool_snapshot
+            ||review.job!=plan.job||review.catalog_revision!=plan.catalog_revision
+            ||review.settings_revision!=plan.settings_revision||review.expires_at!=plan.deadline
+            ||review.plan!=binding.plan_digest||reservation.demands!=plan.ledger_demands(){
+            return Err(Error::Drift);
+        }
+        self.start_inner(ledger,catalog,settings,current,plan,authority,now,max_age).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(&mut self,ledger:&mut planning::Ledger,catalog:&Catalog,settings:&Settings,
         current:Manifest,plan:Plan,authority:&mut impl Authority,now:u64,max_age:u64)
         ->Result<adapter::Ticket,Error>{
         if self.uncertain{return Err(Error::RecoveryRequired);}

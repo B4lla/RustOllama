@@ -194,3 +194,7 @@ Pipeline contabiliza entradas pendientes hasta consumo confirmado, adicional a c
 ### Admisión durable hybrid/tensor
 
 Con sqlite-experiments, `Placement::durable_plan(boot)` prepara el digest de reserva que firma el host. `backend::Coordinator::admit_placement` consume Placement, verifica aprobación y scheduler receipt exactos y reautentica el plan de topología antes de entrar al mismo Ledger y journal durable. `admit` raw rechaza hybrid/tensor, sin ruta alternativa de reserva. No autoriza ejecución física ni sustituye prepare_launch. Dos nuevas pruebas SQLite de admisión, rollback, revocación y drift. Linux 92f33b4 pasó 168 tests; Windows pendiente al consultar.
+
+### Ensayos hybrid/tensor sin bypass
+
+El Supervisor durable trial-only requiere `start_placement` para candidato hybrid/tensor, revalida el plan y exige que el digest de topología, revisión, campaña, job, pools, revisiones y deadline coincidan. El digest de topología se incorpora al Plan persistido y a su digest de reserva; la ruta baseline no necesita ni admite placement candidato. Los documentos antiguos sin campo conservan codificación canónica para auditoría/cleanup, pero no permiten iniciar candidatos nuevos. El adaptador recibe el digest exacto de reserva y la autoridad host debe resolver el plan revisado. Dos pruebas SQLite nuevas. CI c9d4bfe: 170 tests por plataforma Linux/Windows. PR #21 sustituida por #28 (inferencia), #29 (transporte), #27 (Intel), aún abiertas; #1 migración central sigue abierta.

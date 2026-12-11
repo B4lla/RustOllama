@@ -1002,10 +1002,87 @@ mod trial_supervisor_tests{
         let s=run.spec();tr::Plan{scope:s.manifest.key.scope,boot:d(140),pool_snapshot:d(141),
             step:run.steps()[0],manifest:s.manifest,job:1,deadline:114,
             catalog_revision:s.catalog_revision,settings_revision:s.settings_revision,approval:d(92),
-            demands:vec![tr::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}]}
+            demands:vec![tr::Demand{pool:1,weights:30,kv:10,scratch:5,other:5}],placement:None}
     }
 
 
+
+    use ai_performance::experiments::strategy_state::{placement as place,Error as StrategyError};
+
+    struct PlacementAuthority(bool);
+    impl place::Authority for PlacementAuthority {
+        fn verify(&mut self,_:place::Binding,_:&[place::Device],_:&[pl::Pool],
+            _:&place::Topology,_:&i::ReservationPlan)->bool{self.0}
+    }
+    fn placement_for(p:&tr::Plan)->Result<place::Placement,String>{
+        let binding=place::Binding{key:p.manifest.key,snapshot:p.pool_snapshot,plan_digest:d(180),
+            review:p.approval,upstream:d(181),quality:d(182),observed_at:95,expires_at:120,opt_in:true};
+        let review=i::ReservationReview{attempt:p.step.campaign,key:p.manifest.key,
+            catalog_revision:p.catalog_revision,settings_revision:p.settings_revision,
+            pool_snapshot:p.pool_snapshot,plan:d(180),scheduler_receipt:d(183),job:p.job,expires_at:p.deadline};
+        let devices=[
+            place::Device{id:d(184),node:1,kind:place::DeviceKind::Cpu,pool:1,driver:d(185),effective_support:d(186)},
+            place::Device{id:d(187),node:1,kind:place::DeviceKind::IntegratedGpu,pool:1,driver:d(188),effective_support:d(189)},
+        ];
+        let pools=[pl::Pool{id:1,node:1,kind:pl::PoolKind::HostRam,budget:100,os_reserve:10,margin:10}];
+        let topology=place::Topology::Hybrid{total_layers:4,segments:vec![
+            place::Segment{device:d(184),first_layer:0,end_layer:2,tensor_manifest:d(190),support:d(191),
+                memory:place::Memory{weights:15,kv:5,scratch:2,other:2}},
+            place::Segment{device:d(187),first_layer:2,end_layer:4,tensor_manifest:d(192),support:d(193),
+                memory:place::Memory{weights:15,kv:5,scratch:3,other:3}},
+        ]};
+        place::prepare(binding,&devices,&pools,topology,review,100,20,&mut PlacementAuthority(true))
+            .map_err(|e|format!("{e:?}"))
+    }
+
+    #[tokio::test]
+    async fn hybrid_trial_persists_topology_digest_and_reserves_only_once()->Result<(),String>{
+        let p=pool().await?;
+        let mut m=manifest(Goal::Capacity);m.key.kind=Kind::HybridPlacement;
+        let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let mut plan=plan(&run);
+        let j=tr::Journal::new(p.clone(),m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        assert_eq!(sup.start(&mut l,&c,&s,m,plan.clone(),&mut a,100,20).await,Err(tr::Error::Unauthorized));
+        assert_eq!(l.available(1),Ok(80));
+        let legacy=plan.digest().map_err(|e|format!("{e:?}"))?;
+        plan.placement=Some(d(180));
+        assert_ne!(plan.digest(),Ok(legacy));
+        let t=sup.start_placement(&mut l,&c,&s,m,plan.clone(),placement_for(&plan)?,
+            &mut PlacementAuthority(true),&mut a,100,20).await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(t.reservation,plan.digest().map_err(|e|format!("{e:?}"))?);
+        assert_eq!(l.available(1),Ok(30));
+        let inspect=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let pending=inspect.unresolved().await.map_err(|e|format!("{e:?}"))?;
+        assert_eq!(pending[0].plan.placement,Some(d(180)));
+        assert!(sup.poll(&mut l,&c,&s,m,&mut a,101,20).await.map_err(|e|format!("{e:?}"))?);
+        assert_eq!(l.available(1),Ok(80));
+        assert!(inspect.unresolved().await.map_err(|e|format!("{e:?}"))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hybrid_trial_rejects_revocation_and_memory_drift_before_dispatch()->Result<(),String>{
+        let p=pool().await?;
+        let mut m=manifest(Goal::Capacity);m.key.kind=Kind::HybridPlacement;
+        let c=catalog(m)?;let s=settings(m,&c,i::Mode::TrialOnly)?;
+        let run=campaign(m,&c,&s)?;let mut plan=plan(&run);plan.placement=Some(d(180));
+        let j=tr::Journal::new(p,m.key.scope,d(140)).map_err(|e|format!("{e:?}"))?;
+        let mut sup=tr::Supervisor::new(j,run,Runtime{unknown:false,stopped:false},d(92),d(141))
+            .map_err(|e|format!("{e:?}"))?;
+        let mut l=ledger()?;let mut a=Authority(true);
+        assert_eq!(sup.start_placement(&mut l,&c,&s,m,plan.clone(),placement_for(&plan)?,
+            &mut PlacementAuthority(false),&mut a,100,20).await,Err(tr::Error::Placement(StrategyError::Unconfirmed)));
+        let reviewed=placement_for(&plan)?;plan.demands[0].kv+=1;
+        assert_eq!(sup.start_placement(&mut l,&c,&s,m,plan.clone(),reviewed,
+            &mut PlacementAuthority(true),&mut a,100,20).await,Err(tr::Error::Drift));
+        assert_eq!(l.available(1),Ok(80));
+        assert!(sup.active().is_none());
+        assert_eq!(sup.campaign().state(),w::State::Ready);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn completed_trial_archive_and_replay_fence_survive_restart()->Result<(),String>{
