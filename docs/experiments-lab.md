@@ -174,3 +174,7 @@ Pipeline contabiliza entradas pendientes hasta consumo confirmado, adicional a c
 ## Caché experimental de expertos MoE (D201)
 
 `strategy_state::moe_cache` conserva el routing e inventario originales: sólo acepta expertos no residentes y completos, pool exacto, créditos dedicados y reserva del host antes de dispatch. Prefetch y release requieren recibos autenticados; pérdida, no-effect de release o recibo rechazado conservan créditos y bloquean nuevas admisiones. Stop permite drenar; no se reintenta un release incierto. IDs históricos y operaciones acotados, sin selección automática ni streaming por token. Cinco pruebas unitarias escritas (no ejecutadas). Pendiente: adaptador upstream, leases globales, reconciliación física y medidas de tráfico/calidad. No habilita MoE ni cambia routing.
+
+## Selección explícita de draft model (D200)
+
+`strategy_state::draft_selection` exige coincidencia exacta del draft, target, runtime, placement, tokenizer y sampling; no hace fallback ni selección automática. Un Authority autentica compatibilidad upstream, dispositivo efectivo, review y reserva del host; se verifican vigencia, presupuesto de pesos y memoria de trabajo, y se consume Selection para crear Cycle con plazo acotado y revalidación. No carga modelos, no autoriza dispatch, ni promociona por rendimiento. El supervisor físico sigue siendo necesario. Cinco tests de selección y uno de flags independientes. CI Linux del commit fdec02f: 147 tests correctos, daemon compilado, CI general sigue bloqueada en fmt heredado.

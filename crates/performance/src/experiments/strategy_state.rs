@@ -457,3 +457,5 @@ pub mod spec_execution;
 pub mod moe_routing;
 /// D201 bounded expert prefetch and release receipts.
 pub mod moe_cache;
+/// D200 exact reviewed draft selection and effective-device evidence.
+pub mod draft_selection;

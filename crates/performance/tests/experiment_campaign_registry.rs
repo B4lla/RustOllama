@@ -1102,3 +1102,31 @@ fn adapter_rejects_repeated_reservation_and_execution()->Result<(),String>{
     assert_eq!(driver.campaign().state(),w::State::Unknown);
     Ok(())
 }
+
+#[test]
+fn independent_strategy_selection_and_disable_preserve_other_flags() -> Result<(), String> {
+    let m = manifest(Goal::Speed);
+    let a = support(m);
+    let mut b = a;
+    b.key.kind = if a.key.kind == Kind::Speculative { Kind::Moe } else { Kind::Speculative };
+    b.key.variant = d(99);
+    let catalog = i::Catalog::new(1, vec![a, b]).map_err(|e| format!("{e:?}"))?;
+    let mut settings = i::Settings::default();
+    let setting = |key, mode, review| i::Setting {
+        key,
+        mode,
+        catalog_revision: 1,
+        review,
+        expires_at: 120,
+    };
+    settings.update(0, setting(a.key, i::Mode::TrialOnly, d(80)), &catalog, 100, 20)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(settings.effective(b.key, &catalog, 100, 20), i::Mode::Off);
+    settings.update(1, setting(b.key, i::Mode::ReviewedUse, d(81)), &catalog, 100, 20)
+        .map_err(|e| format!("{e:?}"))?;
+    settings.update(2, setting(a.key, i::Mode::Off, d(82)), &catalog, 100, 20)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(settings.effective(a.key, &catalog, 100, 20), i::Mode::Off);
+    assert_eq!(settings.effective(b.key, &catalog, 100, 20), i::Mode::ReviewedUse);
+    Ok(())
+}
