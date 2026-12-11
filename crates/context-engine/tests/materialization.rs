@@ -1,0 +1,156 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use ai_context_engine::{self as c, selection as s};
+use s::assembly::{ContentSource, Fragment, Limits, PromptCodec};
+use ai_domain::{ConversationId, EvidenceId, Observation, OwnerId, WorkspaceId};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+fn ev(id: &str) -> EvidenceId { EvidenceId::parse(id).unwrap() }
+fn hash(bytes: &[u8]) -> c::Hash { Sha256::digest(bytes).into() }
+fn scope() -> c::Scope {
+    c::Scope { owner: OwnerId::parse("owner").unwrap(), workspace: WorkspaceId::parse("ws").unwrap(),
+        project: None, conversation: ConversationId::parse("chat").unwrap() }
+}
+fn binding() -> c::Binding { c::Binding { model: [1;32], tokenizer: [2;32], template_and_tools: [3;32] } }
+fn limits() -> Limits { Limits { fragment_bytes: 64, total_source_bytes: 128, prompt_bytes: 256 } }
+fn item(id: &str, category: c::Category, bytes: &[u8]) -> c::Item {
+    c::Item { id: id.into(), category, content: hash(bytes), origin: ev("origin"),
+        bytes: bytes.len() as u64, pinned: false, critical: false,
+        confidentiality: c::Confidentiality::LocalOnly, sources: vec![], tokens: Observation::Unknown }
+}
+struct Source { data: BTreeMap<String, Vec<u8>>, reads: usize, deny: bool }
+impl ContentSource for Source {
+    fn read(&mut self, scope_arg: &c::Scope, item: &c::Item, max: usize) -> Result<Vec<u8>, c::Error> {
+        assert_eq!(scope_arg, &scope()); self.reads += 1;
+        if self.deny { return Err(c::Error::Protected); }
+        let bytes = self.data.get(&item.id).ok_or(c::Error::Missing)?;
+        if bytes.len() > max { return Err(c::Error::Capacity); }
+        Ok(bytes.clone())
+    }
+}
+// Fixture only: bytes are counted as synthetic units; not a model tokenizer.
+struct Codec { binding: c::Binding, calls: usize, fail: bool }
+impl PromptCodec for Codec {
+    fn binding(&self) -> c::Binding { self.binding }
+    fn render(&mut self, parts: &[Fragment], max: usize) -> Result<Vec<u8>, c::Error> {
+        let mut result = b"BEGIN:".to_vec();
+        for part in parts { result.extend(&part.bytes); result.push(b'|'); }
+        if result.len() > max { return Err(c::Error::Capacity); }
+        Ok(result)
+    }
+    fn count(&mut self, prompt: &[u8]) -> Result<(u64, EvidenceId), c::Error> {
+        self.calls += 1;
+        if self.fail { return Err(c::Error::UnknownCount); }
+        Ok((prompt.len() as u64, ev("fixture-count")))
+    }
+}
+fn fixture() -> (s::Session, Source, Codec) {
+    let items = vec![item("system", c::Category::System, b"rules"), item("history", c::Category::History, b"long history")];
+    let hints = items.iter().map(|i| s::Hint {
+        id: i.id.clone(), content: i.content, revision: None, priority: s::Priority::Normal,
+        last_used_turn: 1, dependencies: vec![], terms: vec![], may_exclude: i.category == c::Category::History,
+        evidence: ev("classify"),
+    }).collect();
+    let ledger = c::Ledger::new(scope(), binding(), c::Budget { window: 100, output_reserve: 10, margin: 10 }, items).unwrap();
+    let session = s::Session::new(ledger, [4;32], [5;32], 1, hints).unwrap();
+    let source = Source { data: BTreeMap::from([("system".into(), b"rules".to_vec()), ("history".into(), b"long history".to_vec())]), reads: 0, deny: false };
+    (session, source, Codec { binding: binding(), calls: 0, fail: false })
+}
+fn review(session: &s::Session, rendered: &s::assembly::Rendered) -> s::AssemblyReview {
+    let receipt = rendered.receipt();
+    let Observation::Measured { value, evidence } = &receipt.total else { panic!("fixture count") };
+    s::AssemblyReview {
+        scope: scope(), instance: session.instance(), snapshot: session.current().fingerprint(),
+        workspace_revision: [4;32], policy_revision: [5;32], binding: binding(),
+        grants: session.current().active().iter().map(|id| s::Grant {
+            id: id.clone(), content: session.item(id).unwrap().content, evidence: ev(&format!("grant-{id}")),
+        }).collect(),
+        serialized_prompt: receipt.serialized_prompt, input_tokens: *value, count_evidence: evidence.clone(),
+        evidence: ev("review"), issued_ms: 0, expires_ms: 100,
+    }
+}
+#[test]
+fn materializes_order_and_counts_template_overhead_then_admits_same_bytes() {
+    let (mut session, mut source, mut codec) = fixture();
+    assert_eq!(session.occupancy().unwrap().basis_points, None);
+    let rendered = session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    session.record_rendered(&rendered, c::Activity::Idle).unwrap();
+    let expected = b"BEGIN:rules|long history|";
+    assert_eq!(rendered.receipt().serialized_prompt, hash(expected));
+    let occupancy = session.occupancy().unwrap();
+    assert_eq!(occupancy.effective_input, 80);
+    assert_eq!(occupancy.measured_input, Some(expected.len() as u64));
+    assert_eq!(occupancy.basis_points, Some(expected.len() as u128 * 10_000 / 80));
+    let review = review(&session, &rendered);
+    let prompt = session.admit_rendered_local(rendered, &review, 1, true, c::Activity::Idle).unwrap();
+    assert_eq!(prompt.into_bytes(), expected.to_vec());
+    assert_eq!(codec.calls, 1);
+}
+#[test]
+fn wrong_bytes_binding_limits_and_authorization_fail_before_count() {
+    let (session, mut source, mut codec) = fixture();
+    codec.binding.tokenizer = [99;32];
+    assert!(matches!(session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle), Err(c::Error::Stale)));
+    assert_eq!(source.reads, 0);
+    codec.binding = binding();
+    let tiny = Limits { fragment_bytes: 4, ..limits() };
+    assert!(matches!(session.render_current(&mut source, &mut codec, tiny, c::Activity::Idle), Err(c::Error::Capacity)));
+    assert_eq!(source.reads, 0);
+    source.deny = true;
+    assert!(matches!(session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle), Err(c::Error::Protected)));
+    source.deny = false;
+    source.data.insert("system".into(), b"wrong".to_vec());
+    assert!(matches!(session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle), Err(c::Error::Stale)));
+    assert_eq!(codec.calls, 0);
+}
+#[test]
+fn selection_and_undo_use_candidate_bytes_not_original_count() {
+    let (mut session, mut source, mut codec) = fixture();
+    let before = session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    session.record_rendered(&before, c::Activity::Idle).unwrap();
+    let r = session.review(vec![s::Change::Exclude("history".into())], ev("exclude")).unwrap();
+    let preview = session.preview(r, c::Activity::Idle).unwrap();
+    let rendered = session.render_selection(&preview, &mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    let event = session.commit_rendered_selection(preview, &rendered, true, c::Activity::Idle).unwrap();
+    assert_eq!(event.after_tokens, 12);
+    assert!(event.before_tokens.unwrap() > event.after_tokens);
+    assert!(matches!(session.record_rendered(&before, c::Activity::Idle), Err(c::Error::Stale)));
+    let undo = session.preview_undo(ev("undo"), c::Activity::Idle).unwrap();
+    let restored = session.render_selection(&undo, &mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    session.commit_rendered_selection(undo, &restored, true, c::Activity::Idle).unwrap();
+    assert_eq!(session.current().active(), &["system", "history"]);
+}
+#[test]
+fn summary_materializes_only_summary_and_can_expand_original() {
+    let (mut session, mut source, mut codec) = fixture();
+    let before = session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    session.record_rendered(&before, c::Activity::Idle).unwrap();
+    let mut summary = item("summary", c::Category::Summary, b"short");
+    summary.sources = vec!["history".into()];
+    source.data.insert("summary".into(), b"short".to_vec());
+    let preview = session.preview_summary(summary, ev("summary"), c::Activity::Idle).unwrap();
+    let rendered = session.render_summary(&preview, &mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    assert_eq!(rendered.receipt().serialized_prompt, hash(b"BEGIN:rules|short|"));
+    session.commit_rendered_summary(preview, &rendered, 1, true, c::Activity::Idle).unwrap();
+    let r = session.review(vec![s::Change::ExpandSummary("summary".into())], ev("expand")).unwrap();
+    let preview = session.preview(r, c::Activity::Idle).unwrap();
+    let expanded = session.render_selection(&preview, &mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    assert_eq!(expanded.receipt().serialized_prompt, before.receipt().serialized_prompt);
+    session.commit_rendered_selection(preview, &expanded, true, c::Activity::Idle).unwrap();
+}
+#[test]
+fn failed_count_and_cross_session_rendered_are_not_accepted() {
+    let (mut session, mut source, mut codec) = fixture();
+    codec.fail = true;
+    assert!(matches!(session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle), Err(c::Error::UnknownCount)));
+    assert_eq!(session.occupancy().unwrap().measured_input, None);
+    codec.fail = false;
+    let (other, _, _) = fixture();
+    let rendered = other.render_current(&mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    assert!(matches!(session.record_rendered(&rendered, c::Activity::Idle), Err(c::Error::Stale)));
+    let rendered = session.render_current(&mut source, &mut codec, limits(), c::Activity::Idle).unwrap();
+    session.record_rendered(&rendered, c::Activity::Idle).unwrap();
+    let mut r = review(&session, &rendered);
+    r.grants.swap(0, 1);
+    assert!(matches!(session.admit_rendered_local(rendered, &r, 1, true, c::Activity::Idle), Err(c::Error::Protected)));
+}

@@ -11,3 +11,11 @@ cargo clippy --locked -p ai-context-engine --all-targets -- -D warnings
 Resolver toolchain/lockfile primero. No ejecutado; los tests no verifican relevancia semántica, retención, seguridad real, tokenización, provider, calidad ni rendimiento. F07/F07a/F07b siguen abiertas.
 
 F07a integración: summary preview/commit reutiliza Ledger, exige fuentes History contiguas elegibles y sin dependencias de retenidos, preserva confidencialidad, unifica undo y permite ExpandSummary posterior si caben originales y no rompe dependencias; rechaza duplicar originales junto a su resumen. AssemblyReview liga además hash de prompt serializado, count medido/evidence y ventana de validez. D57 R2: Percent sobre entrada efectiva (window - output reserve - margin), no ventana bruta; test anterior actualizado. Cinco pruebas adicionales escritas, no ejecutadas; sin generación o verificación semántica de resúmenes ni integración de proveedores.
+
+F07a materialización local: adaptadores host ContentSource/PromptCodec con binding exacto, límites explícitos y SHA-256 de contenido; render actual/selección/undo/resumen, receipt del prompt completo, commit ligado a candidato y admisión de los mismos bytes con grants vigentes. Occupancy separa ventana, límite efectivo y recuento medido. Cinco pruebas de contrato escritas (fixture sintética, no ejecutadas); faltan adaptadores reales de runtime/tokenizer/template, CAS/autorización durable, integración F06/F01, generación de resúmenes y UI.
+
+```sh
+cargo test --locked -p ai-context-engine --test materialization
+cargo test --locked -p ai-context-engine
+cargo clippy --locked -p ai-context-engine --all-targets -- -D warnings
+```

@@ -7,6 +7,8 @@ use super::{Activity,Binding,Budget,Category,Error,Hash,
 use ai_domain::EvidenceId;
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicU64,Ordering}};
 
+pub mod assembly;
+
 const MAX_DEPS:usize=32;
 const MAX_CHANGES:usize=256;
 const MAX_TERMS:usize=64;

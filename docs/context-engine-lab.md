@@ -39,3 +39,9 @@ cargo clippy --locked -p ai-context-engine --all-targets -- -D warnings
 ```
 
 F07a integración: summary preview/commit reutiliza Ledger, exige fuentes History contiguas elegibles y sin dependencias de retenidos, preserva confidencialidad, unifica undo y permite ExpandSummary posterior si caben originales y no rompe dependencias; rechaza duplicar originales junto a su resumen. AssemblyReview liga además hash de prompt serializado, count medido/evidence y ventana de validez. D57 R2: Percent sobre entrada efectiva (window - output reserve - margin), no ventana bruta; test anterior actualizado. Cinco pruebas adicionales escritas, no ejecutadas; sin generación o verificación semántica de resúmenes ni integración de proveedores.
+
+## Materialización local (F07a)
+
+F07a materialización local: adaptadores host ContentSource/PromptCodec con binding exacto, límites explícitos y SHA-256 de contenido; render actual/selección/undo/resumen, receipt del prompt completo, commit ligado a candidato y admisión de los mismos bytes con grants vigentes. Occupancy separa ventana, límite efectivo y recuento medido. Cinco pruebas de contrato escritas (fixture sintética, no ejecutadas); faltan adaptadores reales de runtime/tokenizer/template, CAS/autorización durable, integración F06/F01, generación de resúmenes y UI.
+
+El host mantiene lease durante lectura, render, autorización y dispatch; ContentSource debe aplicar ACL y límite antes de asignar memoria. El codec real debe incluir overhead, toolset y plantilla exactos. El objeto Rendered no expone bytes hasta admit_rendered_local; no usar Receipt externo como sustituto del adaptador. El motor no prueba por sí solo la veracidad del codec ni permisos. No enviar a proveedores externos.
