@@ -460,3 +460,6 @@ F06b archive SQLite adapter and feature migration candidate: exact UID/owner/run
 ### F19/F18 publicación autenticada de resultados
 - Canal TLS 1.3 separado de inferencia, CA privada, SPKI exactos, ALPN exclusivo, sin resumption/0-RTT, correlación por grant y resultado finito. Bridge host con sesión/epoch/heartbeat de Coordinator, publicación durable y doble reloj antes de envío acotado, revocación explícita de nodo en ambas autoridades. Cliente worker opt-in. Pruebas de codec escritas; sin ejecución.
 - Pendiente: aprovisionamiento/pairing autenticado y persistente, envío de correlación desde control revisado, integración en supervisor principal y consumidor worker, aceptación mTLS física y lockfile. No se afirma entrega por write local ni se comparte credencial.
+
+### Consumo único de resultados en el agente remoto
+- ReceiptBook acota expectativas por sesión y pines, caducidad y capacidad; consume antes de handshake, conserva tombstone ante cancelación/error y no reintenta. Suspensión irreversible del book y dos pruebas de contrato escritas. Pendiente persistencia de epochs y orquestación real de expectativas/control. Sin ejecución.

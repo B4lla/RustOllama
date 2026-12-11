@@ -12,3 +12,5 @@ pub mod transport;
 pub mod transport_monitor;
 #[cfg(feature = "credential-result-client")]
 pub use ai_ipc::credential_result;
+#[cfg(feature = "credential-result-client")]
+pub mod credential_receipts;
